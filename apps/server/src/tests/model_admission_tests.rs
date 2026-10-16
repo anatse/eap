@@ -432,7 +432,7 @@ use super::*;
             request_key: "retry-refused".into(), origin: "propose".into(), estimated_input_tokens: 300, max_output_tokens: Some(500),
         }, Some(1000), Some(3600)).await.unwrap();
         assert!(refused.is_none(), "the 800-token reservation must be refused while 500 is used");
-        let retry_at = crate::model_catalog::admission_retry_at(&state, deployment.id, 1000, 3600, 500, 800).await.unwrap();
+        let retry_at = model_core::admission_retry_at(state.agent_runs.as_ref(), deployment.id, 1000, 3600, 500, 800).await.unwrap();
         assert_eq!(
             retry_at,
             Some(recorded_at + chrono::Duration::seconds(3600)),
@@ -440,7 +440,7 @@ use super::*;
         );
 
         // Oversized: 600 input + 500 output cap = 1100 is larger than the whole limit of 1000.
-        let oversized = crate::model_catalog::admission_retry_at(&state, deployment.id, 1000, 3600, 500, 1100).await.unwrap();
+        let oversized = model_core::admission_retry_at(state.agent_runs.as_ref(), deployment.id, 1000, 3600, 500, 1100).await.unwrap();
         assert_eq!(oversized, None, "a reservation larger than the whole limit never waits for a window expiry");
     }
 

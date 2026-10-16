@@ -152,7 +152,7 @@ mod tests {
     /// crate's `Cargo.toml` (a dependency section), the way a real edit would.
     fn workspace(extra: &[(&str, &str)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let crates = ["common", "git", "auth", "metadata", "storage", "secrets", "server", "agent-controller", "agentgw", "model-gateway"];
+        let crates = ["common", "git", "auth", "metadata", "storage", "secrets", "server", "agent-controller", "agentgw", "model-gateway", "model-core"];
         let members = crates.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
         fs::write(dir.path().join("Cargo.toml"), format!("[workspace]\nmembers = [{members}]\nresolver = \"2\"\n")).unwrap();
         for name in crates {
@@ -200,6 +200,15 @@ mod tests {
             let dir = workspace(&[("model-gateway", &format!("[dependencies]\n{forbidden} = {{ path = \"../{forbidden}\" }}"))]);
             let err = check_in(&dir, &real_table()).unwrap_err();
             assert_eq!(err, vec![format!("model-gateway -> {forbidden}")]);
+        }
+    }
+
+    #[test]
+    fn the_model_core_may_not_depend_on_the_programs_that_share_it() {
+        for forbidden in ["server", "agent-controller", "agentgw", "model-gateway"] {
+            let dir = workspace(&[("model-core", &format!("[dependencies]\n{forbidden} = {{ path = \"../{forbidden}\" }}"))]);
+            let err = check_in(&dir, &real_table()).unwrap_err();
+            assert_eq!(err, vec![format!("model-core -> {forbidden}")]);
         }
     }
 

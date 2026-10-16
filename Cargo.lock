@@ -85,6 +85,7 @@ dependencies = [
  "k8s-openapi 0.24.0",
  "kube 0.99.0",
  "metadata",
+ "model-core",
  "rdkafka",
  "reqwest 0.13.4",
  "rustls",
@@ -5101,6 +5102,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "model-core"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "common",
+ "metadata",
+ "serde_json",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "model-gateway"
 version = "0.0.0"
 dependencies = [
@@ -5112,6 +5125,7 @@ dependencies = [
  "common",
  "futures-util",
  "metadata",
+ "model-core",
  "reqwest 0.13.4",
  "secrets",
  "serde_json",
@@ -7770,6 +7784,8 @@ dependencies = [
  "k8s-openapi 0.28.0",
  "kube 4.2.0",
  "metadata",
+ "model-core",
+ "model-gateway",
  "openapiv3",
  "opentelemetry",
  "opentelemetry-appender-tracing",
