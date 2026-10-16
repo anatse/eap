@@ -6,6 +6,10 @@
 //! only (`stream_raw`, task 2.2): the state holds no HTTP client of its own, so there is no other way out. Before anything is sent the call is
 //! admitted by `model-core`, the code the platform server answers from (task 3.2): a durable record of the request and an atomic reservation of
 //! its tokens. When the answer has ended, what it took replaces the reservation (task 3.3).
+//!
+//! The control plane asks the model through the gateway too (task 3.5, REQ-MGW-009): its model verifications and probes belong to no run, so they
+//! come with the service token of the control plane and name the operation that makes them. They are admitted against the same quota in the
+//! diagnostic ledger of the deployment, and the control plane never holds or reads the provider's key.
 
 pub mod accounting;
 pub mod admission;
@@ -17,11 +21,11 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::Router;
 use common::{Error, RepoId, SecretId};
 use futures_util::StreamExt;
-use metadata::{CatalogKind, ModelCatalogRepository};
+use metadata::{CatalogEntity, CatalogKind, ModelCatalogRepository};
 use model_core::{AdmissionOutcome, ModelLedger};
 use secrets::SecretStore;
 use sqlx::PgPool;
@@ -35,6 +39,8 @@ pub struct GatewayState {
     pub secrets: Arc<dyn SecretStore>,
     /// The ledger of model requests: the record and the reservation made before a call goes out.
     pub ledger: Arc<dyn ModelLedger>,
+    /// The secret the control plane presents for its diagnostics (`APP_GATEWAY_SERVICE_TOKEN`). Without it the diagnostic routes refuse everyone.
+    pub service_token: Option<String>,
 }
 
 /// How long a provider may stay silent before its answer is given up, when the deployment names no time (the worker's default).
@@ -42,7 +48,25 @@ const DEFAULT_READ_TIMEOUT_SECONDS: u64 = 180;
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub fn router(state: Arc<GatewayState>) -> Router {
-    Router::new().route("/v1/deployments/{id}/chat/completions", post(chat_completions)).with_state(state)
+    Router::new()
+        .route("/v1/deployments/{id}/chat/completions", post(chat_completions))
+        .route("/v1/deployments/{id}/diagnostics/{operation_id}/{origin}/chat/completions", post(diagnostic_chat_completions))
+        .route("/v1/deployments/{id}/diagnostics/{operation_id}/{origin}/models", get(diagnostic_models))
+        .with_state(state)
+}
+
+/// The origins a diagnostic may name: what the control plane's verifications call themselves in the diagnostic ledger.
+const DIAGNOSTIC_ORIGINS: [&str; 3] = ["model_verification", "propose_verification", "coding_verification"];
+
+/// Whether the caller is the control plane. The comparison takes the same time whatever the guess, so the token cannot be found out by timing.
+fn is_control_plane(state: &GatewayState, headers: &HeaderMap) -> bool {
+    let (Some(expected), Some(given)) = (state.service_token.as_deref().filter(|token| !token.is_empty()), bearer(headers)) else { return false };
+    let (expected, given) = (expected.as_bytes(), given.as_bytes());
+    let mut difference = expected.len() ^ given.len();
+    for (index, byte) in expected.iter().enumerate() {
+        difference |= usize::from(byte ^ given.get(index).copied().unwrap_or(0));
+    }
+    difference == 0
 }
 
 /// Any problem with the grant looks the same: the caller learns nothing about runs it does not hold.
@@ -100,61 +124,9 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
     if deployment.kind != CatalogKind::Deployment || deployment.body["enabled"] != true {
         return refuse_deployment();
     }
-    let provider_slug = deployment.body["provider"].as_str().unwrap_or_default();
-    let providers = match state.catalog.list(Some(deployment.org_id), Some(CatalogKind::Provider)).await {
-        Ok(providers) => providers,
-        Err(error) => {
-            tracing::error!(%error, "gateway could not read the providers of an organization");
-            return refuse(StatusCode::SERVICE_UNAVAILABLE, "platform_unavailable");
-        }
-    };
-    let Some(provider) = providers.iter().find(|provider| provider.slug == provider_slug && provider.body["enabled"] == true) else {
-        return refuse(StatusCode::CONFLICT, "provider_unavailable");
-    };
-    let Some(base_url) = provider.body["base_url"].as_str() else { return refuse(StatusCode::CONFLICT, "provider_unavailable") };
-
-    // REQ-MGW-007: the key is read from the platform's store only. A provider without a key is allowed; one whose key lives elsewhere is not.
-    let secret_ref = &provider.body["secret_ref"];
-    let key = if secret_ref.is_null() {
-        None
-    } else if secret_ref["store"].as_str() != Some("platform") {
-        return refuse(StatusCode::CONFLICT, "key_outside_platform");
-    } else {
-        let name = secret_ref["name"].as_str().unwrap_or_default();
-        let version = secret_ref["version"].as_i64().and_then(|version| i32::try_from(version).ok());
-        let row: Result<Option<(Uuid,)>, sqlx::Error> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2 AND version = $3")
-            .bind(deployment.org_id).bind(name).bind(version).fetch_optional(&state.pool).await;
-        let secret_id = match row {
-            Ok(Some((secret_id,))) => secret_id,
-            Ok(None) => return refuse(StatusCode::CONFLICT, "key_missing"),
-            Err(error) => {
-                tracing::error!(%error, "gateway could not look up a provider key");
-                return refuse(StatusCode::SERVICE_UNAVAILABLE, "platform_unavailable");
-            }
-        };
-        match state.secrets.resolve(SecretId::new(secret_id)).await {
-            Ok(value) => match String::from_utf8(value.as_bytes().to_vec()) {
-                Ok(key) => Some(key),
-                Err(_) => return refuse(StatusCode::CONFLICT, "key_unreadable"),
-            },
-            Err(_) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "secret_store_unavailable"),
-        }
-    };
-
-    // The silence the deployment allows (`request_timeout_seconds`) is read from its current version, like every other setting of it.
-    let read_timeout = std::time::Duration::from_secs(deployment.body["request_timeout_seconds"].as_u64().unwrap_or(DEFAULT_READ_TIMEOUT_SECONDS));
-    let mut config = OpenAiModelConfig::new(base_url, deployment.body["model_id"].as_str().unwrap_or_default(), key)
-        .with_connect_timeout(CONNECT_TIMEOUT)
-        .with_read_timeout(read_timeout);
-    if let Some(pem) = provider.body["ca_pem"].as_str() {
-        config = config.with_private_ca_pem(pem.as_bytes().to_vec());
-    }
-    let adapter = match OpenAiCompatibleModelAdapter::new(config) {
+    let adapter = match adapter_for(&state, &deployment, OutsideKey::Refuse, true).await {
         Ok(adapter) => adapter,
-        Err(error) => {
-            tracing::warn!(%error, %deployment_id, "the provider of a deployment cannot be called as configured");
-            return refuse(StatusCode::CONFLICT, "provider_unavailable");
-        }
+        Err(response) => return response,
     };
 
     // REQ-MGW-004: everything that can refuse without a side effect has been checked, so what is admitted is sent. The request is recorded and
@@ -183,21 +155,25 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
             tracing::warn!(%error, %deployment_id, "the provider could not be reached");
             // A connection that cannot be made is a temporary failure of the provider: it counts for the breaker, and the reservation is settled.
             let (outcome, input, output) = accounting::settlement(0, accounting::Ending::Broken);
-            accounting::settle(state.ledger.as_ref(), &admitted, outcome, input, output).await;
+            accounting::Settlement::Run(admitted).settle(state.ledger.as_ref(), outcome, input, output).await;
             return refuse(StatusCode::BAD_GATEWAY, "provider_unreachable");
         }
     };
+    stream_and_settle(state.ledger.clone(), upstream, accounting::Settlement::Run(admitted))
+}
+
+/// Passes the provider's answer on and settles the call in the ledger when the provider is done.
+///
+/// The answer is passed on as it comes, chunk by chunk, and never collected whole (REQ-MGW-003). A stream that breaks breaks the connection to
+/// the client: the client must not take half an answer for a whole one. The provider's stream is read by a task of its own, not by the client's
+/// connection: a client that leaves does not take the usage with it, and the call is settled when the provider is done.
+fn stream_and_settle(ledger: Arc<dyn ModelLedger>, upstream: adapter_contracts::RawModelResponse, settlement: accounting::Settlement) -> Response {
     let status = upstream.status;
     let mut response = Response::builder().status(status);
     if let Some(content_type) = &upstream.content_type {
         response = response.header(header::CONTENT_TYPE, content_type.as_str());
     }
-
-    // The answer is passed on as it comes, chunk by chunk, and never collected whole (REQ-MGW-003). A stream that breaks breaks the
-    // connection to the client: the client must not take half an answer for a whole one. The provider's stream is read by a task of its own,
-    // not by the client's connection: a client that leaves does not take the usage with it, and the call is settled when the provider is done.
     let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
-    let ledger = state.ledger.clone();
     tokio::spawn(async move {
         let mut scanner = accounting::UsageScanner::default();
         let mut client_open = true;
@@ -225,12 +201,172 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
         }
         let (outcome, input, output) = accounting::settlement(status, ending);
         // The client's stream ends only after this write, so a client that has read the whole answer finds it settled.
-        accounting::settle(ledger.as_ref(), &admitted, outcome, input, output).await;
+        settlement.settle(ledger.as_ref(), outcome, input, output).await;
         drop(sender);
     });
     let stream = futures_util::stream::unfold(receiver, |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) });
     match response.body(Body::from_stream(stream)) {
         Ok(response) => response,
         Err(_) => refuse(StatusCode::BAD_GATEWAY, "provider_unreachable"),
+    }
+}
+
+/// What to do with a provider whose key is held outside the platform.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutsideKey {
+    /// A run's call is refused: the gateway reads the platform's store only (REQ-MGW-007).
+    Refuse,
+    /// A diagnostic is sent without a key, as the control plane's probe always did for such a provider.
+    SendWithout,
+}
+
+/// The adapter of the provider of `deployment`, with the key from the platform's store. `Err` is the answer to give.
+// The error is the finished answer to the caller, which the handler returns as it is.
+#[allow(clippy::result_large_err)]
+async fn adapter_for(state: &GatewayState, deployment: &CatalogEntity, outside: OutsideKey, provider_must_be_enabled: bool) -> Result<OpenAiCompatibleModelAdapter, Response> {
+    let provider_slug = deployment.body["provider"].as_str().unwrap_or_default();
+    let providers = match state.catalog.list(Some(deployment.org_id), Some(CatalogKind::Provider)).await {
+        Ok(providers) => providers,
+        Err(error) => {
+            tracing::error!(%error, "gateway could not read the providers of an organization");
+            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "platform_unavailable"));
+        }
+    };
+    let Some(provider) = providers.iter().find(|provider| provider.slug == provider_slug && (!provider_must_be_enabled || provider.body["enabled"] == true)) else {
+        return Err(refuse(StatusCode::CONFLICT, "provider_unavailable"));
+    };
+    let Some(base_url) = provider.body["base_url"].as_str() else { return Err(refuse(StatusCode::CONFLICT, "provider_unavailable")) };
+
+    // REQ-MGW-007: the key is read from the platform's store only. A provider without a key is allowed; one whose key lives elsewhere is not.
+    let secret_ref = &provider.body["secret_ref"];
+    let key = if secret_ref.is_null() {
+        None
+    } else if secret_ref["store"].as_str() != Some("platform") {
+        if outside == OutsideKey::Refuse {
+            return Err(refuse(StatusCode::CONFLICT, "key_outside_platform"));
+        }
+        None
+    } else {
+        let name = secret_ref["name"].as_str().unwrap_or_default();
+        let version = secret_ref["version"].as_i64().and_then(|version| i32::try_from(version).ok());
+        let row: Result<Option<(Uuid,)>, sqlx::Error> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2 AND version = $3")
+            .bind(deployment.org_id).bind(name).bind(version).fetch_optional(&state.pool).await;
+        let secret_id = match row {
+            Ok(Some((secret_id,))) => secret_id,
+            Ok(None) => return Err(refuse(StatusCode::CONFLICT, "key_missing")),
+            Err(error) => {
+                tracing::error!(%error, "gateway could not look up a provider key");
+                return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "platform_unavailable"));
+            }
+        };
+        match state.secrets.resolve(SecretId::new(secret_id)).await {
+            Ok(value) => match String::from_utf8(value.as_bytes().to_vec()) {
+                Ok(key) => Some(key),
+                Err(_) => return Err(refuse(StatusCode::CONFLICT, "key_unreadable")),
+            },
+            Err(_) => return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "secret_store_unavailable")),
+        }
+    };
+
+    // The silence the deployment allows (`request_timeout_seconds`) is read from its current version, like every other setting of it.
+    let read_timeout = std::time::Duration::from_secs(deployment.body["request_timeout_seconds"].as_u64().unwrap_or(DEFAULT_READ_TIMEOUT_SECONDS));
+    let mut config = OpenAiModelConfig::new(base_url, deployment.body["model_id"].as_str().unwrap_or_default(), key)
+        .with_connect_timeout(CONNECT_TIMEOUT)
+        .with_read_timeout(read_timeout);
+    if let Some(pem) = provider.body["ca_pem"].as_str() {
+        config = config.with_private_ca_pem(pem.as_bytes().to_vec());
+    }
+    OpenAiCompatibleModelAdapter::new(config).map_err(|error| {
+        tracing::warn!(%error, deployment_id = %deployment.id, "the provider of a deployment cannot be called as configured");
+        refuse(StatusCode::CONFLICT, "provider_unavailable")
+    })
+}
+
+/// A deployment a diagnostic may ask about: any deployment of the catalog, enabled or not (a deployment is verified before it is enabled).
+// The error is the finished answer to the caller, which the handler returns as it is.
+#[allow(clippy::result_large_err)]
+async fn diagnostic_deployment(state: &GatewayState, deployment_id: Uuid) -> Result<CatalogEntity, Response> {
+    match state.catalog.get(deployment_id).await {
+        Ok(deployment) if deployment.kind == CatalogKind::Deployment => Ok(deployment),
+        _ => Err(refuse_deployment()),
+    }
+}
+
+/// REQ-MGW-009: a request of the control plane's model verification. It is admitted against the quota of the deployment (the diagnostic ledger,
+/// the same decision the server gave itself before), sent with the platform's key, and settled by the usage in the stream.
+async fn diagnostic_chat_completions(
+    State(state): State<Arc<GatewayState>>,
+    Path((deployment_id, operation_id, origin)): Path<(Uuid, Uuid, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !is_control_plane(&state, &headers) {
+        return refuse_grant();
+    }
+    if !DIAGNOSTIC_ORIGINS.contains(&origin.as_str()) {
+        return refuse(StatusCode::BAD_REQUEST, "invalid_origin");
+    }
+    let deployment = match diagnostic_deployment(&state, deployment_id).await {
+        Ok(deployment) => deployment,
+        Err(response) => return response,
+    };
+    let adapter = match adapter_for(&state, &deployment, OutsideKey::SendWithout, false).await {
+        Ok(adapter) => adapter,
+        Err(response) => return response,
+    };
+    let Ok(estimate) = model_core::estimated_input_tokens_of_body(&body) else { return refuse(StatusCode::BAD_REQUEST, "invalid_request") };
+    let settings = model_core::DeploymentSettings::from_body(&deployment.body);
+    let reserved = i64::try_from(estimate).unwrap_or(i64::MAX).saturating_add(settings.max_output_tokens.unwrap_or_default());
+    let request_key = match model_core::admit_diagnostic(state.ledger.as_ref(), &settings, deployment_id, operation_id, &origin, reserved).await {
+        Ok(model_core::DiagnosticAdmission::Admitted { request_key }) => request_key,
+        Ok(refusal) => {
+            let status = StatusCode::from_u16(refusal.refusal_status().unwrap_or(429)).unwrap_or(StatusCode::TOO_MANY_REQUESTS);
+            return (status, axum::Json(refusal.refusal_body().unwrap_or_default())).into_response();
+        }
+        Err(error) => {
+            tracing::error!(%error, %deployment_id, "gateway could not admit a diagnostic request");
+            return refuse(StatusCode::SERVICE_UNAVAILABLE, "platform_unavailable");
+        }
+    };
+    let settlement = accounting::Settlement::Diagnostic { deployment_id, request_key };
+    match adapter.stream_raw(body, CancellationToken::new()).await {
+        Ok(upstream) => stream_and_settle(state.ledger.clone(), upstream, settlement),
+        Err(error) => {
+            tracing::warn!(%error, %deployment_id, "the provider could not be reached");
+            settlement.settle(state.ledger.as_ref(), "transient_failure", None, None).await;
+            refuse(StatusCode::BAD_GATEWAY, "provider_unreachable")
+        }
+    }
+}
+
+/// REQ-MGW-009: the list of models the provider of a deployment offers. It costs no tokens, so it is not admitted against the quota.
+async fn diagnostic_models(State(state): State<Arc<GatewayState>>, Path((deployment_id, _operation_id, origin)): Path<(Uuid, Uuid, String)>, headers: HeaderMap) -> Response {
+    if !is_control_plane(&state, &headers) {
+        return refuse_grant();
+    }
+    if !DIAGNOSTIC_ORIGINS.contains(&origin.as_str()) {
+        return refuse(StatusCode::BAD_REQUEST, "invalid_origin");
+    }
+    let deployment = match diagnostic_deployment(&state, deployment_id).await {
+        Ok(deployment) => deployment,
+        Err(response) => return response,
+    };
+    let adapter = match adapter_for(&state, &deployment, OutsideKey::SendWithout, false).await {
+        Ok(adapter) => adapter,
+        Err(response) => return response,
+    };
+    match adapter.list_models_raw().await {
+        Ok(upstream) => {
+            let mut response = Response::builder().status(upstream.status);
+            if let Some(content_type) = &upstream.content_type {
+                response = response.header(header::CONTENT_TYPE, content_type.as_str());
+            }
+            let stream = upstream.body.map(|chunk| chunk.map_err(|error| std::io::Error::other(error.to_string())));
+            response.body(Body::from_stream(stream)).unwrap_or_else(|_| refuse(StatusCode::BAD_GATEWAY, "provider_unreachable"))
+        }
+        Err(error) => {
+            tracing::warn!(%error, %deployment_id, "the provider could not be reached");
+            refuse(StatusCode::BAD_GATEWAY, "provider_unreachable")
+        }
     }
 }

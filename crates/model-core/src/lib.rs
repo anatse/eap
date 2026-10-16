@@ -12,6 +12,8 @@ mod admission;
 #[cfg(feature = "admission")]
 mod budget;
 #[cfg(feature = "admission")]
+mod diagnostic;
+#[cfg(feature = "admission")]
 pub mod ledger;
 #[cfg(feature = "admission")]
 mod ledger_postgres;
@@ -19,6 +21,8 @@ mod ledger_postgres;
 mod ledger_tests;
 #[cfg(feature = "admission")]
 pub use admission::{admit, AdmissionOutcome, AdmissionRequest, DeploymentSettings};
+#[cfg(feature = "admission")]
+pub use diagnostic::{admit_diagnostic, DiagnosticAdmission};
 #[cfg(feature = "admission")]
 pub use budget::{admission_retry_at, deployment_budget_retry_at, deployment_budget_usage, DeploymentBudgetUsage};
 #[cfg(feature = "admission")]

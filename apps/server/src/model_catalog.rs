@@ -17,7 +17,6 @@ use axum::{
 };
 use common::{Error, OrgId, SecretId};
 use metadata::{CatalogEntity, CatalogKind};
-use model_core::NewDeploymentDiagnosticUsageReservation;
 use model_core::{deployment_budget_retry_at, deployment_budget_usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -90,38 +89,13 @@ struct CatalogDiagnosticBudget {
 impl crate::model_verify::DiagnosticRequestBudget for CatalogDiagnosticBudget {
     async fn reserve(&self, origin: &str, reserved_tokens: i64) -> Result<crate::model_verify::DiagnosticReservation, String> {
         use crate::model_verify::DiagnosticReservation::{Admitted, Denied};
-        // REQ-PLW-020: a request larger than the whole limit never fits, so it is refused as such: no model call, no wait.
-        if let Some(limit) = self.token_limit.filter(|limit| reserved_tokens > *limit) {
-            return Ok(Denied {
-                code: "request_too_large",
-                detail: format!("the request needs {reserved_tokens} tokens (input estimate plus response limit), more than the whole deployment token limit of {limit}; waiting for a new window does not help"),
-            });
+        let settings = model_core::DeploymentSettings { token_limit: self.token_limit, window_seconds: self.window_seconds, max_output_tokens: None };
+        // One decision with the gateway's: `model_core::admit_diagnostic` is what both call.
+        match model_core::admit_diagnostic(self.repository.as_ref(), &settings, self.deployment_id, self.operation_id, origin, reserved_tokens).await.map_err(|error| error.to_string())? {
+            model_core::DiagnosticAdmission::Admitted { request_key } => Ok(Admitted(request_key)),
+            model_core::DiagnosticAdmission::TooLarge { detail } => Ok(Denied { code: "request_too_large", detail }),
+            model_core::DiagnosticAdmission::Busy { detail } => Ok(Denied { code: "token_budget", detail }),
         }
-        let key = Uuid::new_v4().to_string();
-        let admitted = self.repository.admit_diagnostic_usage_request(NewDeploymentDiagnosticUsageReservation {
-            deployment_catalog_entity_id: self.deployment_id,
-            operation_id: self.operation_id,
-            request_key: key.clone(),
-            origin: origin.to_owned(),
-            reserved_tokens,
-        }, self.token_limit, self.window_seconds).await.map_err(|error| error.to_string())?;
-        if admitted {
-            return Ok(Admitted(key));
-        }
-        // REQ-PLW-021: the window is busy. The refusal names the reserve and what is left, or says there is no estimate.
-        let remaining = match (self.token_limit, self.window_seconds) {
-            (Some(limit), Some(window_seconds)) => self.repository.deployment_usage_window(self.deployment_id, window_seconds).await.ok().map(|snapshot| {
-                let usage = deployment_budget_usage(&snapshot, 0);
-                (limit, (limit.max(0) as u128).saturating_sub(usage.used.saturating_add(usage.reserved)), usage.unknown)
-            }),
-            _ => None,
-        };
-        let detail = match remaining {
-            Some((limit, left, 0)) => format!("the request needs {reserved_tokens} tokens; the deployment token window has {left} of {limit} left"),
-            Some((limit, left, unknown)) => format!("the request needs {reserved_tokens} tokens; the deployment token window has at most {left} of {limit} left and {unknown} request(s) in it have unknown usage"),
-            None => format!("the request needs {reserved_tokens} tokens; the window remainder could not be estimated"),
-        };
-        Ok(Denied { code: "token_budget", detail })
     }
 
     async fn report(&self, request_key: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) -> Result<(), String> {

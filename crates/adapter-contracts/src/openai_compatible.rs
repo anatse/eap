@@ -320,6 +320,9 @@ pub trait ModelAdapter: Send + Sync {
     /// field the typed [`ModelRequest`] does not know reaches the provider too. The bearer token and the private CA of the adapter apply as
     /// they do to [`Self::stream_chat`]. A provider's refusal comes back as a response with its own status; only a transport failure is an error.
     async fn stream_raw(&self, body: Bytes, cancellation: CancellationToken) -> Result<RawModelResponse>;
+    /// Asks the provider which models it lists (`GET /models`) and returns its answer as it comes, with the provider's own status. The bearer
+    /// token and the private CA of the adapter apply as they do to [`Self::stream_raw`].
+    async fn list_models_raw(&self) -> Result<RawModelResponse>;
     fn cancel(&self, cancellation: &CancellationToken) {
         cancellation.cancel();
     }
@@ -543,6 +546,29 @@ impl ModelAdapter for OpenAiCompatibleModelAdapter {
                         break;
                     }
                     None => break,
+                }
+            }
+        });
+        Ok(RawModelResponse { status, content_type, body })
+    }
+
+    async fn list_models_raw(&self) -> Result<RawModelResponse> {
+        let mut builder = self.client.get(format!("{}/models", self.base_url));
+        if let Some(token) = &self.bearer_token {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = builder.send().await.map_err(|error| Error::Unavailable(format!("model request transport: {error}")))?;
+        let status = response.status().as_u16();
+        let content_type = response.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok()).map(str::to_owned);
+        let mut upstream = response.bytes_stream();
+        let body: RawModelBody = Box::pin(stream! {
+            while let Some(next) = upstream.next().await {
+                match next {
+                    Ok(bytes) => yield Ok(bytes),
+                    Err(error) => {
+                        yield Err(Error::Unavailable(format!("model stream transport: {error}")));
+                        break;
+                    }
                 }
             }
         });

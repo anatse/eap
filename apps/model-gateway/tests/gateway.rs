@@ -18,6 +18,7 @@ const FIRST_EVENT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"first\"
 const LAST_EVENT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"last\"}}]}\n\ndata: [DONE]\n\n";
 /// The end of a stream that reports what the answer took, as a provider does when asked with `stream_options.include_usage`.
 const USAGE_TAIL: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"more\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n";
+const SERVICE_TOKEN: &str = "control-plane-service-token-4711";
 const PLATFORM_KEY: &str = "sk-platform-key-4711";
 /// The request every test sends: `field_the_gateway_does_not_know` is a field the typed `ModelRequest` has no place for.
 const REQUEST_BODY: &str = r#"{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}],"field_the_gateway_does_not_know":7}"#;
@@ -76,6 +77,12 @@ async fn provider_scripted(hold: bool, status: u16, tail: &'static str, cut: boo
                     }
                 }
                 counted.fetch_add(1, Ordering::SeqCst);
+                if request.starts_with(b"GET /models") {
+                    let list = r#"{"data":[{"id":"test-model"}]}"#;
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list}", list.len());
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    return;
+                }
                 if status != 200 {
                     let response = format!("HTTP/1.1 {status} Refused\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{REFUSAL_BODY}", REFUSAL_BODY.len());
                     let _ = socket.write_all(response.as_bytes()).await;
@@ -119,6 +126,11 @@ async fn stand() -> Stand {
 
 /// A stand whose gateway admits with `ledger` instead of the real one, when given.
 async fn stand_with_ledger(ledger: Option<Arc<dyn model_core::ModelLedger>>) -> Stand {
+    stand_with(ledger, Some(SERVICE_TOKEN.to_owned())).await
+}
+
+/// A stand whose gateway has `service_token` as the secret of the control plane (none: it takes no diagnostics).
+async fn stand_with(ledger: Option<Arc<dyn model_core::ModelLedger>>, service_token: Option<String>) -> Stand {
     let pool = test_support::ephemeral_db_pool().await;
     let store: Arc<dyn SecretStore> = Arc::new(secrets::KmsEnvelopeSecretStore::new(
         pool.clone(),
@@ -126,7 +138,7 @@ async fn stand_with_ledger(ledger: Option<Arc<dyn model_core::ModelLedger>>) -> 
         Arc::new(secrets::NoopAuditSink),
     ));
     let catalog: Arc<dyn ModelCatalogRepository> = Arc::new(PostgresModelCatalogRepository::new(pool.clone()));
-    let state = Arc::new(GatewayState { pool: pool.clone(), catalog: catalog.clone(), secrets: store.clone(), ledger: ledger.unwrap_or_else(|| Arc::new(model_core::PostgresModelLedger::new(pool.clone()))) });
+    let state = Arc::new(GatewayState { pool: pool.clone(), catalog: catalog.clone(), secrets: store.clone(), ledger: ledger.unwrap_or_else(|| Arc::new(model_core::PostgresModelLedger::new(pool.clone()))), service_token });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gateway = format!("http://{}", listener.local_addr().unwrap());
     let app = router(state);
@@ -722,4 +734,184 @@ async fn the_usage_is_written_when_the_client_leaves_before_the_provider_ends() 
     provider.finish.notify_one();
 
     assert_eq!(settled(&stand, deployment.id, "gone-1").await, ("known".to_owned(), Some(40), Some(7), "success".to_owned(), 0, false));
+}
+
+fn diagnostic_url(stand: &Stand, deployment: Uuid, operation: Uuid, origin: &str, tail: &str) -> String {
+    format!("{}/v1/deployments/{deployment}/diagnostics/{operation}/{origin}/{tail}", stand.gateway)
+}
+
+/// A diagnostic chat request of the control plane for `operation`, with `token` as its secret (none: no authorization).
+async fn diagnostic_call(stand: &Stand, deployment: Uuid, operation: Uuid, origin: &str, token: Option<&str>, body: &'static str) -> reqwest::Response {
+    let mut request = reqwest::Client::new().post(diagnostic_url(stand, deployment, operation, origin, "chat/completions")).header("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    tokio::time::timeout(Duration::from_secs(10), request.body(body).send()).await.expect("the gateway answers").unwrap()
+}
+
+/// What the diagnostic ledger holds for a deployment: (origin, state, reserved tokens, input, output).
+async fn diagnostic_rows(stand: &Stand, deployment: Uuid) -> Vec<(String, String, i64, Option<i64>, Option<i64>)> {
+    sqlx::query_as("SELECT origin, request_state, reserved_tokens, input_tokens, output_tokens FROM deployment_diagnostic_usage_event WHERE deployment_catalog_entity_id = $1 ORDER BY created_at")
+        .bind(deployment).fetch_all(&stand.pool).await.unwrap()
+}
+
+async fn diagnostic_settled(stand: &Stand, deployment: Uuid) -> (String, String, i64, Option<i64>, Option<i64>) {
+    for _ in 0..100 {
+        let rows = diagnostic_rows(stand, deployment).await;
+        if let Some(row) = rows.into_iter().next().filter(|row| row.1 != "reserved") {
+            return row;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the diagnostic request was never settled in the ledger");
+}
+
+/// REQ-MGW-009: a verification request of the control plane goes through the gateway with the platform's key, its reservation lives in the
+/// diagnostic ledger of the deployment, and the usage in the stream replaces it. The managed ledger is not touched.
+#[tokio::test]
+async fn a_diagnostic_request_leaves_its_usage_in_the_diagnostic_ledger_and_is_sent_with_the_platforms_key() {
+    let stand = stand().await;
+    let provider = provider_scripted(false, 200, USAGE_TAIL, false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+
+    let response = diagnostic_call(&stand, deployment.id, Uuid::new_v4(), "model_verification", Some(SERVICE_TOKEN), REQUEST_BODY).await;
+    assert_eq!(response.status(), 200);
+    read_to_end(response).await.unwrap();
+    assert_eq!(diagnostic_settled(&stand, deployment.id).await, ("model_verification".to_owned(), "known".to_owned(), reservation(), Some(40), Some(7)), "the diagnostic ledger keeps the reserve on the row; the state says the usage is known");
+    assert_eq!(provider.authorizations.lock().unwrap().as_slice(), [Some(format!("bearer {}", PLATFORM_KEY.to_lowercase()))], "the provider got the platform's key, not the control plane's secret");
+    assert!(ledger_rows(&stand, deployment.id).await.is_empty(), "a diagnostic is not a managed request");
+}
+
+/// REQ-MGW-009: only the control plane may ask. No secret, a wrong one, one that is only a prefix of the right one or goes on past it, and a gateway that has
+/// no secret configured are refused alike, and nothing is sent.
+#[tokio::test]
+async fn a_diagnostic_request_without_the_control_planes_secret_is_refused_and_never_reaches_the_provider() {
+    let stand = stand().await;
+    let open = stand_with(None, None).await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = deployment(&stand, org, &provider.url, Key::Platform(PLATFORM_KEY)).await;
+    let operation = Uuid::new_v4();
+
+    let mut answers = Vec::new();
+    for token in [None, Some("not-the-secret"), Some(&SERVICE_TOKEN[..SERVICE_TOKEN.len() - 1]), Some(&format!("{SERVICE_TOKEN}x")), Some("")] {
+        let response = diagnostic_call(&stand, deployment.id, operation, "model_verification", token, REQUEST_BODY).await;
+        answers.push((response.status().as_u16(), response.text().await.unwrap()));
+    }
+    let unconfigured = diagnostic_call(&open, deployment.id, operation, "model_verification", Some(SERVICE_TOKEN), REQUEST_BODY).await;
+    answers.push((unconfigured.status().as_u16(), unconfigured.text().await.unwrap()));
+    assert!(answers.iter().all(|answer| *answer == answers[0]), "one refusal for every problem with the secret: {answers:?}");
+    assert_eq!(answers[0].0, 401);
+    let listing = reqwest::Client::new().get(diagnostic_url(&stand, deployment.id, operation, "model_verification", "models")).header("authorization", "Bearer not-the-secret").send().await.unwrap();
+    assert_eq!(listing.status(), 401);
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 0, "no request reached the provider");
+}
+
+/// REQ-MGW-009: a run's grant is not the control plane's secret: it opens the run's calls, not the diagnostics.
+#[tokio::test]
+async fn a_runs_grant_does_not_open_the_diagnostics() {
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = deployment(&stand, org, &provider.url, Key::Platform(PLATFORM_KEY)).await;
+    let run = run(&stand, &deployment).await;
+
+    let response = diagnostic_call(&stand, deployment.id, Uuid::new_v4(), "model_verification", Some(&run.token), REQUEST_BODY).await;
+    assert_eq!(response.status(), 401);
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 0);
+}
+
+/// REQ-MGW-009: a diagnostic passes the quota the managed requests share. A request that cannot fit the whole limit is not sent, one that the
+/// window cannot take now is not sent, and a window held by a managed request refuses the diagnostic.
+#[tokio::test]
+async fn a_diagnostic_request_is_admitted_against_the_quota_of_the_deployment() {
+    let stand = stand().await;
+    let provider = provider(true).await;
+    let org = org(&stand.pool).await;
+
+    let tiny = quota_deployment(&stand, org, &provider.url, MAX_OUTPUT, serde_json::json!({})).await;
+    let too_large = diagnostic_call(&stand, tiny.id, Uuid::new_v4(), "model_verification", Some(SERVICE_TOKEN), REQUEST_BODY).await;
+    assert_eq!(too_large.status(), 422);
+    let body: serde_json::Value = too_large.json().await.unwrap();
+    assert_eq!(body["code"], "request_too_large");
+    assert!(body["message"].as_str().unwrap().contains("waiting for a new window does not help"));
+
+    let shared = quota_deployment(&stand, org, &provider.url, reservation() * 3 / 2, serde_json::json!({})).await;
+    let run = run(&stand, &shared).await;
+    let managed = call_with(&stand, shared.id, &run.token, Some(("held", "explore")), REQUEST_BODY).await;
+    assert_eq!(managed.status(), 200, "the managed request holds its reservation while the provider's stream is open");
+    let busy = diagnostic_call(&stand, shared.id, Uuid::new_v4(), "propose_verification", Some(SERVICE_TOKEN), REQUEST_BODY).await;
+    assert_eq!(busy.status(), 429);
+    let body: serde_json::Value = busy.json().await.unwrap();
+    assert_eq!(body["code"], "token_budget");
+    assert!(body["message"].as_str().unwrap().contains("left"), "the refusal says what is left: {body}");
+
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 1, "only the managed request reached the provider");
+    assert!(diagnostic_rows(&stand, tiny.id).await.is_empty() && diagnostic_rows(&stand, shared.id).await.is_empty(), "a refusal reserves nothing");
+    provider.finish.notify_one();
+    let _ = managed.bytes().await;
+}
+
+/// A diagnostic whose answer carries no usage is unknown in the diagnostic ledger, as for the managed requests.
+#[tokio::test]
+async fn a_diagnostic_answer_without_usage_is_unknown() {
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+
+    let response = diagnostic_call(&stand, deployment.id, Uuid::new_v4(), "coding_verification", Some(SERVICE_TOKEN), REQUEST_BODY).await;
+    read_to_end(response).await.unwrap();
+    let row = diagnostic_settled(&stand, deployment.id).await;
+    assert_eq!((row.0.as_str(), row.1.as_str(), row.3, row.4), ("coding_verification", "unknown", None, None));
+}
+
+/// The origin is one of the verifications' own; a body that is not JSON and an unknown deployment are refused before anything is reserved.
+#[tokio::test]
+async fn a_diagnostic_request_that_cannot_be_placed_is_refused_before_a_reservation() {
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+
+    let origin = diagnostic_call(&stand, deployment.id, Uuid::new_v4(), "something_else", Some(SERVICE_TOKEN), REQUEST_BODY).await;
+    assert_eq!(origin.status(), 400);
+    let not_json = diagnostic_call(&stand, deployment.id, Uuid::new_v4(), "model_verification", Some(SERVICE_TOKEN), "this is not json").await;
+    assert_eq!(not_json.status(), 400);
+    let missing = diagnostic_call(&stand, Uuid::new_v4(), Uuid::new_v4(), "model_verification", Some(SERVICE_TOKEN), REQUEST_BODY).await;
+    assert_eq!(missing.status(), 404);
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 0);
+    assert!(diagnostic_rows(&stand, deployment.id).await.is_empty());
+}
+
+/// REQ-MGW-009: the verification asks which models the provider lists. The gateway asks with the platform's key and passes the answer on;
+/// it costs no tokens, so it leaves nothing in either ledger.
+#[tokio::test]
+async fn the_list_of_models_comes_through_the_gateway_with_the_platforms_key() {
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+
+    let response = reqwest::Client::new().get(diagnostic_url(&stand, deployment.id, Uuid::new_v4(), "model_verification", "models"))
+        .header("authorization", format!("Bearer {SERVICE_TOKEN}")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), r#"{"data":[{"id":"test-model"}]}"#);
+    assert_eq!(provider.authorizations.lock().unwrap().as_slice(), [Some(format!("bearer {}", PLATFORM_KEY.to_lowercase()))]);
+    assert!(diagnostic_rows(&stand, deployment.id).await.is_empty() && ledger_rows(&stand, deployment.id).await.is_empty());
+}
+
+/// A provider whose key is held outside the platform is probed without a key, as the control plane always did; a run's call to it is refused.
+#[tokio::test]
+async fn a_diagnostic_to_a_key_held_outside_the_platform_is_sent_without_a_key() {
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let outside = deployment(&stand, org, &provider.url, Key::Kubernetes).await;
+
+    let response = diagnostic_call(&stand, outside.id, Uuid::new_v4(), "model_verification", Some(SERVICE_TOKEN), REQUEST_BODY).await;
+    assert_eq!(response.status(), 200);
+    read_to_end(response).await.unwrap();
+    assert_eq!(provider.authorizations.lock().unwrap().as_slice(), [None], "no key was sent");
 }
