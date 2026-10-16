@@ -119,6 +119,20 @@ impl Journal {
         self.tx.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn capture_for_test() -> (Self, Arc<std::sync::Mutex<Vec<JournalEntry>>>) {
+        let entries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, mut rx) = unbounded_channel::<Job>();
+        let captured = entries.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                captured.lock().expect("journal test capture lock").push(job.entry);
+            }
+        });
+        let shared = Arc::new(Shared::default());
+        (Self { tx: Some(tx), handle: Some(handle), next_seq: AtomicI32::new(0), round: AtomicI32::new(0), shared, base: None }, entries)
+    }
+
     /// The next model round: the request that starts it and the tool calls it asks for carry the same number.
     pub(super) fn begin_round(&self) -> i32 {
         self.round.fetch_add(1, Ordering::SeqCst) + 1
