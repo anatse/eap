@@ -26,6 +26,7 @@ mod explore_search_tests;
 mod images_journal_tests;
 mod mcp_tools_tests;
 mod model_admission_tests;
+mod model_quota_workers_tests;
 mod models_deployments_tests;
 mod product_process_tests;
 mod proposals_tests;
