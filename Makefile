@@ -60,11 +60,15 @@ fmt-check:
 # at the repo root so a CI job can show the real diagnostics on the PR
 # itself (see `demo/jenkins/Jenkinsfile.example`), not just its own
 # console log.
-lint: lint-deps lint-spi
+lint: lint-deps lint-spi lint-truncated
 	$(CARGO) run --release -p xtask -- clippy-report
 
 lint-deps:
 	$(CARGO) run --release -p xtask -- lint-deps
+
+.PHONY: lint-truncated
+lint-truncated:
+	$(CARGO) run --release -p xtask -- lint-truncated
 
 lint-spi:
 	$(CARGO) run --release -p xtask -- lint-spi
