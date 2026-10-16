@@ -124,6 +124,13 @@ Coding/explore/propose/advisor MUST учитывать final prompt, tools schem
 - **THEN** следующий платный POST останавливается с долговечной причиной, spent/remaining budget и допустимым next action
 - **AND** retry не обнуляет cumulative chain accounting, а provider wait, допустимый reconcile и восстановление source не объявляются автоматически бесполезным повтором
 
+#### Scenario: Общий active-time deadline учитывает всю retry-цепочку
+- **WHEN** сумма `finished_at - started_at` всех Run цепочки достигает закреплённого `deadline_seconds`
+- **THEN** worker останавливается до следующего model POST с долговечной диагностикой накопленного и оставшегося active time
+- **AND** ожидание provider между Run не входит в сумму, а неизвестные timestamps останавливают retry с диагностикой
+<!-- acceptance: required -->
+<!-- verify: context=ci/managed-retry-active-time; command=cargo test --locked -p server managed_retry_tests::active_time_ -- -->
+
 #### Scenario: Proposal требует дочитать один источник
 - **WHEN** proposal validation возвращает source_not_seen или локальную ошибку для текущего candidate
 - **THEN** ответ локализует проблему и missing source по immutable path/SHA/range, когда он известен; worker читает необходимое и отправляет bounded patch/section update с expected candidate hash
