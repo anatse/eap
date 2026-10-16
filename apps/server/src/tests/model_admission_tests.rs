@@ -588,105 +588,6 @@ use super::*;
         assert!(!serde_json::to_string(&audited).unwrap().contains(password), "the audit trail must not hold a password");
     }
 
-    /// model-deployment-token-budget task 2.4, decision 1: while a deployment's quota is on, the model
-    /// key goes only to a run that holds a live admitted reservation on it -- a worker built before
-    /// admission never calls the admit route, so it never has one, and this is what stops it calling
-    /// the provider. A deployment with no quota configured is unaffected (back-compat).
-    #[tokio::test]
-    async fn a_model_key_is_issued_only_to_a_run_with_a_live_admitted_reservation() {
-        let repo_root = tempfile::tempdir().unwrap();
-        let mut state = test_state_real_db(repo_root.path()).await;
-        let pool = state.db_pool.clone();
-        let blob_root = tempfile::tempdir().unwrap();
-        state.blob_store = Arc::new(storage::OpenDalBlobStore::new(&storage::BlobStoreConfig::Fs { root: blob_root.path().to_string_lossy().to_string() }).unwrap());
-        let controller = authenticated_as(&pool, "admission-key-admin").await;
-        let org_id = common::OrgId::generate();
-        state.organizations.create_organization(
-            org_id, None, "Admission Key Org",
-            common::OrgSlug::new(format!("admission_key_{}", Uuid::new_v4().simple())).unwrap(),
-        ).await.unwrap();
-        bind_and_invalidate(&state, org_id, "admission-key-admin", metadata::Role::Maintainer, metadata::Effect::Allow).await;
-        let repo_id = create_repo_in_org(&state, org_id, &format!("admission-key-{}", Uuid::new_v4().simple())).await;
-        let image = seed_image(&state.model_catalog, org_id.as_uuid()).await;
-        let app = build_app(state.clone());
-        let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
-        let key = "sk-admission-bound-secret-7788";
-        let (status, _) = put_json_as(&app, Some(&controller), &format!("/orgs/{}/model-catalog-secrets/key-{s}", org_id.as_uuid()), serde_json::json!({"value": key})).await;
-        assert_eq!(status, StatusCode::OK);
-        // Created directly on the catalog repository, like the retry_at test above: the REST route's own
-        // risk-acceptance gate refuses a quota on a deployment model verification has not confirmed, which
-        // this test has no reason to drive through. 2.4's admission-bound key check runs regardless of how
-        // the deployment got its quota.
-        let profile = format!("admission-key-profile-{s}");
-        let runtime = format!("admission-key-runtime-{s}");
-        state.model_catalog.create(
-            org_id.as_uuid(), metadata::CatalogKind::Profile, &profile,
-            &serde_json::json!({"display_name": "Admission key test", "purpose": "test admission-bound key issuance", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60}),
-            "test-admin",
-        ).await.unwrap();
-        state.model_catalog.create(
-            org_id.as_uuid(), metadata::CatalogKind::Provider, &format!("provider-{s}"),
-            &serde_json::json!({"display_name": "p", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1", "secret_ref": {"store": "platform", "name": format!("key-{s}"), "version": 1}, "external": false, "enabled": true}),
-            "test-admin",
-        ).await.unwrap();
-        let deployment = state.model_catalog.create(
-            org_id.as_uuid(), metadata::CatalogKind::Deployment, &format!("dep-{s}"),
-            &serde_json::json!({
-                "provider": format!("provider-{s}"), "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [],
-                "max_concurrency": 1, "enabled": true,
-                "token_limit": 1000, "token_window_seconds": 3600, "max_output_tokens": 500
-            }),
-            "test-admin",
-        ).await.unwrap();
-        state.model_catalog.create(
-            org_id.as_uuid(), metadata::CatalogKind::Runtime, &runtime,
-            &serde_json::json!({"profile_id": profile, "profile_version": 1, "role": "coding", "deployment": format!("dep-{s}"), "priority": 1, "max_concurrency": 1, "enabled": true}),
-            "test-admin",
-        ).await.unwrap();
-        let deployment_entity = deployment.id.to_string();
-        bind_and_invalidate(&state, org_id, "admission-key-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
-        let agent_scope = auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: Some(vec!["get_working_agreement".to_owned()]), agent_run_id: None };
-        let agent_token = auth::pat::create_agent_scoped(&pool, "admission-key-agent", "admission key test agent", None, agent_scope).await.unwrap();
-        let agent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
-        let (status, created) = post_json_as(&app, Some(&agent), &format!("/repos/{}/agent-runs", repo_id.as_uuid()), serde_json::json!({
-            "harness": "managed", "provider": "openai-compatible", "model_id": "m",
-            "profile_id": profile, "profile_version": 1,
-            "deployment_id": deployment_entity, "deployment_version": 1,
-            "model_secret_store": "platform", "model_secret_name": format!("key-{s}"), "model_secret_version": 1
-        })).await;
-        assert_eq!(status, StatusCode::CREATED, "{created}");
-        let run_id = created["id"].as_str().expect("created Agent Run response has its id").to_owned();
-        let run_agent = run_grant_as(&pool, "admission-key-agent", Uuid::parse_str(&run_id).unwrap()).await;
-
-        let issue = |auth: String, repo: RepoId, run: String, dep: String| {
-            let app = app.clone();
-            async move {
-                let request = Request::builder().method("POST").uri(format!("/repos/{}/agent-runs/{run}/model-credential", repo.as_uuid())).header("authorization", auth).header("content-type", "application/json").body(Body::from(serde_json::json!({"deployment_id": dep, "deployment_version": 1}).to_string())).unwrap();
-                let response = app.oneshot(request).await.unwrap();
-                let status = response.status();
-                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())))
-            }
-        };
-
-        // Before 2.4's check ever reserves anything for this run, the key must not be issued.
-        let (status, refused) = issue(controller.clone(), repo_id, run_id.clone(), deployment_entity.clone()).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "no key before the run has a live admitted reservation: {refused}");
-        assert!(!refused.to_string().contains(key));
-
-        // The real admission route -- the same one 2.1/2.2 put in front of every managed model call.
-        let (status, admitted) = post_json_as(&app, Some(&run_agent), &format!("/repos/{}/agent-runs/{run_id}/model-requests/admit", repo_id.as_uuid()), serde_json::json!({
-            "deployment_catalog_entity_id": deployment_entity, "request_key": "admission-key-request-1", "origin": "coding-edit", "estimated_input_tokens": 100,
-        })).await;
-        assert_eq!(status, StatusCode::CREATED, "{admitted}");
-        assert_eq!(admitted["send_to_model"], true);
-
-        // Now the run holds a live reservation on this deployment: the key is issued.
-        let (status, issued) = issue(controller.clone(), repo_id, run_id.clone(), deployment_entity.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{issued}");
-        assert_eq!(issued["value"], key);
-    }
-
     /// model-deployment-token-budget task 1.4 (REQ-AOBS-004): the live
     /// deployment budget is organization-readable, combines repositories,
     /// and never presents an unknown report as free capacity.
@@ -799,8 +700,12 @@ use super::*;
         let _ = provider;
     }
 
+    /// REQ-MGW-001: the platform issues no provider key. The route that used to hand the plaintext of a deployment's key to the controller for
+    /// one live run is gone: for the controller, an organization administrator, a developer, the run's own agent and nobody at all, for the
+    /// run's key and for the advisor's, the answer is that there is no such route and the key is in no answer. The key does exist in the
+    /// SecretStore (the gateway reads it there), and nothing else the run or an administrator can read returns it.
     #[tokio::test]
-    async fn a_deployments_key_is_issued_only_to_a_live_run_in_its_organization_and_every_issue_is_audited() {
+    async fn the_platform_issues_no_provider_key_to_anyone_for_any_run() {
         let repo_root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -836,7 +741,6 @@ use super::*;
         let deployment = |provider: &str| serde_json::json!({"provider": provider, "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": true});
         let profile = format!("credential-profile-{s}");
         let runtime = format!("credential-runtime-{s}");
-        let mut profile_entity: Option<String> = None;
         let mut deployment_entity: Option<String> = None;
         for (kind, slug, body) in [
             ("profile", profile.clone(), serde_json::json!({"display_name": "Credential test", "purpose": "test scoped model credential issuance", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})),
@@ -848,9 +752,6 @@ use super::*;
         ] {
             let (status, created) = post_json_as(&app, Some(&controller), &uri, serde_json::json!({"kind": kind, "slug": slug, "body": body, "accept_unverified": true})).await;
             assert_eq!(status, StatusCode::CREATED, "{kind} {slug}: {created}");
-            if kind == "profile" {
-                profile_entity = created["id"].as_str().map(str::to_owned);
-            }
             if kind == "deployment" && slug == format!("dep-held-{s}") {
                 deployment_entity = created["id"].as_str().map(str::to_owned);
             }
@@ -868,115 +769,50 @@ use super::*;
         assert_eq!(status, StatusCode::CREATED, "managed run creation accepts the canonical catalog UUID: {created}");
         assert_eq!(created["deployment_catalog_entity_id"], deployment_entity);
         let run_id = created["id"].as_str().expect("created Agent Run response has its id").to_owned();
-        let (status, legacy_run) = post_json_as(&app, Some(&agent), &format!("/repos/{}/agent-runs", repos[0].as_uuid()), serde_json::json!({
-            "harness": "managed", "provider": "openai-compatible", "model_id": "m",
-            "profile_id": profile, "profile_version": 1,
-            "deployment_id": format!("dep-held-{s}"), "deployment_version": 1,
-            "model_secret_store": "platform", "model_secret_name": format!("key-{s}"), "model_secret_version": 1
-        })).await;
-        assert_eq!(status, StatusCode::CREATED, "legacy deployment slug remains accepted: {legacy_run}");
-        assert_eq!(legacy_run["deployment_catalog_entity_id"], deployment_entity);
-        // A deployment edit advances its version without changing identity. The
-        // earlier run remains bound to version 1 and can still get that version's key.
-        let (_, deployment_before_edit) = get_json_as(&app, Some(&controller), &format!("/model-catalog/{deployment_entity}")).await;
-        let mut edited_deployment = deployment_before_edit["body"].clone();
-        edited_deployment["model_id"] = serde_json::json!("m-v2");
-        let (status, edited_deployment) = put_json_as(&app, Some(&controller), &format!("/model-catalog/{deployment_entity}"), serde_json::json!({"expected_version": 1, "body": edited_deployment, "accept_unverified": true})).await;
-        assert_eq!((status, edited_deployment["id"].as_str(), edited_deployment["version"].as_i64()), (StatusCode::OK, Some(deployment_entity.as_str()), Some(2)), "deployment versions retain their catalog identity");
+        let (_, deployment_before) = get_json_as(&app, Some(&controller), &format!("/model-catalog/{deployment_entity}")).await;
+        assert_eq!(deployment_before["id"], deployment_entity, "the deployment exists and is readable by an administrator");
 
-        let issue = |auth: String, repo: RepoId, run: String, dep: String| {
-            let (app, pool) = (app.clone(), pool.clone());
-            async move {
-                // the key is asked for the version the run is bound to (a run made after a deployment edit holds 2)
-                let (version,): (i32,) = sqlx::query_as("SELECT deployment_version FROM agent_run WHERE id = $1").bind(Uuid::parse_str(&run).unwrap()).fetch_one(&pool).await.unwrap();
-                let request = Request::builder().method("POST").uri(format!("/repos/{}/agent-runs/{run}/model-credential", repo.as_uuid())).header("authorization", auth).header("content-type", "application/json").body(Body::from(serde_json::json!({"deployment_id": dep, "deployment_version": version}).to_string())).unwrap();
-                let response = app.oneshot(request).await.unwrap();
-                let status = response.status();
-                let cache = response.headers().get("cache-control").map(|v| v.to_str().unwrap().to_owned());
-                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                (status, cache, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())))
+        let path = format!("/repos/{}/agent-runs/{run_id}/model-credential", repos[0].as_uuid());
+        for (who, auth) in [("the controller", Some(controller.as_str())), ("a developer", Some(developer.as_str())), ("the run's agent", Some(agent.as_str())), ("nobody", None)] {
+            for role in [None, Some("advisor")] {
+                let mut body = serde_json::json!({"deployment_id": format!("dep-held-{s}"), "deployment_version": 1});
+                if let Some(role) = role { body["role"] = serde_json::json!(role); }
+                let (status, answer) = post_json_as(&app, auth, &path, body).await;
+                // Without credentials the answer is the one every route gives (401); with them there is no such route.
+                let expected = if auth.is_some() { [StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED] } else { [StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED] };
+                assert!(expected.contains(&status), "{who} asking for the {role:?} key: {status} {answer}");
+                assert!(!answer.to_string().contains(key), "{who}: the refusal carries no key");
             }
-        };
-
-        // The controller (an administrator) gets it for the live run; not cacheable.
-        let (status, cache, issued) = issue(controller.clone(), repos[0], run_id.clone(), format!("dep-held-{s}")).await;
-        assert_eq!(status, StatusCode::OK, "{issued}");
-        assert_eq!(issued["value"], key);
-        assert_eq!(cache.as_deref(), Some("no-store"));
-        let (status, _, issued_again) = issue(controller.clone(), repos[0], run_id.clone(), format!("dep-held-{s}")).await;
-        assert_eq!(status, StatusCode::OK, "a repeated run-bound issue is allowed while the run and binding remain live: {issued_again}");
-        assert_eq!(issued_again["value"], key);
-
-        // Everyone and everything else is refused, and no plaintext is in the refusal.
-        let refusals = [
-            ("a developer", issue(developer.clone(), repos[0], run_id.clone(), format!("dep-held-{s}")).await, StatusCode::FORBIDDEN),
-            ("a repository of another organization", issue(controller.clone(), repos[2], run_id.clone(), format!("dep-held-{s}")).await, StatusCode::NOT_FOUND),
-            ("a run of a different repository", issue(controller.clone(), repos[1], run_id.clone(), format!("dep-held-{s}")).await, StatusCode::NOT_FOUND),
-            ("a different deployment not bound to this run", issue(controller.clone(), repos[0], run_id.clone(), format!("dep-outside-{s}")).await, StatusCode::FORBIDDEN),
-            ("an unknown deployment", issue(controller.clone(), repos[0], run_id.clone(), "no-such".into()).await, StatusCode::FORBIDDEN),
-        ];
-        for (label, (status, _, body), want) in &refusals {
-            assert_eq!(status, want, "{label}: {body}");
-            assert!(!body.to_string().contains(key), "{label}: a refusal must not carry the key");
         }
 
-        // Live stand 2026-09-25: a profile edited after its runtime was written (a new image, more memory)
-        // is still that runtime's profile. The runtime names the profile by slug; the version it was written
-        // with must not make every later run "not an enabled runtime of this profile" (403). A second profile
-        // and runtime keep this apart from what the rest of the test does to the first.
-        let (_, first) = get_json_as(&app, Some(&controller), &format!("/model-catalog/{}", profile_entity.clone().expect("the profile was created"))).await;
-        let second_profile = format!("edited-profile-{s}");
-        let (status, second) = post_json_as(&app, Some(&controller), &uri, serde_json::json!({"kind": "profile", "slug": second_profile, "body": first["body"], "accept_unverified": true})).await;
-        assert_eq!(status, StatusCode::CREATED, "{second}");
-        let (status, made) = post_json_as(&app, Some(&controller), &uri, serde_json::json!({"kind": "runtime", "slug": format!("edited-runtime-{s}"), "body": {"profile_id": second_profile, "profile_version": 1, "role": "coding", "deployment": format!("dep-held-{s}"), "priority": 1, "max_concurrency": 1, "enabled": true}, "accept_unverified": true})).await;
-        assert_eq!(status, StatusCode::CREATED, "{made}");
-        let mut edited_body = first["body"].clone();
-        edited_body["memory_limit"] = serde_json::json!("2Gi");
-        let (status, edited) = put_json_as(&app, Some(&controller), &format!("/model-catalog/{}", second["id"].as_str().unwrap()), serde_json::json!({"expected_version": 1, "body": edited_body})).await;
-        assert_eq!((status, edited["version"].as_i64()), (StatusCode::OK, Some(2)), "{edited}");
-        let (status, after_edit) = post_json_as(&app, Some(&agent), &format!("/repos/{}/agent-runs", repos[0].as_uuid()), serde_json::json!({
-            "harness": "managed", "provider": "openai-compatible", "model_id": "m",
-            "profile_id": second_profile, "profile_version": 2,
-            "deployment_id": format!("dep-held-{s}"), "deployment_version": 2,
-            "model_secret_store": "platform", "model_secret_name": format!("key-{s}"), "model_secret_version": 1
-        })).await;
-        assert_eq!(status, StatusCode::CREATED, "a run of the edited profile version must be created: {after_edit}");
-        // Live stand 2026-09-30: and it must get its key. The runtime still names profile version 1;
-        // the feed already follows the profile by slug, the key issue must not refuse the same run
-        // as "the run's profile/deployment runtime was revoked" (409).
-        let edited_run = after_edit["id"].as_str().expect("the run of the edited profile has its id").to_owned();
-        let (status, _, issued) = issue(controller.clone(), repos[0], edited_run, format!("dep-held-{s}")).await;
-        assert_eq!(status, StatusCode::OK, "a run of the edited profile version must get its key: {issued}");
-        assert_eq!(issued["value"], key);
+        // Nothing else an administrator can read returns the value of the key either.
+        let reads = [
+            format!("/orgs/{}/model-catalog-secrets", org.as_uuid()),
+            format!("/orgs/{}/model-catalog", org.as_uuid()),
+            format!("/model-catalog/{deployment_entity}"),
+            format!("/model-catalog/{deployment_entity}/gateway-key"),
+            format!("/repos/{}/agent-runs", repos[0].as_uuid()),
+            format!("/repos/{}/agent-runs/{run_id}", repos[0].as_uuid()),
+            format!("/repos/{}/deployment-secret-refs", repos[0].as_uuid()),
+        ];
+        for read in &reads {
+            let (status, answer) = get_json_as(&app, Some(&controller), read).await;
+            assert!(status.is_success(), "{read}: {status} {answer}");
+            assert!(!answer.to_string().contains(key), "{read} returned the provider key");
+        }
 
-        // Rotating the SecretStore name removes its previous version. A live
-        // run stays pinned to v1 and must not silently receive the new value.
-        let (status, _) = put_json_as(&app, Some(&controller), &format!("/orgs/{}/model-catalog-secrets/key-{s}", org.as_uuid()), serde_json::json!({"value": "sk-rotated-secret-value"})).await;
-        assert_eq!(status, StatusCode::OK);
-        let (status, _, body) = issue(controller.clone(), repos[0], run_id.clone(), format!("dep-held-{s}")).await;
-        assert_eq!(status, StatusCode::CONFLICT, "a run pinned to the removed v1 must not be rebound to v2: {body}");
-        assert!(!body.to_string().contains("sk-rotated-secret-value"));
-
-        // A run that has ended gets nothing.
-        sqlx::query("UPDATE agent_run SET status = 'completed' WHERE id = $1").bind(Uuid::parse_str(&run_id).unwrap()).execute(&pool).await.unwrap();
-        let (status, _, body) = issue(controller.clone(), repos[0], run_id.clone(), format!("dep-held-{s}")).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-
-        // Every resolution is audited, with the run and actor and never the value.
-        let rows: Vec<(serde_json::Value,)> = sqlx::query_as("SELECT payload FROM outbox WHERE topic = $1 AND repo_id = $2 ORDER BY created_at, id").bind(events::MODEL_CATALOG_CHANGED_TOPIC).bind(org.as_uuid()).fetch_all(&pool).await.unwrap();
-        let resolved: Vec<&serde_json::Value> = rows.iter().map(|(p,)| p).filter(|p| p["action"] == "secret_resolved").collect();
-        assert_eq!(resolved.len(), 3, "every successful resolution has its own audit record: {rows:?}");
-        assert_eq!((resolved[0]["run_id"].as_str(), resolved[0]["actor"].as_str()), (Some(run_id.as_str()), Some("ctl")));
-        assert!(!serde_json::to_string(&rows).unwrap().contains(key));
+        // No key was resolved for any client: there is no resolution on record.
+        let resolved: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE topic = $1 AND repo_id = $2 AND payload->>'action' IN ('secret_resolved', 'advisor_secret_resolved')")
+            .bind(events::MODEL_CATALOG_CHANGED_TOPIC).bind(org.as_uuid()).fetch_one(&pool).await.unwrap();
+        assert_eq!(resolved, 0);
     }
 
     /// agent-coding-iteration REQ-ACI-016: the advisor's consultations are counted in the database against
-    /// the limit of the run's profile, and its key is issued only for the deployment that profile names.
-    /// A profile with no advisor allows no consultation however high its number; concurrent takes of the
-    /// last consultation grant exactly one; a key for any other deployment, or to anyone but an
-    /// administrator, or for an ended run, is refused.
+    /// the limit of the run's profile. A profile with no advisor allows no consultation however high its
+    /// number; concurrent takes of the last consultation grant exactly one; an ended run consults no advisor.
+    /// (The advisor's key is no longer issued by the platform: see the test that asks for it.)
     #[tokio::test]
-    async fn an_advisor_consultation_is_counted_in_the_database_and_its_key_is_the_profiles_advisors_only() {
+    async fn an_advisor_consultation_is_counted_in_the_database_against_the_profiles_limit() {
         let repo_root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -985,10 +821,8 @@ use super::*;
         let org = common::OrgId::generate();
         state.organizations.create_organization(org, None, "Advisor Org", common::OrgSlug::new(format!("adv_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
         bind_and_invalidate(&state, org, "adv-ctl", metadata::Role::Maintainer, metadata::Effect::Allow).await;
-        bind_and_invalidate(&state, org, "adv-dev", metadata::Role::Developer, metadata::Effect::Allow).await;
         bind_and_invalidate(&state, org, "adv-run-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
         let controller = authenticated_as(&pool, "adv-ctl").await;
-        let developer = authenticated_as(&pool, "adv-dev").await;
         let repo = RepoId::generate();
         state.git_backend.create_repo(repo).await.unwrap();
         state.metadata.create_repository(repo, common::RepoPath::new(format!("adv-{}", Uuid::new_v4().simple())).unwrap(), Some(org.as_uuid()), "/tmp/unused").await.unwrap();
@@ -1105,49 +939,9 @@ use super::*;
         assert_eq!((&none["granted"], &none["limit"]), (&serde_json::json!(false), &serde_json::json!(0)), "{none}");
         assert_eq!(rows(plain).await, 0);
 
-        // The advisor's key: the controller gets the advisor's own, for the deployment the profile names.
-        let issue = |auth: String, run: String, dep: String, role: Option<&'static str>| {
-            let app = app.clone();
-            async move {
-                let mut body = serde_json::json!({"deployment_id": dep, "deployment_version": 1});
-                if let Some(role) = role { body["role"] = serde_json::json!(role); }
-                let request = Request::builder().method("POST").uri(format!("/repos/{}/agent-runs/{run}/model-credential", repo.as_uuid())).header("authorization", auth).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
-                let response = app.oneshot(request).await.unwrap();
-                let status = response.status();
-                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())))
-            }
-        };
-        let (status, issued) = issue(controller.clone(), run.clone(), advisor_dep.clone(), Some("advisor")).await;
-        assert_eq!(status, StatusCode::OK, "{issued}");
-        assert_eq!(issued["value"], advisor_key, "the advisor's own key, not the executor's");
-        let (status, issued_by_id) = issue(controller.clone(), run.clone(), advisor_entity.clone(), Some("advisor")).await;
-        assert_eq!((status, &issued_by_id["value"]), (StatusCode::OK, &serde_json::json!(advisor_key)), "the canonical catalog id names it too");
-        let (status, own) = issue(controller.clone(), run.clone(), executor_dep.clone(), None).await;
-        assert_eq!((status, &own["value"]), (StatusCode::OK, &serde_json::json!(own_key)), "the run's own key stays as it was");
-        let refusals = [
-            ("the executor's deployment asked for as the advisor", issue(controller.clone(), run.clone(), executor_dep.clone(), Some("advisor")).await, StatusCode::FORBIDDEN),
-            ("a deployment the profile does not name", issue(controller.clone(), run.clone(), other_dep.clone(), Some("advisor")).await, StatusCode::FORBIDDEN),
-            ("a developer", issue(developer.clone(), run.clone(), advisor_dep.clone(), Some("advisor")).await, StatusCode::FORBIDDEN),
-            ("an unknown role", issue(controller.clone(), run.clone(), advisor_dep.clone(), Some("root")).await, StatusCode::BAD_REQUEST),
-        ];
-        let plain_run = make_run(without_advisor.clone()).await;
-        let no_advisor = issue(controller.clone(), plain_run, advisor_dep.clone(), Some("advisor")).await;
-        for (label, (status, body), want) in refusals.iter().chain([&("a profile with no advisor", no_advisor, StatusCode::FORBIDDEN)]) {
-            assert_eq!(status, want, "{label}: {body}");
-            assert!(!body.to_string().contains(advisor_key) && !body.to_string().contains(own_key), "{label}: a refusal must not carry a key");
-        }
         sqlx::query("UPDATE agent_run SET status = 'completed' WHERE id = $1").bind(Uuid::parse_str(&run).unwrap()).execute(&pool).await.unwrap();
-        let (status, body) = issue(controller.clone(), run.clone(), advisor_dep.clone(), Some("advisor")).await;
-        assert_eq!(status, StatusCode::CONFLICT, "an ended run gets no advisor key: {body}");
         let (status, _) = take(run.clone(), "plan").await;
         assert_eq!(status, StatusCode::CONFLICT, "an ended run consults no advisor");
-
-        // Each issue is on record as the advisor's, with the run and never the value.
-        let rows: Vec<(serde_json::Value,)> = sqlx::query_as("SELECT payload FROM outbox WHERE topic = $1 AND repo_id = $2 ORDER BY created_at, id").bind(events::MODEL_CATALOG_CHANGED_TOPIC).bind(org.as_uuid()).fetch_all(&pool).await.unwrap();
-        let advisor_issues = rows.iter().filter(|(p,)| p["action"] == "advisor_secret_resolved").count();
-        assert_eq!(advisor_issues, 2, "{rows:?}");
-        assert!(!serde_json::to_string(&rows).unwrap().contains(advisor_key));
     }
 
     /// Not a test: serves a real server (ephemeral database, no Kafka) with one

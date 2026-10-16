@@ -26,7 +26,6 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/model-catalog/{id}/propose-admission", get(model_catalog::propose_admission))
         .route("/model-catalog/{id}/verify-coding", post(model_catalog::verify_coding))
         .route("/model-catalog/{id}/coding-admission", get(model_catalog::coding_admission))
-        .route("/repos/{id}/agent-runs/{run_id}/model-credential", post(model_catalog::model_credential))
         .route("/repos/{id}/agent-runs/{run_id}/registry-pull-credential", post(model_catalog::registry_pull_credential))
         .route("/model-catalog/{id}/verification", get(model_catalog::verification))
 }
