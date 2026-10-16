@@ -29,6 +29,7 @@ async fn main() -> anyhow::Result<()> {
         secrets: Arc::new(secrets::KmsEnvelopeSecretStore::new(pool.clone(), vault, Arc::new(secrets::NoopAuditSink))),
         ledger: Arc::new(model_core::PostgresModelLedger::new(pool.clone())),
         service_token: std::env::var("APP_GATEWAY_SERVICE_TOKEN").ok().filter(|token| !token.is_empty()),
+        shadow_reconcile_wait: std::time::Duration::from_secs(std::env::var("APP_GATEWAY_SHADOW_RECONCILE_SECONDS").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or(20)),
         pool,
     });
     let listener = tokio::net::TcpListener::bind(setting("APP_GATEWAY_BIND_ADDR", "0.0.0.0:8081")).await.context("bind the gateway address")?;
