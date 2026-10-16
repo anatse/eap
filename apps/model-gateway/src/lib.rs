@@ -50,10 +50,25 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub fn router(state: Arc<GatewayState>) -> Router {
     Router::new()
+        .route("/readyz", get(readyz))
+        .route("/healthz", get(healthz))
         .route("/v1/deployments/{id}/chat/completions", post(chat_completions))
         .route("/v1/deployments/{id}/diagnostics/{operation_id}/{origin}/chat/completions", post(diagnostic_chat_completions))
         .route("/v1/deployments/{id}/diagnostics/{operation_id}/{origin}/models", get(diagnostic_models))
         .with_state(state)
+}
+
+/// Readiness includes acquiring a connection and querying the platform database within one second.
+async fn readyz(State(state): State<Arc<GatewayState>>) -> StatusCode {
+    match tokio::time::timeout(std::time::Duration::from_secs(1), sqlx::query("SELECT 1").execute(&state.pool)).await {
+        Ok(Ok(_)) => StatusCode::OK,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+/// Liveness stays independent of platform dependencies.
+async fn healthz() -> StatusCode {
+    StatusCode::OK
 }
 
 /// The origins a diagnostic may name: what the control plane's verifications call themselves in the diagnostic ledger.

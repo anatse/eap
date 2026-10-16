@@ -902,6 +902,68 @@ async fn the_list_of_models_comes_through_the_gateway_with_the_platforms_key() {
     assert!(diagnostic_rows(&stand, deployment.id).await.is_empty() && ledger_rows(&stand, deployment.id).await.is_empty());
 }
 
+/// Start another actual router with its own state and pool over the same database.
+async fn replica(stand: &Stand, pool: PgPool) -> Stand {
+    let catalog: Arc<dyn ModelCatalogRepository> = Arc::new(PostgresModelCatalogRepository::new(pool.clone()));
+    let state = Arc::new(GatewayState {
+        pool: pool.clone(), catalog: catalog.clone(), secrets: stand.store.clone(),
+        ledger: Arc::new(model_core::PostgresModelLedger::new(pool.clone())), service_token: Some(SERVICE_TOKEN.to_owned()),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+    Stand { pool, store: stand.store.clone(), catalog, gateway }
+}
+
+/// REQ-MGW-010: unauthenticated probes on actual HTTP servers, with live and unreachable databases.
+#[tokio::test]
+async fn probes_distinguish_database_readiness_from_process_liveness() {
+    let live = stand().await;
+    // Keep the pool's own timeout longer than readiness: the endpoint must bound the entire check.
+    let unavailable = sqlx::postgres::PgPoolOptions::new().acquire_timeout(Duration::from_secs(30))
+        .connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+    let dead = replica(&live, unavailable).await;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+    for (stand, expected) in [(&live, 200), (&dead, 503)] {
+        for (path, status) in [("/readyz", expected), ("/healthz", 200)] {
+            let response = client.get(format!("{}{path}", stand.gateway)).send().await.unwrap();
+            assert_eq!(response.status(), status, "{path} with readiness {expected}");
+            assert!(response.bytes().await.unwrap().is_empty(), "probes disclose no internals");
+        }
+    }
+}
+
+/// REQ-MGW-010: one run alternates between independent routers; admission, reservations and settlement are durable.
+#[tokio::test]
+async fn two_replicas_share_admission_reservation_and_accounting_for_one_run() {
+    let first = stand().await;
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_with(first.pool.connect_options().as_ref().clone()).await.unwrap();
+    let second = replica(&first, pool).await;
+    assert_ne!(first.gateway, second.gateway);
+    let provider = provider_scripted(true, 200, USAGE_TAIL, false).await;
+    let org = org(&first.pool).await;
+    let deployment = quota_deployment(&first, org, &provider.url, reservation() * 3 / 2, serde_json::json!({})).await;
+    let run = run(&first, &deployment).await;
+    let response = call_with(&first, deployment.id, &run.token, Some(("replica-1", "explore")), REQUEST_BODY).await;
+    assert_eq!(response.status(), 200);
+    let duplicate = call_with(&second, deployment.id, &run.token, Some(("replica-1", "explore")), REQUEST_BODY).await;
+    assert_eq!(duplicate.status(), 409);
+    assert_eq!(duplicate.json::<serde_json::Value>().await.unwrap()["code"], "request_key_already_admitted");
+    let refused = call_with(&second, deployment.id, &run.token, Some(("replica-2", "explore")), REQUEST_BODY).await;
+    assert_eq!(refused.status(), 429);
+    assert!(refused.text().await.unwrap().contains("token_budget"));
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(ledger_rows(&second, deployment.id).await, [("replica-1".to_owned(), "reserved".to_owned(), reservation())]);
+    provider.finish.notify_one();
+    read_to_end(response).await.unwrap();
+    assert_eq!(settled(&second, deployment.id, "replica-1").await, ("known".to_owned(), Some(40), Some(7), "success".to_owned(), 0, false));
+    let response = call_with(&second, deployment.id, &run.token, Some(("replica-2", "explore")), REQUEST_BODY).await;
+    assert_eq!(response.status(), 200, "settlement on the first replica freed capacity for the second");
+    provider.finish.notify_one();
+    read_to_end(response).await.unwrap();
+    assert_eq!(settled(&first, deployment.id, "replica-2").await, ("known".to_owned(), Some(40), Some(7), "success".to_owned(), 0, false));
+}
+
 /// A provider whose key is held outside the platform is probed without a key, as the control plane always did; a run's call to it is refused.
 #[tokio::test]
 async fn a_diagnostic_to_a_key_held_outside_the_platform_is_sent_without_a_key() {
