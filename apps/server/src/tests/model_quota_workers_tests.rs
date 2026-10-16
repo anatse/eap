@@ -239,10 +239,10 @@ use tokio::sync::Notify;
         let barrier = Arc::new(tokio::sync::Barrier::new(100));
         let mut calls = Vec::new();
         for index in 0..100 {
-            let (runs, barrier) = (quota.state.agent_runs.clone(), barrier.clone());
+            let (runs, barrier) = (quota.state.model_ledger.clone(), barrier.clone());
             calls.push(tokio::spawn(async move {
                 barrier.wait().await;
-                runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+                runs.admit_deployment_usage_request(model_core::NewDeploymentTokenUsageAdmission {
                     deployment_catalog_entity_id: deployment, repo_id, agent_run_id: run_id, subject: "quota-race-agent".into(),
                     request_key: format!("race:{index}"), origin: "explore".into(), estimated_input_tokens: 40, max_output_tokens: Some(60),
                 }, Some(1000), Some(3600)).await

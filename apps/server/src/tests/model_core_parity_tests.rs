@@ -66,12 +66,12 @@ use model_gateway::admission::{admit_call, CallingRun};
         let subject = format!("parity-{label}-{tag}");
         let (run_id, repo_id, token) = seed_run(quota, deployment, &format!("parity-{label}-{tag}"), &subject, None).await;
         let pool = &quota.state.db_pool;
-        let runs = quota.state.agent_runs.as_ref();
-        let seeded = |key: &str| metadata::NewDeploymentTokenUsageAdmission {
+        let runs = quota.state.model_ledger.as_ref();
+        let seeded = |key: &str| model_core::NewDeploymentTokenUsageAdmission {
             deployment_catalog_entity_id: deployment, repo_id, agent_run_id: run_id, subject: subject.clone(), request_key: key.into(),
             origin: "explore".into(), estimated_input_tokens: 300, max_output_tokens: None,
         };
-        let report = |key: &str, output: Option<i64>| metadata::NewDeploymentTokenUsageEvent {
+        let report = |key: &str, output: Option<i64>| model_core::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment, repo_id, agent_run_id: run_id, subject: subject.clone(), request_key: key.into(), origin: "explore".into(),
             input_tokens: Some(300), output_tokens: output, request_outcome: if output.is_some() { "success" } else { "transient_failure" }.into(),
         };
@@ -126,7 +126,7 @@ use model_gateway::admission::{admit_call, CallingRun};
                 let (status, body) = post_json_as(&app, Some(&basic), &format!("/repos/{}/agent-runs/{}/model-requests/admit", served.repo_id.as_uuid(), served.run_id),
                     serde_json::json!({"request_key": "parity:1", "origin": "explore", "estimated_input_tokens": estimate})).await;
                 from_server = Some(comparable(status.as_u16(), body));
-                let outcome = admit_call(quota.state.agent_runs.as_ref(), &entity, &CallingRun { run_id: gated.run_id, repo_id: gated.repo_id, subject: gated.subject.clone() }, "parity:1", "explore", &request_body).await?;
+                let outcome = admit_call(quota.state.model_ledger.as_ref(), &entity, &CallingRun { run_id: gated.run_id, repo_id: gated.repo_id, subject: gated.subject.clone() }, "parity:1", "explore", &request_body).await?;
                 from_gateway = Some(comparable(outcome.status(), outcome.body()));
             }
             let (from_server, from_gateway) = (from_server.unwrap(), from_gateway.unwrap());

@@ -116,6 +116,9 @@ pub struct AppState {
     /// The transport's MCP session remains separate from this product-level
     /// object, which is why REST and MCP share this repository.
     pub agent_runs: Arc<dyn AgentRunRepository>,
+    /// The ledger of model requests and the circuit breaker of a deployment (`model-core`): what a model request has taken and whether the
+    /// next one may be sent. The platform server and the Model Gateway answer from the same code.
+    pub model_ledger: Arc<dyn model_core::ModelLedger>,
     /// Durable human/agent conversation sessions and append-only protocol events.
     pub conversations: Arc<dyn ConversationRepository>,
     /// `model-provider-admin`: versioned providers, model deployments and runtimes.

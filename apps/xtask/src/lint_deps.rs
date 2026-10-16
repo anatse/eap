@@ -204,12 +204,18 @@ mod tests {
     }
 
     #[test]
-    fn the_model_core_may_not_depend_on_the_programs_that_share_it() {
-        for forbidden in ["server", "agent-controller", "agentgw", "model-gateway"] {
+    fn the_model_core_depends_on_nothing_of_the_platform_but_common() {
+        for forbidden in ["server", "agent-controller", "agentgw", "model-gateway", "metadata"] {
             let dir = workspace(&[("model-core", &format!("[dependencies]\n{forbidden} = {{ path = \"../{forbidden}\" }}"))]);
             let err = check_in(&dir, &real_table()).unwrap_err();
-            assert_eq!(err, vec![format!("model-core -> {forbidden}")]);
+            assert_eq!(err, vec![format!("model-core -> {forbidden} (only `common` allowed)")]);
         }
+    }
+
+    #[test]
+    fn a_dev_dependency_of_the_model_core_on_metadata_is_not_a_violation() {
+        let dir = workspace(&[("model-core", "[dev-dependencies]\nmetadata = { path = \"../metadata\" }")]);
+        assert_eq!(check_in(&dir, &real_table()), Ok(()));
     }
 
     #[test]

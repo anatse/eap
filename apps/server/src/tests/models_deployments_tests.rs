@@ -858,7 +858,7 @@ use super::*;
         let owner_mcp = format!("Bearer {}", grant.token);
         let other = authenticated_as(&pool, "other-agent").await;
         for request_key in ["req-1", "req-2", "req-3"] {
-            state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+            state.model_ledger.admit_deployment_usage_request(model_core::NewDeploymentTokenUsageAdmission {
                 deployment_catalog_entity_id: deployment_id, repo_id, agent_run_id: run_id, subject: "usage-agent".into(),
                 request_key: request_key.into(), origin: "propose".into(), estimated_input_tokens: 20, max_output_tokens: None,
             }, None, None).await.unwrap().expect("usage test request was admitted");

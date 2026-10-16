@@ -414,25 +414,25 @@ use super::*;
             model_secret_name: Some("retry-key".into()), model_secret_version: Some(1),
         }).await.unwrap();
         // One known response of 500 tokens is recorded now, so it leaves the window one hour from now.
-        state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+        state.model_ledger.admit_deployment_usage_request(model_core::NewDeploymentTokenUsageAdmission {
             deployment_catalog_entity_id: deployment.id, repo_id: repo, agent_run_id: run_id, subject: subject.into(),
             request_key: "retry-known".into(), origin: "propose".into(), estimated_input_tokens: 300, max_output_tokens: Some(500),
         }, Some(1000), Some(3600)).await.unwrap().expect("known request was admitted");
-        state.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
+        state.model_ledger.record_deployment_usage(model_core::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment.id, repo_id: repo, agent_run_id: run_id, subject: subject.into(),
             request_key: "retry-known".into(), origin: "propose".into(), input_tokens: Some(300), output_tokens: Some(200),
             request_outcome: "success".into(),
         }).await.unwrap();
-        let window = state.agent_runs.deployment_usage_window(deployment.id, 3600).await.unwrap();
+        let window = state.model_ledger.deployment_usage_window(deployment.id, 3600).await.unwrap();
         let recorded_at = window.events[0].server_recorded_at;
 
         // Refused: 300 input + 500 output cap = 800 does not fit into the 500 that remain.
-        let refused = state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+        let refused = state.model_ledger.admit_deployment_usage_request(model_core::NewDeploymentTokenUsageAdmission {
             deployment_catalog_entity_id: deployment.id, repo_id: repo, agent_run_id: run_id, subject: subject.into(),
             request_key: "retry-refused".into(), origin: "propose".into(), estimated_input_tokens: 300, max_output_tokens: Some(500),
         }, Some(1000), Some(3600)).await.unwrap();
         assert!(refused.is_none(), "the 800-token reservation must be refused while 500 is used");
-        let retry_at = model_core::admission_retry_at(state.agent_runs.as_ref(), deployment.id, 1000, 3600, 500, 800).await.unwrap();
+        let retry_at = model_core::admission_retry_at(state.model_ledger.as_ref(), deployment.id, 1000, 3600, 500, 800).await.unwrap();
         assert_eq!(
             retry_at,
             Some(recorded_at + chrono::Duration::seconds(3600)),
@@ -440,7 +440,7 @@ use super::*;
         );
 
         // Oversized: 600 input + 500 output cap = 1100 is larger than the whole limit of 1000.
-        let oversized = model_core::admission_retry_at(state.agent_runs.as_ref(), deployment.id, 1000, 3600, 500, 1100).await.unwrap();
+        let oversized = model_core::admission_retry_at(state.model_ledger.as_ref(), deployment.id, 1000, 3600, 500, 1100).await.unwrap();
         assert_eq!(oversized, None, "a reservation larger than the whole limit never waits for a window expiry");
     }
 
@@ -741,7 +741,7 @@ use super::*;
         let run_two = Uuid::new_v4();
         state.agent_runs.create(make_run(run_one, repo_one, "budget-agent-one")).await.unwrap();
         state.agent_runs.create(make_run(run_two, repo_two, "budget-agent-two")).await.unwrap();
-        let report = |run_id, repo_id, key: &str, subject: &str, input_tokens, output_tokens| metadata::NewDeploymentTokenUsageEvent {
+        let report = |run_id, repo_id, key: &str, subject: &str, input_tokens, output_tokens| model_core::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: subject.into(),
             request_key: key.into(), origin: "propose".into(), input_tokens, output_tokens,
             request_outcome: if output_tokens.is_some() { "success" } else { "unknown" }.into(),
@@ -750,19 +750,19 @@ use super::*;
             (run_one, repo_one, "budget-1", "budget-agent-one", 12),
             (run_two, repo_two, "budget-2", "budget-agent-two", 20),
         ] {
-            state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+            state.model_ledger.admit_deployment_usage_request(model_core::NewDeploymentTokenUsageAdmission {
                 deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: subject.into(),
                 request_key: key.into(), origin: "propose".into(), estimated_input_tokens: estimate, max_output_tokens: Some(20),
             }, Some(100), Some(3600)).await.unwrap().expect("budget request was admitted");
         }
-        state.agent_runs.record_deployment_usage(report(run_one, repo_one, "budget-1", "budget-agent-one", Some(12), Some(18))).await.unwrap();
-        state.agent_runs.record_deployment_usage(report(run_two, repo_two, "budget-2", "budget-agent-two", Some(20), Some(10))).await.unwrap();
+        state.model_ledger.record_deployment_usage(report(run_one, repo_one, "budget-1", "budget-agent-one", Some(12), Some(18))).await.unwrap();
+        state.model_ledger.record_deployment_usage(report(run_two, repo_two, "budget-2", "budget-agent-two", Some(20), Some(10))).await.unwrap();
         let diagnostic_key = "verify-budget-event";
-        assert!(state.agent_runs.admit_diagnostic_usage_request(metadata::NewDeploymentDiagnosticUsageReservation {
+        assert!(state.model_ledger.admit_diagnostic_usage_request(model_core::NewDeploymentDiagnosticUsageReservation {
             deployment_catalog_entity_id: deployment.id, operation_id: Uuid::new_v4(), request_key: diagnostic_key.into(),
             origin: "model_verification".into(), reserved_tokens: 20,
         }, Some(100), Some(3600)).await.unwrap());
-        state.agent_runs.record_diagnostic_usage(deployment.id, diagnostic_key, Some(3), Some(2)).await.unwrap();
+        state.model_ledger.record_diagnostic_usage(deployment.id, diagnostic_key, Some(3), Some(2)).await.unwrap();
 
         let app = build_app(state.clone());
         let reader = authenticated_as(&pool, "budget-reader").await;
@@ -780,11 +780,11 @@ use super::*;
         assert!(budget["history_started_at"].is_string());
         assert_eq!(budget["history_complete"], false, "the ledger does not claim to reconstruct pre-ledger totals");
 
-        state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+        state.model_ledger.admit_deployment_usage_request(model_core::NewDeploymentTokenUsageAdmission {
             deployment_catalog_entity_id: deployment.id, repo_id: repo_one, agent_run_id: run_one, subject: "budget-agent-one".into(),
             request_key: "budget-unknown".into(), origin: "propose".into(), estimated_input_tokens: 1, max_output_tokens: Some(20),
         }, Some(100), Some(3600)).await.unwrap().expect("unknown-usage request was admitted");
-        state.agent_runs.record_deployment_usage(report(run_one, repo_one, "budget-unknown", "budget-agent-one", Some(1), None)).await.unwrap();
+        state.model_ledger.record_deployment_usage(report(run_one, repo_one, "budget-unknown", "budget-agent-one", Some(1), None)).await.unwrap();
         let (status, blocked) = get_json_as(&app, Some(&reader), &uri).await;
         assert_eq!(status, StatusCode::OK, "unknown usage is a visible budget state: {blocked}");
         assert_eq!(blocked["status"], "unknown");
@@ -1070,11 +1070,11 @@ use super::*;
         assert_eq!(pinned_advisor.body["provider"], format!("adv-{s}"));
 
         let request_key = format!("advisor-receipt-{s}");
-        state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+        state.model_ledger.admit_deployment_usage_request(model_core::NewDeploymentTokenUsageAdmission {
             deployment_catalog_entity_id: advisor_uuid, repo_id: repo, agent_run_id: run_uuid, subject: "adv-run-agent".into(),
             request_key: request_key.clone(), origin: "advisor-plan".into(), estimated_input_tokens: 8, max_output_tokens: None,
         }, None, None).await.unwrap().expect("the pinned advisor request is admitted");
-        let (advisor_receipt, created) = state.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
+        let (advisor_receipt, created) = state.model_ledger.record_deployment_usage(model_core::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: advisor_uuid, repo_id: repo, agent_run_id: run_uuid, subject: "adv-run-agent".into(),
             request_key, origin: "advisor-plan".into(), input_tokens: None, output_tokens: None,
             request_outcome: "transient_failure".into(),
@@ -1454,11 +1454,11 @@ use super::*;
         assert_eq!(ledger().await, 0, "an impossible request leaves no reservation behind");
 
         // The window is busy: 700 used. 300 + 500 = 800 fits an empty window, not this one: the ordinary budget denial with its time.
-        state.agent_runs.admit_deployment_usage_request(metadata::NewDeploymentTokenUsageAdmission {
+        state.model_ledger.admit_deployment_usage_request(model_core::NewDeploymentTokenUsageAdmission {
             deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: "fit-agent".into(),
             request_key: "busy".into(), origin: "coding".into(), estimated_input_tokens: 500, max_output_tokens: None,
         }, None, None).await?.expect("the earlier request was admitted");
-        state.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
+        state.model_ledger.record_deployment_usage(model_core::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: "fit-agent".into(),
             request_key: "busy".into(), origin: "coding".into(), input_tokens: Some(500), output_tokens: Some(200), request_outcome: "success".into(),
         }).await?;
@@ -1468,10 +1468,10 @@ use super::*;
         assert!(busy["retry_at"].is_string(), "a busy window names when it may fit: {busy}");
 
         // A stored configuration with a response larger than the whole limit: not available to dispatch, reason named, nothing reset.
-        let used_before = state.agent_runs.deployment_usage_window(deployment.id, 3600).await?.events.len();
+        let used_before = state.model_ledger.deployment_usage_window(deployment.id, 3600).await?.events.len();
         sqlx::query("UPDATE catalog_entity_version SET body = body || '{\"max_output_tokens\": 4000}'::jsonb WHERE entity_id = $1 AND version = 1").bind(deployment.id).execute(&pool).await?;
         let budget = crate::model_catalog::managed_deployment_budget_available(&state, deployment.id).await?.expect("the deployment has a budget");
         assert!(!budget.available && budget.incompatible == Some((4000, 1000)), "available={} incompatible={:?}", budget.available, budget.incompatible);
-        assert_eq!(state.agent_runs.deployment_usage_window(deployment.id, 3600).await?.events.len(), used_before, "the diagnosis does not clear usage");
+        assert_eq!(state.model_ledger.deployment_usage_window(deployment.id, 3600).await?.events.len(), used_before, "the diagnosis does not clear usage");
         Ok(())
     }

@@ -1233,7 +1233,7 @@ pub async fn admit_deployment_model_request(
         Err(error) => return error_response(error),
     };
     let outcome = match model_core::admit(
-        state.agent_runs.as_ref(),
+        state.model_ledger.as_ref(),
         &model_core::DeploymentSettings::from_body(&deployment.body),
         model_core::AdmissionRequest {
             deployment_id,
@@ -1290,13 +1290,13 @@ pub async fn record_deployment_usage(
     {
         return error_response(Error::Forbidden("usage receipt requires the active run's grant".into()));
     }
-    let input = metadata::NewDeploymentTokenUsageEvent {
+    let input = model_core::NewDeploymentTokenUsageEvent {
         deployment_catalog_entity_id: deployment_id, repo_id, agent_run_id: run_id,
         subject: claims.subject, request_key: request.request_key, origin: request.origin,
         input_tokens: request.input_tokens, output_tokens: request.output_tokens,
         request_outcome: request.request_outcome,
     };
-    match state.agent_runs.record_deployment_usage(input).await {
+    match state.model_ledger.record_deployment_usage(input).await {
         Ok((event, created)) => (
             if created { StatusCode::CREATED } else { StatusCode::OK },
             Json(DeploymentUsageEventResponse {
@@ -1349,7 +1349,7 @@ pub async fn transition_agent_run(
     {
         Ok(run) => {
             if run.status.is_terminal()
-                && let Err(error) = state.agent_runs.mark_unreported_model_requests_unknown(run.id).await
+                && let Err(error) = state.model_ledger.mark_unreported_model_requests_unknown(run.id).await
             {
                 tracing::warn!(%error, run_id = %run.id, "terminal run retained unresolved model request reservations conservatively");
             }
