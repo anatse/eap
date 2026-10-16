@@ -902,20 +902,6 @@ async fn the_list_of_models_comes_through_the_gateway_with_the_platforms_key() {
     assert!(diagnostic_rows(&stand, deployment.id).await.is_empty() && ledger_rows(&stand, deployment.id).await.is_empty());
 }
 
-/// A provider whose key is held outside the platform is probed without a key, as the control plane always did; a run's call to it is refused.
-#[tokio::test]
-async fn a_diagnostic_to_a_key_held_outside_the_platform_is_sent_without_a_key() {
-    let stand = stand().await;
-    let provider = provider(false).await;
-    let org = org(&stand.pool).await;
-    let outside = deployment(&stand, org, &provider.url, Key::Kubernetes).await;
-
-    let response = diagnostic_call(&stand, outside.id, Uuid::new_v4(), "model_verification", Some(SERVICE_TOKEN), REQUEST_BODY).await;
-    assert_eq!(response.status(), 200);
-    read_to_end(response).await.unwrap();
-    assert_eq!(provider.authorizations.lock().unwrap().as_slice(), [None], "no key was sent");
-}
-
 /// Start another actual router with its own state and pool over the same database.
 async fn replica(stand: &Stand, pool: PgPool) -> Stand {
     let catalog: Arc<dyn ModelCatalogRepository> = Arc::new(PostgresModelCatalogRepository::new(pool.clone()));
@@ -976,4 +962,18 @@ async fn two_replicas_share_admission_reservation_and_accounting_for_one_run() {
     provider.finish.notify_one();
     read_to_end(response).await.unwrap();
     assert_eq!(settled(&first, deployment.id, "replica-2").await, ("known".to_owned(), Some(40), Some(7), "success".to_owned(), 0, false));
+}
+
+/// A provider whose key is held outside the platform is probed without a key, as the control plane always did; a run's call to it is refused.
+#[tokio::test]
+async fn a_diagnostic_to_a_key_held_outside_the_platform_is_sent_without_a_key() {
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let outside = deployment(&stand, org, &provider.url, Key::Kubernetes).await;
+
+    let response = diagnostic_call(&stand, outside.id, Uuid::new_v4(), "model_verification", Some(SERVICE_TOKEN), REQUEST_BODY).await;
+    assert_eq!(response.status(), 200);
+    read_to_end(response).await.unwrap();
+    assert_eq!(provider.authorizations.lock().unwrap().as_slice(), [None], "no key was sent");
 }
