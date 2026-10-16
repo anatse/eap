@@ -13,6 +13,7 @@
 
 pub mod accounting;
 pub mod admission;
+pub mod output_cap;
 
 use std::sync::Arc;
 
@@ -147,6 +148,8 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
         }
     }
 
+    // REQ-MGW-006: what is admitted goes out with the response limit under the name the deployment's provider takes.
+    let body = output_cap::OutputCapParameter::from_body(&deployment.body).apply(body);
     let admitted = accounting::AdmittedRequest { deployment_id, repo_id: calling.repo_id, run_id, subject: grant.subject.clone(), request_key, origin };
     let upstream = match adapter.stream_raw(body, CancellationToken::new()).await {
         Ok(upstream) => upstream,
@@ -328,6 +331,7 @@ async fn diagnostic_chat_completions(
             return refuse(StatusCode::SERVICE_UNAVAILABLE, "platform_unavailable");
         }
     };
+    let body = output_cap::OutputCapParameter::from_body(&deployment.body).apply(body);
     let settlement = accounting::Settlement::Diagnostic { deployment_id, request_key };
     match adapter.stream_raw(body, CancellationToken::new()).await {
         Ok(upstream) => stream_and_settle(state.ledger.clone(), upstream, settlement),

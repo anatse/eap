@@ -175,7 +175,13 @@ struct DeploymentBody {
     provider_circuit_breaker: Option<CircuitBreakerBody>,
     #[serde(default)]
     gateway_mode: Option<String>,
+    /// REQ-MGW-006: the name under which the Model Gateway sends the response limit: `max_tokens` (the default when absent),
+    /// `max_completion_tokens`, or `none` (the limit is reserved but not sent).
+    #[serde(default)]
+    output_cap_parameter: Option<String>,
 }
+
+const OUTPUT_CAP_PARAMETER_MESSAGE: &str = "output_cap_parameter must be one of max_tokens, max_completion_tokens or none";
 
 /// The settings of a deployment's circuit breaker: both numbers or no breaker at all.
 #[derive(Debug, Deserialize)]
@@ -629,6 +635,9 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             if body.get("gateway_mode").is_some_and(|mode| !matches!(mode.as_str(), Some("shadow" | "enforce"))) {
                 return Err(invalid("gateway_mode must be either shadow or enforce"));
             }
+            if body.get("output_cap_parameter").is_some_and(|name| !matches!(name.as_str(), Some("max_tokens" | "max_completion_tokens" | "none"))) {
+                return Err(invalid(OUTPUT_CAP_PARAMETER_MESSAGE));
+            }
             let body: DeploymentBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid deployment: {e}")))?;
             non_empty("model_id", &body.model_id)?;
             match (body.token_limit, body.token_window_seconds) {
@@ -660,6 +669,9 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.gateway_mode.as_deref().is_some_and(|mode| !matches!(mode, "shadow" | "enforce")) {
                 return Err(invalid("gateway_mode must be either shadow or enforce"));
+            }
+            if body.output_cap_parameter.as_deref().is_some_and(|name| !matches!(name, "max_tokens" | "max_completion_tokens" | "none")) {
+                return Err(invalid(OUTPUT_CAP_PARAMETER_MESSAGE));
             }
             if let Some(breaker) = &body.provider_circuit_breaker {
                 if !CIRCUIT_BREAKER_THRESHOLD_RANGE.contains(&breaker.failure_threshold) {
@@ -1432,6 +1444,33 @@ mod tests {
         let mut enforce = body;
         enforce["gateway_mode"] = json!("enforce");
         assert!(validate_body(CatalogKind::Deployment, &enforce).is_ok());
+        Ok(())
+    }
+
+    /// REQ-MGW-006: the name of the response limit is one of three, absent means `max_tokens`, anything else is refused with the choices named,
+    /// and the setting is kept as typed in the version the catalog stores.
+    #[tokio::test]
+    async fn deployment_output_cap_parameter_accepts_three_names_and_refuses_the_rest() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        repo.create(org, CatalogKind::Provider, "ollama", &provider("http://ollama:11434/v1"), "alice").await?;
+        let body = deployment("ollama", "qwen");
+        assert!(validate_body(CatalogKind::Deployment, &body).is_ok(), "a deployment without the setting stays valid");
+        for name in ["max_tokens", "max_completion_tokens", "none"] {
+            let mut named = body.clone();
+            named["output_cap_parameter"] = json!(name);
+            let created = repo.create(org, CatalogKind::Deployment, &format!("cap-{name}").replace('_', "-"), &named, "alice").await?;
+            assert_eq!(created.body["output_cap_parameter"], json!(name));
+        }
+        for value in [json!("max_output_tokens"), json!(""), json!("None"), Value::Null, json!(5), json!(["none"])] {
+            let mut invalid = body.clone();
+            invalid["output_cap_parameter"] = value.clone();
+            let error = validate_body(CatalogKind::Deployment, &invalid).unwrap_err().to_string();
+            assert!(error.contains("output_cap_parameter") && error.contains("max_tokens") && error.contains("max_completion_tokens") && error.contains("none"), "{value}: {error}");
+        }
         Ok(())
     }
 

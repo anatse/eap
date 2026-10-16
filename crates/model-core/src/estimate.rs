@@ -32,11 +32,13 @@ pub fn estimated_input_tokens_of_body(body: &[u8]) -> Result<u64, serde_json::Er
     estimated_input_tokens(&serde_json::from_slice::<Value>(body)?)
 }
 
-/// The size of the request without the response limit: the limit is not input.
+/// The size of the request without the response limit: the limit is not input, under whichever name the request carries it (a deployment may
+/// name its limit `max_completion_tokens`, REQ-MGW-006).
 fn input_bytes(request: &Value) -> Result<usize, serde_json::Error> {
     let mut input_request = request.clone();
     if let Some(fields) = input_request.as_object_mut() {
         fields.remove("max_tokens");
+        fields.remove("max_completion_tokens");
     }
     Ok(serde_json::to_vec(&input_request)?.len())
 }
@@ -62,6 +64,17 @@ mod tests {
         let mut without_limit = request();
         without_limit.as_object_mut().unwrap().remove("max_tokens");
         assert_eq!(estimated_input_tokens(&with_limit).unwrap(), estimated_input_tokens(&without_limit).unwrap());
+    }
+
+    /// REQ-MGW-006: a request that carries its limit as `max_completion_tokens` is estimated as one without a limit, not with the limit as input.
+    #[test]
+    fn the_response_limit_is_not_input_under_either_name() {
+        let mut without_limit = request();
+        without_limit.as_object_mut().unwrap().remove("max_tokens");
+        let mut renamed = without_limit.clone();
+        renamed["max_completion_tokens"] = json!(4096);
+        assert_eq!(estimated_input_tokens(&renamed).unwrap(), estimated_input_tokens(&without_limit).unwrap());
+        assert_eq!(estimated_input_tokens_of_body(&serde_json::to_vec(&renamed).unwrap()).unwrap(), estimated_input_tokens(&without_limit).unwrap());
     }
 
     #[test]

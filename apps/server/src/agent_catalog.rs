@@ -301,6 +301,20 @@ mod tests {
         assert_eq!(DispatchCatalog::from_json(&document).unwrap().deployments[0].request_timeout_seconds, Some(900));
     }
 
+    /// `model-gateway` REQ-MGW-006: the name of the response limit is the gateway's own setting. A deployment that carries it still reaches the
+    /// controller as a document the controller parses, and the setting is not in it (the controller's catalog denies unknown fields).
+    #[test]
+    fn a_deployments_output_cap_parameter_does_not_reach_the_controller_feed() {
+        let entities = vec![
+            entity(CatalogKind::Provider, "ollama", 1, json!({"display_name": "o", "kind": "openai-compatible", "base_url": "http://x/v1", "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})),
+            entity(CatalogKind::Deployment, "qwen", 3, json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "capabilities": [], "max_concurrency": 1, "enabled": true, "output_cap_parameter": "max_completion_tokens"})),
+        ];
+        let catalog = build_test_catalog(&entities, &HashSet::new());
+        let document = serde_json::to_vec(&catalog).unwrap();
+        assert!(!String::from_utf8(document.clone()).unwrap().contains("output_cap_parameter"));
+        assert_eq!(DispatchCatalog::from_json(&document).unwrap().deployments.len(), 1);
+    }
+
     /// `skill-sets` REQ-SKS-003: the controller is given a plain skills profile. The
     /// reference is resolved here, so what the controller parses (and it denies
     /// unknown fields) never sees a `set`.
