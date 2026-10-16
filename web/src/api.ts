@@ -3762,6 +3762,35 @@ export async function getGatewayKeyStatus(id: string): Promise<GatewayKeyStatus>
   return (await res.json()) as GatewayKeyStatus;
 }
 
+export type GatewayComparison = "match" | "mismatch" | "worker_not_reported" | "not_comparable" | "pending";
+export interface GatewayObservation {
+  id: string;
+  deployment_catalog_entity_id: string;
+  repo_id: string;
+  agent_run_id: string;
+  request_key: string | null;
+  comparison: GatewayComparison;
+  gateway_outcome: string;
+  observed_input_tokens: number | null;
+  observed_output_tokens: number | null;
+  worker_input_tokens: number | null;
+  worker_output_tokens: number | null;
+  observed_at: string;
+  compared_at: string | null;
+}
+export interface GatewayObservationReport {
+  counts: Record<GatewayComparison, number>;
+  recent_issues: GatewayObservation[];
+}
+export async function getDeploymentGatewayObservations(id: string): Promise<GatewayObservationReport> {
+  const res = await expectOk(await apiFetch(`/model-catalog/${id}/gateway-observations`), "GET deployment gateway observations");
+  return (await res.json()) as GatewayObservationReport;
+}
+export async function getRunGatewayObservations(repoId: string, runId: string): Promise<GatewayObservationReport> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/gateway-observations`), "GET run gateway observations");
+  return (await res.json()) as GatewayObservationReport;
+}
+
 export async function listCatalog(orgId: string, kind?: CatalogKind): Promise<CatalogEntity[]> {
   const query = kind ? `?kind=${kind}` : "";
   const res = await expectOk(await apiFetch(`/orgs/${orgId}/model-catalog${query}`), "GET model catalog");

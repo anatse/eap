@@ -39,6 +39,7 @@ mod commit_comments;
 mod conversations;
 mod model_catalog;
 mod model_catalog_import;
+mod model_gateway_observations;
 mod model_verify;
 mod oci_registry;
 mod agent_catalog;

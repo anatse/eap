@@ -78,6 +78,7 @@ async fn run_worker(platform: &str, gateway: &str, repo: RepoId, run: Uuid, toke
 }
 
 type Observation = (Option<String>, String, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+type WorkerLedgerRow = (String, String, String, Option<i64>, Option<i64>);
 
 /// REQ-MGW-008: in enforce the worker sends the request and the gateway writes the one ledger row; a worker of the previous version, which
 /// still admits and reports itself, is refused by the enforce gateway without a second paid call or a second row.
@@ -113,7 +114,7 @@ async fn real_worker_gateway_shadow_ledger_match_mismatch_legacy_and_enforce_bou
         })).layer(axum::middleware::from_fn(move |request, next| gateway_wire(request, next, case, gateway_capture.clone())));
         let gateway_task = tokio::spawn(async move { axum::serve(gateway_listener, gateway).await.unwrap() });
         run_worker(&platform_url, &gateway_url, repo, run, &token, case).await;
-        let rows: Vec<(String, String, String, Option<i64>, Option<i64>)> = sqlx::query_as("SELECT request_key, origin, request_state, input_tokens, output_tokens FROM deployment_token_usage_event WHERE agent_run_id = $1")
+        let rows: Vec<WorkerLedgerRow> = sqlx::query_as("SELECT request_key, origin, request_state, input_tokens, output_tokens FROM deployment_token_usage_event WHERE agent_run_id = $1")
             .bind(run).fetch_all(&pool).await.unwrap();
         assert_eq!(rows.len(), 1, "{case:?}: exactly one ledger row, never a second one");
         assert_eq!(rows[0].1, "explore");
