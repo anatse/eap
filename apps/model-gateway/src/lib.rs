@@ -122,7 +122,16 @@ fn request_identity(headers: &HeaderMap) -> Option<(String, String)> {
 
 async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deployment_id): Path<Uuid>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(token) = bearer(&headers) else { return refuse_grant() };
-    let Ok(grant) = auth::pat::verify_with_kind(&state.pool, token).await else { return refuse_grant() };
+    // A grant that cannot be checked because the database cannot be reached is not a bad grant: the caller must hear a temporary failure it
+    // retries (503), not the 401 that ends its run for good.
+    let grant = match auth::pat::verify_with_kind(&state.pool, token).await {
+        Ok(grant) => grant,
+        Err(Error::Unavailable(error)) => {
+            tracing::error!(%error, "gateway could not check a grant");
+            return refuse(StatusCode::SERVICE_UNAVAILABLE, "platform_unavailable");
+        }
+        Err(_) => return refuse_grant(),
+    };
     let Some(run_id) = grant.scope.agent_run_id else { return refuse_grant() };
 
     let run: Result<Option<RunRow>, sqlx::Error> = sqlx::query_as(
@@ -143,7 +152,15 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
         return refuse_deployment();
     }
 
-    let Ok(deployment) = state.catalog.get(deployment_id).await else { return refuse_deployment() };
+    // A deployment the catalog does not hold is one answer; a catalog that could not be read is another, and a temporary one.
+    let deployment = match state.catalog.get(deployment_id).await {
+        Ok(deployment) => deployment,
+        Err(Error::NotFound(_)) => return refuse_deployment(),
+        Err(error) => {
+            tracing::error!(%error, %deployment_id, "gateway could not read a deployment");
+            return refuse(StatusCode::SERVICE_UNAVAILABLE, "platform_unavailable");
+        }
+    };
     if deployment.kind != CatalogKind::Deployment || deployment.body["enabled"] != true {
         return refuse_deployment();
     }

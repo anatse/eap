@@ -34,6 +34,7 @@ mod model_core_parity_tests;
 mod model_gateway_probe_tests;
 mod model_gateway_observations_tests;
 mod model_gateway_shadow_worker_tests;
+mod model_gateway_quota_tests;
 mod openapi_contract_tests;
 mod models_deployments_tests;
 mod product_process_tests;
