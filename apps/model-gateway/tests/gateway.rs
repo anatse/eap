@@ -1279,3 +1279,87 @@ async fn a_shadow_call_to_an_unreachable_provider_is_a_bad_gateway_and_is_writte
     assert_eq!(response.status(), 502);
     assert_eq!(observation(&stand, &run, "down").await.5, "transient_failure");
 }
+
+/// REQ-MGW-005/010: killing the actual gateway process after it has sent part of an answer leaves its durable reservation for recovery.
+#[tokio::test]
+async fn a_gateway_process_crash_mid_stream_recovers_one_unknown_request_and_keeps_the_budget_closed() {
+    use model_core::ModelLedger;
+    use std::process::{Child, Command, Stdio};
+
+    fn start_gateway(db_url: &str) -> (Child, String) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let address = format!("127.0.0.1:{}", address.port());
+        let child = Command::new(env!("CARGO_BIN_EXE_model-gateway"))
+            .env("APP_DATABASE_URL", db_url)
+            .env("APP_GATEWAY_BIND_ADDR", &address)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        (child, format!("http://{address}"))
+    }
+
+    async fn wait_until_healthy(client: &reqwest::Client, url: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if client.get(format!("{url}/healthz")).send().await.is_ok_and(|response| response.status() == 200) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("the gateway binary must start");
+    }
+
+    let stand = stand().await;
+    let provider = provider_scripted(true, 200, USAGE_TAIL, false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+    let run = run(&stand, &deployment).await;
+    let database_url = test_support::ephemeral_db_url().await;
+    let client = reqwest::Client::new();
+    let (mut gateway, gateway_url) = start_gateway(&database_url);
+    wait_until_healthy(&client, &gateway_url).await;
+
+    let mut response = client.post(format!("{gateway_url}/v1/deployments/{}/chat/completions", deployment.id))
+        .bearer_auth(&run.token).header("x-request-key", "process-crash-1").header("x-request-origin", "explore")
+        .header("content-type", "application/json").body(REQUEST_BODY).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let first = tokio::time::timeout(Duration::from_secs(10), response.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(first, FIRST_EVENT.as_bytes(), "the actual process has started streaming the provider answer");
+    let before_crash: String = sqlx::query_scalar("SELECT request_state FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = 'process-crash-1'")
+        .bind(deployment.id).fetch_one(&stand.pool).await.unwrap();
+    assert_eq!(before_crash, "reserved", "the open stream still owns its durable reservation");
+
+    gateway.kill().unwrap();
+    gateway.wait().unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), response.chunk()).await.expect("the killed process must end its client stream");
+    assert!(ended.is_err() || ended.unwrap().is_none(), "the killed process must not finish a partial answer");
+    drop(response);
+
+    let ledger = model_core::PostgresModelLedger::new(stand.pool.clone());
+    ledger.mark_unreported_model_requests_unknown(run.id).await.unwrap();
+    let recovered = settled(&stand, deployment.id, "process-crash-1").await;
+    assert_eq!((recovered.0.as_str(), recovered.1, recovered.2, recovered.4, recovered.5), ("unknown", None, None, 0, true));
+    let first_snapshot: (Uuid, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "SELECT id, server_recorded_at FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = 'process-crash-1'",
+    ).bind(deployment.id).fetch_one(&stand.pool).await.unwrap();
+    ledger.mark_unreported_model_requests_unknown(run.id).await.unwrap();
+    let second_snapshot: (Uuid, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "SELECT id, server_recorded_at FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = 'process-crash-1'",
+    ).bind(deployment.id).fetch_one(&stand.pool).await.unwrap();
+    assert_eq!(second_snapshot, first_snapshot, "recovery is idempotent and preserves the original unknown result");
+
+    let (mut restarted, restarted_url) = start_gateway(&database_url);
+    wait_until_healthy(&client, &restarted_url).await;
+    let blocked = client.post(format!("{restarted_url}/v1/deployments/{}/chat/completions", deployment.id))
+        .bearer_auth(&run.token).header("x-request-key", "process-crash-2").header("x-request-origin", "explore")
+        .header("content-type", "application/json").body(REQUEST_BODY).send().await.unwrap();
+    assert_eq!(blocked.status(), 429);
+    assert!(blocked.text().await.unwrap().contains("token_budget"));
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 1, "unknown usage keeps the quota closed across gateway restart");
+    restarted.kill().unwrap();
+    restarted.wait().unwrap();
+    provider.finish.notify_one();
+}
