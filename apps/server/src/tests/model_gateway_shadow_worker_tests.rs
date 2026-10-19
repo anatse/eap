@@ -4,16 +4,18 @@ use super::model_quota_workers_tests::{quota_fixture, scripted_model, seed_deplo
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 
 #[derive(Clone, Copy, Debug)]
-enum Case { Match, Mismatch, Legacy, PreviousWorker, Enforce }
+enum Case { Match, Mismatch, Legacy, PreviousWorker, Enforce, LostAck }
 
 #[derive(Default)]
 struct Wire {
     admitted: Vec<serde_json::Value>,
     reports: Vec<serde_json::Value>,
+    report_responses: Vec<serde_json::Value>,
     received_identity: Vec<(Option<String>, Option<String>)>,
+    dropped_ack: bool,
 }
 
 /// Alter one worker report before the real platform handler, never the ledger or its implementation.
@@ -21,12 +23,22 @@ async fn platform_wire(request: Request<Body>, next: Next, case: Case, wire: Arc
     let (mut parts, body) = request.into_parts();
     let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
     let mut bytes = bytes.to_vec();
+    let mut drop_ack = false;
+    let mut is_report = false;
     if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
         if parts.uri.path().ends_with("/model-requests/admit") {
             wire.lock().unwrap().admitted.push(value.clone());
         }
         if value["params"]["name"].as_str().is_some_and(|name| name.ends_with("record_agent_run_usage")) {
+            is_report = true;
             wire.lock().unwrap().reports.push(value["params"]["arguments"].clone());
+            if matches!(case, Case::LostAck) {
+                let mut capture = wire.lock().unwrap();
+                if !capture.dropped_ack {
+                    capture.dropped_ack = true;
+                    drop_ack = true;
+                }
+            }
             if matches!(case, Case::Mismatch) {
                 value["params"]["arguments"]["output_tokens"] = serde_json::json!(7);
                 bytes = serde_json::to_vec(&value).unwrap();
@@ -34,7 +46,18 @@ async fn platform_wire(request: Request<Body>, next: Next, case: Case, wire: Arc
             }
         }
     }
-    next.run(Request::from_parts(parts, Body::from(bytes))).await
+    let response = next.run(Request::from_parts(parts, Body::from(bytes))).await;
+    let (response_parts, response_body) = response.into_parts();
+    let response_bytes = axum::body::to_bytes(response_body, 1024 * 1024).await.unwrap();
+    if is_report {
+        let value = serde_json::from_slice(&response_bytes).unwrap_or(serde_json::Value::Null);
+        wire.lock().unwrap().report_responses.push(value);
+    }
+    let response = Response::from_parts(response_parts, Body::from(response_bytes));
+    if drop_ack {
+        return (StatusCode::BAD_GATEWAY, "proxy dropped the committed usage acknowledgement").into_response();
+    }
+    response
 }
 
 /// Observe what the actual worker sent, then emulate a legacy worker by removing its identity headers.
@@ -93,7 +116,7 @@ async fn real_worker_gateway_shadow_ledger_match_mismatch_legacy_and_enforce_bou
     let changed = sqlx::query("UPDATE catalog_entity_version v SET body = jsonb_set(v.body - 'secret_ref', '{base_url}', to_jsonb($1::text)) FROM catalog_entity e WHERE e.id = v.entity_id AND e.current_version = v.version AND e.org_id = $2 AND e.slug = $3")
         .bind(&provider.url).bind(quota.org_id.as_uuid()).bind(&quota.provider_slug).execute(&pool).await.unwrap();
     assert_eq!(changed.rows_affected(), 1);
-    for (index, case) in [Case::Match, Case::Mismatch, Case::Legacy, Case::PreviousWorker, Case::Enforce].into_iter().enumerate() {
+    for (index, case) in [Case::Match, Case::Mismatch, Case::Legacy, Case::PreviousWorker, Case::Enforce, Case::LostAck].into_iter().enumerate() {
         let slug = format!("shadow-proof-{}", Uuid::new_v4().simple());
         let deployment = seed_deployment(&quota, &slug, 10_000_000).await;
         let (run, repo, token) = seed_run(&quota, deployment, &slug, &format!("shadow-worker-{index}"), None).await;
@@ -122,15 +145,28 @@ async fn real_worker_gateway_shadow_ledger_match_mismatch_legacy_and_enforce_bou
             let captured = wire.lock().unwrap();
             // In enforce the worker neither admits nor reports: the single row is the gateway's.
             let worker_calls = if matches!(case, Case::Enforce) { 0 } else { 1 };
-            assert_eq!((captured.admitted.len(), captured.reports.len(), captured.received_identity.len()), (worker_calls, worker_calls, 1), "{case:?}");
+            let reports = if matches!(case, Case::LostAck) { 2 } else { worker_calls };
+            assert_eq!((captured.admitted.len(), captured.reports.len(), captured.received_identity.len()), (worker_calls, reports, 1), "{case:?}");
             if worker_calls == 1 {
                 assert_eq!(captured.admitted[0]["request_key"], rows[0].0);
-                assert_eq!(captured.reports[0]["request_key"], rows[0].0);
+                for report in &captured.reports {
+                    assert_eq!(report["request_key"], rows[0].0);
+                    assert_eq!(report["origin"], rows[0].1);
+                    if !matches!(case, Case::PreviousWorker) {
+                        assert_eq!(report["input_tokens"], 31, "{case:?}: {report}");
+                        assert_eq!(report["output_tokens"], 5, "{case:?}: {report}");
+                    }
+                }
                 assert_eq!(captured.admitted[0]["origin"], rows[0].1);
-                assert_eq!(captured.reports[0]["origin"], rows[0].1);
+                if matches!(case, Case::LostAck) {
+                    assert!(captured.dropped_ack, "the proxy lost the first acknowledgement only after the real handler committed");
+                    assert_eq!(captured.reports[0], captured.reports[1], "retry repeats the same request identity and usage");
+                    assert_eq!(captured.report_responses.len(), 2);
+                    assert!(captured.report_responses.iter().all(|response| response["error"].is_null()), "both usage reports reached a successful platform handler: {:?}", captured.report_responses);
+                }
             }
             assert_eq!(captured.received_identity[0], (Some(rows[0].0.clone()), Some("explore".into())));
-            if !matches!(case, Case::PreviousWorker | Case::Enforce) {
+            if !matches!(case, Case::PreviousWorker | Case::Enforce | Case::LostAck) {
                 assert_eq!(captured.reports[0]["input_tokens"], 31);
                 assert_eq!(captured.reports[0]["output_tokens"], 5, "the fault changes the transported report, not what the worker counted");
             }
@@ -155,7 +191,7 @@ async fn real_worker_gateway_shadow_ledger_match_mismatch_legacy_and_enforce_bou
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }).await.expect("the gateway must compare the actual worker report");
-            let expected = match case { Case::Match => "match", Case::Mismatch => "mismatch", Case::Legacy => "not_comparable", Case::PreviousWorker | Case::Enforce => "not_observed" };
+            let expected = match case { Case::Match | Case::LostAck => "match", Case::Mismatch => "mismatch", Case::Legacy => "not_comparable", Case::PreviousWorker | Case::Enforce => "not_observed" };
             assert_eq!(observed.1, expected, "{case:?}");
             assert_eq!((observed.2, observed.3), (Some(31), Some(5)));
             if matches!(case, Case::Legacy) {
@@ -164,7 +200,14 @@ async fn real_worker_gateway_shadow_ledger_match_mismatch_legacy_and_enforce_bou
                 assert_eq!(observed.0.as_deref(), Some(rows[0].0.as_str()));
                 assert_eq!((observed.4, observed.5), (rows[0].3, rows[0].4));
             }
-            assert_eq!(provider.hits.load(Ordering::SeqCst), index + 1);
+            let expected_provider_hits = match case {
+                Case::Match => 1,
+                Case::Mismatch => 2,
+                Case::Legacy | Case::PreviousWorker => 3,
+                Case::Enforce => 4,
+                Case::LostAck => 5,
+            };
+            assert_eq!(provider.hits.load(Ordering::SeqCst), expected_provider_hits);
         }
         platform_task.abort();
         gateway_task.abort();
