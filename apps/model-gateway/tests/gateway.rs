@@ -131,6 +131,11 @@ async fn stand_with_ledger(ledger: Option<Arc<dyn model_core::ModelLedger>>) -> 
 
 /// A stand whose gateway has `service_token` as the secret of the control plane (none: it takes no diagnostics).
 async fn stand_with(ledger: Option<Arc<dyn model_core::ModelLedger>>, service_token: Option<String>) -> Stand {
+    stand_over(ledger, service_token, None, None).await
+}
+
+/// A stand whose gateway reads grants and runs through `gateway_pool`, and its catalog through `catalog_pool`, instead of the database of the test, when given.
+async fn stand_over(ledger: Option<Arc<dyn model_core::ModelLedger>>, service_token: Option<String>, gateway_pool: Option<PgPool>, catalog_pool: Option<PgPool>) -> Stand {
     let pool = test_support::ephemeral_db_pool().await;
     let store: Arc<dyn SecretStore> = Arc::new(secrets::KmsEnvelopeSecretStore::new(
         pool.clone(),
@@ -138,7 +143,8 @@ async fn stand_with(ledger: Option<Arc<dyn model_core::ModelLedger>>, service_to
         Arc::new(secrets::NoopAuditSink),
     ));
     let catalog: Arc<dyn ModelCatalogRepository> = Arc::new(PostgresModelCatalogRepository::new(pool.clone()));
-    let state = Arc::new(GatewayState { pool: pool.clone(), catalog: catalog.clone(), secrets: store.clone(), ledger: ledger.unwrap_or_else(|| Arc::new(model_core::PostgresModelLedger::new(pool.clone()))), service_token, shadow_reconcile_wait: Duration::from_secs(2) });
+    let gateway_catalog: Arc<dyn ModelCatalogRepository> = catalog_pool.map_or_else(|| catalog.clone(), |pool| Arc::new(PostgresModelCatalogRepository::new(pool)));
+    let state = Arc::new(GatewayState { pool: gateway_pool.unwrap_or_else(|| pool.clone()), catalog: gateway_catalog, secrets: store.clone(), ledger: ledger.unwrap_or_else(|| Arc::new(model_core::PostgresModelLedger::new(pool.clone()))), service_token, shadow_reconcile_wait: Duration::from_secs(2) });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gateway = format!("http://{}", listener.local_addr().unwrap());
     let app = router(state);
@@ -615,6 +621,39 @@ async fn a_ledger_that_cannot_reach_its_database_stops_the_call_with_503_before_
     assert_eq!(response.status(), 503);
     assert!(response.text().await.unwrap().contains("platform_unavailable"));
     assert_eq!(provider.hits.load(Ordering::SeqCst), 0, "a call that could not be recorded was not sent");
+}
+
+/// A grant that cannot be checked because the platform's database cannot be reached is a temporary failure (503), never the 401 that ends the
+/// run: found by a hundred simultaneous calls that starved the pool and were told their grants were bad.
+#[tokio::test]
+async fn a_grant_that_cannot_be_checked_for_want_of_the_database_is_503_and_not_401() {
+    let unreachable = sqlx::postgres::PgPoolOptions::new().acquire_timeout(Duration::from_secs(1)).connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+    let stand = stand_over(None, Some(SERVICE_TOKEN.to_owned()), Some(unreachable), None).await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+    let run = run(&stand, &deployment).await;
+
+    let response = call(&stand, deployment.id, &run.token).await;
+    assert_eq!(response.status(), 503);
+    assert!(response.text().await.unwrap().contains("platform_unavailable"));
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 0);
+}
+
+/// A catalog that cannot be read is not a deployment that does not exist: the first is a temporary failure (503), the second the one uniform 404.
+#[tokio::test]
+async fn a_deployment_that_cannot_be_read_for_want_of_the_database_is_503_and_a_missing_one_is_404() {
+    let unreachable = sqlx::postgres::PgPoolOptions::new().acquire_timeout(Duration::from_secs(1)).connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+    let stand = stand_over(None, Some(SERVICE_TOKEN.to_owned()), None, Some(unreachable)).await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+    let run = run(&stand, &deployment).await;
+
+    let response = call(&stand, deployment.id, &run.token).await;
+    assert_eq!(response.status(), 503);
+    assert!(response.text().await.unwrap().contains("platform_unavailable"));
+    assert_eq!(provider.hits.load(Ordering::SeqCst), 0);
 }
 
 type Settled = (String, Option<i64>, Option<i64>, String, i64, bool);

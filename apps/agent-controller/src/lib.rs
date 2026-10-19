@@ -6307,12 +6307,18 @@ mod tests {
     struct FakeCluster {
         requests: std::sync::Mutex<Vec<(String, String, serde_json::Value)>>,
         secrets: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
+        jobs: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
+        retain_jobs: bool,
         reject_jobs: bool,
     }
 
     async fn fake_cluster(reject_jobs: bool) -> (KubernetesJobClient, std::sync::Arc<FakeCluster>) {
+        fake_cluster_with_job_retention(reject_jobs, false).await
+    }
+
+    async fn fake_cluster_with_job_retention(reject_jobs: bool, retain_jobs: bool) -> (KubernetesJobClient, std::sync::Arc<FakeCluster>) {
         use axum::{body::Bytes, http::{Method, Uri}};
-        let cluster = std::sync::Arc::new(FakeCluster { requests: Default::default(), secrets: Default::default(), reject_jobs });
+        let cluster = std::sync::Arc::new(FakeCluster { requests: Default::default(), secrets: Default::default(), jobs: Default::default(), retain_jobs, reject_jobs });
         async fn handle(State(cluster): State<std::sync::Arc<FakeCluster>>, method: Method, uri: Uri, body: Bytes) -> (StatusCode, axum::Json<serde_json::Value>) {
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
             let path = uri.path().to_owned();
@@ -6341,10 +6347,27 @@ mod tests {
                 }
             }
             if path.ends_with("/jobs") && method == Method::POST {
+                if cluster.retain_jobs && !cluster.reject_jobs {
+                    let name = body["metadata"]["name"].as_str().unwrap().to_owned();
+                    let mut jobs = cluster.jobs.lock().unwrap();
+                    if jobs.contains_key(&name) { return status(409, "AlreadyExists"); }
+                    jobs.insert(name, body.clone());
+                }
                 return if cluster.reject_jobs { status(422, "Invalid") } else { (StatusCode::CREATED, axum::Json(body)) };
             }
             if path.ends_with("/jobs") && method == Method::GET {
-                return ok(serde_json::json!({"apiVersion": "batch/v1", "kind": "JobList", "metadata": {}, "items": []}));
+                let selector = uri.query().unwrap_or_default().replace("%3D", "=").replace("%2F", "/");
+                let jobs: Vec<_> = cluster.jobs.lock().unwrap().values().filter(|job| {
+                    job["metadata"]["labels"].as_object().is_some_and(|labels| labels.iter().any(|(key, value)| selector.ends_with(&format!("{key}={}", value.as_str().unwrap_or_default()))))
+                }).cloned().collect();
+                return ok(serde_json::json!({"apiVersion": "batch/v1", "kind": "JobList", "metadata": {}, "items": jobs}));
+            }
+            if cluster.retain_jobs && method == Method::GET
+                && let Some((_, name)) = path.rsplit_once("/jobs/") {
+                return match cluster.jobs.lock().unwrap().get(name) {
+                    Some(job) => ok(job.clone()),
+                    None => status(404, "NotFound"),
+                };
             }
             status(404, "NotFound")
         }
@@ -6357,6 +6380,8 @@ mod tests {
         let api = |group: &str, kind: &str| Api::<DynamicObject>::namespaced_with(client.clone(), "ns", &ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(group, "v1", kind)));
         (KubernetesJobClient { jobs: api("batch", "Job"), secrets: api("", "Secret"), namespace: "ns".into() }, cluster)
     }
+
+    include!("controller_quota_driver.rs");
 
     const LOCKED_CREDENTIAL_ROUTE: &str = "POST /repos/r1/agent-runs/run-1/registry-pull-credential";
     const LOCKED_CREDENTIAL: &str = r#"{"registry_host":"registry.corp:5000","username":"puller","password":"pw:with:colons"}"#;

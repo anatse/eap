@@ -640,6 +640,12 @@ impl Worker {
                         let state = explore_checkpoint_state(&messages, round.saturating_sub(1), &sources, tool_calls, successful_tool_calls, argument_validation_failures, nudged, asked_to_conclude, repaired, corrected_tool_call, last_platform_refusal.as_deref(), asked_to_search_after_refusal, &made_calls, &trace);
                         let reason = unavailable.retry_at.as_ref().map(|retry_at| format!("deployment budget recheck at {retry_at}")).unwrap_or_else(|| "deployment budget wait".to_owned());
                         self.checkpoint_explore(&state, &reason).await?;
+                        // A checkpoint alone leaves the run running after its process exits. Publish the retryable failure only
+                        // after the checkpoint is durable, so the controller can release this attempt and schedule its continuation.
+                        if let Some(failure) = provider_unavailable(&error) {
+                            self.report_terminal_with("failed", &failure.text, "failed", Some((failure.class, failure.data)))
+                                .await.context("report the explore budget wait")?;
+                        }
                         return Err(error);
                     }
                     self.publish_explore("No answer: the model endpoint failed before an answer was produced.", false, &sources, &trace, None).await;
@@ -1404,6 +1410,18 @@ pub(super) mod tests {
         assert!(error.to_string().contains("token_budget"), "the server's deployment budget refusal is preserved: {error:#}");
         assert_eq!(first_requests.lock().unwrap().len(), 1, "the denied second request never reaches the model endpoint");
         assert!(!calls.lock().unwrap().iter().any(|(name, _)| name == "publish_explore_result"), "a budget wait is not published as an answer");
+
+        {
+            let calls = calls.lock().unwrap();
+            let saved = calls.iter().rposition(|(name, _)| name == "create_checkpoint").unwrap();
+            let (reported, (_, terminal)) = calls.iter().enumerate().find(|(_, (name, args))| name == "transition_agent_run" && args["status"] == "failed")
+                .expect("a durable budget checkpoint must be followed by a retryable terminal report");
+            assert!(saved < reported, "the checkpoint must be durable before the run releases its grant");
+            assert_eq!(terminal["outcome"], "failed");
+            assert_eq!(terminal["failure"]["class"], "provider_unavailable");
+            assert_eq!(terminal["failure"]["data"]["limit_source"], "deployment_budget");
+            assert_eq!(terminal["failure"]["data"]["retry_at"], "2030-01-01T00:00:00Z");
+        }
 
         let checkpoint = calls.lock().unwrap().iter().rev().find(|(name, _)| name == "create_checkpoint").unwrap().1.clone();
         assert_eq!(checkpoint["manifest"]["next_step"], "deployment budget recheck at 2030-01-01T00:00:00Z");
