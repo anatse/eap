@@ -10,8 +10,9 @@
 //! There is no formal grammar — order and wording differ between changes — so
 //! the reading is tolerant (design D2-A): every `;` segment is matched against
 //! the known shapes, and **a segment that matches none stays in the
-//! description** instead of being dropped. The fields are computed from the
-//! stored line at read time (D1-A); nothing is persisted.
+//! description** instead of being dropped. A malformed repository segment is
+//! retained as a distinct field error so callers can reject it. The fields
+//! are computed from the stored line at read time (D1-A); nothing is persisted.
 
 use regex::Regex;
 use serde::Serialize;
@@ -29,6 +30,12 @@ static EVIDENCE_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:п
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct TaskFields {
     pub description: String,
+    /// Repository path declared by the task's metadata segment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository_path: Option<String>,
+    /// Malformed text beginning with `репозиторий:`; retained for validation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository_binding_error: Option<String>,
     /// The model the line *declares* — a claim in text, not the model that ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -97,7 +104,17 @@ fn lower_starts(segment: &str, prefix: &str) -> bool {
 
 fn is_metadata_group(inner: &str) -> bool {
     let lower = inner.to_lowercase();
-    if REQ_ID.is_match(inner) || ["зависит от", "без зависимостей", "доказательство:", "ловушка:"].iter().any(|m| lower.contains(m)) {
+    if REQ_ID.is_match(inner)
+        || [
+            "зависит от",
+            "без зависимостей",
+            "доказательство:",
+            "ловушка:",
+            "репозиторий:",
+        ]
+            .iter()
+            .any(|m| lower.contains(m))
+    {
         return true;
     }
     // "(Sonnet; …)" / "(Opus → Sonnet)": a model word opening a multi-part group.
@@ -148,7 +165,17 @@ pub fn parse_task_line(text: &str) -> TaskFields {
         Some(_) => None,
         None => {
             let segments = split_segments(text);
-            let marked = segments.iter().skip(1).any(|s| ["зависит от", "без зависимостей", "доказательство:", "ловушка:"].iter().any(|k| lower_starts(s, k)));
+            let marked = segments.iter().skip(1).any(|s| {
+                [
+                    "зависит от",
+                    "без зависимостей",
+                    "доказательство:",
+                    "ловушка:",
+                    "репозиторий:",
+                ]
+                    .iter()
+                    .any(|k| lower_starts(s, k))
+            });
             marked.then(|| text.find(';').unwrap_or(text.len()))
         }
     };
@@ -169,7 +196,27 @@ pub fn parse_task_line(text: &str) -> TaskFields {
         // A bare line has no model segment: its first piece is the description.
         let model_slot = if bare.is_some() { usize::MAX } else { 0 };
         for (index, segment) in split_segments(source).into_iter().enumerate() {
-            if lower_starts(segment, "доказательство:") {
+            if lower_starts(segment, "репозиторий:") {
+                let value = segment["репозиторий:".len()..].trim();
+                let mut paths = value.split_whitespace();
+                match (paths.next(), paths.next()) {
+                    (Some(path), None)
+                        if fields.repository_path.is_none()
+                            && fields.repository_binding_error.is_none() =>
+                    {
+                        fields.repository_path = Some(path.to_string());
+                    }
+                    _ => {
+                        fields.repository_path = None;
+                        fields.repository_binding_error =
+                            Some(match fields.repository_binding_error.take() {
+                                Some(previous) => format!("{previous}; {segment}"),
+                                None => segment.to_string(),
+                            });
+                    }
+                }
+                open = Open::None;
+            } else if lower_starts(segment, "доказательство:") {
                 fields.proof = Some(segment[segment.find(':').unwrap() + 1..].trim().to_string());
                 open = Open::Proof;
             } else if lower_starts(segment, "ловушка:") {
