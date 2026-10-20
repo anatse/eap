@@ -5,16 +5,37 @@
 
 use super::*;
 
-/// One checklist line: its number, its text and the repository path it names (`None`: it names none).
-type Line<'a> = (&'a str, &'a str, Option<&'a str>);
+/// One checklist line: its number, its text, the repository path it names (`None`: it names none) and the line it
+/// declares a dependency on (`None`: none).
+struct Line {
+    number: String,
+    text: String,
+    path: Option<String>,
+    after: Option<String>,
+}
+
+impl Line {
+    fn after(mut self, number: &str) -> Self {
+        self.after = Some(number.to_owned());
+        self
+    }
+}
+
+fn line(number: &str, text: &str, path: Option<&str>) -> Line {
+    Line { number: number.to_owned(), text: text.to_owned(), path: path.map(str::to_owned), after: None }
+}
 
 fn checklist(lines: &[Line]) -> String {
     let mut out = String::from("## 1. Plan\n\n");
-    for (number, text, path) in lines {
-        match path {
-            Some(path) => out.push_str(&format!("- [ ] {number} {text} (Sonnet; репозиторий: {path}; REQ-X-001)\n")),
-            None => out.push_str(&format!("- [ ] {number} {text} (Sonnet; REQ-X-001)\n")),
+    for Line { number, text, path, after } in lines {
+        let mut group = String::from("Sonnet");
+        if let Some(path) = path {
+            group.push_str(&format!("; репозиторий: {path}"));
         }
+        if let Some(after) = after {
+            group.push_str(&format!("; зависит от {after}"));
+        }
+        out.push_str(&format!("- [ ] {number} {text} ({group}; REQ-X-001)\n"));
     }
     out
 }
@@ -44,6 +65,43 @@ impl MergedChange {
         .unwrap()
     }
 
+    /// The task of a line (a line has one task in a change whose lines name their repositories): id, status, blocked reason.
+    async fn task(&self, number: &str) -> (Uuid, String, Option<String>) {
+        sqlx::query_as(
+            "SELECT a.id, a.status, a.blocked_reason FROM agent_task a JOIN spec_change_task s ON s.id = a.spec_change_task_id \
+             WHERE s.spec_change_id = $1 AND s.number = $2",
+        )
+        .bind(self.spec_change_id)
+        .bind(number)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    /// The dependency edges between the tasks of the change as (dependent line, blocking line).
+    async fn edges(&self) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT s1.number, s2.number FROM agent_task_dependency d \
+             JOIN agent_task a ON a.id = d.blocked_task_id JOIN spec_change_task s1 ON s1.id = a.spec_change_task_id \
+             JOIN agent_task b ON b.id = d.blocking_task_id JOIN spec_change_task s2 ON s2.id = b.spec_change_task_id \
+             WHERE s1.spec_change_id = $1 ORDER BY s1.number, s2.number",
+        )
+        .bind(self.spec_change_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    /// How many times the task was announced as claimable (`created` -> `open`).
+    async fn announced_open(&self, task_id: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE topic = $1 AND event_key = $2 AND payload->>'old_status' = 'created' AND payload->>'new_status' = 'open'")
+            .bind(events::TASK_STATUS_CHANGED_TOPIC)
+            .bind(task_id.to_string())
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
     async fn task_count(&self) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE spec_change_task_id IN (SELECT id FROM spec_change_task WHERE spec_change_id = $1)")
             .bind(self.spec_change_id)
@@ -56,7 +114,7 @@ impl MergedChange {
 /// A System with a backend and a frontend repository and a change whose checklist `lines` builds from the two paths. The
 /// scope names the frontend too, or the backend only. The proposal is approved and merged through the merge route; what
 /// adopts it is left to the caller.
-async fn merged_change(lines: impl Fn(&str, &str) -> Vec<(String, String, Option<String>)>, scope_frontend: bool) -> MergedChange {
+async fn merged_change(lines: impl Fn(&str, &str) -> Vec<Line>, scope_frontend: bool) -> MergedChange {
     let repo_root = tempfile::tempdir().unwrap();
     let state = test_state_real_db(repo_root.path()).await;
     let pool = state.db_pool.clone();
@@ -93,8 +151,7 @@ async fn merged_change(lines: impl Fn(&str, &str) -> Vec<(String, String, Option
         .execute(&pool).await.unwrap();
     let slug = format!("binding-change-{}", Uuid::new_v4().simple());
     let built = lines(&backend_path, &frontend_path);
-    let borrowed: Vec<Line> = built.iter().map(|(number, text, path)| (number.as_str(), text.as_str(), path.as_deref())).collect();
-    let tasks = spec::parse_tasks(&checklist(&borrowed)).unwrap();
+    let tasks = spec::parse_tasks(&checklist(&built)).unwrap();
     assert_eq!(tasks.len(), built.len(), "the checklist reads as one task per line");
     let mut repository_ids = vec![backend.as_uuid()];
     if scope_frontend {
@@ -159,10 +216,6 @@ async fn merged_change(lines: impl Fn(&str, &str) -> Vec<(String, String, Option
     ).await;
     assert_eq!(merge_status, StatusCode::OK, "the normal merge route performs the proposal merge: {merge_response}");
     MergedChange { state, pool, backend, frontend, backend_path, frontend_path, spec_change_id, merge_request_id, _repo_root: repo_root }
-}
-
-fn line(number: &str, text: &str, path: Option<&str>) -> (String, String, Option<String>) {
-    (number.to_owned(), text.to_owned(), path.map(str::to_owned))
 }
 
 /// REQ-TRB-002: each repository holds the lines that name it and no other.
@@ -235,4 +288,39 @@ async fn lines_without_a_repository_in_a_change_on_one_repository_all_go_to_it()
 
     assert_eq!(change.numbers_in(change.backend).await, vec!["1.1".to_string(), "1.2".to_string(), "2.1".to_string()]);
     assert_eq!(change.numbers_in(change.frontend).await, Vec::<String>::new(), "a repository outside the scope gets nothing");
+}
+
+/// REQ-TRB-005: a line that declares a dependency on a line of another repository gets its edge, whichever of the two
+/// repositories the queue adopts first; the dependent waits, is not announced as claimable, and opens when its blocker is done.
+async fn a_dependency_across_repositories(blocker_in_backend: bool) {
+    let change = merged_change(
+        move |backend, frontend| {
+            let (blocker_path, dependent_path) = if blocker_in_backend { (backend, frontend) } else { (frontend, backend) };
+            vec![line("1.1", "Build the model", Some(blocker_path)), line("2.1", "Add the page", Some(dependent_path)).after("1.1")]
+        },
+        true,
+    ).await;
+    crate::proposal_adoption::reconcile_all_merged_proposals(&change.state).await.unwrap();
+
+    assert_eq!(change.edges().await, vec![("2.1".to_string(), "1.1".to_string())], "the dependency across repositories has its edge");
+    let (blocker, blocker_status, _) = change.task("1.1").await;
+    let (dependent, dependent_status, reason) = change.task("2.1").await;
+    assert_eq!((blocker_status.as_str(), dependent_status.as_str(), reason.as_deref()), ("open", "blocked", Some("dependencies")), "the dependent waits for its blocker");
+    assert_eq!(change.announced_open(blocker).await, 1, "the blocker is announced as claimable once");
+    assert_eq!(change.announced_open(dependent).await, 0, "the dependent is not announced as claimable while it waits");
+
+    change.state.agent_tasks.claim(blocker, "worker").await.unwrap();
+    change.state.agent_tasks.complete(blocker, "worker").await.unwrap();
+    let opened = change.state.agent_tasks.unblock_dependents(blocker).await.unwrap();
+    assert_eq!(opened.iter().map(|task| task.id).collect::<Vec<_>>(), vec![dependent], "closing the blocker opens the dependent in the other repository");
+}
+
+#[tokio::test]
+async fn a_dependency_on_a_line_of_an_earlier_repository_makes_an_edge_and_the_dependent_waits() {
+    a_dependency_across_repositories(true).await;
+}
+
+#[tokio::test]
+async fn a_dependency_on_a_line_of_a_later_repository_makes_an_edge_before_the_dependent_is_announced() {
+    a_dependency_across_repositories(false).await;
 }

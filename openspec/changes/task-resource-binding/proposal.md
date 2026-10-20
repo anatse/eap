@@ -33,8 +33,7 @@ spike'ом 2.4 ([evidence](../architecture-v2/evidence/2.4-task-entities.md), п
   только scope своего пути (сейчас один репозиторий, TRB-D5).
 - Привязка к репозиторию вне `scope.yaml` change'а отвергается там же: при записи proposal'а по её scope и в
   `adopt` по фактическому `scope.yaml`.
-- Зависимость между задачами разных репозиториев одного change'а — открытый вопрос (design,
-  «Открыто»).
+- Зависимость между задачами разных репозиториев одного change'а получает ребро (решение TRB-D6).
 
 Не входит (Ф1b): `EngineeringChange` как корень области, версия `WorkGraph`, `ResourceRef` не
 репозитория (`deployment_unit` и т.д.), `work_package_id`, nullable `repo_id`, карта задач в
