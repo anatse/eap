@@ -7,7 +7,7 @@
 //! trap and dependencies that exist and do not loop. The parser is reused, not
 //! copied, so what is checked here is what the projection would store.
 
-use crate::{parse_delta_file, parse_tasks, ChangeOperation};
+use crate::{parse_delta_file, parse_tasks, resolve_task_repository_bindings, ChangeOperation, TaskRepositoryScope};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -179,6 +179,25 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
     problems
 }
 
+/// Check a proposal and resolve every task's repository against the scope that
+/// will be written beside the proposal. The same resolver is used by adoption.
+pub fn check_proposal_with_scope(
+    files: &ProposalFiles<'_>,
+    scope: &[TaskRepositoryScope],
+    id_issued: &dyn Fn(&str) -> bool,
+) -> Vec<ProposalProblem> {
+    let mut problems = check_proposal(files, id_issued);
+    if let Ok(tasks) = parse_tasks(files.tasks)
+        && let Err(bindings) = resolve_task_repository_bindings(&tasks, scope)
+    {
+        for binding in bindings {
+            let subject = format!("tasks.md:{}", binding.line_number);
+            problems.push(problem("task_repository_binding", subject, binding.detail));
+        }
+    }
+    problems
+}
+
 /// What a proposing run actually had in front of it: the messages of its conversation and
 /// the files and requirements its own read tools returned. A source a requirement cites
 /// must be in here (REQ-AAP-005): checking the *name* of a file would accept one the agent
@@ -241,9 +260,15 @@ mod tests {
     }
 
     fn run(spec: &str, tasks: &str) -> Vec<ProposalProblem> {
+        let scope = [TaskRepositoryScope { repository_id: uuid::Uuid::nil(), path: "fixture".into() }];
+        run_with_scope(spec, tasks, &scope)
+    }
+
+    fn run_with_scope(spec: &str, tasks: &str, scope: &[TaskRepositoryScope]) -> Vec<ProposalProblem> {
         let specs = [("model-display", spec)];
-        check_proposal(
+        check_proposal_with_scope(
             &ProposalFiles { intent: "# Модель ответа\n", proposal: "# Почему\nЧеловек просит видеть модель.\n", design: "# Дизайн\nСобытие несёт модель.\n", tasks, specs: &specs },
+            scope,
             &issued,
         )
     }
@@ -287,6 +312,43 @@ mod tests {
         let generic = "## 1. Работа\n\n- [ ] 1.1 Реализовать вертикальный срез GOAL-001\n- [ ] 1.2 Запустить repository-native validation\n";
         let found = run(SPEC, generic);
         assert!(codes(&found).contains(&"template_text"), "{found:?}");
+    }
+
+    #[test]
+    fn malformed_repository_binding_is_rejected_by_the_real_proposal_checker() {
+        let malformed = TASKS.replace("ловушка: поле подставляется вручную", "ловушка: поле подставляется вручную; репозиторий:");
+        let found = run(SPEC, &malformed);
+        assert!(found.iter().any(|p| p.code == "task_repository_binding" && p.subject == "tasks.md:5"), "{found:?}");
+    }
+
+    #[test]
+    fn multi_repository_scope_rejects_unbound_lines_with_physical_line_numbers() {
+        let scope = [
+            TaskRepositoryScope { repository_id: uuid::Uuid::new_v4(), path: "services/api".into() },
+            TaskRepositoryScope { repository_id: uuid::Uuid::new_v4(), path: "apps/web".into() },
+        ];
+        let found = run_with_scope(SPEC, TASKS, &scope);
+        let binding_problems = found.iter().filter(|problem| problem.code == "task_repository_binding").collect::<Vec<_>>();
+        assert_eq!(binding_problems.iter().map(|problem| problem.subject.as_str()).collect::<Vec<_>>(), ["tasks.md:5", "tasks.md:9"]);
+    }
+
+    #[test]
+    fn out_of_scope_path_error_names_the_line_and_path() {
+        let scope = [TaskRepositoryScope { repository_id: uuid::Uuid::new_v4(), path: "services/api".into() }];
+        let tasks = TASKS.replace("ловушка: поле подставляется вручную", "ловушка: поле подставляется вручную; репозиторий: old/services-api");
+        let found = run_with_scope(SPEC, &tasks, &scope);
+        assert!(found.iter().any(|problem| problem.code == "task_repository_binding" && problem.subject == "tasks.md:5" && problem.detail.contains("old/services-api")), "{found:?}");
+    }
+
+    #[test]
+    fn duplicate_scope_paths_are_rejected_as_ambiguous() {
+        let scope = [
+            TaskRepositoryScope { repository_id: uuid::Uuid::new_v4(), path: "services/api".into() },
+            TaskRepositoryScope { repository_id: uuid::Uuid::new_v4(), path: "services/api".into() },
+        ];
+        let tasks = TASKS.replace("ловушка: поле подставляется вручную", "ловушка: поле подставляется вручную; репозиторий: services/api");
+        let found = run_with_scope(SPEC, &tasks, &scope);
+        assert!(found.iter().any(|problem| problem.code == "task_repository_binding" && problem.subject == "tasks.md:5" && problem.detail.contains("ambiguous")), "{found:?}");
     }
 
     #[test]

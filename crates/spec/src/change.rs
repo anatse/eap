@@ -133,6 +133,9 @@ pub struct ChangeDelta {
 /// One `- [ ]`/`- [x]` line from `tasks.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChangeTask {
+    /// One-based physical line where this checklist item starts.
+    #[serde(skip)]
+    pub line_number: usize,
     /// The `## <heading>` this task fell under (e.g. `"1. Implementation"`,
     /// verbatim), or `None` for a checkbox with no group heading above it.
     pub section: Option<String>,
@@ -164,8 +167,12 @@ impl ChangeTask {
     /// The one place a task is built, so the structured fields always come
     /// from the same reading of `text` -- REST and MCP cannot diverge.
     pub fn new(section: Option<String>, number: Option<String>, text: String, done: bool, id: Option<uuid::Uuid>) -> Self {
+        Self::new_at_line(section, number, text, done, id, 0)
+    }
+
+    fn new_at_line(section: Option<String>, number: Option<String>, text: String, done: bool, id: Option<uuid::Uuid>, line_number: usize) -> Self {
         let fields = parse_task_line(&text);
-        Self { section, number, text, done, fields, id }
+        Self { section, number, text, done, fields, id, line_number }
     }
 }
 
@@ -303,19 +310,19 @@ fn render_delta_text(requirement: &Requirement) -> String {
 pub fn parse_tasks(content: &str) -> Result<Vec<ChangeTask>, ChangeParseError> {
     check_size(content, MAX_TASKS_BYTES)?;
     // (section, number, text, done) -- a task is only built once its end is known.
-    type Pending = (Option<String>, Option<String>, String, bool);
+    type Pending = (Option<String>, Option<String>, String, bool, usize);
     fn flush(pending: &mut Option<Pending>, tasks: &mut Vec<ChangeTask>) -> Result<(), ChangeParseError> {
-        let Some((section, number, text, done)) = pending.take() else { return Ok(()) };
+        let Some((section, number, text, done, line_number)) = pending.take() else { return Ok(()) };
         if tasks.len() >= MAX_TASKS {
             return Err(ChangeParseError::TooManyTasks { limit: MAX_TASKS, actual: tasks.len() + 1 });
         }
-        tasks.push(ChangeTask::new(section, number, text, done, None));
+        tasks.push(ChangeTask::new_at_line(section, number, text, done, None, line_number));
         Ok(())
     }
     let mut tasks = Vec::new();
     let mut pending: Option<Pending> = None;
     let mut section: Option<String> = None;
-    for raw_line in content.lines() {
+    for (line_index, raw_line) in content.lines().enumerate() {
         let trimmed = raw_line.trim();
         if let Some(rest) = trimmed.strip_prefix("## ") {
             flush(&mut pending, &mut tasks)?;
@@ -343,7 +350,7 @@ pub fn parse_tasks(content: &str) -> Result<Vec<ChangeTask>, ChangeParseError> {
         if text.is_empty() {
             continue;
         }
-        pending = Some((section.clone(), number, text, done));
+        pending = Some((section.clone(), number, text, done, line_index + 1));
     }
     flush(&mut pending, &mut tasks)?;
     Ok(tasks)
