@@ -44,7 +44,7 @@ spike'ом 2.4 ([evidence](../architecture-v2/evidence/2.4-task-entities.md), п
 - Capability: новая `task-resource-binding` (REQ-TRB-001…005).
 - Код: `crates/spec/src/task_line.rs`, `crates/spec/src/proposal_check.rs`,
   `crates/metadata/src/agent_task.rs` (`adopt`), `apps/server/src/proposal_adoption.rs`.
-  `worker.rs` и `controller/lib.rs` не затронуты. Миграции БД нет (TRB-D4, рекомендация).
+  `worker.rs` и `controller/lib.rs` не затронуты. Миграции БД нет (TRB-D4).
 - Документы: описание формата строки в `openspec/config.yaml` (`rules.tasks`).
 - Зависимости от других change'ов: нет. Не пересекается с `model-gateway`.
 - Ограничение: до исправления обход — один change на один репозиторий; после — строки с
