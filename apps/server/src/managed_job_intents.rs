@@ -199,6 +199,7 @@ impl From<IntentRow> for ManagedJobIntentResponse {
 /// whatever the slot count: it owns its slot, and the slot gate is for work not yet started. Callers take the lease lock first
 /// ([`LEASE_LOCK`]), so two of them never count the same free slot.
 fn lease_sql(job_created_rule: &str, pick: &str) -> String {
+    let abandoned = metadata::agent_run::run_abandoned_sql("run");
     format!(
         "WITH candidates AS (
             SELECT intent.id, intent.state, intent.profile_id, intent.profile_version, intent.max_concurrency, intent.updated_at,
@@ -235,7 +236,7 @@ fn lease_sql(job_created_rule: &str, pick: &str) -> String {
                 SELECT slot.profile_id, slot.profile_version
                   FROM managed_job_intent slot LEFT JOIN agent_run run ON run.id = slot.run_id
                  WHERE (slot.state = 'pending' AND slot.lease_expires_at > now())
-                    OR slot.state = 'run_created'
+                    OR (slot.state = 'run_created' AND NOT {abandoned})
                     OR (slot.state = 'job_created' AND (run.status IN ('created', 'running') OR run.finished_at > now() - interval '30 seconds'))
                 UNION ALL
                 -- A retry attempt runs under its own run: the intent still names the first run, which has ended. Until the
@@ -3467,6 +3468,46 @@ mod managed_retry_tests {
         let relet: bool = due.contains(&queue.ids[0]) || sqlx::query_scalar("SELECT lease_expires_at > now() FROM managed_job_intent WHERE id = $1").bind(queue.ids[0]).fetch_one(&pool).await.unwrap();
 
         assert!(relet, "the intent that owns the profile's only slot must still be reconciled");
+    }
+
+    /// REQ-SCR-001: a never-started run older than the abandonment limit releases its managed profile slot.
+    #[tokio::test]
+    async fn an_abandoned_run_created_intent_does_not_hold_its_profile_slot() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let queue = queue(&pool, 1, &[(AgentTaskPriority::Normal, None), (AgentTaskPriority::Normal, None)]).await;
+        let run_id = Uuid::new_v4();
+        PostgresAgentRunRepository::new(pool.clone())
+            .create(NewAgentRun {
+                id: run_id,
+                repo_id: queue.repo_id,
+                system_id: None,
+                spec_change_id: None,
+                agent_task_id: Some(queue.tasks[0]),
+                repository_change_id: None,
+                parent_run_id: None,
+                subject: "controller".into(),
+                token_kind: "agent".into(),
+                harness: "managed".into(),
+                provider: None,
+                model_id: None,
+                profile_id: Some(queue.profile.clone()),
+                profile_version: Some(1),
+                deployment_id: None,
+                deployment_catalog_entity_id: None,
+                deployment_version: None,
+                model_secret_store: None,
+                model_secret_name: None,
+                model_secret_version: None,
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE agent_run SET created_at = now() - interval '25 hours' WHERE id = $1").bind(run_id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE managed_job_intent SET state = 'run_created', run_id = $2 WHERE id = $1")
+            .bind(queue.ids[0]).bind(run_id).execute(&pool).await.unwrap();
+
+        let waiting = queue.sweep_and_leased().await;
+
+        assert!(waiting.contains(&queue.ids[1]), "the abandoned run no longer owns the only profile slot: {waiting:?}");
     }
 
     /// REQ-STS-003 (live run 4.1): the attempts of a chain after the first run under the retry's own run, and the intent still
