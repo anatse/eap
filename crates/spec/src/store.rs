@@ -711,6 +711,62 @@ async fn load_product_process_execution_by_id(tx: &mut sqlx::Transaction<'_, sql
         .map_err(|error| Error::Other(format!("failed to read created product-process execution: {error}")))
 }
 
+/// REQ-ENC-004, decision D3 (outcome (ii)): the lines of an adopted change whose definition changed in Git make a new version of
+/// the graph. The new version is a row (`work_graph_version`) that names the source it was read from. A task of a changed line that
+/// has not started (`open`, `blocked`) takes the new definition in place and the new version; a task that is under way or finished
+/// keeps what it was created from. Every such task gets a `definition_changed` event in its history. A changed line nobody has
+/// adopted creates no version: there is no graph to version.
+async fn record_definition_changes(conn: &mut sqlx::PgConnection, change_id: Uuid, slug: &str, source_sha: &str, changed_lines: &[Uuid]) -> Result<()> {
+    if changed_lines.is_empty() {
+        return Ok(());
+    }
+    let tasks: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, status FROM agent_task WHERE spec_change_task_id = ANY($1) ORDER BY id")
+        .bind(changed_lines)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read the tasks of the changed lines of change {slug:?}: {e}")))?;
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let version: i32 = sqlx::query_scalar(
+        "INSERT INTO work_graph_version (spec_change_id, version, source_sha, reason) \
+         SELECT $1, COALESCE(MAX(version), 1) + 1, $2, 'definition_changed' FROM work_graph_version WHERE spec_change_id = $1 \
+         RETURNING version",
+    )
+    .bind(change_id)
+    .bind(source_sha)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| Error::Other(format!("failed to record a new graph version of change {slug:?}: {e}")))?;
+    for (task_id, status) in tasks {
+        let in_place = matches!(status.as_str(), "open" | "blocked");
+        if in_place {
+            sqlx::query(
+                "UPDATE agent_task t SET \
+                    title = 'Implement OpenSpec task ' || COALESCE(sct.number, 'item') || \
+                            CASE WHEN sct.text = '' THEN '' ELSE ': ' || left(regexp_replace(sct.text, '\\s+', ' ', 'g'), 180) END, \
+                    description = 'Adopted from OpenSpec change ' || $2 || ': ' || sct.text, \
+                    graph_version = $3, updated_at = now() \
+                 FROM spec_change_task sct WHERE t.id = $1 AND sct.id = t.spec_change_task_id",
+            )
+            .bind(task_id)
+            .bind(slug)
+            .bind(version)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| Error::Other(format!("failed to update task {task_id} to the new definition: {e}")))?;
+        }
+        sqlx::query("SELECT agent_task_event_add($1, 'definition_changed', NULL, NULL, jsonb_build_object('graph_version', $2::int, 'updated_in_place', $3::boolean))")
+            .bind(task_id)
+            .bind(version)
+            .bind(in_place)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| Error::Other(format!("failed to record the changed definition in the history of task {task_id}: {e}")))?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct SpecStore {
     db_pool: PgPool,
@@ -2570,9 +2626,11 @@ impl SpecStore {
             }
 
             let mut current_task_ids = Vec::with_capacity(change.tasks.len());
+            // The lines whose text changed while the work they describe was still ahead (REQ-ENC-004).
+            let mut changed_lines: Vec<Uuid> = Vec::new();
             for (position, task) in change.tasks.iter().enumerate() {
-                let existing: Option<(Uuid,)> = sqlx::query_as(
-                    "SELECT id FROM spec_change_task \
+                let existing: Option<(Uuid, String, bool)> = sqlx::query_as(
+                    "SELECT id, text, done FROM spec_change_task \
                      WHERE spec_change_id = $1 \
                        AND section IS NOT DISTINCT FROM $2 \
                        AND number IS NOT DISTINCT FROM $3 \
@@ -2584,7 +2642,12 @@ impl SpecStore {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(|e| Error::Other(format!("failed to find existing task for change {:?}: {e}", change.slug)))?;
-                let task_id = if let Some((task_id,)) = existing {
+                let task_id = if let Some((task_id, old_text, old_done)) = existing {
+                    // A line that is done in Git, before or after this import, is finished work: an edit of it is a note, not a
+                    // new definition. Only the text of a line whose work is still ahead is a definition that changed.
+                    if old_text != task.text && !old_done && !task.done {
+                        changed_lines.push(task_id);
+                    }
                     sqlx::query("UPDATE spec_change_task SET text = $2, done = $3, position = $4 WHERE id = $1")
                         .bind(task_id)
                         .bind(&task.text)
@@ -2614,6 +2677,7 @@ impl SpecStore {
                 };
                 current_task_ids.push(task_id);
             }
+            record_definition_changes(&mut tx, change_id, &change.slug, &change.created_from_sha, &changed_lines).await?;
             sqlx::query(
                 "DELETE FROM spec_change_task sct \
                  WHERE sct.spec_change_id = $1 \

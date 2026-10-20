@@ -104,6 +104,38 @@ impl MergedChange {
             .unwrap()
     }
 
+    /// The tasks.md of the change read again from Git at `sha`: the import the platform runs after a merge. `done` names the lines
+    /// that are checked off in the new text.
+    async fn reimport(&self, lines: &[Line], done: &[&str], sha: &str) {
+        let slug: String = sqlx::query_scalar("SELECT slug FROM spec_change WHERE id = $1").bind(self.spec_change_id).fetch_one(&self.pool).await.unwrap();
+        let mut text = checklist(lines);
+        for number in done {
+            text = text.replace(&format!("- [ ] {number} "), &format!("- [x] {number} "));
+        }
+        let repository_ids = self.state.spec.list_repository_changes(self.system_id.as_uuid(), &slug).await.unwrap().into_iter().map(|c| c.repo_id.as_uuid()).collect();
+        self.state.spec.replace_changes(self.backend, self.system_id.as_uuid(), &[spec::ParsedChangeInput {
+            slug, title: Some("A change with bound lines".to_string()), proposal: Some("Each line names its repository".to_string()),
+            created_from_sha: sha.to_owned(), archived_at: None, repository_ids, deltas: vec![], tasks: spec::parse_tasks(&text).unwrap(),
+        }]).await.unwrap();
+    }
+
+    /// The versions of the graph written for the change, as (version, source sha, reason).
+    async fn versions(&self) -> Vec<(i32, String, String)> {
+        sqlx::query_as("SELECT version, source_sha, reason FROM work_graph_version WHERE spec_change_id = $1 ORDER BY version")
+            .bind(self.spec_change_id).fetch_all(&self.pool).await.unwrap()
+    }
+
+    /// The `definition_changed` events of a task: their data.
+    async fn definition_events(&self, task_id: Uuid) -> Vec<serde_json::Value> {
+        sqlx::query_scalar("SELECT data FROM agent_task_event WHERE task_id = $1 AND kind = 'definition_changed' ORDER BY seq")
+            .bind(task_id).fetch_all(&self.pool).await.unwrap()
+    }
+
+    async fn title_and_version(&self, number: &str) -> (String, Option<i32>) {
+        sqlx::query_as("SELECT a.title, a.graph_version FROM agent_task a JOIN spec_change_task s ON s.id = a.spec_change_task_id WHERE s.spec_change_id = $1 AND s.number = $2")
+            .bind(self.spec_change_id).bind(number).fetch_one(&self.pool).await.unwrap()
+    }
+
     async fn task_count(&self) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE spec_change_task_id IN (SELECT id FROM spec_change_task WHERE spec_change_id = $1)")
             .bind(self.spec_change_id)
@@ -562,4 +594,98 @@ async fn a_later_version_is_the_current_one_and_a_task_adopted_afterwards_carrie
     let version_of = |number: &str| graph["packages"].as_array().unwrap().iter().find(|package| package["number"] == number).unwrap_or_else(|| panic!("no package {number}: {graph}"))["graph_version"].clone();
     assert_eq!(version_of("1.1"), 1, "a task adopted at version 1 keeps it");
     assert_eq!(version_of("9.9"), 3, "a task adopted at version 3 carries it");
+}
+
+// ---- REQ-ENC-004: a definition that changed in Git ----------------------------------------------------------------------
+
+/// The lines of `adopted_three_repository_change` (its filler is empty, which leaves a trailing space in each text), with the text of the lines named in `changed` replaced.
+fn lines_of(change: &MergedChange, changed: &[(&str, &str)]) -> Vec<Line> {
+    let text = |number: &str, default: &str| changed.iter().find(|(n, _)| *n == number).map_or(default.to_owned(), |(_, t)| (*t).to_owned());
+    vec![
+        line("1.1", &text("1.1", "Build the model "), Some(&change.backend_path)),
+        line("2.1", &text("2.1", "Add the page "), Some(&change.frontend_path)).after("1.1"),
+        line("3.1", &text("3.1", "Document the page "), Some(&change.third_path)).after("2.1"),
+        line("3.2", &text("3.2", "Tidy the docs "), Some(&change.third_path)),
+    ]
+}
+
+async fn set_status(change: &MergedChange, number: &str, status: &str) -> Uuid {
+    let (id, _, _) = change.task(number).await;
+    sqlx::query("UPDATE agent_task SET status = $2 WHERE id = $1").bind(id).bind(status).execute(&change.pool).await.unwrap();
+    id
+}
+
+/// An open task of a line whose text changed takes the new definition and the new version in place; the others keep version 1.
+#[tokio::test]
+async fn a_changed_line_of_an_open_task_makes_a_new_version_and_updates_the_task_in_place() {
+    let (change, _app, _token) = adopted_three_repository_change(0).await;
+    let (open_id, status, _) = change.task("2.1").await;
+    assert!(matches!(status.as_str(), "open" | "blocked"), "the fixture: an adopted task has not started: {status}");
+    change.reimport(&lines_of(&change, &[("2.1", "Add the page and its route")]), &[], "sha-after-edit").await;
+
+    assert_eq!(change.versions().await, vec![(2, "sha-after-edit".to_owned(), "definition_changed".to_owned())]);
+    let (title, version) = change.title_and_version("2.1").await;
+    assert!(title.contains("Add the page and its route"), "the title follows the new text: {title}");
+    assert_eq!(version, Some(2));
+    assert_eq!(change.title_and_version("1.1").await.1, Some(1), "a line that did not change keeps its version");
+    assert_eq!(change.definition_events(open_id).await, vec![serde_json::json!({"graph_version": 2, "updated_in_place": true})]);
+    let (untouched, _, _) = change.task("3.2").await;
+    assert!(change.definition_events(untouched).await.is_empty(), "an unchanged line gets no event");
+}
+
+/// A task that is under way keeps what it was created from; its history says the definition changed.
+#[tokio::test]
+async fn a_changed_line_of_a_task_under_way_is_not_rewritten_and_its_history_says_so() {
+    let (change, _app, _token) = adopted_three_repository_change(0).await;
+    let id = set_status(&change, "1.1", "in_progress").await;
+    let before = change.title_and_version("1.1").await;
+    change.reimport(&lines_of(&change, &[("1.1", "Build the model differently")]), &[], "sha-after-edit").await;
+
+    assert_eq!(change.versions().await.len(), 1, "the new version exists");
+    assert_eq!(change.title_and_version("1.1").await, before, "the task under way is not rewritten");
+    assert_eq!(change.definition_events(id).await, vec![serde_json::json!({"graph_version": 2, "updated_in_place": false})]);
+}
+
+/// A line checked off in Git, with or without a note, is finished work and not a new definition.
+#[tokio::test]
+async fn a_line_that_is_done_in_git_makes_no_version() {
+    let (change, _app, _token) = adopted_three_repository_change(0).await;
+    change.reimport(&lines_of(&change, &[("1.1", "Build the model. Сделано: commit abc")]), &["1.1"], "sha-done").await;
+    assert!(change.versions().await.is_empty(), "a done note is not a changed definition");
+    // A note added to a line that was already done is not one either.
+    change.reimport(&lines_of(&change, &[("1.1", "Build the model. Сделано: commit abc, then def")]), &["1.1"], "sha-done-2").await;
+    assert!(change.versions().await.is_empty());
+}
+
+/// The same text read again makes nothing.
+#[tokio::test]
+async fn the_same_text_read_again_makes_no_version() {
+    let (change, _app, _token) = adopted_three_repository_change(0).await;
+    change.reimport(&lines_of(&change, &[]), &[], "sha-same").await;
+    assert!(change.versions().await.is_empty());
+    let (id, _, _) = change.task("1.1").await;
+    assert!(change.definition_events(id).await.is_empty());
+}
+
+/// A changed line nobody adopted has no task whose graph could change: there is no version.
+#[tokio::test]
+async fn a_changed_line_without_a_task_makes_no_version() {
+    let (change, _app, _token) = adopted_three_repository_change(0).await;
+    sqlx::query("DELETE FROM agent_task WHERE spec_change_task_id IN (SELECT id FROM spec_change_task WHERE spec_change_id = $1 AND number = '3.2')")
+        .bind(change.spec_change_id).execute(&change.pool).await.unwrap();
+    change.reimport(&lines_of(&change, &[("3.2", "Tidy the docs, all of them")]), &[], "sha-edit").await;
+    assert!(change.versions().await.is_empty());
+}
+
+/// Two edits in turn make versions 2 and 3, and a task takes the version of the edit that changed it.
+#[tokio::test]
+async fn two_changes_in_turn_make_versions_two_and_three() {
+    let (change, _app, _token) = adopted_three_repository_change(0).await;
+    change.reimport(&lines_of(&change, &[("2.1", "Add the page v2")]), &[], "sha-2").await;
+    change.reimport(&lines_of(&change, &[("2.1", "Add the page v2"), ("3.2", "Tidy the docs v3")]), &[], "sha-3").await;
+
+    let versions: Vec<i32> = change.versions().await.into_iter().map(|(v, _, _)| v).collect();
+    assert_eq!(versions, vec![2, 3]);
+    assert_eq!(change.title_and_version("2.1").await.1, Some(2), "the second edit did not touch this line");
+    assert_eq!(change.title_and_version("3.2").await.1, Some(3));
 }
