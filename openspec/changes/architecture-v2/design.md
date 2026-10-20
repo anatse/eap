@@ -605,7 +605,7 @@ erDiagram
 задач, каждый репозиторий получил все три
 (`evidence/2.4-task-entities.md`). Следствие [частично подтверждено прогоном 2026-10-20: платформа принимает резерв
 и создаёт run для чужой копии, работа worker'а не прогонялась,
-`changes/task-resource-binding/evidence/dispatch-of-misplaced-task.md`]: для multi-repo change'а
+`changes/archive/2026-10-20-task-resource-binding/evidence/dispatch-of-misplaced-task.md`]: для multi-repo change'а
 managed dispatcher отправит агентов выполнять задачу бэкенда в репозитории
 фронтенда и наоборот. Для
 однорепозиторных change'ов (весь текущий MVP) дефект не проявляется. Это

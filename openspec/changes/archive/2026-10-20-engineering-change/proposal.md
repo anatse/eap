@@ -6,7 +6,7 @@
 `design.md`, раздел 24 (строка Ф1), разделы 7 и 8. Проверка кода `master` `c2ef7544a`:
 
 - Ф1a закрыл привязку строки к репозиторию, рёбра между репозиториями и отказ до первой задачи
-  (`openspec/changes/task-resource-binding/evidence/`). Change на несколько репозиториев теперь даёт задачи
+  (`openspec/changes/archive/2026-10-20-task-resource-binding/evidence/`). Change на несколько репозиториев теперь даёт задачи
   в своих репозиториях с рёбрами, а `agent_run` уже несёт `spec_change_id`, `repository_change_id` и
   `agent_task_id` (`db/changelogs/0079-agent-run.sql:11`). Часть exit-критерия Ф1 выполнена.
 - «Один граф» одним ответом получить нельзя. `list_change_tasks` отдаёт задачи, сгруппированные по репозиториям,
