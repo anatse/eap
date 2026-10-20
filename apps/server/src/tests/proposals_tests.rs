@@ -30,6 +30,36 @@ use super::*;
         mcp_call_tool(&fixture.app, &session_id, Some(&fixture.grant), tool, arguments).await
     }
 
+    async fn new_proposal_run(fixture: &ProposalFixture) -> (Uuid, String) {
+        let session_id = mcp_initialize(&fixture.app).await;
+        let made = mcp_call_tool(&fixture.app, &session_id, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test"
+        })).await;
+        let run = &made["result"]["structuredContent"];
+        assert!(run.is_object(), "a new proposal run must be created: {made}");
+        (Uuid::parse_str(run["id"].as_str().unwrap()).unwrap(), format!("Bearer {}", run["grant_token"].as_str().unwrap()))
+    }
+
+    async fn call_with_grant(fixture: &ProposalFixture, grant: &str, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+        let session_id = mcp_initialize(&fixture.app).await;
+        mcp_call_tool(&fixture.app, &session_id, Some(grant), tool, arguments).await
+    }
+
+    async fn read_seed_txt_for_run(fixture: &ProposalFixture, run_id: Uuid, grant: &str) {
+        let read = call_with_grant(fixture, grant, "get_file_content", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(), "path": "seed.txt", "agent_run_id": run_id
+        })).await;
+        assert!(read["result"]["structuredContent"].is_object(), "each revision run must read its source: {read}");
+    }
+
+    async fn submit_for_run(fixture: &ProposalFixture, run_id: Uuid, grant: &str, event: &str, mut proposal: serde_json::Value) -> serde_json::Value {
+        proposal["repo_id"] = serde_json::json!(fixture.repo_id.as_uuid());
+        proposal["session_id"] = serde_json::json!(fixture.session_id);
+        proposal["agent_run_id"] = serde_json::json!(run_id);
+        proposal["client_event_id"] = serde_json::json!(event);
+        call_with_grant(fixture, grant, "submit_proposal", proposal).await
+    }
+
     async fn actual_gateway_tools_list(fixture: &ProposalFixture) -> serde_json::Value {
         let session_id = mcp_initialize(&fixture.app).await;
         let response = fixture.app.clone().oneshot(Request::post("/mcp")
@@ -175,7 +205,9 @@ use super::*;
 
         let mut revised = a_real_proposal(&fixture.ids);
         revised["design"] = serde_json::json!("# Дизайн\nПравка после замечания ревью: событие ответа несёт модель запуска и его провайдера.\n");
-        let second = output(&submit(&fixture, "proposal-2", revised).await);
+        let (run_id, grant) = new_proposal_run(&fixture).await;
+        read_seed_txt_for_run(&fixture, run_id, &grant).await;
+        let second = output(&submit_for_run(&fixture, run_id, &grant, "proposal-2", revised).await);
         assert_eq!(second["outcome"], "updated", "{second}");
         assert_eq!(second["merge_request_id"], first["merge_request_id"], "the same merge request, not a second one");
         assert_ne!(second["commit"], first["commit"], "a real new commit");
@@ -212,11 +244,19 @@ use super::*;
         left["design"] = serde_json::json!("# Дизайн\nПравка слева.\n");
         let mut right = a_real_proposal(&fixture.ids);
         right["design"] = serde_json::json!("# Дизайн\nПравка справа.\n");
-        let (a, b) = tokio::join!(submit(&fixture, "proposal-left", left), submit(&fixture, "proposal-right", right));
+        let (left_run, left_grant) = new_proposal_run(&fixture).await;
+        let (right_run, right_grant) = new_proposal_run(&fixture).await;
+        read_seed_txt_for_run(&fixture, left_run, &left_grant).await;
+        read_seed_txt_for_run(&fixture, right_run, &right_grant).await;
+        let (a, b) = tokio::join!(
+            submit_for_run(&fixture, left_run, &left_grant, "proposal-left", left),
+            submit_for_run(&fixture, right_run, &right_grant, "proposal-right", right),
+        );
         let landed: Vec<&serde_json::Value> = [&a, &b].into_iter().filter(|answer| answer["result"]["structuredContent"]["outcome"] == "updated").collect();
         let refused: Vec<&serde_json::Value> = [&a, &b].into_iter().filter(|answer| answer["result"]["structuredContent"]["outcome"] != "updated").collect();
         assert_eq!((landed.len(), refused.len()), (1, 1), "exactly one revision lands: {a} / {b}");
-        assert!(error_text(refused[0]).contains("failed to update branch"), "the loser is refused by the ref update, not overwritten: {}", refused[0]);
+        let refusal = error_text(refused[0]);
+        assert!(refusal.contains("failed to update branch") || refusal.contains("submission is in progress"), "the loser is serialized or refused by the ref update, never overwritten: {}", refused[0]);
         let branch = first["branch"].as_str().unwrap();
         let tip = fixture.git_backend.list_refs(fixture.repo_id).await.unwrap().into_iter().find(|r| r.name == format!("refs/heads/{branch}")).unwrap().target;
         assert_eq!(tip.to_string(), landed[0]["result"]["structuredContent"]["commit"].as_str().unwrap(), "the branch holds the revision that landed");
@@ -235,7 +275,9 @@ use super::*;
         sqlx::query("UPDATE merge_request SET status = 'closed', closed_at = now() WHERE id = $1").bind(mr_id).execute(&fixture.pool).await.unwrap();
 
         let revised = a_real_proposal(&fixture.ids);
-        let second = submit(&fixture, "proposal-2", revised).await;
+        let (run_id, grant) = new_proposal_run(&fixture).await;
+        read_seed_txt_for_run(&fixture, run_id, &grant).await;
+        let second = submit_for_run(&fixture, run_id, &grant, "proposal-2", revised).await;
         let message = second["error"]["message"].as_str().or_else(|| second["result"]["content"][0]["text"].as_str()).unwrap_or_default();
         assert!(message.contains("not open"), "the refusal must name the real reason (the merge request is no longer open), not a generic branch-exists error: {second}");
         assert_eq!(proposal_merge_requests(&fixture).await, 1, "no second merge request was created either");
@@ -1030,7 +1072,9 @@ use super::*;
         let mut edited = a_real_proposal(&fixture.ids);
         edited["intent"] = serde_json::json!("# Another intent\n");
         edited["slug"] = serde_json::json!("show-model-again");
-        let again = submit(&fixture, "proposal-2", edited).await;
+        let (run_id, grant) = new_proposal_run(&fixture).await;
+        read_seed_txt_for_run(&fixture, run_id, &grant).await;
+        let again = submit_for_run(&fixture, run_id, &grant, "proposal-2", edited).await;
         assert_eq!(output(&again)["outcome"], "created", "{again}");
         let after = fixture.state.conversations.get_session(fixture.session_id).await.unwrap();
         assert_ne!(after.intent_sha.as_deref(), Some(intent.as_str()));
