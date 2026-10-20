@@ -231,4 +231,5 @@
     <include file="0211-managed-retry-active-time.sql" relativeToChangelogFile="true"/>
     <include file="0212-agent-run-gateway-mode.sql" relativeToChangelogFile="true"/>
     <include file="0213-model-gateway-usage-observation.sql" relativeToChangelogFile="true"/>
+    <include file="0214-product-process-human-hook-operations-trace.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
