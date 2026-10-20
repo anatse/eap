@@ -205,6 +205,10 @@ pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> 
         }
         bound_task_ids.push(task_ids);
     }
+    // Every repository is adopted before anything is announced: the last `adopt` sees every task of the change, so a
+    // dependency across repositories (REQ-TRB-005) has its edge, and its dependent is `blocked`, before the first
+    // dependent could be announced as claimable.
+    let mut adopted = Vec::with_capacity(repository_changes.len());
     for (repository_change, task_ids) in repository_changes.into_iter().zip(bound_task_ids) {
         let tasks = state
             .agent_tasks
@@ -223,6 +227,9 @@ pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> 
                 repository_change.repo_id
             )));
         }
+        adopted.push((repository_change, tasks));
+    }
+    for (repository_change, tasks) in adopted {
         state
             .spec
             .mark_repository_change_in_progress(system_id, &slug, repository_change.repo_id)
