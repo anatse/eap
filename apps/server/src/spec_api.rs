@@ -1789,9 +1789,13 @@ pub async fn adopt_spec_change(
         }
     }
 
+    let task_ids = match state.spec.tasks_bound_to_repository_change(state.metadata.as_ref(), system_id.as_uuid(), &slug, repository_change.id).await {
+        Ok(task_ids) => task_ids,
+        Err(error) => return error_response(error),
+    };
     let tasks = match state
         .agent_tasks
-        .adopt(repository_change.spec_change_id, repository_change.id, repo_id, &slug, &claims.subject)
+        .adopt(repository_change.spec_change_id, repository_change.id, repo_id, &slug, &claims.subject, &task_ids)
         .await
     {
         Ok(tasks) if !tasks.is_empty() => tasks,
