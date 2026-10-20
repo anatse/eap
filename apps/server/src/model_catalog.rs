@@ -796,26 +796,26 @@ pub(crate) async fn require_platform_secret(state: &AppState, org_id: Uuid, kind
 /// Why a registry's credentials cannot be used (the secret is not where or what it must be), or a failure of the platform itself.
 enum RegistryCredentialsError {
     Unusable(String),
-    Internal(Response),
+    Internal(Box<Response>),
 }
 
 /// The registry's pull credentials, when it has any: a platform secret holding `username:password`, split at the FIRST colon (a password
 /// may hold colons). A secret held outside the platform cannot be read here, and an image of such a registry cannot be verified.
 async fn registry_credentials_core(state: &AppState, org_id: Uuid, registry: &Value) -> Result<Option<crate::oci_registry::Credentials>, RegistryCredentialsError> {
-    let secret = &registry["secret_ref"];
+    let Some(secret) = registry.get("secret_ref") else { return Ok(None) };
     if secret.is_null() {
         return Ok(None);
     }
-    if secret["store"].as_str() != Some("platform") {
+    if secret.get("store").and_then(Value::as_str) != Some("platform") {
         return Err(RegistryCredentialsError::Unusable("its credentials are held outside the platform, which cannot read them".to_owned()));
     }
-    let name = secret["name"].as_str().unwrap_or_default();
+    let name = secret.get("name").and_then(Value::as_str).unwrap_or_default();
     let row: Option<(Uuid,)> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2")
         .bind(org_id)
         .bind(name)
         .fetch_optional(&state.db_pool)
         .await
-        .map_err(|e| RegistryCredentialsError::Internal(error_response(Error::Other(e.to_string()))))?;
+        .map_err(|e| RegistryCredentialsError::Internal(Box::new(error_response(Error::Other(e.to_string())))))?;
     let Some((secret_id,)) = row else {
         return Err(RegistryCredentialsError::Unusable(format!("secret {name} does not exist in this organization")));
     };
@@ -833,7 +833,7 @@ async fn registry_credentials_core(state: &AppState, org_id: Uuid, registry: &Va
 async fn registry_credentials(state: &AppState, org_id: Uuid, registry_slug: &str, registry: &Value) -> Result<Option<crate::oci_registry::Credentials>, Response> {
     registry_credentials_core(state, org_id, registry).await.map_err(|failure| match failure {
         RegistryCredentialsError::Unusable(why) => (StatusCode::UNPROCESSABLE_ENTITY, format!("registry {registry_slug}: {why}")).into_response(),
-        RegistryCredentialsError::Internal(response) => response,
+        RegistryCredentialsError::Internal(response) => *response,
     })
 }
 
@@ -868,28 +868,28 @@ pub async fn registry_pull_credential(State(state): State<AppState>, headers: He
         return Err(error_response(Error::Forbidden("the run repository has no organization".into())));
     };
     let profiles = state.model_catalog.list(Some(org_id), Some(CatalogKind::Profile)).await.map_err(error_response)?;
-    let current = profiles.iter().find(|p| p.slug == profile_slug).filter(|p| p.body["ready"] == true)
+    let current = profiles.iter().find(|p| p.slug == profile_slug).filter(|p| p.body.get("ready").and_then(Value::as_bool) == Some(true))
         .ok_or_else(|| error_response(Error::Conflict("the run's profile was revoked or is not ready".into())))?;
     let claims = require_admin(&state, claims, org_id, Some(current)).await?;
     let pinned = state.model_catalog.get_version(current.id, profile_version).await.map_err(error_response)?;
-    let image_slug = pinned.body["image"].as_str().filter(|slug| !slug.is_empty())
+    let image_slug = pinned.body.get("image").and_then(Value::as_str).filter(|slug| !slug.is_empty())
         .ok_or_else(|| error_response(Error::Conflict("the run's profile names no image of the catalog".into())))?;
     let images = state.model_catalog.list(Some(org_id), Some(CatalogKind::Image)).await.map_err(error_response)?;
-    let image = images.iter().find(|image| image.slug == image_slug).filter(|image| image.body["deleted"] != true)
+    let image = images.iter().find(|image| image.slug == image_slug).filter(|image| image.body.get("deleted").and_then(Value::as_bool) != Some(true))
         .ok_or_else(|| error_response(Error::Conflict("the run's image is no longer in the catalog".into())))?;
     let registries = state.model_catalog.list(Some(org_id), Some(CatalogKind::Registry)).await.map_err(error_response)?;
-    let registry_slug = image.body["registry"].as_str().unwrap_or_default();
-    let registry = registries.iter().find(|registry| registry.slug == registry_slug && registry.body["deleted"] != true)
+    let registry_slug = image.body.get("registry").and_then(Value::as_str).unwrap_or_default();
+    let registry = registries.iter().find(|registry| registry.slug == registry_slug && registry.body.get("deleted").and_then(Value::as_bool) != Some(true))
         .ok_or_else(|| error_response(Error::Conflict("the registry of the run's image is no longer in the catalog".into())))?;
     let credentials = match registry_credentials_core(&state, org_id, &registry.body).await {
         Ok(Some(credentials)) => credentials,
         Ok(None) => return Ok(StatusCode::NO_CONTENT.into_response()),
         Err(RegistryCredentialsError::Unusable(why)) => return Err(error_response(Error::Conflict(format!("registry {registry_slug}: {why}")))),
-        Err(RegistryCredentialsError::Internal(response)) => return Err(response),
+        Err(RegistryCredentialsError::Internal(response)) => return Err(*response),
     };
-    let reference = image.body["reference"].as_str().unwrap_or_default();
+    let reference = image.body.get("reference").and_then(Value::as_str).unwrap_or_default();
     let registry_host = metadata::model_catalog::reference_host(reference).ok_or_else(|| error_response(Error::Conflict("the image reference has no host".into())))?;
-    let secret_name = registry.body["secret_ref"]["name"].as_str().unwrap_or_default().to_owned();
+    let secret_name = registry.body.get("secret_ref").and_then(|secret| secret.get("name")).and_then(Value::as_str).unwrap_or_default().to_owned();
     let event = events::ModelCatalogChanged {
         org_id: org_id.to_string(), entity_id: Some(registry.id.to_string()),
         kind: Some("secret".to_owned()), slug: Some(secret_name), version: None,

@@ -1003,6 +1003,7 @@ async fn reserve_retry_in_db(
 }
 
 // Deliberate: the reservation takes the chain's whole decision as arguments, as `reserve_retry_in_db` does.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn reserve_retry_paused(
     pool: &sqlx::PgPool, repo_id: RepoId, intent_id: Uuid, expected_run_id: Uuid,
