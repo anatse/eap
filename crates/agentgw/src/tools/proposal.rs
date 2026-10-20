@@ -374,8 +374,10 @@ impl AgentGateway {
             message_sequences: events.iter().filter(|event| event.kind == "message").map(|event| event.sequence).collect(),
             seen: seen_rows.into_iter().map(|(kind, reference)| format!("{kind}:{reference}")).collect(),
         };
+        let repository = self.metadata.get_repository(repo_id).await.map_err(|error| McpError::internal_error(format!("failed to resolve repository scope: {error}"), None))?;
+        let repository_scope = [spec::TaskRepositoryScope { repository_id: repo_id.as_uuid(), path: repository.path.to_string() }];
         let proposal_files = spec::ProposalFiles { intent: &candidate.intent, proposal: &candidate.proposal, design: &candidate.design, tasks: &candidate.tasks, specs: &specs };
-        let mut problems = spec::check_proposal(&proposal_files, &|id| issued.contains(id));
+        let mut problems = spec::check_proposal_with_scope(&proposal_files, &repository_scope, &|id| issued.contains(id));
         problems.extend(spec::check_sources(&proposal_files, &ledger));
 
         // A review follow-up answers every open issue of the merge request it revises: the

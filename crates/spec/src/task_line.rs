@@ -53,6 +53,82 @@ pub struct TaskFields {
     pub trap: Option<String>,
 }
 
+/// A repository participating in the task's change scope. `path` is the
+/// repository path as it exists in the scope declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRepositoryScope {
+    pub repository_id: uuid::Uuid,
+    pub path: String,
+}
+
+/// One invalid repository binding, anchored to the physical tasks.md line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRepositoryBindingProblem {
+    pub line_number: usize,
+    pub path: Option<String>,
+    pub detail: String,
+}
+
+/// Resolved repository for one parsed checklist item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRepositoryBinding {
+    /// Zero-based index in the `ChangeTask` slice passed to the resolver.
+    pub task_index: usize,
+    pub line_number: usize,
+    pub repository_id: uuid::Uuid,
+}
+
+/// Resolve each task against repository scope using the rules shared by
+/// proposal validation and adoption. A single-repository scope supplies the
+/// default for unbound lines.
+pub fn resolve_task_repository_bindings(
+    tasks: &[crate::ChangeTask],
+    scope: &[TaskRepositoryScope],
+) -> Result<Vec<TaskRepositoryBinding>, Vec<TaskRepositoryBindingProblem>> {
+    let mut problems = Vec::new();
+    let mut bindings = Vec::with_capacity(tasks.len());
+    for (task_index, task) in tasks.iter().enumerate() {
+        let line_number = task.line_number;
+        if let Some(error) = &task.fields.repository_binding_error {
+            problems.push(TaskRepositoryBindingProblem {
+                line_number,
+                path: None,
+                detail: format!("malformed repository binding: {error}"),
+            });
+            continue;
+        }
+        let Some(path) = &task.fields.repository_path else {
+            if scope.len() > 1 {
+                problems.push(TaskRepositoryBindingProblem {
+                    line_number,
+                    path: None,
+                    detail: "repository binding is required when the change has multiple repositories".into(),
+                });
+            } else if let Some(repository) = scope.first() {
+                bindings.push(TaskRepositoryBinding { task_index, line_number, repository_id: repository.repository_id });
+            } else {
+                problems.push(TaskRepositoryBindingProblem { line_number, path: None, detail: "the change scope has no repositories".into() });
+            }
+            continue;
+        };
+        let matches = scope.iter().filter(|repository| repository.path == *path).collect::<Vec<_>>();
+        match matches.as_slice() {
+            [] => problems.push(TaskRepositoryBindingProblem {
+                line_number,
+                path: Some(path.clone()),
+                detail: format!("repository path {path:?} is outside the change scope"),
+            }),
+            [repository] => bindings.push(TaskRepositoryBinding { task_index, line_number, repository_id: repository.repository_id }),
+            _ => problems.push(TaskRepositoryBindingProblem {
+                line_number,
+                path: Some(path.clone()),
+                detail: format!("repository path {path:?} is ambiguous within the change scope"),
+            }),
+        }
+    }
+    if problems.is_empty() { Ok(bindings) } else { Err(problems) }
+}
+
 /// Top-level `( … )` groups outside backticks, as byte ranges including the parens.
 fn paren_groups(text: &str) -> Vec<(usize, usize)> {
     let mut groups = Vec::new();
