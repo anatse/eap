@@ -253,6 +253,7 @@ impl Worker {
         self.checkpoint_propose(&checkpoint, "started").await?;
         // The last tool call, when it failed: what the reminder to a model that fell silent should name.
         let round_limit = self.config.max_model_rounds.min(agent_controller_core::propose::MAX_ROUNDS);
+        let deadline_rounds = self.config.skills.as_ref().and_then(|profile| profile.write_deadline_rounds).unwrap_or(agent_controller_core::propose::DEFAULT_WRITE_DEADLINE_ROUNDS);
         while let Some(round) = checkpoint.loop_state.begin_turn_with_limit(round_limit) {
             if checkpoint.loop_state.tool_calls() >= self.config.max_tool_calls {
                 self.report_propose_terminal("failed", "the pinned profile tool-call limit was reached", "tool_call_limit").await.ok();
@@ -260,7 +261,18 @@ impl Worker {
                 bail!("proposal stopped at the pinned profile tool-call limit ({})", self.config.max_tool_calls);
             }
             self.emit(HarnessEvent::ModelTurnStarted { round });
-            let turn = match self.managed_model_turn("propose", checkpoint.loop_state.messages(), &tools, agent_controller_core::propose::tool_choice(json_content_mode)).await {
+            // The last rounds offer only what ends the run (REQ-HTE-002): a model that only reads is told so
+            // once, and is shown, and may call, nothing else. `tools` stays the list the run was started with.
+            let (tools_now, offered_now): (Vec<Value>, Vec<String>) = if agent_controller_core::propose::in_write_deadline(round, round_limit, deadline_rounds) {
+                checkpoint.loop_state.announce_write_deadline(deadline_rounds);
+                (
+                    tools.iter().filter(|tool| tool["function"]["name"].as_str().is_some_and(agent_controller_core::propose::write_deadline_tool_allowed)).cloned().collect(),
+                    offered.iter().filter(|name| agent_controller_core::propose::write_deadline_tool_allowed(name)).cloned().collect(),
+                )
+            } else {
+                (tools.clone(), offered.clone())
+            };
+            let turn = match self.managed_model_turn("propose", checkpoint.loop_state.messages(), &tools_now, agent_controller_core::propose::tool_choice(json_content_mode)).await {
                 Ok(turn) => turn,
                 Err(error) => {
                     let error = with_provider_class(error, self.repo_wait_limit_seconds);
@@ -297,7 +309,7 @@ impl Worker {
             for call in &mut tool_calls {
                 // A small model writes the name without its prefix or in another letter case; it means the
                 // tool the worker offered. Anything that is not an offered tool stays as written and is refused.
-                if let Some(offered_name) = canonical_offered_tool_name(&call.name, &offered) {
+                if let Some(offered_name) = canonical_offered_tool_name(&call.name, &offered_now) {
                     call.name = offered_name.to_owned();
                 }
                 call.arguments = object_arguments(&call.arguments);
@@ -308,7 +320,7 @@ impl Worker {
             );
             for call in tool_calls {
                 let tool_started = std::time::Instant::now();
-                let allowed = propose_mcp_tool_allowed(&call.name) && offered.contains(&call.name);
+                let allowed = propose_mcp_tool_allowed(&call.name) && offered_now.contains(&call.name);
                 let mut terminal_submission = None;
                 let mut stopped_for_no_progress = None;
                 let content = if allowed && call.name == "mcp__request_proposal_input" && !checkpoint.challenged {
@@ -322,7 +334,7 @@ impl Worker {
                     self.emit(HarnessEvent::ProposeTool { round, name: call.name.clone(), call_id: call.id.clone(), arguments: call.arguments.clone(), ok: false, error: Some(reminder.clone()) });
                     json!({ "error": reminder }).to_string()
                 } else if !allowed {
-                    let error = format!("tool {} does not exist or is outside what a proposal run may call; the tools you can call are: {}", call.name, offered.join(", "));
+                    let error = format!("tool {} does not exist or is outside what a proposal run may call; the tools you can call are: {}", call.name, offered_now.join(", "));
                     self.journal_tool_call(&call.name, &call.id, &call.arguments, Err(&error), tool_started);
                     self.emit(HarnessEvent::ProposeTool { round, name: call.name.clone(), call_id: call.id.clone(), arguments: call.arguments.clone(), ok: false, error: Some(error.clone()) });
                     json!({ "error": error }).to_string()
@@ -747,6 +759,84 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 3, "worker must stop before a fourth model POST");
         assert!(events.iter().any(|event| event["event"] == "no_progress" && event["stage"] == "propose"));
         assert_eq!(terminal(&calls).expect("terminal run report")["outcome"], "no_progress");
+    }
+
+    fn offered_names(request: &Value) -> Vec<String> {
+        let mut names: Vec<String> = request["tools"].as_array().into_iter().flatten().filter_map(|t| t["function"]["name"].as_str().map(str::to_owned)).collect();
+        names.sort();
+        names
+    }
+
+    /// `n` reads of different files: a model that only reads and does not repeat itself, so the no-progress stop never fires.
+    fn only_reads(n: usize) -> Vec<Result<&'static str, (&'static str, Value)>> {
+        (0..n).map(|i| Err(("mcp__get_file_content", json!({"repo_id": "repo-1", "path": format!("file-{i}.txt")})))).collect()
+    }
+
+    /// REQ-HTE-002. The loop here is the real `run_propose` against a scripted model: the request of round
+    /// `limit − k + 1` offers only the tools that end the run, the first such request carries one message
+    /// saying so, and the rounds before it are untouched.
+    #[tokio::test]
+    async fn the_last_rounds_of_a_run_that_only_reads_offer_only_the_tools_that_end_it() {
+        let (mcp, calls) = platform(vec![json!({"outcome": "created", "attempt": 1, "problems": [], "merge_request_id": "mr-1"})]).await;
+        let mut turns = only_reads(17);
+        turns.push(Err(("mcp__submit_proposal", a_submission())));
+        let (model, requests) = scripted_model(turns, None).await;
+        let (result, _) = run(config(model, mcp)).await;
+        result.unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 18, "17 reads, then the submission in round 18");
+        let full = offered_names(&requests[0]);
+        assert!(full.contains(&"mcp__get_file_content".to_owned()), "{full:?}");
+        for (index, request) in requests.iter().enumerate().take(17) {
+            assert_eq!(offered_names(request), full, "round {} is before the deadline", index + 1);
+        }
+        assert_eq!(offered_names(&requests[17]), ["mcp__allocate_requirement_ids", "mcp__request_proposal_input", "mcp__submit_proposal"], "round 18 = limit 20 − k 3 + 1");
+        let said = |request: &Value| request["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("The rounds are ending"))).count();
+        assert_eq!((said(&requests[16]), said(&requests[17])), (0, 1), "the message arrives with the first narrowed request");
+        assert_eq!(arguments_of(&calls, "get_file_content").len(), 17);
+    }
+
+    /// A model that goes on reading inside the deadline is refused: the narrowed list is what it may call, not only what it sees.
+    #[tokio::test]
+    async fn a_read_asked_for_inside_the_write_deadline_never_reaches_the_platform() {
+        let (mcp, calls) = platform(vec![]).await;
+        let (model, requests) = scripted_model(only_reads(25), None).await;
+        let (result, events) = run(config(model, mcp)).await;
+
+        assert!(result.is_err(), "the run ends without a proposal");
+        assert_eq!(requests.lock().unwrap().len(), 20);
+        assert_eq!(arguments_of(&calls, "get_file_content").len(), 17, "rounds 18 to 20 asked for a read and got a refusal");
+        assert_eq!(events.iter().filter(|e| e["event"] == "propose_tool" && e["ok"] == false).count(), 3);
+        assert_eq!(terminal(&calls).expect("terminal run report")["outcome"], "no_proposal");
+    }
+
+    /// k is the deployment's setting (`skills.write_deadline_rounds`), not a constant of the build.
+    #[tokio::test]
+    async fn the_deadline_length_is_the_deployments_setting() {
+        let (mcp, _) = platform(vec![]).await;
+        let (model, requests) = scripted_model(only_reads(25), None).await;
+        let mut config = config(model, mcp);
+        config.skills = super::super::skills::parse_skills_profile(r#"{"max_chars":4000,"form":"native","write_deadline_rounds":5}"#).unwrap();
+        let _ = run(config).await;
+
+        let requests = requests.lock().unwrap();
+        assert!(offered_names(&requests[14]).contains(&"mcp__get_file_content".to_owned()), "round 15 is before the deadline of 5");
+        assert_eq!(offered_names(&requests[15]), ["mcp__allocate_requirement_ids", "mcp__request_proposal_input", "mcp__submit_proposal"], "round 16 = 20 − 5 + 1");
+    }
+
+    /// A model that writes its tool calls as JSON in its text gets no `tool_choice`; narrowing the tools must not add one back.
+    #[tokio::test]
+    async fn the_deadline_in_json_content_mode_narrows_the_tools_and_adds_no_tool_choice() {
+        let (mcp, _) = platform(vec![]).await;
+        let (model, requests) = scripted_model(only_reads(25), None).await;
+        let mut config = config(model, mcp);
+        config.model_tool_call_mode = ModelToolCallMode::OllamaJsonContent;
+        let _ = run(config).await;
+
+        let requests = requests.lock().unwrap();
+        assert!(requests.iter().all(|request| request.get("tool_choice").is_none()), "json content mode never sends tool_choice");
+        assert_eq!(offered_names(&requests[17]), ["mcp__allocate_requirement_ids", "mcp__request_proposal_input", "mcp__submit_proposal"]);
     }
 
     /// Live run 2026-10-15: a review follow-up's `submit_proposal` answered `updated` (the revision

@@ -6,6 +6,28 @@ use std::collections::BTreeSet;
 
 pub const MAX_ROUNDS: usize = 20;
 
+/// How many of the last rounds offer only the tools that end a proposal run, when a
+/// deployment's `skills.write_deadline_rounds` does not say otherwise (REQ-HTE-002).
+/// It holds the id allocation, one submission, and one repair of that submission.
+pub const DEFAULT_WRITE_DEADLINE_ROUNDS: usize = 3;
+
+/// The tools a round inside the write deadline offers: those that end the run, and the
+/// id allocation `submit_proposal` cannot be valid without.
+pub fn write_deadline_tool_allowed(name: &str) -> bool {
+    matches!(
+        name.strip_prefix("mcp__").unwrap_or(name),
+        "submit_proposal" | "request_proposal_input" | "allocate_requirement_ids"
+    )
+}
+
+/// Whether `round` is one of the last `deadline_rounds` of a run limited to `round_limit`
+/// rounds. The first round is never inside the deadline, whatever the setting says: a run
+/// with no round to read in has nothing to write from.
+pub fn in_write_deadline(round: usize, round_limit: usize, deadline_rounds: usize) -> bool {
+    let round_limit = round_limit.min(MAX_ROUNDS);
+    round > round_limit.saturating_sub(deadline_rounds.min(round_limit.saturating_sub(1)))
+}
+
 /// State shared by the production worker and the safe admission adapter.
 /// Model transport and tool effects stay at the edges; turn limits, message
 /// history, retry nudges, and failure context have one implementation here.
@@ -15,6 +37,9 @@ pub struct ProposeLoop {
     rounds: usize,
     nudges: usize,
     last_failure: Option<(String, String)>,
+    /// The "rounds are ending" message is in the history once; a resumed run does not repeat it.
+    #[serde(default)]
+    deadline_announced: bool,
 }
 
 impl ProposeLoop {
@@ -27,6 +52,7 @@ impl ProposeLoop {
             rounds: 0,
             nudges: 0,
             last_failure: None,
+            deadline_announced: false,
         }
     }
 
@@ -58,6 +84,18 @@ impl ProposeLoop {
         }
         self.rounds += 1;
         Some(self.rounds)
+    }
+
+    /// Tells the model, once, that its rounds are ending. Returns whether the message was added.
+    pub fn announce_write_deadline(&mut self, deadline_rounds: usize) -> bool {
+        if self.deadline_announced {
+            return false;
+        }
+        self.deadline_announced = true;
+        self.messages.push(json!({"role":"user","content":format!(
+            "The rounds are ending: {deadline_rounds} left including this one. Stop reading. Write the proposal from what you have gathered: allocate_requirement_ids if you have no ids yet, then submit_proposal. If the conversation does not say enough, call request_proposal_input."
+        )}));
+        true
     }
 
     /// Record a prose-only turn and append the same bounded retry instruction
@@ -392,6 +430,30 @@ mod tests {
         assert_eq!(restored.rounds(), 2);
         assert_eq!(restored.begin_turn(), Some(3));
         assert!(!restored.nudge_after_text("second retry is not allowed"));
+    }
+
+    #[test]
+    fn the_write_deadline_is_the_last_k_rounds_of_the_limit() {
+        let narrowed: Vec<usize> = (1..=20).filter(|round| in_write_deadline(*round, 20, 3)).collect();
+        assert_eq!(narrowed, [18, 19, 20]);
+        // A profile limit below the shared one moves the deadline with it.
+        let narrowed: Vec<usize> = (1..=10).filter(|round| in_write_deadline(*round, 10, 3)).collect();
+        assert_eq!(narrowed, [8, 9, 10]);
+        // The first round always reads, even when the setting is larger than the limit.
+        assert!(!in_write_deadline(1, 5, 50));
+        assert!(in_write_deadline(2, 5, 50));
+        assert!(!in_write_deadline(1, 1, 3));
+    }
+
+    #[test]
+    fn the_deadline_message_is_in_the_history_once() {
+        let mut state = ProposeLoop::new("system".into(), "request".into());
+        assert!(state.announce_write_deadline(3));
+        assert!(!state.announce_write_deadline(3));
+        assert_eq!(state.messages().len(), 3);
+        let restored: ProposeLoop = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        let mut restored = restored;
+        assert!(!restored.announce_write_deadline(3), "a resumed run does not say it twice");
     }
 
     #[test]

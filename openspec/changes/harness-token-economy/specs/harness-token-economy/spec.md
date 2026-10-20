@@ -32,13 +32,17 @@ MUST нести путь, выданный диапазон строк и `sourc
 <!-- id: REQ-HTE-002 -->
 
 Когда до лимита раундов propose остаётся k раундов (k из профиля), харнесс MUST предлагать
-модели только инструменты записи proposal и запроса уточнения. Explore на последнем раунде
+модели только инструменты записи proposal, выдачи id требований и запроса уточнения
+(`submit_proposal`, `allocate_requirement_ids`, `request_proposal_input`): без выданных id
+`submit_proposal` невалиден. Харнесс MUST добавить к первому такому запросу одно сообщение
+«раунды заканчиваются, пиши по собранному», а k брать из поля `skills.write_deadline_rounds`
+deployment (по умолчанию 3). Explore на последнем раунде
 MUST отправлять запрос без инструментов с просьбой ответить по найденному.
 
 #### Scenario: Модель только читает
 
 - **WHEN** модель propose до раунда `limit − k` вызывает только инструменты чтения
-- **THEN** запрос раунда `limit − k + 1` предлагает только `submit_proposal` и `request_proposal_input`
+- **THEN** запрос раунда `limit − k + 1` предлагает только `submit_proposal`, `allocate_requirement_ids` и `request_proposal_input`
 
 ### Requirement: Экономия видна в журнале
 <!-- id: REQ-HTE-003 -->
