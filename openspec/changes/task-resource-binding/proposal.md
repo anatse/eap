@@ -20,7 +20,8 @@ spike'ом 2.4 ([evidence](../architecture-v2/evidence/2.4-task-entities.md), п
 
 Для change'а с одним репозиторием (весь текущий MVP) дефект не проявляется. Для change'а на
 несколько репозиториев managed dispatcher получает задачу бэкенда в репозитории фронтенда и
-наоборот [гипотеза: dispatch на таком наборе не прогонялся].
+наоборот [прогон 2026-10-20: платформа принимает резерв и создаёт run для чужой
+копии, см. `evidence/dispatch-of-misplaced-task.md`; работа worker'а не прогонялась].
 
 ## What changes
 

@@ -603,9 +603,11 @@ erDiagram
 отвергает другие поля (`apps/server/src/spec_import.rs:143-152`). Прогон на
 реальной БД (2026-10-15): 3 строки `tasks.md`, 2 репозитория в scope → 6
 задач, каждый репозиторий получил все три
-(`evidence/2.4-task-entities.md`). Следствие [гипотеза, managed dispatch не
-прогонялся]: для multi-repo change'а managed dispatcher отправит агентов
-выполнять задачу бэкенда в репозитории фронтенда и наоборот. Для
+(`evidence/2.4-task-entities.md`). Следствие [частично подтверждено прогоном 2026-10-20: платформа принимает резерв
+и создаёт run для чужой копии, работа worker'а не прогонялась,
+`changes/task-resource-binding/evidence/dispatch-of-misplaced-task.md`]: для multi-repo change'а
+managed dispatcher отправит агентов выполнять задачу бэкенда в репозитории
+фронтенда и наоборот. Для
 однорепозиторных change'ов (весь текущий MVP) дефект не проявляется. Это
 прямое следствие P1: у строки `tasks.md` нет привязки к ресурсу. Ф1 решает
 его привязкой WorkPackage к `ResourceRef`.
