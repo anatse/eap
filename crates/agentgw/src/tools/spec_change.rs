@@ -500,9 +500,14 @@ impl AgentGateway {
             self.spec.ensure_execution_plan(repository_change.spec_change_id, proposal_merge_request_id, &intent_sha, &spec_sha, &approved_commit).await.map_err(|e| McpError::invalid_request(format!("failed to establish execution plan: {e}"), None))?;
         }
 
+        let task_ids = self
+            .spec
+            .tasks_bound_to_repository_change(self.metadata.as_ref(), params.system_id, &params.slug, repository_change.id)
+            .await
+            .map_err(Self::map_task_error)?;
         let tasks = self
             .agent_tasks
-            .adopt(repository_change.spec_change_id, repository_change.id, repo_id, &params.slug, &claims.subject)
+            .adopt(repository_change.spec_change_id, repository_change.id, repo_id, &params.slug, &claims.subject, &task_ids)
             .await
             .map_err(Self::map_task_error)?;
         if tasks.is_empty() {

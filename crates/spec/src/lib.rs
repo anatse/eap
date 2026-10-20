@@ -37,6 +37,7 @@
 //!   a [`Finding`] rather than silently binding it to the wrong
 //!   requirement.
 
+mod adoption_binding;
 mod archive;
 mod change;
 mod config;
