@@ -563,14 +563,27 @@ pub async fn update(
         }
     }
     let row = match sqlx::query_as::<_, IntentRow>(
-        "UPDATE managed_job_intent
-            SET state = $3,
+        "WITH ownership AS (
+            SELECT EXISTS (
+                SELECT 1
+                  FROM managed_job_intent intent
+                  JOIN agent_task task ON task.id = intent.task_id
+                  JOIN repository repo ON repo.id = task.repo_id
+                  JOIN catalog_entity deployment ON deployment.id = intent.deployment_catalog_entity_id
+                 WHERE intent.id = $1 AND intent.repo_id = $2 AND intent.run_id IS NULL
+                   AND repo.org_id IS DISTINCT FROM deployment.org_id
+            ) AS deployment_outside_repository_organization
+         )
+         UPDATE managed_job_intent
+            SET state = CASE WHEN ownership.deployment_outside_repository_organization AND $3 = 'pending' AND $4 IS NULL THEN 'blocked' ELSE $3 END,
                 run_id = COALESCE($4, run_id),
-                last_error = $5,
+                last_error = CASE WHEN ownership.deployment_outside_repository_organization AND $3 = 'pending' AND $4 IS NULL
+                    THEN 'selected model deployment belongs to a different organization than the task repository' ELSE $5 END,
                 budget_retry_at = CASE WHEN $3 = 'waiting_budget' THEN $6 ELSE NULL END,
-                lease_owner = CASE WHEN $3 IN ('waiting_budget', 'job_created', 'blocked') THEN NULL ELSE lease_owner END,
-                lease_expires_at = CASE WHEN $3 IN ('waiting_budget', 'job_created', 'blocked') THEN NULL ELSE now() + interval '2 minutes' END,
+                lease_owner = CASE WHEN ownership.deployment_outside_repository_organization AND $3 = 'pending' AND $4 IS NULL THEN NULL WHEN $3 IN ('waiting_budget', 'job_created', 'blocked') THEN NULL ELSE lease_owner END,
+                lease_expires_at = CASE WHEN ownership.deployment_outside_repository_organization AND $3 = 'pending' AND $4 IS NULL THEN NULL WHEN $3 IN ('waiting_budget', 'job_created', 'blocked') THEN NULL ELSE now() + interval '2 minutes' END,
                 updated_at = now()
+         FROM ownership
           WHERE id = $1 AND repo_id = $2
             AND lease_owner = $7 AND lease_expires_at > now()
             AND state = $8 AND run_id IS NOT DISTINCT FROM $9
@@ -1750,6 +1763,77 @@ mod managed_retry_tests {
         .await
         .unwrap();
         (repo_id, task.id, intent_id)
+    }
+
+    #[tokio::test]
+    async fn returning_a_foreign_deployment_intent_to_pending_releases_its_profile_slot() {
+        let _sweep = crate::tests::GLOBAL_INTENT_SWEEP.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let local_repo = RepoId::generate();
+        let foreign_repo = RepoId::generate();
+        for repo_id in [local_repo, foreign_repo] {
+            sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+                .bind(repo_id.as_uuid())
+                .bind(format!("foreign-intent-{repo_id}"))
+                .bind(format!("/tmp/foreign-intent-{repo_id}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let local_org = common::OrgId::generate();
+        let foreign_org = common::OrgId::generate();
+        state.organizations.create_organization(local_org, None, "Local Intent", common::OrgSlug::new(format!("local_intent_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        state.organizations.create_organization(foreign_org, None, "Foreign Intent", common::OrgSlug::new(format!("foreign_intent_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = CASE id WHEN $1 THEN $3 WHEN $2 THEN $4 END WHERE id IN ($1, $2)")
+            .bind(local_repo.as_uuid()).bind(foreign_repo.as_uuid()).bind(local_org.as_uuid()).bind(foreign_org.as_uuid())
+            .execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, local_org, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        crate::tests::bind_and_invalidate(&state, foreign_org, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let basic = crate::tests::authenticated_as(&pool, "alice").await;
+        let app = crate::build_app(state.clone());
+
+        let deployment = |org_id: common::OrgId, slug: String| {
+            let pool = pool.clone();
+            async move {
+                let id = Uuid::new_v4();
+                sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
+                    .bind(id).bind(org_id.as_uuid()).bind(slug).execute(&pool).await.unwrap();
+                sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 1, '{}', 'test')")
+                    .bind(id).execute(&pool).await.unwrap();
+                id
+            }
+        };
+        let local_deployment = deployment(local_org, format!("local-{}", Uuid::new_v4().simple())).await;
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let local_task = tasks.create(Uuid::new_v4(), local_repo, "local", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let foreign_task = tasks.create(Uuid::new_v4(), foreign_repo, "foreign", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let foreign_intent = Uuid::new_v4();
+        let local_intent = Uuid::new_v4();
+        for (intent_id, repo_id, task_id, deployment_id) in [
+            (foreign_intent, foreign_repo, foreign_task.id, local_deployment),
+            (local_intent, local_repo, local_task.id, local_deployment),
+        ] {
+            sqlx::query("INSERT INTO managed_job_intent (id, repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, attempt, state, selection_explanation, deployment_catalog_entity_id, max_concurrency) VALUES ($1, $2, $3, $4, $4, 'shared-propose', 1, 1, 'pending', '{}', $5, 1)")
+                .bind(intent_id).bind(repo_id.as_uuid()).bind(task_id).bind(format!("foreign-intent-{intent_id}" )).bind(deployment_id)
+                .execute(&pool).await.unwrap();
+        }
+        let lease_owner = Uuid::new_v4();
+        assert_eq!(list_due_among(&pool, lease_owner, &[foreign_intent]).await.unwrap().len(), 1);
+        assert!(list_due_among(&pool, Uuid::new_v4(), &[local_intent]).await.unwrap().is_empty(), "the foreign pending intent currently consumes the shared slug's only slot");
+
+        let (status, response) = rest(&app, &basic, "POST", format!("/repos/{foreign_repo}/managed-job-intents/{foreign_intent}"), Some(serde_json::json!({
+            "state": "pending", "last_error": "platform Agent Run creation returned HTTP 400 Bad Request",
+            "lease_owner": lease_owner, "expected_state": "pending", "expected_run_id": null
+        }))).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["state"], "blocked", "an intent whose deployment belongs to another organization must stop retrying");
+        let (state_name, held_lease): (String, Option<Uuid>) = sqlx::query_as("SELECT state, lease_owner FROM managed_job_intent WHERE id = $1")
+            .bind(foreign_intent).fetch_one(&pool).await.unwrap();
+        assert_eq!(state_name, "blocked");
+        assert_eq!(held_lease, None, "blocking the invalid intent releases its lease atomically");
+        assert_eq!(list_due_among(&pool, Uuid::new_v4(), &[local_intent]).await.unwrap().len(), 1, "the local task gets the freed slot");
     }
 
     #[tokio::test]
