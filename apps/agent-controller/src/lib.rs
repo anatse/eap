@@ -5816,7 +5816,7 @@ mod tests {
             deadline_seconds: 60,
         };
         let mut deployment = deployment_for_test("ollama-json-content-v1");
-        deployment.skills = Some(agent_controller_core::SkillProfile { max_chars: 4000, form: agent_controller_core::SkillForm::JsonCall, tools: None, notes: Some("For requirements use the requirement search.".into()) });
+        deployment.skills = Some(agent_controller_core::SkillProfile { max_chars: 4000, form: agent_controller_core::SkillForm::JsonCall, tools: None, notes: Some("For requirements use the requirement search.".into()), write_deadline_rounds: None });
         let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment, &stale_env).unwrap();
         let manifest = serde_json::to_value(job_manifest_for_run(&spec, "s", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
         let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap();

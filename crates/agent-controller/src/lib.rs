@@ -459,12 +459,22 @@ pub struct SkillProfile {
     /// a deployment without notes gives the Job exactly what it gave before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// How many of the last `propose` rounds offer only the tools that end a proposal
+    /// (`harness-token-economy`, REQ-HTE-002). Absent: the harness default. Left out of the
+    /// serialized profile when absent, like `notes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_deadline_rounds: Option<usize>,
 }
 
 impl SkillProfile {
     pub fn validate(&self) -> Result<(), String> {
         if self.max_chars == 0 {
             return Err("skills.max_chars must be greater than zero".into());
+        }
+        if let Some(rounds) = self.write_deadline_rounds
+            && !(1..propose::MAX_ROUNDS).contains(&rounds)
+        {
+            return Err(format!("skills.write_deadline_rounds must be between 1 and {}", propose::MAX_ROUNDS - 1));
         }
         Ok(())
     }
