@@ -4185,6 +4185,48 @@ paths:
           description: Missing or invalid credentials.
         "403":
           description: Authenticated, but lacks read access to the System.
+  /systems/{id}/spec/changes/{slug}/work-graph:
+    get:
+      operationId: getWorkGraph
+      summary: The graph of one OpenSpec change as one compact answer (REQ-ENC-001).
+      description: >
+        Every package of the change -- a `tasks.md` line and the task adopted from it -- in every repository the caller may
+        read, and the dependency edges between them, across repositories too. A package carries its number, task id,
+        repository path, status and a summary of at most 120 characters; the full text of a task is not in the answer, so
+        its size follows the number of packages and edges, not the length of the descriptions. A line no repository has
+        adopted yet is a package with status `not_adopted`. A package in a repository the caller cannot read is left out
+        with the edges that end in it and counted in `hidden_packages`; the answer does not name that repository.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: slug
+          in: path
+          required: true
+          description: The stable change slug under openspec/changes/.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The graph of the change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkGraph"
+        "400":
+          description: The id is not a System.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: The caller may not read this System.
+        "404":
+          description: The System has no change with this slug in the current projection.
   /systems/{id}/spec/changes/{slug}/snapshot:
     post:
       operationId: createSpecChangeSnapshot
@@ -8057,6 +8099,69 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/SpecChangeRepositoryTasks"
+    WorkGraph:
+      type: object
+      required: [slug, packages, edges, hidden_packages]
+      properties:
+        slug:
+          type: string
+        packages:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkPackageNode"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkGraphEdge"
+        hidden_packages:
+          type: integer
+          minimum: 0
+          description: Packages left out because their repository is not readable by the caller.
+    WorkPackageNode:
+      type: object
+      required: [status, summary]
+      properties:
+        number:
+          type: string
+          nullable: true
+          description: The number of the `tasks.md` line the package comes from.
+        task_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: The adopted task; null for a line no repository has adopted yet.
+        repo_id:
+          type: string
+          format: uuid
+          nullable: true
+        repository:
+          type: string
+          nullable: true
+          description: "`repository.path` of the package's repository."
+        status:
+          type: string
+          description: The task status, or `not_adopted` for a line without a task.
+        blocked_reason:
+          type: string
+        summary:
+          type: string
+          description: The start of the line's description, at most 120 characters (an ellipsis follows a cut one).
+    WorkGraphEdge:
+      type: object
+      required: [blocked, blocking]
+      properties:
+        blocked:
+          type: string
+          format: uuid
+        blocking:
+          type: string
+          format: uuid
+        blocked_number:
+          type: string
+          nullable: true
+        blocking_number:
+          type: string
+          nullable: true
     SpecChangeSnapshot:
       type: object
       required: [spec_change_id, repo_id, base_sha, taken_at]

@@ -5,7 +5,7 @@
 //! (`resolve_task_repository_bindings`) live in this crate and `metadata` cannot depend on it. Every caller of `adopt`
 //! asks this function first, so the REST route, the MCP tool and the proposal queue cannot disagree.
 
-use crate::{resolve_task_repository_bindings, SpecStore, TaskRepositoryBindingProblem, TaskRepositoryScope};
+use crate::{declared_dependency_cycles, resolve_task_repository_bindings, SpecStore, TaskRepositoryBindingProblem, TaskRepositoryScope};
 use common::{Error, Result};
 use metadata::MetadataRepository;
 use uuid::Uuid;
@@ -41,6 +41,13 @@ impl SpecStore {
         let mut tasks = change.tasks;
         for (index, task) in tasks.iter_mut().enumerate() {
             task.line_number = index + 1;
+        }
+        // A cycle in the declared dependencies cannot be adopted whichever repositories its lines belong to. It is refused here,
+        // before the first task of the change exists, with the lines that form it (REQ-ENC-002).
+        let cycles = declared_dependency_cycles(&tasks);
+        if !cycles.is_empty() {
+            let groups: Vec<String> = cycles.iter().map(|cycle| format!("lines {} depend, directly or through others, on each other", cycle.join(", "))).collect();
+            return Err(Error::Conflict(format!("task dependency cycle: {}", groups.join("; "))));
         }
         match resolve_task_repository_bindings(&tasks, &scope) {
             Ok(bindings) => Ok(bindings.into_iter().filter(|binding| binding.repository_id == target).filter_map(|binding| tasks[binding.task_index].id).collect()),

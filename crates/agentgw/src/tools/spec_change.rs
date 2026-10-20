@@ -579,6 +579,27 @@ impl AgentGateway {
         Ok(Json(ListChangeTasksOutput { slug: params.slug, repositories }))
     }
 
+    pub(crate) async fn get_work_graph_impl(&self, params: GetWorkGraphParams, parts: http::request::Parts) -> Result<Json<spec::WorkGraph>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_work_graph").await?;
+        let repository_changes = self
+            .spec
+            .list_repository_changes(params.system_id, &params.slug)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
+        let mut readable = std::collections::HashSet::new();
+        for repository_change in repository_changes {
+            if self.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_ok() {
+                readable.insert(repository_change.repo_id);
+            }
+        }
+        match self.spec.work_graph(params.system_id, &params.slug, &readable).await {
+            Ok(Some(graph)) => Ok(Json(graph)),
+            Ok(None) => Err(McpError::invalid_request(format!("no change {:?} in this System", params.slug), None)),
+            Err(e) => Err(McpError::internal_error(format!("failed to read the graph of change {:?}: {e}", params.slug), None)),
+        }
+    }
+
     pub(crate) async fn ensure_system_for_repository_impl(&self, params: EnsureSystemForRepositoryParams, parts: http::request::Parts) -> Result<Json<EnsureSystemForRepositoryOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);

@@ -38,6 +38,8 @@
 //!   requirement.
 
 mod adoption_binding;
+mod dependency_cycles;
+mod work_graph;
 mod archive;
 mod change;
 mod config;
@@ -52,6 +54,8 @@ mod task_line;
 
 pub use task_line::{parse_task_line, resolve_task_repository_bindings, TaskFields, TaskRepositoryBinding, TaskRepositoryBindingProblem, TaskRepositoryScope};
 
+pub use dependency_cycles::declared_dependency_cycles;
+pub use work_graph::{WorkGraph, WorkGraphEdge, WorkPackageNode, WORK_PACKAGE_SUMMARY_CHARS};
 pub use archive::{apply_change_delta, SyncError};
 pub use config::{parse_config, resolve_agreement, resolve_agreement_layered, AgreementChannel, AgreementLayer, AgreementLevel, AgreementProvenance, AvailableArtifactType, ConfigParseError, ResolvedAgreement, ResolvedRule, WorkingAgreementConfig, MAX_CONFIG_BYTES, NO_AGREEMENT_DECLARED};
 pub use change::{

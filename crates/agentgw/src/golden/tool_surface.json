@@ -2027,6 +2027,9 @@
             "null"
           ]
         },
+        "gateway_mode": {
+          "type": "string"
+        },
         "grant_id": {
           "format": "uuid",
           "type": [
@@ -2206,6 +2209,7 @@
         "subject",
         "token_kind",
         "harness",
+        "gateway_mode",
         "status",
         "journal_enabled",
         "journal_incomplete",
@@ -3817,6 +3821,9 @@
             "null"
           ]
         },
+        "gateway_mode": {
+          "type": "string"
+        },
         "grant_id": {
           "format": "uuid",
           "type": [
@@ -3996,6 +4003,7 @@
         "subject",
         "token_kind",
         "harness",
+        "gateway_mode",
         "status",
         "journal_enabled",
         "journal_incomplete",
@@ -6587,6 +6595,20 @@
                 "null"
               ]
             },
+            "repository_binding_error": {
+              "description": "Malformed text beginning with `репозиторий:`; retained for validation.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "repository_path": {
+              "description": "Repository path declared by the task's metadata segment.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "requirements": {
               "items": {
                 "type": "string"
@@ -7015,6 +7037,143 @@
       },
       "required": [
         "skills"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Read the whole graph of a System change in one compact answer: every package (a tasks.md line and its adopted task) of every repository you may read, with repository, status and a short summary, and the dependency edges between them, across repositories too. Prefer this to list_change_tasks when you need the shape of the change, not the full text of each task. Packages in repositories you cannot read are left out and counted in hidden_packages",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "slug": {
+          "type": "string"
+        },
+        "system_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system_id",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "name": "get_work_graph",
+    "outputSchema": {
+      "$defs": {
+        "WorkGraphEdge": {
+          "properties": {
+            "blocked": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "blocked_number": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "blocking": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "blocking_number": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "blocked",
+            "blocking"
+          ],
+          "type": "object"
+        },
+        "WorkPackageNode": {
+          "properties": {
+            "blocked_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "number": {
+              "description": "The number of the `tasks.md` line the package comes from.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "repo_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "repository": {
+              "description": "`repository.path` of the package's repository.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "description": "The task status, or `not_adopted` for a line without a task.",
+              "type": "string"
+            },
+            "summary": {
+              "description": "The start of the line's description, at most [`WORK_PACKAGE_SUMMARY_CHARS`] characters.",
+              "type": "string"
+            },
+            "task_id": {
+              "description": "The adopted task; absent for a line no repository has adopted yet.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "summary"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "edges": {
+          "items": {
+            "$ref": "#/$defs/WorkGraphEdge"
+          },
+          "type": "array"
+        },
+        "hidden_packages": {
+          "description": "Packages left out because their repository is not readable by the caller.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "packages": {
+          "items": {
+            "$ref": "#/$defs/WorkPackageNode"
+          },
+          "type": "array"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "slug",
+        "packages",
+        "edges",
+        "hidden_packages"
       ],
       "type": "object"
     }
@@ -8158,6 +8317,9 @@
                 "null"
               ]
             },
+            "gateway_mode": {
+              "type": "string"
+            },
             "grant_id": {
               "format": "uuid",
               "type": [
@@ -8337,6 +8499,7 @@
             "subject",
             "token_kind",
             "harness",
+            "gateway_mode",
             "status",
             "journal_enabled",
             "journal_incomplete",
@@ -8950,6 +9113,20 @@
               ]
             },
             "proof": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "repository_binding_error": {
+              "description": "Malformed text beginning with `репозиторий:`; retained for validation.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "repository_path": {
+              "description": "Repository path declared by the task's metadata segment.",
               "type": [
                 "string",
                 "null"
@@ -14334,6 +14511,9 @@
             "null"
           ]
         },
+        "gateway_mode": {
+          "type": "string"
+        },
         "grant_id": {
           "format": "uuid",
           "type": [
@@ -14513,6 +14693,7 @@
         "subject",
         "token_kind",
         "harness",
+        "gateway_mode",
         "status",
         "journal_enabled",
         "journal_incomplete",
