@@ -10,7 +10,7 @@
 use crate::{parse_delta_file, parse_tasks, resolve_task_repository_bindings, ChangeOperation, TaskRepositoryScope};
 use regex::Regex;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 /// The files of one proposal, as text.
@@ -126,7 +126,6 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
         problems.push(problem("no_tasks", "tasks.md", "no `- [ ] N.M` checklist line was found"));
     }
     let numbers: BTreeSet<String> = tasks.iter().filter_map(|task| task.number.clone()).collect();
-    let mut depends_on: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for task in &tasks {
         let label = task.number.clone().unwrap_or_else(|| task.text.chars().take(40).collect());
         let lower = task.text.to_lowercase();
@@ -151,30 +150,17 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
         }
         // The reading of the clause is shared with adoption (`common::task_dependencies`), so what the validator
         // accepts is exactly what adoption turns into dependencies.
-        if let Some(number) = task.number.as_ref() {
+        if task.number.is_some() {
             for dependency in common::task_dependencies::declared_task_dependencies(&task.text) {
                 if !numbers.contains(&dependency) {
                     problems.push(problem("task_unknown_dependency", label.clone(), format!("depends on {dependency}, which is not a task of this change")));
-                } else {
-                    depends_on.entry(number.clone()).or_default().push(dependency);
                 }
             }
         }
     }
-    for start in depends_on.keys() {
-        let mut stack: Vec<&String> = depends_on[start].iter().collect();
-        let mut seen: BTreeSet<&String> = BTreeSet::new();
-        while let Some(next) = stack.pop() {
-            if next == start {
-                problems.push(problem("task_dependency_cycle", start.clone(), format!("task {start} depends, directly or through others, on itself")));
-                break;
-            }
-            if seen.insert(next)
-                && let Some(more) = depends_on.get(next)
-            {
-                stack.extend(more.iter());
-            }
-        }
+    // The cycles are found by the function adoption uses, so a proposal that passes here has no cycle to refuse there.
+    for cycle in crate::declared_dependency_cycles(&tasks) {
+        problems.push(problem("task_dependency_cycle", cycle.join(", "), format!("tasks {} depend, directly or through others, on each other", cycle.join(", "))));
     }
     problems
 }

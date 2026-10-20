@@ -1339,6 +1339,32 @@ pub async fn get_spec_change_tasks(State(state): State<AppState>, headers: Heade
     Json(SpecChangeTasksResponse { slug, repositories }).into_response()
 }
 
+/// `GET /systems/{id}/spec/changes/{slug}/work-graph` (REQ-ENC-001): the whole graph of a change in one compact answer --
+/// every package of every repository the caller may read, the dependency edges between them (across repositories too) and
+/// the number of packages left out because their repository is not readable. A change the System does not have is a 404.
+pub async fn get_work_graph(State(state): State<AppState>, headers: HeaderMap, Path((id, slug)): Path<(Uuid, String)>) -> Response {
+    let system_id = OrgId::new(id);
+    let claims = match authorize_system_read(&state, &headers, system_id).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let repository_changes = match state.spec.list_repository_changes(system_id.as_uuid(), &slug).await {
+        Ok(rows) => rows,
+        Err(e) => return error_response(e),
+    };
+    let mut readable = std::collections::HashSet::new();
+    for repository_change in repository_changes {
+        if state.authorizer.enforce(&claims, Resource::Repository(repository_change.repo_id), Action::Read).await.is_ok() {
+            readable.insert(repository_change.repo_id);
+        }
+    }
+    match state.spec.work_graph(system_id.as_uuid(), &slug, &readable).await {
+        Ok(Some(graph)) => Json(graph).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, format!("no change {slug:?} in this System")).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct SpecChangeAdoptedTaskResponse {
     pub id: Uuid,

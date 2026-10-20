@@ -2126,7 +2126,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     // Read-only: which build and schema this backend runs, so a run can tell a stale server from a bug.
     "get_backend_build_info",
     "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
-    "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "list_product_process_executions",
+    "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "get_work_graph", "list_product_process_executions",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
     "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
@@ -3696,6 +3696,16 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ListChangeTasksOutput>, McpError> {
         self.list_change_tasks_impl(params, parts).await
+    }
+
+    /// REQ-ENC-001: the graph of a change as one compact answer.
+    #[tool(name = "get_work_graph", description = "Read the whole graph of a System change in one compact answer: every package (a tasks.md line and its adopted task) of every repository you may read, with repository, status and a short summary, and the dependency edges between them, across repositories too. Prefer this to list_change_tasks when you need the shape of the change, not the full text of each task. Packages in repositories you cannot read are left out and counted in hidden_packages")]
+    async fn get_work_graph(
+        &self,
+        Parameters(params): Parameters<GetWorkGraphParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<spec::WorkGraph>, McpError> {
+        self.get_work_graph_impl(params, parts).await
     }
 
     /// Phase 9/9d-1: reports whether each readable implementation repository

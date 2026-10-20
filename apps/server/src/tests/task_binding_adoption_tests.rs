@@ -43,10 +43,12 @@ fn checklist(lines: &[Line]) -> String {
 struct MergedChange {
     state: crate::AppState,
     pool: sqlx::PgPool,
+    system_id: common::OrgId,
     backend: RepoId,
     frontend: RepoId,
     backend_path: String,
     frontend_path: String,
+    third_path: String,
     spec_change_id: Uuid,
     merge_request_id: Uuid,
     _repo_root: tempfile::TempDir,
@@ -115,6 +117,11 @@ impl MergedChange {
 /// scope names the frontend too, or the backend only. The proposal is approved and merged through the merge route; what
 /// adopts it is left to the caller.
 async fn merged_change(lines: impl Fn(&str, &str) -> Vec<Line>, scope_frontend: bool) -> MergedChange {
+    merged_change_of(|backend, frontend, _third| lines(backend, frontend), scope_frontend, false).await
+}
+
+/// The same with a third repository (`lines` gets its path too), in the scope or only in the System.
+async fn merged_change_of(lines: impl Fn(&str, &str, &str) -> Vec<Line>, scope_frontend: bool, scope_third: bool) -> MergedChange {
     let repo_root = tempfile::tempdir().unwrap();
     let state = test_state_real_db(repo_root.path()).await;
     let pool = state.db_pool.clone();
@@ -133,6 +140,8 @@ async fn merged_change(lines: impl Fn(&str, &str) -> Vec<Line>, scope_frontend: 
     let first = create_repo_in_org(&state, system_id, &first_path).await;
     let second = create_repo_in_org(&state, system_id, &second_path).await;
     let ((backend, backend_path), (frontend, frontend_path)) = if first.as_uuid() < second.as_uuid() { ((first, first_path), (second, second_path)) } else { ((second, second_path), (first, first_path)) };
+    let third_path = format!("third-{}", Uuid::new_v4().simple());
+    let third = create_repo_in_org(&state, system_id, &third_path).await;
     bind_and_invalidate(&state, system_id, "human-reviewer", metadata::Role::Owner, metadata::Effect::Allow).await;
 
     let checkout = tempfile::tempdir().unwrap();
@@ -150,12 +159,15 @@ async fn merged_change(lines: impl Fn(&str, &str) -> Vec<Line>, scope_frontend: 
         .bind(backend.as_uuid()).bind(system_id.as_uuid()).bind("fixture-spec-sha")
         .execute(&pool).await.unwrap();
     let slug = format!("binding-change-{}", Uuid::new_v4().simple());
-    let built = lines(&backend_path, &frontend_path);
+    let built = lines(&backend_path, &frontend_path, &third_path);
     let tasks = spec::parse_tasks(&checklist(&built)).unwrap();
     assert_eq!(tasks.len(), built.len(), "the checklist reads as one task per line");
     let mut repository_ids = vec![backend.as_uuid()];
     if scope_frontend {
         repository_ids.push(frontend.as_uuid());
+    }
+    if scope_third {
+        repository_ids.push(third.as_uuid());
     }
     state.spec.replace_changes(backend, system_id.as_uuid(), &[spec::ParsedChangeInput {
         slug: slug.clone(),
@@ -215,7 +227,7 @@ async fn merged_change(lines: impl Fn(&str, &str) -> Vec<Line>, scope_frontend: 
         &app, Some(&human), &format!("/repos/{backend}/merge-requests/{merge_request_id}/merge"), serde_json::json!({}),
     ).await;
     assert_eq!(merge_status, StatusCode::OK, "the normal merge route performs the proposal merge: {merge_response}");
-    MergedChange { state, pool, backend, frontend, backend_path, frontend_path, spec_change_id, merge_request_id, _repo_root: repo_root }
+    MergedChange { state, pool, system_id, backend, frontend, backend_path, frontend_path, third_path, spec_change_id, merge_request_id, _repo_root: repo_root }
 }
 
 /// REQ-TRB-002: each repository holds the lines that name it and no other.
@@ -323,4 +335,182 @@ async fn a_dependency_on_a_line_of_an_earlier_repository_makes_an_edge_and_the_d
 #[tokio::test]
 async fn a_dependency_on_a_line_of_a_later_repository_makes_an_edge_before_the_dependent_is_announced() {
     a_dependency_across_repositories(false).await;
+}
+
+/// REQ-ENC-002: a dependency cycle across two repositories is refused before any task exists, the refusal names both
+/// lines, and a retry gets the same refusal and still creates nothing.
+#[tokio::test]
+async fn a_dependency_cycle_across_two_repositories_blocks_the_queue_before_any_task() {
+    let change = merged_change(
+        |backend, frontend| vec![
+            line("1.1", "Build the model", Some(backend)).after("2.1"),
+            line("2.1", "Add the page", Some(frontend)).after("1.1"),
+        ],
+        true,
+    ).await;
+    for attempt in 1..=2 {
+        let refused = crate::proposal_adoption::reconcile_merged_proposal(&change.state, change.merge_request_id).await.expect_err("a cycle cannot be adopted");
+        let message = refused.to_string();
+        assert!(
+            message.contains("proposal queue is blocked") && message.contains("cycle") && message.contains("1.1") && message.contains("2.1"),
+            "attempt {attempt}: the refusal names the cycle and both lines: {message}",
+        );
+        assert_eq!(change.task_count().await, 0, "attempt {attempt}: nothing is adopted when the graph has a cycle");
+    }
+}
+
+// ---- REQ-ENC-001: the graph of a change as one answer -------------------------------------------------------------------
+
+/// A change on three repositories whose lines depend on each other across them, adopted and read as its owner.
+async fn adopted_three_repository_change(long_description: usize) -> (MergedChange, axum::Router, String) {
+    let filler = "x".repeat(long_description);
+    let change = merged_change_of(
+        |backend, frontend, third| vec![
+            line("1.1", &format!("Build the model {filler}"), Some(backend)),
+            line("2.1", &format!("Add the page {filler}"), Some(frontend)).after("1.1"),
+            line("3.1", &format!("Document the page {filler}"), Some(third)).after("2.1"),
+            line("3.2", &format!("Tidy the docs {filler}"), Some(third)),
+        ],
+        true,
+        true,
+    ).await;
+    crate::proposal_adoption::reconcile_all_merged_proposals(&change.state).await.unwrap();
+    let token = authenticated_as(&change.pool, "human-reviewer").await;
+    let app = build_app(change.state.clone());
+    (change, app, token)
+}
+
+fn graph_uri(change: &MergedChange, slug: &str) -> String {
+    format!("/systems/{}/spec/changes/{slug}/work-graph", change.system_id.as_uuid())
+}
+
+/// A person's token as the MCP surface wants it (`Bearer`); the REST routes take the same token as `Basic`.
+async fn bearer_of(pool: &sqlx::PgPool, subject: &str) -> String {
+    format!("Bearer {}", auth::pat::create(pool, subject, "a person over MCP", None).await.unwrap().token)
+}
+
+async fn slug_of(change: &MergedChange) -> String {
+    sqlx::query_scalar("SELECT slug FROM spec_change WHERE id = $1").bind(change.spec_change_id).fetch_one(&change.pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn the_graph_of_a_change_on_three_repositories_is_one_answer() {
+    let (change, app, token) = adopted_three_repository_change(0).await;
+    let slug = slug_of(&change).await;
+    let (status, graph) = get_json_as(&app, Some(&token), &graph_uri(&change, &slug)).await;
+    assert_eq!(status, StatusCode::OK, "{graph}");
+
+    let packages = graph["packages"].as_array().unwrap();
+    let by_number = |number: &str| packages.iter().find(|package| package["number"] == number).unwrap_or_else(|| panic!("no package {number}: {graph}"));
+    assert_eq!(packages.len(), 4, "one package per line: {graph}");
+    let (backend, frontend, third) = (&change.backend_path, &change.frontend_path, &change.third_path);
+    assert_eq!(
+        [("1.1", backend), ("2.1", frontend), ("3.1", third), ("3.2", third)].map(|(number, path)| (by_number(number)["repository"].as_str().unwrap().to_owned(), path.clone())),
+        [("1.1", backend), ("2.1", frontend), ("3.1", third), ("3.2", third)].map(|(_, path)| (path.clone(), path.clone())),
+        "each package names its own repository",
+    );
+    assert_eq!(
+        ["1.1", "2.1", "3.1", "3.2"].map(|number| by_number(number)["status"].as_str().unwrap().to_owned()),
+        ["open", "blocked", "blocked", "open"].map(str::to_owned),
+        "the packages that wait for another repository are blocked",
+    );
+    let edges: Vec<(String, String)> = graph["edges"].as_array().unwrap().iter().map(|edge| (edge["blocked_number"].as_str().unwrap().to_owned(), edge["blocking_number"].as_str().unwrap().to_owned())).collect();
+    assert_eq!(edges.len(), 2, "{graph}");
+    assert!(edges.contains(&("2.1".to_owned(), "1.1".to_owned())) && edges.contains(&("3.1".to_owned(), "2.1".to_owned())), "the edges across repositories are in the answer: {edges:?}");
+    assert_eq!(graph["hidden_packages"], 0);
+}
+
+/// The trap of the task: an answer that repeats `list_change_tasks` is no smaller than it. Descriptions of 5 000 characters
+/// must not reach the answer, which stays a fraction of the per-repository task list.
+#[tokio::test]
+async fn the_size_of_the_graph_does_not_follow_the_length_of_descriptions() {
+    let (change, app, token) = adopted_three_repository_change(5_000).await;
+    let slug = slug_of(&change).await;
+    let uri = graph_uri(&change, &slug);
+    let graph_request = axum::http::Request::builder().uri(&uri).header("authorization", &token).body(axum::body::Body::empty()).unwrap();
+    let graph_bytes = axum::body::to_bytes(tower::ServiceExt::oneshot(app.clone(), graph_request).await.unwrap().into_body(), usize::MAX).await.unwrap();
+    let tasks_request = axum::http::Request::builder().uri(uri.replace("/work-graph", "/tasks")).header("authorization", &token).body(axum::body::Body::empty()).unwrap();
+    let tasks_bytes = axum::body::to_bytes(tower::ServiceExt::oneshot(app.clone(), tasks_request).await.unwrap().into_body(), usize::MAX).await.unwrap();
+
+    let graph: serde_json::Value = serde_json::from_slice(&graph_bytes).unwrap();
+    for package in graph["packages"].as_array().unwrap() {
+        assert!(package["summary"].as_str().unwrap().chars().count() <= spec::WORK_PACKAGE_SUMMARY_CHARS + 1, "a summary is cut: {package}");
+    }
+    assert!(graph_bytes.len() < 4_000, "the graph of four packages is {} bytes", graph_bytes.len());
+    assert!(graph_bytes.len() * 5 < tasks_bytes.len(), "the graph ({} bytes) is a fraction of the per-repository task list ({} bytes)", graph_bytes.len(), tasks_bytes.len());
+}
+
+#[tokio::test]
+async fn a_package_in_a_repository_the_caller_cannot_read_is_counted_and_not_shown() {
+    let (change, app, _owner) = adopted_three_repository_change(0).await;
+    let slug = slug_of(&change).await;
+    bind_and_invalidate(&change.state, change.system_id, "limited", metadata::Role::Reader, metadata::Effect::Allow).await;
+    bind_repo_and_invalidate(&change.state, change.system_id, change.frontend, "limited", metadata::Role::Reader, metadata::Effect::Deny).await;
+    let limited = authenticated_as(&change.pool, "limited").await;
+    let (status, graph) = get_json_as(&app, Some(&limited), &graph_uri(&change, &slug)).await;
+    assert_eq!(status, StatusCode::OK, "{graph}");
+
+    let numbers: Vec<&str> = graph["packages"].as_array().unwrap().iter().map(|package| package["number"].as_str().unwrap()).collect();
+    assert_eq!(numbers, vec!["1.1", "3.1", "3.2"], "the frontend package is not shown: {graph}");
+    assert_eq!(graph["hidden_packages"], 1, "it is counted");
+    assert_eq!(graph["edges"].as_array().unwrap().len(), 0, "the edges that end in the hidden package are not shown either: {graph}");
+    assert!(!graph.to_string().contains(&change.frontend_path), "the answer does not name the repository it hides");
+}
+
+#[tokio::test]
+async fn the_graph_of_a_change_the_system_does_not_have_is_not_found() {
+    let (change, app, token) = adopted_three_repository_change(0).await;
+    let (status, _) = get_json_as(&app, Some(&token), &graph_uri(&change, "no-such-change")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A line written into `tasks.md` after the change was adopted is imported as a line without a task: it is a package that no
+/// repository has adopted, and it names neither a task nor a repository.
+#[tokio::test]
+async fn a_line_added_after_the_adoption_is_a_package_that_is_not_adopted() {
+    let (change, app, token) = adopted_three_repository_change(0).await;
+    sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Plan', '9.9', 'Added later (Sonnet; REQ-X-001)', false, 99)")
+        .bind(Uuid::new_v4()).bind(change.spec_change_id).execute(&change.pool).await.unwrap();
+    let slug = slug_of(&change).await;
+    let (status, graph) = get_json_as(&app, Some(&token), &graph_uri(&change, &slug)).await;
+    assert_eq!(status, StatusCode::OK, "{graph}");
+    let packages = graph["packages"].as_array().unwrap();
+    assert_eq!(packages.len(), 5, "{graph}");
+    let added = packages.iter().find(|package| package["number"] == "9.9").expect("the new line is a package");
+    assert_eq!(added["status"], "not_adopted", "{added}");
+    assert!(added["task_id"].is_null() && added["repository"].is_null(), "a line without a task names no task and no repository: {added}");
+    assert_eq!(packages.iter().filter(|package| package["status"] != "not_adopted").count(), 4, "the adopted packages are unchanged");
+}
+
+/// The MCP tool and the REST route are one reading: the same graph for the same caller, and the same refusal to show a
+/// repository the caller cannot read.
+#[tokio::test]
+async fn the_mcp_tool_answers_what_the_rest_route_answers_for_the_same_caller() {
+    let (change, app, owner) = adopted_three_repository_change(0).await;
+    let slug = slug_of(&change).await;
+    let session = mcp_initialize(&app).await;
+    let arguments = serde_json::json!({ "system_id": change.system_id.as_uuid(), "slug": slug });
+
+    let (_, rest) = get_json_as(&app, Some(&owner), &graph_uri(&change, &slug)).await;
+    let owner_bearer = bearer_of(&change.pool, "human-reviewer").await;
+    let called = mcp_call_tool(&app, &session, Some(&owner_bearer), "get_work_graph", arguments.clone()).await;
+    assert_eq!(output(&called), rest, "the owner reads the same graph on both surfaces");
+
+    bind_and_invalidate(&change.state, change.system_id, "limited", metadata::Role::Reader, metadata::Effect::Allow).await;
+    bind_repo_and_invalidate(&change.state, change.system_id, change.frontend, "limited", metadata::Role::Reader, metadata::Effect::Deny).await;
+    let limited = authenticated_as(&change.pool, "limited").await;
+    let (_, rest_limited) = get_json_as(&app, Some(&limited), &graph_uri(&change, &slug)).await;
+    let limited_bearer = bearer_of(&change.pool, "limited").await;
+    let called_limited = mcp_call_tool(&app, &session, Some(&limited_bearer), "get_work_graph", arguments).await;
+    assert_eq!(output(&called_limited), rest_limited, "the caller who cannot read one repository reads the same graph on both surfaces");
+    assert_eq!(output(&called_limited)["hidden_packages"], 1);
+}
+
+#[tokio::test]
+async fn the_mcp_tool_names_a_change_the_system_does_not_have() {
+    let (change, app, _owner) = adopted_three_repository_change(0).await;
+    let session = mcp_initialize(&app).await;
+    let owner = bearer_of(&change.pool, "human-reviewer").await;
+    let called = mcp_call_tool(&app, &session, Some(&owner), "get_work_graph", serde_json::json!({ "system_id": change.system_id.as_uuid(), "slug": "no-such-change" })).await;
+    assert!(called["error"]["message"].as_str().is_some_and(|message| message.contains("no-such-change")), "{called}");
 }

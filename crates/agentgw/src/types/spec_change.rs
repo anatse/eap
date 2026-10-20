@@ -181,6 +181,12 @@ pub struct ListChangeTasksParams {
     pub slug: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetWorkGraphParams {
+    pub system_id: Uuid,
+    pub slug: String,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ChangeRepositoryTasksOutput {
     pub repo_id: Uuid,

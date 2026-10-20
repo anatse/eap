@@ -721,6 +721,11 @@ impl SpecStore {
         Self { db_pool }
     }
 
+    /// The pool, for the read models of this crate that live in their own module.
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.db_pool
+    }
+
     /// The `source_sha` a `spec_source` row currently reflects (whether
     /// its last import attempt succeeded or not), or `None` if this repo
     /// has never had one. Lets a caller skip re-reading and re-parsing a
