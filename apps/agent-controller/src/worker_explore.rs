@@ -633,7 +633,14 @@ impl Worker {
                 bail!("explore reached the pinned profile tool-call limit ({})", self.config.max_tool_calls);
             }
             self.emit(HarnessEvent::ModelTurnStarted { round });
-            let turn = match self.managed_model_turn("explore", &messages, &tools, None).await {
+            // The last round is an answer, not another search (REQ-HTE-002): it goes without tools, and the model is asked once to
+            // answer from what it found. A run limited to one round has nothing found yet, so it keeps its tools.
+            let final_round = round == round_limit && round > 1;
+            if final_round && !asked_to_conclude {
+                asked_to_conclude = true;
+                messages.push(json!({ "role": "user", "content": CONCLUDE_NOW }));
+            }
+            let turn = match self.managed_model_turn("explore", &messages, if final_round { &tools[..0] } else { &tools[..] }, None).await {
                 Ok(turn) => turn,
                 Err(error) => {
                     if let Some(unavailable) = error.downcast_ref::<DeploymentBudgetUnavailable>() {
@@ -652,6 +659,10 @@ impl Worker {
                     return Err(error);
                 }
             };
+            // A call written in the round that offered no tools is not made; the run ends below as one that gave no answer.
+            if final_round && !turn.tool_calls.is_empty() {
+                break;
+            }
             let assistant_tool_calls = turn
                 .tool_calls
                 .iter()
@@ -1697,6 +1708,64 @@ pub(super) mod tests {
         let (result, _) = run_explore(config).await;
         assert!(result.is_err());
         assert_eq!(requests.lock().unwrap().len(), 1, "the profile cap must bound actual model POSTs");
+    }
+
+    /// `n` searches with different queries: a model that only searches and never repeats a call, so only the round bound ends it.
+    fn only_searches(n: usize) -> Vec<Result<&'static str, (&'static str, Value)>> {
+        (0..n).map(|i| Err(("mcp__semantic_search_files", json!({"query": format!("query-{i}")})))).collect()
+    }
+
+    /// REQ-HTE-002. The loop is the real `run_explore` against a scripted model that only searches: the request of the last
+    /// round offers no tools and asks, once, for the answer; every round before it is untouched.
+    #[tokio::test]
+    async fn the_last_round_of_an_explore_run_goes_without_tools_and_asks_for_the_answer() {
+        let (mcp, _) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let mut turns = only_searches(EXPLORE_MAX_ROUNDS - 1);
+        turns.push(Ok("It is in a.rs."));
+        let (model, requests) = mock_model(turns).await;
+        let (result, events) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), EXPLORE_MAX_ROUNDS);
+        let asks = |request: &Value| request["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("Write the final answer now"))).count();
+        for (index, request) in requests.iter().enumerate().take(EXPLORE_MAX_ROUNDS - 1) {
+            assert!(request["tools"].as_array().is_some_and(|tools| !tools.is_empty()), "round {} still has its tools", index + 1);
+            assert_eq!(asks(request), 0, "round {} is not asked to answer", index + 1);
+        }
+        let last = &requests[EXPLORE_MAX_ROUNDS - 1];
+        // `request_body` sends an empty list as `"tools": []`, the way the advisor request already does.
+        assert_eq!(last["tools"], json!([]), "the last round is sent without tools: {last}");
+        assert_eq!(asks(last), 1);
+        assert_eq!(events.iter().find(|e| e["event"] == "explore_answer").unwrap()["grounded"], true);
+    }
+
+    /// An answer given in the last round that names none of the sources is not shown as based on them.
+    #[tokio::test]
+    async fn an_answer_without_sources_in_the_last_round_is_not_counted_as_an_answer_from_sources() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let mut turns = only_searches(EXPLORE_MAX_ROUNDS - 1);
+        turns.push(Ok("Everything is fine, trust me."));
+        let (model, _) = mock_model(turns).await;
+        let (_, events) = run_explore(explore_config(model, mcp)).await;
+
+        let answer = events.iter().find(|e| e["event"] == "explore_answer").expect("an answer event");
+        assert_eq!(answer["grounded"], false);
+        assert!(answer["text"].as_str().unwrap().starts_with("No verified answer"), "{answer}");
+        assert_eq!(terminal(&calls).unwrap()["outcome"], "explore_ungrounded");
+    }
+
+    /// A call written in the round that offered no tools is not made, and the run ends as one that gave no answer.
+    #[tokio::test]
+    async fn a_call_written_in_the_round_without_tools_is_not_made() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let (model, requests) = mock_model(only_searches(EXPLORE_MAX_ROUNDS + 5)).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+
+        assert!(result.is_err());
+        assert_eq!(requests.lock().unwrap().len(), EXPLORE_MAX_ROUNDS);
+        assert_eq!(searches(&calls), EXPLORE_MAX_ROUNDS - 1, "the search of the last round is not made");
+        assert_eq!(terminal(&calls).unwrap()["outcome"], "explore_no_answer");
     }
 
     #[tokio::test]
