@@ -7100,6 +7100,14 @@
                 "null"
               ]
             },
+            "graph_version": {
+              "description": "The graph version the task was created from (a task that predates versions reads as 1); absent for a line without a task.",
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "number": {
               "description": "The number of the `tasks.md` line the package comes from.",
               "type": [
@@ -7153,6 +7161,11 @@
           },
           "type": "array"
         },
+        "graph_version": {
+          "description": "The version of the graph as it is now: 1 for a change adopted before graph versions existed and for one never changed\nafter its adoption.",
+          "format": "int32",
+          "type": "integer"
+        },
         "hidden_packages": {
           "description": "Packages left out because their repository is not readable by the caller.",
           "format": "uint",
@@ -7171,6 +7184,7 @@
       },
       "required": [
         "slug",
+        "graph_version",
         "packages",
         "edges",
         "hidden_packages"

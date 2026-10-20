@@ -514,3 +514,52 @@ async fn the_mcp_tool_names_a_change_the_system_does_not_have() {
     let called = mcp_call_tool(&app, &session, Some(&owner), "get_work_graph", serde_json::json!({ "system_id": change.system_id.as_uuid(), "slug": "no-such-change" })).await;
     assert!(called["error"]["message"].as_str().is_some_and(|message| message.contains("no-such-change")), "{called}");
 }
+
+// ---- REQ-ENC-003: the version of the graph --------------------------------------------------------------------------------
+
+/// A change adopted before graph versions existed has tasks whose `graph_version` is NULL and no version row at all. It reads as
+/// version 1, and the migration of the repository is what made the column and the table (the test database is built from it).
+#[tokio::test]
+async fn a_change_adopted_before_graph_versions_existed_reads_as_version_one() {
+    let (change, app, token) = adopted_three_repository_change(0).await;
+    let slug = slug_of(&change).await;
+    let columns: Vec<(String, String)> = sqlx::query_as("SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = 'agent_task' AND column_name = 'graph_version'")
+        .fetch_all(&change.pool).await.unwrap();
+    assert_eq!(columns, vec![("graph_version".to_owned(), "YES".to_owned())], "the migration added a nullable column");
+    let versions: i64 = sqlx::query_scalar("SELECT count(*) FROM work_graph_version WHERE spec_change_id = $1").bind(change.spec_change_id).fetch_one(&change.pool).await.unwrap();
+    assert_eq!(versions, 0, "the first version is implicit: adoption writes no version row");
+
+    // What a task created before the migration looks like.
+    sqlx::query("UPDATE agent_task SET graph_version = NULL WHERE spec_change_task_id IN (SELECT id FROM spec_change_task WHERE spec_change_id = $1)")
+        .bind(change.spec_change_id).execute(&change.pool).await.unwrap();
+    let (status, graph) = get_json_as(&app, Some(&token), &graph_uri(&change, &slug)).await;
+    assert_eq!(status, StatusCode::OK, "{graph}");
+    assert_eq!(graph["graph_version"], 1, "{graph}");
+    for package in graph["packages"].as_array().unwrap() {
+        assert_eq!(package["graph_version"], 1, "a task without a version was created at version 1: {package}");
+    }
+}
+
+/// Once later versions exist the highest is the current one; a task adopted afterwards carries it, and the tasks adopted before keep
+/// the version they were created from.
+#[tokio::test]
+async fn a_later_version_is_the_current_one_and_a_task_adopted_afterwards_carries_it() {
+    let (change, app, token) = adopted_three_repository_change(0).await;
+    let slug = slug_of(&change).await;
+    for version in [2, 3] {
+        sqlx::query("INSERT INTO work_graph_version (spec_change_id, version, source_sha, reason) VALUES ($1, $2, 'fixture-sha', 'definition_changed')")
+            .bind(change.spec_change_id).bind(version).execute(&change.pool).await.unwrap();
+    }
+    // A line written into tasks.md after the first adoption, for the backend repository.
+    sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Plan', '9.9', $3, false, 99)")
+        .bind(Uuid::new_v4()).bind(change.spec_change_id).bind(format!("Added later (Sonnet; репозиторий: {}; REQ-X-001)", change.backend_path))
+        .execute(&change.pool).await.unwrap();
+    crate::proposal_adoption::reconcile_all_merged_proposals(&change.state).await.unwrap();
+
+    let (status, graph) = get_json_as(&app, Some(&token), &graph_uri(&change, &slug)).await;
+    assert_eq!(status, StatusCode::OK, "{graph}");
+    assert_eq!(graph["graph_version"], 3, "the highest version is the current one: {graph}");
+    let version_of = |number: &str| graph["packages"].as_array().unwrap().iter().find(|package| package["number"] == number).unwrap_or_else(|| panic!("no package {number}: {graph}"))["graph_version"].clone();
+    assert_eq!(version_of("1.1"), 1, "a task adopted at version 1 keeps it");
+    assert_eq!(version_of("9.9"), 3, "a task adopted at version 3 carries it");
+}

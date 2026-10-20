@@ -730,12 +730,13 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         author_subject: &str,
         spec_change_task_ids: &[Uuid],
     ) -> Result<Vec<AgentTask>> {
-        let insert = "INSERT INTO agent_task (id, repo_id, title, description, priority, status, completed_at, author_subject, spec_change_task_id, repository_change_id) \
+        let insert = "INSERT INTO agent_task (id, repo_id, title, description, priority, status, completed_at, author_subject, spec_change_task_id, repository_change_id, graph_version) \
              SELECT gen_random_uuid(), $3, \
                     'Implement OpenSpec task ' || COALESCE(sct.number, 'item') || \
                     CASE WHEN sct.text = '' THEN '' ELSE ': ' || left(regexp_replace(sct.text, '\\s+', ' ', 'g'), 180) END, \
                     'Adopted from OpenSpec change ' || $4 || ': ' || sct.text, \
-                    'normal', CASE WHEN sct.done THEN 'done' ELSE 'open' END, CASE WHEN sct.done THEN now() ELSE NULL END, $5, sct.id, $2 \
+                    'normal', CASE WHEN sct.done THEN 'done' ELSE 'open' END, CASE WHEN sct.done THEN now() ELSE NULL END, $5, sct.id, $2, \
+                    (SELECT COALESCE(MAX(v.version), 1) FROM work_graph_version v WHERE v.spec_change_id = $1) \
              FROM spec_change_task sct \
              WHERE sct.spec_change_id = $1 AND sct.id = ANY($6) \
              ON CONFLICT (spec_change_task_id, repository_change_id) \
