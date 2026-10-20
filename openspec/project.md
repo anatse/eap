@@ -403,6 +403,20 @@ change'а в каждый репозиторий его scope (3 строки ×
 2026-10-15:** исправление — в Ф1; до Ф1 change'ы делаются по одному на
 репозиторий.
 
+Change [`task-resource-binding`](changes/task-resource-binding/proposal.md)
+исправляет fan-out задач при принятии multi-repo change'а. В каждой строке
+`tasks.md` такого change'а указывается `репозиторий: <path>` в группе
+метаданных; `<path>` — текущий `repository.path` одного из репозиториев его
+`scope.yaml`. Для одного репозитория привязка может отсутствовать, для
+нескольких она обязательна. Валидатор отвергает путь вне scope, неоднозначный
+путь и строку без привязки в multi-repo change'е; принятые решения и открытые
+вопросы перечислены в
+[`design.md`](changes/task-resource-binding/design.md). Пример допустимой строки:
+
+```md
+- [ ] 1.2 Реализовать API для заказов (Sonnet; зависит от 1.1; репозиторий: enterprise-git-platform; REQ-TRB-001; доказательство: тест на настоящем API; ловушка: тест проверяет копию).
+```
+
 **Найдено spike'ом 2.2** ([evidence](changes/architecture-v2/evidence/2.2-gateway-latency.md)):
 hop gateway со стримингом добавляет к TTFT меньше 1 мс по медиане и до 10 мс
 по p95 на Ollama стенда; задержка не мешает Ф0.
