@@ -156,3 +156,59 @@ fn text_that_fits_no_field_stays_in_the_description() {
     assert_eq!(tasks[1].fields.description, "Plain line without a group");
     assert!(tasks[0].fields.depends_on.is_empty() && tasks[0].fields.model.is_none());
 }
+
+#[test]
+fn repository_binding_is_extracted_and_invalid_bindings_remain_visible() {
+    let bound = parse_tasks(
+        "- [ ] 1.1 Build API (Sonnet; репозиторий: services/api; REQ-TRB-001)\n",
+    )
+    .unwrap();
+    let fields = &bound[0].fields;
+    assert_eq!(fields.repository_path.as_deref(), Some("services/api"));
+    assert!(fields.repository_binding_error.is_none());
+    assert_eq!(fields.model.as_deref(), Some("Sonnet"));
+    assert!(!fields.description.contains("репозиторий:"));
+    assert!(!fields.description.contains("services/api"));
+
+    let repository_only = parse_tasks("- [ ] 1.1 Build API (репозиторий: services/api)\n").unwrap();
+    assert_eq!(
+        repository_only[0].fields.repository_path.as_deref(),
+        Some("services/api")
+    );
+    assert!(repository_only[0].fields.model.is_none());
+
+    let unbound = parse_tasks("- [ ] 1.2 Build UI (Sonnet; REQ-TRB-001)\n").unwrap();
+    assert!(unbound[0].fields.repository_path.is_none());
+    assert!(unbound[0].fields.repository_binding_error.is_none());
+
+    for (line, expected) in [
+        ("- [ ] 1.3 Broken (репозиторий:)\n", "репозиторий:"),
+        (
+            "- [ ] 1.4 Broken (репозиторий: services/api services/web)\n",
+            "services/api services/web",
+        ),
+    ] {
+        let task = parse_tasks(line).unwrap();
+        assert!(task[0].fields.repository_path.is_none());
+        let error = task[0]
+            .fields
+            .repository_binding_error
+            .as_deref()
+            .expect("malformed repository binding must be distinguishable");
+        assert!(
+            error.contains(expected),
+            "{error:?} must identify {expected:?}"
+        );
+        assert!(!task[0].fields.description.contains("репозиторий:"));
+    }
+
+    let combined = parse_tasks(
+        "- [ ] 1.5 Build API (Sonnet; репозиторий: services/api; зависит от 1.2; REQ-TRB-001)\n",
+    )
+    .unwrap();
+    let fields = &combined[0].fields;
+    assert_eq!(fields.repository_path.as_deref(), Some("services/api"));
+    assert_eq!(fields.depends_on, vec!["1.2"]);
+    assert_eq!(fields.model.as_deref(), Some("Sonnet"));
+    assert!(!fields.description.contains("репозиторий:"));
+}
