@@ -544,10 +544,10 @@ erDiagram
 |---|---|---|
 | EngineeringChange | `spec_change` | расширить: Goal, область, статус; `spec_change` остаётся спецификационным представлением |
 | RepositoryChange | `repository_change` | без изменений |
-| WorkPackage | `agent_task` (+ `spec_change_task` как определение) | `repo_id` → `ResourceRef`; добавить `work_package_id`, `resource_bindings`, `contract`; убрать дублирования состояния (раздел 7.5) |
+| WorkPackage | `agent_task` (+ `spec_change_task` как определение) | `repo_id` → `ResourceRef`; добавить `work_package_id`, `resource_bindings`, `contract`; убрать дублирования состояния (раздел 7.5). **Поправка 2026-10-20 (`engineering-change`, D1 и D2):** нового `work_package_id` нет, пакет определяется парой «change + номер строки» и `agent_task.id`; `resource_bindings` и `contract` в Ф1b не вводятся, потребители — Ф2 и Ф6 |
 | WorkGraph | `agent_task_dependency`, `spec_execution_plan` | ввести версию графа; рёбра остаются |
 | LifecycleInstance | `product_process_execution` | `repo_id` → область EngineeringChange; посещения без изменений |
-| AgentSession | `agent_run` | `repo_id` → nullable, обязательный `work_package_id` для новых run'ов |
+| AgentSession | `agent_run` | `repo_id` → nullable, обязательный `work_package_id` для новых run'ов. **Поправка 2026-10-20 (D1, D2):** `repo_id` остаётся обязательным до первого исполняемого пакета не-репозитория (Ф6); `work_package_id` нет, run ссылается на пакет через существующий `agent_task_id` |
 | ContextPackage | `context_pack` | multi-resource manifest, бюджет, provenance |
 | Evidence | check runs, validation, dev verification, provenance | единый индекс `evidence` + ссылки на исходные строки |
 | AgentDefinition | catalog `Profile` | добавить lifecycle-статус и eval gate |
@@ -1600,6 +1600,9 @@ Strangler внутри одного кода, без rewrite:
    заполняют оба; старые читаются. `repo_id` перестаёт быть обязательным
    только после того, как все пути записи заполняют новые поля
    (additive-миграции, как требует `model-deployment-token-budget` R4).
+   **Поправка 2026-10-20 (`engineering-change`, D1 и D2):** `work_package_id` не вводится (пакет есть
+   `agent_task`); идентичность change'а — существующий `spec_change.id` (AV2-D2), и `agent_run` уже несёт
+   `spec_change_id`; `repo_id` остаётся обязательным до Ф6. Остальное правило (additive, старые читаются) сохраняется.
 2. **SPI с первой реализацией, затем переключение.** Каждый SPI вводится как
    обёртка над существующим кодом с contract-тестом, увиденным красным.
    Переключение вызова — отдельный срез.
@@ -1655,6 +1658,13 @@ flowchart LR
 | **Ф7 Knowledge Supply Chain** | Внешние знания в закрытом контуре | Ф5 | DMZ acquisition; Knowledge Artifact; registry; провайдеры (Context7 как один из них) | зеркалирование документации по версиям зависимостей из `Cargo.lock`/`package.json` | агент в air-gap получает документацию нужной версии библиотеки с provenance | prompt injection в документации |
 | **Ф8 Multi-agent по WorkGraph** | Параллельные пакеты разными агентами | Ф4, Ф6 | параллельный dispatch пакетов; контракты пакетов как граница | — | параллельное исполнение не хуже последовательного по Evidence | конфликты в общих ресурсах |
 | **Ф9 Closed-loop delivery** | ИФТ/НТ, runtime validation, rework автоматически | Ф7, Ф8 | стенды как ресурсы; runtime evidence | — | change проходит от спеки до runtime-верификации с human approval только на объявленных gates | автономные изменения production — вне Ф9 |
+
+**Поправка к строке Ф1 (2026-10-20).** Ф1 разрезана на Ф1a (`task-resource-binding`, выполнена: привязка строки к
+репозиторию, рёбра между репозиториями, отказ до первой задачи) и Ф1b (`engineering-change`, решения D1–D6
+принято 2026-10-20): единое чтение графа change'а, проверка графа до создания задач, версия графа. Контракт пакета,
+`ResourceRef` не-репозиториев и nullable `repo_id` из этой строки в Ф1b не входят и вводятся вместе с потребителем
+(Ф2, Ф6). Упоминания `work_package_id` в других разделах (ключи Evidence и grant'ов) читаются как `agent_task.id`.
+Реализация Ф1b — после приёмки workbench 5.1 (AV2-D7, D6).
 
 ### 24.1 Состав Ф0 (согласован 2026-10-15)
 

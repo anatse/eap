@@ -82,6 +82,7 @@ change самодостаточен. Порядок фиксируется в д
 | `repository-home-region` | 0/12 | не начат | после обоих |
 | `model-gateway` | 1/23 (0.1) | решения GW-D1…GW-D5 приняты 2026-10-15; ждёт adoption | Ф0 `architecture-v2`; идёт параллельно MVP (AV2-D7) |
 | `spec-reading-view` | 9/9 — все задачи выполнены и влиты (1.1–5.1) | закрыт 2026-10-13, готов к архивации | отдельно от трёх выше |
+| `engineering-change` | 6 задач, выполнены 0.1 и 3.1 | решения D1–D6 приняты 2026-10-20 (узкий срез: чтение графа, проверка до вставки, версия графа; нового `work_package_id` нет); код ждёт приёмки workbench 5.1 | Ф1b `architecture-v2` (AV2-D7, D6) |
 | `architecture-v2` | 10/11 (все, кроме отложенной 2.6) | направление принято 2026-10-15; реализация — change'ами фаз Ф0–Ф9 | Ф0 параллельно MVP, Ф1–Ф2 после приёмки workbench 5.1 (AV2-D7) |
 
 Восемь готовых change'ов заархивированы 2026-09-09: дельты слиты в `specs/`,
@@ -409,14 +410,17 @@ Change [`task-resource-binding`](changes/task-resource-binding/proposal.md)
 метаданных; `<path>` — текущий `repository.path` одного из репозиториев его
 `scope.yaml`. Для одного репозитория привязка может отсутствовать, для
 нескольких она обязательна. Валидатор отвергает путь вне scope, неоднозначный
-путь и строку без привязки в multi-repo change'е; принятые решения и открытые
-вопросы перечислены в
+путь и строку без привязки в multi-repo change'е; принятые решения перечислены в
 [`design.md`](changes/task-resource-binding/design.md). Пример допустимой строки:
 
 ```md
 - [ ] 1.2 Реализовать API для заказов (Sonnet; зависит от 1.1; репозиторий: enterprise-git-platform; REQ-TRB-001; доказательство: тест на настоящем API; ловушка: тест проверяет копию).
 ```
 
+Change [`engineering-change`](changes/engineering-change/proposal.md) (Ф1b) делает граф change'а одним объектом:
+планируется один компактный ответ со всеми пакетами и рёбрами (инструмент `get_work_graph`, пока не реализован),
+проверка графа до создания задач и версия графа; пакет — это `agent_task`, нового `work_package_id` нет.
+Решения D1–D6 — в [`design.md`](changes/engineering-change/design.md).
 **Найдено spike'ом 2.2** ([evidence](changes/architecture-v2/evidence/2.2-gateway-latency.md)):
 hop gateway со стримингом добавляет к TTFT меньше 1 мс по медиане и до 10 мс
 по p95 на Ollama стенда; задержка не мешает Ф0.
