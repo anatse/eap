@@ -10,7 +10,7 @@ use std::{
     collections::BTreeMap,
     env,
     path::{Component, Path, PathBuf},
-    process::Stdio,
+    process::{Command as GitCommand, Stdio},
 };
 use tokio::{
     fs,
@@ -43,6 +43,25 @@ const SEARCH_PATTERN_MAX_CHARS: usize = 200;
 const SEARCH_LINES_PER_FILE: usize = 4;
 const SEARCH_MAX_MATCHES: usize = 40;
 const SEARCH_LINE_MAX_CHARS: usize = 200;
+
+fn git_blob_sha(bytes: &[u8], workspace: &Path) -> Result<String> {
+    use std::io::Write;
+    let mut child = GitCommand::new("git")
+        .args(["hash-object", "--stdin"])
+        .current_dir(workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start git hash-object for checkpoint source")?;
+    child.stdin.take().context("git hash-object stdin is unavailable")?.write_all(bytes)
+        .context("write checkpoint source to git hash-object")?;
+    let output = child.wait_with_output().context("wait for git hash-object")?;
+    if !output.status.success() {
+        bail!("git hash-object failed: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    Ok(String::from_utf8(output.stdout).context("git returned a non-UTF-8 blob hash")?.trim().to_owned())
+}
 
 /// How many characters of messages a model request carries when the deployment declares no history budget.
 /// About 100k tokens: inside every context window the coding role is admitted to. Live stand 2026-10-01
@@ -2213,26 +2232,34 @@ impl Worker {
         if untracked["exit_code"].as_i64() != Some(0) {
             bail!("cannot collect untracked checkpoint artifacts: {}", untracked["output"]);
         }
-        let artifacts = checkpoint_changes(
+        let changed_files = checkpoint_changes(
             status["output"].as_str().unwrap_or_default(),
             untracked["output"].as_str().unwrap_or_default(),
-        )?
-        .iter()
-        .map(|(kind, path)| match kind.as_str() {
-            "A" | "M" => {
+        )?;
+        let mut artifacts = Vec::new();
+        let mut file_state = Vec::new();
+        for (kind, path) in &changed_files {
+            match kind.as_str() {
+                "A" | "M" => {
                 let bytes = std::fs::read(self.config.workspace.join(path))
                     .with_context(|| format!("read checkpoint artifact {path}"))?;
-                Ok(json!({
+                let blob_sha = git_blob_sha(&bytes, &self.config.workspace)
+                    .with_context(|| format!("hash checkpoint artifact {path}"))?;
+                artifacts.push(json!({
                     "path": path,
                     "content_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
                     "required": true,
                     "content_type": "application/octet-stream"
-                }))
+                }));
+                file_state.push(json!({ "path": path, "git_blob_sha": blob_sha }));
+                }
+                "D" => {
+                    artifacts.push(json!({"path": path, "is_deleted": true, "required": true}));
+                    file_state.push(json!({ "path": path, "deleted": true }));
+                }
+                other => bail!("unsupported checkpoint status {other} for {path}"),
             }
-            "D" => Ok(json!({"path": path, "is_deleted": true, "required": true})),
-            other => bail!("unsupported checkpoint status {other} for {path}"),
-        })
-        .collect::<Result<Vec<_>>>()?;
+        }
         let mut manifest = json!({
             "repository": { "source_sha": source_sha },
             "task_prompt": self.config.task_prompt,
@@ -2242,7 +2269,36 @@ impl Worker {
                 "tiers": self.check_tiers.load(std::sync::atomic::Ordering::SeqCst),
             },
         });
-        if let Some(process_state) = process_state {
+        if let Some(mut process_state) = process_state {
+            process_state["next"] = json!(reason);
+            process_state["files"] = json!(file_state);
+            process_state["source_hashes"]["repository_base_sha"] = json!(source_sha);
+            let pinned_sources = self.config.stage_skillsets.iter().map(|pin| {
+                let content = serde_json::to_vec(&pin.content).context("serialize pinned stage skillset for checkpoint")?;
+                let content_sha = git_blob_sha(&content, &self.config.workspace).context("hash pinned stage skillset for checkpoint")?;
+                Ok(json!({ "skillset": pin.skillset, "version": pin.version, "content_sha": content_sha }))
+            }).collect::<Result<Vec<_>>>()?;
+            process_state["source_hashes"]["stage_skillsets"] = json!(pinned_sources);
+            let bytes = serde_json::to_vec(&process_state).map_or(usize::MAX, |value| value.len());
+            if bytes > MAX_PROCESS_STATE_BYTES {
+                return Err(MandatoryCheckpointStateTooLarge { bytes }.into());
+            }
+            let summary = json!({
+                "kind": "deterministic_checkpoint_summary",
+                "is_evidence": false,
+                "goal": process_state["goal"].as_str().unwrap_or_default().chars().take(512).collect::<String>(),
+                "next": reason,
+                "plan": process_state["current_plan"],
+                "files": file_state.iter().map(|file| file["path"].clone()).collect::<Vec<_>>(),
+            });
+            self.journal.record("note", None, json!({ "note": "checkpoint_summary", "summary": summary }));
+            let journal_cursor = self.journal.cursor();
+            process_state["journal_cursor"] = json!(journal_cursor);
+            process_state["journal_range"] = json!({
+                "from_seq": if journal_cursor > 0 { Some(1) } else { None },
+                "through_seq": if journal_cursor > 0 { Some(journal_cursor) } else { None },
+            });
+            manifest["summary_checkpoint"] = summary;
             manifest["process_state"] = process_state;
         }
         let checkpoint = self.mcp.call("mcp__create_checkpoint", json!({
@@ -3123,6 +3179,8 @@ struct CodingStages<'a> {
     tool_calls_used: usize,
     no_progress: NoProgressFingerprint,
     current_stage: Option<String>,
+    open_errors: Vec<Value>,
+    pending_action: Option<Value>,
     /// The stages the interrupted attempt finished (REQ-ACI-027): not run again, their output restored.
     resumed_stages: Vec<String>,
 }
@@ -3152,6 +3210,8 @@ impl<'a> CodingStages<'a> {
             tool_calls_used: 0,
             no_progress: NoProgressFingerprint::default(),
             current_stage: None,
+            open_errors: Vec::new(),
+            pending_action: None,
             resumed_stages: Vec::new(),
         }
     }
@@ -3370,9 +3430,20 @@ impl CodingStages<'_> {
     /// REQ-ACI-027 (task 3.3): takes over what the interrupted attempt left, from its checkpoint's process state. Only
     /// the same process (id and version) and schema 1 are applied; anything else runs from the first stage, and says why.
     fn resume_from(&mut self, state: &Value) {
-        if state["schema"].as_u64() != Some(1) || state["process"] != self.process_identity {
+        if !matches!(state["schema"].as_u64(), Some(1 | 2)) || state["process"] != self.process_identity {
             self.worker.emit(HarnessEvent::ProcessStateIgnored { reason: "the state is of another process or schema".into() });
             return;
+        }
+        if state["schema"].as_u64() == Some(2) {
+            let current_pins: Result<Vec<Value>> = self.worker.config.stage_skillsets.iter().map(|pin| {
+                let content = serde_json::to_vec(&pin.content).context("serialize pinned stage skillset for restore")?;
+                let content_sha = git_blob_sha(&content, &self.worker.config.workspace).context("hash pinned stage skillset for restore")?;
+                Ok(json!({ "skillset": pin.skillset, "version": pin.version, "content_sha": content_sha }))
+            }).collect();
+            if current_pins.as_ref().map_or(true, |pins| state["source_hashes"]["stage_skillsets"] != json!(pins)) {
+                self.worker.emit(HarnessEvent::ProcessStateIgnored { reason: "a pinned stage skillset changed".into() });
+                return;
+            }
         }
         let stages: Vec<String> = state["completed_stages"].as_array().into_iter().flatten().filter_map(|name| name.as_str().map(str::to_owned)).collect();
         let outputs = &state["stage_outputs"];
@@ -3400,6 +3471,11 @@ impl CodingStages<'_> {
         self.stage_rounds_used = serde_json::from_value(state["stage_rounds_used"].clone()).unwrap_or_default();
         self.tool_calls_used = state["tool_calls_used"].as_u64().unwrap_or(0) as usize;
         self.no_progress = serde_json::from_value(state["no_progress"].clone()).unwrap_or_default();
+        self.open_errors = state["open_errors"].as_array().cloned().unwrap_or_default();
+        self.pending_action = state["pending_actions"].as_array().and_then(|actions| actions.first()).cloned();
+        if self.accepted_plan.is_none() {
+            self.accepted_plan = state.get("current_plan").filter(|plan| !plan.is_null()).cloned();
+        }
         self.completed_stages = stages.clone();
         self.resumed_stages = stages;
     }
@@ -3424,12 +3500,29 @@ impl CodingStages<'_> {
         if let Some(plan) = &self.accepted_plan {
             parts.push(format!("The platform checked and accepted this plan in an earlier run of this task. Carry it out place by place with workspace__edit_file, and change nothing outside these places: {plan}"));
         }
+        if let Some(action) = &self.pending_action {
+            parts.push(format!("An earlier run checkpointed this action before dispatch, and its outcome is unknown. Do not repeat it automatically; inspect the task/run state or ask for clarification: {action}"));
+        }
+        if !self.open_errors.is_empty() {
+            parts.push(format!("Open errors from the previous attempt that still need resolution: {:?}", self.open_errors));
+        }
         (!parts.is_empty()).then(|| parts.join("\n"))
     }
 }
 
 /// REQ-ACI-027: the process state is cut to this many bytes of JSON before it goes into a checkpoint.
 const MAX_PROCESS_STATE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+struct MandatoryCheckpointStateTooLarge { bytes: usize }
+
+impl std::fmt::Display for MandatoryCheckpointStateTooLarge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "mandatory_checkpoint_state_exceeds_budget: {} bytes exceeds {}", self.bytes, MAX_PROCESS_STATE_BYTES)
+    }
+}
+
+impl std::error::Error for MandatoryCheckpointStateTooLarge {}
 
 impl CodingStages<'_> {
     async fn checkpoint_budget_refusal(&mut self, error: &anyhow::Error) -> Result<()> {
@@ -3492,6 +3585,7 @@ impl CodingStages<'_> {
         if size(&state) > MAX_PROCESS_STATE_BYTES {
             dropped.push("declared_checks".to_owned());
             state["declared_checks"] = json!([]);
+            state["checks"] = json!([]);
         }
         let bytes = size(&state);
         if bytes > MAX_PROCESS_STATE_BYTES {
@@ -3504,6 +3598,7 @@ impl CodingStages<'_> {
 
     /// The state a continuation starts from: what each finished stage left, the checks, and the advisor's count.
     fn process_state(&self) -> Value {
+        let journal_cursor = self.worker.journal.cursor();
         let finished = |stage: &str| self.completed_stages.iter().any(|name| name == stage);
         let mut outputs = serde_json::Map::new();
         if finished("write_test") {
@@ -3517,15 +3612,30 @@ impl CodingStages<'_> {
             outputs.insert("plan".into(), json!({ "accepted_plan": self.accepted_plan }));
         }
         let declared: Vec<Value> = self.declared.iter().flatten().map(|check| json!({ "context": check.context, "verdict": check.verdict, "commands": check.commands })).collect();
+        let mut decisions = Vec::new();
+        if let Some(plan) = &self.accepted_plan {
+            decisions.push(json!({ "kind": "accepted_plan", "plan": plan }));
+        }
         json!({
-            "schema": 1,
+            "schema": 2,
             "process": self.process_identity,
+            "goal": self.worker.config.task_prompt,
+            "constraints": self.worker.scope_paths,
+            "decisions": decisions,
+            "current_plan": self.accepted_plan,
             "completed_stages": self.completed_stages,
             "stage_rounds_used": self.stage_rounds_used,
             "tool_calls_used": self.tool_calls_used,
             "no_progress": self.no_progress,
             "stage_outputs": outputs,
             "declared_checks": declared,
+            "checks": declared,
+            "open_errors": self.open_errors,
+            "pending_actions": self.pending_action.clone().into_iter().collect::<Vec<_>>(),
+            "next": self.current_stage.as_deref().unwrap_or("continue current process"),
+            "source_hashes": {},
+            "journal_range": { "from_seq": if journal_cursor > 0 { Some(1) } else { None }, "through_seq": if journal_cursor > 0 { Some(journal_cursor) } else { None } },
+            "journal_cursor": journal_cursor,
             "found_paths": self.found_paths,
             "advisor_consultations_used": self.worker.advisor_consultations_used,
         })
@@ -3533,8 +3643,11 @@ impl CodingStages<'_> {
 
     /// A checkpoint of the workspace that carries the attempt's process state (REQ-ACI-027).
     async fn checkpoint(&mut self, reason: &str) -> Result<String> {
-        let state = self.checkpoint_state();
-        self.worker.checkpoint_workspace_with(reason, state).await
+        let state = self.checkpoint_state().ok_or_else(|| {
+            let bytes = serde_json::to_vec(&self.process_state()).map_or(usize::MAX, |value| value.len());
+            anyhow::Error::new(MandatoryCheckpointStateTooLarge { bytes })
+        })?;
+        self.worker.checkpoint_workspace_with(reason, Some(state)).await
     }
 }
 
@@ -3830,9 +3943,11 @@ impl CodingStages<'_> {
                         &self.worker.config.repository_id,
                         &self.worker.config.agent_run_id,
                     );
+                    self.pending_action = Some(json!({ "tool": &call.name, "call_id": &call.id, "arguments": &arguments, "outcome": "pending" }));
                     self.checkpoint("waiting for human feedback").await?;
                 }
                 let clarification_checkpoint = if requesting_clarification {
+                    self.pending_action = Some(json!({ "tool": &call.name, "call_id": &call.id, "arguments": &arguments, "outcome": "pending" }));
                     Some(self.checkpoint("clarification requested").await?)
                 } else {
                     None
@@ -3864,6 +3979,15 @@ impl CodingStages<'_> {
                     .as_ref()
                     .err()
                     .map(|error| truncate(&error.to_string()));
+                if let Some(message) = error.as_ref() {
+                    self.open_errors.push(json!({ "tool": call.name, "call_id": call.id, "error": message }));
+                    if self.open_errors.len() > 8 {
+                        self.open_errors.remove(0);
+                    }
+                }
+                if waiting_for_human || requesting_clarification {
+                    self.pending_action = None;
+                }
                 let value = result.unwrap_or_else(|error| json!({ "error": error.to_string() }));
                 if requesting_clarification && ok {
                     self.worker.emit(HarnessEvent::WaitingForHuman {
@@ -5276,12 +5400,86 @@ mod tests {
         let before_request = &checkpoints[0]["arguments"]["manifest"]["process_state"];
         assert_eq!(before_request["stage_rounds_used"]["plan"], 1);
         let state = &checkpoints[2]["arguments"]["manifest"]["process_state"];
-        assert_eq!(state["schema"], 1);
+        assert_eq!(state["schema"], 2);
         assert_eq!(state["process"], json!({ "id": "t", "version": 1 }));
         assert_eq!(state["completed_stages"], json!(["plan", "write_test"]));
         assert_eq!(state["stage_outputs"]["plan"]["accepted_plan"][0]["symbol"], "answer", "{state}");
         assert_eq!(state["stage_outputs"]["write_test"], json!({ "evidence": { "package": "fixture", "name": "answer_is_forty_two" }, "test_written": true }));
         assert!(state["stage_outputs"].get("prove_red").is_none(), "a stage that did not finish leaves no output");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_coding_checkpoint_persists_structured_state_and_file_hashes_for_restart() {
+        let workspace = cargo_fixture("structured-process-state", FIXTURE_LIB);
+        fs::write(workspace.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+        let expected_blob = StdCommand::new("git").args(["hash-object", "src/lib.rs"]).current_dir(&workspace).output().unwrap();
+        assert!(expected_blob.status.success());
+        let expected_blob = String::from_utf8(expected_blob.stdout).unwrap().trim().to_owned();
+        let (platform, calls) = mock_platform_answering(json!({})).await;
+        let mut worker = evidence_worker(workspace.clone(), "http://127.0.0.1:1");
+        worker.config.platform_url = platform;
+        worker.config.allowed_commands.push("git".into());
+        worker.config.task_prompt = "Implement answer and preserve its evidence".into();
+        worker.scope_paths = vec!["src/lib.rs".into()];
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        let (journal, journal_entries) = super::journal::Journal::capture_for_test();
+        worker.journal = journal;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
+        host.process_identity = json!({ "id": "coding", "version": 1 });
+        host.accepted_plan = Some(json!([{ "file": "src/lib.rs", "symbol": "answer", "change": "return 42" }]));
+        host.completed_stages = vec!["plan".into()];
+        host.current_stage = Some("edit".into());
+
+        host.checkpoint("resume the edit stage").await.unwrap();
+        host.worker.journal.finish().await;
+        let summary = journal_entries.lock().unwrap().iter().find(|entry| entry.body["note"] == "checkpoint_summary").cloned().unwrap();
+        assert_eq!(summary.body["summary"]["is_evidence"], false, "a summary is never verification evidence");
+
+        let checkpoint = {
+            let captured = test_lock(&calls);
+            captured.iter().find(|call| call["name"] == "mcp__create_checkpoint" || call["name"] == "create_checkpoint").unwrap().clone()
+        };
+        let state = &checkpoint["arguments"]["manifest"]["process_state"];
+        assert_eq!(state["goal"], "Implement answer and preserve its evidence");
+        assert_eq!(state["constraints"], json!(["src/lib.rs"]));
+        assert_eq!(state["decisions"][0]["kind"], "accepted_plan");
+        assert_eq!(state["current_plan"][0]["symbol"], "answer");
+        assert_eq!(state["files"][0]["path"], "src/lib.rs");
+        assert_eq!(state["files"][0]["git_blob_sha"], expected_blob);
+        assert_eq!(state["checks"], json!([]));
+        assert_eq!(state["open_errors"], json!([]));
+        assert_eq!(state["pending_actions"], json!([]));
+        assert_eq!(state["next"], "resume the edit stage");
+        assert_eq!(state["source_hashes"]["repository_base_sha"], checkpoint["arguments"]["manifest"]["repository"]["source_sha"]);
+        let state = state.clone();
+        let artifacts = checkpoint["arguments"]["artifacts"].clone();
+        let source_sha = checkpoint["arguments"]["manifest"]["repository"]["source_sha"].clone();
+        drop(host);
+
+        fs::write(workspace.join("src/lib.rs"), FIXTURE_LIB).unwrap();
+        let best = json!({
+            "checkpoint": {
+                "id": "structured-resume", "run_id": "prior-run",
+                "manifest": { "repository": { "source_sha": source_sha }, "process_state": state },
+                "artifacts": artifacts,
+            },
+            "rank": 0, "continuation": true,
+        });
+        let (platform, _) = mock_platform_answering_best(json!({}), best).await;
+        let mut resumed_worker = evidence_worker(workspace.clone(), "http://127.0.0.1:1");
+        resumed_worker.config.platform_url = platform;
+        resumed_worker.config.task_prompt = "Implement answer and preserve its evidence".into();
+        resumed_worker.config.allowed_commands.push("git".into());
+        resumed_worker.mcp = super::McpBridge::new(&resumed_worker.config).unwrap();
+        resumed_worker.restore_best_checkpoint().await.unwrap();
+        assert_eq!(fs::read(workspace.join("src/lib.rs")).unwrap(), b"pub fn answer() -> u32 { 42 }\n");
+        let restored_state = resumed_worker.resume_state.take().unwrap();
+        let mut resumed = CodingStages::new(&mut resumed_worker, Vec::new(), Vec::new());
+        resumed.process_identity = json!({ "id": "coding", "version": 1 });
+        resumed.resume_from(&restored_state);
+        assert_eq!(resumed.accepted_plan.as_ref().unwrap()[0]["symbol"], "answer");
+        assert!(resumed.resumed_context().unwrap().contains("answer"));
         fs::remove_dir_all(workspace).unwrap();
     }
 
@@ -5420,6 +5618,8 @@ mod tests {
         host.accepted_plan = Some(json!((0..2000).map(|n| json!({ "file": "src/lib.rs", "symbol": format!("symbol_{n}"), "change": "y".repeat(60) })).collect::<Vec<_>>()));
         assert!(host.checkpoint_state().is_none(), "a state still over the limit after the cuts is not published");
         assert!(events.lock().unwrap().iter().any(|e| e["event"] == "process_state_dropped" && e["bytes"].as_u64().unwrap() > super::MAX_PROCESS_STATE_BYTES as u64));
+        let error = host.checkpoint("must refuse before model request").await.unwrap_err();
+        assert!(error.downcast_ref::<super::MandatoryCheckpointStateTooLarge>().is_some(), "mandatory state gets a typed refusal: {error:#}");
     }
 
     /// REQ-ACI-027 (task 3.3): the platform's answer on a continuation carries the parent's process state; the worker keeps
@@ -5444,6 +5644,38 @@ mod tests {
             assert_eq!(worker.resume_state, expected, "continuation {continuation}");
         }
         fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn a_continuation_rejects_changed_pins_and_preserves_an_unresolved_action() {
+        let mut worker = evidence_worker(PathBuf::from(env!("CARGO_MANIFEST_DIR")), "http://127.0.0.1:1");
+        worker.config.stage_skillsets = vec![super::skills::StageSkillsetPin {
+            skillset: "edit".into(), version: 2, content: json!({ "prompt": "new pin" }),
+        }];
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let hash_pin = |content: Value| super::git_blob_sha(&serde_json::to_vec(&content).unwrap(), std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let mut changed_pin = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+        changed_pin.process_identity = json!({ "id": "coding", "version": 1 });
+        changed_pin.resume_from(&json!({
+            "schema": 2, "process": { "id": "coding", "version": 1 },
+            "source_hashes": { "stage_skillsets": [{ "skillset": "edit", "version": 1, "content_sha": hash_pin(json!({ "prompt": "old pin" })) }] },
+            "completed_stages": ["plan"], "stage_outputs": {},
+        }));
+        assert!(changed_pin.resumed_stages.is_empty(), "a changed pin must not reuse prior state");
+        assert!(events.lock().unwrap().iter().any(|event| event["event"] == "process_state_ignored"));
+        drop(changed_pin);
+
+        let mut resumed = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+        resumed.process_identity = json!({ "id": "coding", "version": 1 });
+        resumed.resume_from(&json!({
+            "schema": 2, "process": { "id": "coding", "version": 1 }, "source_hashes": { "stage_skillsets": [{ "skillset": "edit", "version": 2, "content_sha": hash_pin(json!({ "prompt": "new pin" })) }] },
+            "completed_stages": [], "stage_outputs": {}, "pending_actions": [{ "tool": "mcp__request_clarification", "call_id": "c-1", "outcome": "pending" }],
+            "open_errors": [{ "tool": "workspace__edit_file", "error": "stale source" }],
+        }));
+        let context = resumed.resumed_context().unwrap();
+        assert!(context.contains("Do not repeat it automatically"), "unknown side effects are not retried: {context}");
+        assert!(context.contains("stale source"), "open errors survive restart: {context}");
     }
 
     /// REQ-ACI-027 (task 3.3): a continuation after a limit on `edit` does not run `write_test`, `prove_red` or `plan` again,

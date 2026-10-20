@@ -142,6 +142,10 @@ impl Journal {
         self.round.load(Ordering::SeqCst)
     }
 
+    pub(super) fn cursor(&self) -> i32 {
+        self.next_seq.load(Ordering::SeqCst)
+    }
+
     /// Queues one entry. Never waits and never fails the caller.
     pub(super) fn record(&self, kind: &str, round: Option<i32>, body: Value) {
         let Some(tx) = &self.tx else { return };
