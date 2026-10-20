@@ -68,8 +68,10 @@ change самодостаточен. Порядок фиксируется в д
 | `agent-runtime-images` | 9 | архив `agent-images-and-run-journal` (REQ-ARI-001…007), `registry-pull-secret` (REQ-ARI-008), `registry-bearer-auth` (REQ-ARI-009) и `registry-auth-followups` (уточнения REQ-ARI-008 и 009) |
 | `agent-run-journal` | 7 | архив `agent-images-and-run-journal` (REQ-ARJ-001…006, 009) |
 | `agent-task-history` | 2 | архив `agent-images-and-run-journal` (REQ-ATH-001…002) |
+| `task-resource-binding` | 5 | архив `task-resource-binding` (REQ-TRB-001…005) |
+| `engineering-change` | 4 | архив `engineering-change` (REQ-ENC-001…004) |
 
-Всего 125 требований в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
+Всего 134 требования в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
 стабильные идентификаторы, хотя бы один сценарий у каждого требования,
 непустой Purpose у каждой capability.
 
@@ -82,7 +84,6 @@ change самодостаточен. Порядок фиксируется в д
 | `repository-home-region` | 0/12 | не начат | после обоих |
 | `model-gateway` | 24/24 в платформе; в `tasks.md` без `[x]` остались 4.1, 4.2, 4.3, 4.5, 4.6 | все задачи выполнены и влиты, включая живой прогон 5.4 и документацию 5.5 (на 2026-10-20); заметки «Сделано» для пяти задач среза S4 не поставлены | Ф0 `architecture-v2` по задачам завершена; шла параллельно MVP (AV2-D7) |
 | `spec-reading-view` | 9/9 — все задачи выполнены и влиты (1.1–5.1) | закрыт 2026-10-13, готов к архивации | отдельно от трёх выше |
-| `engineering-change` | 6 задач, выполнены 0.1 и 3.1 | решения D1–D6 приняты 2026-10-20 (узкий срез: чтение графа, проверка до вставки, версия графа; нового `work_package_id` нет); код ждёт приёмки workbench 5.1 | Ф1b `architecture-v2` (AV2-D7, D6) |
 | `architecture-v2` | 10/11 (все, кроме отложенной 2.6) | направление принято 2026-10-15; реализация — change'ами фаз Ф0–Ф9 | Ф0 параллельно MVP, Ф1–Ф2 после приёмки workbench 5.1 (AV2-D7) |
 
 Восемь готовых change'ов заархивированы 2026-09-09: дельты слиты в `specs/`,
@@ -404,23 +405,23 @@ change'а в каждый репозиторий его scope (3 строки ×
 2026-10-15:** исправление — в Ф1; до Ф1 change'ы делаются по одному на
 репозиторий.
 
-Change [`task-resource-binding`](changes/task-resource-binding/proposal.md)
+Change [`task-resource-binding`](changes/archive/2026-10-20-task-resource-binding/proposal.md)
 исправляет fan-out задач при принятии multi-repo change'а. В каждой строке
 `tasks.md` такого change'а указывается `репозиторий: <path>` в группе
 метаданных; `<path>` — текущий `repository.path` одного из репозиториев его
 `scope.yaml`. Для одного репозитория привязка может отсутствовать, для
 нескольких она обязательна. Валидатор отвергает путь вне scope, неоднозначный
 путь и строку без привязки в multi-repo change'е; принятые решения перечислены в
-[`design.md`](changes/task-resource-binding/design.md). Пример допустимой строки:
+[`design.md`](changes/archive/2026-10-20-task-resource-binding/design.md). Пример допустимой строки:
 
 ```md
 - [ ] 1.2 Реализовать API для заказов (Sonnet; зависит от 1.1; репозиторий: enterprise-git-platform; REQ-TRB-001; доказательство: тест на настоящем API; ловушка: тест проверяет копию).
 ```
 
-Change [`engineering-change`](changes/engineering-change/proposal.md) (Ф1b) делает граф change'а одним объектом:
-планируется один компактный ответ со всеми пакетами и рёбрами (инструмент `get_work_graph`, пока не реализован),
+Change [`engineering-change`](changes/archive/2026-10-20-engineering-change/proposal.md) (Ф1b) делает граф change'а одним объектом:
+один компактный ответ со всеми пакетами и рёбрами (инструмент `get_work_graph`),
 проверка графа до создания задач и версия графа; пакет — это `agent_task`, нового `work_package_id` нет.
-Решения D1–D6 — в [`design.md`](changes/engineering-change/design.md).
+Решения D1–D7 — в [`design.md`](changes/archive/2026-10-20-engineering-change/design.md).
 **Найдено spike'ом 2.2** ([evidence](changes/architecture-v2/evidence/2.2-gateway-latency.md)):
 hop gateway со стримингом добавляет к TTFT меньше 1 мс по медиане и до 10 мс
 по p95 на Ollama стенда; задержка не мешает Ф0.
