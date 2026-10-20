@@ -87,6 +87,8 @@ export function RepoConversationPage() {
   // whether it had reached anyone.
   const [requestStatus, setRequestStatus] = useState<{ status: AgentTaskInfo["status"] | "unknown"; sinceMs: number } | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  // State updates render asynchronously, so this ref closes the same-tick double-submit window.
+  const conversationSubmitInFlight = useRef(false);
 
   useEffect(() => {
     setEvents(null);
@@ -174,7 +176,8 @@ export function RepoConversationPage() {
   // second button that went nowhere, so there is no such button.)
   async function ask() {
     const question = draft.trim();
-    if (!question) return;
+    if (!question || conversationSubmitInFlight.current) return;
+    conversationSubmitInFlight.current = true;
     setSending(true);
     setError(null);
     try {
@@ -192,6 +195,7 @@ export function RepoConversationPage() {
     } catch (e) {
       setError(String(e));
     } finally {
+      conversationSubmitInFlight.current = false;
       setSending(false);
     }
   }
@@ -274,7 +278,8 @@ export function RepoConversationPage() {
   // conversation and the agent is asked in the same action. One request per action; the ids make a repeated
   // delivery of the same click harmless.
   async function askAgentForProposal() {
-    if (!session || mySubject === null || session.subject !== mySubject) return;
+    if (!session || mySubject === null || session.subject !== mySubject || conversationSubmitInFlight.current) return;
+    conversationSubmitInFlight.current = true;
     setAgentProposal((current) => ({ ...current, pending: true }));
     setError(null);
     setNotice(null);
@@ -295,6 +300,8 @@ export function RepoConversationPage() {
     } catch (e) {
       setAgentProposal((current) => ({ ...current, pending: false }));
       setError(String(e));
+    } finally {
+      conversationSubmitInFlight.current = false;
     }
   }
 
