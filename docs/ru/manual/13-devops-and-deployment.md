@@ -985,31 +985,102 @@ kubectl get pods -n platform-dev
 APP_RUNTIME_DIR=/home/tolik/enterprise-git-platform-runtime sh ./run-platform.sh up
 ```
 
-#### Gateway для проверок модели на сервере
+#### Model Gateway для managed worker и проверок моделей
 
-На этом стенде сервер — локальный бинарь, а не Deployment в `k8s/`.
-`run-platform.sh` вызывает `demo/run-demo.sh`; тот запускает сервер через
-`scripts/with-model-gateway.sh`. Адрес gateway задаётся явно переменной
-`APP_MODEL_GATEWAY_URL`. Без адреса прежний запуск сохраняется и Kubernetes
-Secret не читается.
+Model Gateway принимает вызовы управляемых worker'ов, обращается к
+провайдеру с ключом из хранилища платформы и ведёт admission/ledger
+согласно режиму, закреплённому за run. Он также обслуживает проверки моделей
+из control plane. В репозитории есть dev-развёртывание gateway, но нет
+готового production Helm chart или манифеста сервера; границы Kubernetes
+развёртывания описаны в подразделе 13.2.4.
 
-Если адрес задан, launcher передаёт серверу `APP_MODEL_GATEWAY_URL` и
-`APP_GATEWAY_SERVICE_TOKEN`. Явно переданный токен сохраняется; если токена
-нет, он читается из ключа `token` Secret `model-gateway-control-plane`,
-который создаёт `sh scripts/run-model-gateway-k8s.sh up`. Это один токен
-для gateway и control plane, не ключ провайдера. Используются
-`MODEL_GATEWAY_NAMESPACE` (по умолчанию `platform-dev`) и `KUBE_CONTEXT`
-(по умолчанию текущий контекст). Недоступный, пустой или повреждённый Secret
-останавливает запуск дочернего процесса; токен в вывод не печатается.
+##### Запуск dev gateway и подключение controller
 
-Адрес Service внутри кластера может быть недоступен локальному бинарю.
-Например, пользователь может держать port-forward в отдельном терминале:
+Из checkout репозитория выполните:
+
+```sh
+sh scripts/run-model-gateway-k8s.sh up
+sh scripts/run-model-gateway-k8s.sh status
+```
+
+Команда `up` применяет dev-манифест, запускает две реплики и создаёт
+необходимые Kubernetes Secrets. `model-gateway-runtime` содержит настройки
+доступа gateway к PostgreSQL и Vault; `model-gateway-control-plane`
+содержит общий сервисный токен для диагностических запросов control plane.
+Повторный запуск сохраняет уже существующие значения. Скрипт и манифест
+находятся в `scripts/run-model-gateway-k8s.sh` и
+`k8s/dev-stack/model-gateway.yaml`; их параметры и dev-значения описаны
+в заголовке скрипта. Не переносите dev-токены и dev-адреса в production.
+
+Для managed worker controller должен разрешать Service gateway. Для
+dev-стенда задайте переменную до запуска существующего controller launcher:
+
+```sh
+export APP_MODEL_GATEWAY_URL=http://model-gateway.platform-dev.svc.cluster.local:8081
+sh scripts/run-agent-controller-k8s.sh up
+```
+
+Launcher передаёт адрес controller через его ConfigMap. Если
+`APP_MODEL_GATEWAY_URL` не задан, сохраняется legacy-маршрут worker'а
+напрямую к Provider, если для него настроены соответствующие credentials;
+само значение `gateway_mode` не включает сетевую маршрутизацию. После
+настройки URL недоступность gateway приводит к временной ошибке вызова:
+worker не переключается автоматически на прямой вызов провайдера.
+
+##### Ключи Provider и режимы Deployment
+
+Ключ провайдера, которым будет пользоваться gateway, должен храниться в
+SecretStore платформы. В **Models → Providers** откройте Provider, выберите
+ввод ключа и вставьте значение в поле пароля. При сохранении сервер шифрует
+секрет через настроенный SecretStore/Vault; UI и API возвращают только
+ссылку на имя и версию, но не plaintext ключа. Укажите этот Provider в
+Deployment. Для вызова через gateway ссылка должна иметь
+`secret_ref.store=platform`; ссылка на Kubernetes или другое внешнее
+хранилище gateway не читает и вызов отклонит. Чтобы перенести существующий
+ключ из внешнего хранилища, введите его значение в платформенную форму
+Provider, проверьте, что в настройке указано хранилище платформы, и только
+после переноса всех других потребителей удаляйте старую копию. Provider без
+ключа остаётся допустимым для endpoint'ов, которым ключ не нужен.
+
+В **Models → Deployments** выберите режим gateway:
+
+* `shadow` (режим по умолчанию): worker продолжает делать admission и
+  сообщать usage; gateway пропускает поток, сохраняет наблюдение и сверяет
+  числа с ledger worker'а. Gateway не создаёт второй ledger расхода.
+* `enforce`: gateway делает admission, резервирует и учитывает расход;
+  worker не дублирует admission и отчёт.
+
+Режим записывается в run при его создании. Изменение Deployment действует
+на новые run и не меняет уже созданные. В shadow-режиме сверку можно
+посмотреть командой `sh scripts/run-model-gateway-k8s.sh report [RUN_ID]`;
+она показывает сравнение gateway и worker и число ledger-записей для run.
+
+##### Проверки моделей на сервере
+
+Проверки и диагностика из control plane используют тот же gateway URL и
+общий Secret `model-gateway-control-plane`. Токен gateway не является
+ключом Provider и не передаётся worker'у: запросы managed worker
+аутентифицируются отдельным run grant. В этом dev-стенде сервер запускается
+локальным бинарём: `run-platform.sh` вызывает `demo/run-demo.sh`, тот
+запускает сервер через `scripts/with-model-gateway.sh`. Когда задан
+`APP_MODEL_GATEWAY_URL`, launcher передаёт серверу URL и
+`APP_GATEWAY_SERVICE_TOKEN`. Если токен явно не задан, launcher читает его
+из ключа `token` Secret `model-gateway-control-plane`, созданного командой
+`sh scripts/run-model-gateway-k8s.sh up`. Используются
+`MODEL_GATEWAY_NAMESPACE` (по умолчанию `platform-dev`) и
+`KUBE_CONTEXT` (по умолчанию текущий контекст). Недоступный, пустой или
+повреждённый Secret останавливает дочерний процесс; токен в вывод не
+печатается.
+
+Service gateway — ClusterIP, поэтому адрес с DNS кластера доступен серверу
+только из подходящей сетевой среды. Для локального бинаря можно держать
+port-forward в отдельном терминале:
 
 ```sh
 kubectl -n platform-dev port-forward service/model-gateway 18081:8081
 ```
 
-И при следующем обычном запуске сервера задать доступный ему адрес:
+При следующем запуске платформы укажите доступный локальному серверу адрес:
 
 ```sh
 APP_RUNTIME_DIR=/home/tolik/enterprise-git-platform-runtime \
@@ -1018,12 +1089,26 @@ APP_MODEL_GATEWAY_URL=http://127.0.0.1:18081 sh ./run-platform.sh up
 
 При запуске бинаря напрямую используйте тот же launcher:
 `APP_MODEL_GATEWAY_URL=http://127.0.0.1:18081 sh scripts/with-model-gateway.sh /path/to/server`.
-Для runtime-копии сначала обновите эти скрипты из слитого изменения.
-Уже работающий сервер окружение не перечитывает; его перезапуск выполняет
-пользователь. После `ROTATE_SERVICE_TOKEN=1` нужен новый запуск сервера
-с новым токеном; старый явно экспортированный токен следует убрать или обновить.
-Port-forward тоже должен оставаться запущенным. Доступ сервера к gateway
-и проверка модели на живом стенде этим описанием не доказываются.
+Для runtime-копии сначала обновите скрипты из слитого изменения. Уже
+работающий сервер окружение не перечитывает, его перезапуск выполняет
+оператор. После `ROTATE_SERVICE_TOKEN=1 sh scripts/run-model-gateway-k8s.sh up`
+нужен новый запуск сервера, чтобы он прочитал новый токен; явно экспортированный
+старый токен нужно обновить или убрать. Если server-to-gateway URL не задан,
+проверки модели идут по прежнему пути.
+
+##### Неаутентифицированные health endpoints
+
+`GET /healthz` и `GET /readyz` не требуют аутентификации и возвращают
+только HTTP-статус без тела с внутренними подробностями. `/healthz`
+проверяет только живость процесса; `/readyz` выполняет `SELECT 1` в
+PostgreSQL с коротким таймаутом и отвечает `503`, если БД недоступна.
+Не публикуйте ClusterIP gateway через публичный Ingress/LoadBalancer без
+отдельного сетевого ограничения. Доступность health endpoints ограничивается
+сетевым периметром, а не токеном gateway. NetworkPolicy ограничивает трафик
+только если это обеспечивает CNI-кластер; на dev-стенде с Flannel
+применённая NetworkPolicy не фильтрует пакеты, поэтому здесь она не является
+границей безопасности. Основной model endpoint требует run grant, а
+диагностические endpoints — сервисный токен control plane.
 
 Затем запустите dev web-клиент из каталога `web/` (для HTTPS backend):
 
