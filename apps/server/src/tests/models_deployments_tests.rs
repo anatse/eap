@@ -713,6 +713,7 @@ use super::*;
             state.organizations.create_organization(o, None, name, common::OrgSlug::new(format!("asg_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
         }
         bind_and_invalidate(&state, org, "assigner", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, other, "assigner", metadata::Role::Maintainer, metadata::Effect::Allow).await;
         bind_and_invalidate(&state, org, "dev-a", metadata::Role::Developer, metadata::Effect::Allow).await;
         let admin = authenticated_as(&pool, "assigner").await;
         let developer = authenticated_as(&pool, "dev-a").await;
@@ -722,6 +723,7 @@ use super::*;
             state.metadata.create_repository(repo, common::RepoPath::new(format!("asg-{}", Uuid::new_v4().simple())).unwrap(), Some(owner.as_uuid()), "/tmp/unused").await.unwrap();
         }
         let image = seed_image(&state.model_catalog, org.as_uuid()).await;
+        let other_image = seed_image(&state.model_catalog, other.as_uuid()).await;
         let app = build_app(state);
         let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
         let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
@@ -742,6 +744,23 @@ use super::*;
         for (slug, profile_id, role) in [(format!("rt-e-{s}"), &explore_profile, "explore"), (format!("rt-c-{s}"), &coding_profile, "coding")] {
             make("runtime", slug, serde_json::json!({"profile_id": profile_id, "profile_version": 1, "role": role, "deployment": format!("dep-{s}"), "priority": 100, "max_concurrency": 1, "allowed_networks": [], "enabled": true})).await;
         }
+        // A controller principal can see more than one organization. The
+        // unassigned development catalog must still keep worker profiles in
+        // their owning organization when selecting for a repository.
+        let other_uri = format!("/orgs/{}/model-catalog", other.as_uuid());
+        let (other_profile, other_provider) = (format!("foreign-p-{s}"), format!("foreign-prov-{s}"));
+        let (app_for_other, admin_for_other) = (app.clone(), admin.clone());
+        let make_other = |kind: &'static str, slug: String, body: serde_json::Value| {
+            let (app, admin, uri) = (app_for_other.clone(), admin_for_other.clone(), other_uri.clone());
+            async move {
+                let (status, created) = post_json_as(&app, Some(&admin), &uri, serde_json::json!({"kind": kind, "slug": slug, "body": body, "accept_unverified": true})).await;
+                assert_eq!(status, StatusCode::CREATED, "foreign {kind} {slug}: {created}");
+            }
+        };
+        make_other("profile", other_profile.clone(), serde_json::json!({"display_name": "Foreign explore worker", "purpose": "Run explore tasks", "ready": true, "capabilities": ["explore"], "isolation": "standard", "image": other_image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        make_other("provider", other_provider.clone(), serde_json::json!({"display_name": "p", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1", "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})).await;
+        make_other("deployment", format!("foreign-dep-{s}"), serde_json::json!({"provider": other_provider, "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "capabilities": [], "max_concurrency": 1, "enabled": true})).await;
+        make_other("runtime", format!("foreign-rt-{s}"), serde_json::json!({"profile_id": other_profile, "profile_version": 1, "role": "explore", "deployment": format!("foreign-dep-{s}"), "priority": 1000, "max_concurrency": 1, "allowed_networks": [], "enabled": true})).await;
         // agent-coding-iteration REQ-ACI-024: this test is about assignment
         // scoping, not about the coding admission fixture itself (that has
         // its own tests, `model_verify::tests`), so the deployment's
@@ -777,10 +796,13 @@ use super::*;
         };
         let assignment = |profile_id: &str, scope_kind: &str, scope_id: Uuid, effect: &str| serde_json::json!({"profile_id": profile_id, "profile_version": 1, "scope": {"kind": scope_kind, "id": scope_id.to_string()}, "effect": effect, "enabled": true});
 
-        // No assignments: the catalog is open (development mode).
+        // No assignments: development mode remains open within each profile's owning organization.
         let catalog = feed().await;
         assert!(catalog.assignments.is_empty());
         assert!(dispatch(&catalog, ProfileRole::Explore, "explore", repo_mine).is_ok());
+        let selected = dispatch(&catalog, ProfileRole::Explore, "explore", repo_mine).unwrap();
+        assert_eq!(selected.profile.id, explore_profile);
+        assert_eq!(selected.runtime.organization_id, Some(org.as_uuid().to_string()), "an unassigned catalog may not dispatch a runtime owned by another organization");
         assert!(dispatch(&catalog, ProfileRole::Coding, "coding", repo_mine).is_ok());
 
         // Refused: reaching outside the organization, a stale profile version, nonsense, a non-administrator.

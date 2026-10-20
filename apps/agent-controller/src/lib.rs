@@ -1685,6 +1685,7 @@ mod product_process_profile_tests {
         };
         let runtime = |id: &str| agent_controller_core::ProfileRuntime {
             profile_id: id.into(), profile_version: 1, role: agent_controller_core::ProfileRole::Explore,
+            organization_id: None,
             deployment_id: "explore-model".into(), deployment_version: 1, priority: 1, max_concurrency: 1, allowed_networks: Vec::new(),
         };
         let catalog = agent_controller_core::DispatchCatalog {
@@ -4581,7 +4582,7 @@ mod tests {
                 deployments: vec![if mode == "reject" {
                     agent_controller_core::ModelDeployment { credential_ref: agent_controller_core::SecretRef { store: "kubernetes".into(), name: "model-key".into(), version: Some(1) }, ..test_deployment() }
                 } else { test_deployment() }],
-                runtimes: vec![agent_controller_core::ProfileRuntime { profile_id: "weak".into(), profile_version: 1,
+                runtimes: vec![agent_controller_core::ProfileRuntime { profile_id: "weak".into(), profile_version: 1, organization_id: None,
                     role: agent_controller_core::ProfileRole::Explore, deployment_id: "dep".into(), deployment_version: 1,
                     priority: 0, max_concurrency: 1, allowed_networks: vec![] }],
                 ..Default::default()
@@ -4705,6 +4706,7 @@ mod tests {
         };
         let runtime = |id: &str, priority: i32| agent_controller_core::ProfileRuntime {
             profile_id: id.into(), profile_version: 1, role: agent_controller_core::ProfileRole::Coding,
+            organization_id: None,
             deployment_id: "model".into(), deployment_version: 1, priority, max_concurrency: 1, allowed_networks: Vec::new(),
         };
         let catalog = agent_controller_core::DispatchCatalog {
@@ -6162,6 +6164,7 @@ mod tests {
             runtimes: vec![agent_controller_core::ProfileRuntime {
                 profile_id: "rust".into(),
                 profile_version: 3,
+                organization_id: None,
                 role: agent_controller_core::ProfileRole::Coding,
                 deployment_id: "model".into(),
                 deployment_version: 1,
