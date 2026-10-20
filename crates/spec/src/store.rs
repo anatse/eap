@@ -1793,7 +1793,13 @@ impl SpecStore {
             return Ok(true);
         }
 
-        let (organization_id, catalog) = metadata::agent_catalog::current_dispatch_catalog(&self.db_pool, RepoId::new(repo_id)).await?;
+        let (organization_id, catalog) = if let Some(version) = agent.profile_version {
+            metadata::agent_catalog::dispatch_catalog_for_profile_version(
+                &self.db_pool, RepoId::new(repo_id), &agent.profile_id, version,
+            ).await?
+        } else {
+            metadata::agent_catalog::current_dispatch_catalog(&self.db_pool, RepoId::new(repo_id)).await?
+        };
         let profile_name = &agent.profile_id;
         let selection = metadata::agent_catalog::resolve_current_profile(
             &catalog, profile_name, agent.profile_version, RepoId::new(repo_id), organization_id,

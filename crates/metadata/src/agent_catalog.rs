@@ -35,6 +35,33 @@ pub async fn current_dispatch_catalog(pool: &PgPool, repo_id: RepoId) -> Result<
     Ok((Some(org_id), catalog))
 }
 
+/// Resolves a product-process profile against the exact catalog version pinned
+/// in its imported definition while retaining current runtimes, assignments,
+/// images, and deployments.
+pub async fn dispatch_catalog_for_profile_version(
+    pool: &PgPool,
+    repo_id: RepoId,
+    profile_slug: &str,
+    profile_version: u32,
+) -> Result<(Option<Uuid>, DispatchCatalog)> {
+    let (organization_id, _) = current_dispatch_catalog(pool, repo_id).await?;
+    let Some(organization_id) = organization_id else {
+        return Ok((None, DispatchCatalog::default()));
+    };
+    let repository = PostgresModelCatalogRepository::new(pool.clone());
+    let mut entities = repository.list(Some(organization_id), None).await?;
+    let current = entities.iter().find(|entity| entity.kind == CatalogKind::Profile && entity.slug == profile_slug)
+        .ok_or_else(|| Error::NotFound(format!("agent profile {profile_slug}")))?;
+    let historical = repository.get_version(current.id, i32::try_from(profile_version)
+        .map_err(|_| Error::Other("pinned profile version exceeds the catalog range".into()))?).await?;
+    entities.retain(|entity| !(entity.kind == CatalogKind::Profile && entity.slug == profile_slug));
+    entities.push(historical);
+    let entities = expand_subtree_assignments(pool, entities).await?;
+    let ready = ready_deployments(pool, &entities).await?;
+    let catalog = build_catalog(&entities, &HashSet::new(), &HashSet::new(), &ready, &BTreeMap::new());
+    Ok((Some(organization_id), catalog))
+}
+
 /// Selects one binding through the controller's own profile/runtime/assignment rules.
 pub fn resolve_current_profile(
     catalog: &DispatchCatalog,
