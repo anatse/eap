@@ -590,6 +590,10 @@ pub struct ProfileAssignment {
 pub struct ProfileRuntime {
     pub profile_id: String,
     pub profile_version: u32,
+    /// Organization that owns this runtime and its profile in the platform catalog.
+    /// Absent only in legacy single-repository development catalogs.
+    #[serde(default)]
+    pub organization_id: Option<String>,
     pub role: ProfileRole,
     pub deployment_id: String,
     pub deployment_version: u32,
@@ -952,6 +956,9 @@ impl DispatchCatalog {
     }
 
     fn assignment_allows(&self, runtime: &ProfileRuntime, request: &DispatchRequest) -> bool {
+        if runtime.organization_id.as_ref().is_some_and(|owner| request.organization_id.as_ref() != Some(owner)) {
+            return false;
+        }
         let matches = self.assignments.iter().filter(|assignment| {
             if assignment.profile_id != runtime.profile_id
                 || assignment.profile_version != runtime.profile_version
@@ -966,8 +973,7 @@ impl DispatchCatalog {
             }
         });
         // A catalog without assignments is the explicitly configured
-        // single-repository development mode. Once assignments exist, the
-        // allow/deny list becomes closed by default.
+        // development mode, but platform-owned runtimes remain organization scoped.
         if self.assignments.is_empty() {
             return true;
         }
@@ -1634,6 +1640,7 @@ mod tests {
             runtimes: vec![ProfileRuntime {
                 profile_id: "coding".into(),
                 profile_version: 1,
+                organization_id: None,
                 role: ProfileRole::Coding,
                 deployment_id: "local-model".into(),
                 deployment_version: 1,
@@ -1694,7 +1701,7 @@ mod tests {
             stacked.capabilities = vec![format!("{STACK_CAPABILITY_PREFIX}{stack}")];
             stacked
         };
-        let runtime = |id: &str, priority: i32| ProfileRuntime { profile_id: id.into(), profile_version: 1, role: ProfileRole::Coding, deployment_id: "model".into(), deployment_version: 1, priority, max_concurrency: 4, allowed_networks: Vec::new() };
+        let runtime = |id: &str, priority: i32| ProfileRuntime { profile_id: id.into(), profile_version: 1, organization_id: None, role: ProfileRole::Coding, deployment_id: "model".into(), deployment_version: 1, priority, max_concurrency: 4, allowed_networks: Vec::new() };
         DispatchCatalog {
             profiles: vec![stack_profile("node-worker", "node"), stack_profile("java-worker", "java"), stack_profile("rust-worker", "rust")],
             deployments: vec![ModelDeployment {
@@ -1807,6 +1814,7 @@ mod tests {
             runtimes: vec![ProfileRuntime {
                 profile_id: "coding".into(),
                 profile_version: 1,
+                organization_id: None,
                 role: ProfileRole::Coding,
                 deployment_id: "local-model".into(),
                 deployment_version: 1,
@@ -1878,8 +1886,8 @@ mod tests {
             profiles: vec![profile("coding", 1, true, IsolationClass::Standard), profile("explore", 1, true, IsolationClass::Standard)],
             deployments: vec![deployment("coding-model", "coding-model"), deployment("explore-model", "explore-model")],
             runtimes: vec![
-                ProfileRuntime { profile_id: "coding".into(), profile_version: 1, role: ProfileRole::Coding, deployment_id: "coding-model".into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] },
-                ProfileRuntime { profile_id: "explore".into(), profile_version: 1, role: ProfileRole::Explore, deployment_id: "explore-model".into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] },
+                ProfileRuntime { profile_id: "coding".into(), profile_version: 1, organization_id: None, role: ProfileRole::Coding, deployment_id: "coding-model".into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] },
+                ProfileRuntime { profile_id: "explore".into(), profile_version: 1, organization_id: None, role: ProfileRole::Explore, deployment_id: "explore-model".into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] },
             ],
             assignments: Vec::new(),
         };
@@ -1908,7 +1916,7 @@ mod tests {
             credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
             skills: None, history: None, capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
          request_timeout_seconds: None, };
-        let runtime = |profile: &str, role, deployment: &str| ProfileRuntime { profile_id: profile.into(), profile_version: 1, role, deployment_id: deployment.into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] };
+        let runtime = |profile: &str, role, deployment: &str| ProfileRuntime { profile_id: profile.into(), profile_version: 1, organization_id: None, role, deployment_id: deployment.into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] };
         let catalog = DispatchCatalog {
             stack_dictionaries: Default::default(),
             processes: Vec::new(),

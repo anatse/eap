@@ -316,6 +316,7 @@ pub fn build_catalog(
             Some(ProfileRuntime {
                 profile_id: text(&e.body, "profile_id"),
                 profile_version,
+                organization_id: Some(e.org_id.to_string()),
                 role,
                 deployment_id: deployment.id.to_string(),
                 deployment_version: deployment.version as u32,
