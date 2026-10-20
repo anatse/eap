@@ -8101,10 +8101,16 @@ components:
             $ref: "#/components/schemas/SpecChangeRepositoryTasks"
     WorkGraph:
       type: object
-      required: [slug, packages, edges, hidden_packages]
+      required: [slug, graph_version, packages, edges, hidden_packages]
       properties:
         slug:
           type: string
+        graph_version:
+          type: integer
+          minimum: 1
+          description: >
+            The version of the graph as it is now. 1 for a change adopted before graph versions existed and for one never changed
+            after its adoption.
         packages:
           type: array
           items:
@@ -8143,6 +8149,10 @@ components:
           description: The task status, or `not_adopted` for a line without a task.
         blocked_reason:
           type: string
+        graph_version:
+          type: integer
+          minimum: 1
+          description: The graph version the task was created from (a task that predates versions reads as 1); absent for a line without a task.
         summary:
           type: string
           description: The start of the line's description, at most 120 characters (an ellipsis follows a cut one).

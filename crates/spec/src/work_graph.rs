@@ -17,6 +17,9 @@ pub const WORK_PACKAGE_SUMMARY_CHARS: usize = 120;
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct WorkGraph {
     pub slug: String,
+    /// The version of the graph as it is now: 1 for a change adopted before graph versions existed and for one never changed
+    /// after its adoption.
+    pub graph_version: i32,
     pub packages: Vec<WorkPackageNode>,
     pub edges: Vec<WorkGraphEdge>,
     /// Packages left out because their repository is not readable by the caller.
@@ -36,6 +39,9 @@ pub struct WorkPackageNode {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
+    /// The graph version the task was created from (a task that predates versions reads as 1); absent for a line without a task.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph_version: Option<i32>,
     /// The start of the line's description, at most [`WORK_PACKAGE_SUMMARY_CHARS`] characters.
     pub summary: String,
 }
@@ -48,23 +54,29 @@ pub struct WorkGraphEdge {
     pub blocking_number: Option<String>,
 }
 
-type PackageRow = (Option<String>, String, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>, Option<String>);
+type PackageRow = (Option<String>, String, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>, Option<String>, Option<i32>);
 
 impl SpecStore {
     /// The graph of one change, or `None` when the System has no such change. `readable` holds the repositories the caller
     /// may read; packages of any other repository are counted in `hidden_packages` and left out together with their edges.
     pub async fn work_graph(&self, system_id: Uuid, slug: &str, readable: &HashSet<RepoId>) -> Result<Option<WorkGraph>> {
-        let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
+        let change_id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
             .bind(system_id)
             .bind(slug)
             .fetch_optional(self.pool())
             .await
             .map_err(|e| Error::Other(format!("failed to read spec change {slug:?}: {e}")))?;
-        if exists.is_none() {
+        let Some(change_id) = change_id else {
             return Ok(None);
-        }
+        };
+        // The first version is implicit: only the versions after it are rows (db/changelogs/0215).
+        let graph_version: i32 = sqlx::query_scalar("SELECT COALESCE(MAX(version), 1) FROM work_graph_version WHERE spec_change_id = $1")
+            .bind(change_id)
+            .fetch_one(self.pool())
+            .await
+            .map_err(|e| Error::Other(format!("failed to read the graph version of change {slug:?}: {e}")))?;
         let rows: Vec<PackageRow> = sqlx::query_as(
-            "SELECT sct.number, sct.text, t.id, t.repo_id, r.path, t.status, t.blocked_reason \
+            "SELECT sct.number, sct.text, t.id, t.repo_id, r.path, t.status, t.blocked_reason, t.graph_version \
              FROM spec_change c \
              JOIN spec_change_task sct ON sct.spec_change_id = c.id \
              LEFT JOIN agent_task t ON t.spec_change_task_id = sct.id \
@@ -81,7 +93,7 @@ impl SpecStore {
         let mut packages = Vec::with_capacity(rows.len());
         let mut hidden_packages = 0;
         let mut numbers: BTreeMap<Uuid, Option<String>> = BTreeMap::new();
-        for (number, text, task_id, repo_id, repository, status, blocked_reason) in rows {
+        for (number, text, task_id, repo_id, repository, status, blocked_reason, task_graph_version) in rows {
             if let Some(repo) = repo_id
                 && !readable.contains(&RepoId::new(repo))
             {
@@ -96,6 +108,7 @@ impl SpecStore {
                 task_id,
                 repo_id,
                 repository,
+                graph_version: task_id.map(|_| task_graph_version.unwrap_or(1)),
                 status: status.unwrap_or_else(|| "not_adopted".to_owned()),
                 blocked_reason,
                 summary: summary_of(&text),
@@ -119,7 +132,7 @@ impl SpecStore {
             .filter(|(blocked, blocking)| numbers.contains_key(blocked) && numbers.contains_key(blocking))
             .map(|(blocked, blocking)| WorkGraphEdge { blocked, blocking, blocked_number: numbers[&blocked].clone(), blocking_number: numbers[&blocking].clone() })
             .collect();
-        Ok(Some(WorkGraph { slug: slug.to_owned(), packages, edges, hidden_packages }))
+        Ok(Some(WorkGraph { slug: slug.to_owned(), graph_version, packages, edges, hidden_packages }))
     }
 }
 
