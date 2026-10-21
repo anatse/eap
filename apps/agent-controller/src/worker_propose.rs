@@ -898,7 +898,7 @@ mod tests {
         Ok(())
     }
 
-    /// Without a masking field on the deployment the default window of four rounds applies; with one, its value does.
+    /// Without a masking field on the deployment nothing is masked (the provider's prefix cache); with one, its window decides.
     #[tokio::test]
     async fn the_window_of_the_deployment_changes_what_the_request_holds() {
         let masked_in_last_request = |window: Option<usize>| async move {
@@ -910,7 +910,7 @@ mod tests {
             let last = test_lock(&requests).last().unwrap().clone();
             tool_results(&last).iter().filter(|result| result.contains("observation_masked")).count()
         };
-        assert_eq!((masked_in_last_request(None).await, masked_in_last_request(Some(1)).await, masked_in_last_request(Some(2)).await, masked_in_last_request(Some(5)).await), (1, 4, 3, 0));
+        assert_eq!((masked_in_last_request(None).await, masked_in_last_request(Some(1)).await, masked_in_last_request(Some(2)).await, masked_in_last_request(Some(5)).await), (0, 4, 3, 0));
     }
 
     /// Live run 2026-10-15: a review follow-up's `submit_proposal` answered `updated` (the revision

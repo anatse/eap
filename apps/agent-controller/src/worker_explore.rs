@@ -1799,6 +1799,24 @@ pub(super) mod tests {
         assert!(results[3..].iter().all(|recent| recent.contains("a line of the file") && !recent.contains("observation_masked")));
     }
 
+    /// REQ-HTE-001: a deployment that gives no masking window gets its old reads whole, however long the run (the provider's prefix cache).
+    #[tokio::test]
+    async fn without_a_masking_window_the_old_file_reads_stay_whole_in_an_explore_request() {
+        let (mcp, _) = mock_mcp(json!([])).await;
+        let mut turns: Vec<_> = (0..5).map(|i| Err(("mcp__get_file_content", json!({"path": format!("big-{i}.txt")})))).collect();
+        turns.push(Ok("It is somewhere in the files."));
+        let (model, requests) = mock_model(turns).await;
+        let config = explore_config(model, mcp);
+        assert!(config.masking.is_none());
+        let _ = run_explore(config).await;
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        let results: Vec<String> = requests[5]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap_or_default().to_owned()).collect();
+        assert_eq!(results.len(), 5);
+        assert!(results.iter().all(|result| result.contains("a line of the file") && !result.contains("observation_masked")), "{results:?}");
+    }
+
     #[tokio::test]
     async fn a_call_with_other_arguments_is_still_made() {
         let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
