@@ -875,7 +875,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [skillSet, setSkillSet] = useState(skills?.set ?? "");
   const history = body.history as { max_chars?: number } | null | undefined;
   const [historyChars, setHistoryChars] = useState(history?.max_chars ? String(history.max_chars) : "");
-  // REQ-HTE-001: when an old read-only result is replaced by a pointer in the request. Both empty: the default window.
+  // REQ-HTE-001: when an old read-only result is replaced by a pointer in the request. Both empty: no masking.
   const masking = body.masking as { window_rounds?: number; min_chars?: number } | null | undefined;
   const [maskWindow, setMaskWindow] = useState(masking?.window_rounds ? String(masking.window_rounds) : "");
   const [maskMinChars, setMaskMinChars] = useState(masking?.min_chars ? String(masking.min_chars) : "");
@@ -946,6 +946,11 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           setBusy(false);
           return;
         }
+        if (!validMasking) {
+          setError(t("org_models.mask_invalid"));
+          setBusy(false);
+          return;
+        }
         next = {
           provider: providerSlug,
           model_id: modelId,
@@ -986,6 +991,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const validProfileLimits = Number.isInteger(Number(maxAttempts)) && Number(maxAttempts) >= 1 && validProviderLimit && Number.isInteger(Number(escalationDepth)) && Number(escalationDepth) >= 0 && Number(escalationDepth) <= 1 && Number.isInteger(Number(advisorConsultations)) && Number(advisorConsultations) >= 0;
   const validRequestTimeout = requestTimeout.trim() === "" || (Number.isInteger(Number(requestTimeout)) && Number(requestTimeout) >= 10 && Number(requestTimeout) <= 3600);
   const breakerEmpty = breakerThreshold.trim() === "" && breakerCooldown.trim() === "";
+  const validMasking = maskWindow.trim() === "" === (maskMinChars.trim() === "");
   const validBreaker = breakerEmpty || (Number.isInteger(Number(breakerThreshold)) && breakerThreshold.trim() !== "" && Number(breakerThreshold) >= 1 && Number(breakerThreshold) <= 100
     && Number.isInteger(Number(breakerCooldown)) && breakerCooldown.trim() !== "" && Number(breakerCooldown) >= 1 && Number(breakerCooldown) <= 3600);
   const positiveWhole = (value: string) => value.trim() !== "" && Number.isSafeInteger(Number(value)) && Number(value) > 0;
@@ -996,7 +1002,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const budgetConflict = tokenBudgetEnabled && validTokenBudget && Number(maxOutputTokens) > Number(tokenLimit);
   const validSlug = isValidCatalogSlug(slug);
   const slugInvalid = !editing && slug.length > 0 && !validSlug;
-  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && !budgetConflict && validMaxOutput && validRequestTimeout && validBreaker)) && (!needsConfirm || confirmExternal);
+  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && !budgetConflict && validMaxOutput && validRequestTimeout && validBreaker && validMasking)) && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -1164,11 +1170,12 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 <Input type="number" min={1} value={historyChars} placeholder={t("org_models.history_off")} onChange={(e) => setHistoryChars(e.target.value)} />
               </Field>
               <Field label={t("org_models.mask_window")}>
-                <Input type="number" min={1} value={maskWindow} placeholder={t("org_models.mask_default", { value: 4 })} onChange={(e) => setMaskWindow(e.target.value)} />
+                <Input type="number" min={1} value={maskWindow} placeholder={t("org_models.mask_off")} onChange={(e) => setMaskWindow(e.target.value)} />
               </Field>
               <Field label={t("org_models.mask_min_chars")}>
-                <Input type="number" min={1} value={maskMinChars} placeholder={t("org_models.mask_default", { value: 1000 })} onChange={(e) => setMaskMinChars(e.target.value)} />
+                <Input type="number" min={1} value={maskMinChars} placeholder={t("org_models.mask_off")} onChange={(e) => setMaskMinChars(e.target.value)} />
               </Field>
+              {!validMasking && <p className="text-xs text-destructive" role="alert">{t("org_models.mask_invalid")}</p>}
               <Field label={t("org_models.capabilities")}><Input value={capabilities} onChange={(e) => setCapabilities(e.target.value)} /></Field>
               <Field label={t("org_models.concurrency")}><Input type="number" value={concurrency} onChange={(e) => setConcurrency(e.target.value)} /></Field>
             </>
@@ -1245,14 +1252,11 @@ export function buildSkills(
   return next;
 }
 
-/// The masking window to save: nothing when both fields are empty (the default window applies); otherwise both
-/// values, an empty one standing for its default so the catalog never holds half a window.
+/// The masking window to save: nothing when both fields are empty (no masking); otherwise both values. The form
+/// refuses a half-filled window (`validMasking`), so no default stands in for the missing field.
 function buildMasking(windowRounds: string, minChars: string): { window_rounds: number; min_chars: number } | null {
-  if (windowRounds.trim() === "" && minChars.trim() === "") return null;
-  return {
-    window_rounds: windowRounds.trim() === "" ? 4 : Number(windowRounds),
-    min_chars: minChars.trim() === "" ? 1000 : Number(minChars),
-  };
+  if (windowRounds.trim() === "" || minChars.trim() === "") return null;
+  return { window_rounds: Number(windowRounds), min_chars: Number(minChars) };
 }
 
 /// The body of a skill set: a name, and notes and tools when filled in.
