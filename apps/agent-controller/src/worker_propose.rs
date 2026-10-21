@@ -261,14 +261,12 @@ impl Worker {
                 bail!("proposal stopped at the pinned profile tool-call limit ({})", self.config.max_tool_calls);
             }
             self.emit(HarnessEvent::ModelTurnStarted { round });
-            // The last rounds offer only what ends the run (REQ-HTE-002): a model that only reads is told so
-            // once, and is shown, and may call, nothing else. `tools` stays the list the run was started with.
+            // The last rounds allow only what ends the run (REQ-HTE-002): a model that only reads is told so once, and may call nothing
+            // else; a call outside the narrowed set is refused. The tool list sent to the model stays the one of the earlier rounds: the
+            // provider's prefix cache is keyed on it, and a changed list loses the cache of the whole request (`evidence/cache-3-2.md`).
             let (tools_now, offered_now): (Vec<Value>, Vec<String>) = if agent_controller_core::propose::in_write_deadline(round, round_limit, deadline_rounds) {
                 checkpoint.loop_state.announce_write_deadline(deadline_rounds);
-                (
-                    tools.iter().filter(|tool| tool["function"]["name"].as_str().is_some_and(agent_controller_core::propose::write_deadline_tool_allowed)).cloned().collect(),
-                    offered.iter().filter(|name| agent_controller_core::propose::write_deadline_tool_allowed(name)).cloned().collect(),
-                )
+                (tools.clone(), offered.iter().filter(|name| agent_controller_core::propose::write_deadline_tool_allowed(name)).cloned().collect())
             } else {
                 (tools.clone(), offered.clone())
             };
@@ -781,7 +779,7 @@ mod tests {
     /// `limit − k + 1` offers only the tools that end the run, the first such request carries one message
     /// saying so, and the rounds before it are untouched.
     #[tokio::test]
-    async fn the_last_rounds_of_a_run_that_only_reads_offer_only_the_tools_that_end_it() {
+    async fn the_last_rounds_of_a_run_that_only_reads_keep_the_tool_list_and_announce_the_deadline() {
         let (mcp, calls) = platform(vec![json!({"outcome": "created", "attempt": 1, "problems": [], "merge_request_id": "mr-1"})]).await;
         let mut turns = only_reads(17);
         turns.push(Err(("mcp__submit_proposal", a_submission())));
@@ -796,7 +794,7 @@ mod tests {
         for (index, request) in requests.iter().enumerate().take(17) {
             assert_eq!(offered_names(request), full, "round {} is before the deadline", index + 1);
         }
-        assert_eq!(offered_names(&requests[17]), ["mcp__allocate_requirement_ids", "mcp__request_proposal_input", "mcp__submit_proposal"], "round 18 = limit 20 − k 3 + 1");
+        assert_eq!(offered_names(&requests[17]), full, "round 18 = limit 20 − k 3 + 1 keeps the tool list of the rounds before it (the provider's prefix cache)");
         let said = |request: &Value| request["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("The rounds are ending"))).count();
         assert_eq!((said(&requests[16]), said(&requests[17])), (0, 1), "the message arrives with the first narrowed request");
         assert_eq!(arguments_of(&calls, "get_file_content").len(), 17);
@@ -827,12 +825,14 @@ mod tests {
 
         let requests = requests.lock().unwrap();
         assert!(offered_names(&requests[14]).contains(&"mcp__get_file_content".to_owned()), "round 15 is before the deadline of 5");
-        assert_eq!(offered_names(&requests[15]), ["mcp__allocate_requirement_ids", "mcp__request_proposal_input", "mcp__submit_proposal"], "round 16 = 20 − 5 + 1");
+        assert_eq!(offered_names(&requests[15]), offered_names(&requests[14]), "round 16 = 20 − 5 + 1 keeps the tool list; what changes is what a call may be");
+        let said = |request: &Value| request["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("The rounds are ending"))).count();
+        assert_eq!((said(&requests[14]), said(&requests[15])), (0, 1), "and the message about the deadline arrives with round 16");
     }
 
-    /// A model that writes its tool calls as JSON in its text gets no `tool_choice`; narrowing the tools must not add one back.
+    /// A model that writes its tool calls as JSON in its text gets no `tool_choice`; the deadline must not add one.
     #[tokio::test]
-    async fn the_deadline_in_json_content_mode_narrows_the_tools_and_adds_no_tool_choice() {
+    async fn the_deadline_in_json_content_mode_adds_no_tool_choice_and_keeps_the_tools() {
         let (mcp, _) = platform(vec![]).await;
         let (model, requests) = scripted_model(only_reads(25), None).await;
         let mut config = config(model, mcp);
@@ -841,7 +841,7 @@ mod tests {
 
         let requests = requests.lock().unwrap();
         assert!(requests.iter().all(|request| request.get("tool_choice").is_none()), "json content mode never sends tool_choice");
-        assert_eq!(offered_names(&requests[17]), ["mcp__allocate_requirement_ids", "mcp__request_proposal_input", "mcp__submit_proposal"]);
+        assert_eq!(offered_names(&requests[17]), offered_names(&requests[16]), "the tool list of round 18 is the one of round 17");
     }
 
     /// `n` reads of different long files, then the submission: a model that reads a lot and then writes.
