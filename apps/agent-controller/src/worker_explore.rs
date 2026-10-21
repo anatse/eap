@@ -1764,7 +1764,7 @@ pub(super) mod tests {
 
     /// A call written in the last round is not made, and the run ends as one that gave no answer.
     #[tokio::test]
-    async fn a_call_written_in_the_round_without_tools_is_not_made() {
+    async fn a_call_written_in_the_last_explore_round_is_not_made() {
         let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
         let (model, requests) = mock_model(only_searches(EXPLORE_MAX_ROUNDS + 5)).await;
         let (result, _) = run_explore(explore_config(model, mcp)).await;
