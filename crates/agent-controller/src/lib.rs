@@ -464,7 +464,16 @@ pub struct SkillProfile {
     /// serialized profile when absent, like `notes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_deadline_rounds: Option<usize>,
+    /// How many characters of a file one `get_file_content` result shows the model before it must ask for the next page
+    /// (`harness-token-economy`, D2). Absent: `DEFAULT_FILE_PAGE_CHARS`. Left out of the serialized profile when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_page_chars: Option<usize>,
 }
+
+/// The page of a file read that the model is shown when the deployment says nothing (3 KB, about fifty lines).
+pub const DEFAULT_FILE_PAGE_CHARS: usize = 3 * 1024;
+/// The bounds of `skills.file_page_chars`: the platform returns at most 400 lines per read, and a page under 512 characters is no page.
+pub const FILE_PAGE_CHARS_RANGE: std::ops::RangeInclusive<usize> = 512..=65_536;
 
 impl SkillProfile {
     pub fn validate(&self) -> Result<(), String> {
@@ -475,6 +484,11 @@ impl SkillProfile {
             && !(1..propose::MAX_ROUNDS).contains(&rounds)
         {
             return Err(format!("skills.write_deadline_rounds must be between 1 and {}", propose::MAX_ROUNDS - 1));
+        }
+        if let Some(chars) = self.file_page_chars
+            && !FILE_PAGE_CHARS_RANGE.contains(&chars)
+        {
+            return Err(format!("skills.file_page_chars must be between {} and {}", FILE_PAGE_CHARS_RANGE.start(), FILE_PAGE_CHARS_RANGE.end()));
         }
         Ok(())
     }
@@ -2359,5 +2373,20 @@ mod tests {
         assert_eq!(encoded["profile_version"], 7);
         assert!(encoded.get("token").is_none());
         assert!(encoded.get("secret").is_none());
+    }
+
+    /// `skills.file_page_chars` (`harness-token-economy`, D2): absent is the default, and a value outside the bounds is refused.
+    #[test]
+    fn a_file_page_size_must_be_inside_its_bounds() {
+        let skills = |page: &str| serde_json::from_str::<SkillProfile>(&format!(r#"{{"max_chars":4000,"form":"native"{page}}}"#)).unwrap();
+        assert!(skills("").validate().is_ok());
+        assert_eq!(skills("").file_page_chars, None);
+        assert!(skills(r#","file_page_chars":512"#).validate().is_ok());
+        assert!(skills(r#","file_page_chars":65536"#).validate().is_ok());
+        for refused in [0, 511, 65_537] {
+            let error = skills(&format!(r#","file_page_chars":{refused}"#)).validate().unwrap_err();
+            assert!(error.contains("file_page_chars must be between 512 and 65536"), "{error}");
+        }
+        assert!(!serde_json::to_string(&skills("")).unwrap().contains("file_page_chars"), "absent stays absent in the Job's profile");
     }
 }

@@ -394,7 +394,10 @@ impl Worker {
                                     } else if structured.is_object() {
                                         stopped_for_no_progress = checkpoint.no_progress.observe("propose", &call.name, &arguments, &structured)
                                             .map(|fingerprint| (fingerprint, checkpoint.no_progress.repeats));
-                                        truncate_chars(&super::explore::render_explore_result(&call.name, &arguments, &value), PROPOSE_MAX_TOOL_OUTPUT_CHARS)
+                                        // A file page larger than the default is the deployment's choice (`skills.file_page_chars`): the cut
+                                        // below must not clip the JSON of a page that was allowed.
+                                        let page_chars = self.config.skills.as_ref().and_then(|profile| profile.file_page_chars).unwrap_or(agent_controller_core::DEFAULT_FILE_PAGE_CHARS);
+                                        truncate_chars(&super::explore::render_explore_result(&call.name, &arguments, &value, page_chars), PROPOSE_MAX_TOOL_OUTPUT_CHARS.max(page_chars.saturating_mul(2).saturating_add(1024)))
                                     } else {
                                         truncate_chars(&value.to_string(), PROPOSE_MAX_TOOL_OUTPUT_CHARS)
                                     }
@@ -544,6 +547,11 @@ mod tests {
                         "get_file_content" if arguments["path"].as_str().is_some_and(|path| path.starts_with("big-")) => json!({"structuredContent": {
                             "path": arguments["path"], "source_sha": "a".repeat(40), "content": "a line of the file\n".repeat(150),
                             "start_line": 1, "end_line": 150, "total_lines": 150, "truncated": false,
+                        }}),
+                        // A file named `huge-*` is longer than the cut a propose tool result gets (6000 characters).
+                        "get_file_content" if arguments["path"].as_str().is_some_and(|path| path.starts_with("huge-")) => json!({"structuredContent": {
+                            "path": arguments["path"], "source_sha": "a".repeat(40), "content": "a line of the file\n".repeat(400),
+                            "start_line": 1, "end_line": 400, "total_lines": 400, "truncated": false,
                         }}),
                         "get_file_content" => json!({"structuredContent": {"path": "seed.txt", "content": "seed"}}),
                         "allocate_requirement_ids" => json!({"structuredContent": {"ids": ["REQ-TST-001"]}}),
@@ -842,6 +850,27 @@ mod tests {
         let requests = requests.lock().unwrap();
         assert!(requests.iter().all(|request| request.get("tool_choice").is_none()), "json content mode never sends tool_choice");
         assert_eq!(offered_names(&requests[17]), offered_names(&requests[16]), "the tool list of round 18 is the one of round 17");
+    }
+
+    /// D2 through the real propose loop: a page the deployment asks for is shown whole (the 6000-character cut of a tool result does not clip
+    /// its JSON), and without the setting the same read stays at the default page.
+    #[tokio::test]
+    async fn a_file_page_larger_than_the_default_reaches_the_propose_model_whole() {
+        let page_seen = |file_page_chars: Option<usize>| async move {
+            let (mcp, _) = platform(vec![json!({"outcome": "created", "attempt": 1, "problems": []})]).await;
+            let (model, requests) = scripted_model(vec![Err(("mcp__get_file_content", json!({"path": "huge-0.txt"}))), Err(("mcp__submit_proposal", a_submission()))], None).await;
+            let mut config = config(model, mcp);
+            let page = file_page_chars.map(|chars| format!(r#","file_page_chars":{chars}"#)).unwrap_or_default();
+            config.skills = super::super::skills::parse_skills_profile(&format!(r#"{{"max_chars":4000,"form":"native"{page}}}"#)).unwrap();
+            run(config).await.0.unwrap();
+            let last = test_lock(&requests).last().unwrap().clone();
+            let read = tool_results(&last).into_iter().next().unwrap();
+            serde_json::from_str::<Value>(&read).unwrap_or_else(|error| panic!("the page is not valid JSON ({error}): {read}"))
+        };
+        let default = page_seen(None).await;
+        assert_eq!((default["truncated"].clone(), default["end_line"].as_u64()), (json!(true), Some(161)), "{default}");
+        let large = page_seen(Some(16 * 1024)).await;
+        assert_eq!((large["truncated"].clone(), large["end_line"].as_u64()), (json!(false), Some(400)), "{}", large["end_line"]);
     }
 
     /// `n` reads of different long files, then the submission: a model that reads a lot and then writes.
