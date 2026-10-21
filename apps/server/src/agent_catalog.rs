@@ -466,6 +466,18 @@ mod tests {
         assert!(catalog.deployments[0].ready);
     }
 
+    /// REQ-HTE-001 (task 1.2): the masking window on the deployment card is what the controller's catalog holds.
+    #[test]
+    fn the_masking_window_of_a_deployment_reaches_the_controller_catalog() {
+        let mut entities = with_a_set("Set words.", 1);
+        assert_eq!(build_test_catalog(&entities, &HashSet::new()).deployments[0].masking, None, "no field: the default window");
+        for e in entities.iter_mut().filter(|e| e.kind == CatalogKind::Deployment) {
+            e.body["masking"] = json!({"window_rounds": 2, "min_chars": 700});
+        }
+        let catalog = build_test_catalog(&entities, &HashSet::new());
+        assert_eq!(catalog.deployments[0].masking, Some(agent_controller_core::MaskingProfile { window_rounds: 2, min_chars: 700 }));
+    }
+
     #[test]
     fn a_runtime_or_rule_of_a_profile_that_no_longer_exists_is_left_out() {
         let mut entities = catalog_after_a_profile_edit();

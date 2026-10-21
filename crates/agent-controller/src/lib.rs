@@ -506,6 +506,47 @@ impl HistoryProfile {
     }
 }
 
+/// When a read-only result stops being repeated in the request to the model: once it is older than
+/// `window_rounds` tool rounds and longer than `min_chars`, the request carries a pointer to it
+/// instead (`harness-token-economy`, REQ-HTE-001). Its own deployment field, apart from
+/// `history.max_chars`, which is the conversation budget of an explorer. Absent: the defaults.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaskingProfile {
+    pub window_rounds: usize,
+    pub min_chars: usize,
+}
+
+impl MaskingProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.window_rounds == 0 {
+            return Err("masking.window_rounds must be greater than zero".into());
+        }
+        if self.min_chars == 0 {
+            return Err("masking.min_chars must be greater than zero".into());
+        }
+        Ok(())
+    }
+}
+
+impl Default for MaskingProfile {
+    /// The window the coding loop has always kept whole, and a result worth a pointer of about 300 characters.
+    fn default() -> Self {
+        Self { window_rounds: 4, min_chars: 1000 }
+    }
+}
+
+fn deserialize_masking_profile<'de, D>(deserializer: D) -> Result<Option<MaskingProfile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let profile = Option::<MaskingProfile>::deserialize(deserializer)?;
+    if let Some(profile) = &profile {
+        profile.validate().map_err(serde::de::Error::custom)?;
+    }
+    Ok(profile)
+}
+
 fn deserialize_history_profile<'de, D>(deserializer: D) -> Result<Option<HistoryProfile>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -560,6 +601,8 @@ pub struct ModelDeployment {
     pub skills: Option<SkillProfile>,
     #[serde(default, deserialize_with = "deserialize_history_profile")]
     pub history: Option<HistoryProfile>,
+    #[serde(default, deserialize_with = "deserialize_masking_profile")]
+    pub masking: Option<MaskingProfile>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     /// True only when enabled and the current provider/model configuration has
@@ -1642,7 +1685,7 @@ mod tests {
                     version: Some(3),
                 },
                 skills: None,
-            history: None,
+            history: None, masking: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
@@ -1718,7 +1761,7 @@ mod tests {
                 id: "model".into(), version: 1, provider: "internal".into(), model_id: "m".into(), base_url: "https://models.internal/v1".into(),
                 compatibility_profile: "openai-chat-completions-v1".into(),
                 credential_ref: SecretRef { store: "vault".into(), name: "models/coding".into(), version: None },
-                skills: None, history: None, capabilities: Vec::new(), ready: true, max_concurrency: 8,
+                skills: None, history: None, masking: None, capabilities: Vec::new(), ready: true, max_concurrency: 8,
              request_timeout_seconds: None, }],
             runtimes: vec![runtime("node-worker", 100), runtime("java-worker", 50), runtime("rust-worker", 10)],
             stack_dictionaries: [("org-1".to_owned(), ["rust", "node", "java", "kotlin"].map(String::from).to_vec())].into(),
@@ -1816,7 +1859,7 @@ mod tests {
                     version: None,
                 },
                 skills: None,
-            history: None,
+            history: None, masking: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
@@ -1887,7 +1930,7 @@ mod tests {
             compatibility_profile: "openai-chat-completions-v1".into(),
             credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
             skills: None,
-            history: None,
+            history: None, masking: None,
             capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
          request_timeout_seconds: None, };
         let catalog = DispatchCatalog {
@@ -1924,7 +1967,7 @@ mod tests {
             id: id.into(), version: 1, provider: "openai-compatible".into(), model_id: format!("{id}-model"), base_url: "http://model.internal/v1".into(),
             compatibility_profile: "openai-chat-completions-v1".into(),
             credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
-            skills: None, history: None, capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
+            skills: None, history: None, masking: None, capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
          request_timeout_seconds: None, };
         let runtime = |profile: &str, role, deployment: &str| ProfileRuntime { profile_id: profile.into(), profile_version: 1, organization_id: None, role, deployment_id: deployment.into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] };
         let catalog = DispatchCatalog {
@@ -1962,7 +2005,7 @@ mod tests {
                 version: Some(9),
             },
             skills: None,
-            history: None,
+            history: None, masking: None,
             capabilities: vec!["tool_calling".into()],
             ready: true,
             max_concurrency: 2,
@@ -2026,6 +2069,25 @@ mod tests {
         assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"max_chars":0}"#)).is_err());
         assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"max_chars":10,"turns":3}"#)).is_err(), "an unknown field must fail, not be ignored");
         assert!(serde_json::from_str::<ModelDeployment>(&with("{}")).is_err());
+    }
+
+    #[test]
+    fn model_deployment_accepts_a_masking_window_and_refuses_a_malformed_one() {
+        let base = r#"{
+            "id":"model","version":1,"provider":"internal","model_id":"model",
+            "base_url":"http://model/v1","compatibility_profile":"openai-chat-completions-v1",
+            "credential_ref":{"store":"kubernetes","name":"model-credentials"},
+            "capabilities":[],"ready":true,"max_concurrency":1
+        }"#;
+        assert_eq!(serde_json::from_str::<ModelDeployment>(base).unwrap().masking, None, "no field: the defaults apply");
+        let with = |masking: &str| base.replace("\"capabilities\":[]", &format!("\"masking\":{masking},\"capabilities\":[]"));
+        let ok: ModelDeployment = serde_json::from_str(&with(r#"{"window_rounds":2,"min_chars":500}"#)).unwrap();
+        assert_eq!(ok.masking, Some(MaskingProfile { window_rounds: 2, min_chars: 500 }));
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"window_rounds":0,"min_chars":500}"#)).is_err());
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"window_rounds":2,"min_chars":0}"#)).is_err());
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"window_rounds":2}"#)).is_err(), "both values are given");
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"window_rounds":2,"min_chars":5,"max_chars":9}"#)).is_err(), "an unknown field must fail, not be ignored");
+        assert_eq!(MaskingProfile::default(), MaskingProfile { window_rounds: 4, min_chars: 1000 });
     }
 
     #[test]
