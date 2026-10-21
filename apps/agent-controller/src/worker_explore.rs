@@ -633,14 +633,17 @@ impl Worker {
                 bail!("explore reached the pinned profile tool-call limit ({})", self.config.max_tool_calls);
             }
             self.emit(HarnessEvent::ModelTurnStarted { round });
-            // The last round is an answer, not another search (REQ-HTE-002): it goes without tools, and the model is asked once to
-            // answer from what it found. A run limited to one round has nothing found yet, so it keeps its tools.
+            // The last round is an answer, not another search (REQ-HTE-002): the model is asked once to answer from what it found, and a
+            // call it writes anyway is not made. A run limited to one round has nothing found yet, so it is not asked.
             let final_round = round == round_limit && round > 1;
             if final_round && !asked_to_conclude {
                 asked_to_conclude = true;
                 messages.push(json!({ "role": "user", "content": CONCLUDE_NOW }));
             }
-            let turn = match self.managed_model_turn("explore", &messages, if final_round { &tools[..0] } else { &tools[..] }, None).await {
+            // The request parameters stay as they were: the provider's prefix cache is keyed on the tool list and on `tool_choice` as well as on
+            // the messages, and changing either loses the cache of the whole request (`evidence/cache-3-2.md`). What forbids a search in
+            // this round is the message above and the check below that a call written in it is not made.
+            let turn = match self.managed_model_turn("explore", &messages, &tools[..], None).await {
                 Ok(turn) => turn,
                 Err(error) => {
                     if let Some(unavailable) = error.downcast_ref::<DeploymentBudgetUnavailable>() {
@@ -659,7 +662,7 @@ impl Worker {
                     return Err(error);
                 }
             };
-            // A call written in the round that offered no tools is not made; the run ends below as one that gave no answer.
+            // A call written in the last round is not made; the run ends below as one that gave no answer.
             if final_round && !turn.tool_calls.is_empty() {
                 break;
             }
@@ -1723,7 +1726,7 @@ pub(super) mod tests {
     /// REQ-HTE-002. The loop is the real `run_explore` against a scripted model that only searches: the request of the last
     /// round offers no tools and asks, once, for the answer; every round before it is untouched.
     #[tokio::test]
-    async fn the_last_round_of_an_explore_run_goes_without_tools_and_asks_for_the_answer() {
+    async fn the_last_round_of_an_explore_run_keeps_the_request_parameters_and_asks_for_the_answer() {
         let (mcp, _) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
         let mut turns = only_searches(EXPLORE_MAX_ROUNDS - 1);
         turns.push(Ok("It is in a.rs."));
@@ -1739,8 +1742,8 @@ pub(super) mod tests {
             assert_eq!(asks(request), 0, "round {} is not asked to answer", index + 1);
         }
         let last = &requests[EXPLORE_MAX_ROUNDS - 1];
-        // `request_body` sends an empty list as `"tools": []`, the way the advisor request already does.
-        assert_eq!(last["tools"], json!([]), "the last round is sent without tools: {last}");
+        assert!(last["tools"].as_array().is_some_and(|tools| !tools.is_empty()), "the last round is sent with the tool list of the rounds before it: {last}");
+        assert_eq!((last["tools"].clone(), last.get("tool_choice").cloned()), (requests[0]["tools"].clone(), requests[0].get("tool_choice").cloned()), "and with their tool_choice (the provider's prefix cache is keyed on both): {last}");
         assert_eq!(asks(last), 1);
         assert_eq!(events.iter().find(|e| e["event"] == "explore_answer").unwrap()["grounded"], true);
     }
@@ -1760,7 +1763,7 @@ pub(super) mod tests {
         assert_eq!(terminal(&calls).unwrap()["outcome"], "explore_ungrounded");
     }
 
-    /// A call written in the round that offered no tools is not made, and the run ends as one that gave no answer.
+    /// A call written in the last round is not made, and the run ends as one that gave no answer.
     #[tokio::test]
     async fn a_call_written_in_the_round_without_tools_is_not_made() {
         let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
