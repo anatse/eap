@@ -18,6 +18,11 @@
 - **THEN** Run/task показывают конкретную стадию и способ восстановления
 - **AND** unknown операция не объявляется failed или cancelled только по возрасту
 
+#### Scenario: Каталог не смог разобрать профиль deployment
+- **WHEN** профиль deployment (skills, history, masking) не проходит разбор текущей версией сервера или контроллера, например из-за поля, которого эта версия не знает
+- **THEN** deployment объявляется непригодным с причиной configuration и именем поля, и диагностика task показывает это
+- **AND** Job не запускается с этим deployment без его профиля
+
 ### Requirement: Восстановление задачи не оставляет прежнего исполнителя активным
 <!-- id: REQ-MAR-002 -->
 Платформа MUST предоставлять уполномоченному человеку идемпотентное, аудируемое управление cancel/retry/requeue с проверкой task revision/attempt ownership. Новая попытка MUST NOT запускаться до подтверждённой остановки старой managed operation и отзыва её прав. Late result старого поколения MUST NOT менять новую попытку.
@@ -80,44 +85,56 @@ Worker, gateway и UI MUST позволять scoped reply/addressed, согла
 - **THEN** новая попытка не считается независимым reviewer и не снимает blocking автоматически
 - **AND** human acceptance остаётся доступным по существующим правам
 
-### Requirement: Все managed model requests укладываются в общий бюджет контекста
+### Requirement: Вход запроса к модели укладывается в бюджет до отправки
 <!-- id: REQ-MAR-006 -->
-Coding/explore/propose/advisor MUST учитывать final prompt, tools schemas и output reserve, устранять точные повторы и сохранять bounded compaction в checkpoint. Действующие instructions, task pins, pending side effects и связи tool-call/result MUST сохраняться. Raw evidence MUST NOT подменяться summary; estimated, per-request context, cumulative reported usage и billable/cached/unknown MUST различаться. Tools MUST предоставлять точные bounded observations с immutable source и continuation metadata до сериализации. Masking MUST сохранять восстановимость источников; defaults MUST проверяться парными quality benchmarks, а не одним failed transcript. Deployment/provider adapter MUST учитывать фактические возможности prompt cache, поддержанные настройки и стабильность разрешённого prefix; cache MUST NOT считаться compaction или доказательством уменьшения окна. Normalized usage и доступные original provider counters MUST доходить через proxy/adapter до existing ledger и REST/MCP/UI без двойного учёта total/cached input; unknown MUST NOT превращаться в ноль. Стоимость MUST иметь источник/currency/версию тарифа либо оставаться unknown. Повторные pinned read-only observations MAY переиспользоваться при текущей проверке прав; live status/policy MUST NOT считаться свежими по cache hit. Worker MUST применять закреплённые profile limits и диагностировать повторения без прогресса в existing chain budget. Proposal repair MUST поддерживать локализованные проблемы/missing sources и bounded patch с CAS через существующий сервис, повторно валидирующий полный кандидат.
+Перед каждым model POST coding/explore/propose/advisor MUST измерять итоговый запрос: messages, tools schemas и output reserve — отдельно от usage, который сообщает provider. Когда оценка входа превышает верхнюю отметку, worker MUST одним шагом заменять старые завершённые read-only результаты указателями, пока оценка не опустится до нижней отметки; между такими шагами запрос MUST только дописываться в конец. Если после сжатия обязательная часть не помещается под верхнюю отметку, worker MUST отказать до POST с типизированной причиной. Обязательная часть — действующие instructions, задача, pins, pending side effects, последние ошибки и незавершённые пары tool-call/result. Сжатие MUST менять только копию запроса: история цикла, checkpoint и журнал MUST хранить исходные результаты, summary MUST NOT подменять raw evidence. Отметки — поля deployment; значения по умолчанию записываются в `design.md` (D5).
 
 #### Scenario: Длинная история перед следующим POST
-- **WHEN** final input превышает разрешённый бюджет
-- **THEN** worker выполняет compaction либо диагностический отказ до POST, сохраняя обязательные части и audit
-- **AND** измерения показывают размер всех частей и фактический usage, когда provider его сообщает
+- **WHEN** оценка входа следующего запроса превышает верхнюю отметку
+- **THEN** worker одним шагом заменяет старые завершённые read-only результаты указателями до нижней отметки, сохраняя обязательную часть, либо отказывает до POST с типизированной причиной, если обязательная часть не помещается
+- **AND** следующие запросы до нового превышения начинаются побайтно с предыдущего запроса, а журнал показывает размеры частей, число заменённых результатов и usage provider, когда он сообщён
 
-#### Scenario: Restart после compaction
+#### Scenario: Restart после сжатия
 - **WHEN** продолжение загружает сохранённый checkpoint
-- **THEN** восстанавливаются sources/summary/cursor/pins и незавершённые calls
+- **THEN** восстанавливаются исходные результаты, sources, cursor, pins и незавершённые calls, а сжатие повторяется по тем же отметкам
 - **AND** подтверждённый внешний side effect не исполняется повторно ради восстановления контекста
+
+### Requirement: Инструменты возвращают точные ограниченные наблюдения
+<!-- id: REQ-MAR-009 -->
+Read-only tools MUST возвращать ограниченные наблюдения с immutable source и метаданными продолжения (path, SHA, lines, total, truncated, cursor), сформированные до сериализации, а не обрезкой произвольного JSON. Повторное pinned read-only наблюдение MAY заменяться в запросе ссылкой на первое, только если вызов снова прошёл живую проверку прав; mutable status, Gate, policy и branch resolution MUST NOT считаться свежими по повтору. Повторяющийся общий контекст working agreement MUST храниться полностью в первом результате; все scoped rules MUST сохраняться.
 
 #### Scenario: Большой файл и поиск не помещаются в ответ
 - **WHEN** агент запрашивает символ/диапазон immutable source либо bounded результаты поиска
-- **THEN** получает пригодный excerpt/hits с path/SHA/lines/total/truncated/cursor и способом расширить
+- **THEN** получает пригодный excerpt/hits с path/SHA/lines/total/truncated/cursor и способом продолжить
 - **AND** полезный фрагмент и metadata не заменяются prefix clipping произвольного JSON
 
-#### Scenario: Старое наблюдение восстановлено после masking
-- **WHEN** continuation требует источник скрытого completed read-only observation
-- **THEN** восстанавливается исходное сохранённое observation с его pins и attribution
-- **AND** policy/pending effects и raw evidence не подменяются summary или текущим default branch
+#### Scenario: Повторное чтение pinned source после revoke
+- **WHEN** агент повторно запрашивает observation immutable source после изменения прав
+- **THEN** live authorization выполняется до выдачи observation, и запрещённый доступ отказывается независимо от прежнего результата
+- **AND** source identity/hash сохраняется для разрешённого чтения; mutable branch/status/Gate/policy заново разрешаются или читаются
+
+### Requirement: Расход и цена запросов учитываются без потерь
+<!-- id: REQ-MAR-010 -->
+Deployment MUST объявлять режим prompt cache конкретного пути provider/proxy/adapter: automatic, explicit, unsupported или unknown; режим не выводится из model slug. Ключ кэша provider включает `messages`, `tools` и `tool_choice`, поэтому запрос MUST сохранять их между раундами неизменными, кроме дописывания сообщений (форма запроса — REQ-HTE-002). Original provider usage и его нормализация (total input, cache read, cache write, uncached, output) MUST доходить от provider через gateway до ledger и REST/MCP/UI. Cached input, уже входящий в total input, MUST NOT учитываться повторно; повтор receipt с тем же request key MUST NOT удваивать расход; поле, которого provider не сообщил, MUST оставаться unknown, а не нулём. Стоимость, которую сообщает сам provider (например, `credit`), MUST сохраняться как reported cost в единицах provider с источником `provider_usage`; в деньги она переводится только при известном тарифе с currency и версией, иначе money остаётся unknown. Стоимость run'а, который завершила платформа, MUST собираться из receipts его запросов.
 
 #### Scenario: Повторный prompt использует возможности конкретного deployment
-- **WHEN** повторяется model request с допустимым неизменным prefix через настроенный provider/proxy
-- **THEN** adapter соблюдает automatic/explicit/unsupported/unknown cache mode, а для поддержанного mode сохраняет стабильную сериализацию и передаёт необходимые настройки
-- **AND** cache hit/miss подтверждается provider usage либо остаётся unknown; смена instructions/tools/permissions/model меняет соответствующий prefix и не сохраняет stale policy ради экономии
+- **WHEN** повторяется model request с неизменными `tools`, `tool_choice` и началом `messages` через настроенный provider/proxy
+- **THEN** gateway соблюдает объявленный cache mode и для explicit передаёт поддержанные настройки
+- **AND** cache hit/miss подтверждается provider usage либо остаётся unknown; смена instructions, tools, permissions или model меняет prefix и не сохраняет stale policy ради экономии
 
 #### Scenario: Proxy потерял cache counters
-- **WHEN** upstream сообщает cache read/write/miss, а промежуточный transport не передаёт эти поля либо не сообщает цену
-- **THEN** учёт различает original/normalized/reported/unknown и показывает диагностический пробел на пути provider → proxy → adapter → ledger → REST/MCP/UI
-- **AND** cached input, уже включённый provider в total input, не суммируется дважды; retry receipt с тем же request key не удваивает расход, неизвестная цена не становится нулевой
+- **WHEN** upstream сообщает cache read/write/miss и стоимость, а промежуточный transport не передаёт часть полей
+- **THEN** учёт различает original, normalized, reported и unknown и показывает пробел на пути provider → gateway → ledger → REST/MCP/UI
+- **AND** cached input не суммируется дважды, retry receipt с тем же request key не удваивает расход, неизвестная цена не становится нулевой
 
-#### Scenario: Повторное чтение pinned source после revoke
-- **WHEN** агент повторно запрашивает cached observation immutable source после изменения прав
-- **THEN** live authorization выполняется до выдачи observation и запрещённый доступ отказывается независимо от cache hit
-- **AND** source identity/hash сохраняется для разрешённого чтения; mutable branch/status/Gate/policy заново разрешаются или читаются
+#### Scenario: Стоимость сравнивается по принятому результату
+- **WHEN** выбираются defaults tools/masking/compaction/cache для managed roles
+- **THEN** paired benchmark на одинаковых задачах и закреплённых model/profile/tool версиях сравнивает качество, latency и стоимость когорты — сумму reported cost всех её запросов, включая failed attempts и retries, — на число принятых результатов
+- **AND** при нуле принятых результатов метрика не выдаётся за стоимость успешного результата, unknown cost показывается отдельно, процент экономии не обещается без baseline
+
+### Requirement: Worker останавливает бесполезное продолжение
+<!-- id: REQ-MAR-011 -->
+Worker MUST применять закреплённые profile limits по model rounds, tool calls и active time всей retry-цепочки и MUST останавливаться до следующего платного POST при повторах без изменения phase/source/evidence/publication. Retry MUST NOT обнулять накопленный расход цепочки; provider wait, допустимый reconcile и восстановление source MUST NOT считаться бесполезным повтором.
 
 #### Scenario: Повторения не меняют состояние работы
 - **WHEN** worker достигает закреплённого profile limit по rounds/calls/active time либо повторяет действия без прогресса phase/source/evidence/publication
@@ -131,17 +148,16 @@ Coding/explore/propose/advisor MUST учитывать final prompt, tools schem
 <!-- acceptance: required -->
 <!-- verify: context=ci/managed-retry-active-time; command=cargo test --locked -p server managed_retry_tests::active_time_ -- -->
 
+### Requirement: Proposal исправляется точечно
+<!-- id: REQ-MAR-012 -->
+Proposal validation MUST сообщать локализованные проблемы и missing sources. Worker MUST отправлять bounded patch с expected candidate hash в существующий validation/publication service, а сервис MUST восстанавливать и повторно проверять полный кандидат и source ledger, не создавая второй slug/MR. Схема repair, которую получает модель, MUST совпадать с типом, который принимает сервис.
+
 #### Scenario: Proposal требует дочитать один источник
 - **WHEN** proposal validation возвращает source_not_seen или локальную ошибку для текущего candidate
 - **THEN** ответ локализует проблему и missing source по immutable path/SHA/range, когда он известен; worker читает необходимое и отправляет bounded patch/section update с expected candidate hash
 - **AND** existing service проверяет весь восстановленный candidate и source ledger, сохраняет непричастные разделы и прежний MR/slug, отказывает stale base и находит прежний результат после lost response без новой publication
 <!-- acceptance: required -->
 <!-- verify: context=ci/managed-proposal-repair; command=cargo test --locked -p server tests::proposals_tests::proposal_repair_ -- --nocapture -->
-
-#### Scenario: Экономия сравнивается по принятому результату
-- **WHEN** выбираются defaults tools/masking/summary/cache для managed roles
-- **THEN** paired benchmark на одинаковых задачах и закреплённых model/profile/tool версиях сравнивает качество, latency, cold/warm/miss/unsupported/unknown cache и весь расход цепочек на число принятых результатов
-- **AND** failed attempts, retries, cache writes и unknown costs не исключаются из отчёта; при нуле принятых результатов метрика не выдаётся за стоимость успешного результата и процент экономии не обещается без baseline
 
 ### Requirement: Внешние MCP подключаются управляемо в области организации
 <!-- id: REQ-MAR-007 -->
