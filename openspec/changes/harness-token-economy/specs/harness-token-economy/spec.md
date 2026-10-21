@@ -44,6 +44,11 @@ MUST отправлять запрос без инструментов с про
 - **WHEN** модель propose до раунда `limit − k` вызывает только инструменты чтения
 - **THEN** запрос раунда `limit − k + 1` предлагает только `submit_proposal`, `allocate_requirement_ids` и `request_proposal_input`
 
+#### Scenario: Repair-попытка в сроке записи проходит схему
+
+- **WHEN** `submit_proposal` в сроке записи вернул `outcome: repair` и модель отправляет `repair` структурой `{expected_candidate_hash, patches}`
+- **THEN** список инструментов запроса объявляет `repair` объектом, а платформа принимает вызов и отвечает по существу, а не ошибкой разбора параметров
+
 ### Requirement: Экономия видна в журнале
 <!-- id: REQ-HTE-003 -->
 
