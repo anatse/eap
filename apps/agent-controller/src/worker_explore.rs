@@ -298,10 +298,9 @@ fn extract_explore_sources(tool: &str, arguments: &Value, result: &Value) -> Vec
 /// better than ten records with ids, scores and paragraphs.
 const EXPLORE_HIT_SNIPPET_CHARS: usize = 240;
 
-const FILE_RESULT_CONTENT_CHARS: usize = 3 * 1024;
-
 /// Keep file reads structurally bounded before JSON serialization. Preserve immutable source and range metadata.
-fn render_file_result(file: &Value) -> String {
+/// `page_chars` is the deployment's `skills.file_page_chars` (`harness-token-economy`, D2), by default `DEFAULT_FILE_PAGE_CHARS`.
+fn render_file_result(file: &Value, page_chars: usize) -> String {
     let original = file["content"].as_str().unwrap_or_default();
     let start_line = file["start_line"].as_u64().unwrap_or(1);
     let total_lines = file["total_lines"].as_u64().unwrap_or(0);
@@ -309,7 +308,7 @@ fn render_file_result(file: &Value) -> String {
     let mut included_lines = 0u64;
     let mut clipped_for_size = false;
     for line in original.split_inclusive('\n') {
-        if selected.chars().count().saturating_add(line.chars().count()) > FILE_RESULT_CONTENT_CHARS {
+        if selected.chars().count().saturating_add(line.chars().count()) > page_chars {
             clipped_for_size = true;
             break;
         }
@@ -346,10 +345,10 @@ fn render_file_result(file: &Value) -> String {
 /// without ids, scores and revisions. Anything that is not a search result is
 /// passed through unchanged. Only what the tool returned is shown; nothing is
 /// added to it, and the worker's source list is built from the raw result.
-pub(super) fn render_explore_result(tool: &str, arguments: &Value, result: &Value) -> String {
+pub(super) fn render_explore_result(tool: &str, arguments: &Value, result: &Value, file_page_chars: usize) -> String {
     let structured = structured_result(result);
     if structured.get("path").and_then(Value::as_str).is_some() && structured.get("content").and_then(Value::as_str).is_some() {
-        return render_file_result(structured);
+        return render_file_result(structured, file_page_chars);
     }
     if let Some(requirement) = structured.get("requirement").filter(|value| value.is_object()) {
         return render_requirement(requirement);
@@ -906,7 +905,7 @@ impl Worker {
                     }
                 }
                 let content = match &result {
-                    Ok(value) => render_explore_result(&call.name, &arguments, value),
+                    Ok(value) => render_explore_result(&call.name, &arguments, value, self.config.skills.as_ref().and_then(|profile| profile.file_page_chars).unwrap_or(agent_controller_core::DEFAULT_FILE_PAGE_CHARS)),
                     Err(error) => {
                         let mut body = json!({ "error": error.to_string() });
                         if call.name.ends_with("get_requirement")
@@ -1820,6 +1819,26 @@ pub(super) mod tests {
         assert!(results.iter().all(|result| result.contains("a line of the file") && !result.contains("observation_masked")), "{results:?}");
     }
 
+    /// D2 through the real explore loop: the read of a file the model gets is cut at the deployment's page, not at the build's.
+    #[tokio::test]
+    async fn a_file_read_in_an_explore_request_is_cut_at_the_deployments_page() {
+        let page_of = |file_page_chars: Option<usize>| async move {
+            let (mcp, _) = mock_mcp(json!([])).await;
+            let (model, requests) = mock_model(vec![Err(("mcp__get_file_content", json!({"path": "big-0.txt"}))), Ok("It is somewhere in the files.")]).await;
+            let mut config = explore_config(model, mcp);
+            let page = file_page_chars.map(|chars| format!(r#","file_page_chars":{chars}"#)).unwrap_or_default();
+            config.skills = super::super::skills::parse_skills_profile(&format!(r#"{{"max_chars":4000,"form":"native"{page}}}"#)).unwrap();
+            let _ = run_explore(config).await;
+            let requests = requests.lock().unwrap();
+            let read = requests[1]["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_owned();
+            serde_json::from_str::<Value>(&read).unwrap()
+        };
+        let whole = page_of(None).await;
+        assert_eq!((whole["truncated"].clone(), whole["end_line"].as_u64()), (json!(false), Some(150)), "150 short lines fit the default page: {whole}");
+        let cut = page_of(Some(1024)).await;
+        assert_eq!((cut["truncated"].clone(), cut["end_line"].as_u64(), cut["next_cursor"].as_str()), (json!(true), Some(53), Some("54")), "{cut}");
+    }
+
     #[tokio::test]
     async fn a_call_with_other_arguments_is_still_made() {
         let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
@@ -1993,7 +2012,7 @@ pub(super) mod tests {
             "truncated": false, "is_binary": false
         }});
 
-        let shown = render_explore_result("mcp__get_file_content", &json!({"path":"src/lib.rs"}), &result);
+        let shown = render_explore_result("mcp__get_file_content", &json!({"path":"src/lib.rs"}), &result, agent_controller_core::DEFAULT_FILE_PAGE_CHARS);
         let value: Value = serde_json::from_str(&shown).unwrap();
 
         assert!(shown.chars().count() < 4096, "structured result stays bounded: {}", shown.chars().count());
@@ -2004,12 +2023,31 @@ pub(super) mod tests {
         assert!(value["end_line"].as_u64().unwrap() < 100);
     }
 
+    /// D2: the page of a file read is the deployment's, not the build's. The same 10 KB read is cut at 3 KB by default and shown
+    /// whole under a 16 KB page; a page cuts at a line, and says where the next one starts.
+    #[test]
+    fn the_size_of_a_file_page_is_the_one_asked_for() {
+        let content = "a line of the file\n".repeat(520);
+        let result = json!({"structuredContent": {"path": "src/lib.rs", "source_sha": "abc123", "content": content, "start_line": 1, "end_line": 520, "total_lines": 520, "truncated": false, "is_binary": false}});
+        let shown = |page: usize| serde_json::from_str::<Value>(&render_explore_result("mcp__get_file_content", &json!({"path": "src/lib.rs"}), &result, page)).unwrap();
+
+        let default = shown(agent_controller_core::DEFAULT_FILE_PAGE_CHARS);
+        assert_eq!((default["truncated"].clone(), default["end_line"].as_u64()), (json!(true), Some(161)), "3072 characters are 161 whole lines: {default}");
+        assert_eq!(default["next_cursor"], "162");
+        let large = shown(16 * 1024);
+        assert_eq!((large["truncated"].clone(), large["end_line"].as_u64()), (json!(false), Some(520)), "{large}");
+        assert!(large.get("next_cursor").is_none());
+        assert_eq!(large["content"].as_str().unwrap().len(), 19 * 520);
+        let small = shown(512);
+        assert_eq!(small["end_line"].as_u64(), Some(26), "512 characters are 26 whole lines: {small}");
+    }
+
     #[test]
     fn a_search_result_is_shown_to_the_model_as_labelled_lines_not_raw_json() {
         let hit = |key: &str, text: &str| json!({"capability_key": "agent-native-sdd", "requirement_key": key, "name": "grant", "distance": 0.13, "requirement_id": "0117f131-6a20-4826-a9cb-c44b6b46bee4", "source_sha": "284c6a6c", "text": text});
         let long = "x".repeat(600);
         let result = json!({"structuredContent": {"hits": [hit("REQ-AGENT-SDD-010", "The platform MUST derive a short-lived run grant."), hit("REQ-AGENT-SDD-011", &long)]}});
-        let shown = render_explore_result("mcp__semantic_search_specifications", &json!({}), &result);
+        let shown = render_explore_result("mcp__semantic_search_specifications", &json!({}), &result, agent_controller_core::DEFAULT_FILE_PAGE_CHARS);
         assert!(shown.contains("1. agent-native-sdd/REQ-AGENT-SDD-010 - The platform MUST derive a short-lived run grant."), "{shown}");
         assert!(shown.contains("2. agent-native-sdd/REQ-AGENT-SDD-011 - xxx"), "{shown}");
         assert!(!shown.contains("requirement_id") && !shown.contains("distance") && !shown.contains("0117f131"), "ids and scores are noise to a small model: {shown}");
@@ -2019,9 +2057,9 @@ pub(super) mod tests {
 
     #[test]
     fn an_empty_search_says_so_and_a_non_search_result_is_left_as_it_is() {
-        let empty = render_explore_result("mcp__semantic_search_files", &json!({}), &json!({"structuredContent": {"hits": []}}));
+        let empty = render_explore_result("mcp__semantic_search_files", &json!({}), &json!({"structuredContent": {"hits": []}}), agent_controller_core::DEFAULT_FILE_PAGE_CHARS);
         assert!(empty.contains("No results"), "{empty}");
-        let file = render_explore_result("mcp__get_file_content", &json!({"path": "a.txt"}), &json!({"structuredContent": {"path": "a.txt", "content": "seed"}}));
+        let file = render_explore_result("mcp__get_file_content", &json!({"path": "a.txt"}), &json!({"structuredContent": {"path": "a.txt", "content": "seed"}}), agent_controller_core::DEFAULT_FILE_PAGE_CHARS);
         assert!(file.contains(r#""content":"seed""#), "{file}");
     }
 
