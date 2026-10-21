@@ -1109,7 +1109,7 @@ pub(super) mod tests {
                 "initialize" => json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
                 "tools/list" => json!({"tools": [
                     {"name": "find_code_references", "description": "Find real definitions/references of a symbol in an already-indexed repository (see index_repository).", "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "query": {"type": "string"}}, "required": ["repo_id", "query"]}},
-                    {"name": "get_file_content", "description": "read", "inputSchema": {"type": "object"}},
+                    {"name": "get_file_content", "description": "read", "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "path": {"type": "string"}}}},
                     {"name": "get_requirement", "description": "Read one projected OpenSpec requirement by stable or provisional id", "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "requirement_key": {"type": "string"}}, "required": ["repo_id", "requirement_key"]}},
                     {"name": "propose_file_change", "description": "WRITE", "inputSchema": {"type": "object"}},
                     {"name": "semantic_search_architecture", "description": "Find architecture model elements by meaning.", "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "query": {"type": "string"}}, "required": ["repo_id", "query"]}},
@@ -1122,6 +1122,11 @@ pub(super) mod tests {
                     seen.lock().unwrap().push((name.clone(), body["params"]["arguments"].clone()));
                     match name.as_str() {
                         "semantic_search_files" | "semantic_search_specifications" => json!({"structuredContent": {"hits": search_hits.clone()}}),
+                        // A file named `big-*` is a long read of an immutable source: the kind of result the masking replaces.
+                        "get_file_content" if body["params"]["arguments"]["path"].as_str().is_some_and(|path| path.starts_with("big-")) => json!({"structuredContent": {
+                            "path": body["params"]["arguments"]["path"], "source_sha": "a".repeat(40), "content": "a line of the file\n".repeat(150),
+                            "start_line": 1, "end_line": 150, "total_lines": 150, "truncated": false,
+                        }}),
                         "get_tool_skills" if skills_fail => json!({"isError": true, "content": [{"type": "text", "text": "skills are down"}]}),
                         "get_tool_skills" => {
                             let asked: Vec<String> = body["params"]["arguments"]["tools"].as_array().map(|t| t.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect()).unwrap_or_default();
@@ -1766,6 +1771,32 @@ pub(super) mod tests {
         assert_eq!(requests.lock().unwrap().len(), EXPLORE_MAX_ROUNDS);
         assert_eq!(searches(&calls), EXPLORE_MAX_ROUNDS - 1, "the search of the last round is not made");
         assert_eq!(terminal(&calls).unwrap()["outcome"], "explore_no_answer");
+    }
+
+    /// REQ-HTE-001 through the real explore loop: the request of round 6 holds pointers, with path, lines and `source_sha`, where the
+    /// reads older than the deployment's window were; the reads inside the window stay whole.
+    #[tokio::test]
+    async fn old_file_reads_are_pointers_in_an_explore_request() {
+        let (mcp, _) = mock_mcp(json!([])).await;
+        let mut turns: Vec<_> = (0..5).map(|i| Err(("mcp__get_file_content", json!({"path": format!("big-{i}.txt")})))).collect();
+        turns.push(Ok("It is somewhere in the files."));
+        let (model, requests) = mock_model(turns).await;
+        let mut config = explore_config(model, mcp);
+        config.masking = Some(agent_controller_core::MaskingProfile { window_rounds: 2, min_chars: 500 });
+        let _ = run_explore(config).await;
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        let results: Vec<String> = requests[5]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap_or_default().to_owned()).collect();
+        assert_eq!(results.len(), 5);
+        for old in &results[..3] {
+            let pointer: Value = serde_json::from_str(old).unwrap();
+            assert_eq!(pointer["observation_masked"], true, "{old}");
+            assert_eq!(pointer["source"]["source_sha"], "a".repeat(40));
+            assert_eq!((pointer["source"]["start_line"].as_u64(), pointer["source"]["end_line"].as_u64()), (Some(1), Some(150)));
+            assert!(pointer["source"]["path"].as_str().is_some_and(|path| path.starts_with("big-")));
+        }
+        assert!(results[3..].iter().all(|recent| recent.contains("a line of the file") && !recent.contains("observation_masked")));
     }
 
     #[tokio::test]

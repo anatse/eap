@@ -542,6 +542,11 @@ mod tests {
                             *test_lock(&resume_checkpoint) = Some(json!({"manifest": arguments["manifest"], "artifacts": arguments["artifacts"]}));
                             json!({"structuredContent": {"id": format!("checkpoint-{submitted}")}})
                         },
+                        // A file named `big-*` is a long read of an immutable source: the kind of result the masking replaces.
+                        "get_file_content" if arguments["path"].as_str().is_some_and(|path| path.starts_with("big-")) => json!({"structuredContent": {
+                            "path": arguments["path"], "source_sha": "a".repeat(40), "content": "a line of the file\n".repeat(150),
+                            "start_line": 1, "end_line": 150, "total_lines": 150, "truncated": false,
+                        }}),
                         "get_file_content" => json!({"structuredContent": {"path": "seed.txt", "content": "seed"}}),
                         "allocate_requirement_ids" => json!({"structuredContent": {"ids": ["REQ-TST-001"]}}),
                         "submit_proposal" => json!({"structuredContent": submissions.get(submitted - 1).or_else(|| submissions.last()).cloned().unwrap_or(json!({"outcome": "created"}))}),
@@ -837,6 +842,75 @@ mod tests {
         let requests = requests.lock().unwrap();
         assert!(requests.iter().all(|request| request.get("tool_choice").is_none()), "json content mode never sends tool_choice");
         assert_eq!(offered_names(&requests[17]), ["mcp__allocate_requirement_ids", "mcp__request_proposal_input", "mcp__submit_proposal"]);
+    }
+
+    /// `n` reads of different long files, then the submission: a model that reads a lot and then writes.
+    fn reads_then_submits(n: usize) -> Vec<Result<&'static str, (&'static str, Value)>> {
+        let mut turns: Vec<_> = (0..n).map(|i| Err(("mcp__get_file_content", json!({"path": format!("big-{i}.txt")})))).collect();
+        turns.push(Err(("mcp__submit_proposal", a_submission())));
+        turns
+    }
+
+    fn tool_results(request: &Value) -> Vec<String> {
+        request["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap_or_default().to_owned()).collect()
+    }
+
+    /// REQ-HTE-001, through the real propose loop and `managed_model_turn`: the request of round 6 holds a pointer where
+    /// the older file reads were, with the path, the issued lines and the `source_sha` an exact re-read needs; the
+    /// checkpoint the loop saved holds every read whole. REQ-HTE-003: the journal says how many were replaced.
+    #[tokio::test]
+    async fn old_file_reads_are_pointers_in_the_request_and_whole_in_the_checkpoint() -> anyhow::Result<()> {
+        let (mcp, calls, saved_checkpoint) = platform_impl_with_resume(vec![json!({"outcome": "created", "attempt": 1, "problems": [], "merge_request_id": "mr-1"})], false, None).await;
+        test_lock(&calls).push(("test_journal_enabled".into(), json!(true)));
+        let (model, requests) = scripted_model(reads_then_submits(5), None).await;
+        let mut config = config(model, mcp);
+        config.masking = Some(agent_controller_core::MaskingProfile { window_rounds: 2, min_chars: 500 });
+        run(config).await.0?;
+
+        let requests = test_lock(&requests).clone();
+        assert_eq!(requests.len(), 6);
+        let results = tool_results(&requests[5]);
+        assert_eq!(results.len(), 5);
+        for old in &results[..3] {
+            let pointer: Value = serde_json::from_str(old)?;
+            assert_eq!(pointer["observation_masked"], true, "{old}");
+            assert_eq!(pointer["source"]["source_sha"], "a".repeat(40));
+            assert_eq!((pointer["source"]["start_line"].as_u64(), pointer["source"]["end_line"].as_u64()), (Some(1), Some(150)));
+            assert!(pointer["source"]["path"].as_str().is_some_and(|path| path.starts_with("big-")));
+            assert_eq!(pointer["arguments"]["path"], pointer["source"]["path"], "the arguments of an exact re-read");
+        }
+        for recent in &results[3..] {
+            assert!(recent.contains("a line of the file") && !recent.contains("observation_masked"), "the last two rounds stay whole");
+        }
+        assert_eq!(tool_results(&requests[2]).iter().filter(|r| r.contains("observation_masked")).count(), 0, "nothing is older than the window in round 3");
+
+        let checkpoint = test_lock(&saved_checkpoint).clone().expect("the loop saved a checkpoint");
+        let bytes = base64::engine::general_purpose::STANDARD.decode(checkpoint["artifacts"][0]["content_base64"].as_str().unwrap())?;
+        let state: ProposeCheckpoint = serde_json::from_slice(&bytes)?;
+        let kept: Vec<&str> = state.loop_state.messages().iter().filter(|m| m["role"] == "tool").filter_map(|m| m["content"].as_str()).collect();
+        assert!(kept.len() >= 5 && kept.iter().take(5).all(|content| content.contains("a line of the file") && !content.contains("observation_masked")), "the checkpoint keeps every read whole");
+
+        let mut entries: Vec<(i64, Value)> = test_lock(&calls).iter().filter(|(name, _)| name == "journal_entry").map(|(_, value)| (value["seq"].as_i64().unwrap_or(0), value["entry"].clone())).collect();
+        entries.sort_by_key(|(seq, _)| *seq);
+        let counts: Vec<(i64, i64)> = entries.iter().filter(|(_, entry)| entry["kind"] == "model_request").map(|(_, entry)| (entry["body"]["observations_masked"].as_i64().unwrap_or(-1), entry["body"]["observation_chars_saved"].as_i64().unwrap_or(-1))).collect();
+        assert_eq!(counts.iter().map(|(masked, _)| *masked).collect::<Vec<_>>(), [0, 0, 0, 1, 2, 3], "the journal counts the replaced results of every request");
+        assert!(counts[5].1 > 3 * 2_000, "and the characters it saved: {counts:?}");
+        Ok(())
+    }
+
+    /// Without a masking field on the deployment the default window of four rounds applies; with one, its value does.
+    #[tokio::test]
+    async fn the_window_of_the_deployment_changes_what_the_request_holds() {
+        let masked_in_last_request = |window: Option<usize>| async move {
+            let (mcp, _) = platform(vec![json!({"outcome": "created", "attempt": 1, "problems": []})]).await;
+            let (model, requests) = scripted_model(reads_then_submits(5), None).await;
+            let mut config = config(model, mcp);
+            config.masking = window.map(|window_rounds| agent_controller_core::MaskingProfile { window_rounds, min_chars: 500 });
+            run(config).await.0.unwrap();
+            let last = test_lock(&requests).last().unwrap().clone();
+            tool_results(&last).iter().filter(|result| result.contains("observation_masked")).count()
+        };
+        assert_eq!((masked_in_last_request(None).await, masked_in_last_request(Some(1)).await, masked_in_last_request(Some(2)).await, masked_in_last_request(Some(5)).await), (1, 4, 3, 0));
     }
 
     /// Live run 2026-10-15: a review follow-up's `submit_proposal` answered `updated` (the revision

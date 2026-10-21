@@ -63,12 +63,6 @@ fn git_blob_sha(bytes: &[u8], workspace: &Path) -> Result<String> {
     Ok(String::from_utf8(output.stdout).context("git returned a non-UTF-8 blob hash")?.trim().to_owned())
 }
 
-/// How many characters of messages a model request carries when the deployment declares no history budget.
-/// About 100k tokens: inside every context window the coding role is admitted to. Live stand 2026-10-01
-/// (task 8.7): without a bound, 30-odd file reads made one request of ~265k tokens and the provider
-/// refused it with 400, ending the attempt.
-const DEFAULT_TOOL_HISTORY_CHARS: usize = 400_000;
-
 /// The harness events that are milestones of an attempt and go to the platform (task 5.1): the platform keeps the
 /// same list and refuses any other. Everything else (every turn, every tool call) stays in the Job's log.
 const RELAYED_EVENTS: &[&str] = &[
@@ -94,14 +88,11 @@ fn clip_strings(value: &mut Value, max_chars: usize) {
     }
 }
 
-/// The newest complete tool-call rounds are kept together in every request.
-const KEPT_RECENT_TOOL_TURNS: usize = 4;
 const MASKED_OBSERVATION_FORMAT_VERSION: u64 = 1;
 
-fn message_chars(message: &Value) -> usize {
-    let content = message["content"].as_str().map_or(0, |text| text.chars().count());
-    let calls: usize = message["tool_calls"].as_array().into_iter().flatten().map(|call| call.to_string().chars().count()).sum();
-    content + calls
+/// The loops whose requests carry earlier tool results: the request to the model is masked for these (REQ-HTE-001).
+fn masks_old_observations(origin: &str) -> bool {
+    matches!(origin, "coding-edit" | "propose" | "explore")
 }
 
 fn is_maskable_read_only_tool(name: &str) -> bool {
@@ -110,6 +101,7 @@ fn is_maskable_read_only_tool(name: &str) -> bool {
         "workspace__search_files" | "mcp__get_file_content" | "mcp__search_code" |
         "mcp__get_repo_tree" | "mcp__search_commits" | "mcp__semantic_search_files" |
         "mcp__semantic_search_code" | "mcp__semantic_search_specifications" |
+        "mcp__semantic_search_architecture" | "mcp__find_code_references" |
         "mcp__get_requirement" | "mcp__list_capabilities")
 }
 
@@ -117,77 +109,110 @@ fn is_error_observation(value: &Value) -> bool {
     value["isError"].as_bool() == Some(true) || value.get("error").is_some()
 }
 
-fn has_pinned_source(value: &Value) -> bool {
-    let observation = value.get("structuredContent").filter(|item| item.is_object()).unwrap_or(value);
-    observation.get("source_sha").is_some() || observation.get("source_ref").is_some()
+/// The pointer that stands for a successful read of a file at an immutable source. It carries what an exact re-read
+/// needs -- the path, the lines that were issued and the `source_sha` -- or there is no pointer: a result without
+/// those coordinates is not masked, because the model could not get the same bytes back.
+fn pinned_read_pointer(observation: &Value, arguments: &Value, repository_id: &str) -> Option<Value> {
+    let source_sha = observation["source_sha"].as_str().filter(|sha| is_git_object_id(sha))?;
+    let path = observation["path"].as_str()?;
+    let (start_line, end_line) = (observation["start_line"].as_u64()?, observation["end_line"].as_u64()?);
+    let mut source = json!({
+        "repository_id": arguments["repo_id"].as_str().unwrap_or(repository_id),
+        "source_sha": source_sha, "path": path, "start_line": start_line, "end_line": end_line,
+    });
+    for field in ["total_lines", "truncated", "next_cursor"] {
+        if let Some(value) = observation.get(field) {
+            source[field] = value.clone();
+        }
+    }
+    Some(json!({
+        "observation_masked": true,
+        "formatter_version": MASKED_OBSERVATION_FORMAT_VERSION,
+        "source": source,
+        "arguments": arguments,
+        "note": "An older result, left out of this request. Read these lines again with the same arguments: at this source_sha they are the same."
+    }))
 }
 
-/// Mask only old, successful read-only results whose raw response is retained in the run journal. The
-/// pointer resolves by run and tool-call ID; it never re-reads a mutable branch to replace missing evidence.
-fn mask_completed_read_only_outputs(messages: &mut [Value], budget: usize, run_id: &str) -> (usize, usize) {
-    let mut call_names = std::collections::HashMap::<String, String>::new();
+/// Replace, in the request-only copy `messages`, a successful read-only result older than `profile.window_rounds` tool
+/// rounds and longer than `profile.min_chars` with a pointer (REQ-HTE-001). Errors, results inside the window and
+/// pointers already made stay as they are. A read of a pinned source is replaced by its coordinates; any other result
+/// by a reference to this run's journal, and only when the journal is on, since that is where the original stays.
+/// The loop's own history and its checkpoint are never given to this function. Returns the number of results replaced and
+/// the characters saved.
+fn mask_old_read_only_observations(messages: &mut [Value], profile: agent_controller_core::MaskingProfile, repository_id: &str, run_id: &str, journal_enabled: bool) -> (usize, usize) {
+    let mut calls = std::collections::HashMap::<String, (String, Value)>::new();
     for message in messages.iter() {
         if message["role"] != "assistant" {
             continue;
         }
         for call in message["tool_calls"].as_array().into_iter().flatten() {
-            if let (Some(id), Some(name)) = (call["id"].as_str(), call["function"]["name"].as_str()) {
-                call_names.insert(id.to_owned(), name.to_owned());
-            }
+            let (Some(id), Some(name)) = (call["id"].as_str(), call["function"]["name"].as_str()) else { continue };
+            let arguments = match call["function"]["arguments"].as_str() {
+                Some(raw) => serde_json::from_str::<Value>(raw).unwrap_or(Value::Null),
+                None => call["function"]["arguments"].clone(),
+            };
+            calls.insert(id.to_owned(), (name.to_owned(), arguments));
         }
     }
 
     let mut recent_call_ids = std::collections::HashSet::<String>::new();
     let mut recent_turns = 0usize;
     for message in messages.iter().rev() {
-        let calls = message["tool_calls"].as_array().filter(|calls| message["role"] == "assistant" && !calls.is_empty());
-        let Some(calls) = calls else { continue };
+        let round_calls = message["tool_calls"].as_array().filter(|round_calls| message["role"] == "assistant" && !round_calls.is_empty());
+        let Some(round_calls) = round_calls else { continue };
         recent_turns += 1;
-        if recent_turns > KEPT_RECENT_TOOL_TURNS {
+        if recent_turns > profile.window_rounds {
             break;
         }
-        recent_call_ids.extend(calls.iter().filter_map(|call| call["id"].as_str().map(str::to_owned)));
+        recent_call_ids.extend(round_calls.iter().filter_map(|call| call["id"].as_str().map(str::to_owned)));
     }
 
-    let mut total: usize = messages.iter().map(message_chars).sum();
-    let (mut masked, mut freed) = (0, 0);
+    let (mut masked, mut saved) = (0, 0);
     for message in messages.iter_mut() {
-        if total <= budget {
-            break;
-        }
         if message["role"] != "tool" {
             continue;
         }
         let Some(call_id) = message["tool_call_id"].as_str().map(str::to_owned) else { continue };
-        let Some(tool) = call_names.get(&call_id) else { continue };
+        let Some((tool, arguments)) = calls.get(&call_id) else { continue };
         if !is_maskable_read_only_tool(tool) || recent_call_ids.contains(&call_id) {
             continue;
         }
         let Some(content) = message["content"].as_str() else { continue };
-        let Ok(result) = serde_json::from_str::<Value>(content) else { continue };
-        if is_error_observation(&result) || has_pinned_source(&result) || result["observation_masked"] == true {
+        let was = content.chars().count();
+        if was < profile.min_chars {
             continue;
         }
-        let pointer = json!({
-            "observation_masked": true,
-            "formatter_version": MASKED_OBSERVATION_FORMAT_VERSION,
-            "tool_call_id": call_id,
-            "original_source": { "run_id": run_id, "journal_kind": "tool_call", "call_id": call_id },
-            "note": "Restore the exact result from this run's journal entry; do not refetch from the current branch."
-        }).to_string();
-        let was = message_chars(message);
+        let Ok(result) = serde_json::from_str::<Value>(content) else { continue };
+        if is_error_observation(&result) || result["observation_masked"] == true || result["observation_reused"] == true {
+            continue;
+        }
+        let observation = result.get("structuredContent").filter(|item| item.is_object()).unwrap_or(&result);
+        let pointer = if observation.get("source_sha").is_some() || observation.get("source_ref").is_some() {
+            pinned_read_pointer(observation, arguments, repository_id)
+        } else if journal_enabled {
+            Some(json!({
+                "observation_masked": true,
+                "formatter_version": MASKED_OBSERVATION_FORMAT_VERSION,
+                "tool_call_id": call_id,
+                "original_source": { "run_id": run_id, "journal_kind": "tool_call", "call_id": call_id },
+                "note": "Restore the exact result from this run's journal entry; do not refetch from the current branch."
+            }))
+        } else {
+            None
+        };
+        let Some(pointer) = pointer.map(|pointer| pointer.to_string()) else { continue };
         let now = pointer.chars().count();
         if now >= was {
             continue;
         }
         message["content"] = Value::String(pointer);
-        let saved = was - now;
-        total -= saved;
-        freed += saved;
+        saved += was - now;
         masked += 1;
     }
-    (masked, freed)
+    (masked, saved)
 }
+
 /// Remove only byte-for-byte repeated repository context from working-agreement results.
 /// Keep every scoped rule and the newest full context available to the model.
 fn deduplicate_agreement_context(messages: &mut [Value]) -> (usize, usize) {
@@ -503,7 +528,6 @@ pub struct WorkerConfig {
     /// (`AGENT_WORKER_HISTORY_MAX_CHARS`); `None` means it declares none.
     pub history_max_chars: Option<usize>,
     /// The deployment's masking window (REQ-HTE-001). None: the default window.
-    #[allow(dead_code)] // read by the request masking of task 1.1, which stacks on this one
     pub masking: Option<agent_controller_core::MaskingProfile>,
     /// REQ-ACI-018: the process definition a coding run walks (`AGENT_WORKER_PROCESS`, JSON, put there by
     /// the controller from the profile's `process_ref`); `None` means the built-in default.
@@ -2484,6 +2508,15 @@ impl Worker {
         let (pinned_observations_reused, pinned_observation_chars_saved) =
             deduplicate_pinned_read_observations(&mut compacted_messages, &self.config.repository_id);
         let (agreement_contexts_deduplicated, agreement_chars_saved) = deduplicate_agreement_context(&mut compacted_messages);
+        // REQ-HTE-001: only the copy sent to the model is masked; the caller's history and its checkpoint keep every result whole.
+        let (observations_masked, observation_chars_saved) = if masks_old_observations(origin) {
+            mask_old_read_only_observations(&mut compacted_messages, self.config.masking.unwrap_or_default(), &self.config.repository_id, &self.config.agent_run_id, self.journal.enabled())
+        } else {
+            (0, 0)
+        };
+        if observations_masked > 0 {
+            self.emit(HarnessEvent::ToolHistoryTrimmed { results: observations_masked, chars: observation_chars_saved });
+        }
         let messages = compacted_messages.as_slice();
         let admission_body = model.request_body(messages, tools, tool_choice.clone(), None);
         let admission_measurements = OpenAiCompatibleAdapter::request_measurements(&admission_body)?;
@@ -2510,6 +2543,8 @@ impl Worker {
                 "agreement_chars_saved": agreement_chars_saved,
                 "pinned_observations_reused": pinned_observations_reused,
                 "pinned_observation_chars_saved": pinned_observation_chars_saved,
+                "observations_masked": observations_masked,
+                "observation_chars_saved": observation_chars_saved,
             }));
         }
         let started = std::time::Instant::now();
@@ -3883,16 +3918,6 @@ impl CodingStages<'_> {
             self.worker.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
             self.record_stage_round();
             self.checkpoint_before_model_request("before coding model request").await?;
-            let budget = self.worker.config.history_max_chars.unwrap_or(DEFAULT_TOOL_HISTORY_CHARS);
-            let (cut, freed) = if self.worker.journal.enabled() {
-                mask_completed_read_only_outputs(&mut self.messages, budget, &self.worker.config.agent_run_id)
-            } else {
-                (0, 0)
-            };
-            if cut > 0 {
-                self.worker.emit(HarnessEvent::ToolHistoryTrimmed { results: cut, chars: freed });
-                self.worker.journal.record("note", Some(self.worker.journal.current_round() + 1), json!({ "note": "tool_history_trimmed", "results": cut, "chars": freed }));
-            }
             let offered_tools = self.offered_tools();
             let turn = match self.worker.managed_model_turn("coding-edit", &self.messages, &offered_tools, None).await {
                 Ok(turn) => turn,
@@ -6720,38 +6745,92 @@ mod tests {
     }
 
     /// Old successful reads point to their exact journal source while recent turns, pins, errors, rules and writes stay intact.
+    fn masked_call(messages: &mut Vec<Value>, id: &str, tool: &str, arguments: Value, result: Value) {
+        messages.push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": id, "type": "function", "function": {"name": tool, "arguments": arguments.to_string()}}]}));
+        messages.push(json!({"role": "tool", "tool_call_id": id, "content": result.to_string()}));
+    }
+
+    fn pinned_result(path: &str) -> Value {
+        json!({"path": path, "source_sha": "a".repeat(40), "content": "line\n".repeat(400), "start_line": 1, "end_line": 400, "total_lines": 900, "truncated": true, "next_cursor": "401"})
+    }
+
+    /// REQ-HTE-001: what is replaced, and what is not, on the copy of the request.
     #[test]
-    fn old_read_only_outputs_are_masked_with_recoverable_pointers() {
+    fn old_read_only_results_become_pointers_and_the_rest_stays_whole() {
+        let profile = agent_controller_core::MaskingProfile { window_rounds: 2, min_chars: 500 };
         let mut messages = vec![json!({"role": "user", "content": "current task"})];
-        for n in 0..10 {
-            let id = format!("c{n}");
-            let name = if n == 1 { "workspace__write_file" } else { "workspace__read_file" };
-            messages.push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": id, "type": "function", "function": {"name": name, "arguments": "{}"}}]}));
-            let result = if n == 2 { json!({"error":"latest read failed"}).to_string() }
-                else if n == 3 { json!({"structuredContent":{"source_sha":"a".repeat(40),"content":"pinned"}}).to_string() }
-                else { json!({"content":"x".repeat(20_000)}).to_string() };
-            messages.push(json!({"role": "tool", "tool_call_id": id, "content": result}));
-        }
-        let rules = json!({"role":"assistant","tool_calls":[{"id":"rules","function":{"name":"mcp__get_working_agreement","arguments":"{}"}}]});
-        messages.push(rules);
-        messages.push(json!({"role":"tool","tool_call_id":"rules","content":json!({"context":"rules"}).to_string()}));
+        masked_call(&mut messages, "pinned", "mcp__get_file_content", json!({"repo_id": "repo-9", "path": "src/a.rs"}), pinned_result("src/a.rs"));
+        masked_call(&mut messages, "bare", "workspace__read_file", json!({"path": "b.txt"}), json!({"content": "x".repeat(2_000)}));
+        masked_call(&mut messages, "failed", "workspace__read_file", json!({"path": "c.txt"}), json!({"error": "no such file", "padding": "x".repeat(2_000)}));
+        masked_call(&mut messages, "write", "workspace__write_file", json!({"path": "d.txt"}), json!({"content": "x".repeat(2_000)}));
+        masked_call(&mut messages, "small", "workspace__read_file", json!({"path": "e.txt"}), json!({"content": "tiny"}));
+        masked_call(&mut messages, "recent-1", "workspace__read_file", json!({"path": "f.txt"}), json!({"content": "x".repeat(2_000)}));
+        masked_call(&mut messages, "recent-2", "mcp__get_file_content", json!({"path": "g.rs"}), pinned_result("g.rs"));
         let before = messages.clone();
 
-        let (masked, freed) = super::mask_completed_read_only_outputs(&mut messages, 1_000, "run-1");
+        let (masked, saved) = super::mask_old_read_only_observations(&mut messages, profile, "repo-1", "run-1", true);
 
-        assert!(masked > 0 && freed > 0);
-        assert_eq!(messages[0], before[0], "current task is preserved");
-        assert_eq!(messages[6], before[6], "latest error stays complete");
-        assert_eq!(messages[8], before[8], "pinned source stays complete");
-        assert_eq!(messages[4], before[4], "write result stays complete");
-        assert_eq!(messages[22], before[22], "working-agreement result stays complete");
-        let pointer: Value = serde_json::from_str(messages[2]["content"].as_str().unwrap()).unwrap();
-        assert_eq!(pointer["observation_masked"], true);
-        assert_eq!(pointer["tool_call_id"], "c0");
-        assert_eq!(pointer["original_source"]["run_id"], "run-1");
-        assert_eq!(pointer["original_source"]["journal_kind"], "tool_call");
-        assert_eq!(pointer["original_source"]["call_id"], "c0");
-        for n in 13..messages.len() { assert_eq!(messages[n], before[n], "the recent complete turns remain whole"); }
+        assert_eq!(masked, 2, "only the pinned read and the bare read are old, successful, read-only and long enough");
+        assert!(saved > 3_000);
+        for kept in [0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14] {
+            assert_eq!(messages[kept], before[kept], "message {kept} stays whole");
+        }
+        let pinned: Value = serde_json::from_str(messages[2]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(pinned["observation_masked"], true);
+        assert_eq!(pinned["source"], json!({"repository_id": "repo-9", "source_sha": "a".repeat(40), "path": "src/a.rs", "start_line": 1, "end_line": 400, "total_lines": 900, "truncated": true, "next_cursor": "401"}));
+        assert_eq!(pinned["arguments"], json!({"repo_id": "repo-9", "path": "src/a.rs"}), "the arguments an exact re-read needs");
+        let bare: Value = serde_json::from_str(messages[4]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(bare["original_source"], json!({"run_id": "run-1", "journal_kind": "tool_call", "call_id": "bare"}));
+    }
+
+    /// A result without the coordinates of an exact re-read, or one whose original is nowhere kept, is not replaced.
+    #[test]
+    fn a_result_that_could_not_be_recovered_is_not_masked() {
+        let profile = agent_controller_core::MaskingProfile { window_rounds: 1, min_chars: 500 };
+        let mut messages = vec![json!({"role": "user", "content": "task"})];
+        let mut without_lines = pinned_result("src/a.rs");
+        without_lines.as_object_mut().unwrap().remove("end_line");
+        masked_call(&mut messages, "no-lines", "mcp__get_file_content", json!({"path": "src/a.rs"}), without_lines);
+        masked_call(&mut messages, "bare", "workspace__read_file", json!({"path": "b.txt"}), json!({"content": "x".repeat(2_000)}));
+        masked_call(&mut messages, "latest", "workspace__read_file", json!({"path": "c.txt"}), json!({"content": "x".repeat(2_000)}));
+        let before = messages.clone();
+
+        let (masked, _) = super::mask_old_read_only_observations(&mut messages, profile, "repo-1", "run-1", false);
+
+        assert_eq!(masked, 0, "no line range: no exact re-read; no journal: no place the original stays");
+        assert_eq!(messages, before);
+    }
+
+    /// A result shorter than the threshold stays whole even when a pointer would be shorter still.
+    #[test]
+    fn a_result_shorter_than_the_threshold_stays_whole() {
+        let profile = agent_controller_core::MaskingProfile { window_rounds: 1, min_chars: 1_000 };
+        let read = |lines: usize| json!({"path": "src/a.rs", "source_sha": "a".repeat(40), "content": "line\n".repeat(lines), "start_line": 1, "end_line": lines, "total_lines": lines});
+        let mut messages = vec![json!({"role": "user", "content": "task"})];
+        masked_call(&mut messages, "long", "mcp__get_file_content", json!({"path": "src/a.rs"}), read(400));
+        masked_call(&mut messages, "short", "mcp__get_file_content", json!({"path": "src/a.rs"}), read(100));
+        masked_call(&mut messages, "latest", "mcp__get_file_content", json!({"path": "src/a.rs"}), read(400));
+        let before = messages.clone();
+
+        let (masked, _) = super::mask_old_read_only_observations(&mut messages, profile, "repo-1", "run-1", true);
+
+        assert_eq!(masked, 1);
+        assert_ne!(messages[2], before[2], "the long read is replaced");
+        assert_eq!(messages[4], before[4], "the short read is under the threshold of 1000 and a pointer would be shorter");
+    }
+
+    /// The window is the deployment's setting: the same history, a wider window, fewer pointers.
+    #[test]
+    fn the_window_decides_how_many_results_are_masked() {
+        let history = || {
+            let mut messages = vec![json!({"role": "user", "content": "task"})];
+            for n in 0..6 {
+                masked_call(&mut messages, &format!("c{n}"), "mcp__get_file_content", json!({"path": format!("f{n}.rs")}), pinned_result(&format!("f{n}.rs")));
+            }
+            messages
+        };
+        let count = |window_rounds| super::mask_old_read_only_observations(&mut history(), agent_controller_core::MaskingProfile { window_rounds, min_chars: 500 }, "repo-1", "run-1", true).0;
+        assert_eq!((count(1), count(2), count(4), count(6)), (5, 4, 2, 0));
     }
 
     /// Through the real tool loop: a model that keeps reading a big file never sends a request larger than the
