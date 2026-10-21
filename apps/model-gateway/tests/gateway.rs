@@ -1071,6 +1071,40 @@ async fn the_response_limit_reaches_the_provider_under_the_name_the_deployment_s
     );
 }
 
+/// An explicit prompt cache key is stable for one deployment's reusable prefix, and changes when its instructions change.
+#[tokio::test]
+async fn explicit_prompt_cache_settings_follow_the_deployment_and_stable_prefix() {
+    const PREFIX_A: &str = r#"{"model":"test-model","stream":true,"messages":[{"role":"system","content":"fixed policy"},{"role":"user","content":"first task"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]}"#;
+    const PREFIX_A_AGAIN: &str = r#"{"model":"test-model","stream":true,"messages":[{"role":"system","content":"fixed policy"},{"role":"user","content":"different task"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]}"#;
+    const PREFIX_B: &str = r#"{"model":"test-model","stream":true,"messages":[{"role":"system","content":"changed policy"},{"role":"user","content":"first task"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]}"#;
+
+    let stand = stand().await;
+    let provider = provider(false).await;
+    let org = org(&stand.pool).await;
+    let deployment = deployment_with(
+        &stand,
+        org,
+        &provider.url,
+        Key::Platform(PLATFORM_KEY),
+        serde_json::json!({ "gateway_mode": "enforce", "prompt_cache": { "mode": "explicit", "retention": "24h" } }),
+    ).await;
+    let run = run(&stand, &deployment).await;
+
+    for (key, body) in [("cache-a", PREFIX_A), ("cache-a-again", PREFIX_A_AGAIN), ("cache-b", PREFIX_B)] {
+        let response = call_with(&stand, deployment.id, &run.token, Some((key, "explore")), body).await;
+        assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+        read_to_end(response).await.unwrap();
+    }
+
+    let bodies = provider.bodies.lock().unwrap();
+    let requests = bodies.iter().map(|body| serde_json::from_slice::<serde_json::Value>(body).unwrap()).collect::<Vec<_>>();
+    let keys = requests.iter().map(|request| request["prompt_cache_key"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(keys[0], keys[1], "dynamic task text must not churn the reusable prefix identity");
+    assert_ne!(keys[0], keys[2], "a policy change must select a different cache identity");
+    assert!(keys.iter().all(|key| key.len() == 64), "cache identity is a SHA-256 hex digest");
+    assert!(requests.iter().all(|request| request["prompt_cache_retention"] == "24h"));
+}
+
 /// REQ-MGW-006: a deployment that sends no limit still reserves it, and a request that carries the limit as `max_completion_tokens` is
 /// estimated without it, as one that carries `max_tokens` is.
 #[tokio::test]

@@ -862,6 +862,9 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [breakerThreshold, setBreakerThreshold] = useState(breaker?.failure_threshold == null ? "" : String(breaker.failure_threshold));
   const [breakerCooldown, setBreakerCooldown] = useState(breaker?.cooldown_seconds == null ? "" : String(breaker.cooldown_seconds));
   const [gatewayMode, setGatewayMode] = useState(text(body, "gateway_mode") || "shadow");
+  const promptCache = body.prompt_cache as { mode?: string; retention?: string } | null | undefined;
+  const [promptCacheMode, setPromptCacheMode] = useState(promptCache?.mode || "unknown");
+  const [promptCacheRetention, setPromptCacheRetention] = useState(promptCache?.retention === "24h");
   // REQ-MGW-006: the name under which the gateway sends the response limit. A deployment saved before the setting existed sends max_tokens.
   const [outputCap, setOutputCap] = useState(text(body, "output_cap_parameter") || "max_tokens");
   const skills = body.skills as { max_chars?: number; form?: string; notes?: string | null; tools?: string[] | null; set?: string | null } | null | undefined;
@@ -966,6 +969,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           ...(requestTimeout.trim() === "" ? {} : { request_timeout_seconds: Number(requestTimeout) }),
           ...(breakerThreshold.trim() === "" ? {} : { provider_circuit_breaker: { failure_threshold: Number(breakerThreshold), cooldown_seconds: Number(breakerCooldown) } }),
           gateway_mode: gatewayMode,
+          prompt_cache: { mode: promptCacheMode, ...(promptCacheMode === "explicit" && promptCacheRetention ? { retention: "24h" } : {}) },
           output_cap_parameter: outputCap,
           enabled,
         };
@@ -990,6 +994,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const validProviderLimit = maxProviderAttempts.trim() === "" || (Number.isInteger(Number(maxProviderAttempts)) && Number(maxProviderAttempts) >= 1 && Number(maxProviderAttempts) <= 100);
   const validProfileLimits = Number.isInteger(Number(maxAttempts)) && Number(maxAttempts) >= 1 && validProviderLimit && Number.isInteger(Number(escalationDepth)) && Number(escalationDepth) >= 0 && Number(escalationDepth) <= 1 && Number.isInteger(Number(advisorConsultations)) && Number(advisorConsultations) >= 0;
   const validRequestTimeout = requestTimeout.trim() === "" || (Number.isInteger(Number(requestTimeout)) && Number(requestTimeout) >= 10 && Number(requestTimeout) <= 3600);
+  const validPromptCache = promptCacheMode !== "explicit" || gatewayMode === "enforce";
   const breakerEmpty = breakerThreshold.trim() === "" && breakerCooldown.trim() === "";
   const validMasking = maskWindow.trim() === "" === (maskMinChars.trim() === "");
   const validBreaker = breakerEmpty || (Number.isInteger(Number(breakerThreshold)) && breakerThreshold.trim() !== "" && Number(breakerThreshold) >= 1 && Number(breakerThreshold) <= 100
@@ -1002,7 +1007,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const budgetConflict = tokenBudgetEnabled && validTokenBudget && Number(maxOutputTokens) > Number(tokenLimit);
   const validSlug = isValidCatalogSlug(slug);
   const slugInvalid = !editing && slug.length > 0 && !validSlug;
-  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && !budgetConflict && validMaxOutput && validRequestTimeout && validBreaker && validMasking)) && (!needsConfirm || confirmExternal);
+  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && !budgetConflict && validMaxOutput && validRequestTimeout && validBreaker && validMasking && validPromptCache)) && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -1135,6 +1140,20 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                   <option value="enforce">{t("org_models.gateway_mode_enforce")}</option>
                 </select>
               </Field>
+              <Field label={t("org_models.prompt_cache_mode_label")} hint={t("org_models.prompt_cache_mode_hint")}>
+                <select aria-label={t("org_models.prompt_cache_mode_label")} className={SELECT_CLASS} value={promptCacheMode} onChange={(e) => setPromptCacheMode(e.target.value)}>
+                  <option value="unknown">{t("org_models.prompt_cache_unknown")}</option>
+                  <option value="automatic">{t("org_models.prompt_cache_automatic")}</option>
+                  <option value="explicit">{t("org_models.prompt_cache_explicit")}</option>
+                  <option value="unsupported">{t("org_models.prompt_cache_unsupported")}</option>
+                </select>
+              </Field>
+              {promptCacheMode === "explicit" && (
+                <>
+                  <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={promptCacheRetention} onChange={(e) => setPromptCacheRetention(e.target.checked)} />{t("org_models.prompt_cache_retention_24h")}</label>
+                  {!validPromptCache && <p className="text-xs text-destructive" role="alert">{t("org_models.prompt_cache_requires_gateway")}</p>}
+                </>
+              )}
               <Field label={t("org_models.output_cap_label")} hint={t("org_models.output_cap_hint")}>
                 <select aria-label={t("org_models.output_cap_label")} className={SELECT_CLASS} value={outputCap} onChange={(e) => setOutputCap(e.target.value)}>
                   <option value="max_tokens">{t("org_models.output_cap_max_tokens")}</option>
