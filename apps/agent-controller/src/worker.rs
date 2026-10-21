@@ -2537,10 +2537,13 @@ impl Worker {
             deduplicate_pinned_read_observations(&mut compacted_messages, &self.config.repository_id);
         let (agreement_contexts_deduplicated, agreement_chars_saved) = deduplicate_agreement_context(&mut compacted_messages);
         // REQ-HTE-001: only the copy sent to the model is masked; the caller's history and its checkpoint keep every result whole.
-        let (observations_masked, observation_chars_saved) = if masks_old_observations(origin) {
-            mask_old_read_only_observations(&mut compacted_messages, self.config.masking.unwrap_or_default(), &self.config.repository_id, &self.config.agent_run_id, self.journal.enabled())
-        } else {
-            (0, 0)
+        // A deployment without a `masking` profile masks nothing: a rewritten old result changes the request from that message on, and
+        // the provider's prefix cache is lost from there (`evidence/cache-3-2.md`). The profile is for an endpoint without such a cache.
+        let (observations_masked, observation_chars_saved) = match self.config.masking {
+            Some(profile) if masks_old_observations(origin) => {
+                mask_old_read_only_observations(&mut compacted_messages, profile, &self.config.repository_id, &self.config.agent_run_id, self.journal.enabled())
+            }
+            _ => (0, 0)
         };
         if observations_masked > 0 {
             self.emit(HarnessEvent::ToolHistoryTrimmed { results: observations_masked, chars: observation_chars_saved });
