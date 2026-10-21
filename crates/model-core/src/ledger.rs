@@ -17,6 +17,8 @@ pub struct DeploymentTokenUsageEvent {
     pub origin: String,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    /// Provider counters and price evidence, preserving unknown original fields.
+    pub provider_usage: Option<serde_json::Value>,
     pub is_unknown: bool,
     pub request_state: String,
     pub request_outcome: String,
@@ -35,6 +37,7 @@ pub struct NewDeploymentTokenUsageEvent {
     pub origin: String,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    pub provider_usage: Option<serde_json::Value>,
     pub request_outcome: String,
 }
 

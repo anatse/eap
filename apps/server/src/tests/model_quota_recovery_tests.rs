@@ -103,7 +103,7 @@ use super::model_quota_workers_tests::{quota_fixture, seed_deployment, seed_run}
         };
         let receipt = |key: &str, input, output, outcome: &str| model_core::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment, repo_id, agent_run_id: run_id, subject: "quota-late-agent".into(),
-            request_key: key.into(), origin: "explore".into(), input_tokens: input, output_tokens: output, request_outcome: outcome.into(),
+            request_key: key.into(), origin: "explore".into(), input_tokens: input, output_tokens: output, provider_usage: None, request_outcome: outcome.into(),
         };
         let failures = || async { sqlx::query_scalar::<_, i32>("SELECT consecutive_failures FROM model_deployment_breaker WHERE deployment_catalog_entity_id = $1").bind(deployment).fetch_one(&pool).await };
         runs.admit_deployment_usage_request(admit("late:1"), Some(1000), Some(3600)).await?.expect("admitted");

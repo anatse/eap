@@ -185,7 +185,7 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
             Ok(upstream) => stream_and_settle(state.ledger.clone(), upstream, accounting::Settlement::Shadow(call)),
             Err(error) => {
                 tracing::warn!(%error, %deployment_id, "the provider could not be reached");
-                accounting::Settlement::Shadow(call).settle(state.ledger.as_ref(), "transient_failure", None, None).await;
+                accounting::Settlement::Shadow(call).settle(state.ledger.as_ref(), "transient_failure", None, None, None).await;
                 refuse(StatusCode::BAD_GATEWAY, "provider_unreachable")
             }
         };
@@ -219,7 +219,7 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
             tracing::warn!(%error, %deployment_id, "the provider could not be reached");
             // A connection that cannot be made is a temporary failure of the provider: it counts for the breaker, and the reservation is settled.
             let (outcome, input, output) = accounting::settlement(0, accounting::Ending::Broken);
-            accounting::Settlement::Run(admitted).settle(state.ledger.as_ref(), outcome, input, output).await;
+            accounting::Settlement::Run(admitted).settle(state.ledger.as_ref(), outcome, input, output, None).await;
             return refuse(StatusCode::BAD_GATEWAY, "provider_unreachable");
         }
     };
@@ -263,13 +263,14 @@ fn stream_and_settle(ledger: Arc<dyn ModelLedger>, upstream: adapter_contracts::
         if let accounting::Ending::Finished(_) = ending {
             ending = accounting::Ending::Finished(scanner.usage());
         }
+        let provider_usage = scanner.provider_usage();
         let (outcome, input, output) = accounting::settlement(status, ending);
         if settlement.lets_the_client_go_first() {
             drop(sender);
-            settlement.settle(ledger.as_ref(), outcome, input, output).await;
+            settlement.settle(ledger.as_ref(), outcome, input, output, provider_usage).await;
         } else {
             // The client's stream ends only after this write, so a client that has read the whole answer finds it settled.
-            settlement.settle(ledger.as_ref(), outcome, input, output).await;
+            settlement.settle(ledger.as_ref(), outcome, input, output, provider_usage).await;
             drop(sender);
         }
     });
@@ -405,7 +406,7 @@ async fn diagnostic_chat_completions(
         Ok(upstream) => stream_and_settle(state.ledger.clone(), upstream, settlement),
         Err(error) => {
             tracing::warn!(%error, %deployment_id, "the provider could not be reached");
-            settlement.settle(state.ledger.as_ref(), "transient_failure", None, None).await;
+            settlement.settle(state.ledger.as_ref(), "transient_failure", None, None, None).await;
             refuse(StatusCode::BAD_GATEWAY, "provider_unreachable")
         }
     }

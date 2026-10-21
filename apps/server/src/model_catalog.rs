@@ -381,12 +381,19 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
         .filter_map(|e| e.server_recorded_at.and_then(|at| chrono::Duration::try_seconds(window_seconds).and_then(|window| at.checked_add_signed(window))));
     let next_expiry = snapshot.events.iter().filter(|event| event.request_state != "reserved").filter_map(expiry).chain(diagnostic_expiries).min();
     let retry_at = deployment_budget_retry_at(&snapshot, &usage, token_limit, window_seconds, 1);
+    let usage_receipts: Vec<_> = snapshot.events.iter().rev().take(50).map(|event| serde_json::json!({
+        "id": event.id, "agent_run_id": event.agent_run_id, "request_key": event.request_key,
+        "origin": event.origin, "request_state": event.request_state,
+        "server_recorded_at": event.server_recorded_at, "input_tokens": event.input_tokens,
+        "output_tokens": event.output_tokens, "provider_usage": event.provider_usage,
+    })).collect();
     Ok(Json(serde_json::json!({
         "status":status, "deployment_catalog_entity_id":id, "token_limit":token_limit,
         "token_window_seconds":window_seconds, "used_tokens":used.min(i64::MAX as u128) as i64,
         "remaining_tokens":remaining, "reserved_tokens":reserved, "unknown_events":unknown,
         "next_expiry_at":next_expiry, "retry_at":retry_at,
         "history_started_at":snapshot.history_started_at, "history_complete":false,
+        "usage_receipts":usage_receipts,
         "approximate_mode":true,
         "approximation_warning":"Оценка input токенов приблизительная, поддержка output cap провайдером не подтверждена; размер перерасхода не гарантируется.",
         "max_output_tokens":conflict.map(|(max_output, _)| max_output),

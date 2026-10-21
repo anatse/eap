@@ -557,6 +557,24 @@ function DeploymentBudgetStatus({ state }: { state: BudgetState | undefined }) {
       {budget.status === "incompatible" && <div role="alert" className="text-destructive">{t("org_models.budget_incompatible_reason", { max_output: budget.max_output_tokens ?? 0, limit: budget.token_limit ?? 0 })}</div>}
       {budget.status !== "disabled" && <div>{t("org_models.budget_retry", { time: formatTime(budget.retry_at) })} · {t("org_models.budget_next_expiry", { time: formatTime(budget.next_expiry_at) })}</div>}
       {!budget.history_complete && <div>{t("org_models.budget_history", { time: formatTime(budget.history_started_at) })}</div>}
+      {(budget.usage_receipts?.length ?? 0) > 0 && <div className="mt-1 border-t pt-1" data-testid="provider-usage-receipts">
+        <div className="font-medium">{t("org_models.usage_receipts")}</div>
+        <div className="flex flex-col gap-1">
+          {budget.usage_receipts?.slice(-5).reverse().map(receipt => {
+            const normalized = receipt.provider_usage?.normalized;
+            const cost = receipt.provider_usage?.cost;
+            const known = (value: number | null | undefined) => value ?? t("org_models.usage_receipt_unknown");
+            const costText = cost?.amount_micros != null && cost.currency && cost.price_source && cost.price_version
+              ? t("org_models.usage_receipt_cost", { amount: (cost.amount_micros / 1_000_000).toFixed(6), currency: cost.currency, source: cost.price_source, version: cost.price_version })
+              : t("org_models.usage_receipt_cost", { amount: t("org_models.usage_receipt_unknown"), currency: "", source: t("org_models.usage_receipt_unknown"), version: t("org_models.usage_receipt_unknown") });
+            return <div key={receipt.id} className="text-muted-foreground" data-testid="provider-usage-receipt">
+              <span>{receipt.origin} · {receipt.request_state} · {receipt.request_key}</span>
+              <span className="block">{t("org_models.usage_receipt_cache", { read: known(normalized?.cache_read_input_tokens), uncached: known(normalized?.uncached_input_tokens), write: known(normalized?.cache_write_input_tokens), output: known(normalized?.output_tokens) })}</span>
+              <span className="block">{costText}</span>
+            </div>;
+          })}
+        </div>
+      </div>}
       {budget.approximate_mode && <div className="text-amber-700 dark:text-amber-400">{t("org_models.budget_approximate")}</div>}
       {checkedAt && <div className="text-muted-foreground">{t("org_models.budget_checked_at", { time: checkedAt })}</div>}
     </div>

@@ -876,6 +876,21 @@ fn accumulate_usage(total: &mut Option<Usage>, reported: Option<&Usage>) {
     sum.total_tokens = sum.total_tokens.and_then(|value| value.checked_add(input.checked_add(output)?));
 }
 
+/// Keep provider counters beside normalized totals. On this OpenAI-compatible response shape, prompt_tokens already
+/// includes the cached portion; cache reads are descriptive and must not be added to input again.
+fn provider_usage_receipt(usage: Option<&Usage>) -> Value {
+    let Some(usage) = usage else { return Value::Null };
+    let original = serde_json::to_value(usage).unwrap_or(Value::Null);
+    let cache_read = usage.extra.get("prompt_tokens_details")
+        .and_then(|details| details.get("cached_tokens")).and_then(Value::as_u64);
+    json!({"original": original, "normalized": {
+        "input_tokens": usage.prompt_tokens,
+        "uncached_input_tokens": usage.prompt_tokens.zip(cache_read).and_then(|(input, cached)| input.checked_sub(cached)),
+        "cache_read_input_tokens": cache_read, "cache_write_input_tokens": null,
+        "output_tokens": usage.completion_tokens, "total_tokens": usage.total_tokens
+    }, "cost": {"amount_micros": null, "currency": null, "price_source": null, "price_version": null}})
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct ToolCall {
     id: String,
@@ -2468,6 +2483,7 @@ impl Worker {
             "request_key": request_key,
             "origin": origin,
             "request_outcome": request_outcome,
+            "provider_usage": provider_usage_receipt(usage),
         });
         if let Some(deployment_id) = deployment_catalog_entity_id {
             arguments.as_object_mut().context("usage report arguments are not an object")?
@@ -6473,6 +6489,24 @@ mod tests {
         let usage = turn.usage.as_ref().unwrap();
         assert_eq!((usage.prompt_tokens, usage.completion_tokens, usage.total_tokens), (Some(2050), Some(12), Some(2062)), "the counters are read as before");
         assert_eq!(super::known_usage(turn.usage.as_ref()), Some((2050, 12)), "what is reported to the platform is still the two counters");
+    }
+
+    #[tokio::test]
+    async fn model_receipt_carries_provider_cache_usage_to_the_existing_ledger_boundary() {
+        let usage = json!({"prompt_tokens": 2050, "prompt_tokens_details": {"cached_tokens": 2049}, "completion_tokens": 12, "total_tokens": 2062});
+        let frame = json!({"choices": [], "usage": usage});
+        let body = format!("data: {}\n\ndata: {frame}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": {"content": "ok"}}]}));
+        let model_url = mock_model_answer("200 OK", "", body).await;
+        let (platform_url, calls) = mock_platform_answering(json!({})).await;
+        let mut worker = worker_talking_to(PathBuf::from("unused-provider-usage-test"), &model_url);
+        worker.config.platform_url = platform_url;
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        worker.managed_model_turn("coding", &[json!({"role": "user", "content": "q"})], &[], None).await.unwrap();
+        let recorded = test_lock(&calls);
+        let receipt = recorded.iter().find(|call| call["name"] == "record_agent_run_usage").expect("the actual provider response is reported");
+        assert_eq!(receipt["arguments"]["provider_usage"]["original"]["prompt_tokens_details"]["cached_tokens"], 2049, "{receipt}");
+        assert_eq!(receipt["arguments"]["provider_usage"]["normalized"]["cache_read_input_tokens"], 2049, "{receipt}");
+        assert_eq!(receipt["arguments"]["provider_usage"]["normalized"]["input_tokens"], 2050, "cached tokens are already included in input");
     }
 
     /// A daily limit says when it resets in `X-RateLimit-Reset`, not in `Retry-After`: the attempt reports the wait

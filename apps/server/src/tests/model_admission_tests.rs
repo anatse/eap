@@ -421,6 +421,7 @@ use super::*;
         state.model_ledger.record_deployment_usage(model_core::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment.id, repo_id: repo, agent_run_id: run_id, subject: subject.into(),
             request_key: "retry-known".into(), origin: "propose".into(), input_tokens: Some(300), output_tokens: Some(200),
+            provider_usage: None,
             request_outcome: "success".into(),
         }).await.unwrap();
         let window = state.model_ledger.deployment_usage_window(deployment.id, 3600).await.unwrap();
@@ -646,6 +647,7 @@ use super::*;
             deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: subject.into(),
             request_key: key.into(), origin: "propose".into(), input_tokens, output_tokens,
             request_outcome: if output_tokens.is_some() { "success" } else { "unknown" }.into(),
+            provider_usage: Some(serde_json::json!({"original":{"prompt_tokens_details":{"cached_tokens":11}},"normalized":{"input_tokens":12,"uncached_input_tokens":1,"cache_read_input_tokens":11,"cache_write_input_tokens":null,"output_tokens":output_tokens},"cost":{"amount_micros":null,"currency":null,"price_source":null,"price_version":null}})),
         };
         for (run_id, repo_id, key, subject, estimate) in [
             (run_one, repo_one, "budget-1", "budget-agent-one", 12),
@@ -680,6 +682,10 @@ use super::*;
         assert!(budget["retry_at"].is_string());
         assert!(budget["history_started_at"].is_string());
         assert_eq!(budget["history_complete"], false, "the ledger does not claim to reconstruct pre-ledger totals");
+        let receipt = budget["usage_receipts"].as_array().unwrap().iter().find(|event| event["request_key"] == "budget-1").unwrap();
+        assert_eq!(receipt["provider_usage"]["original"]["prompt_tokens_details"]["cached_tokens"], 11);
+        assert_eq!(receipt["provider_usage"]["normalized"]["uncached_input_tokens"], 1);
+        assert_eq!(receipt["provider_usage"]["cost"]["currency"], serde_json::Value::Null, "unknown money remains unknown in the REST view");
 
         state.model_ledger.admit_deployment_usage_request(model_core::NewDeploymentTokenUsageAdmission {
             deployment_catalog_entity_id: deployment.id, repo_id: repo_one, agent_run_id: run_one, subject: "budget-agent-one".into(),
@@ -912,6 +918,7 @@ use super::*;
             deployment_catalog_entity_id: advisor_uuid, repo_id: repo, agent_run_id: run_uuid, subject: "adv-run-agent".into(),
             request_key, origin: "advisor-plan".into(), input_tokens: None, output_tokens: None,
             request_outcome: "transient_failure".into(),
+            provider_usage: None,
         }).await.unwrap();
         assert!(!created, "the receipt finalizes the reservation admitted above, it does not add a row");
         assert_eq!(advisor_receipt.request_outcome, "transient_failure");
@@ -1254,7 +1261,7 @@ use super::*;
         }, None, None).await?.expect("the earlier request was admitted");
         state.model_ledger.record_deployment_usage(model_core::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: "fit-agent".into(),
-            request_key: "busy".into(), origin: "coding".into(), input_tokens: Some(500), output_tokens: Some(200), request_outcome: "success".into(),
+            request_key: "busy".into(), origin: "coding".into(), input_tokens: Some(500), output_tokens: Some(200), provider_usage: None, request_outcome: "success".into(),
         }).await?;
         let (status, busy) = post_json_as(&app, Some(&owner), &admit, serde_json::json!({"request_key":"busy-window", "origin":"coding", "estimated_input_tokens":300})).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{busy}");
