@@ -1077,6 +1077,8 @@ async fn explicit_prompt_cache_settings_follow_the_deployment_and_stable_prefix(
     const PREFIX_A: &str = r#"{"model":"test-model","stream":true,"messages":[{"role":"system","content":"fixed policy"},{"role":"user","content":"first task"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]}"#;
     const PREFIX_A_AGAIN: &str = r#"{"model":"test-model","stream":true,"messages":[{"role":"system","content":"fixed policy"},{"role":"user","content":"different task"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]}"#;
     const PREFIX_B: &str = r#"{"model":"test-model","stream":true,"messages":[{"role":"system","content":"changed policy"},{"role":"user","content":"first task"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]}"#;
+    const PREFIX_A_READ_FILE: &str = r#"{"model":"test-model","stream":true,"messages":[{"role":"system","content":"fixed policy"},{"role":"user","content":"different task"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],"tool_choice":{"type":"function","function":{"name":"read_file"}}}"#;
+    const PREFIX_A_NO_TOOL: &str = r#"{"model":"test-model","stream":true,"messages":[{"role":"system","content":"fixed policy"},{"role":"user","content":"another task"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],"tool_choice":"none"}"#;
 
     let stand = stand().await;
     let provider = provider(false).await;
@@ -1090,7 +1092,13 @@ async fn explicit_prompt_cache_settings_follow_the_deployment_and_stable_prefix(
     ).await;
     let run = run(&stand, &deployment).await;
 
-    for (key, body) in [("cache-a", PREFIX_A), ("cache-a-again", PREFIX_A_AGAIN), ("cache-b", PREFIX_B)] {
+    for (key, body) in [
+        ("cache-a", PREFIX_A),
+        ("cache-a-again", PREFIX_A_AGAIN),
+        ("cache-b", PREFIX_B),
+        ("cache-read-file", PREFIX_A_READ_FILE),
+        ("cache-no-tool", PREFIX_A_NO_TOOL),
+    ] {
         let response = call_with(&stand, deployment.id, &run.token, Some((key, "explore")), body).await;
         assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
         read_to_end(response).await.unwrap();
@@ -1101,6 +1109,9 @@ async fn explicit_prompt_cache_settings_follow_the_deployment_and_stable_prefix(
     let keys = requests.iter().map(|request| request["prompt_cache_key"].as_str().unwrap()).collect::<Vec<_>>();
     assert_eq!(keys[0], keys[1], "dynamic task text must not churn the reusable prefix identity");
     assert_ne!(keys[0], keys[2], "a policy change must select a different cache identity");
+    assert_ne!(keys[0], keys[3], "selecting a tool must select a different cache identity");
+    assert_ne!(keys[0], keys[4], "disabling tools must select a different cache identity");
+    assert_ne!(keys[3], keys[4], "different tool choices must select different cache identities");
     assert!(keys.iter().all(|key| key.len() == 64), "cache identity is a SHA-256 hex digest");
     assert!(requests.iter().all(|request| request["prompt_cache_retention"] == "24h"));
 }

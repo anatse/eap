@@ -247,6 +247,7 @@ fn apply_prompt_cache(deployment: &CatalogEntity, body: Bytes) -> Bytes {
         "compatibility_profile": deployment.body["compatibility_profile"],
         "prefix": prefix,
         "tools": json.get("tools"),
+        "tool_choice": json.get("tool_choice"),
     });
     let key = Sha256::digest(cache_identity.to_string().as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     json["prompt_cache_key"] = serde_json::Value::String(key);
