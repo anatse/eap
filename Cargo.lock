@@ -5134,6 +5134,7 @@ dependencies = [
  "reqwest 0.13.4",
  "secrets",
  "serde_json",
+ "sha2 0.11.0",
  "sqlx",
  "test-support",
  "tokio",

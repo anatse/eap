@@ -33,6 +33,7 @@ use futures_util::StreamExt;
 use metadata::{CatalogEntity, CatalogKind, ModelCatalogRepository};
 use model_core::{AdmissionOutcome, ModelLedger};
 use secrets::SecretStore;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -173,7 +174,7 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
     // not reserve for it and does not write its ledger (a second admission of the worker's request key would be refused as a repeat); it passes the
     // call on and watches the stream.
     if gateway_mode == "shadow" {
-        let body = output_cap::OutputCapParameter::from_body(&deployment.body).apply(body);
+        let body = apply_prompt_cache(&deployment, output_cap::OutputCapParameter::from_body(&deployment.body).apply(body));
         let call = accounting::ShadowCall {
             pool: state.pool.clone(),
             deployment_id,
@@ -210,7 +211,7 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
     }
 
     // REQ-MGW-006: what is admitted goes out with the response limit under the name the deployment's provider takes.
-    let body = output_cap::OutputCapParameter::from_body(&deployment.body).apply(body);
+    let body = apply_prompt_cache(&deployment, output_cap::OutputCapParameter::from_body(&deployment.body).apply(body));
     let admitted = accounting::AdmittedRequest { deployment_id, repo_id: calling.repo_id, run_id, subject: grant.subject.clone(), request_key, origin };
     let upstream = match adapter.stream_raw(body, CancellationToken::new()).await {
         Ok(upstream) => upstream,
@@ -224,6 +225,35 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
         }
     };
     stream_and_settle(state.ledger.clone(), upstream, accounting::Settlement::Run(admitted))
+}
+
+/// Configure the supported explicit cache request fields only after the deployment declares that this exact gateway path supports them.
+fn apply_prompt_cache(deployment: &CatalogEntity, body: Bytes) -> Bytes {
+    let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&body) else { return body };
+    if deployment.body["prompt_cache"]["mode"] != "explicit" {
+        return body;
+    }
+    let Some(messages) = json["messages"].as_array() else { return body };
+    let prefix = messages.iter().take_while(|message| matches!(message["role"].as_str(), Some("system" | "developer"))).collect::<Vec<_>>();
+    if prefix.is_empty() {
+        return body;
+    }
+
+    // Dynamic user/tool history follows the stable policy prefix. Hash the prefix, tool permissions, model and deployment identity so
+    // any policy/schema/endpoint change selects a different provider cache bucket without exposing prompt text in the cache key.
+    let cache_identity = serde_json::json!({
+        "deployment_id": deployment.id,
+        "model_id": deployment.body["model_id"],
+        "compatibility_profile": deployment.body["compatibility_profile"],
+        "prefix": prefix,
+        "tools": json.get("tools"),
+    });
+    let key = Sha256::digest(cache_identity.to_string().as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    json["prompt_cache_key"] = serde_json::Value::String(key);
+    if deployment.body["prompt_cache"]["retention"] == "24h" {
+        json["prompt_cache_retention"] = serde_json::Value::String("24h".to_owned());
+    }
+    serde_json::to_vec(&json).map(Bytes::from).unwrap_or(body)
 }
 
 /// Passes the provider's answer on and settles the call in the ledger when the provider is done.

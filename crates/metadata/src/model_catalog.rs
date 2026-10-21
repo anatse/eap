@@ -181,7 +181,21 @@ struct DeploymentBody {
     /// `max_completion_tokens`, or `none` (the limit is reserved but not sent).
     #[serde(default)]
     output_cap_parameter: Option<String>,
+    /// Prompt cache behavior confirmed for this deployment's exact provider/proxy/adapter path.
+    #[serde(default)]
+    prompt_cache: Option<PromptCacheBody>,
 }
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PromptCacheBody {
+    mode: String,
+    #[serde(default)]
+    retention: Option<String>,
+}
+
+const PROMPT_CACHE_MODES: [&str; 4] = ["automatic", "explicit", "unsupported", "unknown"];
 
 const OUTPUT_CAP_PARAMETER_MESSAGE: &str = "output_cap_parameter must be one of max_tokens, max_completion_tokens or none";
 
@@ -640,6 +654,20 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             if body.get("output_cap_parameter").is_some_and(|name| !matches!(name.as_str(), Some("max_tokens" | "max_completion_tokens" | "none"))) {
                 return Err(invalid(OUTPUT_CAP_PARAMETER_MESSAGE));
             }
+            if let Some(cache) = body.get("prompt_cache") {
+                let mode = cache.get("mode").and_then(Value::as_str).filter(|mode| PROMPT_CACHE_MODES.contains(mode));
+                let Some(mode) = mode else { return Err(invalid("prompt_cache.mode must be automatic, explicit, unsupported or unknown")) };
+                let retention = cache.get("retention").filter(|value| !value.is_null());
+                if retention.is_some_and(|value| value.as_str() != Some("24h")) {
+                    return Err(invalid("prompt_cache.retention must be 24h"));
+                }
+                if retention.is_some() && mode != "explicit" {
+                    return Err(invalid("prompt_cache.retention is only available in explicit mode"));
+                }
+                if mode == "explicit" && body.get("gateway_mode").and_then(Value::as_str) != Some("enforce") {
+                    return Err(invalid("explicit prompt_cache requires gateway_mode=enforce"));
+                }
+            }
             let body: DeploymentBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid deployment: {e}")))?;
             non_empty("model_id", &body.model_id)?;
             match (body.token_limit, body.token_window_seconds) {
@@ -674,6 +702,20 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.output_cap_parameter.as_deref().is_some_and(|name| !matches!(name, "max_tokens" | "max_completion_tokens" | "none")) {
                 return Err(invalid(OUTPUT_CAP_PARAMETER_MESSAGE));
+            }
+            if let Some(cache) = &body.prompt_cache {
+                if !PROMPT_CACHE_MODES.contains(&cache.mode.as_str()) {
+                    return Err(invalid("prompt_cache.mode must be automatic, explicit, unsupported or unknown"));
+                }
+                if cache.retention.as_deref().is_some_and(|retention| retention != "24h") {
+                    return Err(invalid("prompt_cache.retention must be 24h"));
+                }
+                if cache.retention.is_some() && cache.mode != "explicit" {
+                    return Err(invalid("prompt_cache.retention is only available in explicit mode"));
+                }
+                if cache.mode == "explicit" && body.gateway_mode.as_deref() != Some("enforce") {
+                    return Err(invalid("explicit prompt_cache requires gateway_mode=enforce"));
+                }
             }
             if let Some(breaker) = &body.provider_circuit_breaker {
                 if !CIRCUIT_BREAKER_THRESHOLD_RANGE.contains(&breaker.failure_threshold) {
@@ -1019,6 +1061,9 @@ fn hash_subject(deployment: &Value, provider: &Value, secret_ref: Value) -> Stri
     });
     if let Some(limit) = deployment.get("max_output_tokens").filter(|limit| !limit.is_null()) {
         subject["max_output_tokens"] = limit.clone();
+    }
+    if let Some(cache) = deployment.get("prompt_cache").filter(|cache| cache["mode"] != "unknown") {
+        subject["prompt_cache"] = cache.clone();
     }
     let digest = sha2::Sha256::digest(subject.to_string().as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -1479,6 +1524,46 @@ mod tests {
             let error = validate_body(CatalogKind::Deployment, &invalid).unwrap_err().to_string();
             assert!(error.contains("output_cap_parameter") && error.contains("max_tokens") && error.contains("max_completion_tokens") && error.contains("none"), "{value}: {error}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deployment_prompt_cache_modes_are_bounded_and_explicit_retention_requires_gateway_enforcement() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        repo.create(org, CatalogKind::Provider, "ollama", &provider("http://ollama:11434/v1"), "alice").await?;
+
+        let base = deployment("ollama", "qwen");
+        assert!(validate_body(CatalogKind::Deployment, &base).is_ok(), "legacy deployment defaults to unknown without a cache claim");
+        for mode in PROMPT_CACHE_MODES {
+            let mut configured = base.clone();
+            configured["prompt_cache"] = json!({ "mode": mode });
+            if mode == "explicit" {
+                configured["gateway_mode"] = json!("enforce");
+                configured["prompt_cache"]["retention"] = json!("24h");
+            }
+            let created = repo.create(org, CatalogKind::Deployment, &format!("cache-{mode}"), &configured, "alice").await?;
+            assert_eq!(created.body["prompt_cache"]["mode"], json!(mode));
+        }
+
+        let mut explicit_shadow = base.clone();
+        explicit_shadow["prompt_cache"] = json!({ "mode": "explicit" });
+        assert!(validate_body(CatalogKind::Deployment, &explicit_shadow).unwrap_err().to_string().contains("gateway_mode=enforce"));
+        for invalid in [json!("best-effort"), json!(null), json!(24), json!(["automatic"])] {
+            let mut configured = base.clone();
+            configured["prompt_cache"] = json!({ "mode": invalid });
+            assert!(validate_body(CatalogKind::Deployment, &configured).unwrap_err().to_string().contains("prompt_cache.mode"));
+        }
+        let mut bad_retention = base.clone();
+        bad_retention["gateway_mode"] = json!("enforce");
+        bad_retention["prompt_cache"] = json!({ "mode": "explicit", "retention": "12h" });
+        assert!(validate_body(CatalogKind::Deployment, &bad_retention).unwrap_err().to_string().contains("retention must be 24h"));
+        let mut auto_retention = base;
+        auto_retention["prompt_cache"] = json!({ "mode": "automatic", "retention": "24h" });
+        assert!(validate_body(CatalogKind::Deployment, &auto_retention).unwrap_err().to_string().contains("only available in explicit mode"));
         Ok(())
     }
 
@@ -1950,6 +2035,9 @@ mod role_tests {
         assert_ne!(without, limited);
         assert_ne!(limited, verification_hash(&deployment(json!({"max_output_tokens": 301})), &provider));
         assert_eq!(limited, verification_hash(&deployment(json!({"max_output_tokens": 300, "token_limit": 5000, "token_window_seconds": 60})), &provider), "the budget does not change what the model is asked");
+        assert_eq!(without, verification_hash(&deployment(json!({"prompt_cache": {"mode": "unknown"}})), &provider), "unknown cache capability is the legacy default");
+        assert_ne!(without, verification_hash(&deployment(json!({"prompt_cache": {"mode": "automatic"}})), &provider), "a declared cache mode is part of the verified deployment configuration");
+        assert_ne!(without, verification_hash(&deployment(json!({"prompt_cache": {"mode": "explicit"}})), &provider), "explicit cache behavior needs a distinct verification identity");
     }
 
     /// The hash takes the secret by store and name: a new version of the same secret (a rotation, the recovery of a lost key) keeps the
