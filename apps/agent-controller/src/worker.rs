@@ -1801,6 +1801,13 @@ const NEEDS_CLARIFICATION: &str = "needs_clarification";
 /// The terminal report the worker owes the platform for `error`, if it is the attempt's own failure.
 fn terminal_failure_report(error: &anyhow::Error, run_id: &str, previous: Option<&PreviousFailure>) -> Option<(&'static str, String, &'static str)> {
     let failure = error.downcast_ref::<AttemptFailure>()?;
+    if failure.class == "stuck" {
+        let reason = failure.data.get("reason").and_then(Value::as_str)
+            .unwrap_or("the worker exhausted a pinned profile budget or repeated work without progress");
+        let next_action = failure.data.get("next_action").and_then(Value::as_str)
+            .unwrap_or("revise the task or its pinned limits before starting another run");
+        return Some(("failed", truncate(&format!("{reason}; {next_action}. Run {run_id}.")), "no_progress"));
+    }
     if returns_to_design(failure.class) {
         return Some(("failed", truncate(&decomposition_request(failure, run_id, previous)), NEEDS_DECOMPOSITION));
     }
@@ -1847,6 +1854,9 @@ struct EditSignals {
     rounds_exhausted: bool,
     tool_calls_exhausted: bool,
     tool_calls_used: usize,
+    rounds_used: usize,
+    rounds_limit: usize,
+    tool_calls_limit: usize,
 }
 
 const MAX_FAILURE_EVIDENCE: usize = 4000;
@@ -1871,10 +1881,24 @@ fn classify_failed_check(edited: bool, signals: &EditSignals, exit_code: i32, ou
             return ("invalid_call", json!({ "refused_calls": signals.refused_edit_calls, "last_refusal": signals.last_refusal }));
         }
         if signals.rounds_exhausted {
-            return ("stuck", json!({ "rounds": MAX_MODEL_ROUNDS }));
+            return ("stuck", json!({
+                "reason": "the pinned profile model-round budget is exhausted",
+                "budget": "rounds",
+                "spent": signals.rounds_used,
+                "limit": signals.rounds_limit,
+                "remaining": signals.rounds_limit.saturating_sub(signals.rounds_used),
+                "next_action": "revise the task or its pinned limits; this retry chain will not repeat the exhausted budget"
+            }));
         }
         if signals.tool_calls_exhausted {
-            return ("stuck", json!({ "tool_calls": signals.tool_calls_used }));
+            return ("stuck", json!({
+                "reason": "the pinned profile tool-call budget is exhausted",
+                "budget": "tool_calls",
+                "spent": signals.tool_calls_used,
+                "limit": signals.tool_calls_limit,
+                "remaining": signals.tool_calls_limit.saturating_sub(signals.tool_calls_used),
+                "next_action": "revise the task or its pinned limits; this retry chain will not repeat the exhausted budget"
+            }));
         }
         return ("no_edit", json!({}));
     }
@@ -3523,6 +3547,10 @@ impl CodingStages<'_> {
         self.worker.advisor_consultations_used = state["advisor_consultations_used"].as_u64().unwrap_or(0) as u32;
         self.stage_rounds_used = serde_json::from_value(state["stage_rounds_used"].clone()).unwrap_or_default();
         self.tool_calls_used = state["tool_calls_used"].as_u64().unwrap_or(0) as usize;
+        self.signals.rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, count| sum.saturating_add(*count));
+        self.signals.rounds_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        self.signals.tool_calls_used = self.tool_calls_used;
+        self.signals.tool_calls_limit = self.worker.config.max_tool_calls;
         self.no_progress = serde_json::from_value(state["no_progress"].clone()).unwrap_or_default();
         self.open_errors = state["open_errors"].as_array().cloned().unwrap_or_default();
         self.pending_action = state["pending_actions"].as_array().and_then(|actions| actions.first()).cloned();
@@ -3593,6 +3621,8 @@ impl CodingStages<'_> {
         let stage = self.current_stage.as_deref().unwrap_or("unknown").to_owned();
         let rounds = self.stage_rounds_used.entry(stage).or_default();
         *rounds = rounds.saturating_add(1);
+        self.signals.rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, count| sum.saturating_add(*count));
+        self.signals.rounds_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
     }
 
     async fn checkpoint_before_model_request(&mut self, reason: &str) -> Result<()> {
@@ -3612,6 +3642,7 @@ impl CodingStages<'_> {
                 self.stage_rounds_used.remove(stage);
             }
         }
+        self.signals.rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, count| sum.saturating_add(*count));
     }
 
     async fn reconcile_failed_model_round(&mut self, error: &anyhow::Error) -> Result<()> {
@@ -3911,13 +3942,21 @@ impl CodingStages<'_> {
         let stage_key = self.current_stage.clone().unwrap_or_else(|| "unknown".into());
         let rounds_used = self.stage_rounds_used.get(&stage_key).copied().unwrap_or(0).min(MAX_MODEL_ROUNDS);
         let round_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        self.signals.rounds_limit = round_limit;
+        self.signals.tool_calls_limit = self.worker.config.max_tool_calls;
         let chain_rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, rounds| sum.saturating_add(*rounds));
+        self.signals.rounds_used = chain_rounds_used;
         let remaining_rounds = round_limit.saturating_sub(chain_rounds_used);
         for round in rounds_used..rounds_used.saturating_add(remaining_rounds) {
             if self.tool_calls_used >= self.worker.config.max_tool_calls {
                 self.signals.tool_calls_exhausted = true;
                 self.signals.tool_calls_used = self.tool_calls_used;
-                bail!("coding worker reached the pinned profile tool-call limit ({})", self.worker.config.max_tool_calls);
+                return Err(AttemptFailure::new("stuck", format!("coding worker reached the pinned profile tool-call limit ({})", self.worker.config.max_tool_calls), json!({
+                    "reason": "the pinned profile tool-call budget is exhausted", "budget": "tool_calls",
+                    "spent": self.tool_calls_used, "limit": self.worker.config.max_tool_calls, "remaining": 0,
+                    "rounds_spent": self.signals.rounds_used, "rounds_limit": self.signals.rounds_limit,
+                    "next_action": "revise the task or its pinned limits; this retry chain will not repeat the exhausted budget"
+                })).into());
             }
             self.worker.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
             self.record_stage_round();
@@ -3965,9 +4004,15 @@ impl CodingStages<'_> {
                 if self.tool_calls_used >= self.worker.config.max_tool_calls {
                     self.signals.tool_calls_exhausted = true;
                     self.signals.tool_calls_used = self.tool_calls_used;
-                    bail!("coding worker reached the pinned profile tool-call limit ({})", self.worker.config.max_tool_calls);
+                    return Err(AttemptFailure::new("stuck", format!("coding worker reached the pinned profile tool-call limit ({})", self.worker.config.max_tool_calls), json!({
+                        "reason": "the pinned profile tool-call budget is exhausted", "budget": "tool_calls",
+                        "spent": self.tool_calls_used, "limit": self.worker.config.max_tool_calls, "remaining": 0,
+                        "rounds_spent": self.signals.rounds_used, "rounds_limit": self.signals.rounds_limit,
+                        "next_action": "revise the task or its pinned limits; this retry chain will not repeat the exhausted budget"
+                    })).into());
                 }
                 self.tool_calls_used = self.tool_calls_used.saturating_add(1);
+                self.signals.tool_calls_used = self.tool_calls_used;
                 self.worker.emit(HarnessEvent::ToolStarted {
                     name: call.name.clone(),
                     call_id: call.id.clone(),
@@ -4082,11 +4127,19 @@ impl CodingStages<'_> {
                     self.checkpoint("stopped after repeated read-only observation").await?;
                     self.worker.emit(HarnessEvent::NoProgress {
                         stage: stage_key.clone(),
-                        tool: tool_name,
-                        fingerprint,
+                        tool: tool_name.clone(),
+                        fingerprint: fingerprint.clone(),
                         repeated_calls,
                     });
-                    bail!("stuck: stage {stage_key} repeated an unchanged read-only observation {repeated_calls} times");
+                    return Err(AttemptFailure::new("stuck", format!("stuck: stage {stage_key} repeated an unchanged read-only observation {repeated_calls} times"), json!({
+                        "reason": "the same pinned read-only observation repeated without progress",
+                        "stage": stage_key, "tool": tool_name, "fingerprint": fingerprint, "repeated_calls": repeated_calls,
+                        "rounds_spent": self.signals.rounds_used, "rounds_limit": self.signals.rounds_limit,
+                        "rounds_remaining": self.signals.rounds_limit.saturating_sub(self.signals.rounds_used),
+                        "tool_calls_spent": self.tool_calls_used, "tool_calls_limit": self.worker.config.max_tool_calls,
+                        "tool_calls_remaining": self.worker.config.max_tool_calls.saturating_sub(self.tool_calls_used),
+                        "next_action": "change the source, phase, or task instructions; do not retry this unchanged observation"
+                    })).into());
                 }
             }
         }
@@ -4496,6 +4549,14 @@ mod tests {
         let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"inspect same.txt"})], vec![json!({"type":"function","function":{"name":"workspace__read_file","parameters":{}}})]);
         let error = host.tool_loop().await.expect_err("unchanged observation must stop the loop");
         assert!(error.to_string().contains("stuck: stage unknown"), "{error:#}");
+        let terminal = super::terminal_failure_report(&error, "run-1", None)
+            .expect("a no-progress stop must be durably reported to the platform");
+        assert_eq!(terminal.2, "no_progress", "the retry chain must not restart unchanged work");
+        let failure = error.downcast_ref::<super::AttemptFailure>().expect("the durable report carries a typed failure");
+        assert_eq!(failure.class, "stuck");
+        assert_eq!((failure.data["rounds_spent"].as_u64(), failure.data["rounds_limit"].as_u64(), failure.data["rounds_remaining"].as_u64()), (Some(3), Some(32), Some(29)));
+        assert_eq!((failure.data["tool_calls_spent"].as_u64(), failure.data["tool_calls_limit"].as_u64(), failure.data["tool_calls_remaining"].as_u64()), (Some(3), Some(256), Some(253)));
+        assert!(failure.data["next_action"].as_str().is_some_and(|action| action.contains("do not retry")));
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
         let stopped = test_lock(&events).iter().find(|event| event["event"] == "no_progress").cloned().expect("fingerprint diagnostic");
         assert_eq!(stopped["tool"], "workspace__read_file");
@@ -4504,6 +4565,33 @@ mod tests {
         let first_checkpoint = test_lock(&calls).iter().find(|call| call["name"] == "create_checkpoint").cloned().expect("model round is checkpointed before the POST");
         assert_eq!(first_checkpoint["arguments"]["manifest"]["process_state"]["stage_rounds_used"]["unknown"], 1);
         assert_eq!(first_checkpoint["arguments"]["manifest"]["process_state"]["tool_calls_used"], 0);
+        fs::remove_dir_all(workspace)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn coding_tool_call_limit_is_durable_and_stops_before_an_extra_post() -> anyhow::Result<()> {
+        let workspace = unique_workspace("tool-call-limit");
+        fs::create_dir_all(&workspace)?;
+        fs::write(workspace.join("same.txt"), "pinned content")?;
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&workspace).status()?.success());
+        }
+        let (model_url, hits) = mock_model(vec![read_file_call("c1", "same.txt"), read_file_call("c2", "same.txt")]).await;
+        let (platform, _calls) = mock_platform_answering(json!({})).await;
+        let mut worker = worker_talking_to(workspace.clone(), &model_url);
+        worker.config.platform_url = platform;
+        worker.config.allowed_commands.push("git".into());
+        worker.config.max_tool_calls = 1;
+        worker.mcp = super::McpBridge::new(&worker.config)?;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"inspect same.txt"})], vec![json!({"type":"function","function":{"name":"workspace__read_file","parameters":{}}})]);
+        let error = host.tool_loop().await.expect_err("the pinned call limit ends the attempt");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "no extra paid model POST follows the pinned call limit");
+        let terminal = super::terminal_failure_report(&error, "run-1", None).expect("profile exhaustion is durably reported");
+        assert_eq!(terminal.2, "no_progress", "the retry chain cannot reset an exhausted profile budget");
+        let failure = error.downcast_ref::<super::AttemptFailure>().expect("typed failure data is retained");
+        assert_eq!((failure.data["budget"].as_str(), failure.data["spent"].as_u64(), failure.data["limit"].as_u64(), failure.data["remaining"].as_u64()), (Some("tool_calls"), Some(1), Some(1), Some(0)));
+        assert!(failure.data["next_action"].as_str().is_some_and(|action| action.contains("revise the task")));
         fs::remove_dir_all(workspace)?;
         Ok(())
     }
