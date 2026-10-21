@@ -134,6 +134,135 @@ fn pinned_read_pointer(observation: &Value, arguments: &Value, repository_id: &s
     }))
 }
 
+/// The pointer that stands for the successful read-only result `content` of call `call_id`, as text: a pinned read by its coordinates,
+/// any other result by this run's journal entry (only when the journal is on, since that is where the original stays). `None` for an
+/// error, a result already replaced, or one that has no way back. The same input gives the same bytes every time.
+fn observation_pointer(call_id: &str, arguments: &Value, content: &str, repository_id: &str, run_id: &str, journal_enabled: bool) -> Option<String> {
+    let result = serde_json::from_str::<Value>(content).ok()?;
+    if is_error_observation(&result) || result["observation_masked"] == true || result["observation_reused"] == true {
+        return None;
+    }
+    let observation = result.get("structuredContent").filter(|item| item.is_object()).unwrap_or(&result);
+    let pointer = if observation.get("source_sha").is_some() || observation.get("source_ref").is_some() {
+        pinned_read_pointer(observation, arguments, repository_id)
+    } else if journal_enabled {
+        Some(json!({
+            "observation_masked": true,
+            "formatter_version": MASKED_OBSERVATION_FORMAT_VERSION,
+            "tool_call_id": call_id,
+            "original_source": { "run_id": run_id, "journal_kind": "tool_call", "call_id": call_id },
+            "note": "Restore the exact result from this run's journal entry; do not refetch from the current branch."
+        }))
+    } else {
+        None
+    };
+    pointer.map(|pointer| pointer.to_string())
+}
+
+/// The newest rounds of tool results that the bound on the input leaves whole while older ones can still make room.
+const INPUT_BOUND_KEPT_RECENT_ROUNDS: usize = 4;
+
+/// What the bound on the input did to one request copy.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct InputBound {
+    /// The estimate of the request copy after the bound, in characters of its serialized messages and tools.
+    chars: usize,
+    /// Results replaced by this step, and the characters it freed; `None` when the request stayed under the upper mark.
+    step: Option<(usize, usize)>,
+    /// How many results are replaced in this copy, by this step and the ones before it.
+    replaced: usize,
+}
+
+fn serialized_chars(value: &Value) -> usize {
+    value.to_string().chars().count()
+}
+
+/// Bring the request copy `messages` under the upper mark of `budget` by chunked compaction (REQ-MAR-006, D5). The calls in `compacted` --
+/// the ones earlier steps replaced -- are replaced again, each by the same pointer, so a request is only appended to between steps. When
+/// the estimate is over `high_chars`, completed read-only results are replaced oldest first until it is at `low_chars`, newest rounds last;
+/// the results the model has not been shown yet (the round that ends the history), errors, writes, and the rest of the message list stay.
+/// The caller refuses the request when `chars` is still over `high_chars`: what is left is the part that must be sent.
+fn bound_request_input(messages: &mut [Value], tools: &[Value], budget: agent_controller_core::InputBudgetProfile, compacted: &mut std::collections::BTreeSet<String>, repository_id: &str, run_id: &str, journal_enabled: bool) -> InputBound {
+    let mut calls = std::collections::HashMap::<String, (String, Value)>::new();
+    let mut rounds: Vec<Vec<String>> = Vec::new();
+    for message in messages.iter() {
+        let round_calls = message["tool_calls"].as_array().filter(|round_calls| message["role"] == "assistant" && !round_calls.is_empty());
+        let Some(round_calls) = round_calls else { continue };
+        let mut ids = Vec::new();
+        for call in round_calls {
+            let (Some(id), Some(name)) = (call["id"].as_str(), call["function"]["name"].as_str()) else { continue };
+            let arguments = match call["function"]["arguments"].as_str() {
+                Some(raw) => serde_json::from_str::<Value>(raw).unwrap_or(Value::Null),
+                None => call["function"]["arguments"].clone(),
+            };
+            calls.insert(id.to_owned(), (name.to_owned(), arguments));
+            ids.push(id.to_owned());
+        }
+        rounds.push(ids);
+    }
+    let tools_chars = tools.iter().map(serialized_chars).sum::<usize>();
+    let mut replaced = 0usize;
+    let replace = |message: &mut Value, call_id: &str, arguments: &Value| -> Option<usize> {
+        let content = message["content"].as_str()?;
+        let pointer = observation_pointer(call_id, arguments, content, repository_id, run_id, journal_enabled)?;
+        let (was, now) = (serialized_chars(&Value::String(content.to_owned())), serialized_chars(&Value::String(pointer.clone())));
+        if now >= was {
+            return None;
+        }
+        message["content"] = Value::String(pointer);
+        Some(was - now)
+    };
+    // The steps before this one: the same calls, the same pointers.
+    for message in messages.iter_mut() {
+        if message["role"] != "tool" {
+            continue;
+        }
+        let Some(call_id) = message["tool_call_id"].as_str().map(str::to_owned) else { continue };
+        if !compacted.contains(&call_id) {
+            continue;
+        }
+        let Some((_, arguments)) = calls.get(&call_id) else { continue };
+        if replace(message, &call_id, arguments).is_some() {
+            replaced += 1;
+        }
+    }
+    let mut chars = serialized_chars(&Value::Array(messages.to_vec())) + tools_chars;
+    if chars <= budget.high_chars {
+        return InputBound { chars, step: None, replaced };
+    }
+    // Results of the newest round have not been shown to the model yet: they are the part that must be sent.
+    let shown = rounds.len().saturating_sub(1);
+    let kept_from = rounds.len().saturating_sub(INPUT_BOUND_KEPT_RECENT_ROUNDS);
+    let round_of: std::collections::HashMap<&str, usize> = rounds.iter().enumerate().flat_map(|(index, ids)| ids.iter().map(move |id| (id.as_str(), index))).collect();
+    let (mut results, mut freed) = (0usize, 0usize);
+    // First the rounds older than the newest few; only when that is not enough, the few as well (oldest first, the newest round never).
+    for limit in [kept_from, shown] {
+        for message in messages.iter_mut() {
+            if chars <= budget.low_chars {
+                break;
+            }
+            if message["role"] != "tool" {
+                continue;
+            }
+            let Some(call_id) = message["tool_call_id"].as_str().map(str::to_owned) else { continue };
+            let Some((tool, arguments)) = calls.get(&call_id) else { continue };
+            if !is_maskable_read_only_tool(tool) || compacted.contains(&call_id) || round_of.get(call_id.as_str()).is_none_or(|round| *round >= limit) {
+                continue;
+            }
+            if let Some(saved) = replace(message, &call_id, arguments) {
+                compacted.insert(call_id);
+                chars = chars.saturating_sub(saved);
+                freed += saved;
+                results += 1;
+            }
+        }
+        if chars <= budget.high_chars {
+            break;
+        }
+    }
+    InputBound { chars, step: (results > 0).then_some((results, freed)), replaced: replaced + results }
+}
+
 /// Replace, in the request-only copy `messages`, a successful read-only result older than `profile.window_rounds` tool
 /// rounds and longer than `profile.min_chars` with a pointer (REQ-HTE-001). Errors, results inside the window and
 /// pointers already made stay as they are. A read of a pinned source is replaced by its coordinates; any other result
@@ -183,25 +312,7 @@ fn mask_old_read_only_observations(messages: &mut [Value], profile: agent_contro
         if was < profile.min_chars {
             continue;
         }
-        let Ok(result) = serde_json::from_str::<Value>(content) else { continue };
-        if is_error_observation(&result) || result["observation_masked"] == true || result["observation_reused"] == true {
-            continue;
-        }
-        let observation = result.get("structuredContent").filter(|item| item.is_object()).unwrap_or(&result);
-        let pointer = if observation.get("source_sha").is_some() || observation.get("source_ref").is_some() {
-            pinned_read_pointer(observation, arguments, repository_id)
-        } else if journal_enabled {
-            Some(json!({
-                "observation_masked": true,
-                "formatter_version": MASKED_OBSERVATION_FORMAT_VERSION,
-                "tool_call_id": call_id,
-                "original_source": { "run_id": run_id, "journal_kind": "tool_call", "call_id": call_id },
-                "note": "Restore the exact result from this run's journal entry; do not refetch from the current branch."
-            }))
-        } else {
-            None
-        };
-        let Some(pointer) = pointer.map(|pointer| pointer.to_string()) else { continue };
+        let Some(pointer) = observation_pointer(&call_id, arguments, content, repository_id, run_id, journal_enabled) else { continue };
         let now = pointer.chars().count();
         if now >= was {
             continue;
@@ -530,7 +641,6 @@ pub struct WorkerConfig {
     /// The deployment's masking window (REQ-HTE-001). None: the default window.
     pub masking: Option<agent_controller_core::MaskingProfile>,
     /// The deployment's marks for the input of a coding request (`AGENT_WORKER_INPUT_BUDGET`). None: the default marks.
-    #[allow(dead_code)] // read by the request bound of the next increment, which stacks on this one
     pub input_budget: Option<agent_controller_core::InputBudgetProfile>,
     /// REQ-ACI-018: the process definition a coding run walks (`AGENT_WORKER_PROCESS`, JSON, put there by
     /// the controller from the profile's `process_ref`); `None` means the built-in default.
@@ -1151,6 +1261,22 @@ impl std::fmt::Display for RequestExceedsBudget {
 
 impl std::error::Error for RequestExceedsBudget {}
 
+/// The part of a coding request that must be sent does not fit under the upper mark of the deployment's input budget, after every completed
+/// read-only result that could be replaced has been (REQ-MAR-006). Refused before the request is admitted or sent: no window mends it.
+#[derive(Debug)]
+pub(super) struct RequestExceedsInputBound {
+    pub chars: usize,
+    pub high_chars: usize,
+}
+
+impl std::fmt::Display for RequestExceedsInputBound {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "the input of a coding request is {} characters after every old read-only result was replaced by a pointer, over the upper mark of {} (input_budget_exceeded)", self.chars, self.high_chars)
+    }
+}
+
+impl std::error::Error for RequestExceedsInputBound {}
+
 impl std::fmt::Display for ModelHttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "model endpoint returned {}: {}", self.status, self.body)
@@ -1217,7 +1343,15 @@ fn provider_unavailable(error: &anyhow::Error) -> Option<AttemptFailure> {
 }
 
 /// The attempt asked for more tokens than the whole limit of its deployment: its own class, because waiting does not mend it.
+/// The same class holds a request whose part that must be sent is over the deployment's input bound (REQ-MAR-006).
 fn request_too_large(error: &anyhow::Error) -> Option<AttemptFailure> {
+    if let Some(bound) = error.chain().find_map(|cause| cause.downcast_ref::<RequestExceedsInputBound>()) {
+        return Some(AttemptFailure::new(
+            "request_too_large",
+            format!("request_too_large: {bound}"),
+            json!({ "reason": "input_budget_exceeded", "input_chars": bound.chars, "high_chars": bound.high_chars, "next_action": "raise the input marks of the deployment or shorten the task; waiting does not mend it" }),
+        ));
+    }
     let refusal = error.chain().find_map(|cause| cause.downcast_ref::<RequestExceedsBudget>())?;
     Some(AttemptFailure::new(
         "request_too_large",
@@ -2049,6 +2183,10 @@ pub struct Worker {
     checkpoint_continuation: bool,
     terminal_usage: Option<(u64, u64)>,
     known_usage_count: u64,
+    /// Calls whose completed read-only results the bound on the input of a coding request has replaced by pointers
+    /// (REQ-MAR-006). Remembered from step to step, so the request keeps its bytes between steps and the provider's prefix cache
+    /// is lost once per step, not every round. Never read by the loop's history or its checkpoint.
+    input_compacted: std::collections::BTreeSet<String>,
     /// Where the milestones of this attempt go to be sent to the platform (task 5.1); `None` until the relay starts.
     events_tx: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
     events_relay: Option<tokio::task::JoinHandle<()>>,
@@ -2082,6 +2220,7 @@ impl Worker {
             checkpoint_continuation: false,
             terminal_usage: Some((0, 0)),
             known_usage_count: 0,
+            input_compacted: std::collections::BTreeSet::new(),
             events_tx: None,
             events_relay: None,
             journal: journal::Journal::off(),
@@ -2578,6 +2717,24 @@ impl Worker {
         if observations_masked > 0 {
             self.emit(HarnessEvent::ToolHistoryTrimmed { results: observations_masked, chars: observation_chars_saved });
         }
+        // REQ-MAR-006: the input of a coding request is bounded before it is admitted or sent. Over the upper mark, old completed read-only
+        // results are replaced by pointers in one step, down to the lower mark; the calls replaced are remembered, so until the next step
+        // the request only grows at its end. Without marks on the deployment, the defaults apply.
+        let input_bound = if origin == "coding-edit" {
+            let budget = self.config.input_budget.unwrap_or_default();
+            let journal_enabled = self.journal.enabled();
+            let bound = bound_request_input(&mut compacted_messages, tools, budget, &mut self.input_compacted, &self.config.repository_id, &self.config.agent_run_id, journal_enabled);
+            if let Some((results, chars)) = bound.step {
+                self.emit(HarnessEvent::ToolHistoryTrimmed { results, chars });
+                self.journal.record("note", Some(self.journal.current_round() + 1), json!({ "note": "tool_history_trimmed", "results": results, "chars": chars, "input_chars": bound.chars, "high_chars": budget.high_chars, "low_chars": budget.low_chars }));
+            }
+            if bound.chars > budget.high_chars {
+                return Err(anyhow::Error::new(RequestExceedsInputBound { chars: bound.chars, high_chars: budget.high_chars }));
+            }
+            Some(bound)
+        } else {
+            None
+        };
         let messages = compacted_messages.as_slice();
         let admission_body = model.request_body(messages, tools, tool_choice.clone(), None);
         let admission_measurements = OpenAiCompatibleAdapter::request_measurements(&admission_body)?;
@@ -2606,6 +2763,9 @@ impl Worker {
                 "pinned_observation_chars_saved": pinned_observation_chars_saved,
                 "observations_masked": observations_masked,
                 "observation_chars_saved": observation_chars_saved,
+                "input_chars": input_bound.as_ref().map(|bound| bound.chars),
+                "input_results_replaced": input_bound.as_ref().map(|bound| bound.replaced),
+                "input_compaction_step": input_bound.as_ref().and_then(|bound| bound.step).map(|(results, chars)| json!({ "results": results, "chars": chars })),
             }));
         }
         let started = std::time::Instant::now();
@@ -3680,7 +3840,7 @@ impl CodingStages<'_> {
 
     async fn reconcile_failed_model_round(&mut self, error: &anyhow::Error) -> Result<()> {
         let refused_before_provider = error.chain().any(|cause| {
-            cause.is::<DeploymentBudgetUnavailable>() || cause.is::<RequestExceedsBudget>()
+            cause.is::<DeploymentBudgetUnavailable>() || cause.is::<RequestExceedsBudget>() || cause.is::<RequestExceedsInputBound>()
         });
         if refused_before_provider {
             self.rollback_stage_round();
@@ -4635,14 +4795,15 @@ mod tests {
     async fn a_coding_run_journals_the_trimmed_request_that_was_sent_and_its_tool_calls() -> anyhow::Result<()> {
         let workspace = unique_workspace("journal-coding");
         fs::create_dir_all(&workspace)?;
-        let big = format!("BIGFILE-MARKER {}", "x".repeat(40_000));
+        let big = format!("BIGFILE-MARKER {}", "x".repeat(30_000));
         fs::write(workspace.join("big.txt"), &big)?;
+        fs::write(workspace.join("big-2.txt"), format!("SECONDBIG-MARKER {}", "y".repeat(30_000)))?;
         for index in 1..=6 {
             fs::write(workspace.join(format!("small-{index}.txt")), format!("small {index}"))?;
         }
         let (model_url, _, requests) = mock_model_recording(vec![
-            read_file_call("c1", "big.txt"), read_file_call("c2", "small-1.txt"), read_file_call("c3", "small-2.txt"), read_file_call("c4", "small-3.txt"),
-            read_file_call("c5", "small-4.txt"), read_file_call("c6", "small-5.txt"), read_file_call("c7", "small-6.txt"), "done".into(),
+            read_file_call("c1", "big.txt"), read_file_call("c2", "big-2.txt"), read_file_call("c3", "small-1.txt"), read_file_call("c4", "small-2.txt"),
+            read_file_call("c5", "small-3.txt"), read_file_call("c6", "small-4.txt"), read_file_call("c7", "small-5.txt"), read_file_call("c8", "small-6.txt"), "done".into(),
         ]).await;
         let (platform, _) = mock_platform_answering(json!({})).await;
         let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(i64, Value)>::new()));
@@ -4659,7 +4820,7 @@ mod tests {
 
         let mut worker = evidence_worker(workspace.clone(), &model_url);
         worker.config.platform_url = platform;
-        worker.config.history_max_chars = Some(2_000);
+        worker.config.input_budget = Some(agent_controller_core::InputBudgetProfile { high_chars: 50_000, low_chars: 35_000 });
         worker.mcp = super::McpBridge::new(&worker.config)?;
         worker.journal = super::journal::Journal::start(&format!("http://{journal_platform}"), "repo", "run", "secret", false).await;
         {
@@ -4671,8 +4832,8 @@ mod tests {
         let mut entries = kept.lock().unwrap().clone();
         entries.sort_by_key(|(seq, _)| *seq);
         let kinds: Vec<&str> = entries.iter().map(|(_, entry)| entry["kind"].as_str().unwrap()).collect();
-        assert_eq!(kinds.iter().filter(|kind| **kind == "model_request").count(), 8, "{kinds:?}");
-        assert_eq!(kinds.iter().filter(|kind| **kind == "tool_call").count(), 7, "{kinds:?}");
+        assert_eq!(kinds.iter().filter(|kind| **kind == "model_request").count(), 9, "{kinds:?}");
+        assert_eq!(kinds.iter().filter(|kind| **kind == "tool_call").count(), 8, "{kinds:?}");
         assert_eq!(entries.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), (1..=entries.len() as i64).collect::<Vec<_>>(), "no gaps");
         // The first tool call carries what the model asked and what the file held.
         let first_tool = entries.iter().find(|(_, entry)| entry["kind"] == "tool_call").map(|(_, entry)| entry["body"].clone()).unwrap();
@@ -4687,9 +4848,13 @@ mod tests {
             assert_eq!(journaled["origin"], "coding-edit");
         }
         let last = requests_in_journal.last().unwrap()["messages"].to_string();
-        assert!(!last.contains("BIGFILE-MARKER"), "the history was cut before the last request, and the journal shows the cut one");
-        assert!(last.contains("tool output removed"), "{last}");
-        assert!(entries.iter().any(|(_, entry)| entry["kind"] == "note" && entry["body"]["note"] == "tool_history_trimmed"), "the cut itself is noted");
+        assert!(!last.contains("BIGFILE-MARKER"), "the old big result was replaced before the last request, and the journal shows the replaced one");
+        assert!(last.contains("observation_masked") && last.contains("SECONDBIG-MARKER"), "a pointer stands for the old result; the newer big one is whole: {last}");
+        let trimmed: Vec<&Value> = entries.iter().filter(|(_, entry)| entry["kind"] == "note" && entry["body"]["note"] == "tool_history_trimmed").map(|(_, entry)| &entry["body"]).collect();
+        assert_eq!(trimmed.len(), 1, "one step: the cut itself is noted once, with its counters: {trimmed:?}");
+        assert_eq!((trimmed[0]["results"].as_u64(), trimmed[0]["high_chars"].as_u64(), trimmed[0]["low_chars"].as_u64()), (Some(1), Some(50_000), Some(35_000)));
+        let steps: Vec<&Value> = requests_in_journal.iter().map(|request| &request["input_compaction_step"]).filter(|step| !step.is_null()).collect();
+        assert_eq!(steps.len(), 1, "the request that carried the step says so in the journal: {steps:?}");
         fs::remove_dir_all(workspace)?;
         Ok(())
     }
@@ -7010,13 +7175,15 @@ mod tests {
         assert_eq!((count(1), count(2), count(4), count(6)), (5, 4, 2, 0));
     }
 
-    /// Through the real tool loop: a model that keeps reading a big file never sends a request larger than the
-    /// budget, and says so as an event, instead of growing until the provider refuses it.
+    /// REQ-MAR-006 through the real tool loop: a model that keeps reading big files never sends a request larger than the upper mark of the
+    /// deployment's input budget; the cut is a step (an event, a note, counters in the journal) that replaces old completed reads by pointers
+    /// down to the lower mark; and between two steps a request is its predecessor with messages appended, byte for byte, which is what the
+    /// provider's prefix cache needs.
     #[tokio::test]
     async fn the_tool_loop_keeps_every_request_within_the_history_budget() {
         let workspace = unique_workspace("history-budget");
         fs::create_dir_all(&workspace).unwrap();
-        // A file of 300 lines of 100 characters: a read shows its first 24 KiB, as a real long file does.
+        // 300 lines of 100 characters: a read shows its first 24 KiB, as a real long file does.
         let big = format!("{}\n", "y".repeat(99)).repeat(300);
         for n in 0..14 {
             fs::write(workspace.join(format!("big-{n}.txt")), &big).unwrap();
@@ -7025,7 +7192,7 @@ mod tests {
         replies.push("done".to_owned());
         let (url, _hits, requests) = mock_model_recording(replies).await;
         let mut worker = worker_talking_to(workspace.clone(), &url);
-        worker.config.history_max_chars = Some(120_000);
+        worker.config.input_budget = Some(agent_controller_core::InputBudgetProfile { high_chars: 200_000, low_chars: 100_000 });
         let (journal, journal_entries) = super::journal::Journal::capture_for_test();
         worker.journal = journal;
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -7037,12 +7204,31 @@ mod tests {
         assert_eq!(text, "done");
         let sizes: Vec<usize> = requests.lock().unwrap().iter().map(|r| r["messages"].to_string().chars().count()).collect();
         assert_eq!(sizes.len(), 15);
-        assert!(sizes.iter().all(|size| *size <= 120_000 + 4_000), "every request stays within the budget (plus JSON framing): {sizes:?}");
-        assert!(sizes.iter().any(|size| *size > 60_000), "the history did grow before it was cut: {sizes:?}");
-        assert!(events.lock().unwrap().iter().any(|e| e["event"] == "tool_history_trimmed"), "{:?}", events.lock().unwrap());
+        assert!(sizes.iter().all(|size| *size <= 200_000), "every request stays under the upper mark: {sizes:?}");
+        assert!(sizes.iter().any(|size| *size > 150_000), "the request did grow to the upper mark before it was brought down: {sizes:?}");
+        let trimmed_events = events.lock().unwrap().iter().filter(|e| e["event"] == "tool_history_trimmed").count();
         worker.journal.finish().await;
         let journal_entries = journal_entries.lock().unwrap();
+        let journaled: Vec<&Value> = journal_entries.iter().filter(|entry| entry.kind == "model_request").map(|entry| &entry.body).collect();
+        assert_eq!(journaled.len(), 15);
+        let steps: Vec<usize> = journaled.iter().enumerate().filter(|(_, request)| !request["input_compaction_step"].is_null()).map(|(index, _)| index).collect();
+        assert!(steps.len() >= 2, "a long run takes more than one step: {steps:?}");
+        assert_eq!(trimmed_events, steps.len(), "each step is one event, and the other rounds none");
+        assert_eq!(journal_entries.iter().filter(|entry| entry.kind == "note" && entry.body["note"] == "tool_history_trimmed").count(), steps.len());
+        // Between two steps the request is the previous one with messages added at its end -- the same bytes, not a window moved by age.
         let requests = requests.lock().unwrap();
+        let mut appended = 0;
+        for index in 1..requests.len() {
+            if steps.contains(&index) {
+                continue;
+            }
+            let (before, after) = (requests[index - 1]["messages"].to_string(), requests[index]["messages"].to_string());
+            let prefix = before.strip_suffix(']').unwrap();
+            assert!(after.starts_with(prefix), "request {index} is not request {} with messages added at the end", index - 1);
+            appended += 1;
+        }
+        assert!(appended >= 10, "most rounds fall between steps: {appended}");
+        // A pointer in the last request stands for a result the journal holds whole, and the newest round is whole.
         let messages = requests.last().unwrap()["messages"].as_array().unwrap();
         let masked = messages.iter().filter(|message| message["role"] == "tool").find_map(|message| {
             let content = message["content"].as_str()?;
@@ -7055,13 +7241,97 @@ mod tests {
         assert_eq!(masked.1["original_source"]["call_id"], call_id);
         let original = journal_entries.iter().find(|entry| entry.kind == "tool_call" && entry.body["call_id"] == call_id)
             .expect("the pointer's exact original tool result is retained in the journal");
-        assert_eq!(serde_json::to_string(&original.body["result"]).unwrap(), serde_json::to_string(&json!({"path": format!("big-{}.txt", call_id.trim_start_matches('r')), "content": serde_json::to_value(format!("{}\n", "y".repeat(99)).repeat(300)).unwrap()})).unwrap());
-        let recent: Vec<_> = messages.iter().rev().take(8).collect();
-        assert!(recent.as_chunks::<2>().0.iter().all(|pair| pair[0]["role"] == "tool" && pair[1]["role"] == "assistant"), "the recent complete rounds remain whole: {recent:?}");
-        assert!(recent.as_chunks::<2>().0.iter().all(|pair| pair[1]["tool_calls"][0]["id"] == pair[0]["tool_call_id"]), "tool call/result IDs remain paired");
+        assert!(original.body["result"].to_string().contains(&"y".repeat(99)), "the journal keeps the result whole, whatever the model is shown");
+        let newest = messages.iter().rev().find(|message| message["role"] == "tool").unwrap();
+        assert!(!newest["content"].as_str().unwrap().contains("observation_masked"), "the result the model has not seen yet is whole");
+        assert!(messages.iter().filter(|message| message["role"] == "assistant").all(|assistant| assistant["tool_calls"].as_array().is_none_or(|calls| calls.iter().all(|call| {
+            messages.iter().any(|message| message["role"] == "tool" && message["tool_call_id"] == call["id"])
+        }))), "tool call/result IDs remain paired");
         drop(requests);
         drop(journal_entries);
         fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-MAR-006: a request whose part that must be sent is over the upper mark is refused before the model is called, as its own class.
+    #[tokio::test]
+    async fn a_coding_request_over_the_upper_mark_after_every_old_read_is_replaced_is_refused_before_the_post() {
+        let workspace = unique_workspace("input-refusal");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("big.txt"), "z".repeat(30_000)).unwrap();
+        let (url, hits, requests) = mock_model_recording(vec![read_call("r0", "big.txt"), "done".to_owned()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.config.input_budget = Some(agent_controller_core::InputBudgetProfile { high_chars: 5_000, low_chars: 2_500 });
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role": "user", "content": "task"})], Vec::new());
+
+        let error = host.tool_loop().await.expect_err("the result the model has not seen cannot be replaced, and it does not fit");
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "only the first request was sent; the one that does not fit never was");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        let failure = super::request_too_large(&error).expect("its own class: waiting does not mend it");
+        assert_eq!((failure.class, failure.data["reason"].as_str(), failure.data["high_chars"].as_u64()), ("request_too_large", Some("input_budget_exceeded"), Some(5_000)));
+        assert!(failure.data["input_chars"].as_u64().unwrap() > 5_000);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    fn tool_round(id: &str, name: &str, result: &str) -> [Value; 2] {
+        [
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": id, "type": "function", "function": {"name": name, "arguments": "{\"path\":\"a.txt\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": id, "content": json!({"path": "a.txt", "content": result}).to_string()}),
+        ]
+    }
+
+    fn bounded(messages: &mut [Value], budget: agent_controller_core::InputBudgetProfile, compacted: &mut std::collections::BTreeSet<String>) -> super::InputBound {
+        super::bound_request_input(messages, &[], budget, compacted, "repo-1", "run-1", true)
+    }
+
+    /// REQ-MAR-006: the pure bound. Over the upper mark, the oldest completed reads go first, down to the lower mark; the round the model has
+    /// not seen yet, an error, and a write stay; once replaced a call stays replaced, with the same bytes, in every later request copy.
+    #[test]
+    fn the_input_bound_replaces_the_oldest_completed_reads_and_keeps_them_replaced() {
+        let mut messages = vec![json!({"role": "user", "content": "task"})];
+        for (id, name) in [("c0", "workspace__read_file"), ("c1", "workspace__write_file"), ("c2", "workspace__read_file"), ("c3", "workspace__read_file")] {
+            messages.extend(tool_round(id, name, &"x".repeat(2_000)));
+        }
+        messages[6]["content"] = Value::String(json!({"error": "no such file", "padding": "e".repeat(2_000)}).to_string());
+        let original = messages.clone();
+        let mut compacted = std::collections::BTreeSet::new();
+        // The marks sit just under what the history takes: one old read is enough to come back down.
+        let total = bounded(&mut original.clone(), agent_controller_core::InputBudgetProfile { high_chars: usize::MAX, low_chars: 1 }, &mut std::collections::BTreeSet::new());
+        assert_eq!(total.step, None, "under the upper mark nothing is replaced");
+        let budget = agent_controller_core::InputBudgetProfile { high_chars: total.chars - 100, low_chars: total.chars - 1_000 };
+        let mut copy = original.clone();
+        let bound = bounded(&mut copy, budget, &mut compacted);
+        let (results, freed) = bound.step.expect("over the upper mark: a step");
+        assert_eq!(results, 1, "the step stops at the lower mark: {bound:?}");
+        assert!(freed > 1_000 && bound.chars <= budget.low_chars, "{bound:?}");
+        assert!(compacted.contains("c0"), "the oldest read goes first: {compacted:?}");
+        assert!(!compacted.contains("c1"), "a write stays whole");
+        assert!(!compacted.contains("c3"), "the round the model has not seen stays whole");
+        assert_eq!(copy[6], original[6], "an error stays whole");
+        assert_eq!(copy[0], original[0], "the task stays");
+        let pointer: Value = serde_json::from_str(copy[2]["content"].as_str().unwrap()).unwrap();
+        assert_eq!((pointer["observation_masked"].clone(), pointer["original_source"]["call_id"].clone()), (json!(true), json!("c0")));
+
+        // Later request copies: the original history again, with a message more; the remembered calls are replaced with the same bytes.
+        let mut later = original.clone();
+        later.extend(tool_round("c4", "workspace__read_file", "short"));
+        let again = bounded(&mut later, budget, &mut compacted);
+        assert_eq!(again.step, None, "under the upper mark: no step");
+        assert_eq!(later[2], copy[2], "the pointer of an earlier step is the same bytes");
+        assert_eq!(again.replaced, results);
+    }
+
+    /// REQ-MAR-006: when what must be sent does not fit under the upper mark, the bound leaves it over, and the caller refuses the request.
+    #[test]
+    fn the_input_bound_leaves_a_request_over_the_mark_when_the_part_that_must_be_sent_is_too_big() {
+        let budget = agent_controller_core::InputBudgetProfile { high_chars: 5_000, low_chars: 2_500 };
+        let mut messages = vec![json!({"role": "user", "content": "task"})];
+        messages.extend(tool_round("c0", "workspace__read_file", &"x".repeat(2_000)));
+        messages.extend(tool_round("c1", "workspace__read_file", &"z".repeat(9_000)));
+        let bound = bounded(&mut messages, budget, &mut std::collections::BTreeSet::new());
+        assert!(bound.chars > 5_000, "the newest result is the part that must be sent: {bound:?}");
+        assert!(messages[2]["content"].as_str().unwrap().contains("observation_masked"), "the older read was replaced before giving up");
+        assert!(messages[4]["content"].as_str().unwrap().contains(&"z".repeat(100)));
     }
 
     /// Live stand 2026-10-01 (task 8.7): the worker's MCP session expired while a slow model answered, and the
