@@ -352,6 +352,9 @@ struct ManagedWorkerConfig {
     /// The deployment's `masking` profile as JSON (`harness-token-economy`, REQ-HTE-001). None: the
     /// worker receives no variable and uses the default window.
     masking: Option<String>,
+    /// The deployment's `input_budget` profile as JSON (`managed-agent-operability`, REQ-MAR-006). None: the
+    /// worker receives no variable and uses the default marks.
+    input_budget: Option<String>,
     /// ACI28 path B: the image the platform runs a task's declared checks in
     /// (`APP_WORKER_VALIDATION_IMAGE`). None: the worker receives no variable.
     validation_image: Option<String>,
@@ -624,7 +627,7 @@ impl ManagedWorkerConfig {
             worker_mode: "coding".into(),
             skills: None,
             stage_skillsets: None,
-            history_max_chars: None, masking: None,
+            history_max_chars: None, masking: None, input_budget: None,
             validation_image: env("APP_WORKER_VALIDATION_IMAGE").filter(|image| !image.trim().is_empty()),
             evidence_test_command: env("APP_WORKER_EVIDENCE_TEST_COMMAND").filter(|command| !command.trim().is_empty()),
             process: None,
@@ -637,6 +640,7 @@ impl ManagedWorkerConfig {
             config.skills = deployment.skills.as_ref().map(serde_json::to_string).transpose()?;
             config.history_max_chars = deployment.history.as_ref().map(|h| h.max_chars);
             config.masking = deployment.masking.as_ref().map(serde_json::to_string).transpose()?;
+            config.input_budget = deployment.input_budget.as_ref().map(serde_json::to_string).transpose()?;
             config.deployment_trace = Some(format!("{}@{}", deployment.id, deployment.version));
             config
                 .model_url
@@ -1818,6 +1822,7 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_STAGE_SKILLSETS", "value": worker_config.stage_skillsets},
             {"name": "AGENT_WORKER_HISTORY_MAX_CHARS", "value": worker_config.history_max_chars.map(|n| n.to_string())},
             {"name": "AGENT_WORKER_MASKING", "value": worker_config.masking},
+            {"name": "AGENT_WORKER_INPUT_BUDGET", "value": worker_config.input_budget},
             {"name": "AGENT_WORKER_VALIDATION_IMAGE", "value": worker_config.validation_image},
             {"name": "AGENT_WORKER_EVIDENCE_TEST_COMMAND", "value": worker_config.evidence_test_command},
             {"name": "AGENT_WORKER_PROCESS", "value": worker_config.process},
@@ -1883,6 +1888,12 @@ fn job_manifest_for_run(
             .as_array_mut()
             .expect("managed Job environment is an array");
         env.retain(|entry| entry["name"] != "AGENT_WORKER_MASKING");
+    }
+    if worker_config.input_budget.is_none() {
+        let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .expect("managed Job environment is an array");
+        env.retain(|entry| entry["name"] != "AGENT_WORKER_INPUT_BUDGET");
     }
     // An unset optional variable is left out, so the worker's own default applies.
     body.data["spec"]["template"]["spec"]["containers"][0]["env"]
@@ -4636,7 +4647,7 @@ mod tests {
                 version: Some(1),
             },
             skills: None,
-            history: None, masking: None, unready_reason: None,
+            history: None, masking: None, input_budget: None, unready_reason: None,
             capabilities: vec![],
             ready: true,
             max_concurrency: 1,
@@ -4728,7 +4739,7 @@ mod tests {
                 id: "model".into(), version: 1, provider: "openai-compatible".into(), model_id: "model".into(),
                 base_url: "https://model.internal/v1".into(), compatibility_profile: "openai-chat-completions-v1".into(),
                 credential_ref: agent_controller_core::SecretRef { store: "kubernetes".into(), name: "model-credentials".into(), version: Some(1) },
-                capabilities: vec!["streaming".into(), "tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1, skills: None, history: None, masking: None,
+                capabilities: vec!["streaming".into(), "tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1, skills: None, history: None, masking: None, input_budget: None,
              request_timeout_seconds: None, }],
             runtimes: vec![runtime("weak", 1), runtime("strong", 2)],
             assignments: Vec::new(),
@@ -5234,7 +5245,7 @@ mod tests {
             worker_mode: "coding".into(),
             skills: None,
             stage_skillsets: None,
-            history_max_chars: None, masking: None,
+            history_max_chars: None, masking: None, input_budget: None,
             process: None, advisor: None,
             validation_image: None,
             evidence_test_command: None,
@@ -5290,7 +5301,7 @@ mod tests {
             check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256, worker_mode: "coding".into(), skills: None,
             stage_skillsets: None,
-            history_max_chars: None, masking: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None, gateway_url: None, gateway_mode: None,
+            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None, gateway_url: None, gateway_mode: None,
         }
     }
 
@@ -5677,7 +5688,7 @@ mod tests {
                 "entity_id": "skillset-1", "skillset": "stage-brief", "version": 2,
                 "content_hash": "sha256", "content": {"notes": "pinned notes"}
             }]).to_string()),
-            history_max_chars: None, masking: None,
+            history_max_chars: None, masking: None, input_budget: None,
             process: None, advisor: None,
             validation_image: None,
             evidence_test_command: None,
@@ -5776,7 +5787,7 @@ mod tests {
             worker_mode: "explore".into(),
             skills: Some(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#.into()),
             stage_skillsets: None,
-            history_max_chars: None, masking: None,
+            history_max_chars: None, masking: None, input_budget: None,
             process: None, advisor: None,
             validation_image: Some("registry.internal/validation:1".into()),
             evidence_test_command: Some("cargo test -p {package} {name} -- --exact".into()),
@@ -5892,6 +5903,35 @@ mod tests {
         let parsed: agent_controller_core::MaskingProfile = serde_json::from_str(&value).unwrap();
         assert_eq!(parsed, agent_controller_core::MaskingProfile { window_rounds: 2, min_chars: 700 });
         assert!(!env.iter().any(|e| e["name"] == "AGENT_WORKER_HISTORY_MAX_CHARS"), "the masking window is not the history budget");
+    }
+
+    /// REQ-MAR-006 (task 6.8): the input marks on the deployment card reach the Job as the value the worker parses, and a deployment
+    /// without them sends no variable, so the worker's default marks apply.
+    #[test]
+    fn a_job_gets_the_input_budget_of_its_deployment_and_none_without_one() {
+        let spec = agent_controller_core::ManagedJobSpec {
+            name: "managed-job-input-budget".into(),
+            operation_key: "managed:repo:input-budget".into(),
+            image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(),
+            runtime_class: None,
+            cpu_limit: "100m".into(),
+            memory_limit: "256Mi".into(),
+            deadline_seconds: 60,
+        };
+        let env = |deployment: &agent_controller_core::ModelDeployment| {
+            let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), deployment, &stale_env).unwrap();
+            let manifest = serde_json::to_value(job_manifest_for_run(&spec, "s", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
+            manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap().clone()
+        };
+        let mut deployment = deployment_for_test("ollama-json-content-v1");
+        assert!(!env(&deployment).iter().any(|e| e["name"] == "AGENT_WORKER_INPUT_BUDGET"), "no marks, no variable");
+        deployment.input_budget = Some(agent_controller_core::InputBudgetProfile { high_chars: 200_000, low_chars: 150_000 });
+        let env = env(&deployment);
+        let value = env.iter().find(|e| e["name"] == "AGENT_WORKER_INPUT_BUDGET").expect("the marks must reach the Job")["value"].as_str().unwrap().to_owned();
+        let parsed: agent_controller_core::InputBudgetProfile = serde_json::from_str(&value).unwrap();
+        assert_eq!(parsed, agent_controller_core::InputBudgetProfile { high_chars: 200_000, low_chars: 150_000 });
+        assert!(!env.iter().any(|e| e["name"] == "AGENT_WORKER_MASKING"), "the marks are not the masking window");
     }
 
     /// REQ-ACI-018: the Job carries the process its profile names -- the catalog's document, not the
@@ -6199,7 +6239,7 @@ mod tests {
                 ready: true,
                 max_concurrency: 1,
                 skills: None,
-                history: None, masking: None, unready_reason: None,
+                history: None, masking: None, input_budget: None, unready_reason: None,
              request_timeout_seconds: None, }],
             runtimes: vec![agent_controller_core::ProfileRuntime {
                 profile_id: "rust".into(),

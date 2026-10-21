@@ -529,6 +529,9 @@ pub struct WorkerConfig {
     pub history_max_chars: Option<usize>,
     /// The deployment's masking window (REQ-HTE-001). None: the default window.
     pub masking: Option<agent_controller_core::MaskingProfile>,
+    /// The deployment's marks for the input of a coding request (`AGENT_WORKER_INPUT_BUDGET`). None: the default marks.
+    #[allow(dead_code)] // read by the request bound of the next increment, which stacks on this one
+    pub input_budget: Option<agent_controller_core::InputBudgetProfile>,
     /// REQ-ACI-018: the process definition a coding run walks (`AGENT_WORKER_PROCESS`, JSON, put there by
     /// the controller from the profile's `process_ref`); `None` means the built-in default.
     pub process: Option<agent_controller_core::ProcessDefinition>,
@@ -633,6 +636,7 @@ impl WorkerConfig {
             stage_skillsets: skills::parse_stage_skillsets(&env::var("AGENT_WORKER_STAGE_SKILLSETS").unwrap_or_default())?,
             history_max_chars: history::parse_history_budget(&env::var("AGENT_WORKER_HISTORY_MAX_CHARS").unwrap_or_default())?,
             masking: parse_masking_profile(&env::var("AGENT_WORKER_MASKING").unwrap_or_default())?,
+            input_budget: parse_input_budget_profile(&env::var("AGENT_WORKER_INPUT_BUDGET").unwrap_or_default())?,
             process: parse_process(&env::var("AGENT_WORKER_PROCESS").unwrap_or_default())?,
             advisor: advisor::advisor_from_env()?,
         })
@@ -667,6 +671,16 @@ fn parse_masking_profile(raw: &str) -> Result<Option<agent_controller_core::Mask
     }
     let profile: agent_controller_core::MaskingProfile = serde_json::from_str(raw).context("AGENT_WORKER_MASKING is not a valid masking profile")?;
     profile.validate().map_err(|reason| anyhow!("AGENT_WORKER_MASKING: {reason}"))?;
+    Ok(Some(profile))
+}
+
+/// `AGENT_WORKER_INPUT_BUDGET`: the deployment's input marks as JSON; empty means the default marks.
+fn parse_input_budget_profile(raw: &str) -> Result<Option<agent_controller_core::InputBudgetProfile>> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let profile: agent_controller_core::InputBudgetProfile = serde_json::from_str(raw).context("AGENT_WORKER_INPUT_BUDGET is not a valid input budget")?;
+    profile.validate().map_err(|reason| anyhow!("AGENT_WORKER_INPUT_BUDGET: {reason}"))?;
     Ok(Some(profile))
 }
 
@@ -4354,7 +4368,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
         };
         assert!(!config.model_url.contains("openai.com"));
         assert!(!config.model_url.contains("api.openai.com"));
@@ -4385,7 +4399,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
         };
         Worker::new(config).unwrap()
     }
@@ -4468,7 +4482,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
         };
         Worker::new(config).unwrap()
     }
@@ -6884,6 +6898,18 @@ mod tests {
     }
 
     #[test]
+    fn the_input_budget_is_read_from_the_job_environment_and_a_malformed_one_is_refused() {
+        assert_eq!(super::parse_input_budget_profile("").unwrap(), None, "no variable: the default marks");
+        assert_eq!(
+            super::parse_input_budget_profile(r#"{"high_chars":200000,"low_chars":150000}"#).unwrap(),
+            Some(agent_controller_core::InputBudgetProfile { high_chars: 200_000, low_chars: 150_000 })
+        );
+        assert!(super::parse_input_budget_profile(r#"{"high_chars":100,"low_chars":100}"#).is_err());
+        assert!(super::parse_input_budget_profile(r#"{"high_chars":100}"#).is_err());
+        assert!(super::parse_input_budget_profile(r#"{"high_chars":100,"low_chars":50,"extra":1}"#).is_err());
+    }
+
+    #[test]
     fn the_masking_window_is_read_from_the_job_environment_and_a_malformed_one_is_refused() {
         assert_eq!(super::parse_masking_profile("").unwrap(), None, "no variable: the default window");
         assert_eq!(
@@ -7347,7 +7373,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[], None).await.unwrap();
@@ -7378,7 +7404,7 @@ mod tests {
             platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
             max_model_rounds: 32, max_tool_calls: 256,
-            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, masking: None, process: None, advisor: None,
+            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
         };
         let turn = OpenAiCompatibleAdapter::new(&config).unwrap().stream_chat(&[], &[], None).await.unwrap();
         assert_eq!(turn.tool_calls.len(), 1);
@@ -7428,7 +7454,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[], None).await.unwrap();

@@ -882,6 +882,10 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const masking = body.masking as { window_rounds?: number; min_chars?: number } | null | undefined;
   const [maskWindow, setMaskWindow] = useState(masking?.window_rounds ? String(masking.window_rounds) : "");
   const [maskMinChars, setMaskMinChars] = useState(masking?.min_chars ? String(masking.min_chars) : "");
+  // REQ-MAR-006: the marks of the input of a coding request. Both empty: the default marks.
+  const inputBudget = body.input_budget as { high_chars?: number; low_chars?: number } | null | undefined;
+  const [inputHigh, setInputHigh] = useState(inputBudget?.high_chars ? String(inputBudget.high_chars) : "");
+  const [inputLow, setInputLow] = useState(inputBudget?.low_chars ? String(inputBudget.low_chars) : "");
   const [capabilities, setCapabilities] = useState(list(body, "capabilities").join(",") || "tool_calling,streaming");
   const [concurrency, setConcurrency] = useState(String(num(body, "max_concurrency", 1)));
   // runtime
@@ -954,6 +958,11 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           setBusy(false);
           return;
         }
+        if (!validInputBudget) {
+          setError(t("org_models.input_budget_invalid"));
+          setBusy(false);
+          return;
+        }
         next = {
           provider: providerSlug,
           model_id: modelId,
@@ -961,6 +970,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           skills: skillForm === "none" ? null : buildSkills(skills, Number(skillChars), skillForm, skillNotes, skillTools, skillSet),
           history: historyChars.trim() === "" ? null : { max_chars: Number(historyChars) },
           masking: buildMasking(maskWindow, maskMinChars),
+          input_budget: buildInputBudget(inputHigh, inputLow),
           capabilities: csv(capabilities),
           max_concurrency: Number(concurrency),
           token_limit: tokenBudgetEnabled ? Number(tokenLimit) : null,
@@ -997,6 +1007,8 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const validPromptCache = promptCacheMode !== "explicit" || gatewayMode === "enforce";
   const breakerEmpty = breakerThreshold.trim() === "" && breakerCooldown.trim() === "";
   const validMasking = maskWindow.trim() === "" === (maskMinChars.trim() === "");
+  const validInputBudget = (inputHigh.trim() === "" && inputLow.trim() === "")
+    || (Number.isInteger(Number(inputHigh)) && Number.isInteger(Number(inputLow)) && inputHigh.trim() !== "" && inputLow.trim() !== "" && Number(inputLow) > 0 && Number(inputHigh) > Number(inputLow));
   const validBreaker = breakerEmpty || (Number.isInteger(Number(breakerThreshold)) && breakerThreshold.trim() !== "" && Number(breakerThreshold) >= 1 && Number(breakerThreshold) <= 100
     && Number.isInteger(Number(breakerCooldown)) && breakerCooldown.trim() !== "" && Number(breakerCooldown) >= 1 && Number(breakerCooldown) <= 3600);
   const positiveWhole = (value: string) => value.trim() !== "" && Number.isSafeInteger(Number(value)) && Number(value) > 0;
@@ -1007,7 +1019,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const budgetConflict = tokenBudgetEnabled && validTokenBudget && Number(maxOutputTokens) > Number(tokenLimit);
   const validSlug = isValidCatalogSlug(slug);
   const slugInvalid = !editing && slug.length > 0 && !validSlug;
-  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && !budgetConflict && validMaxOutput && validRequestTimeout && validBreaker && validMasking && validPromptCache)) && (!needsConfirm || confirmExternal);
+  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && !budgetConflict && validMaxOutput && validRequestTimeout && validBreaker && validMasking && validPromptCache && validInputBudget)) && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -1195,6 +1207,13 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 <Input type="number" min={1} value={maskMinChars} placeholder={t("org_models.mask_off")} onChange={(e) => setMaskMinChars(e.target.value)} />
               </Field>
               {!validMasking && <p className="text-xs text-destructive" role="alert">{t("org_models.mask_invalid")}</p>}
+              <Field label={t("org_models.input_high")}>
+                <Input type="number" min={2} value={inputHigh} placeholder={t("org_models.input_default", { value: 400000 })} onChange={(e) => setInputHigh(e.target.value)} />
+              </Field>
+              <Field label={t("org_models.input_low")}>
+                <Input type="number" min={1} value={inputLow} placeholder={t("org_models.input_default", { value: 300000 })} onChange={(e) => setInputLow(e.target.value)} />
+              </Field>
+              {!validInputBudget && <p className="text-xs text-destructive" role="alert">{t("org_models.input_budget_invalid")}</p>}
               <Field label={t("org_models.capabilities")}><Input value={capabilities} onChange={(e) => setCapabilities(e.target.value)} /></Field>
               <Field label={t("org_models.concurrency")}><Input type="number" value={concurrency} onChange={(e) => setConcurrency(e.target.value)} /></Field>
             </>
@@ -1276,6 +1295,13 @@ export function buildSkills(
 function buildMasking(windowRounds: string, minChars: string): { window_rounds: number; min_chars: number } | null {
   if (windowRounds.trim() === "" || minChars.trim() === "") return null;
   return { window_rounds: Number(windowRounds), min_chars: Number(minChars) };
+}
+
+/// The input marks to save: nothing when both fields are empty (the default marks apply); otherwise both values. The form
+/// refuses a half-filled pair or a low mark that is not under the high one (`validInputBudget`).
+function buildInputBudget(highChars: string, lowChars: string): { high_chars: number; low_chars: number } | null {
+  if (highChars.trim() === "" || lowChars.trim() === "") return null;
+  return { high_chars: Number(highChars), low_chars: Number(lowChars) };
 }
 
 /// The body of a skill set: a name, and notes and tools when filled in.

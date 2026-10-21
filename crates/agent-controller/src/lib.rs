@@ -550,6 +550,48 @@ impl Default for MaskingProfile {
     }
 }
 
+/// The bound on the input of a coding request, per deployment (`managed-agent-operability`, REQ-MAR-006, D5): when the estimate of the
+/// request copy passes `high_chars`, old completed read-only results are replaced by pointers in one step until it is at `low_chars`;
+/// between such steps the request is only appended to. If what must stay does not fit under `high_chars`, the request is refused before
+/// it is sent. Its own deployment field, apart from `masking` (a window by age, which changes the request every round). Absent: the defaults.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputBudgetProfile {
+    pub high_chars: usize,
+    pub low_chars: usize,
+}
+
+impl InputBudgetProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.low_chars == 0 {
+            return Err("input_budget.low_chars must be greater than zero".into());
+        }
+        if self.high_chars <= self.low_chars {
+            return Err("input_budget.high_chars must be greater than input_budget.low_chars".into());
+        }
+        Ok(())
+    }
+}
+
+impl Default for InputBudgetProfile {
+    /// 400 000 characters, about 100 000 tokens, was the limit of a coding request before the bound was a setting (it kept every request
+    /// inside the context windows the coding role is admitted to); a step frees a quarter of it.
+    fn default() -> Self {
+        Self { high_chars: 400_000, low_chars: 300_000 }
+    }
+}
+
+fn deserialize_input_budget_profile<'de, D>(deserializer: D) -> Result<Option<InputBudgetProfile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let profile = Option::<InputBudgetProfile>::deserialize(deserializer)?;
+    if let Some(profile) = &profile {
+        profile.validate().map_err(serde::de::Error::custom)?;
+    }
+    Ok(profile)
+}
+
 fn deserialize_masking_profile<'de, D>(deserializer: D) -> Result<Option<MaskingProfile>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -617,6 +659,9 @@ pub struct ModelDeployment {
     pub history: Option<HistoryProfile>,
     #[serde(default, deserialize_with = "deserialize_masking_profile")]
     pub masking: Option<MaskingProfile>,
+    /// Left out of the serialized deployment when absent, so a feed without the field stays what an older controller reads.
+    #[serde(default, deserialize_with = "deserialize_input_budget_profile", skip_serializing_if = "Option::is_none")]
+    pub input_budget: Option<InputBudgetProfile>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     /// True only when enabled and the current provider/model configuration has
@@ -1705,7 +1750,7 @@ mod tests {
                     version: Some(3),
                 },
                 skills: None,
-            history: None, masking: None, unready_reason: None,
+            history: None, masking: None, input_budget: None, unready_reason: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
@@ -1781,7 +1826,7 @@ mod tests {
                 id: "model".into(), version: 1, provider: "internal".into(), model_id: "m".into(), base_url: "https://models.internal/v1".into(),
                 compatibility_profile: "openai-chat-completions-v1".into(),
                 credential_ref: SecretRef { store: "vault".into(), name: "models/coding".into(), version: None },
-                skills: None, history: None, masking: None, capabilities: Vec::new(), ready: true, unready_reason: None, max_concurrency: 8,
+                skills: None, history: None, masking: None, input_budget: None, capabilities: Vec::new(), ready: true, unready_reason: None, max_concurrency: 8,
              request_timeout_seconds: None, }],
             runtimes: vec![runtime("node-worker", 100), runtime("java-worker", 50), runtime("rust-worker", 10)],
             stack_dictionaries: [("org-1".to_owned(), ["rust", "node", "java", "kotlin"].map(String::from).to_vec())].into(),
@@ -1901,7 +1946,7 @@ mod tests {
                     version: None,
                 },
                 skills: None,
-            history: None, masking: None, unready_reason: None,
+            history: None, masking: None, input_budget: None, unready_reason: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
@@ -1972,7 +2017,7 @@ mod tests {
             compatibility_profile: "openai-chat-completions-v1".into(),
             credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
             skills: None,
-            history: None, masking: None,
+            history: None, masking: None, input_budget: None,
             capabilities: vec!["tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1,
          request_timeout_seconds: None, };
         let catalog = DispatchCatalog {
@@ -2009,7 +2054,7 @@ mod tests {
             id: id.into(), version: 1, provider: "openai-compatible".into(), model_id: format!("{id}-model"), base_url: "http://model.internal/v1".into(),
             compatibility_profile: "openai-chat-completions-v1".into(),
             credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
-            skills: None, history: None, masking: None, capabilities: vec!["tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1,
+            skills: None, history: None, masking: None, input_budget: None, capabilities: vec!["tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1,
          request_timeout_seconds: None, };
         let runtime = |profile: &str, role, deployment: &str| ProfileRuntime { profile_id: profile.into(), profile_version: 1, organization_id: None, role, deployment_id: deployment.into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] };
         let catalog = DispatchCatalog {
@@ -2047,7 +2092,7 @@ mod tests {
                 version: Some(9),
             },
             skills: None,
-            history: None, masking: None, unready_reason: None,
+            history: None, masking: None, input_budget: None, unready_reason: None,
             capabilities: vec!["tool_calling".into()],
             ready: true,
             max_concurrency: 2,
@@ -2111,6 +2156,25 @@ mod tests {
         assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"max_chars":0}"#)).is_err());
         assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"max_chars":10,"turns":3}"#)).is_err(), "an unknown field must fail, not be ignored");
         assert!(serde_json::from_str::<ModelDeployment>(&with("{}")).is_err());
+    }
+
+    #[test]
+    fn model_deployment_accepts_an_input_budget_and_refuses_a_malformed_one() {
+        let base = r#"{
+            "id":"model","version":1,"provider":"internal","model_id":"model",
+            "base_url":"http://model/v1","compatibility_profile":"openai-chat-completions-v1",
+            "credential_ref":{"store":"kubernetes","name":"model-credentials"},
+            "capabilities":[],"ready":true,"max_concurrency":1
+        }"#;
+        assert_eq!(serde_json::from_str::<ModelDeployment>(base).unwrap().input_budget, None, "no field: the defaults apply");
+        let with = |budget: &str| base.replace("\"capabilities\":[]", &format!("\"input_budget\":{budget},\"capabilities\":[]"));
+        let ok: ModelDeployment = serde_json::from_str(&with(r#"{"high_chars":200000,"low_chars":150000}"#)).unwrap();
+        assert_eq!(ok.input_budget, Some(InputBudgetProfile { high_chars: 200_000, low_chars: 150_000 }));
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100,"low_chars":0}"#)).is_err());
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100,"low_chars":100}"#)).is_err(), "the low mark is under the high one");
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100}"#)).is_err());
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100,"low_chars":50,"extra":1}"#)).is_err());
+        assert_eq!(InputBudgetProfile::default(), InputBudgetProfile { high_chars: 400_000, low_chars: 300_000 });
     }
 
     #[test]
