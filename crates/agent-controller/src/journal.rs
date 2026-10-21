@@ -17,9 +17,13 @@ pub struct JournalEntry {
     pub body: Value,
 }
 
-/// What the worker tells the platform when it could not record some entries (REQ-ARJ-006):
-/// `PUT /repos/{id}/agent-runs/{run}/journal-state`. The run is then marked incomplete from that `seq`.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+/// What the worker tells the platform about its journal: `PUT /repos/{id}/agent-runs/{run}/journal-state`.
+/// `first_missing_seq`: it could not record entries from that `seq` (REQ-ARJ-006); the run is then marked incomplete from it.
+/// `cursor`: the last `seq` it issued, said when the run ended under it; a run that is over takes entries up to the cursor and none above.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct JournalGap {
-    pub first_missing_seq: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_missing_seq: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<i32>,
 }

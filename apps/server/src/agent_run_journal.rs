@@ -203,7 +203,13 @@ pub async fn put_entry(
         return error_response(Error::Forbidden("only the run itself writes its journal".into()));
     }
     if !matches!(run.status, AgentRunStatus::Created | AgentRunStatus::Running) {
-        return error_response(Error::Conflict("the run is over; it writes no more journal".into()));
+        // A run that is over takes the tail its worker announced: entries up to the cursor it said was its last `seq`, and none above.
+        let cursor: Result<Option<(Option<i32>,)>, _> = sqlx::query_as("SELECT journal_cursor FROM agent_run WHERE id = $1").bind(run_id).fetch_optional(&state.db_pool).await;
+        match cursor {
+            Ok(Some((Some(cursor),))) if seq <= cursor => {}
+            Ok(_) => return error_response(Error::Conflict("the run is over; it writes no more journal beyond the cursor its worker announced".into())),
+            Err(error) => return error_response(Error::Other(error.to_string())),
+        }
     }
     if !run.journal_enabled {
         return error_response(Error::Conflict("no journal is written for this run: the organization's journal was off when it was created".into()));
@@ -299,9 +305,10 @@ pub async fn get_journal(
     }
 }
 
-/// `PUT /repos/{id}/agent-runs/{run_id}/journal-state` -- the run says its journal has a gap from `first_missing_seq` (REQ-ARJ-006): the worker
-/// could not record that entry after its retries. The run keeps working; its record shows the journal as incomplete from the smallest
-/// such `seq` ever reported. Only the run itself, while it is live.
+/// `PUT /repos/{id}/agent-runs/{run_id}/journal-state` -- the run says what is the matter with its journal. `first_missing_seq` (REQ-ARJ-006):
+/// the worker could not record that entry after its retries; the run keeps working, and its record shows the journal as incomplete from the
+/// smallest such `seq` ever reported. `cursor`: the last `seq` the worker issued, said when the run ended under it; entries up to it are
+/// taken after the end (`put_entry`), and the first announcement stands. Only the run itself, live or over.
 pub async fn put_gap(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -313,8 +320,14 @@ pub async fn put_gap(
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    if !(1..=MAX_SEQ).contains(&request.first_missing_seq) {
+    if request.first_missing_seq.is_none() && request.cursor.is_none() {
+        return (StatusCode::BAD_REQUEST, "say first_missing_seq, cursor or both").into_response();
+    }
+    if request.first_missing_seq.is_some_and(|seq| !(1..=MAX_SEQ).contains(&seq)) {
         return (StatusCode::BAD_REQUEST, "first_missing_seq must be 1..=1000000").into_response();
+    }
+    if request.cursor.is_some_and(|cursor| !(1..=MAX_SEQ).contains(&cursor)) {
+        return (StatusCode::BAD_REQUEST, "cursor must be 1..=1000000").into_response();
     }
     let run = match get_owned(&state, repo_id, run_id).await {
         Ok(run) => run,
@@ -326,15 +339,20 @@ pub async fn put_gap(
     if !run.journal_enabled {
         return error_response(Error::Conflict("no journal is written for this run".into()));
     }
-    let updated: Result<Option<(i32,)>, _> = sqlx::query_as(
-        "UPDATE agent_run SET journal_first_missing_seq = LEAST(COALESCE(journal_first_missing_seq, $2), $2), updated_at = now() WHERE id = $1 RETURNING journal_first_missing_seq",
+    let updated: Result<Option<(Option<i32>, Option<i32>)>, _> = sqlx::query_as(
+        "UPDATE agent_run SET
+            journal_first_missing_seq = LEAST(journal_first_missing_seq, $2),
+            journal_cursor = COALESCE(journal_cursor, $3),
+            updated_at = now()
+         WHERE id = $1 RETURNING journal_first_missing_seq, journal_cursor",
     )
     .bind(run_id)
     .bind(request.first_missing_seq)
+    .bind(request.cursor)
     .fetch_optional(&state.db_pool)
     .await;
     match updated {
-        Ok(Some((first,))) => Json(serde_json::json!({"journal_incomplete": true, "journal_first_missing_seq": first})).into_response(),
+        Ok(Some((first, cursor))) => Json(serde_json::json!({"journal_incomplete": first.is_some(), "journal_first_missing_seq": first, "journal_cursor": cursor})).into_response(),
         Ok(None) => error_response(Error::NotFound(format!("agent run {run_id}"))),
         Err(error) => error_response(Error::Other(error.to_string())),
     }

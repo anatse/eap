@@ -235,4 +235,5 @@
     <include file="0215-work-graph-version.sql" relativeToChangelogFile="true"/>
     <include file="0216-agent-task-event-definition-changed.sql" relativeToChangelogFile="true"/>
     <include file="0217-provider-usage-receipt.sql" relativeToChangelogFile="true"/>
+    <include file="0218-agent-run-journal-cursor.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

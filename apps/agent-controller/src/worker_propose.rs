@@ -492,8 +492,23 @@ mod tests {
                 let on = test_lock(&seen).iter().any(|(name, value)| name == "test_journal_enabled" && value == &json!(true));
                 return ("application/json", vec![], json!({"journal_enabled": on}).to_string());
             }
+            if path.ends_with("/journal-state") {
+                test_lock(&seen).push(("journal_state".into(), body));
+                return ("application/json", vec![], json!({"journal_incomplete": false}).to_string());
+            }
             if let Some((_, seq)) = path.split_once("/journal/") {
-                test_lock(&seen).push(("journal_entry".into(), json!({"seq": seq.parse::<i64>().unwrap_or(0), "entry": body})));
+                let seq = seq.parse::<i64>().unwrap_or(0);
+                // The server's rule for a run that is over (`agent_run_journal::put_entry`, proven there against the real server): an entry is
+                // taken only up to the cursor the run announced. This stand-in only lets the worker meet that rule.
+                let refused = {
+                    let seen = test_lock(&seen);
+                    seen.iter().any(|(name, _)| name == "test_run_over")
+                        && !seen.iter().filter(|(name, _)| name == "journal_state").any(|(_, state)| state["cursor"].as_i64().is_some_and(|cursor| seq <= cursor))
+                };
+                if refused {
+                    return ("application/json", vec![("X-Test-Status", "409 Conflict".to_owned())], "the run is over; it writes no more journal beyond its cursor".to_owned());
+                }
+                test_lock(&seen).push(("journal_entry".into(), json!({"seq": seq, "entry": body})));
                 return ("application/json", vec![], json!({"recorded": true}).to_string());
             }
             if path.ends_with("/model-requests/admit") {
@@ -555,7 +570,14 @@ mod tests {
                         }}),
                         "get_file_content" => json!({"structuredContent": {"path": "seed.txt", "content": "seed"}}),
                         "allocate_requirement_ids" => json!({"structuredContent": {"ids": ["REQ-TST-001"]}}),
-                        "submit_proposal" => json!({"structuredContent": submissions.get(submitted - 1).or_else(|| submissions.last()).cloned().unwrap_or(json!({"outcome": "created"}))}),
+                        "submit_proposal" => {
+                            let answer = submissions.get(submitted - 1).or_else(|| submissions.last()).cloned().unwrap_or(json!({"outcome": "created"}));
+                            // The platform ends a propose run inside the call that is answered `proposal_invalid`.
+                            if answer["outcome"] == "proposal_invalid" && test_lock(&seen).iter().any(|(n, _)| n == "test_platform_ends_the_run") {
+                                test_lock(&seen).push(("test_run_over".into(), json!(true)));
+                            }
+                            json!({"structuredContent": answer})
+                        }
                         "request_proposal_input" => json!({"structuredContent": {"event_id": "e-1", "run_outcome": "needs_input"}}),
                         "record_agent_run_usage" => json!({"structuredContent": {"created": false}}),
                         _ => json!({"structuredContent": {}}),
@@ -1061,6 +1083,30 @@ mod tests {
         assert!(first["result"].to_string().contains("seed"), "{first}");
         assert_eq!(second["name"], "mcp__submit_proposal");
         assert_eq!(second["arguments"]["slug"], a_submission()["slug"], "the arguments the call was made with");
+        Ok(())
+    }
+
+    /// The tail of a run the platform ended inside `submit_proposal` (`proposal_invalid`, stand run b7780376 lost seq 78): the platform's answer
+    /// to the call is the last thing the run did, and it reaches the journal -- every `seq` the worker issued is there, and no gap is reported.
+    #[tokio::test]
+    async fn the_answer_that_ended_the_run_reaches_the_journal_and_no_gap_is_reported() -> anyhow::Result<()> {
+        let (mcp, calls) = platform(vec![json!({"outcome": "proposal_invalid", "attempt": 2, "problems": [{"code": "source_not_seen"}]})]).await;
+        test_lock(&calls).push(("test_journal_enabled".into(), json!(true)));
+        test_lock(&calls).push(("test_platform_ends_the_run".into(), json!(true)));
+        let (model, _) = scripted_model(vec![
+            Err(("mcp__get_file_content", json!({"path": "seed.txt"}))),
+            Err(("mcp__submit_proposal", a_submission())),
+        ], None).await;
+        run(config(model, mcp)).await.0?;
+
+        let mut entries: Vec<(i64, Value)> = test_lock(&calls).iter().filter(|(name, _)| name == "journal_entry").map(|(_, value)| (value["seq"].as_i64().unwrap_or(0), value["entry"].clone())).collect();
+        entries.sort_by_key(|(seq, _)| *seq);
+        assert_eq!(entries.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), (1..=6).collect::<Vec<_>>(), "every entry the worker issued is there: {entries:#?}");
+        let last = &entries[5].1["body"];
+        assert_eq!((last["name"].as_str(), last["ok"].as_bool()), (Some("mcp__submit_proposal"), Some(true)));
+        assert!(last["result"].to_string().contains("proposal_invalid"), "the answer of the platform is the tail: {last}");
+        let states: Vec<Value> = test_lock(&calls).iter().filter(|(name, _)| name == "journal_state").map(|(_, value)| value.clone()).collect();
+        assert_eq!(states, [json!({"cursor": 6})], "the worker announced the last seq it issued, and reported no gap");
         Ok(())
     }
 
