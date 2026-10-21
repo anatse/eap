@@ -175,6 +175,24 @@ pub fn resolve_skill_set(skills: Option<&Value>, sets: &BTreeMap<&str, &CatalogE
     (Some(profile), false)
 }
 
+/// Parses one profile of a deployment. A profile that does not parse gives `None` and the reason
+/// `configuration:<profile>.<field>` (`configuration:<profile>` when the error names no field), so the
+/// deployment is seen not to run instead of running without it.
+fn profile_or_reason<T: serde::de::DeserializeOwned>(profile: &str, value: Value, reasons: &mut Vec<String>) -> Option<T> {
+    match serde_json::from_value::<T>(value) {
+        Ok(parsed) => Some(parsed),
+        Err(error) => {
+            let message = error.to_string();
+            let field = message.split('`').nth(1).filter(|field| !field.is_empty() && !field.contains(' '));
+            reasons.push(match field {
+                Some(field) => format!("configuration:{profile}.{field}"),
+                None => format!("configuration:{profile}"),
+            });
+            None
+        }
+    }
+}
+
 /// Projects catalog entities into the controller's document. Pure: the same
 /// entities always give the same document.
 ///
@@ -268,9 +286,12 @@ pub fn build_catalog(
             // tools. The controller denies unknown fields, so the reference is resolved
             // here and it is given an ordinary profile.
             let (skills_body, set_missing) = resolve_skill_set(e.body.get("skills"), &skillsets);
-            let skills = skills_body.and_then(|v| serde_json::from_value::<SkillProfile>(v).ok());
-            let history = e.body.get("history").filter(|v| !v.is_null()).and_then(|v| serde_json::from_value::<HistoryProfile>(v.clone()).ok());
-            let masking = e.body.get("masking").filter(|v| !v.is_null()).and_then(|v| serde_json::from_value::<MaskingProfile>(v.clone()).ok());
+            // A profile this version cannot parse (a field it does not know: the server and the controller are of different
+            // versions) is not dropped quietly: the deployment is not ready, and says which profile and field (REQ-MAR-001).
+            let mut unreadable: Vec<String> = Vec::new();
+            let skills = skills_body.and_then(|v| profile_or_reason::<SkillProfile>("skills", v, &mut unreadable));
+            let history = e.body.get("history").filter(|v| !v.is_null()).and_then(|v| profile_or_reason::<HistoryProfile>("history", v.clone(), &mut unreadable));
+            let masking = e.body.get("masking").filter(|v| !v.is_null()).and_then(|v| profile_or_reason::<MaskingProfile>("masking", v.clone(), &mut unreadable));
             Some(ModelDeployment {
                 // Runs and budgets use the stable organization-scoped catalog identity.
                 id: e.id.to_string(),
@@ -291,7 +312,9 @@ pub fn build_catalog(
                 ready: flag(&e.body, "enabled")
                     && flag(&provider.body, "enabled")
                     && !set_missing
+                    && unreadable.is_empty()
                     && ready_deployments.contains(&e.id),
+                unready_reason: unreadable.into_iter().next(),
                 max_concurrency: number(&e.body, "max_concurrency") as u32,
                 request_timeout_seconds: e.body.get("request_timeout_seconds").and_then(Value::as_u64),
             })
