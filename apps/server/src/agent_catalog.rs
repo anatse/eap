@@ -488,6 +488,7 @@ mod tests {
             ("skills", json!({"max_chars": 4000, "form": "json-call", "future_field": 1})),
             ("history", json!({"max_chars": 100, "future_field": 1})),
             ("masking", json!({"window_rounds": 2, "min_chars": 700, "future_field": 1})),
+            ("input_budget", json!({"high_chars": 200_000, "low_chars": 150_000, "future_field": 1})),
         ];
         for (name, bad) in profiles {
             let mut entities = with_a_set("Set words.", 1);
@@ -507,6 +508,22 @@ mod tests {
             assert_eq!(served["unready_reason"], json!(format!("configuration:{name}.future_field")), "{served}");
             assert!(DispatchCatalog::from_json(&serde_json::to_vec(&catalog).unwrap()).is_ok(), "{name}: the controller accepts the feed that says so");
         }
+    }
+
+    /// REQ-MAR-006 (task 6.8): the input marks on the deployment card are what the controller's catalog holds; without them the field is
+    /// absent from the feed, so a controller older than the field still reads it.
+    #[test]
+    fn the_input_budget_of_a_deployment_reaches_the_controller_catalog() {
+        let mut entities = with_a_set("Set words.", 1);
+        let before = build_test_catalog(&entities, &HashSet::new());
+        assert_eq!(before.deployments[0].input_budget, None, "no field: the default marks");
+        assert!(!serde_json::to_string(&before).unwrap().contains("input_budget"), "no marks add no key to the feed");
+        for e in entities.iter_mut().filter(|e| e.kind == CatalogKind::Deployment) {
+            e.body["input_budget"] = json!({"high_chars": 200_000, "low_chars": 150_000});
+        }
+        let catalog = build_test_catalog(&entities, &HashSet::new());
+        assert_eq!(catalog.deployments[0].input_budget, Some(agent_controller_core::InputBudgetProfile { high_chars: 200_000, low_chars: 150_000 }));
+        assert!(DispatchCatalog::from_json(&serde_json::to_vec(&catalog).unwrap()).is_ok());
     }
 
     #[test]
