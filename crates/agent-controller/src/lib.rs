@@ -622,6 +622,11 @@ pub struct ModelDeployment {
     /// True only when enabled and the current provider/model configuration has
     /// a successful verification or an explicit administrator acceptance.
     pub ready: bool,
+    /// Why a deployment that is otherwise enabled is not ready: `configuration:<profile>.<field>` when the catalog could not
+    /// parse its `skills`, `history` or `masking` (REQ-MAR-001). `None` when it is ready or simply not marked so. Like
+    /// `AgentProfile::unready_reason`; a controller older than this field refuses the feed that carries it, so it is updated first.
+    #[serde(default)]
+    pub unready_reason: Option<String>,
     pub max_concurrency: u32,
     /// Seconds of silence from the provider after which the worker gives a model request up; the deployment's own
     /// setting. `None` means the default of the worker (180 s).
@@ -965,7 +970,8 @@ impl DispatchCatalog {
                 continue;
             }
             if !profile.ready || !deployment.ready {
-                excluded.push(format!("{key}:{}", profile.unready_reason.as_deref().filter(|_| !profile.ready).unwrap_or("not_ready")));
+                let reason = if !profile.ready { profile.unready_reason.as_deref() } else { deployment.unready_reason.as_deref() };
+                excluded.push(format!("{key}:{}", reason.unwrap_or("not_ready")));
                 continue;
             }
             if profile.isolation < request.requirements.minimum_isolation {
@@ -1699,7 +1705,7 @@ mod tests {
                     version: Some(3),
                 },
                 skills: None,
-            history: None, masking: None,
+            history: None, masking: None, unready_reason: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
@@ -1775,7 +1781,7 @@ mod tests {
                 id: "model".into(), version: 1, provider: "internal".into(), model_id: "m".into(), base_url: "https://models.internal/v1".into(),
                 compatibility_profile: "openai-chat-completions-v1".into(),
                 credential_ref: SecretRef { store: "vault".into(), name: "models/coding".into(), version: None },
-                skills: None, history: None, masking: None, capabilities: Vec::new(), ready: true, max_concurrency: 8,
+                skills: None, history: None, masking: None, capabilities: Vec::new(), ready: true, unready_reason: None, max_concurrency: 8,
              request_timeout_seconds: None, }],
             runtimes: vec![runtime("node-worker", 100), runtime("java-worker", 50), runtime("rust-worker", 10)],
             stack_dictionaries: [("org-1".to_owned(), ["rust", "node", "java", "kotlin"].map(String::from).to_vec())].into(),
@@ -1841,6 +1847,28 @@ mod tests {
         assert_eq!(dispatch_for(&catalog, Some("org-1"), &["rust"]).0.unwrap().profile.id, "rust-worker");
     }
 
+    /// REQ-MAR-001: a deployment the feed gives as not ready for a profile the catalog could not parse (`unready_reason`) takes no task, the
+    /// refusal names the profile and field instead of the general `not_ready`, and the feed that carries the reason parses as a document.
+    #[test]
+    fn a_deployment_with_an_unreadable_profile_takes_no_task_and_the_refusal_names_the_field() {
+        let mut catalog = stack_catalog();
+        let document = serde_json::to_vec(&catalog).unwrap();
+        for deployment in &mut catalog.deployments {
+            deployment.ready = false;
+            deployment.unready_reason = Some("configuration:skills.future_field".into());
+        }
+        let parsed = DispatchCatalog::from_json(&serde_json::to_vec(&catalog).unwrap()).expect("the feed with a reason parses");
+        assert!(DispatchCatalog::from_json(&document).is_ok(), "a feed without the field parses as before");
+        let Err(DispatchError::NoEligibleProfile { excluded }) = dispatch_for(&parsed, Some("org-1"), &["rust"]).0 else { panic!("a deployment with an unreadable profile must not take the task") };
+        assert!(excluded.iter().any(|reason| reason == "rust-worker@1:configuration:skills.future_field"), "{excluded:?}");
+        // A deployment that is not ready without a reason keeps the general word.
+        for deployment in &mut catalog.deployments {
+            deployment.unready_reason = None;
+        }
+        let Err(DispatchError::NoEligibleProfile { excluded }) = dispatch_for(&catalog, Some("org-1"), &["rust"]).0 else { panic!("not ready takes no task") };
+        assert!(excluded.iter().any(|reason| reason == "rust-worker@1:not_ready"), "{excluded:?}");
+    }
+
     /// The dictionary is the organization's own. Another organization's `rust` is a hint; when the organization is not known, a tag in any
     /// dictionary still counts as a requirement rather than being relaxed into a hint by a failed lookup.
     #[test]
@@ -1873,7 +1901,7 @@ mod tests {
                     version: None,
                 },
                 skills: None,
-            history: None, masking: None,
+            history: None, masking: None, unready_reason: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
@@ -1945,7 +1973,7 @@ mod tests {
             credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
             skills: None,
             history: None, masking: None,
-            capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
+            capabilities: vec!["tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1,
          request_timeout_seconds: None, };
         let catalog = DispatchCatalog {
             stack_dictionaries: Default::default(),
@@ -1981,7 +2009,7 @@ mod tests {
             id: id.into(), version: 1, provider: "openai-compatible".into(), model_id: format!("{id}-model"), base_url: "http://model.internal/v1".into(),
             compatibility_profile: "openai-chat-completions-v1".into(),
             credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
-            skills: None, history: None, masking: None, capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
+            skills: None, history: None, masking: None, capabilities: vec!["tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1,
          request_timeout_seconds: None, };
         let runtime = |profile: &str, role, deployment: &str| ProfileRuntime { profile_id: profile.into(), profile_version: 1, organization_id: None, role, deployment_id: deployment.into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] };
         let catalog = DispatchCatalog {
@@ -2019,7 +2047,7 @@ mod tests {
                 version: Some(9),
             },
             skills: None,
-            history: None, masking: None,
+            history: None, masking: None, unready_reason: None,
             capabilities: vec!["tool_calling".into()],
             ready: true,
             max_concurrency: 2,

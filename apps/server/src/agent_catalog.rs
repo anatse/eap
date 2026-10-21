@@ -478,6 +478,37 @@ mod tests {
         assert_eq!(catalog.deployments[0].masking, Some(agent_controller_core::MaskingProfile { window_rounds: 2, min_chars: 700 }));
     }
 
+    /// REQ-MAR-001: a profile of a deployment (`skills`, `history`, `masking`) that this version cannot parse -- a field it does not know,
+    /// the controller and the server being of different versions -- makes the deployment not ready with the reason `configuration` and the
+    /// name of the field. It is not dropped quietly, leaving a deployment that is ready and runs a Job without its profile. The feed is
+    /// the real `build_catalog`; the unknown field is the one the `deny_unknown_fields` of the profile types exist to catch.
+    #[test]
+    fn a_deployment_profile_the_catalog_cannot_parse_is_not_ready_and_names_the_field() {
+        let profiles = [
+            ("skills", json!({"max_chars": 4000, "form": "json-call", "future_field": 1})),
+            ("history", json!({"max_chars": 100, "future_field": 1})),
+            ("masking", json!({"window_rounds": 2, "min_chars": 700, "future_field": 1})),
+        ];
+        for (name, bad) in profiles {
+            let mut entities = with_a_set("Set words.", 1);
+            for e in entities.iter_mut().filter(|e| e.kind == CatalogKind::Deployment) {
+                e.body["skills"] = json!({"max_chars": 4000, "form": "json-call", "notes": "Own words."});
+            }
+            let ready = build_test_catalog(&entities, &HashSet::new());
+            assert!(ready.deployments[0].ready, "{name}: the deployment is ready before the profile is spoiled");
+            assert_eq!(serde_json::to_value(&ready.deployments[0]).unwrap()["unready_reason"], Value::Null);
+
+            for e in entities.iter_mut().filter(|e| e.kind == CatalogKind::Deployment) {
+                e.body[name] = bad.clone();
+            }
+            let catalog = build_test_catalog(&entities, &HashSet::new());
+            let served = serde_json::to_value(&catalog.deployments[0]).unwrap();
+            assert_eq!(served["ready"], json!(false), "{name}: a profile the catalog cannot parse must not be dispatched, not run without the profile: {served}");
+            assert_eq!(served["unready_reason"], json!(format!("configuration:{name}.future_field")), "{served}");
+            assert!(DispatchCatalog::from_json(&serde_json::to_vec(&catalog).unwrap()).is_ok(), "{name}: the controller accepts the feed that says so");
+        }
+    }
+
     #[test]
     fn a_runtime_or_rule_of_a_profile_that_no_longer_exists_is_left_out() {
         let mut entities = catalog_after_a_profile_edit();
