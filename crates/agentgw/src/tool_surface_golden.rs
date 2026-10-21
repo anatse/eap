@@ -66,3 +66,18 @@ fn the_tool_surface_is_the_one_the_golden_file_records() {
 fn the_tool_surface_does_not_depend_on_the_order_it_is_listed_in() {
     assert_eq!(surface(), surface());
 }
+
+/// The model of a `propose` run is shown the compact form of this surface (`compact_tool`: a type per
+/// parameter). `repair` is `Option<struct>`, which the router declares as `anyOf: [{$ref}, {type: null}]`
+/// with no `type` of its own; the compact form once turned that into a string, the model sent the repair
+/// as a string, and the platform refused it (`expected struct ProposalRepairParam`).
+#[test]
+fn the_compact_submit_proposal_tool_declares_repair_as_an_object() {
+    let info = AgentGateway::registered_tool_names().into_iter().find(|t| t.name == "submit_proposal").expect("submit_proposal is registered");
+    let compact = agent_controller_core::propose::compact_tool("submit_proposal", info.description.as_deref(), &info.input_schema, &["repo_id"]);
+    let properties = &compact["function"]["parameters"]["properties"];
+    assert_eq!(properties["repair"]["type"], "object", "{properties}");
+    assert_eq!(properties["specs"]["type"], "array", "{properties}");
+    assert_eq!(properties["review_replies"]["type"], "array", "{properties}");
+    assert_eq!(properties["slug"]["type"], "string", "{properties}");
+}

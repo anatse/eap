@@ -178,6 +178,36 @@ pub fn canonical_tool_name<'a>(name: &str, offered: &'a [String]) -> Option<&'a 
     }
 }
 
+/// The type a parameter declares, for the compact form. An optional struct is not `{"type": ...}` in the
+/// platform's schema but `{"anyOf": [{"$ref": "#/$defs/Name"}, {"type": "null"}]}`: the first variant that
+/// is not `null` gives the type, and a `$ref` is read from the definitions of the tool's own schema. Only a
+/// parameter that declares nothing at all is a string (the form a small model fills in as free text).
+fn declared_type(spec: &Value, root: &Value, depth: u8) -> Value {
+    if depth > 4 {
+        return json!("string");
+    }
+    match spec.get("type") {
+        Some(Value::Array(kinds)) => {
+            return kinds.iter().find(|kind| kind.as_str() != Some("null")).cloned().unwrap_or(json!("string"));
+        }
+        Some(kind) => return kind.clone(),
+        None => {}
+    }
+    if let Some(name) = spec.get("$ref").and_then(Value::as_str).and_then(|reference| reference.rsplit('/').next()) {
+        let definition = ["$defs", "definitions"].iter().find_map(|section| root.get(*section).and_then(|defs| defs.get(name)));
+        if let Some(definition) = definition {
+            return declared_type(definition, root, depth + 1);
+        }
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        let mut variants = spec.get(key).and_then(Value::as_array).into_iter().flatten().filter(|variant| variant.get("type").and_then(Value::as_str) != Some("null"));
+        if let Some(variant) = variants.next() {
+            return declared_type(variant, root, depth + 1);
+        }
+    }
+    json!("string")
+}
+
 /// The compact function schema shared by the production worker and the safe
 /// admission harness. The MCP registry is the source of truth; this only
 /// removes prose/schema noise that small models do not need.
@@ -201,16 +231,7 @@ pub fn compact_tool(
             .iter()
             .filter(|(key, _)| !excluded.contains(&key.as_str()))
         {
-            let kind = match spec.get("type") {
-                Some(Value::Array(kinds)) => kinds
-                    .iter()
-                    .find(|kind| kind.as_str() != Some("null"))
-                    .cloned()
-                    .unwrap_or(json!("string")),
-                Some(kind) => kind.clone(),
-                None => json!("string"),
-            };
-            properties.insert(key.clone(), json!({"type": kind}));
+            properties.insert(key.clone(), json!({"type": declared_type(spec, schema, 0)}));
         }
     }
     let required: Vec<Value> = schema
@@ -469,5 +490,49 @@ mod tests {
         assert_eq!(tool_choice(true), None);
         assert!(system_prompt(None, true).contains("JSON object"));
         assert!(system_prompt(None, false).contains("supplied function tools"));
+    }
+
+    fn compact_types(schema: Value) -> Value {
+        let compact = compact_tool("t", Some("Does a thing. More prose."), &schema, &["repo_id"]);
+        compact["function"]["parameters"]["properties"].clone()
+    }
+
+    #[test]
+    fn an_optional_struct_is_shown_as_an_object_not_as_text() {
+        let types = compact_types(json!({
+            "type": "object",
+            "properties": {
+                "repo_id": {"type": "string"},
+                "repair": {"anyOf": [{"$ref": "#/$defs/Repair"}, {"type": "null"}]},
+                "inline": {"oneOf": [{"type": "null"}, {"type": "array", "items": {"type": "string"}}]},
+                "kind": {"$ref": "#/$defs/Kind"},
+                "nullable": {"type": ["integer", "null"]},
+                "plain": {"type": "string"},
+                "unknown": {"$ref": "#/$defs/Missing"},
+                "undeclared": {}
+            },
+            "$defs": {
+                "Repair": {"type": "object", "properties": {"expected_candidate_hash": {"type": "string"}}},
+                "Kind": {"type": "string", "enum": ["a", "b"]}
+            }
+        }));
+        assert_eq!(types["repair"]["type"], "object", "{types}");
+        assert_eq!(types["inline"]["type"], "array", "{types}");
+        assert_eq!(types["kind"]["type"], "string", "{types}");
+        assert_eq!(types["nullable"]["type"], "integer", "{types}");
+        assert_eq!(types["plain"]["type"], "string", "{types}");
+        assert_eq!(types["unknown"]["type"], "string", "{types}");
+        assert_eq!(types["undeclared"]["type"], "string", "{types}");
+        assert!(types.get("repo_id").is_none(), "{types}");
+    }
+
+    #[test]
+    fn a_reference_cycle_does_not_loop() {
+        let types = compact_types(json!({
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/A"}},
+            "$defs": {"A": {"$ref": "#/$defs/A"}}
+        }));
+        assert_eq!(types["a"]["type"], "string", "{types}");
     }
 }
