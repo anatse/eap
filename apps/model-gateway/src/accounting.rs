@@ -59,14 +59,17 @@ impl UsageScanner {
         let usage = &event["usage"];
         if let (Some(input), Some(output)) = (usage["prompt_tokens"].as_i64(), usage["completion_tokens"].as_i64()) {
             self.usage = Some((input, output));
-            let cached = usage["prompt_tokens_details"]["cached_tokens"].as_i64();
+            let cache_read = usage["prompt_cache_hit_tokens"].as_i64()
+                .or_else(|| usage["prompt_tokens_details"]["cached_tokens"].as_i64());
+            let uncached = usage["prompt_cache_miss_tokens"].as_i64()
+                .or_else(|| cache_read.and_then(|cached| input.checked_sub(cached)));
             self.provider_usage = Some(serde_json::json!({
                 "original": usage,
                 "normalized": {
                     "input_tokens": input,
-                    "uncached_input_tokens": cached.and_then(|value| input.checked_sub(value)),
-                    "cache_read_input_tokens": cached,
-                    "cache_write_input_tokens": null,
+                    "uncached_input_tokens": uncached,
+                    "cache_read_input_tokens": cache_read,
+                    "cache_write_input_tokens": usage["prompt_cache_write_tokens"].as_i64(),
                     "output_tokens": output,
                     "total_tokens": usage["total_tokens"].as_i64()
                 },

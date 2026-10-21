@@ -18,6 +18,34 @@ const FIRST_EVENT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"first\"
 const LAST_EVENT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"last\"}}]}\n\ndata: [DONE]\n\n";
 /// The end of a stream that reports what the answer took, as a provider does when asked with `stream_options.include_usage`.
 const USAGE_TAIL: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"more\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":30},\"completion_tokens\":7,\"total_tokens\":47}}\n\ndata: [DONE]\n\n";
+const DEEPSEEK_USAGE_TAIL: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10,\"prompt_cache_hit_tokens\":2,\"prompt_cache_miss_tokens\":5,\"prompt_cache_write_tokens\":4,\"credit\":0.0123}}\n\ndata: [DONE]\n\n";
+/// REQ-MAR-010: the configured provider's cache counters survive the real gateway stream and durable usage ledger.
+#[tokio::test]
+async fn deepseek_usage_counters_survive_the_gateway_and_ledger() {
+    let stand = stand().await;
+    let provider = provider_scripted(false, 200, DEEPSEEK_USAGE_TAIL, false).await;
+    let org = org(&stand.pool).await;
+    let deployment = quota_deployment(&stand, org, &provider.url, reservation() * 10, serde_json::json!({})).await;
+    let run = run(&stand, &deployment).await;
+
+    let response = call_with(&stand, deployment.id, &run.token, Some(("deepseek-usage-1", "coding")), REQUEST_BODY).await;
+    assert_eq!(response.status(), 200);
+    read_to_end(response).await.unwrap();
+    let outcome = settled(&stand, deployment.id, "deepseek-usage-1").await;
+    assert_eq!((outcome.1, outcome.2), (Some(7), Some(3)));
+
+    let receipt: serde_json::Value = sqlx::query_scalar("SELECT provider_usage FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = 'deepseek-usage-1'")
+        .bind(deployment.id).fetch_one(&stand.pool).await.unwrap();
+    assert_eq!(receipt["original"]["prompt_cache_hit_tokens"], 2);
+    assert_eq!(receipt["original"]["prompt_cache_miss_tokens"], 5);
+    assert_eq!(receipt["original"]["prompt_cache_write_tokens"], 4);
+    assert_eq!(receipt["original"]["credit"], 0.0123);
+    assert_eq!(receipt["normalized"]["cache_read_input_tokens"], 2);
+    assert_eq!(receipt["normalized"]["uncached_input_tokens"], 5);
+    assert_eq!(receipt["normalized"]["cache_write_input_tokens"], 4);
+    assert_eq!(receipt["normalized"]["input_tokens"], 7, "cache hits are already in total input");
+    assert_eq!(receipt["normalized"]["output_tokens"], 3);
+}
 const SERVICE_TOKEN: &str = "control-plane-service-token-4711";
 const PLATFORM_KEY: &str = "sk-platform-key-4711";
 /// The request every test sends: `field_the_gateway_does_not_know` is a field the typed `ModelRequest` has no place for.
