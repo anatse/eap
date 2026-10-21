@@ -14,6 +14,7 @@ pub struct UsageScanner {
     line: Vec<u8>,
     skipping: bool,
     usage: Option<(i64, i64)>,
+    provider_usage: Option<serde_json::Value>,
 }
 
 impl UsageScanner {
@@ -46,6 +47,11 @@ impl UsageScanner {
         self.usage
     }
 
+    pub fn provider_usage(&mut self) -> Option<serde_json::Value> {
+        if !self.line.is_empty() && !self.skipping { self.read_line(); }
+        self.provider_usage.clone()
+    }
+
     fn read_line(&mut self) {
         let Ok(text) = std::str::from_utf8(&self.line) else { return };
         let Some(payload) = text.trim().strip_prefix("data:") else { return };
@@ -53,6 +59,19 @@ impl UsageScanner {
         let usage = &event["usage"];
         if let (Some(input), Some(output)) = (usage["prompt_tokens"].as_i64(), usage["completion_tokens"].as_i64()) {
             self.usage = Some((input, output));
+            let cached = usage["prompt_tokens_details"]["cached_tokens"].as_i64();
+            self.provider_usage = Some(serde_json::json!({
+                "original": usage,
+                "normalized": {
+                    "input_tokens": input,
+                    "uncached_input_tokens": cached.and_then(|value| input.checked_sub(value)),
+                    "cache_read_input_tokens": cached,
+                    "cache_write_input_tokens": null,
+                    "output_tokens": output,
+                    "total_tokens": usage["total_tokens"].as_i64()
+                },
+                "cost": {"amount_micros": null, "currency": null, "price_source": null, "price_version": null}
+            }));
         }
     }
 }
@@ -193,9 +212,9 @@ impl Settlement {
         matches!(self, Self::Shadow(_))
     }
 
-    pub async fn settle(&self, ledger: &dyn ModelLedger, outcome: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) {
+    pub async fn settle(&self, ledger: &dyn ModelLedger, outcome: &str, input_tokens: Option<i64>, output_tokens: Option<i64>, provider_usage: Option<serde_json::Value>) {
         match self {
-            Self::Run(request) => settle(ledger, request, outcome, input_tokens, output_tokens).await,
+            Self::Run(request) => settle(ledger, request, outcome, input_tokens, output_tokens, provider_usage).await,
             Self::Shadow(call) => call.observe(outcome, input_tokens, output_tokens).await,
             Self::Diagnostic { deployment_id, request_key } => {
                 // A diagnostic has no breaker and no outcome: only its tokens are recorded. A failed write is tried once more, as the server did.
@@ -215,7 +234,7 @@ impl Settlement {
 }
 
 /// Writes what the request took. The ledger takes the first final record of a request and repeats the same one, so this is safe to call again.
-pub async fn settle(ledger: &dyn ModelLedger, request: &AdmittedRequest, outcome: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) {
+pub async fn settle(ledger: &dyn ModelLedger, request: &AdmittedRequest, outcome: &str, input_tokens: Option<i64>, output_tokens: Option<i64>, provider_usage: Option<serde_json::Value>) {
     let event = NewDeploymentTokenUsageEvent {
         deployment_catalog_entity_id: request.deployment_id,
         repo_id: request.repo_id,
@@ -225,6 +244,7 @@ pub async fn settle(ledger: &dyn ModelLedger, request: &AdmittedRequest, outcome
         origin: request.origin.clone(),
         input_tokens,
         output_tokens,
+        provider_usage,
         request_outcome: outcome.to_owned(),
     };
     if let Err(error) = ledger.record_deployment_usage(event).await {

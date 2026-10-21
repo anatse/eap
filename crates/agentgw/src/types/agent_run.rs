@@ -275,6 +275,8 @@ pub struct RecordAgentRunUsageParams {
     #[serde(default)] pub deployment_catalog_entity_id: Option<Uuid>,
     #[serde(default)] pub input_tokens: Option<i64>,
     #[serde(default)] pub output_tokens: Option<i64>,
+    /// Provider counters with their normalized interpretation and price evidence (or explicit unknowns).
+    #[serde(default)] pub provider_usage: Option<serde_json::Value>,
     pub request_outcome: String,
 }
 
@@ -288,6 +290,7 @@ pub struct RecordAgentRunUsageOutput {
     pub origin: String,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    pub provider_usage: Option<serde_json::Value>,
     pub is_unknown: bool,
     pub request_outcome: String,
     pub server_recorded_at: chrono::DateTime<chrono::Utc>,

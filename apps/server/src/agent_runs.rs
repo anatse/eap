@@ -1184,6 +1184,7 @@ pub struct RecordDeploymentUsageRequest {
     #[serde(default)] pub deployment_catalog_entity_id: Option<Uuid>,
     #[serde(default)] pub input_tokens: Option<i64>,
     #[serde(default)] pub output_tokens: Option<i64>,
+    #[serde(default)] pub provider_usage: Option<serde_json::Value>,
     pub request_outcome: String,
 }
 
@@ -1264,6 +1265,7 @@ pub struct DeploymentUsageEventResponse {
     pub origin: String,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    pub provider_usage: Option<serde_json::Value>,
     pub is_unknown: bool,
     pub request_outcome: String,
     pub server_recorded_at: chrono::DateTime<chrono::Utc>,
@@ -1296,6 +1298,7 @@ pub async fn record_deployment_usage(
         deployment_catalog_entity_id: deployment_id, repo_id, agent_run_id: run_id,
         subject: claims.subject, request_key: request.request_key, origin: request.origin,
         input_tokens: request.input_tokens, output_tokens: request.output_tokens,
+        provider_usage: request.provider_usage,
         request_outcome: request.request_outcome,
     };
     match state.model_ledger.record_deployment_usage(input).await {
@@ -1306,6 +1309,7 @@ pub async fn record_deployment_usage(
                 repo_id: event.repo_id.as_uuid(), agent_run_id: event.agent_run_id,
                 request_key: event.request_key, origin: event.origin, input_tokens: event.input_tokens,
                 output_tokens: event.output_tokens, is_unknown: event.is_unknown,
+                provider_usage: event.provider_usage,
                 request_outcome: event.request_outcome, server_recorded_at: event.server_recorded_at, created,
             }),
         ).into_response(),

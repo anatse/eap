@@ -73,7 +73,7 @@ use model_gateway::admission::{admit_call, CallingRun};
         };
         let report = |key: &str, output: Option<i64>| model_core::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment, repo_id, agent_run_id: run_id, subject: subject.clone(), request_key: key.into(), origin: "explore".into(),
-            input_tokens: Some(300), output_tokens: output, request_outcome: if output.is_some() { "success" } else { "transient_failure" }.into(),
+            input_tokens: Some(300), output_tokens: output, provider_usage: None, request_outcome: if output.is_some() { "success" } else { "transient_failure" }.into(),
         };
         match case.seed {
             Seed::Nothing => {}

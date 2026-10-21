@@ -46,6 +46,7 @@ use uuid::Uuid;
         let request = |request_key: &str, subject: &str, input_tokens, output_tokens| NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment_id, repo_id, agent_run_id: run_id,
             subject: subject.into(), request_key: request_key.into(), origin: "propose".into(), input_tokens, output_tokens,
+            provider_usage: None,
             request_outcome: "success".into(),
         };
         for key in ["req-1", "req-2"] {
@@ -54,14 +55,24 @@ use uuid::Uuid;
                 request_key: key.into(), origin: "propose".into(), estimated_input_tokens: 20, max_output_tokens: None,
             }, None, None).await.unwrap().expect("an unbudgeted model request is admitted");
         }
-        let (first, created) = ledger.record_deployment_usage(request("req-1", "agent-a", Some(0), Some(15))).await.unwrap();
+        let provider_usage = serde_json::json!({"original": {"prompt_tokens": 0, "prompt_tokens_details": {"cached_tokens": 0}}, "normalized": {"input_tokens": 0, "cache_read_input_tokens": 0}, "cost": null});
+        let mut first_request = request("req-1", "agent-a", Some(0), Some(15));
+        first_request.provider_usage = Some(provider_usage.clone());
+        let (first, created) = ledger.record_deployment_usage(first_request).await.unwrap();
         assert!(!created, "the admission already created the durable event");
         assert!(!first.is_unknown, "known zero input is still a complete usage report");
-        let (repeat, created) = ledger.record_deployment_usage(request("req-1", "agent-a", Some(0), Some(15))).await.unwrap();
+        assert_eq!(first.provider_usage, Some(provider_usage.clone()), "the raw receipt survives the real ledger write");
+        let mut retry = request("req-1", "agent-a", Some(0), Some(15));
+        retry.provider_usage = Some(provider_usage);
+        let (repeat, created) = ledger.record_deployment_usage(retry).await.unwrap();
         assert!(!created);
         assert_eq!(repeat.id, first.id);
         let conflict = ledger.record_deployment_usage(request("req-1", "agent-a", Some(1), Some(15))).await;
         assert!(matches!(conflict, Err(Error::Conflict(_))), "conflicting retries must not overwrite usage: {conflict:?}");
+        let mut conflicting_receipt = request("req-1", "agent-a", Some(0), Some(15));
+        conflicting_receipt.provider_usage = Some(serde_json::json!({"original": {"cached": 1}}));
+        let conflict = ledger.record_deployment_usage(conflicting_receipt).await;
+        assert!(matches!(conflict, Err(Error::Conflict(_))), "a retry cannot replace the first provider receipt: {conflict:?}");
         let partial = ledger.record_deployment_usage(request("req-2", "agent-a", Some(12), None)).await.unwrap().0;
         assert!(partial.is_unknown);
         assert_eq!(partial.input_tokens, Some(12));
@@ -100,6 +111,7 @@ use uuid::Uuid;
             deployment_catalog_entity_id: deployment_id, repo_id, agent_run_id: run_id,
             subject: "agent-a".into(), request_key: "never-admitted".into(), origin: "propose".into(),
             input_tokens: Some(1), output_tokens: Some(1), request_outcome: "success".into(),
+            provider_usage: None,
         }).await;
         assert!(matches!(receipt, Err(Error::Forbidden(_))), "a caller cannot mint model receipts without an admission: {receipt:?}");
     }
@@ -148,6 +160,7 @@ use uuid::Uuid;
             deployment_catalog_entity_id: advisor, repo_id, agent_run_id: run_id, subject: "agent-a".into(),
             request_key: "advisor-1".into(), origin: "advisor-plan".into(), input_tokens: Some(3), output_tokens: Some(2),
             request_outcome: "transient_failure".into(),
+            provider_usage: None,
         }).await.unwrap();
         assert!(!created, "the receipt finalizes the admitted request");
         assert_eq!(receipt.request_outcome, "transient_failure");
@@ -208,6 +221,7 @@ use uuid::Uuid;
             self.ledger.record_deployment_usage(NewDeploymentTokenUsageEvent {
                 deployment_catalog_entity_id: self.deployment, repo_id: self.repo_id, agent_run_id: self.run_id, subject: "agent-a".into(),
                 request_key: key.into(), origin: "coding".into(), input_tokens: Some(1), output_tokens: Some(1), request_outcome: outcome.into(),
+                provider_usage: None,
             }).await.unwrap().1
         }
 
@@ -461,6 +475,7 @@ use uuid::Uuid;
         let stranger = f.ledger.record_deployment_usage(NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: f.deployment, repo_id: f.repo_id, agent_run_id: f.run_id, subject: "agent-b".into(),
             request_key: "owned:1".into(), origin: "coding".into(), input_tokens: Some(1), output_tokens: Some(1), request_outcome: "success".into(),
+            provider_usage: None,
         }).await;
         assert!(matches!(stranger, Err(Error::Forbidden(_))), "another subject cannot report for the run: {stranger:?}");
         let state: String = sqlx::query_scalar("SELECT request_state FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = 'owned:1'")

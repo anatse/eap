@@ -3734,6 +3734,21 @@ export interface DeploymentTokenBudget {
   history_started_at: string | null;
   history_complete: boolean;
   approximate_mode: boolean;
+  usage_receipts?: Array<{
+    id: string;
+    agent_run_id: string;
+    request_key: string;
+    origin: string;
+    request_state: string;
+    server_recorded_at: string | null;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    provider_usage: {
+      original?: Record<string, unknown> | null;
+      normalized?: { input_tokens?: number | null; uncached_input_tokens?: number | null; cache_read_input_tokens?: number | null; cache_write_input_tokens?: number | null; output_tokens?: number | null; total_tokens?: number | null } | null;
+      cost?: { amount_micros?: number | null; currency?: string | null; price_source?: string | null; price_version?: string | null } | null;
+    } | null;
+  }>;
   approximation_warning?: string | null;
   /** Set with status "incompatible": the stored response limit that is larger than `token_limit`. */
   max_output_tokens?: number | null;

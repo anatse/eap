@@ -17,7 +17,7 @@ use uuid::Uuid;
 const FIRST_EVENT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n";
 const LAST_EVENT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"last\"}}]}\n\ndata: [DONE]\n\n";
 /// The end of a stream that reports what the answer took, as a provider does when asked with `stream_options.include_usage`.
-const USAGE_TAIL: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"more\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n";
+const USAGE_TAIL: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"more\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":30},\"completion_tokens\":7,\"total_tokens\":47}}\n\ndata: [DONE]\n\n";
 const SERVICE_TOKEN: &str = "control-plane-service-token-4711";
 const PLATFORM_KEY: &str = "sk-platform-key-4711";
 /// The request every test sends: `field_the_gateway_does_not_know` is a field the typed `ModelRequest` has no place for.
@@ -690,6 +690,12 @@ async fn the_usage_in_the_stream_replaces_the_reservation_and_frees_the_capacity
     assert_eq!(first.status(), 200);
     read_to_end(first).await.unwrap();
     assert_eq!(settled(&stand, deployment.id, "used-1").await, ("known".to_owned(), Some(40), Some(7), "success".to_owned(), 0, false));
+    let receipt: serde_json::Value = sqlx::query_scalar("SELECT provider_usage FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = 'used-1'")
+        .bind(deployment.id).fetch_one(&stand.pool).await.unwrap();
+    assert_eq!(receipt["original"]["prompt_tokens_details"]["cached_tokens"], 30, "proxy preserves upstream counters");
+    assert_eq!(receipt["normalized"]["cache_read_input_tokens"], 30, "proxy normalizes provider cache hits");
+    assert_eq!(receipt["normalized"]["input_tokens"], 40, "cache reads remain included in provider total input");
+    assert!(receipt["cost"]["currency"].is_null(), "unknown price stays unknown");
 
     let second = call_with(&stand, deployment.id, &run.token, Some(("used-2", "explore")), REQUEST_BODY).await;
     assert_eq!(second.status(), 200, "the capacity of the first reservation is free again");
@@ -1169,7 +1175,7 @@ async fn worker_reports(stand: &Stand, deployment: &Deployment, run: &Run, key: 
     use model_core::ModelLedger;
     model_core::PostgresModelLedger::new(stand.pool.clone()).record_deployment_usage(model_core::NewDeploymentTokenUsageEvent {
         deployment_catalog_entity_id: deployment.id, repo_id: common::RepoId::new(run.repo_id), agent_run_id: run.id, subject: run.subject.clone(),
-        request_key: key.to_owned(), origin: "explore".into(), input_tokens: Some(input), output_tokens: Some(output), request_outcome: "success".into(),
+        request_key: key.to_owned(), origin: "explore".into(), input_tokens: Some(input), output_tokens: Some(output), provider_usage: None, request_outcome: "success".into(),
     }).await.unwrap();
 }
 

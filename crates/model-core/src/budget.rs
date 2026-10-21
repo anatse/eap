@@ -180,6 +180,7 @@ mod deployment_budget_retry_tests {
             origin: "explore".into(),
             input_tokens: Some(input),
             output_tokens: Some(output),
+            provider_usage: None,
             is_unknown: false,
             request_state: "known".into(),
             request_outcome: "success".into(),
