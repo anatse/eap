@@ -857,6 +857,10 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [skillSet, setSkillSet] = useState(skills?.set ?? "");
   const history = body.history as { max_chars?: number } | null | undefined;
   const [historyChars, setHistoryChars] = useState(history?.max_chars ? String(history.max_chars) : "");
+  // REQ-HTE-001: when an old read-only result is replaced by a pointer in the request. Both empty: the default window.
+  const masking = body.masking as { window_rounds?: number; min_chars?: number } | null | undefined;
+  const [maskWindow, setMaskWindow] = useState(masking?.window_rounds ? String(masking.window_rounds) : "");
+  const [maskMinChars, setMaskMinChars] = useState(masking?.min_chars ? String(masking.min_chars) : "");
   const [capabilities, setCapabilities] = useState(list(body, "capabilities").join(",") || "tool_calling,streaming");
   const [concurrency, setConcurrency] = useState(String(num(body, "max_concurrency", 1)));
   // runtime
@@ -930,6 +934,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           compatibility_profile: compat,
           skills: skillForm === "none" ? null : buildSkills(skills, Number(skillChars), skillForm, skillNotes, skillTools, skillSet),
           history: historyChars.trim() === "" ? null : { max_chars: Number(historyChars) },
+          masking: buildMasking(maskWindow, maskMinChars),
           capabilities: csv(capabilities),
           max_concurrency: Number(concurrency),
           token_limit: tokenBudgetEnabled ? Number(tokenLimit) : null,
@@ -1140,6 +1145,12 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
               <Field label={t("org_models.history_chars")}>
                 <Input type="number" min={1} value={historyChars} placeholder={t("org_models.history_off")} onChange={(e) => setHistoryChars(e.target.value)} />
               </Field>
+              <Field label={t("org_models.mask_window")}>
+                <Input type="number" min={1} value={maskWindow} placeholder={t("org_models.mask_default", { value: 4 })} onChange={(e) => setMaskWindow(e.target.value)} />
+              </Field>
+              <Field label={t("org_models.mask_min_chars")}>
+                <Input type="number" min={1} value={maskMinChars} placeholder={t("org_models.mask_default", { value: 1000 })} onChange={(e) => setMaskMinChars(e.target.value)} />
+              </Field>
               <Field label={t("org_models.capabilities")}><Input value={capabilities} onChange={(e) => setCapabilities(e.target.value)} /></Field>
               <Field label={t("org_models.concurrency")}><Input type="number" value={concurrency} onChange={(e) => setConcurrency(e.target.value)} /></Field>
             </>
@@ -1214,6 +1225,16 @@ export function buildSkills(
   if (names.length > 0) next.tools = names;
   else delete next.tools;
   return next;
+}
+
+/// The masking window to save: nothing when both fields are empty (the default window applies); otherwise both
+/// values, an empty one standing for its default so the catalog never holds half a window.
+function buildMasking(windowRounds: string, minChars: string): { window_rounds: number; min_chars: number } | null {
+  if (windowRounds.trim() === "" && minChars.trim() === "") return null;
+  return {
+    window_rounds: windowRounds.trim() === "" ? 4 : Number(windowRounds),
+    min_chars: minChars.trim() === "" ? 1000 : Number(minChars),
+  };
 }
 
 /// The body of a skill set: a name, and notes and tools when filled in.

@@ -4,7 +4,7 @@
 
 use crate::{CatalogEntity, CatalogKind, ModelCatalogRepository, PostgresModelCatalogRepository};
 use agent_controller_core::{
-    AgentProfile, DispatchCatalog, DispatchError, DispatchRequest, DispatchSelection, IsolationClass, HistoryProfile, ModelDeployment,
+    AgentProfile, DispatchCatalog, DispatchError, DispatchRequest, DispatchSelection, IsolationClass, HistoryProfile, MaskingProfile, ModelDeployment,
     ProfileAssignment, ProfileAssignmentEffect, ProfileAssignmentScope, ProfileRole,
     ProfileRuntime, SecretRef, SkillProfile, TaskRequirements,
 };
@@ -270,6 +270,7 @@ pub fn build_catalog(
             let (skills_body, set_missing) = resolve_skill_set(e.body.get("skills"), &skillsets);
             let skills = skills_body.and_then(|v| serde_json::from_value::<SkillProfile>(v).ok());
             let history = e.body.get("history").filter(|v| !v.is_null()).and_then(|v| serde_json::from_value::<HistoryProfile>(v.clone()).ok());
+            let masking = e.body.get("masking").filter(|v| !v.is_null()).and_then(|v| serde_json::from_value::<MaskingProfile>(v.clone()).ok());
             Some(ModelDeployment {
                 // Runs and budgets use the stable organization-scoped catalog identity.
                 id: e.id.to_string(),
@@ -283,6 +284,7 @@ pub fn build_catalog(
                 credential_ref: SecretRef { store: text(secret, "store"), name: text(secret, "name"), version: secret.get("version").and_then(Value::as_u64).map(|v| v as u32) },
                 skills,
                 history,
+                masking,
                 capabilities: strings(&e.body, "capabilities"),
                 // A deployment whose set is not in the feed must be seen not to run, not
                 // run quietly without the words it was given.

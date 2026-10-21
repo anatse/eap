@@ -154,6 +154,8 @@ struct DeploymentBody {
     #[serde(default)]
     history: Option<Value>,
     #[serde(default)]
+    masking: Option<Value>,
+    #[serde(default)]
     capabilities: Vec<String>,
     max_concurrency: u32,
     enabled: bool,
@@ -710,6 +712,12 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
                 let max_chars = history.get("max_chars").and_then(Value::as_u64).unwrap_or(0);
                 if max_chars == 0 || history.as_object().is_none_or(|o| o.len() != 1) {
                     return Err(invalid("history needs exactly max_chars > 0"));
+                }
+            }
+            if let Some(masking) = &body.masking {
+                let field = |name: &str| masking.get(name).and_then(Value::as_u64).unwrap_or(0);
+                if field("window_rounds") == 0 || field("min_chars") == 0 || masking.as_object().is_none_or(|o| o.len() != 2) {
+                    return Err(invalid("masking needs exactly window_rounds > 0 and min_chars > 0"));
                 }
             }
             if !valid_slug(&body.provider) {
@@ -1816,6 +1824,9 @@ mod tests {
             ("skills with no budget", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 0, "form": "json-call"}, "max_concurrency": 1, "enabled": true})),
             ("history with no budget", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "history": {"max_chars": 0}, "max_concurrency": 1, "enabled": true})),
             ("history with a field it does not have", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "history": {"max_chars": 10, "turns": 3}, "max_concurrency": 1, "enabled": true})),
+            ("masking with no window", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "masking": {"window_rounds": 0, "min_chars": 500}, "max_concurrency": 1, "enabled": true})),
+            ("masking with no threshold", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "masking": {"window_rounds": 4}, "max_concurrency": 1, "enabled": true})),
+            ("masking with a field it does not have", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "masking": {"window_rounds": 4, "min_chars": 500, "max_chars": 9}, "max_concurrency": 1, "enabled": true})),
             ("skills notes that are not text", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call", "notes": 5}, "max_concurrency": 1, "enabled": true})),
             ("skills notes longer than 1500 characters", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 9000, "form": "json-call", "notes": "x".repeat(1501)}, "max_concurrency": 1, "enabled": true})),
             ("skills notes longer than half the budget", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 1000, "form": "json-call", "notes": "x".repeat(501)}, "max_concurrency": 1, "enabled": true})),

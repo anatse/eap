@@ -242,6 +242,9 @@ impl JenkinsAgentExecutionAdapter {
         if let Some(max_chars) = worker_config.history_max_chars {
             params.insert("AGENT_WORKER_HISTORY_MAX_CHARS".into(), max_chars.to_string());
         }
+        if let Some(masking) = &worker_config.masking {
+            params.insert("AGENT_WORKER_MASKING".into(), masking.clone());
+        }
         if let Some(image) = &worker_config.validation_image {
             params.insert("AGENT_WORKER_VALIDATION_IMAGE".into(), image.clone());
         }

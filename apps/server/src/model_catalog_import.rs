@@ -170,10 +170,14 @@ pub fn plan(catalog: &DispatchCatalog) -> Result<Vec<Planned>, String> {
             Some(h) => serde_json::to_value(h).map_err(|e| e.to_string())?,
             None => Value::Null,
         };
+        let masking = match &d.masking {
+            Some(m) => serde_json::to_value(m).map_err(|e| e.to_string())?,
+            None => Value::Null,
+        };
         planned.push((
             CatalogKind::Deployment,
             d.id.clone(),
-            json!({"provider": provider, "model_id": d.model_id, "compatibility_profile": d.compatibility_profile, "skills": skills, "history": history, "capabilities": d.capabilities, "max_concurrency": d.max_concurrency, "enabled": d.ready}),
+            json!({"provider": provider, "model_id": d.model_id, "compatibility_profile": d.compatibility_profile, "skills": skills, "history": history, "masking": masking, "capabilities": d.capabilities, "max_concurrency": d.max_concurrency, "enabled": d.ready}),
         ));
     }
 
