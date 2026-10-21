@@ -852,6 +852,10 @@ struct Usage {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     total_tokens: Option<u64>,
+    /// Whatever else the endpoint reported in `usage` (for example `prompt_tokens_details.cached_tokens`). Nothing here is counted
+    /// or reported to the platform; it is kept so that the run journal shows the endpoint's own account of a request.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
 }
 
 #[cfg(test)]
@@ -866,7 +870,7 @@ fn accumulate_usage(total: &mut Option<Usage>, reported: Option<&Usage>) {
     let Some((input, output)) = reported.and_then(|usage| usage.prompt_tokens.zip(usage.completion_tokens)) else {
         return;
     };
-    let sum = total.get_or_insert(Usage { prompt_tokens: Some(0), completion_tokens: Some(0), total_tokens: Some(0) });
+    let sum = total.get_or_insert(Usage { prompt_tokens: Some(0), completion_tokens: Some(0), total_tokens: Some(0), extra: serde_json::Map::new() });
     sum.prompt_tokens = sum.prompt_tokens.and_then(|value| value.checked_add(input));
     sum.completion_tokens = sum.completion_tokens.and_then(|value| value.checked_add(output));
     sum.total_tokens = sum.total_tokens.and_then(|value| value.checked_add(input.checked_add(output)?));
@@ -6359,6 +6363,28 @@ mod tests {
             }
         });
         url
+    }
+
+    /// Task 3.2 of `harness-token-economy`: the endpoint reports how much of a prompt it served from its cache in
+    /// `usage.prompt_tokens_details.cached_tokens`. The adapter used to keep three counters and drop the rest, so the run journal could
+    /// never show a hit. The journal records `turn.usage` as it serializes, which is what is asserted here, on a real stream.
+    #[tokio::test]
+    async fn the_usage_the_endpoint_reports_reaches_the_journal_with_its_cache_fields() {
+        let frame = json!({"choices": [], "usage": {"prompt_tokens": 2050, "prompt_tokens_details": {"cached_tokens": 2049}, "completion_tokens": 12, "total_tokens": 2062}});
+        let body = format!("data: {}\n\ndata: {frame}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": {"content": "ok"}}]}));
+        let url = mock_model_answer("200 OK", "", body).await;
+        let adapter = OpenAiCompatibleAdapter {
+            client: OpenAiCompatibleAdapter::build_client(false, std::time::Duration::from_secs(5)).unwrap(),
+            url: format!("{url}/chat/completions"), api_key: "k".into(), model: "m".into(), tool_call_mode: ModelToolCallMode::Standard,
+        };
+
+        let turn = adapter.stream_chat(&[json!({"role": "user", "content": "q"})], &[], None).await.unwrap();
+
+        let journaled = serde_json::to_value(&turn.usage).unwrap();
+        assert_eq!(journaled["prompt_tokens_details"]["cached_tokens"], 2049, "{journaled}");
+        let usage = turn.usage.as_ref().unwrap();
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens, usage.total_tokens), (Some(2050), Some(12), Some(2062)), "the counters are read as before");
+        assert_eq!(super::known_usage(turn.usage.as_ref()), Some((2050, 12)), "what is reported to the platform is still the two counters");
     }
 
     /// A daily limit says when it resets in `X-RateLimit-Reset`, not in `Retry-After`: the attempt reports the wait
