@@ -3,8 +3,9 @@
 //! the session's events, and the platform's stop request is looked at before the next model call.
 //!
 //! What the wrapper does not do in this task, and says so:
-//! - `resume_from` is refused. A worker resumes through the platform's own checkpoint (`restore_best_checkpoint`: workspace files and the state
-//!   of the process), which is richer than the contract's messages. Resuming from the contract's checkpoint is settled with task 1.4.
+//! - A resume (`resume_from`) goes on from the messages of the checkpoint: they are the history the run continues, `locate` does not build it
+//!   again. The workspace files and the state of the process still come from the platform's own checkpoint (`restore_best_checkpoint`), as for
+//!   every continuation of this worker; the contract's checkpoint carries neither (decision of task 1.4, option A).
 //! - `allowed_tools` must be empty. The worker takes its tools from the run's profile and cannot narrow them from outside.
 //! - `stop` works for a coding run. Explore and propose runs report their own end and are not stopped from outside.
 //! - The checkpoint of a paused session is a view of the messages of the stage in hand when the run stopped; the platform checkpoint the worker
@@ -142,9 +143,6 @@ impl AgentRuntime for PlatformLoopRuntime {
 
     async fn start(&self, request: SessionStart, gate: Arc<dyn ModelCallGate>) -> Result<SessionId> {
         request.validate()?;
-        if request.resume_from.is_some() {
-            return Err(Error::InvalidInput("PlatformLoopRuntime resumes through the platform checkpoint of the run, not through resume_from".into()));
-        }
         if !request.allowed_tools.is_empty() {
             return Err(Error::InvalidInput("PlatformLoopRuntime takes its tools from the profile of the run; allowed_tools must be empty".into()));
         }
@@ -152,8 +150,14 @@ impl AgentRuntime for PlatformLoopRuntime {
             return Err(Error::InvalidInput("the session names another run or repository than the one this runtime was made for".into()));
         }
         let mut config = self.config.clone();
-        config.task_prompt = request.prompt;
+        if !request.prompt.trim().is_empty() {
+            config.task_prompt = request.prompt;
+        }
         let mut worker = Worker::new(config).map_err(|error| Error::Other(format!("{error:#}")))?;
+        if let Some(checkpoint) = &request.resume_from {
+            let history: serde_json::Result<Vec<Value>> = checkpoint.messages.iter().map(serde_json::to_value).collect();
+            worker.resume_messages = Some(history.map_err(|error| Error::InvalidInput(format!("the checkpoint holds a message the worker cannot read: {error}")))?);
+        }
         worker.mcp = self.bridge.clone();
 
         let id = SessionId::new(format!("platform-loop:{}", self.config.agent_run_id)).ok_or_else(|| Error::InvalidInput("the run has no id".into()))?;

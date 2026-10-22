@@ -5,6 +5,10 @@ version.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# The shared contract suite of the AgentRuntime SPI; runtime implementations enable it in their dev-dependencies.
+contract-suite = []
+
 [dependencies]
 async-stream = "0.3"
 async-trait = "0.1"

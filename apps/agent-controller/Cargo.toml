@@ -31,6 +31,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+# The shared contract suite every AgentRuntime implementation passes (REQ-ART-003).
+adapter-contracts = { workspace = true, features = ["contract-suite"] }
 # The worker's failure classes are checked against the list the platform accepts, not a copy of it.
 metadata = { path = "../../crates/metadata" }
 # The in-memory Kubernetes API of the recovery tests is reached by a kube client, which needs a process-level TLS provider even for http.
