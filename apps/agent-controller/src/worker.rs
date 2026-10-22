@@ -1723,7 +1723,34 @@ fn bind_clarification_checkpoint(arguments: &mut Value, checkpoint_id: &str) {
     arguments.insert("checkpoint_id".into(), Value::String(checkpoint_id.to_owned()));
 }
 
+/// The worker's MCP session. A clone shares the session, so whoever reports a model call's usage (the gate) speaks on the same session as the
+/// tool loop, and the platform sees no second `initialize`. The calls are one at a time, as they were when the worker owned the session.
+#[derive(Clone)]
 struct McpBridge {
+    client: Client,
+    session: std::sync::Arc<tokio::sync::Mutex<McpSessionState>>,
+}
+
+impl McpBridge {
+    fn new(config: &WorkerConfig) -> Result<Self> {
+        let state = McpSessionState::new(config)?;
+        Ok(Self { client: state.client.clone(), session: std::sync::Arc::new(tokio::sync::Mutex::new(state)) })
+    }
+
+    async fn initialize(&self) -> Result<()> {
+        self.session.lock().await.initialize().await
+    }
+
+    async fn tools(&self) -> Result<Vec<Value>> {
+        self.session.lock().await.tools().await
+    }
+
+    async fn call(&self, name: &str, arguments: Value) -> Result<Value> {
+        self.session.lock().await.call(name, arguments).await
+    }
+}
+
+struct McpSessionState {
     client: Client,
     url: String,
     token: String,
@@ -1731,7 +1758,7 @@ struct McpBridge {
     next_id: u64,
 }
 
-impl McpBridge {
+impl McpSessionState {
     fn new(config: &WorkerConfig) -> Result<Self> {
         Ok(Self {
             client: Client::builder()
@@ -4525,6 +4552,42 @@ mod tests {
         };
         assert!(!config.model_url.contains("openai.com"));
         assert!(!config.model_url.contains("api.openai.com"));
+    }
+
+    /// 1.2: the MCP session is shared, so a clone of the bridge (the gate's) speaks on the session the tool loop opened: the platform sees one
+    /// `initialize`, and the call made through the clone carries the id of the session the original got.
+    #[tokio::test]
+    async fn a_clone_of_the_bridge_speaks_on_the_session_of_the_original() {
+        use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+        async fn mcp(State(seen): State<Seen>, headers: HeaderMap, Json(body): Json<Value>) -> (HeaderMap, Json<Value>) {
+            let method = body["method"].as_str().unwrap_or_default().to_owned();
+            let session = headers.get("Mcp-Session-Id").and_then(|value| value.to_str().ok()).map(str::to_owned);
+            seen.lock().unwrap().push((method.clone(), session));
+            let mut reply = HeaderMap::new();
+            if method == "initialize" {
+                reply.insert("Mcp-Session-Id", "session-1".parse().unwrap());
+                return (reply, Json(json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "2025-06-18" } })));
+            }
+            (reply, Json(json!({ "jsonrpc": "2.0", "id": 2, "result": { "content": [] } })))
+        }
+        let seen = Seen::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/mcp", post(mcp)).with_state(seen.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut worker = worker_with_workspace(unique_workspace("mcp-shared-session"));
+        worker.config.platform_url = url;
+        let bridge = super::McpBridge::new(&worker.config).unwrap();
+        bridge.initialize().await.unwrap();
+        let clone = bridge.clone();
+        clone.call("mcp__ping", json!({})).await.unwrap();
+
+        let seen = seen.lock().unwrap().clone();
+        let methods: Vec<&str> = seen.iter().map(|(method, _)| method.as_str()).collect();
+        assert_eq!(methods, ["initialize", "notifications/initialized", "tools/call"], "one handshake, and the clone made no second one");
+        assert_eq!(seen[2].1.as_deref(), Some("session-1"), "the call through the clone carries the session of the original");
     }
 
     fn worker_with_workspace(workspace: PathBuf) -> Worker {
@@ -7362,7 +7425,7 @@ mod tests {
         fs::create_dir_all(&workspace).unwrap();
         let mut worker = worker_with_workspace(workspace.clone());
         worker.config.platform_url = url;
-        let mut bridge = super::McpBridge::new(&worker.config).unwrap();
+        let bridge = super::McpBridge::new(&worker.config).unwrap();
         bridge.initialize().await.unwrap();
 
         let result = bridge.call("mcp__get_thing", json!({})).await.expect("the call must survive the expired session");

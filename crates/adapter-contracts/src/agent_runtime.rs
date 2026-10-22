@@ -162,35 +162,62 @@ pub struct RuntimeEventEnvelope {
     pub event: RuntimeEvent,
 }
 
-/// What a runtime tells the gate before an outbound model call.
+/// What a runtime tells the gate about an outbound model call, before it and again when it settles.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelCallRequest {
+    /// Names the call to the platform's ledger, so a repeat of the same call is told from a new one. Made by the runtime.
+    pub call_key: String,
     /// Zero-based index of the call within the session.
     pub round: u32,
+    /// Which part of the session makes the call (for example a planning or an editing stage).
+    pub origin: String,
+    /// The model deployment the call goes to, when the session names one.
+    pub deployment_id: Option<String>,
     pub estimated_input_tokens: Option<u64>,
+}
+
+/// Why the gate does not let a call out. Each is a decision about the deployment's budget, not a failure of the call.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ModelCallDenial {
+    /// The deployment's token window is full or its breaker is open. The session may wait and ask again at `retry_at`.
+    BudgetUnavailable { retry_at: Option<String>, breaker_open: bool },
+    /// The call needs more tokens than the whole limit of the deployment. No window admits it.
+    ExceedsBudget { message: String, needed_tokens: Option<u64>, token_limit: Option<u64> },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ModelCallAdmission {
-    /// The call may go out. `call_key` names it when the outcome is settled.
-    Allowed { call_key: String },
+    /// The call may go out, capped and bounded as the platform says.
+    Allowed {
+        max_output_tokens: Option<u64>,
+        /// The call holds the probe permit of a half-open breaker and may run only this long.
+        probe_deadline_seconds: Option<u64>,
+    },
     /// The call must not go out.
-    Denied { reason: String },
+    Denied(ModelCallDenial),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Whether a failed call is worth repeating.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModelCallFailure {
+    Transient,
+    Permanent,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum ModelCallOutcome {
-    Completed { usage: RuntimeUsage },
+    /// The call answered. `receipt` is the provider's own account of the usage, kept beside the normalised figures.
+    Completed { usage: RuntimeUsage, receipt: Option<serde_json::Value> },
     /// The call failed or its answer was lost: its usage is unknown.
-    Failed { reason: String },
+    Failed { failure: ModelCallFailure, reason: String },
 }
 
 /// The platform's check in front of every outbound model call of a session (D1 = A). A runtime asks `admit` before the call
-/// and `settle`s the call it was allowed to make, whatever its outcome.
+/// and `settle`s the call it was allowed to make, whatever its outcome. A transport failure of the check itself is an `Err`.
 #[async_trait]
 pub trait ModelCallGate: Send + Sync {
     async fn admit(&self, call: &ModelCallRequest) -> Result<ModelCallAdmission>;
-    async fn settle(&self, call_key: &str, outcome: ModelCallOutcome) -> Result<()>;
+    async fn settle(&self, call: &ModelCallRequest, outcome: ModelCallOutcome) -> Result<()>;
 }
 
 #[async_trait]
@@ -289,12 +316,14 @@ mod tests {
             let id = SessionId::new("scripted-1").unwrap();
             self.push(RuntimeEvent::Started { session_id: id.clone() });
             self.messages.lock().unwrap().push(ModelMessage::user(request.prompt));
-            match gate.admit(&ModelCallRequest { round: 0, estimated_input_tokens: None }).await? {
-                ModelCallAdmission::Allowed { call_key } => {
-                    gate.settle(&call_key, ModelCallOutcome::Completed { usage: RuntimeUsage::default() }).await?;
+            let call = ModelCallRequest { call_key: "run-1:0".into(), round: 0, origin: "scripted".into(), deployment_id: None, estimated_input_tokens: None };
+            match gate.admit(&call).await? {
+                ModelCallAdmission::Allowed { .. } => {
+                    gate.settle(&call, ModelCallOutcome::Completed { usage: RuntimeUsage::default(), receipt: None }).await?;
                     self.push(RuntimeEvent::Usage(RuntimeUsage::default()));
                 }
-                ModelCallAdmission::Denied { reason } => {
+                ModelCallAdmission::Denied(denial) => {
+                    let reason = format!("{denial:?}");
                     *self.state.lock().unwrap() = SessionState::Finished(SessionOutcome::Failed { reason: reason.clone() });
                     self.push(RuntimeEvent::Terminal { outcome: SessionOutcome::Failed { reason } });
                 }
@@ -325,22 +354,27 @@ mod tests {
         allow: bool,
         admitted: Mutex<u32>,
         settled: Mutex<Vec<(String, ModelCallOutcome)>>,
+        cap: Option<u64>,
     }
 
     #[async_trait]
     impl ModelCallGate for CountingGate {
         async fn admit(&self, _call: &ModelCallRequest) -> Result<ModelCallAdmission> {
             *self.admitted.lock().unwrap() += 1;
-            Ok(if self.allow { ModelCallAdmission::Allowed { call_key: "k1".into() } } else { ModelCallAdmission::Denied { reason: "budget".into() } })
+            Ok(if self.allow {
+                ModelCallAdmission::Allowed { max_output_tokens: self.cap, probe_deadline_seconds: None }
+            } else {
+                ModelCallAdmission::Denied(ModelCallDenial::BudgetUnavailable { retry_at: Some("later".into()), breaker_open: false })
+            })
         }
-        async fn settle(&self, call_key: &str, outcome: ModelCallOutcome) -> Result<()> {
-            self.settled.lock().unwrap().push((call_key.to_owned(), outcome));
+        async fn settle(&self, call: &ModelCallRequest, outcome: ModelCallOutcome) -> Result<()> {
+            self.settled.lock().unwrap().push((call.call_key.clone(), outcome));
             Ok(())
         }
     }
 
     fn gate(allow: bool) -> Arc<CountingGate> {
-        Arc::new(CountingGate { allow, admitted: Mutex::new(0), settled: Mutex::new(Vec::new()) })
+        Arc::new(CountingGate { allow, admitted: Mutex::new(0), settled: Mutex::new(Vec::new()), cap: Some(512) })
     }
 
     #[tokio::test]
@@ -349,7 +383,7 @@ mod tests {
         let id = runtime.start(start_request(), gate.clone()).await.unwrap();
         assert_eq!(*gate.admitted.lock().unwrap(), 1);
         let settled = gate.settled.lock().unwrap().clone();
-        assert_eq!(settled, vec![("k1".to_owned(), ModelCallOutcome::Completed { usage: RuntimeUsage::default() })]);
+        assert_eq!(settled, vec![("run-1:0".to_owned(), ModelCallOutcome::Completed { usage: RuntimeUsage::default(), receipt: None })], "settled under the key the runtime made");
         let events = runtime.events(&id, 0).await.unwrap();
         assert!(matches!(events[1].event, RuntimeEvent::Usage(ref usage) if usage.is_unknown()), "{events:?}");
         assert_eq!(runtime.events(&id, 1).await.unwrap().len(), events.len() - 1, "events after a sequence number only");
@@ -360,7 +394,8 @@ mod tests {
         let (runtime, gate) = (ScriptedRuntime::new(), gate(false));
         let id = runtime.start(start_request(), gate.clone()).await.unwrap();
         assert!(gate.settled.lock().unwrap().is_empty(), "a denied call has nothing to settle");
-        assert_eq!(runtime.state(&id).await.unwrap(), SessionState::Finished(SessionOutcome::Failed { reason: "budget".into() }));
+        let reason = format!("{:?}", ModelCallDenial::BudgetUnavailable { retry_at: Some("later".into()), breaker_open: false });
+        assert_eq!(runtime.state(&id).await.unwrap(), SessionState::Finished(SessionOutcome::Failed { reason }), "the denial reaches the session with its retry time");
     }
 
     #[tokio::test]
