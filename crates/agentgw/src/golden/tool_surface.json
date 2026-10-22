@@ -230,10 +230,17 @@
     }
   },
   {
-    "description": "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This is what makes a task show up nested under its own tasks.md line in the spec view -- create_task does NOT do this, it creates an unrelated, unlinked task. Call this after tasks.md exists in git, before claim_task/create_agent_run for that work.",
+    "description": "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This is what makes a task show up nested under its own tasks.md line in the spec view -- create_task does NOT do this, it creates an unrelated, unlinked task. Call this after tasks.md exists in git, before claim_task/create_agent_run for that work. Optionally pass pinned_commit from preview_spec_change_adoption: a different commit is refused instead of adopted.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "pinned_commit": {
+          "description": "The commit the caller previewed. When given, it must still be the\ncurrent approved proposal commit -- any other value is refused instead\nof adopted, so a stale preview can never silently apply\n(REQ-MAR-003, design D3).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "repo_id": {
           "format": "uuid",
           "type": "string"
@@ -11560,6 +11567,289 @@
         "author_subject",
         "body",
         "created_at"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Preview what adopting a System change's checklist into one repository would do -- the pinned approved source identity, the DAG diff (added, existing, orphaned, dependency edges) and the blockers -- before anything is created. The read-only answer adopt_spec_change applies; a preview's pinned_commit is what adopt accepts as its CAS pin.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "system_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system_id",
+        "slug",
+        "repo_id"
+      ],
+      "type": "object"
+    },
+    "name": "preview_spec_change_adoption",
+    "outputSchema": {
+      "$defs": {
+        "AdoptionBlocker": {
+          "properties": {
+            "code": {
+              "description": "Stable code a caller keys on: `proposal_not_merged`, `merge_commit_missing`,\n`approved_commit_not_in_merge`, `proposal_content_changed_after_merge`,\n`approval_missing`, `source_content_unavailable`, `source_out_of_sync`,\n`task_binding_refused`, `no_tasks_bound`.",
+              "type": "string"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "detail"
+          ],
+          "type": "object"
+        },
+        "AdoptionEdge": {
+          "properties": {
+            "cross_repository": {
+              "description": "True when the blocker line is not a bound line of this repository (it belongs to\nanother repository of the change).",
+              "type": "boolean"
+            },
+            "from": {
+              "description": "Checklist ordinal of the dependent line (`\"2.1\"`).",
+              "type": "string"
+            },
+            "to": {
+              "description": "Checklist ordinal of the blocking line.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "from",
+            "to",
+            "cross_repository"
+          ],
+          "type": "object"
+        },
+        "AdoptionIdentity": {
+          "properties": {
+            "approved_commit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "branch": {
+              "description": "The proposal branch, when the change came from a conversation proposal; informative\nonly — the authority is `approved_commit`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "execution_plan_id": {
+              "description": "The durable execution plan, when one is already bound to the approved version.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "intent_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "navigation": {
+              "description": "How the pin was reached: `branch_at_tip` (the branch still names the approved commit),\n`branch_deleted_verified_by_merge` (branch gone; verified through the merge commit),\n`branch_moved` (branch advanced; the approved commit itself is what was checked),\n`branch_unmerged` (the proposal Merge Request is not merged), or `created_from_sha`\n(no proposal provenance; the source import sha is the pin).",
+              "type": "string"
+            },
+            "proposal_merge_request_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "proposal_state": {
+              "description": "`merged`, `not_merged`, or `none` (no proposal provenance).",
+              "type": "string"
+            },
+            "source_repo_id": {
+              "description": "Repository the change was created from (where its proposal lives).",
+              "format": "uuid",
+              "type": "string"
+            },
+            "spec_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "source_repo_id",
+            "navigation",
+            "proposal_state"
+          ],
+          "type": "object"
+        },
+        "AdoptionPlan": {
+          "properties": {
+            "added": {
+              "description": "Checklist lines the apply would create queue rows for.",
+              "items": {
+                "$ref": "#/$defs/PlannedTask"
+              },
+              "type": "array"
+            },
+            "edges": {
+              "description": "The dependency edges among the repository's adopted tasks, as adoption maintains them.",
+              "items": {
+                "$ref": "#/$defs/AdoptionEdge"
+              },
+              "type": "array"
+            },
+            "existing": {
+              "description": "Lines already materialized in this repository, with their live queue status.",
+              "items": {
+                "$ref": "#/$defs/ExistingTask"
+              },
+              "type": "array"
+            },
+            "orphaned": {
+              "description": "Adopted queue rows whose checklist line no longer exists in the store: worked work a\nre-import replaced. Never deleted silently; shown so a reconcile is a decision.",
+              "items": {
+                "$ref": "#/$defs/ExistingTask"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "added",
+            "existing",
+            "orphaned",
+            "edges"
+          ],
+          "type": "object"
+        },
+        "ExistingTask": {
+          "properties": {
+            "number": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "spec_change_task_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "type": "string"
+            },
+            "task_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "task_id",
+            "status"
+          ],
+          "type": "object"
+        },
+        "PlannedTask": {
+          "description": "One line of the checklist the apply would materialize this run.",
+          "properties": {
+            "depends_on": {
+              "description": "Checklist ordinals this line declares itself dependent on.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "done": {
+              "type": "boolean"
+            },
+            "number": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "spec_change_task_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "description": "The checklist text, verbatim after the checkbox and the ordinal.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "done",
+            "depends_on"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "blockers": {
+          "items": {
+            "$ref": "#/$defs/AdoptionBlocker"
+          },
+          "type": "array"
+        },
+        "identity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdoptionIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "plan": {
+          "$ref": "#/$defs/AdoptionPlan"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repository_change_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repository_change_status": {
+          "description": "The D15 lifecycle state of this repository's change (`in_progress`, …).",
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "slug",
+        "repo_id",
+        "repository_change_id",
+        "repository_change_status",
+        "blockers",
+        "plan"
       ],
       "type": "object"
     }

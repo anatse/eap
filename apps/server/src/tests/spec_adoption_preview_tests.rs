@@ -1,0 +1,319 @@
+//! `managed-agent-operability` 4.1 (REQ-MAR-003): one adoption surface for REST and MCP over
+//! the approved immutable source — preview (identity, DAG diff, blockers) and a pinned apply.
+//! The fence verifies the approved exact intent/spec pair and the content of `tasks.md` at the
+//! pinned commit; the branch is a navigation name, never the authority.
+
+use super::*;
+
+fn checklist(lines: &[(&str, &str)]) -> String {
+    let mut out = String::from("## 1. Plan\n\n");
+    for (number, text) in lines {
+        out.push_str(&format!("- [ ] {number} {text} (GPT-6; REQ-X-001)\n"));
+    }
+    out
+}
+
+struct FencedChange {
+    state: crate::AppState,
+    pool: sqlx::PgPool,
+    system_id: common::OrgId,
+    repo: RepoId,
+    slug: String,
+    spec_change_id: Uuid,
+    approved_commit: String,
+    branch: String,
+    _repo_root: tempfile::TempDir,
+    _checkout: tempfile::TempDir,
+}
+
+/// One approved conversation proposal merged through the normal merge route, with its
+/// `tasks.md` and `proposal.md` in git. The provenance event is appended after the merge, so
+/// the queue is adopted only through the REST/MCP surface under test.
+async fn fenced_change(checklist_lines: &[(&str, &str)]) -> FencedChange {
+    let repo_root = tempfile::tempdir().unwrap();
+    let state = test_state_real_db(repo_root.path()).await;
+    let pool = state.db_pool.clone();
+    let system_id = common::OrgId::generate();
+    state.organizations.create_organization(
+        system_id, None, "Spec adoption preview test system",
+        common::OrgSlug::new(format!("spec_adoption_{}", Uuid::new_v4().simple())).unwrap(),
+    ).await.unwrap();
+    state.organizations.update_project_fields(system_id, metadata::OrgKind::System, None).await.unwrap();
+
+    let repo = create_repo_in_org(&state, system_id, &format!("adopt-{}", Uuid::new_v4().simple())).await;
+    bind_and_invalidate(&state, system_id, "human-reviewer", metadata::Role::Owner, metadata::Effect::Allow).await;
+
+    let checkout = tempfile::tempdir().unwrap();
+    let checkout_path = checkout.path().to_string_lossy().into_owned();
+    run_git(&["init", "-b", "main"], &checkout_path).await;
+    run_git(&["config", "user.name", "Integration Test"], &checkout_path).await;
+    run_git(&["config", "user.email", "integration@example.invalid"], &checkout_path).await;
+    run_git(&["commit", "--allow-empty", "-m", "initial"], &checkout_path).await;
+    let bare_url = state.storage.repo_dir(repo).to_string_lossy().into_owned();
+    run_git(&["remote", "add", "origin", &bare_url], &checkout_path).await;
+    run_git(&["push", "origin", "HEAD:refs/heads/main"], &checkout_path).await;
+    let base_sha = rev_parse(&checkout_path, "HEAD").await;
+
+    sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+        .bind(repo.as_uuid()).bind(system_id.as_uuid()).bind("fixture-spec-sha")
+        .execute(&pool).await.unwrap();
+
+    let slug = format!("adopt-checklist-{}", Uuid::new_v4().simple());
+    state.spec.replace_changes(repo, system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: slug.clone(),
+        title: Some("A change adopted over preview".to_string()),
+        proposal: Some("Adopted from the pinned commit".to_string()),
+        created_from_sha: base_sha.clone(),
+        archived_at: None,
+        repository_ids: vec![repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&checklist(checklist_lines)).unwrap(),
+    }]).await.unwrap();
+    let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
+        .bind(system_id.as_uuid()).bind(&slug).fetch_one(&pool).await.unwrap();
+
+    let intent_sha = "intent-version-1";
+    let spec_sha = "spec-version-1";
+    let session = state.conversations.create_session(metadata::NewConversationSession {
+        repo_id: repo, subject: "human-reviewer".to_string(), title: Some("Approve the change".to_string()),
+        mode: metadata::ConversationMode::Intent, intent_sha: Some(intent_sha.to_string()), spec_sha: Some(spec_sha.to_string()),
+    }).await.unwrap();
+    state.conversations.approve_version(
+        session.id, intent_sha, spec_sha, intent_sha, spec_sha, "human-reviewer", "approval-1", None,
+        &serde_json::json!({}), &[],
+    ).await.unwrap();
+
+    let tasks_md = checklist(checklist_lines);
+    let proposal_md = "approved proposal\n".to_string();
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        (format!("openspec/changes/{slug}/tasks.md"), tasks_md.into_bytes()),
+        (format!("openspec/changes/{slug}/proposal.md"), proposal_md.into_bytes()),
+    ];
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut ops: Vec<git::FileOp> = Vec::new();
+    for (path, content) in &files {
+        ops.push(git::FileOp::Write { path: path.clone(), mode: git::FileMode::Regular, content: content.clone() });
+    }
+    let base_oid = common::Oid::new(base_sha.clone()).unwrap();
+    let tree = state.git_backend.write_tree_with_files(repo, base_oid.clone(), &ops).await.unwrap();
+    let approved_commit = state.git_backend.create_commit(
+        repo, tree, std::slice::from_ref(&base_oid),
+        git::Signature { name: "human-reviewer".to_string(), email: "reviewer@example.invalid".to_string() },
+        "approved proposal",
+    ).await.unwrap();
+    let branch = format!("agent/proposal/{}/{}", session.id, slug);
+    state.git_backend.update_ref(
+        repo, &format!("refs/heads/{branch}"), common::Oid::new("0".repeat(40)).unwrap(), approved_commit.clone(),
+    ).await.unwrap();
+    let merge_request_id = Uuid::new_v4();
+    state.merge_requests.create(
+        merge_request_id, repo, "main", repo, &branch, "A change adopted over preview", "", "human-reviewer", false, None,
+    ).await.unwrap();
+
+    let human = authenticated_as(&pool, "human-reviewer").await;
+    let app = build_app(state.clone());
+    let (merge_status, merge_response) = post_json_as(
+        &app, Some(&human), &format!("/repos/{repo}/merge-requests/{merge_request_id}/merge"), serde_json::json!({}),
+    ).await;
+    assert_eq!(merge_status, StatusCode::OK, "the normal merge route performs the proposal merge: {merge_response}");
+
+    state.conversations.append_event(metadata::NewConversationEvent {
+        session_id: session.id, client_event_id: "proposal-created".to_string(), kind: "provenance".to_string(),
+        actor_subject: "human-reviewer".to_string(), payload: serde_json::json!({
+            "action": "proposal_created", "session_id": session.id, "branch": branch,
+            "commit": approved_commit.to_string(), "merge_request_id": merge_request_id,
+            "intent_sha": intent_sha, "spec_sha": spec_sha,
+            "artifact_paths": [format!("openspec/changes/{slug}/tasks.md"), format!("openspec/changes/{slug}/proposal.md")]
+        }),
+    }).await.unwrap();
+
+    FencedChange {
+        state, pool, system_id, repo, slug, spec_change_id, approved_commit: approved_commit.to_string(), branch,
+        _repo_root: repo_root, _checkout: checkout,
+    }
+}
+
+impl FencedChange {
+    async fn numbers_adopted(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT sct.number FROM agent_task t JOIN spec_change_task sct ON sct.id = t.spec_change_task_id \
+             WHERE t.repo_id = $1 AND sct.spec_change_id = $2 AND sct.number IS NOT NULL ORDER BY sct.number",
+        )
+        .bind(self.repo.as_uuid())
+        .bind(self.spec_change_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn adopted_task_count(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE repository_change_id IN (SELECT id FROM repository_change WHERE spec_change_id = $1)")
+            .bind(self.spec_change_id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    /// Moves the source branch tip forward onto a commit whose `tasks.md` is not what was approved.
+    /// A moved branch is a navigation fact, not the authority (D3).
+    async fn advance_branch_beyond_the_approval(&self) -> String {
+        tree_change_and_commit(
+            self,
+            &[git::FileOp::Write {
+                path: format!("openspec/changes/{}/tasks.md", self.slug),
+                mode: git::FileMode::Regular,
+                content: b"## 1. Plan\n\n- [ ] 9.9 A line nobody approved (GPT-6; REQ-X-999)\n".to_vec(),
+            }],
+            "an unapproved edit after approval",
+        ).await
+    }
+
+    async fn preview(&self) -> (StatusCode, serde_json::Value) {
+        let human = authenticated_as(&self.pool, "human-reviewer").await;
+        let app = build_app(self.state.clone());
+        get_json_as(&app, Some(&human), &format!("/systems/{}/spec/changes/{}/repositories/{}/adoption-preview", self.system_id, self.slug, self.repo)).await
+    }
+
+    async fn adopt(&self, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let human = authenticated_as(&self.pool, "human-reviewer").await;
+        let app = build_app(self.state.clone());
+        post_json_as(&app, Some(&human), &format!("/systems/{}/spec/changes/{}/repositories/{}/adopt", self.system_id, self.slug, self.repo), body).await
+    }
+}
+
+async fn tree_change_and_commit(change: &FencedChange, ops: &[git::FileOp], message: &str) -> String {
+    let tip = crate::merge_requests::resolve_branch_tip(change.state.git_backend.as_ref(), change.repo, &change.branch).await.unwrap();
+    let tree = change.state.git_backend.write_tree_with_files(change.repo, tip.clone(), ops).await.unwrap();
+    let commit = change.state.git_backend.create_commit(
+        change.repo, tree, std::slice::from_ref(&tip),
+        git::Signature { name: "human-reviewer".to_string(), email: "reviewer@example.invalid".to_string() },
+        message,
+    ).await.unwrap();
+    change.state.git_backend.update_ref(change.repo, &format!("refs/heads/{}", change.branch), tip.clone(), commit.clone()).await.unwrap();
+    commit.to_string()
+}
+
+/// The classic path keeps working: a merged proposal whose branch is untouched adopts through REST.
+#[tokio::test]
+async fn a_merged_proposal_adopts_through_rest_with_the_branch_in_place() {
+    let change = fenced_change(&[("1.1", "Write the gateway"), ("1.2", "Write the worker")]).await;
+    let (status, body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(change.numbers_adopted().await, vec!["1.1", "1.2"]);
+}
+
+/// REQ-MAR-003: the merged proposal's branch is routinely deleted after merge; the queue must
+/// still adopt, with the approval fence verified over the merged commit identity, not the branch.
+#[tokio::test]
+async fn a_deleted_proposal_branch_does_not_block_adoption() {
+    let change = fenced_change(&[("1.1", "Write the gateway"), ("1.2", "Write the worker")]).await;
+    // The merge route already adopted; the deleted branch must not break the retry, and the
+    // fence must not silently weaken either (the approved commit stays contained in the merge).
+    change.state.git_backend.update_ref(
+        change.repo,
+        &format!("refs/heads/{}", change.branch),
+        common::Oid::new(change.approved_commit.clone()).unwrap(),
+        common::Oid::new("0".repeat(40)).unwrap(),
+    ).await.unwrap();
+    let (status, body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "adoption after branch deletion must not fail: {body}");
+    assert_eq!(change.adopted_task_count().await, 2, "the retry must not duplicate or drop the queue");
+}
+
+/// The moved branch is not the backend decision D3: what is verified is the pinned commit's
+/// content, so an unapproved edit parked on the branch must NOT block adopting the approved
+/// version's queue.
+#[tokio::test]
+async fn a_branch_moved_after_merge_adopts_the_approved_contents_not_the_new_edit() {
+    let change = fenced_change(&[("1.1", "Write the gateway"), ("1.2", "Write the worker")]).await;
+    let new_tip = change.advance_branch_beyond_the_approval().await;
+    assert_ne!(new_tip, change.approved_commit, "the fixture moved the branch");
+    let (status, body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "the branch is navigation; the pinned commit decides: {body}");
+    let numbers = change.numbers_adopted().await;
+    assert_eq!(numbers, vec!["1.1", "1.2"], "the adopted queue is the approved checklist, never the unapproved edit");
+    let unapproved_adopted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM agent_task WHERE title LIKE '%9.9%'",
+    ).fetch_one(&change.pool).await.unwrap();
+    assert_eq!(unapproved_adopted, 0, "an unapproved edit must never materialise as a task");
+}
+
+/// The preview answers what apply will do before apply does it: the pinned identity, the DAG
+/// diff, and the blockers.
+#[tokio::test]
+async fn the_preview_lists_identity_dag_diff_and_blockers() {
+    let change = fenced_change(&[("1.1", "Write the gateway"), ("1.2", "Write the worker")]).await;
+    // A task already adopted earlier must show up as existing, not as an addition.
+    let (adopt_status, adopt_body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(adopt_status, StatusCode::OK, "{adopt_body}");
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "the preview route must answer: {preview}");
+    assert_eq!(preview["identity"]["approved_commit"], change.approved_commit.as_str(), "{preview}");
+    assert_eq!(preview["identity"]["branch"], change.branch.as_str(), "{preview}");
+    assert_eq!(preview["identity"]["navigation"], "branch_at_tip", "{preview}");
+    let added: Vec<&str> = preview["plan"]["added"].as_array().unwrap().iter().filter_map(|t| t["number"].as_str()).collect();
+    assert!(added.is_empty(), "nothing is left to add after the adoption: {added:?}");
+    let existing: Vec<&str> = preview["plan"]["existing"].as_array().unwrap().iter().filter_map(|t| t["number"].as_str()).collect();
+    assert_eq!(existing, vec!["1.1", "1.2"], "{preview}");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "{preview}");
+    assert!(preview["plan"]["edges"].as_array().unwrap().is_empty(), "{preview}");
+}
+
+/// Content drift only becomes visible when it is checked against the pinned commit: checklist
+/// rows in the store that no longer match `tasks.md` at the pinned commit refuse both surfaces.
+#[tokio::test]
+async fn the_preview_and_the_apply_refuse_a_source_that_disagrees_with_the_pinned_commit() {
+    let change = fenced_change(&[("1.1", "Write the gateway"), ("1.2", "Write the worker")]).await;
+    // Reload the change from a checklist that disagrees with the approved file while keeping the
+    // same pin: the store rows and the approved blob must be provably the same source.
+    state_spec_replace_with_drift(&change).await;
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let blockers: Vec<&str> = preview["blockers"].as_array().unwrap().iter().filter_map(|b| b["code"].as_str()).collect();
+    assert!(blockers.contains(&"source_out_of_sync"), "the drift must be named before any apply: {preview}");
+    let (apply_status, body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(apply_status, StatusCode::CONFLICT, "a drifted source must not adopt: {body}");
+    assert_eq!(change.adopted_task_count().await, 0, "nothing was adopted from the drifted source");
+}
+
+async fn state_spec_replace_with_drift(change: &FencedChange) {
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("A change adopted over preview".to_string()),
+        proposal: Some("Adopted from the pinned commit".to_string()),
+        created_from_sha: change.approved_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&checklist(&[("1.1", "Write the gateway"), ("1.2", "Write the worker CHANGED AFTER APPROVAL")])).unwrap(),
+    }]).await.unwrap();
+}
+
+/// Apply carries the identity it saw. Renewal here means: a second surface saw a different
+/// pin, so the apply must refuse instead of adopting whatever arrived last.
+#[tokio::test]
+async fn the_apply_refuses_a_pin_that_is_not_the_current_approved_commit() {
+    let change = fenced_change(&[("1.1", "Write the gateway"), ("1.2", "Write the worker")]).await;
+    let new_tip = change.advance_branch_beyond_the_approval().await;
+    let (status, body) = change.adopt(serde_json::json!({ "pinned_commit": new_tip })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a stale or foreign pin must be refused: {body}");
+    assert!(serde_json::to_string(&body).unwrap_or_default().contains("pinned") || body.as_str().map(|s| s.contains("pinned")).unwrap_or(false), "the refusal names the pin (CAS), not the branch: {body}");
+    assert_eq!(change.adopted_task_count().await, 0);
+    let (status_ok, body_ok) = change.adopt(serde_json::json!({ "pinned_commit": change.approved_commit })).await;
+    assert_eq!(status_ok, StatusCode::OK, "the actual approved commit applies: {body_ok}");
+    assert_eq!(change.numbers_adopted().await, vec!["1.1", "1.2"]);
+}
+
+/// A retry through either surface after the first adoption must not duplicate the queue.
+#[tokio::test]
+async fn adopting_twice_does_not_duplicate_the_queue() {
+    let change = fenced_change(&[("1.1", "Write the gateway"), ("1.2", "Write the worker")]).await;
+    let (first_status, first_body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(first_status, StatusCode::OK, "{first_body}");
+    let adopted = change.numbers_adopted().await;
+    assert_eq!(adopted, vec!["1.1", "1.2"]);
+    let (second_status, second_body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(second_status, StatusCode::OK, "{second_body}");
+    assert_eq!(change.numbers_adopted().await, adopted, "the retry returns the same queue");
+    assert_eq!(change.adopted_task_count().await, 2, "no duplicate rows");
+}

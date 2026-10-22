@@ -168,6 +168,8 @@
 
 pub mod journal_read;
 pub mod change_trace;
+
+pub mod adoption;
 pub mod task_history;
 pub mod edit_scope;
 pub mod validation_services;
@@ -2137,7 +2139,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     // Read-only: which build and schema this backend runs, so a run can tell a stale server from a bug.
     "get_backend_build_info",
     "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
-    "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "get_work_graph", "list_product_process_executions",
+    "get_spec_change", "get_change_trace", "preview_spec_change_adoption", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "get_work_graph", "list_product_process_executions",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
     "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
@@ -3669,8 +3671,20 @@ impl AgentGateway {
     }
 
     #[tool(
+        name = "preview_spec_change_adoption",
+        description = "Preview what adopting a System change's checklist into one repository would do -- the pinned approved source identity, the DAG diff (added, existing, orphaned, dependency edges) and the blockers -- before anything is created. The read-only answer adopt_spec_change applies; a preview's pinned_commit is what adopt accepts as its CAS pin."
+    )]
+    async fn preview_spec_change_adoption(
+        &self,
+        Parameters(params): Parameters<PreviewSpecChangeAdoptionParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<crate::adoption::AdoptionPreview>, McpError> {
+        self.preview_spec_change_adoption_impl(params, parts).await
+    }
+
+    #[tool(
         name = "adopt_spec_change",
-        description = "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This is what makes a task show up nested under its own tasks.md line in the spec view -- create_task does NOT do this, it creates an unrelated, unlinked task. Call this after tasks.md exists in git, before claim_task/create_agent_run for that work."
+        description = "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This is what makes a task show up nested under its own tasks.md line in the spec view -- create_task does NOT do this, it creates an unrelated, unlinked task. Call this after tasks.md exists in git, before claim_task/create_agent_run for that work. Optionally pass pinned_commit from preview_spec_change_adoption: a different commit is refused instead of adopted."
     )]
     async fn adopt_spec_change(
         &self,

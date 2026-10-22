@@ -20,12 +20,31 @@ use super::*;
         let real = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../openspec/changes/ai-product-lifecycle-workbench/tasks.md")).unwrap();
         let lines: Vec<spec::ChangeTask> = spec::parse_tasks(&real).unwrap().into_iter().take(8).collect();
         assert!(lines.iter().any(|t| t.text.contains("visits синхронно")), "the real trap line must be among the stored tasks");
+        // The checklist is already pushed (the adopt tool's contract): the store is pinned
+        // to a real commit whose `tasks.md` parses to exactly the rows below.
+        let checklist = lines.iter().map(|t| format!("- [{}] {} {}", if t.done { "x" } else { " " }, t.number.clone().unwrap_or_default(), t.text)).collect::<Vec<_>>().join("\n") + "\n";
+        let pinned_sha = {
+            let tree = state.git_backend.write_tree_with_files(
+                repo_id,
+                common::Oid::new(git::EMPTY_TREE_OID).unwrap(),
+                &[git::FileOp::Write {
+                    path: "openspec/changes/fields-change/tasks.md".to_owned(),
+                    mode: git::FileMode::Regular,
+                    content: checklist.into_bytes(),
+                }],
+            ).await.unwrap();
+            state.git_backend.create_commit(
+                repo_id, tree, &[],
+                git::Signature { name: "fields-agent".to_owned(), email: "fields@example.invalid".to_owned() },
+                "the pushed checklist",
+            ).await.unwrap().to_string()
+        };
 
         let system_id = Uuid::new_v4();
         sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')").bind(system_id).bind(format!("fields-system-{system_id}")).bind(format!("fields_sys_{}", &system_id.simple().to_string()[..16])).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)").bind(repo_id.as_uuid()).bind(system_id).bind("a".repeat(40)).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)").bind(repo_id.as_uuid()).bind(system_id).bind(&pinned_sha).execute(&pool).await.unwrap();
         let spec_change_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'fields-change', $4)").bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind("a".repeat(40)).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'fields-change', $4)").bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind(&pinned_sha).execute(&pool).await.unwrap();
         for (position, task) in lines.iter().enumerate() {
             sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, $3, $4, $5, $6, $7)")
                 .bind(Uuid::new_v4()).bind(spec_change_id).bind(&task.section).bind(&task.number).bind(&task.text).bind(task.done).bind(position as i32).execute(&pool).await.unwrap();

@@ -43,9 +43,19 @@ use super::*;
         let capability = spec::parse("trace-cap", "# Trace cap\n\n## Purpose\nTrace things.\n\n## Requirements\n\n### Requirement: Trace thing\n<!-- id: REQ-TRC-001 -->\nThe platform MUST trace.\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n").unwrap();
         state.spec.replace_specs(repo_id, Some(system_id.as_uuid()), spec::SpecScope::System, "spec-sha-1", &[capability]).await.unwrap();
         let slug = format!("trace-change-{}", Uuid::new_v4().simple());
+        // The checklist is already pushed (the adopt tool's contract): commit `tasks.md`
+        // whose bytes parse to exactly the store rows, and pin the change to that commit.
+        let checklist = "## 1. Work\n- [ ] 1.1 Red task (Sonnet; REQ-TRC-001; без зависимостей; ловушка: x)\n- [ ] 1.2 Green task (Opus; REQ-TRC-001; без зависимостей)\n- [ ] 1.3 Task without any Merge Request (Sonnet)\n- [ ] 1.4 Task whose branch is gone (Sonnet)\n";
+        std::fs::create_dir_all(work.path().join("openspec/changes").join(&slug)).unwrap();
+        std::fs::write(work.path().join("openspec/changes").join(&slug).join("tasks.md"), checklist).unwrap();
+        run_git(&["checkout", "-q", "main"], dir).await;
+        run_git(&["add", "."], dir).await;
+        run_git(&["commit", "-m", "the pushed checklist"], dir).await;
+        run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
+        let pinned_sha = rev_parse(dir, "HEAD").await;
         let tasks = spec::parse_tasks("## 1. Work\n- [ ] 1.1 Red task (Sonnet; REQ-TRC-001; без зависимостей; ловушка: x)\n- [ ] 1.2 Green task (Opus; REQ-TRC-001; без зависимостей)\n- [ ] 1.3 Task without any Merge Request (Sonnet)\n- [ ] 1.4 Task whose branch is gone (Sonnet)\n").unwrap();
         let delta = spec::ChangeDelta { capability_key: "trace-cap".into(), requirement_key: "REQ-TRC-001".into(), operation: spec::ChangeOperation::Added, name: "Trace thing".into(), text: "The platform MUST trace.".into() };
-        let change = spec::ParsedChangeInput { slug: slug.clone(), title: Some("Trace change".into()), proposal: Some("p".into()), created_from_sha: "change-sha-1".into(), archived_at: None, repository_ids: vec![repo_id.as_uuid()], deltas: vec![delta], tasks };
+        let change = spec::ParsedChangeInput { slug: slug.clone(), title: Some("Trace change".into()), proposal: Some("p".into()), created_from_sha: pinned_sha.clone(), archived_at: None, repository_ids: vec![repo_id.as_uuid()], deltas: vec![delta], tasks };
         state.spec.replace_changes(repo_id, system_id.as_uuid(), &[change]).await.unwrap();
 
         let agent_subject = format!("trace-agent-{}", Uuid::new_v4().simple());
@@ -132,7 +142,7 @@ use super::*;
         assert_eq!((mr["head_sha"].as_str(), mr["head_sha_source"].as_str()), (Some(tips["agent/red"].as_str()), Some("branch_tip")), "{mr}");
         assert_eq!(mr["checks"].as_array().unwrap().len(), 2, "only the checks of the head commit, not the failed one on the base: {mr}");
         assert_eq!(red["source"]["path"], format!("openspec/changes/{slug}/tasks.md"));
-        assert_eq!(red["source"]["commit"], "change-sha-1");
+        assert_eq!(red["source"]["commit"], *pinned_sha, "the trace cites the pinned committed checklist, not a mutable sha");
 
         // Green: every check of the head commit succeeded.
         let green = trace("1.2").await;

@@ -444,86 +444,43 @@ impl AgentGateway {
             .ok_or_else(|| McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None))
     }
 
+    /// The borrowed handles the shared adoption service reads and applies against — the
+    /// same struct REST passes, so the two surfaces cannot disagree (REQ-MAR-003, D3).
+    fn adoption_source(&self) -> crate::adoption::AdoptionSourceCtx<'_> {
+        crate::adoption::AdoptionSourceCtx {
+            spec: &self.spec,
+            metadata: self.metadata.as_ref(),
+            agent_tasks: self.agent_tasks.as_ref(),
+            git_backend: self.git_backend.as_ref(),
+            db_pool: &self.db_pool,
+        }
+    }
+
     pub(crate) async fn adopt_spec_change_impl(&self, params: AdoptSpecChangeParams, parts: http::request::Parts) -> Result<Json<AdoptSpecChangeOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         self.authorize_system_tool(&claims, params.system_id, Action::Write, "adopt_spec_change").await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "adopt_spec_change", path: None, resource_ref: "" }).await?;
 
-        let repository_change = self
-            .spec
-            .list_repository_changes(params.system_id, &params.slug)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?
-            .into_iter()
-            .find(|row| row.repo_id == repo_id)
-            .ok_or_else(|| McpError::invalid_request(format!("repository {repo_id} is not in change {:?} scope", params.slug), None))?;
-
-        // MCP is a second adoption surface, so it enforces the same durable
-        // approval and merged-proposal fence as REST.
-        let proposal_source: Uuid = sqlx::query_scalar("SELECT repo_id FROM spec_change WHERE system_id = $1 AND slug = $2")
-            .bind(params.system_id)
-            .bind(&params.slug)
-            .fetch_optional(&self.db_pool)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to read spec change source: {e}"), None))?
-            .ok_or_else(|| McpError::invalid_request(format!("spec change {:?} is not available", params.slug), None))?;
-        let proposal_branch = format!("agent/proposal/{{session_id}}/{}", params.slug);
-        let proposal: Option<(Uuid, String, String, String, String, String, Uuid)> = sqlx::query_as(
-            "SELECT ce.session_id, ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', ce.payload->>'spec_sha', mr.status, mr.id
-             FROM conversation_event ce
-             JOIN conversation_session cs ON cs.id = ce.session_id
-             JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid
-             WHERE cs.repo_id = $1 AND ce.kind = 'provenance'
-               AND ce.payload->>'action' = 'proposal_created'
-               AND ce.payload->>'branch' = replace($2, '{session_id}', ce.session_id::text)
-             ORDER BY ce.created_at DESC LIMIT 1",
-        )
-        .bind(proposal_source)
-        .bind(&proposal_branch)
-        .fetch_optional(&self.db_pool)
-        .await
-        .map_err(|e| McpError::internal_error(format!("failed to inspect proposal approval fence: {e}"), None))?;
-        if let Some((session_id, branch, approved_commit, intent_sha, spec_sha, mr_status, proposal_merge_request_id)) = proposal {
-            if mr_status != "merged" {
-                return Err(McpError::invalid_request("proposal queue is blocked: the approved proposal merge request is not merged", None));
-            }
-            let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
-            let session = conversations.get_session(session_id).await.map_err(Self::map_conversation_error)?;
-            if session.intent_sha.as_deref() != Some(intent_sha.as_str()) || session.spec_sha.as_deref() != Some(spec_sha.as_str()) || !conversations.has_version_approval(session_id, &intent_sha, &spec_sha).await.map_err(Self::map_conversation_error)? {
-                return Err(McpError::invalid_request("proposal queue is blocked: the exact intent/spec pair has no current human approval", None));
-            }
-            let branch_tip = self.resolve_branch_tip(RepoId::new(proposal_source), &branch).await?;
-            if branch_tip.as_str() != approved_commit {
-                return Err(McpError::invalid_request(format!("proposal queue is blocked: branch {branch:?} changed after approval; approve the new proposal version"), None));
-            }
-            self.spec.ensure_execution_plan(repository_change.spec_change_id, proposal_merge_request_id, &intent_sha, &spec_sha, &approved_commit).await.map_err(|e| McpError::invalid_request(format!("failed to establish execution plan: {e}"), None))?;
-        }
-
-        let task_ids = self
-            .spec
-            .tasks_bound_to_repository_change(self.metadata.as_ref(), params.system_id, &params.slug, repository_change.id)
+        let applied = crate::adoption::apply_adoption(&self.adoption_source(), &claims.subject, params.system_id, &params.slug, repo_id, Some(crate::adoption::AdoptionApplyPin { pinned_commit: params.pinned_commit }))
             .await
             .map_err(Self::map_task_error)?;
-        let tasks = self
-            .agent_tasks
-            .adopt(repository_change.spec_change_id, repository_change.id, repo_id, &params.slug, &claims.subject, &task_ids)
-            .await
-            .map_err(Self::map_task_error)?;
-        if tasks.is_empty() {
-            return Err(McpError::invalid_request("the change has no tasks to adopt", None));
-        }
-        let active = self
-            .spec
-            .mark_repository_change_in_progress(params.system_id, &params.slug, repo_id)
-            .await
-            .map_err(|e| McpError::invalid_request(format!("failed to start repository change: {e}"), None))?;
         Ok(Json(AdoptSpecChangeOutput {
-            repo_id: repo_id.as_uuid(),
-            repository_change_id: active.id,
-            repository_change_status: active.status.as_str().to_string(),
-            tasks: tasks.into_iter().map(Into::into).collect(),
+            repo_id: applied.repository_change.repo_id.as_uuid(),
+            repository_change_id: applied.repository_change.id,
+            repository_change_status: applied.repository_change.status.as_str().to_string(),
+            tasks: applied.tasks.into_iter().map(Into::into).collect(),
         }))
+    }
+
+    pub(crate) async fn preview_spec_change_adoption_impl(&self, params: PreviewSpecChangeAdoptionParams, parts: http::request::Parts) -> Result<Json<crate::adoption::AdoptionPreview>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "preview_spec_change_adoption").await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "preview_spec_change_adoption", path: None, resource_ref: "" }).await?;
+
+        let preview = crate::adoption::preview_adoption(&self.adoption_source(), params.system_id, &params.slug, repo_id).await.map_err(Self::map_task_error)?;
+        Ok(Json(preview))
     }
 
     pub(crate) async fn ensure_operations_change_impl(&self, params: EnsureOperationsChangeParams, parts: http::request::Parts) -> Result<Json<EnsureOperationsChangeOutput>, McpError> {

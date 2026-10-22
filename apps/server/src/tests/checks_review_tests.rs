@@ -15,6 +15,22 @@ use super::*;
         state.organizations.create_organization(org_id, None, "Adopt Org", common::OrgSlug::new(format!("adopt_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
         let repo_id = RepoId::generate();
         state.git_backend.create_repo(repo_id).await.unwrap();
+        // The tool requires the checklist to be already pushed: commit `tasks.md`
+        // whose bytes parse to exactly the store rows, and pin the store to that commit.
+        let checklist_tree = state.git_backend.write_tree_with_files(
+            repo_id,
+            common::Oid::new(git::EMPTY_TREE_OID).unwrap(),
+            &[git::FileOp::Write {
+                path: "openspec/changes/adopt-over-mcp/tasks.md".to_owned(),
+                mode: git::FileMode::Regular,
+                content: b"- [ ] 2.1 Do the thing\n".to_vec(),
+            }],
+        ).await.unwrap();
+        let pinned_sha = state.git_backend.create_commit(
+            repo_id, checklist_tree, &[],
+            git::Signature { name: "adopter".to_owned(), email: "adopter@example.invalid".to_owned() },
+            "the pushed checklist",
+        ).await.unwrap().to_string();
         state.metadata.create_repository(repo_id, common::RepoPath::new(format!("adopt-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
 
         let system_id = Uuid::new_v4();
@@ -27,7 +43,7 @@ use super::*;
             .unwrap();
         sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)").bind(repo_id.as_uuid()).bind(system_id).bind("a".repeat(40)).execute(&pool).await.unwrap();
         let spec_change_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'adopt-over-mcp', $4)").bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind("a".repeat(40)).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'adopt-over-mcp', $4)").bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind(&pinned_sha).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Worker', '2.1', 'Do the thing', false, 0)").bind(Uuid::new_v4()).bind(spec_change_id).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(Uuid::new_v4()).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
 
@@ -154,6 +170,9 @@ use super::*;
             std::fs::write(full, text).unwrap();
         };
         write("openspec/changes/decl-change/proposal.md", "# Proposal\n");
+        // The checklist is already pushed (the adopt tool's contract); its line bytes
+        // parse to exactly the store rows below (the unified content check).
+        write("openspec/changes/decl-change/tasks.md", "- [ ] 1.1 Make the answer exact (Sonnet; REQ-DECL-001; proof: the declared check)\n- [ ] 1.2 Keep empty (Sonnet; REQ-DECL-002; proof: the declared check)\n- [ ] 1.3 Loosen (Sonnet; REQ-DECL-003; proof: a test the attempt writes)\n");
         write(
             "openspec/changes/decl-change/specs/demo/spec.md",
             "## ADDED Requirements\n\n### Requirement: Answer\n<!-- id: REQ-DECL-001 -->\nThe answer MUST be 42.\n\n#### Scenario: Answer checked\n<!-- acceptance: required -->\n<!-- verify: context=ci/decl/answer -->\n- **WHEN** asked\n- **THEN** 42\n\n\

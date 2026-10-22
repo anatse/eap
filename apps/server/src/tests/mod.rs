@@ -47,4 +47,5 @@ mod routes_tests;
 mod spec_task_fields_tests;
 mod task_binding_adoption_tests;
 mod spec_trace_tests;
+mod spec_adoption_preview_tests;
 mod system_repositories_tests;

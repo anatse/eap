@@ -151,6 +151,21 @@ pub struct AdoptSpecChangeParams {
     pub system_id: Uuid,
     pub slug: String,
     pub repo_id: Uuid,
+    /// The commit the caller previewed. When given, it must still be the
+    /// current approved proposal commit -- any other value is refused instead
+    /// of adopted, so a stale preview can never silently apply
+    /// (REQ-MAR-003, design D3).
+    pub pinned_commit: Option<String>,
+}
+
+/// What adopting one repository would do, before anything is applied:
+/// the pinned identity, the DAG diff and the blockers. The tool reads the
+/// same shared service the REST `adoption-preview` route does.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PreviewSpecChangeAdoptionParams {
+    pub system_id: Uuid,
+    pub slug: String,
+    pub repo_id: Uuid,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
