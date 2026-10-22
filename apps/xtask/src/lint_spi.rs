@@ -278,7 +278,13 @@ mod tests {
         let e = &table.exceptions["ObservabilityAdapter"];
         assert_eq!(e.owner_phase, "Ф2");
         assert!(!e.reason.trim().is_empty());
-        assert_eq!(table.exceptions.len(), 1, "AgentRuntime and ModelCallGate have their implementation and left the list");
+        // AgentRuntime and ModelCallGate have their implementation and left the list; the two traits of the contract suite are test support
+        // that the runtimes implement in their own tests.
+        let names: Vec<&str> = table.exceptions.keys().map(String::as_str).collect();
+        assert_eq!(names, ["Harness", "ModelSeen", "ObservabilityAdapter"]);
+        for support in ["Harness", "ModelSeen"] {
+            assert_eq!(table.exceptions[support].owner_phase, "Ф3");
+        }
     }
 
     #[test]

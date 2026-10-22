@@ -198,6 +198,34 @@ fn messages_of(body: &serde_json::Value) -> serde_json::Value {
     body.get("messages").cloned().unwrap_or(serde_json::Value::Null)
 }
 
+/// The shared contract suite (task 1.4, REQ-ART-003) on the real `RigRuntime`: the model asks for a tool in every call but the last, so a
+/// script of N calls is a loop of N-1 tool rounds and a closing answer.
+struct RigHarness;
+
+struct StubSeen(Arc<Mutex<Vec<serde_json::Value>>>);
+
+impl adapter_contracts::contract_suite::ModelSeen for StubSeen {
+    fn requests(&self) -> Vec<serde_json::Value> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl adapter_contracts::contract_suite::Harness for RigHarness {
+    async fn fixture(&self, calls: Vec<adapter_contracts::contract_suite::ScriptedCall>) -> adapter_contracts::contract_suite::Fixture {
+        let repo_id = RepoId::generate();
+        let last = calls.len() - 1;
+        let script = calls.iter().enumerate().map(|(index, call)| if index == last { text_turn("5", call.usage) } else { tool_turn(call.usage) }).collect();
+        let model = stub(script).await;
+        adapter_contracts::contract_suite::Fixture { runtime: Arc::new(runtime_for(&model.url, repo_id)), start: start_for(repo_id, None), model: Arc::new(StubSeen(model.bodies.clone())) }
+    }
+}
+
+#[tokio::test]
+async fn the_shared_contract_suite_passes_on_the_rig_runtime() {
+    adapter_contracts::contract_suite::run_all(&RigHarness).await;
+}
+
 #[tokio::test]
 async fn the_gate_is_asked_before_each_model_call_and_told_the_usage_each_call_reported() {
     let model = stub(vec![tool_turn(Some((10, 5))), text_turn("5", Some((20, 1)))]).await;

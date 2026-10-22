@@ -2268,6 +2268,9 @@ pub struct Worker {
     repo_wait_limit_seconds: Option<u64>,
     /// REQ-ACI-027: the process state of the parent's checkpoint, when this attempt continues after a model limit.
     resume_state: Option<Value>,
+    /// The history of a session resumed through the `AgentRuntime` contract: the messages of its checkpoint, which the run goes on from
+    /// instead of building the history of a new attempt.
+    resume_messages: Option<Vec<Value>>,
     checkpoint_continuation: bool,
     terminal_usage: Option<(u64, u64)>,
     known_usage_count: u64,
@@ -2309,6 +2312,7 @@ impl Worker {
             advisor_consultations_used: 0,
             repo_wait_limit_seconds: None,
             resume_state: None,
+            resume_messages: None,
             checkpoint_continuation: false,
             terminal_usage: Some((0, 0)),
             known_usage_count: 0,
@@ -2380,7 +2384,9 @@ impl Worker {
         let process = self.process();
         let checkpoint_continuation = self.checkpoint_continuation;
         let resume_state = self.resume_state.take();
-        let mut host = CodingStages::new(self, Vec::new(), tools);
+        let resumed_messages = self.resume_messages.take();
+        let mut host = CodingStages::new(self, resumed_messages.clone().unwrap_or_default(), tools);
+        host.history_resumed = resumed_messages.is_some();
         host.process_identity = json!({ "id": process.id, "version": process.version });
         host.checkpoint_continuation = checkpoint_continuation;
         if let Some(state) = resume_state {
@@ -3497,6 +3503,8 @@ struct CodingStages<'a> {
     pending_action: Option<Value>,
     /// The stages the interrupted attempt finished (REQ-ACI-027): not run again, their output restored.
     resumed_stages: Vec<String>,
+    /// `messages` came from the checkpoint of a session resumed through the `AgentRuntime` contract, so `locate` does not build them again.
+    history_resumed: bool,
 }
 
 impl<'a> CodingStages<'a> {
@@ -3527,6 +3535,7 @@ impl<'a> CodingStages<'a> {
             open_errors: Vec::new(),
             pending_action: None,
             resumed_stages: Vec::new(),
+            history_resumed: false,
         }
     }
 
@@ -4001,11 +4010,13 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
         match primitive {
             // The platform builds the scope of the attempt (the Context Pack) before any model call.
             PlatformPrimitive::Locate => {
-                self.messages = self.worker.coding_messages().await;
+                if !self.history_resumed {
+                    self.messages = self.worker.coding_messages().await;
+                }
                 if self.checkpoint_continuation && self.worker.previous_failure.as_ref().is_some_and(|failure| failure.class == "provider_unavailable") {
                     self.worker.previous_failure = None;
                 }
-                if let Some(context) = self.resumed_context() {
+                if let Some(context) = self.resumed_context().filter(|_| !self.history_resumed) {
                     self.messages.push(json!({ "role": "user", "content": context }));
                 }
             }
@@ -4392,6 +4403,7 @@ impl CodingStages<'_> {
 mod tests {
     include!("worker_gateway_tests.rs");
     include!("worker_runtime_tests.rs");
+    include!("worker_runtime_contract_tests.rs");
     include!("worker_shadow_driver.rs");
     use super::{
         terminal_failure_report, attempt_failure_of, classify_failed_check, tail, terminal_arguments, AttemptFailure, CodingStages, EditSignals, PreviousFailure, NEEDS_DECOMPOSITION,

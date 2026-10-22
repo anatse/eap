@@ -9,6 +9,10 @@ pub use agent_runtime::{
     AGENT_RUNTIME_CONTRACT_VERSION, CHECKPOINT_FORMAT_VERSION,
 };
 
+/// The contract suite every `AgentRuntime` implementation passes (REQ-ART-003). Enabled by implementations in their dev-dependencies.
+#[cfg(feature = "contract-suite")]
+pub mod contract_suite;
+
 mod deployment;
 pub use deployment::{verify_deployed_versions, DeploymentAdapter, DeploymentCapabilities, DeploymentOperation, DeploymentOperationRef, DeploymentRequest, DeploymentState, DeploymentVerification, VersionDifference};
 mod observability;

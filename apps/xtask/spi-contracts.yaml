@@ -15,3 +15,12 @@ exceptions:
     reason: >-
       Only a test double implements it. Phase 2 decides whether to implement or delete
       it, once Evidence `runtime.verified` names a consumer (architecture-v2, ADR-V2-004).
+  Harness:
+    owner_phase: "Ф3"
+    reason: >-
+      Test support of the contract suite (`contract_suite`, behind the `contract-suite` feature). A runtime implementation
+      implements it in its own tests to run the shared suite (agent-runtime, REQ-ART-003); no production code does.
+  ModelSeen:
+    owner_phase: "Ф3"
+    reason: >-
+      Test support of the contract suite, like `Harness`: what the stand-in model of a test received.
