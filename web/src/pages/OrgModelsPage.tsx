@@ -298,6 +298,7 @@ export function OrgModelsPage() {
           <h1 className="font-heading text-lg font-medium">{t("org_models.title")}</h1>
           <p className="text-xs text-muted-foreground">{t("org_models.subtitle")}</p>
         </div>
+        <Link className="ml-auto text-sm underline" to={`/orgs/${orgId}/mcp-connections`}>{t("org_mcp.title")}</Link>
       </div>
 
       {error && (

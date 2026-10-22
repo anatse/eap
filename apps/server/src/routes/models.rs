@@ -7,6 +7,9 @@ use axum::Router;
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/orgs/{id}/model-catalog", get(model_catalog::list).post(model_catalog::create))
+        .route("/orgs/{id}/mcp-connections", get(crate::external_mcp::list).post(crate::external_mcp::create))
+        .route("/mcp-connections/{id}", get(crate::external_mcp::get))
+        .route("/mcp-connections/{id}/probe", post(crate::external_mcp::probe))
         .route("/orgs/{id}/model-catalog/import", post(model_catalog_import::import))
         .route("/orgs/{id}/agent-images", get(model_catalog::list_images))
         .route("/orgs/{id}/agent-images/register", post(model_catalog::register_image))

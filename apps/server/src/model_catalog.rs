@@ -413,6 +413,9 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Path(org_
     let claims = authn::authenticate(&state, &headers).await?;
     let claims = require_admin(&state, claims, org_id, None).await?;
     let kind = CatalogKind::parse(&request.kind).map_err(error_response)?;
+    if kind == CatalogKind::McpConnection {
+        return Err(error_response(Error::InvalidInput("register MCP connections through /orgs/{id}/mcp-connections".into())));
+    }
     validate_profile_identity(kind, &request.body)?;
     require_platform_secret(&state, org_id, kind, &request.body).await?;
     require_known_skill_tools(kind, &request.body)?;
@@ -518,6 +521,9 @@ pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path
     let claims = authn::authenticate(&state, &headers).await?;
     let current = state.model_catalog.get(id).await.map_err(error_response)?;
     let claims = require_admin(&state, claims, current.org_id, Some(&current)).await?;
+    if current.kind == CatalogKind::McpConnection {
+        return Err(error_response(Error::InvalidInput("edit MCP connections through the organization MCP connection API".into())));
+    }
     validate_profile_identity(current.kind, &request.body)?;
     require_platform_secret(&state, current.org_id, current.kind, &request.body).await?;
     require_known_skill_tools(current.kind, &request.body)?;

@@ -37,6 +37,8 @@ pub enum CatalogKind {
     /// secret ref, discovery filters, enabled flag. There is no registry address anywhere else -- not in code, not in platform
     /// configuration; the organization's registries are also the list of hosts an image may come from.
     Registry,
+    /// Organization-owned Streamable HTTP MCP endpoint with explicit operator permissions.
+    McpConnection,
 }
 
 impl CatalogKind {
@@ -51,6 +53,7 @@ impl CatalogKind {
             Self::Process => "process",
             Self::Image => "image",
             Self::Registry => "registry",
+            Self::McpConnection => "mcp_connection",
         }
     }
 
@@ -65,6 +68,7 @@ impl CatalogKind {
             "process" => Ok(Self::Process),
             "image" => Ok(Self::Image),
             "registry" => Ok(Self::Registry),
+            "mcp_connection" => Ok(Self::McpConnection),
             other => Err(Error::InvalidInput(format!("unknown catalog kind {other}"))),
         }
     }
@@ -139,6 +143,27 @@ struct ProviderBody {
     secret_ref: SecretRefBody,
     external: bool,
     enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpConnectionBody {
+    display_name: String,
+    endpoint: String,
+    #[serde(default)]
+    secret_ref: Option<SecretRefBody>,
+    allowed_tools: Vec<McpAllowedToolBody>,
+    #[serde(default)]
+    discovered_tools: Vec<Value>,
+    #[serde(default)]
+    health: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpAllowedToolBody {
+    name: String,
+    effect: String,
 }
 
 /// Shape-only: the fields are read by serde into a validated type, not by callers.
@@ -759,6 +784,38 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             if let Some(pattern) = body.discovery.tag_pattern.as_deref().filter(|pattern| !pattern.is_empty()) {
                 regex::Regex::new(pattern).map_err(|e| invalid(format!("discovery.tag_pattern is not a valid regular expression: {e}")))?;
             }
+            Ok(Vec::new())
+        }
+        CatalogKind::McpConnection => {
+            let body: McpConnectionBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid MCP connection: {e}")))?;
+            non_empty("display_name", &body.display_name)?;
+            let endpoint = reqwest::Url::parse(&body.endpoint).map_err(|_| invalid("MCP endpoint must be an absolute http(s) URL"))?;
+            if !matches!(endpoint.scheme(), "http" | "https") || endpoint.host_str().is_none() || !endpoint.username().is_empty() || endpoint.password().is_some() || endpoint.fragment().is_some() {
+                return Err(invalid("MCP endpoint must be an http(s) URL without embedded credentials or fragment"));
+            }
+            if body.allowed_tools.is_empty() || body.allowed_tools.len() > 256 {
+                return Err(invalid("allowed_tools must contain between 1 and 256 tools"));
+            }
+            let mut names = std::collections::HashSet::new();
+            for tool in &body.allowed_tools {
+                non_empty("allowed_tools.name", &tool.name)?;
+                if tool.name.len() > 256 || !names.insert(&tool.name) {
+                    return Err(invalid("allowed_tools names must be unique and at most 256 bytes"));
+                }
+                if !matches!(tool.effect.as_str(), "read" | "write") {
+                    return Err(invalid("allowed_tools.effect must be read or write"));
+                }
+            }
+            if body.discovered_tools.len() > 4096 {
+                return Err(invalid("discovered_tools exceeds the 4096 tool limit"));
+            }
+            if let Some(secret) = &body.secret_ref {
+                if secret.store != "platform" || secret.version.is_none() {
+                    return Err(invalid("MCP secret_ref must name a versioned platform secret"));
+                }
+                non_empty("secret_ref.name", &secret.name)?;
+            }
+            let _ = (body.secret_ref, body.health);
             Ok(Vec::new())
         }
         CatalogKind::Process => {

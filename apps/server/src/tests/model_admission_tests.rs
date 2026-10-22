@@ -989,6 +989,7 @@ use super::*;
         let controller = authenticated_as(&pool, "adv-ctl").await;
         let developer = authenticated_as(&pool, "adv-dev").await;
         let repo = RepoId::generate();
+        let repo_id = repo;
         state.git_backend.create_repo(repo).await.unwrap();
         state.metadata.create_repository(repo, common::RepoPath::new(format!("adv-{}", Uuid::new_v4().simple())).unwrap(), Some(org.as_uuid()), "/tmp/unused").await.unwrap();
         let agent_scope = auth::pat::AgentScope { repo_ids: Some(vec![repo]), path_globs: None, tool_allowlist: Some(vec!["get_working_agreement".to_owned()]), agent_run_id: None };
@@ -1273,6 +1274,7 @@ use super::*;
         state.agent_runs.record_deployment_usage(metadata::NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: deployment.id, repo_id, agent_run_id: run_id, subject: "fit-agent".into(),
             request_key: "busy".into(), origin: "coding".into(), input_tokens: Some(500), output_tokens: Some(200),
+            request_outcome: "success".into(),
         }).await?;
         let (status, busy) = post_json_as(&app, Some(&owner), &admit, serde_json::json!({"request_key":"busy-window", "origin":"coding", "estimated_input_tokens":300})).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{busy}");
