@@ -4,6 +4,26 @@
 use crate::*;
 
 impl AgentGateway {
+    pub(crate) async fn usage_report_from_receipts(&self, run_id: Uuid) -> metadata::AgentRunUsageReport {
+        let Some(ledger) = &self.model_ledger else { return metadata::AgentRunUsageReport::default() };
+        let Ok(events) = ledger.usage_events_for_run(run_id).await else { return metadata::AgentRunUsageReport::default() };
+        if events.is_empty() || events.iter().any(|event| event.is_unknown || event.request_state != "known" || event.input_tokens.is_none() || event.output_tokens.is_none()) {
+            return metadata::AgentRunUsageReport::default();
+        }
+        let Some(input_tokens) = events.iter().try_fold(0_i64, |total, event| total.checked_add(event.input_tokens?)) else {
+            return metadata::AgentRunUsageReport::default();
+        };
+        let Some(output_tokens) = events.iter().try_fold(0_i64, |total, event| total.checked_add(event.output_tokens?)) else {
+            return metadata::AgentRunUsageReport::default();
+        };
+        metadata::AgentRunUsageReport {
+            input_tokens: Some(input_tokens),
+            output_tokens: Some(output_tokens),
+            reported_cost_micros: None,
+            usage_source: Some("model_usage_receipts".to_owned()),
+        }
+    }
+
     pub(crate) async fn prove_task_evidence_impl(&self, params: ProveTaskEvidenceParams, parts: http::request::Parts) -> Result<Json<ProveTaskEvidenceOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
@@ -453,6 +473,25 @@ impl AgentGateway {
         .map_err(Self::map_task_error)?;
         let mut output = self.agent_run_output(run).await?;
         output.diagnostics = Some(diagnostics);
+        if let Some(ledger) = &self.model_ledger {
+            output.usage_receipts = Some(ledger.usage_events_for_run(params.run_id).await
+                .map_err(|error| McpError::internal_error(format!("failed to read Agent Run usage receipts: {error}"), None))?
+                .into_iter()
+                .map(|event| AgentRunUsageReceiptOutput {
+                    id: event.id,
+                    deployment_catalog_entity_id: event.deployment_catalog_entity_id,
+                    request_key: event.request_key,
+                    origin: event.origin,
+                    input_tokens: event.input_tokens,
+                    output_tokens: event.output_tokens,
+                    request_state: event.request_state,
+                    request_outcome: event.request_outcome,
+                    is_unknown: event.is_unknown,
+                    provider_usage: event.provider_usage,
+                    server_recorded_at: event.server_recorded_at,
+                })
+                .collect());
+        }
         Ok(Json(output))
     }
 
@@ -520,12 +559,15 @@ impl AgentGateway {
         {
             return Err(McpError::invalid_request("outcome needs_decomposition requires status failed and a failure of class task_too_large", None));
         }
-        let usage = metadata::AgentRunUsageReport {
+        let mut usage = metadata::AgentRunUsageReport {
             input_tokens: params.input_tokens,
             output_tokens: params.output_tokens,
             reported_cost_micros: params.reported_cost_micros,
             usage_source: params.usage_source.clone(),
         };
+        if next.is_terminal() && usage.input_tokens.is_none() && usage.output_tokens.is_none() {
+            usage = self.usage_report_from_receipts(params.run_id).await;
+        }
         let run = self.agent_runs.transition(params.run_id, &claims.subject, next, params.summary.as_deref(), params.outcome.as_deref(), &usage).await.map_err(Self::map_agent_run_error)?;
         if run.status.is_terminal() {
             match &self.model_ledger {

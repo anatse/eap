@@ -447,7 +447,7 @@ impl AgentGateway {
             .await?;
             if let Err(error) = self
                 .agent_runs
-                .transition(params.agent_run_id, &claims.subject, AgentRunStatus::Failed, Some("the repaired proposal still failed the platform's check"), Some("proposal_invalid"), &metadata::AgentRunUsageReport::default())
+                .transition(params.agent_run_id, &claims.subject, AgentRunStatus::Failed, Some("the repaired proposal still failed the platform's check"), Some("proposal_invalid"), &self.usage_report_from_receipts(params.agent_run_id).await)
                 .await
             {
                 tracing::warn!(%error, run_id = %params.agent_run_id, "could not end the run that submitted an invalid proposal");

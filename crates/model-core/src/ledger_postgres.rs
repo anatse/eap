@@ -148,6 +148,24 @@ async fn apply_breaker_outcome(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, d
 
 #[async_trait]
 impl ModelLedger for PostgresModelLedger {
+    async fn usage_events_for_run(&self, run_id: Uuid) -> Result<Vec<DeploymentTokenUsageEvent>> {
+        type UsageRow = (Uuid, Uuid, Uuid, Uuid, String, String, Option<i64>, Option<i64>, Option<serde_json::Value>, bool, String, i64, i64, Option<i64>, String, DateTime<Utc>);
+        let rows: Vec<UsageRow> = sqlx::query_as(
+            "SELECT id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, provider_usage, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at \
+             FROM deployment_token_usage_event WHERE agent_run_id = $1 ORDER BY server_recorded_at ASC, id ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read model usage receipts for Agent Run: {error}")))?;
+        Ok(rows.into_iter().map(|row| DeploymentTokenUsageEvent {
+            id: row.0, deployment_catalog_entity_id: row.1, repo_id: RepoId::new(row.2), agent_run_id: row.3,
+            request_key: row.4, origin: row.5, input_tokens: row.6, output_tokens: row.7, provider_usage: row.8,
+            is_unknown: row.9, request_state: row.10, reserved_tokens: row.11, estimated_input_tokens: row.12,
+            server_recorded_at: row.15, request_outcome: row.14,
+        }).collect())
+    }
+
     async fn record_deployment_usage(&self, event: NewDeploymentTokenUsageEvent) -> Result<(DeploymentTokenUsageEvent, bool)> {
         if event.request_key.trim().is_empty() || event.request_key.len() > 200 {
             return Err(Error::InvalidInput("request_key must contain 1 to 200 bytes".into()));

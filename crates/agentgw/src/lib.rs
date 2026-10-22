@@ -2320,6 +2320,7 @@ impl From<AgentRun> for AgentRunOutput {
             grant_token: None,
             timeline: Vec::new(),
             diagnostics: None,
+            usage_receipts: None,
         }
     }
 }

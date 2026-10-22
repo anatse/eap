@@ -1901,6 +1901,63 @@
           ],
           "type": "object"
         },
+        "AgentRunUsageReceiptOutput": {
+          "properties": {
+            "deployment_catalog_entity_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "input_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "is_unknown": {
+              "type": "boolean"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "output_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_usage": true,
+            "request_key": {
+              "type": "string"
+            },
+            "request_outcome": {
+              "type": "string"
+            },
+            "request_state": {
+              "type": "string"
+            },
+            "server_recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "deployment_catalog_entity_id",
+            "request_key",
+            "origin",
+            "request_state",
+            "request_outcome",
+            "is_unknown",
+            "server_recorded_at"
+          ],
+          "type": "object"
+        },
         "DiagnosticProjection": {
           "properties": {
             "events": {
@@ -2195,6 +2252,16 @@
         "updated_at": {
           "format": "date-time",
           "type": "string"
+        },
+        "usage_receipts": {
+          "description": "Per-request usage receipts are included only by `get_agent_run`, never by list responses.",
+          "items": {
+            "$ref": "#/$defs/AgentRunUsageReceiptOutput"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "usage_source": {
           "type": [
@@ -3695,6 +3762,63 @@
           ],
           "type": "object"
         },
+        "AgentRunUsageReceiptOutput": {
+          "properties": {
+            "deployment_catalog_entity_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "input_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "is_unknown": {
+              "type": "boolean"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "output_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_usage": true,
+            "request_key": {
+              "type": "string"
+            },
+            "request_outcome": {
+              "type": "string"
+            },
+            "request_state": {
+              "type": "string"
+            },
+            "server_recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "deployment_catalog_entity_id",
+            "request_key",
+            "origin",
+            "request_state",
+            "request_outcome",
+            "is_unknown",
+            "server_recorded_at"
+          ],
+          "type": "object"
+        },
         "DiagnosticProjection": {
           "properties": {
             "events": {
@@ -3989,6 +4113,16 @@
         "updated_at": {
           "format": "date-time",
           "type": "string"
+        },
+        "usage_receipts": {
+          "description": "Per-request usage receipts are included only by `get_agent_run`, never by list responses.",
+          "items": {
+            "$ref": "#/$defs/AgentRunUsageReceiptOutput"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "usage_source": {
           "type": [
@@ -8507,6 +8641,16 @@
               "format": "date-time",
               "type": "string"
             },
+            "usage_receipts": {
+              "description": "Per-request usage receipts are included only by `get_agent_run`, never by list responses.",
+              "items": {
+                "$ref": "#/$defs/AgentRunUsageReceiptOutput"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "usage_source": {
               "type": [
                 "string",
@@ -8648,6 +8792,63 @@
           "required": [
             "event_type",
             "created_at"
+          ],
+          "type": "object"
+        },
+        "AgentRunUsageReceiptOutput": {
+          "properties": {
+            "deployment_catalog_entity_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "input_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "is_unknown": {
+              "type": "boolean"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "output_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_usage": true,
+            "request_key": {
+              "type": "string"
+            },
+            "request_outcome": {
+              "type": "string"
+            },
+            "request_state": {
+              "type": "string"
+            },
+            "server_recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "deployment_catalog_entity_id",
+            "request_key",
+            "origin",
+            "request_state",
+            "request_outcome",
+            "is_unknown",
+            "server_recorded_at"
           ],
           "type": "object"
         },
@@ -14427,6 +14628,63 @@
           ],
           "type": "object"
         },
+        "AgentRunUsageReceiptOutput": {
+          "properties": {
+            "deployment_catalog_entity_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "input_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "is_unknown": {
+              "type": "boolean"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "output_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_usage": true,
+            "request_key": {
+              "type": "string"
+            },
+            "request_outcome": {
+              "type": "string"
+            },
+            "request_state": {
+              "type": "string"
+            },
+            "server_recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "deployment_catalog_entity_id",
+            "request_key",
+            "origin",
+            "request_state",
+            "request_outcome",
+            "is_unknown",
+            "server_recorded_at"
+          ],
+          "type": "object"
+        },
         "DiagnosticProjection": {
           "properties": {
             "events": {
@@ -14721,6 +14979,16 @@
         "updated_at": {
           "format": "date-time",
           "type": "string"
+        },
+        "usage_receipts": {
+          "description": "Per-request usage receipts are included only by `get_agent_run`, never by list responses.",
+          "items": {
+            "$ref": "#/$defs/AgentRunUsageReceiptOutput"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "usage_source": {
           "type": [
