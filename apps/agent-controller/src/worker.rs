@@ -1716,6 +1716,18 @@ fn normalize_tool_schema(schema: Value) -> Value {
 
 fn worker_mcp_tool_allowed(name: &str) -> bool {
     matches!(name, "mcp__get_working_agreement" | "mcp__transition_agent_run" | "mcp__request_clarification")
+        || (name.starts_with("mcp__external__") && name.len() > "mcp__external__".len())
+}
+
+fn permitted_worker_mcp_tools(tools: Vec<Value>) -> Vec<Value> {
+    tools
+        .into_iter()
+        .filter(|tool| {
+            tool["function"]["name"]
+                .as_str()
+                .is_some_and(worker_mcp_tool_allowed)
+        })
+        .collect()
 }
 
 /// The platform answered 404 "Session not found": the session the worker holds expired.
@@ -2357,17 +2369,7 @@ impl Worker {
         self.mcp.initialize().await?;
         self.restore_best_checkpoint().await?;
         self.checkpoint_workspace("checkout completed").await?;
-        let mcp_tools = self
-            .mcp
-            .tools()
-            .await?
-            .into_iter()
-            .filter(|tool| {
-                tool["function"]["name"]
-                    .as_str()
-                    .is_some_and(worker_mcp_tool_allowed)
-            })
-            .collect::<Vec<_>>();
+        let mcp_tools = permitted_worker_mcp_tools(self.mcp.tools().await?);
         let tools = local_tool_definitions()
             .into_iter()
             .chain(mcp_tools)
@@ -4449,6 +4451,7 @@ mod tests {
         assert!(worker_mcp_tool_allowed("mcp__get_working_agreement"));
         assert!(worker_mcp_tool_allowed("mcp__transition_agent_run"));
         assert!(worker_mcp_tool_allowed("mcp__request_clarification"));
+        assert!(worker_mcp_tool_allowed("mcp__external__notes__read"));
         assert!(!worker_mcp_tool_allowed("mcp__submit_review"));
         assert!(!worker_mcp_tool_allowed("mcp__submit_conversation_action"));
         assert!(!worker_mcp_tool_allowed("mcp__complete_task"));

@@ -115,6 +115,7 @@ version = "0.0.0"
 dependencies = [
  "agent-controller-core",
  "architecture",
+ "async-trait",
  "auth",
  "base64 0.23.1",
  "bytes",
@@ -128,6 +129,7 @@ dependencies = [
  "kube 4.2.0",
  "metadata",
  "model-core",
+ "regex",
  "reqwest 0.13.4",
  "rmcp",
  "schemars 1.2.2",

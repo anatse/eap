@@ -78,12 +78,18 @@ impl AgentGateway {
             agent_run_path_policy_config: AgentRunPathPolicyConfig::default(),
             validation_in_flight: Arc::new(Mutex::new(HashMap::new())),
             validation_job_runner: None,
+            external_mcp_secret_resolver: None,
         }
     }
     /// Gives the gateway the ledger of model requests. Without it the tool `record_agent_run_usage` refuses, and a run that ends leaves its
     /// unreported requests as they are.
     pub fn with_model_ledger(mut self, ledger: Arc<dyn model_core::ModelLedger>) -> Self {
         self.model_ledger = Some(ledger);
+        self
+    }
+    /// Resolves org-scoped MCP credentials on every proxy call.
+    pub fn with_external_mcp_secret_resolver(mut self, resolver: Arc<dyn ExternalMcpSecretResolver>) -> Self {
+        self.external_mcp_secret_resolver = Some(resolver);
         self
     }
     /// Replaces the Kubernetes validation Job, for a composition root that has no cluster; `None`

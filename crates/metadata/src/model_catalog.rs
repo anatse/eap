@@ -436,6 +436,9 @@ struct ProfileBody {
     capabilities: Vec<String>,
     #[serde(default)]
     allowed_tools: Vec<String>,
+    /// Versioned external MCP connections and tools pinned to each Agent Run.
+    #[serde(default)]
+    external_mcp: Vec<ProfileMcpBindingBody>,
     isolation: String,
     /// The image a profile written before the catalog had images carries as a string. Still accepted and run; a profile that names an
     /// `image` does not need it, and when both are there the image wins (REQ-ARI-003).
@@ -480,6 +483,15 @@ struct ProfileBody {
     /// provider's failure spends a try. Absent: 48 hours.
     #[serde(default = "default_profile_max_model_limit_wait_seconds")]
     max_model_limit_wait_seconds: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileMcpBindingBody {
+    alias: String,
+    connection: String,
+    version: i32,
+    tools: Vec<String>,
 }
 
 /// Shape-only: the fields are read by serde into a validated type, not by callers.
@@ -843,6 +855,25 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             if body.max_model_limit_wait_seconds > 604_800 {
                 return Err(invalid("max_model_limit_wait_seconds must not exceed 604800 (7 days)"));
             }
+            let mut external_aliases = std::collections::HashSet::new();
+            for binding in &body.external_mcp {
+                if !valid_slug(&binding.alias) || !external_aliases.insert(&binding.alias) {
+                    return Err(invalid("profile.external_mcp aliases must be unique valid slugs"));
+                }
+                if !valid_slug(&binding.connection) || binding.version < 1 {
+                    return Err(invalid("profile.external_mcp connection must be a catalog slug with a positive version"));
+                }
+                if binding.tools.is_empty() || binding.tools.len() > 256 {
+                    return Err(invalid("profile.external_mcp tools must contain between 1 and 256 names"));
+                }
+                let mut names = std::collections::HashSet::new();
+                for tool in &binding.tools {
+                    non_empty("profile.external_mcp.tools[]", tool)?;
+                    if tool.len() > 256 || !names.insert(tool) {
+                        return Err(invalid("profile.external_mcp tool names must be unique and at most 256 bytes"));
+                    }
+                }
+            }
             let mut references = Vec::new();
             if let Some(image) = body.image.as_deref().filter(|value| !value.is_empty()) {
                 if !valid_slug(image) {
@@ -859,6 +890,7 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
                 }
                 references.push((CatalogKind::Deployment, advisor.to_owned()));
             }
+            references.extend(body.external_mcp.into_iter().map(|binding| (CatalogKind::McpConnection, binding.connection)));
             Ok(references)
         }
         CatalogKind::Image => {
@@ -2256,6 +2288,27 @@ mod role_tests {
         let mut bad_ref = base;
         bad_ref["process_ref"] = json!("Not A Slug");
         assert!(matches!(validate_body(CatalogKind::Profile, &bad_ref), Err(Error::InvalidInput(_))));
+    }
+
+    #[test]
+    fn profile_external_mcp_bindings_are_versioned_and_validated() {
+        let base = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        let mut bound = base.clone();
+        bound["external_mcp"] = json!([{"alias":"notes","connection":"team-notes","version":2,"tools":["read_note"]}]);
+        let refs = validate_body(CatalogKind::Profile, &bound).expect("a valid versioned proxy binding");
+        assert!(refs.iter().any(|(kind, slug)| *kind == CatalogKind::McpConnection && slug == "team-notes"));
+        for invalid in [
+            json!([{"alias":"notes","connection":"team-notes","version":0,"tools":["read_note"]}]),
+            json!([{"alias":"notes","connection":"team-notes","version":1,"tools":[]}]),
+            json!([
+                {"alias":"notes","connection":"team-notes","version":1,"tools":["read_note"]},
+                {"alias":"notes","connection":"other","version":1,"tools":["write_note"]}
+            ]),
+        ] {
+            let mut candidate = base.clone();
+            candidate["external_mcp"] = invalid;
+            assert!(matches!(validate_body(CatalogKind::Profile, &candidate), Err(Error::InvalidInput(_))));
+        }
     }
 }
 
