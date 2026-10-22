@@ -272,10 +272,10 @@ mod tests {
     }
 
     #[test]
-    fn the_real_table_owns_the_two_known_gaps() {
+    fn the_real_table_owns_the_known_gaps() {
         let table = load_table(&real_table()).unwrap();
         assert_eq!(table.contract_crates, vec!["adapter-contracts".to_owned()]);
-        for (name, phase) in [("AgentHarnessAdapter", "Ф3"), ("ObservabilityAdapter", "Ф2")] {
+        for (name, phase) in [("AgentRuntime", "Ф3"), ("ModelCallGate", "Ф3"), ("ObservabilityAdapter", "Ф2")] {
             let e = &table.exceptions[name];
             assert_eq!(e.owner_phase, phase, "{name}");
             assert!(!e.reason.trim().is_empty(), "{name}");

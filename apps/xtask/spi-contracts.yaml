@@ -10,12 +10,17 @@ contract_crates:
   - adapter-contracts
 
 exceptions:
-  AgentHarnessAdapter:
+  AgentRuntime:
     owner_phase: "Ф3"
     reason: >-
-      No harness is wired through this trait yet; the agent loop runs in the worker.
-      It becomes `AgentRuntime` with its first two implementations in phase 3
-      (architecture-v2, ADR-V2-004).
+      No runtime is wired through this trait yet; the agent loop runs in the worker. Task 1.2 of
+      the `agent-runtime` change wraps it as `PlatformLoopRuntime`, the first implementation, and task
+      1.3 adds the second (architecture-v2, ADR-V2-004). It was `AgentHarnessAdapter` before task 1.1.
+  ModelCallGate:
+    owner_phase: "Ф3"
+    reason: >-
+      The platform's check in front of every model call of a runtime session. Its first implementation is
+      the platform side of `PlatformLoopRuntime` (task 1.2 of the `agent-runtime` change).
   ObservabilityAdapter:
     owner_phase: "Ф2"
     reason: >-
