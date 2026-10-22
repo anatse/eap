@@ -829,6 +829,8 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [profileReady, setProfileReady] = useState(flag(body, "ready"));
   const [profileCapabilities, setProfileCapabilities] = useState(list(body, "capabilities").join(","));
   const [profileTools, setProfileTools] = useState(list(body, "allowed_tools").join(","));
+  const [profileAgentIdentity, setProfileAgentIdentity] = useState(text(body, "agent_identity_id"));
+  const profileAgentIdentityLocked = text(body, "agent_identity_id") !== "";
   const [profileIsolation, setProfileIsolation] = useState(text(body, "isolation") || "standard");
   // REQ-ARI-003 / D17: the image is chosen from the organization's images; a reference is never typed here. A profile written before
   // images existed has no image and does not run: it is saved again only with an image chosen.
@@ -990,7 +992,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
       } else if (kind === "skillset") {
         next = buildSkillset(displayName, skillNotes, skillTools);
       } else if (kind === "profile") {
-        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, image: profileImage, service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline), max_attempts: Number(maxAttempts), ...(maxProviderAttempts.trim() === "" ? {} : { max_provider_attempts: Number(maxProviderAttempts) }), escalation_depth: Number(escalationDepth), advisor_consultations_per_attempt: Number(advisorConsultations), ...(advisorDeployment ? { advisor_deployment: advisorDeployment } : {}), provider_retry_delay_seconds: Number(providerRetryDelay) };
+        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, image: profileImage, ...(profileAgentIdentity.trim() ? { agent_identity_id: profileAgentIdentity.trim() } : {}), service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline), max_attempts: Number(maxAttempts), ...(maxProviderAttempts.trim() === "" ? {} : { max_provider_attempts: Number(maxProviderAttempts) }), escalation_depth: Number(escalationDepth), advisor_consultations_per_attempt: Number(advisorConsultations), ...(advisorDeployment ? { advisor_deployment: advisorDeployment } : {}), provider_retry_delay_seconds: Number(providerRetryDelay) };
       } else {
         const profile = profiles.find((p) => p.slug === profileId);
         next = { profile_id: profileId, profile_version: profile?.version ?? num(body, "profile_version", 1), role, deployment: deploymentSlug, priority: Number(priority), max_concurrency: Number(concurrency), allowed_networks: csv(networks), enabled };
@@ -1007,6 +1009,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
 
   const validProviderLimit = maxProviderAttempts.trim() === "" || (Number.isInteger(Number(maxProviderAttempts)) && Number(maxProviderAttempts) >= 1 && Number(maxProviderAttempts) <= 100);
   const validProfileLimits = Number.isInteger(Number(maxAttempts)) && Number(maxAttempts) >= 1 && validProviderLimit && Number.isInteger(Number(escalationDepth)) && Number(escalationDepth) >= 0 && Number(escalationDepth) <= 1 && Number.isInteger(Number(advisorConsultations)) && Number(advisorConsultations) >= 0;
+  const validProfileAgentIdentity = profileAgentIdentity.trim() === "" || /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(profileAgentIdentity.trim());
   const validRequestTimeout = requestTimeout.trim() === "" || (Number.isInteger(Number(requestTimeout)) && Number(requestTimeout) >= 10 && Number(requestTimeout) <= 3600);
   const validPromptCache = promptCacheMode !== "explicit" || gatewayMode === "enforce";
   const breakerEmpty = breakerThreshold.trim() === "" && breakerCooldown.trim() === "";
@@ -1023,7 +1026,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const budgetConflict = tokenBudgetEnabled && validTokenBudget && Number(maxOutputTokens) > Number(tokenLimit);
   const validSlug = isValidCatalogSlug(slug);
   const slugInvalid = !editing && slug.length > 0 && !validSlug;
-  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && !budgetConflict && validMaxOutput && validRequestTimeout && validBreaker && validMasking && validPromptCache && validInputBudget)) && (!needsConfirm || confirmExternal);
+  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && validProfileAgentIdentity && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && !budgetConflict && validMaxOutput && validRequestTimeout && validBreaker && validMasking && validPromptCache && validInputBudget)) && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -1079,6 +1082,13 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
               <Field label={t("org_models.profile_purpose")}><Textarea rows={3} value={profilePurpose} onChange={(e) => setProfilePurpose(e.target.value)} /></Field>
               <Field label={t("org_models.profile_capabilities")}><Input value={profileCapabilities} onChange={(e) => setProfileCapabilities(e.target.value)} /></Field>
               <Field label={t("org_models.profile_tools")}><Input value={profileTools} onChange={(e) => setProfileTools(e.target.value)} /></Field>
+              <Field label={t("org_models.profile_agent_identity")} hint={t("org_models.profile_agent_identity_hint")}>
+                <div className="flex gap-2">
+                  <Input value={profileAgentIdentity} aria-invalid={!validProfileAgentIdentity} disabled={profileAgentIdentityLocked} onChange={(e) => setProfileAgentIdentity(e.target.value)} />
+                  {!profileAgentIdentityLocked && <Button type="button" size="sm" variant="outline" onClick={() => setProfileAgentIdentity(crypto.randomUUID())}>{t("org_models.profile_identity_generate")}</Button>}
+                </div>
+                {!validProfileAgentIdentity && <span className="text-xs text-destructive">{t("org_models.profile_identity_invalid")}</span>}
+              </Field>
               <Field label={t("org_models.profile_isolation")}><select className={SELECT_CLASS} value={profileIsolation} onChange={(e) => setProfileIsolation(e.target.value)}><option value="standard">standard</option><option value="kata">kata</option></select></Field>
               <Field label={t("org_models.profile_image")}>
                 <>

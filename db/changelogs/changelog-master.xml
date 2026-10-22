@@ -239,4 +239,5 @@
     <include file="0218-agent-run-journal-cursor.sql" relativeToChangelogFile="true"/>
     <include file="0219-agent-provenance-previous-commit.sql" relativeToChangelogFile="true"/>
     <include file="0220-agent-provenance-merge-parent.sql" relativeToChangelogFile="true"/>
+    <include file="0221-managed-agent-identity.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

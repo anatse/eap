@@ -428,6 +428,9 @@ fn default_profile_max_model_limit_wait_seconds() -> u32 { 172_800 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileBody {
+    /// Stable organization-scoped agent identity asserted only by the trusted controller.
+    #[serde(default)]
+    agent_identity_id: Option<Uuid>,
     #[serde(default)]
     display_name: String,
     #[serde(default)]
@@ -1361,6 +1364,13 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         self.require_references(&mut tx, org_id, references).await?;
         self.require_stack_tags(&mut tx, org_id, kind, body).await?;
         let (previous,): (Value,) = sqlx::query_as("SELECT body FROM catalog_entity_version WHERE entity_id = $1 AND version = $2").bind(id).bind(current).fetch_one(&mut *tx).await.map_err(db_error)?;
+        if kind == CatalogKind::Profile {
+            let previous_identity = previous.get("agent_identity_id").and_then(Value::as_str);
+            let next_identity = body.get("agent_identity_id").and_then(Value::as_str);
+            if previous_identity.is_some() && previous_identity != next_identity {
+                return Err(Error::InvalidInput("agent_identity_id is immutable after a profile is registered".into()));
+            }
+        }
         self.require_image_registry(&mut tx, org_id, kind, body, Some(&previous)).await?;
         self.require_image_roles(&mut tx, org_id, kind, &slug, body).await?;
         let next = current + 1;
@@ -2580,6 +2590,17 @@ mod image_tests {
         let error = repo.new_version(worker.id, 4, &profile(Some("explore-img"), None), "alice").await.unwrap_err();
         assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
         assert!(error.to_string().contains("worker-coding-ok") && error.to_string().contains("explore-img"), "the refusal names the runtime and the image: {error}");
+        let identity_id = Uuid::new_v4();
+        let mut registered = profile(Some("coding-img"), None);
+        registered["agent_identity_id"] = json!(identity_id);
+        let registered = repo.create(org, CatalogKind::Profile, "registered-agent", &registered, "alice").await?;
+        let mut same_identity = profile(Some("coding-img"), None);
+        same_identity["agent_identity_id"] = json!(identity_id);
+        assert!(repo.new_version(registered.id, 1, &same_identity, "alice").await.is_ok());
+        let mut changed_identity = profile(Some("coding-img"), None);
+        changed_identity["agent_identity_id"] = json!(Uuid::new_v4());
+        let error = repo.new_version(registered.id, 2, &changed_identity, "alice").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)) && error.to_string().contains("immutable"), "a profile cannot silently become another agent: {error}");
         Ok(())
     }
 

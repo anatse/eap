@@ -2725,10 +2725,16 @@ impl PlatformTaskClient {
         deployment: &agent_controller_core::ModelDeployment,
     ) -> anyhow::Result<CreatedAgentRun> {
         let url = format!("{}/repos/{repo_id}/agent-runs", self.base_url);
-        let response = self
+        let mut request = self
             .http
             .post(url)
-            .basic_auth("git", Some(&self.bearer_token))
+            .basic_auth("git", Some(&self.bearer_token));
+        if let Ok(credential) = std::env::var("APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL")
+            && !credential.is_empty()
+        {
+            request = request.header("x-managed-agent-controller-credential", credential);
+        }
+        let response = request
             .json(&serde_json::json!({
                 "harness": "managed",
                 "id": run_id,

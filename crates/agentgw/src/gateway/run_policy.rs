@@ -423,12 +423,16 @@ impl AgentGateway {
         .fetch_optional(&self.db_pool)
         .await
         .map_err(|error| McpError::internal_error(format!("failed to read Agent Run Context Pack hash: {error}"), None))?;
+        let agent_identity_id: Option<Uuid> = sqlx::query_scalar("SELECT agent_identity_id FROM agent_run WHERE id = $1")
+            .bind(run.id).fetch_optional(&self.db_pool).await
+            .map_err(|error| McpError::internal_error(format!("failed to read Agent Run identity: {error}"), None))?.flatten();
         let mut output = AgentRunOutput::from(run);
         if let Some((id, risk_class)) = policy {
             output.policy_decision_id = Some(id);
             output.risk_class = Some(risk_class);
         }
         output.context_pack_manifest_hash = context_pack_manifest_hash;
+        output.agent_identity_id = agent_identity_id;
         output.timeline = self.agent_run_timeline(output.id).await?;
         Ok(output)
     }

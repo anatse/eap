@@ -1,5 +1,60 @@
 use super::*;
 
+    /// A separate controller credential authenticates the profile-to-identity binding on REST and MCP.
+    #[tokio::test]
+    async fn managed_profiles_require_controller_proof_and_keep_identity_across_runs() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Managed identity", common::OrgSlug::new(format!("managed_identity_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("managed-identity-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        bind_and_invalidate(&state, org_id, "shared-subject", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let auth = authenticated_as(&pool, "shared-subject").await;
+        let first_identity = Uuid::new_v4();
+        let second_identity = Uuid::new_v4();
+        for (slug, identity) in [("executor-one", first_identity), ("executor-two", second_identity)] {
+            let profile_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'profile', $3, 1, 'operator')").bind(profile_id).bind(org_id.as_uuid()).bind(slug).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 1, $2, 'operator')").bind(profile_id).bind(serde_json::json!({"ready":true,"allowed_tools":["get_working_agreement"],"agent_identity_id":identity})).execute(&pool).await.unwrap();
+        }
+        let previous_controller_credential = std::env::var("APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL").ok();
+        let test_controller_credential = "controller-proof-for-test-credential-32-bytes";
+        unsafe { std::env::set_var("APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL", test_controller_credential); }
+        let app = build_app(state);
+        let request = |profile: &str| serde_json::json!({"harness":"managed","profile_id":profile,"profile_version":1});
+        let (status, _) = post_json_as(&app, Some(&auth), &format!("/repos/{repo_id}/agent-runs"), request("executor-one")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "the PAT/profile claim alone is not identity proof");
+        let rest_with_proof = Request::builder().method("POST").uri(format!("/repos/{repo_id}/agent-runs")).header("authorization", &auth).header("content-type", "application/json")
+            .header("x-managed-agent-controller-credential", test_controller_credential).body(Body::from(request("executor-one").to_string())).unwrap();
+        let rest_response = app.clone().oneshot(rest_with_proof).await.unwrap();
+        assert_eq!(rest_response.status(), StatusCode::CREATED);
+        let rest_run: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(rest_response.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(rest_run["agent_identity_id"], serde_json::json!(first_identity));
+        let retry_request = Request::builder().method("POST").uri(format!("/repos/{repo_id}/agent-runs")).header("authorization", &auth).header("content-type", "application/json")
+            .header("x-managed-agent-controller-credential", test_controller_credential).body(Body::from(request("executor-one").to_string())).unwrap();
+        let retry_response = app.clone().oneshot(retry_request).await.unwrap();
+        let retry_run: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(retry_response.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(retry_run["agent_identity_id"], serde_json::json!(first_identity), "a new Run keeps the registered executor identity");
+        let session = mcp_initialize(&app).await;
+        let mcp_pat = auth::pat::create(&pool, "shared-subject", "managed identity MCP test", None).await.unwrap();
+        let mcp_auth = format!("Bearer {}", mcp_pat.token);
+        let body = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_agent_run","arguments":{"repo_id":repo_id.as_uuid(),"harness":"managed","profile_id":"executor-two","profile_version":1}}});
+        let request = Request::builder().method("POST").uri("/mcp").header("host","127.0.0.1").header("content-type","application/json")
+            .header("accept","application/json, text/event-stream").header("mcp-session-id",session).header("authorization",&mcp_auth)
+            .header("x-managed-agent-controller-credential",test_controller_credential).body(Body::from(body.to_string())).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "MCP tool call should succeed at the transport layer");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let line = text.lines().filter_map(|line| line.strip_prefix("data: ")).rfind(|line| !line.is_empty()).unwrap_or_else(|| panic!("MCP response did not contain an SSE data line: {text}"));
+        let result: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(result["result"]["structuredContent"]["agent_identity_id"], serde_json::json!(second_identity), "MCP response: {result}");
+        unsafe { if let Some(previous) = previous_controller_credential { std::env::set_var("APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL", previous); } else { std::env::remove_var("APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL"); } }
+    }
+
     /// `agent-call-observability`: MCP tool calls are recorded as real,
     /// ACL-scoped provenance rows, readable back through the same tool.
     #[tokio::test]

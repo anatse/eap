@@ -61,6 +61,8 @@ pub struct AgentRunOutput {
     pub model_id: Option<String>,
     pub profile_id: Option<String>,
     pub profile_version: Option<i32>,
+    /// Stable verified executor identity; different from subject, grant and Run.
+    pub agent_identity_id: Option<Uuid>,
     pub deployment_catalog_entity_id: Option<Uuid>,
     pub gateway_mode: String,
     pub status: String,
