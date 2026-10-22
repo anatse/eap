@@ -42,8 +42,8 @@ impl AgentGateway {
         };
         let outcome_at = outcome.map(|_| chrono::Utc::now());
         if let Err(e) = sqlx::query(
-            "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, outcome, outcome_at, model_id, session_id, prompt_hash, repository_change_id, agent_task_id, commit_sha, merge_request_id, agent_run_id, trace_policy_source) \
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+            "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, outcome, outcome_at, model_id, session_id, prompt_hash, repository_change_id, agent_task_id, commit_sha, merge_request_id, agent_run_id, trace_policy_source, previous_commit_sha) \
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
         )
         .bind(repo_id.as_uuid())
         .bind(subject)
@@ -61,6 +61,7 @@ impl AgentGateway {
         .bind(meta.merge_request_id)
         .bind(meta.agent_run_id)
         .bind(&meta.trace_policy_source)
+        .bind(&meta.previous_commit_sha)
         .execute(&self.db_pool)
         .await
         {

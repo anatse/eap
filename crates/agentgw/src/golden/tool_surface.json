@@ -4483,6 +4483,13 @@
                 "null"
               ]
             },
+            "previous_commit_sha": {
+              "description": "The tip an append to an existing branch was built on (`propose-onto-existing-branch`); absent for a write that creates its branch.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "repository_change_id": {
               "format": "uuid",
               "type": [
