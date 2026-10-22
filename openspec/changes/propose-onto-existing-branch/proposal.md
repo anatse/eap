@@ -23,7 +23,7 @@
 
 ## Impact
 
-- **Capability:** новая `agent-branch-update` (REQ-PEB-001, REQ-PEB-002); опирается на `agent-native-sdd` REQ-AGENT-SDD-035 (след записи) и `agent-working-agreement`.
+- **Capability:** новая `agent-branch-update` (REQ-PEB-001, REQ-PEB-002, REQ-PEB-003 — merge-коммит с `merge_parent`, решения D6–D11 ждут ратификации); опирается на `agent-native-sdd` REQ-AGENT-SDD-035 (след записи) и `agent-working-agreement`.
 - **Код:** `crates/agentgw/src/types/change_write.rs` (параметры), `crates/agentgw/src/tools/change_write.rs` (`propose_file_change_impl`: разбор режима, CAS, branch protection по образцу `delete_branch_impl`), `crates/agentgw/src/golden/tool_surface.json` (схема инструмента), провенанс.
 - **Документы:** `openspec/config.yaml` (`context`, шаг 7), `docs/ru/manual/11-mcp-and-agents.md` (описание `propose_file_change`), `openspec/self-ident.md`.
 - **Зависимости от других change'ов:** нет. Работа по MR в стеке (`stacked_on_mr_id`) выигрывает, но от него не зависит; поведение верхних MR после дописывания нижнего — открытый вопрос D3 в `design.md`.
