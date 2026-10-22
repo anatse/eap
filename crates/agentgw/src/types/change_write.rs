@@ -137,10 +137,23 @@ pub struct ProposeFileChangeParams {
     #[serde(default)]
     pub base_ref: String,
     /// The branch this change is committed to. Must not already exist —
-    /// `propose_file_change` always creates a fresh branch, and refuses
-    /// (rather than silently overwriting) if one by this name is already
-    /// there, including the repository's own default branch.
+    /// this mode creates a fresh branch, and refuses (rather than silently
+    /// overwriting) if one by this name is already there, including the
+    /// repository's own default branch. Exactly one of `new_branch` and
+    /// `update_branch` is given.
+    #[serde(default)]
     pub new_branch: String,
+    /// `propose-onto-existing-branch` (REQ-PEB-001): instead of a fresh branch,
+    /// append the commit to this existing branch (short name), on top of
+    /// `expected_old_sha`. Needs `expected_old_sha`; excludes `new_branch` and
+    /// `base_ref`. The default branch is refused.
+    #[serde(default)]
+    pub update_branch: Option<String>,
+    /// The tip `update_branch` is expected to be at: the commit is built on it and the
+    /// ref moves by compare-and-swap, so a branch that has moved since is refused and
+    /// left as it is.
+    #[serde(default)]
+    pub expected_old_sha: Option<String>,
     /// NF-23: one real commit, atomically covering every entry — either
     /// all of them land in the resulting tree, or (a bad path, a
     /// `git` failure partway through) none do; there is no partially-

@@ -904,6 +904,103 @@ rules:
         assert!(bad_pairing_is_error, "category=issue without severity must be rejected over MCP too, got {bad_pairing}");
     }
 
+    /// `propose-onto-existing-branch` 1.1 (REQ-PEB-001): `propose_file_change` appends a commit to an existing branch when it is given the
+    /// tip it expects (`update_branch` + `expected_old_sha`). The ref moves by compare-and-swap, so of two calls that expect the same tip
+    /// exactly one lands; a stale tip, an unknown branch, the default branch, a missing `expected_old_sha`, and both modes at once are
+    /// refused and leave the branch where it was. Through the real MCP route, git backend and `propose_file_change_impl`.
+    #[tokio::test]
+    async fn mcp_propose_file_change_appends_to_an_existing_branch_only_from_the_tip_it_expects() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Append Org", common::OrgSlug::new(format!("append_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "append-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("append-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        let agent_token = auth::pat::create_agent(&pool, "append-agent", "append agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let propose = |arguments: serde_json::Value| {
+            let (app, bearer) = (app.clone(), bearer.clone());
+            async move {
+                let session_id = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session_id, Some(&bearer), "propose_file_change", arguments).await
+            }
+        };
+        let is_error = |reply: &serde_json::Value| reply["error"].is_object() || reply["result"]["isError"] == serde_json::json!(true);
+        let content_at = |reference: String| {
+            let (app, bearer) = (app.clone(), bearer.clone());
+            async move {
+                let session_id = mcp_initialize(&app).await;
+                let file = mcp_call_tool(&app, &session_id, Some(&bearer), "get_file_content", serde_json::json!({ "repo_id": repo_id.as_uuid(), "ref": reference, "path": "notes.txt" })).await;
+                file["result"]["structuredContent"]["content"].clone()
+            }
+        };
+        let author = |mut arguments: serde_json::Value| {
+            arguments["repo_id"] = serde_json::json!(repo_id.as_uuid());
+            arguments["author_name"] = serde_json::json!("Append Agent");
+            arguments["author_email"] = serde_json::json!("append-agent@example.com");
+            arguments
+        };
+
+        let base = propose(author(serde_json::json!({ "new_branch": "append-me", "files": [{"path": "notes.txt", "content": "one\ntwo\n"}], "message": "seed" }))).await;
+        let base_commit = base["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("expected a commit sha, got {base}")).to_string();
+
+        // The append: a commit on top of the tip it expects, on the same branch.
+        let appended = propose(author(serde_json::json!({ "update_branch": "append-me", "expected_old_sha": base_commit, "files": [{"path": "notes.txt", "old_string": "two", "new_string": "two\nthree"}], "message": "append" }))).await;
+        let first = appended["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("an append from the expected tip must land, got {appended}")).to_string();
+        assert_eq!(appended["result"]["structuredContent"]["branch"], serde_json::json!("append-me"), "{appended}");
+        assert_ne!(first, base_commit);
+        assert_eq!(content_at("append-me".into()).await, serde_json::json!("one\ntwo\nthree\n"), "the branch moved to the appended commit");
+        assert_eq!(content_at(base_commit.clone()).await, serde_json::json!("one\ntwo\n"), "the old tip is untouched: the commit is on top of it, not instead of it");
+
+        // A second call that expects the same (now stale) tip does not land, and does not overwrite the first.
+        let stale = propose(author(serde_json::json!({ "update_branch": "append-me", "expected_old_sha": base_commit, "files": [{"path": "notes.txt", "content": "SHOULD NOT LAND\n"}], "message": "stale" }))).await;
+        assert!(is_error(&stale), "a stale expected_old_sha must be refused, got {stale}");
+        assert_eq!(content_at("append-me".into()).await, serde_json::json!("one\ntwo\nthree\n"), "the refused call left the branch as the first append made it");
+
+        // The default branch is refused even with its own, correct tip.
+        let session_id = mcp_initialize(&app).await;
+        let main_file = mcp_call_tool(&app, &session_id, Some(&bearer), "get_file_content", serde_json::json!({ "repo_id": repo_id.as_uuid(), "ref": "main", "path": "seed.txt" })).await;
+        let main_tip = main_file["result"]["structuredContent"]["source_sha"].as_str().unwrap_or_else(|| panic!("the default branch tip, got {main_file}")).to_string();
+        let on_main = propose(author(serde_json::json!({ "update_branch": "main", "expected_old_sha": main_tip, "files": [{"path": "notes.txt", "content": "x\n"}], "message": "m" }))).await;
+        assert!(is_error(&on_main), "the default branch must be refused with its correct tip, got {on_main}");
+        assert!(on_main.to_string().contains("default branch"), "and the refusal says why: {on_main}");
+
+        // The other refusals: the tip is not asked for, the branch is not there, both modes, neither.
+        for (what, arguments) in [
+            ("no expected_old_sha", serde_json::json!({ "update_branch": "append-me", "files": [{"path": "notes.txt", "content": "x\n"}], "message": "m" })),
+            ("an unknown branch", serde_json::json!({ "update_branch": "no-such-branch", "expected_old_sha": first, "files": [{"path": "notes.txt", "content": "x\n"}], "message": "m" })),
+            ("both modes", serde_json::json!({ "new_branch": "other", "update_branch": "append-me", "expected_old_sha": first, "files": [{"path": "notes.txt", "content": "x\n"}], "message": "m" })),
+            ("neither mode", serde_json::json!({ "files": [{"path": "notes.txt", "content": "x\n"}], "message": "m" })),
+        ] {
+            let refused = propose(author(arguments)).await;
+            assert!(is_error(&refused), "{what} must be refused, got {refused}");
+        }
+        assert_eq!(content_at("append-me".into()).await, serde_json::json!("one\ntwo\nthree\n"), "no refusal moved the branch");
+
+        // The old mode is what it was: a new branch, and an existing name still refused.
+        let created = propose(author(serde_json::json!({ "new_branch": "append-me-2", "base_ref": first, "files": [{"path": "notes.txt", "content": "y\n"}], "message": "new" }))).await;
+        assert!(created["result"]["structuredContent"]["commit"].is_string(), "{created}");
+        let existing = propose(author(serde_json::json!({ "new_branch": "append-me", "files": [{"path": "notes.txt", "content": "z\n"}], "message": "again" }))).await;
+        assert!(is_error(&existing), "new_branch still refuses an existing branch, got {existing}");
+    }
+
     /// `propose_file_change`'s diff mode (`old_string`/`new_string`,
     /// architectural gap named live during `mvp-ai-programming-path`): a
     /// real commit that changes one exact, unique occurrence in a file's
