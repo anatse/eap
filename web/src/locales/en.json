@@ -1179,6 +1179,28 @@
     "deltas": "Requirement changes",
     "implementation_tasks": "Implementation tasks",
     "implementation_tasks_note": "Each line's own agent run and merge request, once adopted into a repository's real queue.",
+    "adoption_preview": {
+      "title": "Adoption preview",
+      "repository_status": "repository change {{status}}",
+      "identity": "source",
+      "identity_none": "no pinned source identity",
+      "navigation": {
+        "branch_at_tip": "branch still names the approved commit",
+        "branch_deleted_verified_by_merge": "approved upon merge, branch deleted",
+        "branch_moved": "branch moved; the approved commit itself is the check",
+        "branch_unmerged": "proposal merge request is not merged",
+        "created_from_sha": "pinned to the source import"
+      },
+      "blockers": "Blockers",
+      "depends_on": "depends on {{numbers}}",
+      "orphaned": "orphaned queue rows:",
+      "orphaned_unnumbered": "unnumbered",
+      "apply": "Apply adoption",
+      "applying": "Applying…",
+      "applied": "Adoption applied; the plan below is refreshed.",
+      "nothing_to_add": "Everything is already materialized: an apply would create no queue rows.",
+      "blocked_note": "Blocked: fixing the blockers changes the preview, not this button."
+    },
     "capabilities": "Capabilities",
     "no_capabilities_declared": "No capabilities declared.",
     "no_capabilities_ever_parsed": "No projection has ever parsed successfully for this repository.",

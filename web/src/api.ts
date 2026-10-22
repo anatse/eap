@@ -3403,6 +3403,84 @@ export async function getSpecChangeTasks(systemId: string, slug: string): Promis
 }
 
 // ------------------------------------------------------------------
+// Adoption preview (managed-agent-operability 4.2): what adopting the
+// change into a repository would do before it does it. The answer is the
+// server's `crates/agentgw/src/adoption.rs` `AdoptionPreview` -- the same
+// reading the MCP tool `preview_spec_change_adoption` runs, so the panel
+// renders the platform's record, not a second checklist projection.
+// ------------------------------------------------------------------
+
+export interface AdoptionPreviewIdentity {
+  source_repo_id: string;
+  branch: string | null;
+  approved_commit: string | null;
+  navigation: string;
+  intent_sha: string | null;
+  spec_sha: string | null;
+  proposal_merge_request_id: string | null;
+  proposal_state: string;
+  execution_plan_id: string | null;
+}
+
+export interface AdoptionPreviewBlocker {
+  code: string;
+  detail: string;
+}
+
+export interface AdoptionPreviewPlannedTask {
+  spec_change_task_id: string | null;
+  number: string | null;
+  text: string;
+  done: boolean;
+  depends_on: string[];
+}
+
+export interface AdoptionPreviewExistingTask {
+  task_id: string;
+  spec_change_task_id: string | null;
+  number: string | null;
+  status: string;
+}
+
+export interface AdoptionPreviewEdge {
+  from: string;
+  to: string;
+  cross_repository: boolean;
+}
+
+export interface AdoptionPreviewPlan {
+  added: AdoptionPreviewPlannedTask[];
+  existing: AdoptionPreviewExistingTask[];
+  orphaned: AdoptionPreviewExistingTask[];
+  edges: AdoptionPreviewEdge[];
+}
+
+export interface SpecChangeAdoptionPreview {
+  slug: string;
+  repo_id: string;
+  repository_change_id: string;
+  repository_change_status: string;
+  identity: AdoptionPreviewIdentity | null;
+  blockers: AdoptionPreviewBlocker[];
+  plan: AdoptionPreviewPlan;
+}
+
+/// `GET /systems/{id}/spec/changes/{slug}/repositories/{repoId}/adoption-preview`.
+export async function getSpecChangeAdoptionPreview(systemId: string, slug: string, repoId: string): Promise<SpecChangeAdoptionPreview> {
+  const res = await apiFetch(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}/repositories/${repoId}/adoption-preview`);
+  await expectOk(res, "GET spec change adoption preview");
+  return (await res.json()) as SpecChangeAdoptionPreview;
+}
+
+/// `POST /systems/{id}/spec/changes/{slug}/repositories/{repoId}/adopt`: the
+/// CAS-pinned apply. The server verifies the pin itself and refuses a stale
+/// one; the panel only forwards the system actor's command.
+export async function adoptSpecChange(systemId: string, slug: string, repoId: string): Promise<void> {
+  const res = await apiMutate(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}/repositories/${repoId}/adopt`, "POST");
+  await expectOk(res, "POST spec change adopt");
+}
+
+// ------------------------------------------------------------------
 // Backlog item 2: the "about this repository" sidebar.
 // ------------------------------------------------------------------
 

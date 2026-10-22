@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ChangeCard } from "./ChangeCard";
+import { AdoptionPreview } from "./AdoptionPreview";
 import { ChangeDeltas, ChangeProposal, ChangeTasks } from "./ChangeSections";
 import { relatedAgentActions } from "./taskProgress";
 import { type SpecItem, designFileHref, designFilePath } from "./specNav";
@@ -32,6 +33,7 @@ export function ChangeView({
 }) {
   const { t } = useTranslation();
   const [adoptedTasks, setAdoptedTasks] = useState<SpecChangeTasks | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const wantsTasks = item.kind === "change_artifact" && item.artifact === "tasks";
   const verdicts = useTaskVerdicts(systemId, change.slug, wantsTasks);
 
@@ -48,7 +50,7 @@ export function ChangeView({
     return () => {
       cancelled = true;
     };
-  }, [wantsTasks, systemId, change.slug]);
+  }, [wantsTasks, systemId, change.slug, reloadTick]);
 
   return (
     <Card className="p-4">
@@ -72,7 +74,19 @@ export function ChangeView({
           )}
           {item.kind === "change_artifact" && item.artifact === "design" && <DesignDoc change={change} />}
           {item.kind === "change_artifact" && item.artifact === "proposal" && (detail.proposal ? <ChangeProposal detail={detail} /> : <Missing />)}
-          {item.kind === "change_artifact" && item.artifact === "tasks" && (detail.tasks.length > 0 ? <ChangeTasks detail={detail} adoptedTasks={adoptedTasks} verdicts={verdicts} /> : <Missing />)}
+          {item.kind === "change_artifact" && item.artifact === "tasks" && (detail.tasks.length > 0 ? (
+            <div className="flex flex-col gap-3">
+              <AdoptionPreview
+                systemId={systemId}
+                change={change}
+                adoptedTasks={adoptedTasks}
+                reloadAdoptedTasks={(refresh) => {
+                  if (refresh) setReloadTick((tick) => tick + 1);
+                }}
+              />
+              <ChangeTasks detail={detail} adoptedTasks={adoptedTasks} verdicts={verdicts} />
+            </div>
+          ) : <Missing />)}
           {item.kind === "change_delta" &&
             (detail.deltas.some((d) => d.capability_key === item.capability) ? <ChangeDeltas detail={detail} capability={item.capability} /> : <Missing />)}
         </div>
