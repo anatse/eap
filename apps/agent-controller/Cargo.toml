@@ -10,6 +10,7 @@ default = ["controller"]
 controller = ["dep:rdbroker"]
 
 [dependencies]
+adapter-contracts = { workspace = true }
 agent-controller-core = { package = "agent-controller-core", path = "../../crates/agent-controller" }
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }

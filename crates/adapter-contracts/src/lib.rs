@@ -1,6 +1,7 @@
 //! Vendor-neutral contracts at the model-provider, deployment, observability and agent-runtime boundaries.
 
-pub use common::{Error, Result};
+pub use async_trait::async_trait;
+pub use common::{Error, RepoId, Result};
 
 mod agent_runtime;
 pub use agent_runtime::{
