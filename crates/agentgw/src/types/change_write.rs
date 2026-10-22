@@ -154,6 +154,12 @@ pub struct ProposeFileChangeParams {
     /// left as it is.
     #[serde(default)]
     pub expected_old_sha: Option<String>,
+    /// `propose-onto-existing-branch` (REQ-PEB-003): with `update_branch`, make the commit a merge of the branch
+    /// tip and this commit (SHA or ref) that the target of the branch's open merge request already contains. The
+    /// platform merges the two itself, and `files` must name exactly the paths that conflict, each resolved by a
+    /// write, a delete or a diff. A clean merge takes an empty `files`. Refused with `new_branch`.
+    #[serde(default)]
+    pub merge_parent: Option<String>,
     /// NF-23: one real commit, atomically covering every entry — either
     /// all of them land in the resulting tree, or (a bad path, a
     /// `git` failure partway through) none do; there is no partially-
@@ -179,6 +185,21 @@ pub struct ProposeFileChangeParams {
 pub struct ProposeFileChangeOutput {
     pub commit: String,
     pub branch: String,
+    /// Only for a merge (`merge_parent`): the resolved second parent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_parent: Option<String>,
+    /// Only for a merge: the open merge request whose target holds `merge_parent`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_request_id: Option<Uuid>,
+    /// Only for a merge: the conflicting paths the caller's `files` resolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_paths: Option<Vec<String>>,
+    /// Only for a merge: the paths the merge brought in without a resolution (the first 200).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_paths: Option<Vec<String>>,
+    /// Only for a merge: how many paths `merged_paths` would hold without the cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_path_count: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

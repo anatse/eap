@@ -522,7 +522,9 @@ impl AgentGateway {
     pub(crate) async fn propose_file_change_impl(&self, params: ProposeFileChangeParams, parts: http::request::Parts) -> Result<Json<ProposeFileChangeOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        if params.files.is_empty() {
+        let merge_parent = params.merge_parent.as_deref().filter(|parent| !parent.is_empty());
+        // A merge with no conflict has nothing to resolve, so only a merge may take an empty `files`.
+        if params.files.is_empty() && merge_parent.is_none() {
             return Err(McpError::invalid_request("files must not be empty", None));
         }
         // Two modes, exactly one: a fresh branch (`new_branch`), or a commit on top of the tip it expects on an existing one (`update_branch`).
@@ -533,6 +535,12 @@ impl AgentGateway {
             (false, None) => params.new_branch.as_str(),
             (true, Some(branch)) => branch,
         };
+        if merge_parent.is_some() && update_branch.is_none() {
+            return Err(McpError::invalid_request("merge_parent goes with update_branch only", None));
+        }
+        if params.files.is_empty() {
+            self.authorize_tool(&claims, repo_id, Action::Write, "propose_file_change", None).await?;
+        }
         for file in &params.files {
         self.authorize_tool(&claims, repo_id, Action::Write, "propose_file_change", Some(&file.path)).await?;
         }
@@ -565,7 +573,7 @@ impl AgentGateway {
 
         let zero = common::Oid::new("0".repeat(40)).expect("40 zero characters is valid hex");
         // The commit's parent and the ref's old value: the base the caller named and nothing (a fresh branch), or the tip it expects.
-        let (base_oid, expected_old) = if let Some(branch) = update_branch {
+        let (base_oid, expected_old, own_mrs) = if let Some(branch) = update_branch {
             let Some(expected) = params.expected_old_sha.as_deref().filter(|sha| !sha.is_empty()) else {
                 return Err(McpError::invalid_request("update_branch needs expected_old_sha: the tip the branch is expected to be at", None));
             };
@@ -590,26 +598,38 @@ impl AgentGateway {
             if open.is_empty() {
                 return Err(McpError::invalid_request(format!("branch {branch:?} has no open merge request; update_branch writes only the branch of an open merge request of the caller's"), None));
             }
-            if !open.iter().any(|mr| mr.author_subject == claims.subject) {
+            let own_mrs: Vec<MergeRequest> = open.into_iter().filter(|mr| mr.author_subject == claims.subject).collect();
+            if own_mrs.is_empty() {
                 return Err(McpError::invalid_request(format!("the open merge request of branch {branch:?} is of another author; update_branch writes only the branch of the caller's own"), None));
             }
-            (expected.clone(), expected)
+            (expected.clone(), expected, own_mrs)
         } else {
             if params.expected_old_sha.as_deref().is_some_and(|sha| !sha.is_empty()) {
                 return Err(McpError::invalid_request("expected_old_sha goes with update_branch only", None));
             }
-            (self.resolve_ref(repo_id, &params.base_ref).await?, zero)
+            (self.resolve_ref(repo_id, &params.base_ref).await?, zero, Vec::new())
         };
         let previous_commit_sha = update_branch.map(|_| base_oid.to_string());
-        let new_tree = self
-            .git_backend
-            .write_tree_with_files(repo_id, base_oid.clone(), &ops)
-            .await
-            .map_err(|e| McpError::invalid_request(format!("failed to build the proposed tree: {e}"), None))?;
+        // A merge builds its tree from the merge of the tip and the second parent, and takes both as parents; any other write builds on the base.
+        let merge = match merge_parent {
+            Some(merge_parent) => Some(self.plan_merge(repo_id, &base_oid, merge_parent, &own_mrs, &params.files, &ops).await?),
+            None => None,
+        };
+        let (new_tree, parents) = match &merge {
+            Some(merge) => (merge.tree.clone(), vec![base_oid.clone(), merge.parent.clone()]),
+            None => {
+                let tree = self
+                    .git_backend
+                    .write_tree_with_files(repo_id, base_oid.clone(), &ops)
+                    .await
+                    .map_err(|e| McpError::invalid_request(format!("failed to build the proposed tree: {e}"), None))?;
+                (tree, vec![base_oid])
+            }
+        };
         let signature = git::Signature { name: params.author_name, email: params.author_email };
         let commit = self
             .git_backend
-            .create_commit(repo_id, new_tree, &[base_oid], signature, &params.message)
+            .create_commit(repo_id, new_tree, &parents, signature, &params.message)
             .await
             .map_err(|e| McpError::internal_error(format!("failed to create the proposed commit: {e}"), None))?;
 
@@ -665,12 +685,21 @@ impl AgentGateway {
             agent_run_id: params.agent_run_id,
             commit_sha: Some(commit.to_string()),
             previous_commit_sha,
+            merge_parent_sha: merge.as_ref().map(|merge| merge.parent.to_string()),
             trace_policy_source,
             ..Default::default()
         };
         self.record_provenance(repo_id, &claims.subject, kind, "propose_file_change", target_branch, None, &meta).await;
 
-        Ok(Json(ProposeFileChangeOutput { commit: commit.to_string(), branch: target_branch.to_owned() }))
+        Ok(Json(ProposeFileChangeOutput {
+            commit: commit.to_string(),
+            branch: target_branch.to_owned(),
+            merge_parent: merge.as_ref().map(|merge| merge.parent.to_string()),
+            merge_request_id: merge.as_ref().map(|merge| merge.merge_request_id),
+            merged_path_count: merge.as_ref().map(|merge| merge.merged_path_count),
+            resolved_paths: merge.as_ref().map(|merge| merge.resolved_paths.clone()),
+            merged_paths: merge.map(|merge| merge.merged_paths),
+        }))
     }
 
     pub(crate) async fn delete_branch_impl(&self, params: DeleteBranchParams, parts: http::request::Parts) -> Result<Json<DeleteBranchOutput>, McpError> {

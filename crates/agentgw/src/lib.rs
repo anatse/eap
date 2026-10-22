@@ -412,6 +412,8 @@ pub struct ProvenanceMeta {
     /// `propose-onto-existing-branch` (REQ-PEB-002): the tip an append to an existing branch was built on; `None` for a write that
     /// creates its branch.
     previous_commit_sha: Option<String>,
+    /// `propose-onto-existing-branch` (REQ-PEB-003): the second parent of a merge commit; `None` for any other write.
+    merge_parent_sha: Option<String>,
     merge_request_id: Option<Uuid>,
     /// `agent-writes-carry-their-trace`: which level of
     /// `agent_write_trace_policy` decided the trace requirement for this
@@ -2762,7 +2764,7 @@ impl AgentGateway {
     /// needed to touch.
     #[tool(
         name = "propose_file_change",
-        description = "Commit one or more file changes atomically as a single commit, without direct push access to any existing branch: onto a brand-new branch (new_branch; an existing name is refused), or on top of the tip you expect on the branch of your own open merge request (update_branch + expected_old_sha; a branch that moved since is refused and left as it is; the default branch, a protected branch, and a branch with no open merge request of yours are refused). Each file is a full write (content/content_base64, with a real mode), a delete, or -- for a precise change to a large file without reproducing the rest of it -- a diff (old_string/new_string, changing one exact, unique occurrence in the file's current content at base_ref). Call get_working_agreement(repo_id) first if you have not: this repository declares its own rules for what you are about to write"
+        description = "Commit one or more file changes atomically as a single commit, without direct push access to any existing branch: onto a brand-new branch (new_branch; an existing name is refused), or on top of the tip you expect on the branch of your own open merge request (update_branch + expected_old_sha; a branch that moved since is refused and left as it is; the default branch, a protected branch, and a branch with no open merge request of yours are refused). To resolve a merge conflict on that branch, add merge_parent (a commit or ref the target of the merge request already contains): the platform merges it into the tip and the commit gets both as parents. files must then name exactly the conflicting paths, each resolved by a write, a delete or a diff; call once with empty files to get the conflicting paths and their marker blocks in the refusal, and a clean merge needs no files. A change the merge itself needs beyond the conflicts goes in a separate append after it. merge_parent is refused for a merge request from a fork. Each file is a full write (content/content_base64, with a real mode), a delete, or -- for a precise change to a large file without reproducing the rest of it -- a diff (old_string/new_string, changing one exact, unique occurrence in the file's current content at base_ref). Call get_working_agreement(repo_id) first if you have not: this repository declares its own rules for what you are about to write"
     )]
     async fn propose_file_change(
         &self,
