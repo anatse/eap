@@ -437,3 +437,24 @@ pub struct ListCheckpointsParams {
     pub repo_id: Uuid,
     pub run_id: Uuid,
 }
+
+/// A JSON object whose members the tool does not fix. `serde_json::Value` has no root `type`, and
+/// MCP clients require `outputSchema.type` to be `"object"`, so this states it.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub struct ObjectOutput(pub serde_json::Value);
+
+impl schemars::JsonSchema for ObjectOutput {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ObjectOutput".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({ "type": "object" })
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListCheckpointsOutput {
+    pub checkpoints: Vec<serde_json::Value>,
+}

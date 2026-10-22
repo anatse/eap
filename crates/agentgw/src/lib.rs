@@ -2945,7 +2945,7 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<ConversationEventsParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<Vec<ConversationEventOutput>>, McpError> {
+    ) -> Result<Json<ListConversationEventsOutput>, McpError> {
         self.list_conversation_events_impl(params, parts).await
     }
 
@@ -3147,13 +3147,13 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<CreateCheckpointParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<serde_json::Value>, McpError> {
-        self.create_checkpoint_impl(params, parts).await
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.create_checkpoint_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     #[tool(name = "get_checkpoint", description = "Read an Agent Run checkpoint and verify every stored artifact")]
-    async fn get_checkpoint(&self, Parameters(params): Parameters<GetCheckpointParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<serde_json::Value>, McpError> {
-        self.get_checkpoint_impl(params, parts).await
+    async fn get_checkpoint(&self, Parameters(params): Parameters<GetCheckpointParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ObjectOutput>, McpError> {
+        self.get_checkpoint_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
 
@@ -3165,12 +3165,12 @@ impl AgentGateway {
     /// grant sees nothing outside its chain. `checkpoint` is `null` when no earlier attempt got past rung 0:
     /// the next attempt then starts from the base, as the first one did.
     #[tool(name = "get_best_checkpoint", description = "The checkpoint of the earlier attempts of this run's chain that passed the highest verification rung, with its artifacts; null when none beats the base. After a model provider's limit, the parent's last checkpoint with continuation true")]
-    async fn get_best_checkpoint(&self, Parameters(params): Parameters<GetAgentRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<serde_json::Value>, McpError> {
-        self.get_best_checkpoint_impl(params, parts).await
+    async fn get_best_checkpoint(&self, Parameters(params): Parameters<GetAgentRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ObjectOutput>, McpError> {
+        self.get_best_checkpoint_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     #[tool(name = "list_checkpoints", description = "List immutable checkpoints for an Agent Run")]
-    async fn list_checkpoints(&self, Parameters(params): Parameters<ListCheckpointsParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<Vec<serde_json::Value>>, McpError> {
+    async fn list_checkpoints(&self, Parameters(params): Parameters<ListCheckpointsParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListCheckpointsOutput>, McpError> {
         self.list_checkpoints_impl(params, parts).await
     }
 
@@ -3598,8 +3598,8 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<ListProductProcessExecutionsParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<serde_json::Value>, McpError> {
-        self.list_product_process_executions_impl(params, parts).await
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.list_product_process_executions_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     /// Lists validated Git product-process definitions, preserving whether a profile reference is pinned.
@@ -3608,8 +3608,8 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<ListProductProcessDefinitionsParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<serde_json::Value>, McpError> {
-        self.list_product_process_definitions_impl(params, parts).await
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.list_product_process_definitions_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     /// Starts one product-process execution for a repository change. Agent Run grants do not
@@ -3619,8 +3619,8 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<StartProductProcessExecutionParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<serde_json::Value>, McpError> {
-        self.start_product_process_execution_impl(params, parts).await
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.start_product_process_execution_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     #[tool(name = "command_product_process_execution", description = "Durably pause, resume, or cancel one product-process execution using an idempotency key and expected revision")]
@@ -3628,8 +3628,8 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<ProductProcessExecutionCommandParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<serde_json::Value>, McpError> {
-        self.command_product_process_execution_impl(params, parts).await
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.command_product_process_execution_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     #[tool(name = "link_task_to_product_process_execution", description = "Explicitly associate one repository-change task with a single product-process execution")]
@@ -3637,8 +3637,8 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<LinkTaskToProductProcessExecutionParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<serde_json::Value>, McpError> {
-        self.link_task_to_product_process_execution_impl(params, parts).await
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.link_task_to_product_process_execution_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     /// Phase 9/9c-1: read a complete System-level change, including its

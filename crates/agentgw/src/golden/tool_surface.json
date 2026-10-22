@@ -1315,7 +1315,8 @@
     },
     "name": "command_product_process_execution",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -2383,7 +2384,8 @@
     },
     "name": "create_checkpoint",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -4347,7 +4349,8 @@
     },
     "name": "get_best_checkpoint",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -4841,7 +4844,8 @@
     },
     "name": "get_checkpoint",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -8248,7 +8252,8 @@
     },
     "name": "link_task_to_product_process_execution",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -9425,8 +9430,16 @@
     "name": "list_checkpoints",
     "outputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "items": true,
-      "type": "array"
+      "properties": {
+        "checkpoints": {
+          "items": true,
+          "type": "array"
+        }
+      },
+      "required": [
+        "checkpoints"
+      ],
+      "type": "object"
     }
   },
   {
@@ -9667,10 +9680,18 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "items": {
-        "$ref": "#/$defs/ConversationEventOutput"
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/$defs/ConversationEventOutput"
+          },
+          "type": "array"
+        }
       },
-      "type": "array"
+      "required": [
+        "events"
+      ],
+      "type": "object"
     }
   },
   {
@@ -10000,7 +10021,8 @@
     },
     "name": "list_product_process_definitions",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -10025,7 +10047,8 @@
     },
     "name": "list_product_process_executions",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -13983,7 +14006,8 @@
     },
     "name": "start_product_process_execution",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
