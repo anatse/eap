@@ -22,3 +22,6 @@ crates:
   # worker, the agent gateway and the Model Gateway share it, so it knows none of them and not even `metadata` (task 3.6).
   model-core:
     only: [common]
+  # The Rig runtime (agent-runtime REQ-ART-001, task 1.3) is the one crate that names an agent framework; it knows the contract and nothing else of the platform.
+  rig-runtime:
+    only: [adapter-contracts]

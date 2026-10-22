@@ -14,6 +14,7 @@ members = [
     "crates/git",
     "crates/intelligence",
     "crates/metadata",
+    "crates/rig-runtime",
     "crates/model-core",
     "crates/plugin",
     "crates/search",
