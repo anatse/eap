@@ -1613,58 +1613,117 @@ async fn change_set_readiness(
     state: &AppState,
     repositories: &[SpecChangeWorkspaceRepositoryResponse],
 ) -> (String, Vec<SpecChangeOutstandingRepositoryResponse>) {
-    let mut outstanding = Vec::new();
-    let mut merged = 0usize;
+    let mut members = Vec::with_capacity(repositories.len());
     for repository in repositories {
-        let Some(mr_id) = repository.merge_request_id else {
-            outstanding.push(SpecChangeOutstandingRepositoryResponse {
-                repo_id: repository.repo_id,
-                state: "NO_MERGE_REQUEST".to_string(),
-                reasons: vec!["no merge request has been opened for this repository yet".to_string()],
-            });
+        members.push(set_member(state, repository.repo_id, repository.merge_request_id, repository.merge_request_status.as_deref()).await);
+    }
+    readiness_response(&members, spec::change_set::ClosedMergeRequest::Blocks)
+}
+
+/// The facts of one member of a set, gathered for [`spec::change_set::readiness`], the one function that says what a set is (REQ-MRO-002). An open
+/// merge request is judged by the real Merge Gate, the same gate the merge path runs, not a second opinion about it.
+async fn set_member(state: &AppState, repo_id: Uuid, merge_request_id: Option<Uuid>, merge_request_status: Option<&str>) -> spec::change_set::SetMember {
+    let gate = match (merge_request_id, merge_request_status) {
+        (Some(_), Some("merged" | "closed")) => None,
+        (Some(mr_id), _) => Some(match state.merge_requests.get(mr_id).await {
+            Ok(mr) => match crate::merge_requests::evaluate_merge_gate_for(state, &mr).await {
+                Ok(decision) => spec::change_set::GateVerdict { allowed: decision.allowed, reasons: decision.reasons },
+                Err(e) => spec::change_set::GateVerdict { allowed: false, reasons: vec![format!("the merge gate could not be evaluated: {e}")] },
+            },
+            Err(e) => spec::change_set::GateVerdict { allowed: false, reasons: vec![format!("this repository's merge request could not be read: {e}")] },
+        }),
+        (None, _) => None,
+    };
+    spec::change_set::SetMember { repo_id, merge_request_id, merge_request_status: merge_request_status.map(str::to_owned), gate }
+}
+
+fn readiness_response(members: &[spec::change_set::SetMember], closed: spec::change_set::ClosedMergeRequest) -> (String, Vec<SpecChangeOutstandingRepositoryResponse>) {
+    let (readiness, outstanding) = spec::change_set::readiness(members, closed);
+    let outstanding = outstanding.into_iter().map(|entry| SpecChangeOutstandingRepositoryResponse { repo_id: entry.repo_id, state: entry.state, reasons: entry.reasons }).collect();
+    (readiness, outstanding)
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpecChangeSetMemberResponse {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub merge_request_id: Uuid,
+    pub merge_request_status: String,
+    pub target_branch: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpecChangeSetResponse {
+    pub slug: String,
+    /// Computed from the merge requests by the function the sets of a workspace use too (REQ-MRO-002), never stored.
+    pub readiness: String,
+    /// Every merge request the change's tasks left a trace of, repository by repository in the order `scope.yaml` declared. A merge request closed
+    /// without merging is listed with its status and blocks nothing (MRO-D4).
+    pub members: Vec<SpecChangeSetMemberResponse>,
+    pub outstanding: Vec<SpecChangeOutstandingRepositoryResponse>,
+    /// Repositories of the change the caller may not read: left out of `members` and `outstanding`, counted here.
+    pub omitted_repositories: usize,
+}
+
+/// `GET /systems/{id}/spec/changes/{slug}/set` (REQ-MRO-001, REQ-MRO-002): the merge requests of a change as one set, read from the trace its tasks
+/// left (`agent_provenance`, action `open_merge_request`, and the tasks' own link to a merge request), with no coordinated workspace. A change the
+/// System does not have is a 404; a change with no merge request has an empty set.
+pub async fn get_change_set(State(state): State<AppState>, headers: HeaderMap, Path((id, slug)): Path<(Uuid, String)>) -> Response {
+    let system_id = OrgId::new(id);
+    let claims = match authorize_system_read(&state, &headers, system_id).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let pool = &state.db_pool;
+    let spec_change_id: Option<Uuid> = match sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2").bind(id).bind(&slug).fetch_optional(pool).await {
+        Ok(found) => found,
+        Err(e) => return error_response(Error::Other(format!("failed to read the change: {e}"))),
+    };
+    let Some(spec_change_id) = spec_change_id else {
+        return (StatusCode::NOT_FOUND, format!("no change {slug:?} in this System")).into_response();
+    };
+    // Ordered by the position `scope.yaml` declared, `repo_id` as the tiebreaker, as a workspace's repositories are.
+    let repository_changes: Vec<(Uuid, Uuid)> = match sqlx::query_as("SELECT id, repo_id FROM repository_change WHERE spec_change_id = $1 ORDER BY position, repo_id").bind(spec_change_id).fetch_all(pool).await {
+        Ok(rows) => rows,
+        Err(e) => return error_response(Error::Other(format!("failed to read the change's repositories: {e}"))),
+    };
+
+    let mut members = Vec::new();
+    let mut facts = Vec::new();
+    let mut omitted_repositories = 0usize;
+    for (repository_change_id, repo_id) in repository_changes {
+        if state.authorizer.enforce(&claims, Resource::Repository(RepoId::new(repo_id)), Action::Read).await.is_err() {
+            omitted_repositories += 1;
             continue;
+        }
+        // The trace: an agent opened the merge request under this repository change, or a task of it is linked to one.
+        type MemberRow = (Uuid, String, String);
+        let rows: Result<Vec<MemberRow>, sqlx::Error> = sqlx::query_as(
+            "SELECT mr.id, mr.status, mr.target_branch FROM merge_request mr WHERE mr.id IN ( \
+                 SELECT ap.merge_request_id FROM agent_provenance ap WHERE ap.repository_change_id = $1 AND ap.action = 'open_merge_request' AND ap.merge_request_id IS NOT NULL \
+                 UNION SELECT t.merge_request_id FROM agent_task t WHERE t.repository_change_id = $1 AND t.merge_request_id IS NOT NULL) \
+             ORDER BY mr.created_at, mr.id",
+        )
+        .bind(repository_change_id)
+        .fetch_all(pool)
+        .await;
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(e) => return error_response(Error::Other(format!("failed to read the merge requests of the change: {e}"))),
         };
-        match repository.merge_request_status.as_deref() {
-            Some("merged") => merged += 1,
-            Some("closed") => outstanding.push(SpecChangeOutstandingRepositoryResponse {
-                repo_id: repository.repo_id,
-                state: "CLOSED".to_string(),
-                reasons: vec!["this repository's merge request was closed without merging".to_string()],
-            }),
-            _ => {
-                // Open: ask the real Merge Gate, and report its own reasons.
-                // An open merge request the gate *allows* is still listed --
-                // "ready to merge" is not "merged", and REQ-AGENT-SDD-019
-                // requires an unready set to name the repository that is
-                // still outstanding, not only the ones that are broken.
-                let (state_label, reasons) = match state.merge_requests.get(mr_id).await {
-                    Ok(mr) => match crate::merge_requests::evaluate_merge_gate_for(state, &mr).await {
-                        Ok(decision) if decision.allowed => ("OPEN", vec!["this repository's merge request is open and its merge gate allows it, but it has not been merged yet".to_string()]),
-                        Ok(decision) => ("BLOCKED", decision.reasons),
-                        Err(e) => ("BLOCKED", vec![format!("the merge gate could not be evaluated: {e}")]),
-                    },
-                    Err(e) => ("BLOCKED", vec![format!("this repository's merge request could not be read: {e}")]),
-                };
-                outstanding.push(SpecChangeOutstandingRepositoryResponse { repo_id: repository.repo_id, state: state_label.to_string(), reasons });
-            }
+        let mut live = false;
+        for (merge_request_id, merge_request_status, target_branch) in rows {
+            live |= merge_request_status != "closed";
+            facts.push(set_member(&state, repo_id, Some(merge_request_id), Some(&merge_request_status)).await);
+            members.push(SpecChangeSetMemberResponse { repo_id, repository_change_id, merge_request_id, merge_request_status, target_branch });
+        }
+        // A repository with no merge request that is still alive has not landed yet, and the set says so.
+        if !live {
+            facts.push(set_member(&state, repo_id, None, None).await);
         }
     }
-
-    let readiness = if repositories.is_empty() {
-        "BLOCKED"
-    } else if outstanding.is_empty() {
-        "MERGED"
-    } else if merged > 0 {
-        // Deliberately takes precedence over BLOCKED: "some of this set has
-        // already landed" is the fact a reader most needs, and
-        // REQ-AGENT-SDD-022 forbids ever reporting such a set as complete.
-        "PARTIALLY_MERGED"
-    } else if outstanding.iter().all(|repository| repository.state == "OPEN") {
-        "READY"
-    } else {
-        "BLOCKED"
-    };
-    (readiness.to_string(), outstanding)
+    let (readiness, outstanding) = readiness_response(&facts, spec::change_set::ClosedMergeRequest::Ignored);
+    Json(SpecChangeSetResponse { slug, readiness, members, outstanding, omitted_repositories }).into_response()
 }
 
 /// `POST /systems/{id}/spec/changes/{slug}/snapshot` — pin the current

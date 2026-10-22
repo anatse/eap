@@ -38,6 +38,7 @@
 //!   requirement.
 
 mod adoption_binding;
+pub mod change_set;
 mod dependency_cycles;
 mod work_graph;
 mod archive;
