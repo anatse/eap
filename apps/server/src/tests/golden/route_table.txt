@@ -150,6 +150,7 @@ GET /search/commits -> 400 [text/plain; charset=utf-8] q must not be empty
 GET /ssh-keys -> 401 [text/plain; charset=utf-8] missing Bearer token
 GET /systems/{id}/spec/changes -> 404 [text/plain; charset=utf-8] organization <uuid>
 GET /systems/{id}/spec/changes/{slug} -> 404 [text/plain; charset=utf-8] organization <uuid>
+GET /systems/{id}/spec/changes/{slug}/set -> 404 [text/plain; charset=utf-8] organization <uuid>
 GET /systems/{id}/spec/changes/{slug}/tasks -> 404 [text/plain; charset=utf-8] organization <uuid>
 GET /systems/{id}/spec/changes/{slug}/work-graph -> 404 [text/plain; charset=utf-8] organization <uuid>
 GET /systems/{id}/spec/trace -> 404 [text/plain; charset=utf-8] organization <uuid>
