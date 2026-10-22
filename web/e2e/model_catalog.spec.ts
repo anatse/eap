@@ -34,6 +34,7 @@ test("deployment editor saves and rereads gateway mode alongside token budget se
   await page.addInitScript(() => {
     sessionStorage.setItem("access_token", "fixture-token");
     sessionStorage.setItem("access_token_expires_at", String(Date.now() + 60_000));
+    localStorage.setItem("platform.language", "en");
   });
   await page.route(`${API_BASE}/**`, async (route) => {
     const url = new URL(route.request().url());
@@ -47,6 +48,10 @@ test("deployment editor saves and rereads gateway mode alongside token budget se
     else if (path === "/repos") body = [];
     else if (path === `/orgs/${orgId}/model-catalog`) body = [deployment];
     else if (path === `/orgs/${orgId}/model-catalog-secrets`) body = [];
+    else if (path === `/model-catalog/${deploymentId}/gateway-observations`) body = {
+      counts: { match: 0, mismatch: 0, worker_not_reported: 0, not_comparable: 0, pending: 0 },
+      recent_issues: [],
+    };
     else if (path === `/model-catalog/${deploymentId}/verification` || path.endsWith("/propose-admission") || path.endsWith("/coding-admission")) body = null;
     else if (path === `/model-catalog/${deploymentId}/budget`) {
       if (budgetForbidden) {
@@ -96,6 +101,21 @@ test("deployment editor saves and rereads gateway mode alongside token budget se
         history_complete: false,
         approximate_mode: true,
         approximation_warning: "Input token estimation and output cap support are approximate.",
+        usage_receipts: [{
+          id: "receipt-1",
+          agent_run_id: "run-1",
+          request_key: "coding:attempt-1",
+          origin: "coding",
+          request_state: "completed",
+          server_recorded_at: "2026-10-02T13:59:00Z",
+          input_tokens: 7,
+          output_tokens: 3,
+          provider_usage: {
+            original: { prompt_cache_hit_tokens: 2, prompt_cache_write_tokens: 4, credit: 0.0123 },
+            normalized: { input_tokens: 7, uncached_input_tokens: 5, cache_read_input_tokens: 2, cache_write_input_tokens: 4, output_tokens: 3, total_tokens: 10 },
+            cost: { amount_micros: 12300, currency: "USD", price_source: "provider_usage", price_version: "fixture-v1" },
+          },
+        }],
       } : {
         status: "available",
         deployment_catalog_entity_id: deploymentId,
@@ -128,6 +148,9 @@ test("deployment editor saves and rereads gateway mode alongside token budget se
   await expect(page.getByTestId("deployment-budget-status")).toContainText("Used: unknown tokens");
   await expect(page.getByTestId("deployment-budget-status")).not.toContainText("Used: 0 tokens");
   await expect(page.getByTestId("deployment-budget-status")).toContainText("Approximate enforcement");
+  await expect(page.getByTestId("provider-usage-receipt")).toContainText("coding · completed · coding:attempt-1");
+  await expect(page.getByTestId("provider-usage-receipt")).toContainText("cache read 2 · uncached 5 · cache write 4 · output 3");
+  await expect(page.getByTestId("provider-usage-receipt")).toContainText("0.012300 USD · price provider_usage/fixture-v1");
   budgetWindowExpired = true;
   await page.clock.fastForward(61_200);
   await expect(page.getByTestId("deployment-budget-status")).toContainText("available");
