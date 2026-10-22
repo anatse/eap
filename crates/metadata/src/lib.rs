@@ -49,6 +49,7 @@ pub mod mcp_audit;
 pub mod merge_gate;
 pub mod merge_request;
 pub mod mirror;
+pub mod outbox;
 pub mod mr_requested_reviewer;
 pub mod mr_review;
 pub mod organization;
