@@ -3746,7 +3746,13 @@ export interface DeploymentTokenBudget {
     provider_usage: {
       original?: Record<string, unknown> | null;
       normalized?: { input_tokens?: number | null; uncached_input_tokens?: number | null; cache_read_input_tokens?: number | null; cache_write_input_tokens?: number | null; output_tokens?: number | null; total_tokens?: number | null } | null;
-      cost?: { amount_micros?: number | null; currency?: string | null; price_source?: string | null; price_version?: string | null } | null;
+      cost?: {
+        amount_micros?: number | null;
+        currency?: string | null;
+        price_source?: string | null;
+        price_version?: string | null;
+        provider_reported?: { amount?: number | string | null; unit?: string | null; source?: string | null } | null;
+      } | null;
     } | null;
   }>;
   approximation_warning?: string | null;

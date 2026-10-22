@@ -95,6 +95,24 @@ pub struct AgentRunOutput {
     /// Shared, sanitized diagnostic view. Populated on the single-run read, not list summaries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<crate::task_history::DiagnosticProjection>,
+    /// Per-request usage receipts are included only by `get_agent_run`, never by list responses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_receipts: Option<Vec<AgentRunUsageReceiptOutput>>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AgentRunUsageReceiptOutput {
+    pub id: Uuid,
+    pub deployment_catalog_entity_id: Uuid,
+    pub request_key: String,
+    pub origin: String,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub request_state: String,
+    pub request_outcome: String,
+    pub is_unknown: bool,
+    pub provider_usage: Option<serde_json::Value>,
+    pub server_recorded_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]

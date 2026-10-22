@@ -1619,6 +1619,7 @@
     "usage_receipt_unknown": "unknown",
     "usage_receipt_cache": "cache read {{read}} · uncached {{uncached}} · cache write {{write}} · output {{output}}",
     "usage_receipt_cost": "cost {{amount}} {{currency}} · price {{source}}/{{version}}",
+    "usage_receipt_provider_cost": "provider cost {{amount}} {{unit}} · {{source}}",
     "budget_approximate": "Approximate enforcement; overspend is not guaranteed to stay within the limit.",
     "budget_checked_at": "State checked at {{time}}",
     "providers": "Providers",

@@ -113,7 +113,7 @@ test("deployment editor saves and rereads gateway mode alongside token budget se
           provider_usage: {
             original: { prompt_cache_hit_tokens: 2, prompt_cache_write_tokens: 4, credit: 0.0123 },
             normalized: { input_tokens: 7, uncached_input_tokens: 5, cache_read_input_tokens: 2, cache_write_input_tokens: 4, output_tokens: 3, total_tokens: 10 },
-            cost: { amount_micros: 12300, currency: "USD", price_source: "provider_usage", price_version: "fixture-v1" },
+            cost: { amount_micros: null, currency: null, price_source: null, price_version: null, provider_reported: { amount: 0.0123, unit: "credit", source: "provider_usage" } },
           },
         }],
       } : {
@@ -150,7 +150,7 @@ test("deployment editor saves and rereads gateway mode alongside token budget se
   await expect(page.getByTestId("deployment-budget-status")).toContainText("Approximate enforcement");
   await expect(page.getByTestId("provider-usage-receipt")).toContainText("coding · completed · coding:attempt-1");
   await expect(page.getByTestId("provider-usage-receipt")).toContainText("cache read 2 · uncached 5 · cache write 4 · output 3");
-  await expect(page.getByTestId("provider-usage-receipt")).toContainText("0.012300 USD · price provider_usage/fixture-v1");
+  await expect(page.getByTestId("provider-usage-receipt")).toContainText("provider cost 0.0123 credit · provider_usage");
   budgetWindowExpired = true;
   await page.clock.fastForward(61_200);
   await expect(page.getByTestId("deployment-budget-status")).toContainText("available");

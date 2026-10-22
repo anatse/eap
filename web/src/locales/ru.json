@@ -1641,6 +1641,7 @@
     "usage_receipt_unknown": "неизвестно",
     "usage_receipt_cache": "cache read {{read}} · без cache {{uncached}} · запись cache {{write}} · output {{output}}",
     "usage_receipt_cost": "стоимость {{amount}} {{currency}} · тариф {{source}}/{{version}}",
+    "usage_receipt_provider_cost": "стоимость провайдера {{amount}} {{unit}} · {{source}}",
     "budget_approximate": "Приблизительное ограничение: перерасход не гарантированно останется в пределах лимита.",
     "budget_checked_at": "Состояние проверено в {{time}}",
     "providers": "Поставщики",

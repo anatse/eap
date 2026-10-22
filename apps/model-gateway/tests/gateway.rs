@@ -45,6 +45,9 @@ async fn deepseek_usage_counters_survive_the_gateway_and_ledger() {
     assert_eq!(receipt["normalized"]["cache_write_input_tokens"], 4);
     assert_eq!(receipt["normalized"]["input_tokens"], 7, "cache hits are already in total input");
     assert_eq!(receipt["normalized"]["output_tokens"], 3);
+    assert_eq!(receipt["cost"]["provider_reported"]["amount"], 0.0123);
+    assert_eq!(receipt["cost"]["provider_reported"]["unit"], "credit");
+    assert_eq!(receipt["cost"]["provider_reported"]["source"], "provider_usage");
 }
 const SERVICE_TOKEN: &str = "control-plane-service-token-4711";
 const PLATFORM_KEY: &str = "sk-platform-key-4711";

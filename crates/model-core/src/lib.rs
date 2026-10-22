@@ -6,8 +6,10 @@
 
 mod estimate;
 mod key_source;
+mod provider_usage;
 pub use estimate::{estimated_input_tokens, estimated_input_tokens_of_body, request_measurements, ESTIMATE_METHOD};
 pub use key_source::KeySource;
+pub use provider_usage::provider_usage_receipt;
 
 #[cfg(feature = "admission")]
 mod admission;

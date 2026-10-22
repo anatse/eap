@@ -116,6 +116,8 @@ pub trait ModelLedger: Send + Sync {
         &self,
         event: NewDeploymentTokenUsageEvent,
     ) -> Result<(DeploymentTokenUsageEvent, bool)>;
+    /// Read the immutable request receipts of one run, including failed attempts.
+    async fn usage_events_for_run(&self, run_id: Uuid) -> Result<Vec<DeploymentTokenUsageEvent>>;
     async fn mark_unreported_model_requests_unknown(&self, run_id: Uuid) -> Result<()>;
     async fn admit_deployment_usage_request(
         &self,

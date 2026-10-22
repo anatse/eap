@@ -1005,14 +1005,7 @@ fn accumulate_usage(total: &mut Option<Usage>, reported: Option<&Usage>) {
 fn provider_usage_receipt(usage: Option<&Usage>) -> Value {
     let Some(usage) = usage else { return Value::Null };
     let original = serde_json::to_value(usage).unwrap_or(Value::Null);
-    let cache_read = usage.extra.get("prompt_tokens_details")
-        .and_then(|details| details.get("cached_tokens")).and_then(Value::as_u64);
-    json!({"original": original, "normalized": {
-        "input_tokens": usage.prompt_tokens,
-        "uncached_input_tokens": usage.prompt_tokens.zip(cache_read).and_then(|(input, cached)| input.checked_sub(cached)),
-        "cache_read_input_tokens": cache_read, "cache_write_input_tokens": null,
-        "output_tokens": usage.completion_tokens, "total_tokens": usage.total_tokens
-    }, "cost": {"amount_micros": null, "currency": null, "price_source": null, "price_version": null}})
+    model_core::provider_usage_receipt(&original)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -6675,7 +6668,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_receipt_carries_provider_cache_usage_to_the_existing_ledger_boundary() {
-        let usage = json!({"prompt_tokens": 2050, "prompt_tokens_details": {"cached_tokens": 2049}, "completion_tokens": 12, "total_tokens": 2062});
+        let usage = json!({"prompt_tokens": 2050, "prompt_tokens_details": {"cached_tokens": 2049}, "completion_tokens": 12, "total_tokens": 2062, "prompt_cache_write_tokens": 6, "credit": 0.0123});
         let frame = json!({"choices": [], "usage": usage});
         let body = format!("data: {}\n\ndata: {frame}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": {"content": "ok"}}]}));
         let model_url = mock_model_answer("200 OK", "", body).await;
@@ -6688,7 +6681,9 @@ mod tests {
         let receipt = recorded.iter().find(|call| call["name"] == "record_agent_run_usage").expect("the actual provider response is reported");
         assert_eq!(receipt["arguments"]["provider_usage"]["original"]["prompt_tokens_details"]["cached_tokens"], 2049, "{receipt}");
         assert_eq!(receipt["arguments"]["provider_usage"]["normalized"]["cache_read_input_tokens"], 2049, "{receipt}");
+        assert_eq!(receipt["arguments"]["provider_usage"]["normalized"]["cache_write_input_tokens"], 6, "{receipt}");
         assert_eq!(receipt["arguments"]["provider_usage"]["normalized"]["input_tokens"], 2050, "cached tokens are already included in input");
+        assert_eq!(receipt["arguments"]["provider_usage"]["cost"]["provider_reported"]["amount"], 0.0123, "{receipt}");
     }
 
     /// A daily limit says when it resets in `X-RateLimit-Reset`, not in `Retry-After`: the attempt reports the wait

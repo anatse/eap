@@ -564,9 +564,12 @@ function DeploymentBudgetStatus({ state }: { state: BudgetState | undefined }) {
             const normalized = receipt.provider_usage?.normalized;
             const cost = receipt.provider_usage?.cost;
             const known = (value: number | null | undefined) => value ?? t("org_models.usage_receipt_unknown");
+            const providerCost = cost?.provider_reported;
             const costText = cost?.amount_micros != null && cost.currency && cost.price_source && cost.price_version
               ? t("org_models.usage_receipt_cost", { amount: (cost.amount_micros / 1_000_000).toFixed(6), currency: cost.currency, source: cost.price_source, version: cost.price_version })
-              : t("org_models.usage_receipt_cost", { amount: t("org_models.usage_receipt_unknown"), currency: "", source: t("org_models.usage_receipt_unknown"), version: t("org_models.usage_receipt_unknown") });
+              : providerCost?.amount != null && providerCost.unit && providerCost.source
+                ? t("org_models.usage_receipt_provider_cost", { amount: providerCost.amount, unit: providerCost.unit, source: providerCost.source })
+                : t("org_models.usage_receipt_cost", { amount: t("org_models.usage_receipt_unknown"), currency: "", source: t("org_models.usage_receipt_unknown"), version: t("org_models.usage_receipt_unknown") });
             return <div key={receipt.id} className="text-muted-foreground" data-testid="provider-usage-receipt">
               <span>{receipt.origin} · {receipt.request_state} · {receipt.request_key}</span>
               <span className="block">{t("org_models.usage_receipt_cache", { read: known(normalized?.cache_read_input_tokens), uncached: known(normalized?.uncached_input_tokens), write: known(normalized?.cache_write_input_tokens), output: known(normalized?.output_tokens) })}</span>

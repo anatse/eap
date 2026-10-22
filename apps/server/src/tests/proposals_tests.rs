@@ -10,6 +10,35 @@ use super::*;
         sqlx::query_scalar("SELECT count(*) FROM merge_request WHERE source_branch LIKE $1").bind(format!("agent/proposal/{}/%", fixture.session_id)).fetch_one(&fixture.pool).await.unwrap()
     }
 
+    async fn seed_run_usage_receipts(fixture: &ProposalFixture) {
+        let org_id: Uuid = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1")
+            .bind(fixture.repo_id.as_uuid()).fetch_one(&fixture.pool).await.unwrap();
+        let suffix = Uuid::new_v4().simple().to_string();
+        let provider_slug = format!("usage-provider-{suffix}");
+        let deployment_slug = format!("usage-model-{suffix}");
+        fixture.state.model_catalog.create(org_id, metadata::CatalogKind::Provider, &provider_slug,
+            &serde_json::json!({"display_name":"Usage test", "kind":"openai-compatible", "base_url":"http://model.test/v1", "secret_ref":{"store":"platform", "name":"usage-key"}, "external":false, "enabled":true}), "test").await.unwrap();
+        let deployment = fixture.state.model_catalog.create(org_id, metadata::CatalogKind::Deployment, &deployment_slug,
+            &serde_json::json!({"provider":provider_slug, "model_id":"test-model", "compatibility_profile":"openai-chat-completions-v1", "capabilities":[], "max_concurrency":1, "enabled":true}), "test").await.unwrap();
+        sqlx::query("UPDATE agent_run SET deployment_catalog_entity_id = $2 WHERE id = $1")
+            .bind(fixture.run_id).bind(deployment.id).execute(&fixture.pool).await.unwrap();
+
+        for (request_key, input, output, credit) in [("proposal-invalid-1", 30_i64, 7_i64, 0.0123), ("proposal-invalid-2", 40, 8, 0.0045)] {
+            fixture.state.model_ledger.admit_deployment_usage_request(model_core::NewDeploymentTokenUsageAdmission {
+                deployment_catalog_entity_id: deployment.id, repo_id: fixture.repo_id, agent_run_id: fixture.run_id,
+                subject: fixture.subject.clone(), request_key: request_key.to_owned(), origin: "propose".to_owned(),
+                estimated_input_tokens: input, max_output_tokens: None,
+            }, None, None).await.unwrap().expect("the test receipt must have a durable admission");
+            fixture.state.model_ledger.record_deployment_usage(model_core::NewDeploymentTokenUsageEvent {
+                deployment_catalog_entity_id: deployment.id, repo_id: fixture.repo_id, agent_run_id: fixture.run_id,
+                subject: fixture.subject.clone(), request_key: request_key.to_owned(), origin: "propose".to_owned(),
+                input_tokens: Some(input), output_tokens: Some(output),
+                provider_usage: Some(model_core::provider_usage_receipt(&serde_json::json!({"prompt_tokens":input, "completion_tokens":output, "credit":credit}))),
+                request_outcome: "success".to_owned(),
+            }).await.unwrap();
+        }
+    }
+
     /// The run a proposal request dispatches: it carries the request's own task, claimed by the
     /// agent, as the controller's run would. `request_proposal_input` parks exactly that task.
     async fn with_a_run_carrying_the_proposal_request(fixture: ProposalFixture) -> ProposalFixture {
@@ -537,6 +566,7 @@ use super::*;
     #[tokio::test]
     async fn a_second_invalid_proposal_ends_the_run_as_proposal_invalid_with_no_merge_request_and_no_template() {
         let fixture = proposal_fixture(true).await;
+        seed_run_usage_receipts(&fixture).await;
         let mut template = a_real_proposal(&fixture.ids);
         template["tasks"] = serde_json::json!("## 1. Работа\n\n- [ ] Реализовать вертикальный срез GOAL-001\n");
         let first = output(&submit(&fixture, "attempt-1", template.clone()).await);
@@ -547,6 +577,13 @@ use super::*;
         assert!(!fixture.git_backend.list_refs(fixture.repo_id).await.unwrap().iter().any(|r| r.name.contains("agent/proposal/")), "and no branch");
         let (status, outcome): (String, Option<String>) = sqlx::query_as("SELECT status, outcome FROM agent_run WHERE id = $1").bind(fixture.run_id).fetch_one(&fixture.pool).await.unwrap();
         assert_eq!((status.as_str(), outcome.as_deref()), ("failed", Some("proposal_invalid")));
+        let (input_tokens, output_tokens, usage_source): (Option<i64>, Option<i64>, Option<String>) = sqlx::query_as("SELECT input_tokens, output_tokens, usage_source FROM agent_run WHERE id = $1").bind(fixture.run_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!((input_tokens, output_tokens, usage_source.as_deref()), (Some(70), Some(15), Some("model_usage_receipts")), "a platform-ended run aggregates its durable requests once");
+        let read = call_with_grant(&fixture, &fixture.agent_bearer, "get_agent_run", serde_json::json!({"repo_id":fixture.repo_id.as_uuid(), "run_id":fixture.run_id})).await;
+        let run_output = output(&read);
+        let receipts = run_output["usage_receipts"].as_array().expect("get_agent_run exposes its request receipts");
+        assert_eq!(receipts.len(), 2, "one receipt per idempotency key");
+        assert_eq!(receipts[0]["provider_usage"]["cost"]["provider_reported"]["unit"], "credit");
         let (invalid_events,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_event WHERE session_id = $1 AND payload->>'action' = 'proposal_invalid'").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
         assert_eq!(invalid_events, 1, "the reason is in the conversation");
         let third = submit(&fixture, "attempt-3", a_real_proposal(&fixture.ids)).await;
