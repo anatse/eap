@@ -1508,6 +1508,61 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// 1.2 (REQ-ART-002): the same explore run, bare and through `PlatformLoopRuntime` with the worker's own gate, asks the platform the same
+    /// things in the same order, the model finds the same admissions and usage reports before each request, and the session tells the story of
+    /// the run: it started, called a tool, used the tokens the calls reported, and ended as succeeded.
+    #[tokio::test]
+    async fn a_run_through_platform_loop_runtime_leaves_the_platform_the_calls_of_the_bare_worker() -> anyhow::Result<()> {
+        use adapter_contracts::{AgentRuntime, RepoId, RuntimeEvent, SessionOutcome, SessionStart, SessionState, AGENT_RUNTIME_CONTRACT_VERSION};
+        let turns = || vec![Err(("mcp__semantic_search_files", json!({"query": "usage"}))), Ok("Usage is handled in src/lib.rs.")];
+        let hits = || json!([{"path": "src/lib.rs", "blob_oid": "abc123", "distance": 0.1}]);
+        let usage = || vec![Some((7, 3)), Some((11, 5))];
+        let repo_id = RepoId::generate();
+        let names = |calls: &McpCalls| test_lock(calls).iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+        let markers = |requests: &Arc<Mutex<Vec<Value>>>| {
+            test_lock(requests).iter().map(|body| (body.get("_admissions_before_request").and_then(Value::as_u64), body.get("_usage_reports_before_request").and_then(Value::as_u64))).collect::<Vec<_>>()
+        };
+
+        let (mcp, bare_calls) = mock_mcp(hits()).await;
+        let (model, bare_requests) = mock_model_with_usage(turns(), usage(), Some(bare_calls.clone())).await;
+        let mut config = explore_config(model, mcp);
+        config.repository_id = repo_id.to_string();
+        run_explore(config).await.0?;
+
+        let (mcp, calls) = mock_mcp(hits()).await;
+        let (model, requests) = mock_model_with_usage(turns(), usage(), Some(calls.clone())).await;
+        let mut config = explore_config(model, mcp);
+        config.repository_id = repo_id.to_string();
+        let runtime = super::super::runtime::PlatformLoopRuntime::new(config.clone())?;
+        let start = SessionStart { contract_version: AGENT_RUNTIME_CONTRACT_VERSION, run_id: "run-1".into(), repo_id, prompt: config.task_prompt.clone(), allowed_tools: Vec::new(), deadline_seconds: 60, resume_from: None };
+        let id = runtime.start(start, runtime.platform_gate()).await?;
+        let session = test_lock(&runtime.sessions).get(&id).cloned().context("the session is kept")?;
+        assert!(session.bridge.shares_session_with(&runtime.bridge), "the worker of the session speaks on the session of the runtime, the one its gate speaks on");
+        let mut state = runtime.state(&id).await?;
+        for _ in 0..400 {
+            if matches!(state, SessionState::Finished(_)) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            state = runtime.state(&id).await?;
+        }
+        assert_eq!(state, SessionState::Finished(SessionOutcome::Succeeded));
+
+        assert_eq!(names(&calls), names(&bare_calls), "the platform is asked the same things in the same order");
+        assert_eq!(markers(&requests), markers(&bare_requests), "and the model finds the same admissions and usage reports before each request");
+        assert_eq!(markers(&requests), vec![(Some(1), Some(0)), (Some(2), Some(1))]);
+        let events: Vec<RuntimeEvent> = runtime.events(&id, 0).await?.into_iter().map(|envelope| envelope.event).collect();
+        assert!(matches!(events.first(), Some(RuntimeEvent::Started { .. })), "{events:?}");
+        assert!(matches!(events.last(), Some(RuntimeEvent::Terminal { outcome: SessionOutcome::Succeeded })), "{events:?}");
+        let used: Vec<(Option<u64>, Option<u64>)> = events.iter().filter_map(|event| match event {
+            RuntimeEvent::Usage(usage) => Some((usage.input_tokens, usage.output_tokens)),
+            _ => None,
+        }).collect();
+        assert_eq!(used, [(Some(7), Some(3)), (Some(11), Some(5))], "the usage the calls reported, call by call");
+        assert!(events.iter().any(|event| matches!(event, RuntimeEvent::ToolCall { name, phase } if name.contains("semantic_search_files") && phase == "finished")), "{events:?}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn explore_with_nothing_found_is_reported_ungrounded_not_as_an_answer_from_sources() {
         let (mcp, calls) = mock_mcp(json!([])).await;

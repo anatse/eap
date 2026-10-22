@@ -272,14 +272,13 @@ mod tests {
     }
 
     #[test]
-    fn the_real_table_owns_the_known_gaps() {
+    fn the_real_table_owns_the_one_known_gap() {
         let table = load_table(&real_table()).unwrap();
         assert_eq!(table.contract_crates, vec!["adapter-contracts".to_owned()]);
-        for (name, phase) in [("AgentRuntime", "Ф3"), ("ModelCallGate", "Ф3"), ("ObservabilityAdapter", "Ф2")] {
-            let e = &table.exceptions[name];
-            assert_eq!(e.owner_phase, phase, "{name}");
-            assert!(!e.reason.trim().is_empty(), "{name}");
-        }
+        let e = &table.exceptions["ObservabilityAdapter"];
+        assert_eq!(e.owner_phase, "Ф2");
+        assert!(!e.reason.trim().is_empty());
+        assert_eq!(table.exceptions.len(), 1, "AgentRuntime and ModelCallGate have their implementation and left the list");
     }
 
     #[test]
