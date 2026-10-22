@@ -18,8 +18,10 @@ workspace, откат частично слитого набора, слияни
   пропускает слитые.
 - Run задачи публикует `agent/managed/<run_id>` и открывает свой MR (`apps/agent-controller/src/worker.rs`, `publish_artifact`). Workspace
   в этом пути не участвует.
-- След MR к change'у уже хранится: `agent_task.merge_request_id` (`db/changelogs/0094-agent-task-merge-request-link.sql`) и
-  `agent_provenance.repository_change_id` вместе с `merge_request_id` (`0072`). `merge_requests.rs` уже находит `repository_change` по
+- След MR к change'у уже хранится в `agent_provenance`: строка с действием `open_merge_request` несёт `repository_change_id`, `agent_task_id` и
+  `merge_request_id` (`db/changelogs/0072`, запись `crates/agentgw/src/gateway/events.rs`). Колонка `agent_task.merge_request_id` (`0094`)
+  задаётся при создании задачи, привязанной к MR (разбор замечаний ревью), и не обновляется, когда MR открывает worker задачи change'а
+  (уточнено при задаче 1.1, 2026-10-22). `merge_requests.rs` уже находит `repository_change` по
   MR через `agent_provenance` (`apps/server/src/merge_requests.rs:403`).
 - Рёбра между задачами лежат в `agent_task_dependency` (`0104`), в том числе между репозиториями после `task-resource-binding` 1.5.
 - Инструмента слияния среди инструментов MCP нет и по рабочему соглашению платформы не должно быть: свой MR агент не сливает.
