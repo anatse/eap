@@ -7,7 +7,7 @@ use super::*;
 
 /// One checklist line: its number, its text, the repository path it names (`None`: it names none) and the line it
 /// declares a dependency on (`None`: none).
-struct Line {
+pub(super) struct Line {
     number: String,
     text: String,
     path: Option<String>,
@@ -15,13 +15,13 @@ struct Line {
 }
 
 impl Line {
-    fn after(mut self, number: &str) -> Self {
+    pub(super) fn after(mut self, number: &str) -> Self {
         self.after = Some(number.to_owned());
         self
     }
 }
 
-fn line(number: &str, text: &str, path: Option<&str>) -> Line {
+pub(super) fn line(number: &str, text: &str, path: Option<&str>) -> Line {
     Line { number: number.to_owned(), text: text.to_owned(), path: path.map(str::to_owned), after: None }
 }
 
@@ -40,16 +40,18 @@ fn checklist(lines: &[Line]) -> String {
     out
 }
 
-struct MergedChange {
-    state: crate::AppState,
-    pool: sqlx::PgPool,
-    system_id: common::OrgId,
-    backend: RepoId,
-    frontend: RepoId,
+pub(super) struct MergedChange {
+    pub(super) state: crate::AppState,
+    pub(super) pool: sqlx::PgPool,
+    pub(super) system_id: common::OrgId,
+    pub(super) backend: RepoId,
+    pub(super) frontend: RepoId,
     backend_path: String,
     frontend_path: String,
     third_path: String,
-    spec_change_id: Uuid,
+    pub(super) third: RepoId,
+    pub(super) slug: String,
+    pub(super) spec_change_id: Uuid,
     merge_request_id: Uuid,
     _repo_root: tempfile::TempDir,
 }
@@ -68,7 +70,7 @@ impl MergedChange {
     }
 
     /// The task of a line (a line has one task in a change whose lines name their repositories): id, status, blocked reason.
-    async fn task(&self, number: &str) -> (Uuid, String, Option<String>) {
+    pub(super) async fn task(&self, number: &str) -> (Uuid, String, Option<String>) {
         sqlx::query_as(
             "SELECT a.id, a.status, a.blocked_reason FROM agent_task a JOIN spec_change_task s ON s.id = a.spec_change_task_id \
              WHERE s.spec_change_id = $1 AND s.number = $2",
@@ -136,7 +138,7 @@ impl MergedChange {
             .bind(self.spec_change_id).bind(number).fetch_one(&self.pool).await.unwrap()
     }
 
-    async fn task_count(&self) -> i64 {
+    pub(super) async fn task_count(&self) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE spec_change_task_id IN (SELECT id FROM spec_change_task WHERE spec_change_id = $1)")
             .bind(self.spec_change_id)
             .fetch_one(&self.pool)
@@ -153,7 +155,7 @@ async fn merged_change(lines: impl Fn(&str, &str) -> Vec<Line>, scope_frontend: 
 }
 
 /// The same with a third repository (`lines` gets its path too), in the scope or only in the System.
-async fn merged_change_of(lines: impl Fn(&str, &str, &str) -> Vec<Line>, scope_frontend: bool, scope_third: bool) -> MergedChange {
+pub(super) async fn merged_change_of(lines: impl Fn(&str, &str, &str) -> Vec<Line>, scope_frontend: bool, scope_third: bool) -> MergedChange {
     let repo_root = tempfile::tempdir().unwrap();
     let state = test_state_real_db(repo_root.path()).await;
     let pool = state.db_pool.clone();
@@ -259,7 +261,7 @@ async fn merged_change_of(lines: impl Fn(&str, &str, &str) -> Vec<Line>, scope_f
         &app, Some(&human), &format!("/repos/{backend}/merge-requests/{merge_request_id}/merge"), serde_json::json!({}),
     ).await;
     assert_eq!(merge_status, StatusCode::OK, "the normal merge route performs the proposal merge: {merge_response}");
-    MergedChange { state, pool, system_id, backend, frontend, backend_path, frontend_path, third_path, spec_change_id, merge_request_id, _repo_root: repo_root }
+    MergedChange { state, pool, system_id, backend, frontend, backend_path, frontend_path, third_path, third, slug, spec_change_id, merge_request_id, _repo_root: repo_root }
 }
 
 /// REQ-TRB-002: each repository holds the lines that name it and no other.

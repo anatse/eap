@@ -12,8 +12,8 @@
   (`READY`, `BLOCKED`, `PARTIALLY_MERGED`, `MERGED`, `apps/server/src/spec_api.rs:1612`), `POST …/workspaces/{id}/merge` сливает набор
   репозиторий за репозиторием, останавливается на первой ошибке и продолжается с неслитого (`spec_api.rs:1515`).
 - Набор строится только из workspace, то есть из веток, которые `create_workspace` создал заранее. MR, которые открывают run'ы задач
-  принятого change'а, идут своей веткой `agent/managed/<run>` и в набор не попадают. Связь у них при этом есть: `agent_task.merge_request_id`
-  (`db/changelogs/0094`) и `agent_provenance.repository_change_id` + `merge_request_id` (`0072`). Три задачи в трёх репозиториях дают три
+  принятого change'а, идут своей веткой `agent/managed/<run>` и в набор не попадают. Связь у них при этом есть: `agent_provenance` с действием
+  `open_merge_request` несёт `repository_change_id` и `merge_request_id` (`db/changelogs/0072`). Три задачи в трёх репозиториях дают три
   несвязанных MR, и вопрос «change приземлился везде, или где-то застрял» ответа не имеет.
 - Порядок слияния — `repository_change.position` (`ORDER BY rc.position, awr.repo_id`, `spec_api.rs:1440`), то есть порядок из `scope.yaml`.
   Рёбра между задачами разных репозиториев, которые Ф1a (`task-resource-binding`, REQ-TRB-005) научила создавать, порядок слияния не
