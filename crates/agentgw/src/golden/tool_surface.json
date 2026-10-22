@@ -4610,6 +4610,13 @@
               "format": "date-time",
               "type": "string"
             },
+            "merge_parent_sha": {
+              "description": "The second parent of a merge made by `propose_file_change` with `merge_parent`; absent for any other write.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "merge_request_id": {
               "format": "uuid",
               "type": [
@@ -11535,7 +11542,7 @@
     }
   },
   {
-    "description": "Commit one or more file changes atomically as a single commit, without direct push access to any existing branch: onto a brand-new branch (new_branch; an existing name is refused), or on top of the tip you expect on the branch of your own open merge request (update_branch + expected_old_sha; a branch that moved since is refused and left as it is; the default branch, a protected branch, and a branch with no open merge request of yours are refused). Each file is a full write (content/content_base64, with a real mode), a delete, or -- for a precise change to a large file without reproducing the rest of it -- a diff (old_string/new_string, changing one exact, unique occurrence in the file's current content at base_ref). Call get_working_agreement(repo_id) first if you have not: this repository declares its own rules for what you are about to write",
+    "description": "Commit one or more file changes atomically as a single commit, without direct push access to any existing branch: onto a brand-new branch (new_branch; an existing name is refused), or on top of the tip you expect on the branch of your own open merge request (update_branch + expected_old_sha; a branch that moved since is refused and left as it is; the default branch, a protected branch, and a branch with no open merge request of yours are refused). To resolve a merge conflict on that branch, add merge_parent (a commit or ref the target of the merge request already contains): the platform merges it into the tip and the commit gets both as parents. files must then name exactly the conflicting paths, each resolved by a write, a delete or a diff; call once with empty files to get the conflicting paths and their marker blocks in the refusal, and a clean merge needs no files. A change the merge itself needs beyond the conflicts goes in a separate append after it. merge_parent is refused for a merge request from a fork. Each file is a full write (content/content_base64, with a real mode), a delete, or -- for a precise change to a large file without reproducing the rest of it -- a diff (old_string/new_string, changing one exact, unique occurrence in the file's current content at base_ref). Call get_working_agreement(repo_id) first if you have not: this repository declares its own rules for what you are about to write",
     "inputSchema": {
       "$defs": {
         "FileChangeParam": {
@@ -11636,6 +11643,14 @@
           },
           "type": "array"
         },
+        "merge_parent": {
+          "default": null,
+          "description": "`propose-onto-existing-branch` (REQ-PEB-003): with `update_branch`, make the commit a merge of the branch\ntip and this commit (SHA or ref) that the target of the branch's open merge request already contains. The\nplatform merges the two itself, and `files` must name exactly the paths that conflict, each resolved by a\nwrite, a delete or a diff. A clean merge takes an empty `files`. Refused with `new_branch`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "message": {
           "type": "string"
         },
@@ -11699,6 +11714,50 @@
         },
         "commit": {
           "type": "string"
+        },
+        "merge_parent": {
+          "description": "Only for a merge (`merge_parent`): the resolved second parent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "merge_request_id": {
+          "description": "Only for a merge: the open merge request whose target holds `merge_parent`.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "merged_path_count": {
+          "description": "Only for a merge: how many paths `merged_paths` would hold without the cap.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "merged_paths": {
+          "description": "Only for a merge: the paths the merge brought in without a resolution (the first 200).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "resolved_paths": {
+          "description": "Only for a merge: the conflicting paths the caller's `files` resolved.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [

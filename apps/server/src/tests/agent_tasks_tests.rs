@@ -194,6 +194,85 @@ use super::*;
         assert_eq!(rows[1], ("propose_file_change".into(), "agent/peb/trace".into(), Some(new_tip), Some(tip), Some(change), Some(task), Some(run_uuid)), "the append names the branch, the tip it was built on, and its own commit");
     }
 
+    /// `propose-onto-existing-branch` 2.1 (REQ-PEB-003): a merge is judged by its resolutions, not by what it brings in, and its trace names the
+    /// second parent. The path policy of the repository lets a run write `app/src/conflict.rs` only. `main` then moves with a conflict there and
+    /// a change in `vendor/lib.rs`, outside the policy. The run writing `vendor/lib.rs` itself is refused, so the policy is in force. The merge
+    /// that resolves only the conflict is allowed and brings `vendor/lib.rs` in. The provenance row of the merge names the tip it was built on, its
+    /// second parent and its own commit, and the row of the creation names no second parent.
+    #[tokio::test]
+    async fn a_merge_is_judged_by_its_resolutions_and_traced_with_its_second_parent() {
+        use metadata::AgentRunPathPolicyRepository as _;
+        let fixture = proposal_fixture(false).await;
+        let repo = fixture.repo_id.as_uuid();
+        let call = |tool: &'static str, args: serde_json::Value| {
+            let (app, bearer) = (fixture.app.clone(), fixture.agent_bearer.clone());
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let is_error = |reply: &serde_json::Value| reply["error"].is_object() || reply["result"]["isError"] == serde_json::json!(true);
+        metadata::PostgresAgentRunPathPolicyRepository::new(fixture.pool.clone()).set_repo(fixture.repo_id, &["app/src/conflict.rs".to_string()], Some("test")).await.unwrap();
+        let change_id = output(&call("ensure_operations_change", serde_json::json!({"repo_id": repo})).await)["repository_change_id"].as_str().unwrap().to_owned();
+        let task_id = output(&call("create_task", serde_json::json!({"repo_id": repo, "title": "merge", "repository_change_id": change_id})).await)["id"].as_str().unwrap().to_owned();
+        output(&call("claim_task", serde_json::json!({"repo_id": repo, "task_id": task_id})).await);
+        let run = output(&call("create_agent_run", serde_json::json!({"repo_id": repo, "harness": "peb-test", "repository_change_id": change_id, "agent_task_id": task_id})).await);
+        let run_id = run["id"].as_str().unwrap().to_owned();
+        let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap());
+        let call_as_run = |tool: &'static str, args: serde_json::Value| {
+            let (app, bearer) = (fixture.app.clone(), grant.clone());
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let traced = |mut args: serde_json::Value| {
+            args["repo_id"] = serde_json::json!(repo);
+            args["author_name"] = serde_json::json!("A");
+            args["author_email"] = serde_json::json!("a@example.com");
+            args["agent_run_id"] = serde_json::json!(run_id);
+            args["repository_change_id"] = serde_json::json!(change_id);
+            args["agent_task_id"] = serde_json::json!(task_id);
+            args
+        };
+        // The teammate's commits on `main`, made behind the platform's back.
+        let advance_main = |ops: Vec<git::FileOp>| {
+            let backend = fixture.git_backend.clone();
+            let repo_id = fixture.repo_id;
+            async move {
+                let old = backend.list_refs(repo_id).await.unwrap().into_iter().find(|r| r.name == "refs/heads/main").unwrap().target;
+                let tree = backend.write_tree_with_files(repo_id, old.clone(), &ops).await.unwrap();
+                let commit = backend.create_commit(repo_id, tree, std::slice::from_ref(&old), git::Signature { name: "T".into(), email: "t@example.com".into() }, "advance").await.unwrap();
+                backend.update_ref(repo_id, "refs/heads/main", old, commit.clone()).await.unwrap();
+                commit.to_string()
+            }
+        };
+        let file = |path: &str, content: &str| git::FileOp::Write { path: path.into(), mode: git::FileMode::Regular, content: content.as_bytes().to_vec() };
+
+        advance_main(vec![file("app/src/conflict.rs", "base\n")]).await;
+        let created = output(&call_as_run("propose_file_change", traced(serde_json::json!({"new_branch": "agent/peb/merge", "base_ref": "main", "files": [{"path": "app/src/conflict.rs", "content": "mine\n"}], "message": "seed"}))).await);
+        let tip = created["commit"].as_str().unwrap().to_owned();
+        output(&call_as_run("open_merge_request", traced(serde_json::json!({"source_branch": "agent/peb/merge", "target_branch": "main", "title": "merge"}))).await);
+        let main_tip = advance_main(vec![file("app/src/conflict.rs", "theirs\n"), file("vendor/lib.rs", "v\n")]).await;
+
+        // The policy is in force: the run writing the path outside it, by an append, is refused and the branch stays.
+        let outside = call_as_run("propose_file_change", traced(serde_json::json!({"update_branch": "agent/peb/merge", "expected_old_sha": tip, "files": [{"path": "vendor/lib.rs", "content": "mine\n"}], "message": "outside"}))).await;
+        assert!(is_error(&outside), "the run may write app/src/conflict.rs only, got {outside}");
+
+        // The merge brings that path in with the resolution of the conflict, and is allowed.
+        let merged = output(&call_as_run("propose_file_change", traced(serde_json::json!({"update_branch": "agent/peb/merge", "expected_old_sha": tip, "merge_parent": "main", "files": [{"path": "app/src/conflict.rs", "content": "both\n"}], "message": "merge main"}))).await);
+        let commit = merged["commit"].as_str().unwrap().to_owned();
+        assert_eq!(merged["merged_paths"], serde_json::json!(["vendor/lib.rs"]), "the path outside the policy came in with the merge: {merged}");
+
+        type TraceRow = (Option<String>, Option<String>, Option<String>);
+        let rows: Vec<TraceRow> = sqlx::query_as("SELECT commit_sha, previous_commit_sha, merge_parent_sha FROM agent_provenance WHERE repo_id = $1 AND action = 'propose_file_change' ORDER BY created_at")
+            .bind(repo)
+            .fetch_all(&fixture.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, [(Some(tip.clone()), None, None), (Some(commit), Some(tip), Some(main_tip))], "the merge row names the tip, the second parent and its own commit; the creation names no second parent");
+    }
+
     /// reopen-cancelled-task (REQ-RCT-001/002): a person brings a cancelled task back, an agent token cannot; the task is `open`
     /// again with no owner, the keys of the intent the cancel ended are free (a new reservation for the task makes a new intent
     /// and the old row stays as history), the start time is kept, a run under way refuses the return, and a task whose blocker is

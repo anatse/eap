@@ -45,7 +45,7 @@ pub async fn read_change_trace(source: &ChangeTraceSource<'_>, claims: &Claims, 
             .map(AgentTaskOutput::from)
             .collect();
         let artifacts: Vec<ChangeTraceArtifactOutput> = sqlx::query_as(
-            "SELECT action, resource_ref, subject, token_kind, created_at, repository_change_id, agent_task_id, commit_sha, previous_commit_sha, merge_request_id \
+            "SELECT action, resource_ref, subject, token_kind, created_at, repository_change_id, agent_task_id, commit_sha, previous_commit_sha, merge_parent_sha, merge_request_id \
              FROM agent_provenance WHERE repository_change_id = $1 ORDER BY created_at",
         )
         .bind(repository_change.id)
