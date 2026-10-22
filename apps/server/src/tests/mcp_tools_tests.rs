@@ -1008,6 +1008,134 @@ rules:
         assert!(is_error(&existing), "new_branch still refuses an existing branch, got {existing}");
     }
 
+    /// `propose-onto-existing-branch` 1.5 (REQ-PEB-001): a `propose_file_change` write publishes the push event `git push` publishes, in both modes.
+    /// `git update-ref` fires only the `reference-transaction` hook, which writes no outbox row, so before this a new head reached no push
+    /// consumer. 1a: `new_branch` writes `RepositoryUpdated` with an all-zero `old`. 1: `update_branch` writes it with `old` = `expected_old_sha`.
+    /// 2: in a repository bound to an architecture model, the real conformance trigger consumes that row and the new head gets an
+    /// `architecture/conformance` report, so the Merge Gate stops saying the required check has not reported. Kafka transport between the
+    /// outbox and the consumer is not part of this test: the stored row is handed to the consumer's own `handle`.
+    #[tokio::test]
+    async fn mcp_propose_file_change_publishes_the_push_event_so_the_new_head_gets_its_checks() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Push Event Org", common::OrgSlug::new(format!("pushevent_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "push-event-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("pushevent-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        // Bound to an architecture model, and `architecture/conformance` is a required check of the default branch.
+        let model = architecture::parse("elements:\n  - name: Billing\n    kind: component\n").unwrap();
+        state.architecture.replace_model(repo_id, Some(org_id.as_uuid()), &"1".repeat(40), &model).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, false, 0, 0, &["architecture/conformance".to_string()], &[]).await.unwrap();
+        let deps = crate::architecture_conformance::ConformanceDeps {
+            git_backend: state.git_backend.clone(),
+            metadata: state.metadata.clone(),
+            architecture: state.architecture.clone(),
+            code_intel: state.code_intel.clone(),
+            check_runs: state.check_runs.clone(),
+        };
+        let merge_requests = state.merge_requests.clone();
+        let gate_state = state.clone();
+        let agent_token = auth::pat::create_agent(&pool, "push-event-agent", "push event agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let call = |tool: &'static str, mut arguments: serde_json::Value| {
+            let (app, bearer) = (app.clone(), bearer.clone());
+            arguments["repo_id"] = serde_json::json!(repo_id.as_uuid());
+            async move {
+                let session_id = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session_id, Some(&bearer), tool, arguments).await
+            }
+        };
+        let propose = |arguments: serde_json::Value| {
+            let call = &call;
+            async move {
+                let mut arguments = arguments;
+                arguments["author_name"] = serde_json::json!("Push Event Agent");
+                arguments["author_email"] = serde_json::json!("push-event-agent@example.com");
+                let reply = call("propose_file_change", arguments).await;
+                reply["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("a landed commit, got {reply}")).to_string()
+            }
+        };
+        // Every `RepositoryUpdated` row the repository has in the outbox, oldest first, read back as the consumers' own event type.
+        let push_events = || {
+            let pool = pool.clone();
+            async move {
+                let rows: Vec<(String, String, serde_json::Value)> =
+                    sqlx::query_as("SELECT topic, event_key, payload FROM outbox WHERE repo_id = $1 ORDER BY created_at, id").bind(repo_id.as_uuid()).fetch_all(&pool).await.unwrap();
+                rows.into_iter()
+                    .filter(|(topic, ..)| topic == crate::events::REPOSITORY_UPDATED_TOPIC)
+                    .map(|(_, key, payload)| {
+                        assert_eq!(key, repo_id.to_string(), "keyed by repo_id like every push row");
+                        (serde_json::from_value::<crate::events::RepositoryUpdated>(payload.clone()).unwrap(), payload)
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let flush = || {
+            let (pool, deps) = (pool.clone(), deps.clone());
+            async move { crate::architecture_conformance_scheduler::flush_dirty(&pool, &deps, "push-event-test", std::time::Duration::ZERO, Some(repo_id)).await }
+        };
+        // The real Merge Gate and the head it judges: the REST/merge path's own `evaluate_merge_gate_for`.
+        let gate = |mr_id: Uuid| {
+            let state = gate_state.clone();
+            async move {
+                let mr = state.merge_requests.get(mr_id).await.unwrap();
+                let tip = state.git_backend.list_refs(mr.source_repo_id).await.unwrap().into_iter().find(|r| r.name == format!("refs/heads/{}", mr.source_branch)).unwrap().target.to_string();
+                let reasons = crate::merge_requests::evaluate_merge_gate_for(&state, &mr).await.unwrap().reasons;
+                (tip, reasons.join(" | "))
+            }
+        };
+
+        // 1a: a new branch publishes the creation of a ref, like `git push` of a new branch.
+        let zero = "0".repeat(40);
+        let base = propose(serde_json::json!({ "new_branch": "push-event", "files": [{"path": "notes.txt", "content": "one\n"}], "message": "seed" })).await;
+        let created = push_events().await;
+        assert_eq!(created.len(), 1, "the creation of the branch is published once, got {created:?}");
+        assert_eq!((created[0].0.r#ref.as_str(), created[0].0.old.as_str(), created[0].0.new.as_str()), ("refs/heads/push-event", zero.as_str(), base.as_str()), "{:?}", created[0]);
+
+        // Opening the merge request marks its head for conformance on its own (not a push event); flushing runs it.
+        let opened = call("open_merge_request", serde_json::json!({ "source_branch": "push-event", "target_branch": "main", "title": "push event", "is_draft": false })).await;
+        let mr_id = Uuid::parse_str(opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("an mr, got {opened}"))).unwrap();
+        flush().await;
+        let (tip, blockers) = gate(mr_id).await;
+        assert_eq!(tip, base);
+        assert!(!blockers.contains("have not reported"), "the opened head is checked, so the gate sees the report: {blockers}");
+
+        // 1: the append publishes a move from the tip it expected to the commit it made.
+        let appended = propose(serde_json::json!({ "update_branch": "push-event", "expected_old_sha": base, "files": [{"path": "notes.txt", "content": "two\n"}], "message": "append" })).await;
+        let events = push_events().await;
+        assert_eq!(events.len(), 2, "the append is published once more, got {events:?}");
+        assert_eq!((events[1].0.r#ref.as_str(), events[1].0.old.as_str(), events[1].0.new.as_str()), ("refs/heads/push-event", base.as_str(), appended.as_str()), "{:?}", events[1]);
+
+        // Before the consumer sees the row, the appended head has no report and the gate says so.
+        let (tip, blockers) = gate(mr_id).await;
+        assert_eq!(tip, appended);
+        assert!(blockers.contains("required check(s) have not reported a result: architecture/conformance"), "the appended head has no report yet: {blockers}");
+
+        // 2: the real trigger consumes the stored row, the flush runs the check, and the gate no longer blames the missing report.
+        let outcome = crate::architecture_conformance_trigger::handle(&pool, &deps, merge_requests.as_ref(), &serde_json::to_vec(&events[1].1).unwrap()).await;
+        assert!(matches!(outcome, crate::dlq::HandlerOutcome::Handled), "the trigger handles the append row");
+        flush().await;
+        let (_, blockers) = gate(mr_id).await;
+        assert!(!blockers.contains("have not reported"), "the appended head has its architecture/conformance report: {blockers}");
+    }
+
     /// `propose-onto-existing-branch` 1.2 (REQ-PEB-002, decision D2 = C): the append mode writes only the branch of an open merge request of
     /// the caller, and not a branch that branch protection closes. A branch without a merge request, a branch of a closed one, a branch
     /// of someone else's, and a protected branch are refused with their reason and keep their tip; the caller's own open one is not.

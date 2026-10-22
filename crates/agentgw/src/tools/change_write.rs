@@ -639,6 +639,7 @@ impl AgentGateway {
                 }
             }
         }
+        let old_sha = expected_old.to_string();
         self.git_backend.update_ref(repo_id, &ref_name, expected_old, commit.clone()).await.map_err(|e| {
             if update_branch.is_some() {
                 McpError::invalid_request(format!("branch {target_branch:?} moved while the commit was built, nothing was written; read its tip again: {e}"), None)
@@ -646,6 +647,14 @@ impl AgentGateway {
                 McpError::invalid_request(format!("failed to create branch {target_branch:?} (it may already exist): {e}"), None)
             }
         })?;
+
+        // `git update-ref` fires only the `reference-transaction` hook, which writes no outbox row, so without this the new head is
+        // invisible to every push consumer (architecture/conformance, indexers, webhooks). A fresh branch carries the all-zero `old`
+        // `post-receive` writes for a pushed new branch. Best-effort like `merge_one`: the ref is already moved, a caller retry would
+        // only be refused, and the row's absence is a lag, not a lost write.
+        if let Err(e) = metadata::outbox::record_repository_updated(&self.db_pool, repo_id.as_uuid(), &ref_name, &old_sha, commit.as_str()).await {
+            tracing::error!(error = %e, repo_id = %repo_id, branch = %target_branch, "propose_file_change moved the branch but failed to record its push event");
+        }
 
         let meta = ProvenanceMeta {
             model_id: params.model_id.clone(),
