@@ -12,6 +12,7 @@
 - **WHEN** агент вызывает `propose_file_change` с `update_branch` и актуальным `expected_old_sha`
 - **THEN** в ветке появляется ровно один новый коммит поверх `expected_old_sha`, а MR остаётся тем же, с тем же стеком и обсуждением
 - **AND** required acceptance для новой головы MR запрашивается заново, evidence прежнего SHA не переносится
+- **AND** платформа публикует событие push для нового head, как после `git push`, и проверки, которые запускает push, в том числе `architecture/conformance`, получают новый head
 
 #### Scenario: Ветка успела измениться
 - **WHEN** текущий tip ветки не равен `expected_old_sha`
