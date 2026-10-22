@@ -311,6 +311,12 @@ impl AgentGateway {
         } else {
             None
         };
+        let agent_identity_id = verified_managed_identity_for_run(
+            &self.db_pool, &parts.headers, repo_id, params.profile_id.as_deref(), params.profile_version,
+        ).await.map_err(|error| match error {
+            ManagedIdentityError::Unauthorized => McpError::invalid_request("registered agent identity requires a valid controller credential", None),
+            ManagedIdentityError::Internal(error) => McpError::internal_error(error, None),
+        })?;
         self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
         if let Some(parent_id) = params.parent_run_id {
             let parent = self.agent_runs.get(parent_id).await.map_err(Self::map_agent_run_error)?;
@@ -390,6 +396,19 @@ impl AgentGateway {
             Ok(run) => run,
             Err(error) => return Err(Self::map_agent_run_error(error)),
         };
+        if let Some(identity_id) = agent_identity_id {
+            sqlx::query("UPDATE agent_run SET agent_identity_id = $1 WHERE id = $2")
+                .bind(identity_id)
+                .bind(run.id)
+                .execute(&self.db_pool)
+                .await
+                .map_err(|error| {
+                    McpError::internal_error(
+                        format!("failed to persist managed agent identity: {error}"),
+                        None,
+                    )
+                })?;
+        }
         let grant = match auth::pat::create_agent_scoped_for_run(
             &self.db_pool,
             &claims.subject,
@@ -432,6 +451,7 @@ impl AgentGateway {
             }
         };
         let mut output = self.agent_run_output(run).await?;
+        output.agent_identity_id = agent_identity_id;
         output.grant_token = Some(grant.token);
         Ok(Json(output))
     }

@@ -41,6 +41,7 @@ pub struct AgentRunResponse {
     pub profile_id: Option<String>,
     #[serde(default)]
     pub profile_version: Option<i32>,
+    pub agent_identity_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_catalog_entity_id: Option<Uuid>,
     pub gateway_mode: String,
@@ -159,6 +160,7 @@ impl From<AgentRun> for AgentRunResponse {
             model_id: run.model_id,
             profile_id: run.profile_id,
             profile_version: run.profile_version,
+            agent_identity_id: None,
             deployment_catalog_entity_id: run.deployment_catalog_entity_id,
             gateway_mode: run.gateway_mode,
             status: run.status.as_str(),
@@ -202,6 +204,12 @@ async fn agent_run_response(state: &AppState, run: AgentRun) -> Result<AgentRunR
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| Error::Other(format!("failed to read Agent Run Context Pack hash: {error}")))?;
+    let agent_identity_id: Option<Uuid> = sqlx::query_scalar("SELECT agent_identity_id FROM agent_run WHERE id = $1")
+        .bind(run.id)
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read Agent Run identity: {error}")))?
+        .flatten();
     // Only a `waiting_external` run can plausibly be parked on an
     // operation -- other statuses skip the lookup entirely rather than
     // running a query whose answer can only ever be "no" for them.
@@ -216,6 +224,7 @@ async fn agent_run_response(state: &AppState, run: AgentRun) -> Result<AgentRunR
         response.risk_class = Some(risk_class);
     }
     response.context_pack_manifest_hash = context_pack_manifest_hash;
+    response.agent_identity_id = agent_identity_id;
     response.waiting_external_operation = waiting_external_operation.map(WaitingExternalOperationResponse::from);
     Ok(response)
 }
@@ -659,6 +668,15 @@ pub async fn create_agent_run(
     } else {
         None
     };
+    let agent_identity_id = match agentgw::verified_managed_identity_for_run(
+        &state.db_pool, &headers, repo_id, request.profile_id.as_deref(), request.profile_version,
+    ).await {
+        Ok(identity) => identity,
+        Err(agentgw::ManagedIdentityError::Unauthorized) => {
+            return (StatusCode::FORBIDDEN, "registered agent identity requires a valid controller credential").into_response();
+        }
+        Err(agentgw::ManagedIdentityError::Internal(error)) => return error_response(Error::Other(error)),
+    };
     if let Err(error) = validate_links(&state, repo_id, &request, &claims.subject).await {
         return error_response(error);
     }
@@ -843,6 +861,12 @@ pub async fn create_agent_run(
             Err(error) => return error_response(error),
         }
     };
+    if let Some(identity_id) = agent_identity_id
+        && let Err(error) = sqlx::query("UPDATE agent_run SET agent_identity_id = $1 WHERE id = $2")
+            .bind(identity_id).bind(run.id).execute(&state.db_pool).await
+    {
+        return error_response(Error::Other(format!("failed to persist managed agent identity: {error}")));
+    }
     let grant = match auth::pat::create_agent_scoped_for_run(
         &state.db_pool,
         &subject,

@@ -239,7 +239,7 @@ pub fn backend_build_info() -> BackendBuildInfo {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or("unknown")
             .to_string(),
-        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0204"),
+        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0221"),
     }
 }
 
@@ -2023,6 +2023,77 @@ pub async fn profile_allowed_tools_for_run(
     }))
 }
 
+/// Resolve the profile's registered identity and accept it only when a separate controller credential is presented.
+#[derive(Debug)]
+pub enum ManagedIdentityError {
+    Internal(String),
+    Unauthorized,
+}
+
+pub async fn verified_managed_identity_for_run(
+    pool: &PgPool,
+    headers: &http::HeaderMap,
+    repo_id: RepoId,
+    profile_id: Option<&str>,
+    profile_version: Option<i32>,
+) -> Result<Option<Uuid>, ManagedIdentityError> {
+    let (Some(profile_id), Some(profile_version)) = (profile_id, profile_version) else {
+        return Ok(None);
+    };
+    let identity_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT (v.body->>'agent_identity_id')::uuid
+           FROM catalog_entity e
+           JOIN catalog_entity_version v ON v.entity_id = e.id
+           JOIN repository r ON r.org_id = e.org_id
+          WHERE r.id = $1 AND e.kind = 'profile' AND e.slug = $2 AND v.version = $3",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(profile_id.trim())
+    .bind(profile_version)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| {
+        ManagedIdentityError::Internal(format!(
+            "failed to resolve registered agent identity: {error}"
+        ))
+    })?
+    .flatten();
+    let Some(identity_id) = identity_id else {
+        return Ok(None);
+    };
+    let Some(expected) = std::env::var("APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL")
+        .ok()
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(ManagedIdentityError::Internal(
+            "managed agent controller credential is not configured".into(),
+        ));
+    };
+    if expected.len() < 32 {
+        return Err(ManagedIdentityError::Internal(
+            "managed agent controller credential must contain at least 32 bytes".into(),
+        ));
+    }
+    let supplied = headers
+        .get("x-managed-agent-controller-credential")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !constant_time_secret_eq(expected.as_bytes(), supplied.as_bytes()) {
+        return Err(ManagedIdentityError::Unauthorized);
+    }
+    Ok(Some(identity_id))
+}
+
+fn constant_time_secret_eq(expected: &[u8], supplied: &[u8]) -> bool {
+    let mut difference = expected.len() ^ supplied.len();
+    for index in 0..expected.len().max(supplied.len()) {
+        difference |= usize::from(
+            expected.get(index).copied().unwrap_or(0) ^ supplied.get(index).copied().unwrap_or(0),
+        );
+    }
+    difference == 0
+}
+
 fn default_task_priority() -> String {
     AgentTaskPriority::Normal.as_str().to_string()
 }
@@ -2280,7 +2351,7 @@ impl From<CommitComment> for CommitCommentSummary {
 impl From<ReviewTaskHistory> for ReviewTaskHistorySummary {
     fn from(h: ReviewTaskHistory) -> Self { Self {
         id: h.id, comment_id: h.comment_id, from_state: h.from_state.map(|v| v.as_str().to_string()), to_state: h.to_state.as_str().to_string(),
-        actor_subject: h.actor_subject, actor_kind: h.actor_kind.map(|v| v.as_str().to_string()), agent_run_id: h.agent_run_id, reason: h.reason,
+        actor_subject: h.actor_subject, actor_kind: h.actor_kind.map(|v| v.as_str().to_string()), agent_run_id: h.agent_run_id, agent_identity_id: h.agent_identity_id, reason: h.reason,
         category_before: h.category_before.map(|v| v.as_str().to_string()), category_after: h.category_after.map(|v| v.as_str().to_string()),
         severity_before: h.severity_before.map(|v| v.as_str().to_string()), severity_after: h.severity_after.map(|v| v.as_str().to_string()), created_at: h.created_at,
     }}
@@ -2316,7 +2387,7 @@ impl From<AgentRun> for AgentRunOutput {
             repository_change_id: run.repository_change_id, parent_run_id: run.parent_run_id,
             subject: run.subject, token_kind: run.token_kind, harness: run.harness,
             provider: run.provider, model_id: run.model_id, profile_id: run.profile_id,
-            profile_version: run.profile_version, deployment_catalog_entity_id: run.deployment_catalog_entity_id, gateway_mode: run.gateway_mode, status: run.status.as_str().to_string(),
+            profile_version: run.profile_version, agent_identity_id: None, deployment_catalog_entity_id: run.deployment_catalog_entity_id, gateway_mode: run.gateway_mode, status: run.status.as_str().to_string(),
             context_pack_id: run.context_pack_id,
             context_pack_manifest_hash: None,
             grant_id: run.grant_id,

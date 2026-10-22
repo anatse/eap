@@ -89,7 +89,7 @@ pub struct ListReviewTaskHistoryParams { pub repo_id: Uuid, pub comment_id: Uuid
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ReviewTaskHistorySummary {
     pub id: Uuid, pub comment_id: Uuid, pub from_state: Option<String>, pub to_state: String,
-    pub actor_subject: String, pub actor_kind: Option<String>, pub agent_run_id: Option<Uuid>, pub reason: Option<String>,
+    pub actor_subject: String, pub actor_kind: Option<String>, pub agent_run_id: Option<Uuid>, pub agent_identity_id: Option<Uuid>, pub reason: Option<String>,
     pub category_before: Option<String>, pub category_after: Option<String>, pub severity_before: Option<String>, pub severity_after: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }

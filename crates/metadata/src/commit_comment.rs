@@ -122,7 +122,7 @@ impl ReviewTaskState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewTaskHistory {
     pub id: Uuid, pub comment_id: Uuid, pub from_state: Option<ReviewTaskState>, pub to_state: ReviewTaskState,
-    pub actor_subject: String, pub actor_kind: Option<ReviewAuthorKind>, pub agent_run_id: Option<Uuid>, pub reason: Option<String>,
+    pub actor_subject: String, pub actor_kind: Option<ReviewAuthorKind>, pub agent_run_id: Option<Uuid>, pub agent_identity_id: Option<Uuid>, pub reason: Option<String>,
     pub category_before: Option<CommentCategory>, pub category_after: Option<CommentCategory>,
     pub severity_before: Option<CommentSeverity>, pub severity_after: Option<CommentSeverity>, pub created_at: DateTime<Utc>,
 }
@@ -533,22 +533,34 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
             return Err(Error::InvalidInput("dismissing a review task requires a non-empty reason".to_string()));
         }
         validate_review_task_transition(&comment, actor_subject, actor_kind, target, category, severity)?;
+        let actor_identity_id = if actor_kind == ReviewAuthorKind::Agent {
+            match agent_run_id {
+                Some(run_id) => sqlx::query_scalar::<_, Option<Uuid>>("SELECT agent_identity_id FROM agent_run WHERE id = $1")
+                    .bind(run_id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?.flatten(),
+                None => None,
+            }
+        } else { None };
         if target == ReviewTaskState::Resolved {
-            // The actor that presented the fix does not accept it. An actor is the subject together with the
-            // kind of token: the person who owns an agent's grant is another actor, two grants of one agent
-            // are the same one.
-            let presenter: Option<(String, Option<String>)> = sqlx::query_as("SELECT actor_subject, actor_kind FROM commit_comment_review_history WHERE comment_id = $1 AND to_state = 'addressed' ORDER BY created_at DESC, id DESC LIMIT 1")
+            let presenter: Option<(String, Option<String>, Option<Uuid>)> = sqlx::query_as("SELECT actor_subject, actor_kind, agent_identity_id FROM commit_comment_review_history WHERE comment_id = $1 AND to_state = 'addressed' ORDER BY created_at DESC, id DESC LIMIT 1")
                 .bind(comment_id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-            if let Some((subject, kind)) = presenter
-                && subject == actor_subject && kind.as_deref() == Some(actor_kind.as_str()) {
-                return Err(Error::Forbidden("the actor that presented the fix cannot resolve it; another reviewer or a person must".to_string()));
+            if let Some((subject, kind, presenter_identity)) = presenter {
+                let same_verified_agent = presenter_identity.is_some() && presenter_identity == actor_identity_id;
+                let unresolved_agent_identity = presenter_identity.is_none()
+                    && kind.as_deref() == Some(ReviewAuthorKind::Agent.as_str())
+                    && actor_kind == ReviewAuthorKind::Agent;
+                let same_legacy_actor = presenter_identity.is_none() && actor_identity_id.is_none()
+                    && subject == actor_subject && kind.as_deref() == Some(actor_kind.as_str());
+                let unverified_agent_acceptance = actor_kind == ReviewAuthorKind::Agent && actor_identity_id.is_none();
+                if same_verified_agent || unresolved_agent_identity || same_legacy_actor || unverified_agent_acceptance {
+                    return Err(Error::Forbidden("the fixer identity cannot resolve its own addressed review task; a different verified agent or a person must".to_string()));
+                }
             }
         }
         let state = if category == Some(CommentCategory::Issue) { Some(target.as_str()) } else { None };
         let update = format!("UPDATE commit_comment SET category = $1, severity = $2, review_state = $3 WHERE id = $4 AND repo_id = $5 RETURNING {COMMENT_COLUMNS}");
         let updated: Row = sqlx::query_as(sqlx::AssertSqlSafe(update)).bind(category.map(|v| v.as_str())).bind(severity.map(|v| v.as_str())).bind(state).bind(comment_id).bind(repo_id.as_uuid()).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-        sqlx::query("INSERT INTO commit_comment_review_history (id, comment_id, from_state, to_state, actor_subject, actor_kind, agent_run_id, reason, category_before, category_after, severity_before, severity_after) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
-            .bind(Uuid::new_v4()).bind(comment_id).bind(comment.review_state.map(|v| v.as_str())).bind(target.as_str()).bind(actor_subject).bind(Some(actor_kind.as_str())).bind(agent_run_id).bind(reason)
+        sqlx::query("INSERT INTO commit_comment_review_history (id, comment_id, from_state, to_state, actor_subject, actor_kind, agent_run_id, agent_identity_id, reason, category_before, category_after, severity_before, severity_after) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
+            .bind(Uuid::new_v4()).bind(comment_id).bind(comment.review_state.map(|v| v.as_str())).bind(target.as_str()).bind(actor_subject).bind(Some(actor_kind.as_str())).bind(agent_run_id).bind(actor_identity_id).bind(reason)
             .bind(comment.category.map(|v| v.as_str())).bind(category.map(|v| v.as_str())).bind(comment.severity.map(|v| v.as_str())).bind(severity.map(|v| v.as_str()))
             .execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
@@ -556,10 +568,10 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
     }
 
     async fn list_review_task_history(&self, repo_id: RepoId, comment_id: Uuid) -> Result<Vec<ReviewTaskHistory>> {
-        #[derive(sqlx::FromRow)] struct HistoryRow { id: Uuid, comment_id: Uuid, from_state: Option<String>, to_state: String, actor_subject: String, actor_kind: Option<String>, agent_run_id: Option<Uuid>, reason: Option<String>, category_before: Option<String>, category_after: Option<String>, severity_before: Option<String>, severity_after: Option<String>, created_at: DateTime<Utc> }
-        let rows: Vec<HistoryRow> = sqlx::query_as("SELECT h.id, h.comment_id, h.from_state, h.to_state, h.actor_subject, h.actor_kind, h.agent_run_id, h.reason, h.category_before, h.category_after, h.severity_before, h.severity_after, h.created_at FROM commit_comment_review_history h JOIN commit_comment c ON c.id = h.comment_id WHERE c.repo_id = $1 AND h.comment_id = $2 ORDER BY h.created_at, h.id").bind(repo_id.as_uuid()).bind(comment_id).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        #[derive(sqlx::FromRow)] struct HistoryRow { id: Uuid, comment_id: Uuid, from_state: Option<String>, to_state: String, actor_subject: String, actor_kind: Option<String>, agent_run_id: Option<Uuid>, agent_identity_id: Option<Uuid>, reason: Option<String>, category_before: Option<String>, category_after: Option<String>, severity_before: Option<String>, severity_after: Option<String>, created_at: DateTime<Utc> }
+        let rows: Vec<HistoryRow> = sqlx::query_as("SELECT h.id, h.comment_id, h.from_state, h.to_state, h.actor_subject, h.actor_kind, h.agent_run_id, h.agent_identity_id, h.reason, h.category_before, h.category_after, h.severity_before, h.severity_after, h.created_at FROM commit_comment_review_history h JOIN commit_comment c ON c.id = h.comment_id WHERE c.repo_id = $1 AND h.comment_id = $2 ORDER BY h.created_at, h.id").bind(repo_id.as_uuid()).bind(comment_id).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         rows.into_iter().map(|row| Ok(ReviewTaskHistory {
-            id: row.id, comment_id: row.comment_id, from_state: row.from_state.as_deref().map(ReviewTaskState::parse).transpose()?, to_state: ReviewTaskState::parse(&row.to_state)?, actor_subject: row.actor_subject, actor_kind: row.actor_kind.as_deref().map(ReviewAuthorKind::parse).transpose()?, agent_run_id: row.agent_run_id, reason: row.reason, category_before: row.category_before.as_deref().map(CommentCategory::parse).transpose()?, category_after: row.category_after.as_deref().map(CommentCategory::parse).transpose()?, severity_before: row.severity_before.as_deref().map(CommentSeverity::parse).transpose()?, severity_after: row.severity_after.as_deref().map(CommentSeverity::parse).transpose()?, created_at: row.created_at,
+            id: row.id, comment_id: row.comment_id, from_state: row.from_state.as_deref().map(ReviewTaskState::parse).transpose()?, to_state: ReviewTaskState::parse(&row.to_state)?, actor_subject: row.actor_subject, actor_kind: row.actor_kind.as_deref().map(ReviewAuthorKind::parse).transpose()?, agent_run_id: row.agent_run_id, agent_identity_id: row.agent_identity_id, reason: row.reason, category_before: row.category_before.as_deref().map(CommentCategory::parse).transpose()?, category_after: row.category_after.as_deref().map(CommentCategory::parse).transpose()?, severity_before: row.severity_before.as_deref().map(CommentSeverity::parse).transpose()?, severity_after: row.severity_after.as_deref().map(CommentSeverity::parse).transpose()?, created_at: row.created_at,
         })).collect()
     }
 }
@@ -959,6 +971,34 @@ mod tests {
         assert_eq!(from_first.author_subject, from_second.author_subject);
         assert_ne!(from_first.grant_id, from_second.grant_id);
         assert_ne!(from_first.grant_name_snapshot, from_second.grant_name_snapshot);
+    }
+
+    #[tokio::test]
+    async fn addressed_fixer_identity_survives_new_runs_and_distinguishes_shared_subjects() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let first_identity = Uuid::new_v4();
+        let second_identity = Uuid::new_v4();
+        let first_run = make_agent_run(&pool, repo_id, "shared-subject").await;
+        let retry_run = make_agent_run(&pool, repo_id, "shared-subject").await;
+        let second_agent_run = make_agent_run(&pool, repo_id, "shared-subject").await;
+        for (run_id, identity_id) in [(first_run, first_identity), (retry_run, first_identity), (second_agent_run, second_identity)] {
+            sqlx::query("UPDATE agent_run SET agent_identity_id = $1 WHERE id = $2").bind(identity_id).bind(run_id).execute(&pool).await.unwrap();
+        }
+        let repo = PostgresCommitCommentRepository::new(pool);
+        let issue = repo.create_comment(Uuid::new_v4(), repo_id, CommentTarget::MergeRequest(mr_id), "issue-author", "fix this", None, None,
+            Some(CommentCategory::Issue), Some(CommentSeverity::Major), None, None, None).await.unwrap();
+        repo.transition_review_task(repo_id, issue.id, ReviewTaskState::Addressed, "shared-subject", ReviewAuthorKind::Agent,
+            Some(first_run), None, None, Some("fixed at sha")).await.unwrap();
+        let same_agent_new_run = repo.transition_review_task(repo_id, issue.id, ReviewTaskState::Resolved, "shared-subject", ReviewAuthorKind::Agent,
+            Some(retry_run), None, None, Some("same fixer")).await.expect_err("a fresh Run of the same agent is not independent");
+        assert!(matches!(same_agent_new_run, Error::Forbidden(_)));
+        repo.transition_review_task(repo_id, issue.id, ReviewTaskState::Resolved, "shared-subject", ReviewAuthorKind::Agent,
+            Some(second_agent_run), None, None, Some("independent verified fixer")).await.expect("a distinct verified agent with the same subject can accept the fix");
+        let history = repo.list_review_task_history(repo_id, issue.id).await.unwrap();
+        let addressed = history.iter().find(|entry| entry.to_state == ReviewTaskState::Addressed).unwrap();
+        assert_eq!(addressed.agent_identity_id, Some(first_identity));
     }
 
     /// REQ-APA-009 (migration 0136): a comment keeps its grant's name after the grant row is gone
