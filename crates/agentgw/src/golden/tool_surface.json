@@ -11413,6 +11413,14 @@
           "description": "Branch/tag short name or commit sha to base the change on. Empty\nmeans the repository's own default branch.",
           "type": "string"
         },
+        "expected_old_sha": {
+          "default": null,
+          "description": "The tip `update_branch` is expected to be at: the commit is built on it and the\nref moves by compare-and-swap, so a branch that has moved since is refused and\nleft as it is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "files": {
           "description": "NF-23: one real commit, atomically covering every entry — either\nall of them land in the resulting tree, or (a bad path, a\n`git` failure partway through) none do; there is no partially-\napplied tree a caller could ever observe.",
           "items": {
@@ -11432,7 +11440,8 @@
           ]
         },
         "new_branch": {
-          "description": "The branch this change is committed to. Must not already exist —\n`propose_file_change` always creates a fresh branch, and refuses\n(rather than silently overwriting) if one by this name is already\nthere, including the repository's own default branch.",
+          "default": "",
+          "description": "The branch this change is committed to. Must not already exist —\nthis mode creates a fresh branch, and refuses (rather than silently\noverwriting) if one by this name is already there, including the\nrepository's own default branch. Exactly one of `new_branch` and\n`update_branch` is given.",
           "type": "string"
         },
         "prompt_hash": {
@@ -11454,11 +11463,18 @@
             "string",
             "null"
           ]
+        },
+        "update_branch": {
+          "default": null,
+          "description": "`propose-onto-existing-branch` (REQ-PEB-001): instead of a fresh branch,\nappend the commit to this existing branch (short name), on top of\n`expected_old_sha`. Needs `expected_old_sha`; excludes `new_branch` and\n`base_ref`. The default branch is refused.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
         "repo_id",
-        "new_branch",
         "files",
         "message",
         "author_name",
@@ -11774,6 +11790,10 @@
             "null"
           ]
         },
+        "provider_usage": {
+          "default": null,
+          "description": "Provider counters with their normalized interpretation and price evidence (or explicit unknowns)."
+        },
         "repo_id": {
           "format": "uuid",
           "type": "string"
@@ -11837,6 +11857,7 @@
             "null"
           ]
         },
+        "provider_usage": true,
         "repo_id": {
           "format": "uuid",
           "type": "string"
