@@ -102,7 +102,7 @@ fn is_deletion(oid: &str) -> bool {
     oid.chars().all(|c| c == '0')
 }
 
-async fn handle(pool: &PgPool, deps: &ConformanceDeps, merge_requests: &dyn MergeRequestRepository, payload: &[u8]) -> HandlerOutcome {
+pub(crate) async fn handle(pool: &PgPool, deps: &ConformanceDeps, merge_requests: &dyn MergeRequestRepository, payload: &[u8]) -> HandlerOutcome {
     let event: RepositoryUpdated = match serde_json::from_slice(payload) {
         Ok(e) => e,
         Err(e) => return HandlerOutcome::Poison(format!("malformed RepositoryUpdated payload: {e}")),

@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 use std::time::Duration;
 
-pub const REPOSITORY_UPDATED_TOPIC: &str = "repository-updated";
+pub const REPOSITORY_UPDATED_TOPIC: &str = metadata::outbox::REPOSITORY_UPDATED_TOPIC;
 /// P1-6. One partition, like `REPOSITORY_UPDATED_TOPIC` — a
 /// cache-invalidation signal has no per-key ordering requirement to
 /// preserve (unlike ref updates, which do matter per-repo), but it must
