@@ -585,6 +585,14 @@ impl AgentGateway {
             if current.target != expected {
                 return Err(McpError::invalid_request(format!("branch {branch:?} is at {}, not at the expected {expected}; read its tip again", current.target), None));
             }
+            // D2: only the branch of an open merge request of the caller's own.
+            let open = self.merge_requests.find_open_by_source(repo_id, branch).await.map_err(|e| McpError::internal_error(format!("failed to look up the merge request of the branch: {e}"), None))?;
+            if open.is_empty() {
+                return Err(McpError::invalid_request(format!("branch {branch:?} has no open merge request; update_branch writes only the branch of an open merge request of the caller's"), None));
+            }
+            if !open.iter().any(|mr| mr.author_subject == claims.subject) {
+                return Err(McpError::invalid_request(format!("the open merge request of branch {branch:?} is of another author; update_branch writes only the branch of the caller's own"), None));
+            }
             (expected.clone(), expected)
         } else {
             if params.expected_old_sha.as_deref().is_some_and(|sha| !sha.is_empty()) {
@@ -605,6 +613,31 @@ impl AgentGateway {
             .map_err(|e| McpError::internal_error(format!("failed to create the proposed commit: {e}"), None))?;
 
         let ref_name = format!("refs/heads/{target_branch}");
+        if update_branch.is_some() {
+            // Creating a fresh branch cannot meet a protection rule's branch, moving an existing one can: the same check a delete gets.
+            let update = auth::branch_protection::RefUpdate { old: expected_old.to_string(), new: commit.to_string(), refname: ref_name.clone() };
+            match auth::branch_protection::evaluate_ref_updates(
+                self.branch_protection.as_ref(),
+                self.git_backend.as_ref(),
+                self.authorizer.as_ref(),
+                &self.keycloak,
+                repo_id,
+                &claims.subject,
+                std::slice::from_ref(&update),
+                None,
+            )
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to evaluate branch protection: {e}"), None))?
+            {
+                auth::branch_protection::RefUpdateDecision::Allowed => {}
+                auth::branch_protection::RefUpdateDecision::Denied(rejection) => {
+                    return Err(McpError::invalid_request(
+                        format!("branch protection: {} matches protected pattern {:?}; update_branch cannot write it", rejection.refname, rejection.pattern),
+                        None,
+                    ));
+                }
+            }
+        }
         self.git_backend.update_ref(repo_id, &ref_name, expected_old, commit.clone()).await.map_err(|e| {
             if update_branch.is_some() {
                 McpError::invalid_request(format!("branch {target_branch:?} moved while the commit was built, nothing was written; read its tip again: {e}"), None)
