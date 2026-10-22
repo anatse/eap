@@ -571,6 +571,9 @@ rules:
         // `agent-writes-carry-their-trace` task 4.1: the trace loop is in the order.
         assert!(context.contains("ensure_operations_change"), "the ad-hoc attribution step must be in the order: {context}");
         assert!(context.contains("create_agent_run"), "opening a run must be in the order: {context}");
+        // `propose-onto-existing-branch` 1.4 (REQ-PEB-002): the rule of writing names both modes and no longer says an existing branch is never written.
+        assert!(context.contains("update_branch") && context.contains("expected_old_sha"), "appending to the branch of an open merge request must be in the order: {context}");
+        assert!(!context.contains("всегда новая ветка"), "the order must not say a branch is always new: {context}");
 
         // And it arrives beside the artifact rules, not instead of them.
         let mut types = content["available_artifact_types"].as_array().unwrap().iter().map(|v| v["artifact_type"].as_str().unwrap()).collect::<Vec<_>>();

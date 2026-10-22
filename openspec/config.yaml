@@ -60,9 +60,14 @@ context: |
      Run открывает агент; человек нужен только там, где риск-политика требует
      одобрения — тогда run ждёт, пока одобрят.
 
-  7. Написать. propose_file_change — всегда новая ветка, никогда
-     существующая; несёт agent_run_id + repository_change_id + agent_task_id
-     той задачи, под которой открыт run. Изолированная проверка, если нужна:
+  7. Написать. propose_file_change — два режима. Новая ветка (new_branch):
+     существующая отказывается. Допись в ветку своего открытого MR
+     (update_branch + expected_old_sha — tip, на котором ветка стоит сейчас):
+     коммит ложится поверх этого tip, а ветка, которая успела сдвинуться,
+     отказывается; default и защищённые ветки, ветки без открытого MR и чужого
+     MR не принимаются. Оба режима несут agent_run_id +
+     repository_change_id + agent_task_id той задачи, под которой открыт run.
+     Изолированная проверка, если нужна:
      validate_proposed_change. Несколько репозиториев сразу — только для
      координированного spec-change: create_workspace →
      commit_workspace_changes → open_change_set (workspace для ad-hoc работы

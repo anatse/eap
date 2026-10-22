@@ -63,7 +63,7 @@
 //! `ARCHITECTURE.md` §4.13's "an agent can open an MR" made real, in two
 //! composable calls rather than one — see each tool's own doc for why
 //! "propose-not-merge" holds *structurally* here, not just by convention:
-//! `propose_file_change` cannot touch an existing ref at all, and
+//! `propose_file_change` moves an existing ref only by compare-and-swap from the tip the caller expects, on the branch of the caller's own open merge request, and
 //! `open_merge_request` defaults `is_draft` to `true`, which
 //! `MergeRequestRepository::merge` refuses at the database level until a
 //! human calls `mark_ready`.
@@ -2762,7 +2762,7 @@ impl AgentGateway {
     /// needed to touch.
     #[tool(
         name = "propose_file_change",
-        description = "Commit one or more file changes onto a brand-new branch (never an existing one), atomically as a single commit — the first step of proposing a change without direct push access to any existing branch. Each file is a full write (content/content_base64, with a real mode), a delete, or -- for a precise change to a large file without reproducing the rest of it -- a diff (old_string/new_string, changing one exact, unique occurrence in the file's current content at base_ref). Call get_working_agreement(repo_id) first if you have not: this repository declares its own rules for what you are about to write"
+        description = "Commit one or more file changes atomically as a single commit, without direct push access to any existing branch: onto a brand-new branch (new_branch; an existing name is refused), or on top of the tip you expect on the branch of your own open merge request (update_branch + expected_old_sha; a branch that moved since is refused and left as it is; the default branch, a protected branch, and a branch with no open merge request of yours are refused). Each file is a full write (content/content_base64, with a real mode), a delete, or -- for a precise change to a large file without reproducing the rest of it -- a diff (old_string/new_string, changing one exact, unique occurrence in the file's current content at base_ref). Call get_working_agreement(repo_id) first if you have not: this repository declares its own rules for what you are about to write"
     )]
     async fn propose_file_change(
         &self,
