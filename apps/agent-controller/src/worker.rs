@@ -1,3 +1,4 @@
+use adapter_contracts::{ModelCallAdmission, ModelCallDenial, ModelCallFailure, ModelCallGate, ModelCallOutcome, ModelCallRequest, RuntimeUsage, StopReason};
 use anyhow::{anyhow, bail, Context, Result};
 use agent_controller_core::openai_stream::ChatCompletionDecoder;
 use agent_controller_core::stages::StageFlow;
@@ -36,6 +37,12 @@ mod context;
 mod advisor;
 #[path = "worker_repo_settings.rs"]
 mod repo_settings;
+#[path = "worker_gate.rs"]
+mod gate;
+// The worker binary runs `Worker::run` as it always did; the contract suite (task 1.4) and the controller are the first to start a session.
+#[allow(dead_code)]
+#[path = "worker_runtime.rs"]
+mod runtime;
 
 const MAX_TOOL_OUTPUT: usize = 64 * 1024;
 /// `workspace__search`: the longest text looked for, the lines kept per file, in all, and per line.
@@ -590,6 +597,34 @@ fn parse_worker_mode(value: &str) -> Result<WorkerMode> {
         other => bail!("AGENT_WORKER_MODE must be coding, explore or propose, got {other}"),
     }
 }
+
+type EventTap = std::sync::Arc<dyn Fn(&HarnessEvent) + Send + Sync>;
+type MessagesTap = std::sync::Arc<dyn Fn(&[Value]) + Send + Sync>;
+
+/// What the `AgentRuntime` wrapper (REQ-ART-001, REQ-ART-002) hands to a run to watch and to steer it. A worker without one runs as it always
+/// did: its own gate, no stop, nothing watched.
+#[derive(Clone, Default)]
+struct RuntimeTap {
+    /// The gate the session was given; the worker's own when `None`.
+    gate: Option<std::sync::Arc<dyn ModelCallGate>>,
+    /// 0 none, 1 paused, 2 cancelled. Looked at before every model call.
+    stop: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    on_event: Option<EventTap>,
+    /// The messages of the stage in hand, before each model request.
+    on_messages: Option<MessagesTap>,
+}
+
+/// The platform asked the session to stop before its next model call (D3 of the `agent-runtime` change). Not a failure of the attempt.
+#[derive(Debug)]
+struct StopRequested(StopReason);
+
+impl std::fmt::Display for StopRequested {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "the platform asked the session to stop ({:?})", self.0)
+    }
+}
+
+impl std::error::Error for StopRequested {}
 
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
@@ -1221,17 +1256,32 @@ fn gateway_refusal(error: anyhow::Error) -> anyhow::Error {
 }
 
 fn admission_refusal(body: &str) -> Option<anyhow::Error> {
+    admission_denial(body).map(denial_error)
+}
+
+/// What a refused admission means, from the body of the refusal; `None` for any other refusal.
+fn admission_denial(body: &str) -> Option<ModelCallDenial> {
     let value = serde_json::from_str::<Value>(body).ok()?;
     let retry_at = || value.get("retry_at").and_then(Value::as_str).map(str::to_owned);
     match value.get("code").and_then(Value::as_str)? {
-        "token_budget" => Some(anyhow::Error::new(DeploymentBudgetUnavailable { retry_at: retry_at(), limit_source: "deployment_budget" })),
-        "deployment_circuit_open" => Some(anyhow::Error::new(DeploymentBudgetUnavailable { retry_at: retry_at(), limit_source: "circuit_breaker" })),
-        "token_request_exceeds_budget" => Some(anyhow::Error::new(RequestExceedsBudget {
+        "token_budget" => Some(ModelCallDenial::BudgetUnavailable { retry_at: retry_at(), breaker_open: false }),
+        "deployment_circuit_open" => Some(ModelCallDenial::BudgetUnavailable { retry_at: retry_at(), breaker_open: true }),
+        "token_request_exceeds_budget" => Some(ModelCallDenial::ExceedsBudget {
             message: value.get("message").and_then(Value::as_str).unwrap_or_default().to_owned(),
             needed_tokens: value.get("needed_tokens").and_then(Value::as_u64),
             token_limit: value.get("token_limit").and_then(Value::as_u64),
-        })),
+        }),
         _ => None,
+    }
+}
+
+/// The typed error the worker raises for a refused admission, whoever refused it.
+fn denial_error(denial: ModelCallDenial) -> anyhow::Error {
+    match denial {
+        ModelCallDenial::BudgetUnavailable { retry_at, breaker_open } => {
+            anyhow::Error::new(DeploymentBudgetUnavailable { retry_at, limit_source: if breaker_open { "circuit_breaker" } else { "deployment_budget" } })
+        }
+        ModelCallDenial::ExceedsBudget { message, needed_tokens, token_limit } => anyhow::Error::new(RequestExceedsBudget { message, needed_tokens, token_limit }),
     }
 }
 
@@ -1737,6 +1787,12 @@ impl McpBridge {
         Ok(Self { client: state.client.clone(), session: std::sync::Arc::new(tokio::sync::Mutex::new(state)) })
     }
 
+    /// Whether both handles are the one session.
+    #[cfg(test)]
+    fn shares_session_with(&self, other: &McpBridge) -> bool {
+        std::sync::Arc::ptr_eq(&self.session, &other.session)
+    }
+
     async fn initialize(&self) -> Result<()> {
         self.session.lock().await.initialize().await
     }
@@ -2212,6 +2268,10 @@ pub struct Worker {
     events_relay: Option<tokio::task::JoinHandle<()>>,
     /// The detailed journal of this run (REQ-ARJ-002): off unless the platform says the run was created with it on.
     journal: journal::Journal,
+    /// What the `AgentRuntime` wrapper watches and controls; empty when the worker runs on its own.
+    tap: RuntimeTap,
+    /// Model calls asked for so far, the round the gate is told.
+    model_calls: u32,
     /// Tests read the harness events back instead of scraping stdout.
     #[cfg(test)]
     sink: Option<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
@@ -2244,6 +2304,8 @@ impl Worker {
             events_tx: None,
             events_relay: None,
             journal: journal::Journal::off(),
+            tap: RuntimeTap::default(),
+            model_calls: 0,
             #[cfg(test)]
             sink: None,
         })
@@ -2648,72 +2710,6 @@ impl Worker {
         }
     }
 
-    async fn record_model_response(&mut self, origin: &str, request_key: &str, deployment_catalog_entity_id: Option<&str>, usage: Option<&Usage>, request_outcome: &str) -> Result<()> {
-        let known = known_usage(usage);
-        let mut arguments = json!({
-            "repo_id": self.config.repository_id,
-            "run_id": self.config.agent_run_id,
-            "request_key": request_key,
-            "origin": origin,
-            "request_outcome": request_outcome,
-            "provider_usage": provider_usage_receipt(usage),
-        });
-        if let Some(deployment_id) = deployment_catalog_entity_id {
-            arguments.as_object_mut().context("usage report arguments are not an object")?
-                .insert("deployment_catalog_entity_id".into(), json!(deployment_id));
-        }
-        if let Some((input, output)) = known {
-            let fields = arguments.as_object_mut().context("usage report arguments are not an object")?;
-            fields.insert("input_tokens".into(), json!(input));
-            fields.insert("output_tokens".into(), json!(output));
-        }
-        let mut last_error = None;
-        for _ in 0..2 {
-            match self.mcp.call("mcp__record_agent_run_usage", arguments.clone()).await {
-                Ok(_) => {
-                    self.add_known_usage(usage);
-                    return Ok(());
-                }
-                Err(error) => last_error = Some(error),
-            }
-            tokio::task::yield_now().await;
-        }
-        match last_error {
-            Some(error) => Err(error),
-            None => Err(anyhow!("usage report was not acknowledged")),
-        }
-        .context("persist model response usage before the next request")
-    }
-
-    /// The server's admission of one model request: records it, reserves its tokens and returns the output cap and the probe deadline.
-    async fn admit_model_request(&self, request_key: &str, origin: &str, estimated_input_tokens: i64, deployment_catalog_entity_id: Option<&str>) -> Result<(Option<u64>, Option<u64>)> {
-        let url = format!("{}/repos/{}/agent-runs/{}/model-requests/admit", self.config.platform_url, self.config.repository_id, self.config.agent_run_id);
-        let mut admission_request = json!({ "request_key": request_key, "origin": origin, "estimated_input_tokens": estimated_input_tokens });
-        if let Some(deployment_id) = deployment_catalog_entity_id {
-            admission_request.as_object_mut().context("model admission arguments are not an object")?
-                .insert("deployment_catalog_entity_id".into(), json!(deployment_id));
-        }
-        let response = self.mcp.client.post(url)
-            .basic_auth("git", Some(&self.config.platform_token))
-            .json(&admission_request)
-            .send().await.context("admit managed model request before outbound HTTP")?;
-        let status = response.status();
-        let body = response.text().await.context("read managed model admission")?;
-        if !status.is_success() {
-            if let Some(refusal) = admission_refusal(&body) {
-                return Err(refusal);
-            }
-            bail!("managed model admission returned {status}: {}", truncate(&body));
-        }
-        let admission: Value = serde_json::from_str(&body).context("decode managed model admission")?;
-        if admission.get("send_to_model").and_then(Value::as_bool) != Some(true) {
-            bail!("managed model request was already admitted; refusing a duplicate paid call");
-        }
-        let output_cap = admission.get("max_output_tokens").and_then(Value::as_u64);
-        let probe_deadline = admission.get("probe_deadline_seconds").and_then(Value::as_u64);
-        Ok((output_cap, probe_deadline))
-    }
-
     async fn managed_model_turn(&mut self, origin: &str, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
         let model = self.model.clone();
         self.managed_model_turn_for(&model, origin, None, messages, tools, tool_choice).await
@@ -2763,10 +2759,28 @@ impl Worker {
         // REQ-MGW-008: in enforce the gateway admits, caps the output and writes the ledger, so the worker sends the request and
         // nothing else; a second admit or a report here would be the conflicting repeat the ledger refuses.
         let gateway_admits = self.config.gateway_mode == GatewayMode::Enforce;
-        let (output_cap, probe_deadline) = if gateway_admits {
-            (None, None)
-        } else {
-            self.admit_model_request(&request_key, origin, estimated_input_tokens, deployment_catalog_entity_id).await?
+        // REQ-ART-001: the platform's check in front of the call is the gate the session was given, or the worker's own. A session may ask the
+        // worker to stop first (D3): the call is not made, and the run is neither failed nor reported.
+        match self.tap.stop.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => {}
+            1 => return Err(anyhow::Error::new(StopRequested(StopReason::Paused))),
+            _ => return Err(anyhow::Error::new(StopRequested(StopReason::Cancelled))),
+        }
+        let platform_gate = gate::PlatformModelGate::new(&self.config, self.mcp.clone());
+        let given_gate = self.tap.gate.clone();
+        let gate: &dyn ModelCallGate = given_gate.as_deref().unwrap_or(&platform_gate);
+        let gate_error = |error: adapter_contracts::Error| if given_gate.is_some() { anyhow::Error::new(error) } else { platform_gate.recover(error) };
+        let gate_call = ModelCallRequest {
+            call_key: request_key.clone(),
+            round: self.model_calls,
+            origin: origin.to_owned(),
+            deployment_id: deployment_catalog_entity_id.map(str::to_owned),
+            estimated_input_tokens: u64::try_from(estimated_input_tokens).ok(),
+        };
+        self.model_calls = self.model_calls.saturating_add(1);
+        let (output_cap, probe_deadline) = match gate.admit(&gate_call).await.map_err(gate_error)? {
+            ModelCallAdmission::Allowed { max_output_tokens, probe_deadline_seconds } => (max_output_tokens, probe_deadline_seconds),
+            ModelCallAdmission::Denied(denial) => return Err(denial_error(denial)),
         };
         let request_body = model.request_body(messages, tools, tool_choice.clone(), output_cap);
         let request_measurements = OpenAiCompatibleAdapter::request_measurements(&request_body)?;
@@ -2812,21 +2826,26 @@ impl Worker {
         }
         match result {
             Ok(mut turn) => {
-                if gateway_admits {
-                    // The ledger row is the gateway's; the run's own totals still follow what the stream reported.
-                    self.add_known_usage(turn.usage.as_ref());
-                } else {
-                    self.record_model_response(origin, &request_key, deployment_catalog_entity_id, turn.usage.as_ref(), "success").await?;
-                }
+                // In enforce the ledger row is the gateway's and the gate's settle is empty; the run's own totals follow what the stream
+                // reported either way.
+                let usage = RuntimeUsage {
+                    input_tokens: turn.usage.as_ref().and_then(|usage| usage.prompt_tokens),
+                    output_tokens: turn.usage.as_ref().and_then(|usage| usage.completion_tokens),
+                    reported_cost_micros: None,
+                    source: None,
+                };
+                gate.settle(&gate_call, ModelCallOutcome::Completed { usage, receipt: Some(provider_usage_receipt(turn.usage.as_ref())) }).await.map_err(gate_error)?;
+                self.add_known_usage(turn.usage.as_ref());
                 turn.request_key = request_key;
                 Ok(turn)
             }
-            Err(error) if gateway_admits => Err(gateway_refusal(error)),
             Err(error) => {
-                let request_outcome = model_request_outcome(&error);
-                self.record_model_response(origin, &request_key, deployment_catalog_entity_id, None, request_outcome).await
+                let failure = if model_request_outcome(&error) == "transient_failure" { ModelCallFailure::Transient } else { ModelCallFailure::Permanent };
+                gate.settle(&gate_call, ModelCallOutcome::Failed { failure, reason: format!("{error:#}") })
+                    .await
+                    .map_err(gate_error)
                     .context("persist model request outcome after an incomplete response")?;
-                Err(error)
+                Err(if gateway_admits { gateway_refusal(error) } else { error })
             }
         }
     }
@@ -3212,6 +3231,9 @@ impl Worker {
     }
 
     fn emit(&self, event: HarnessEvent) {
+        if let Some(on_event) = &self.tap.on_event {
+            on_event(&event);
+        }
         #[cfg(test)]
         if let Some(sink) = &self.sink {
             sink.lock().unwrap().push(serde_json::to_value(&event).unwrap());
@@ -3839,6 +3861,9 @@ impl CodingStages<'_> {
     }
 
     async fn checkpoint_before_model_request(&mut self, reason: &str) -> Result<()> {
+        if let Some(on_messages) = &self.worker.tap.on_messages {
+            on_messages(&self.messages);
+        }
         if self.worker.config.allowed_commands.iter().any(|command| command == "git")
             && self.worker.config.workspace.join(".git").exists()
         {
@@ -4364,6 +4389,7 @@ impl CodingStages<'_> {
 #[cfg(test)]
 mod tests {
     include!("worker_gateway_tests.rs");
+    include!("worker_runtime_tests.rs");
     include!("worker_shadow_driver.rs");
     use super::{
         terminal_failure_report, attempt_failure_of, classify_failed_check, tail, terminal_arguments, AttemptFailure, CodingStages, EditSignals, PreviousFailure, NEEDS_DECOMPOSITION,
