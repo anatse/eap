@@ -224,4 +224,19 @@
     <include file="0205-product-process-human-hook-outbox.sql" relativeToChangelogFile="true"/>
     <include file="0206-agent-run-failure-request-too-large.sql" relativeToChangelogFile="true"/>
     <include file="0206-managed-model-request-outcomes.sql" relativeToChangelogFile="true"/>
+    <include file="0207-catalog-role-admission-not-sent.sql" relativeToChangelogFile="true"/>
+    <include file="0208-deployment-circuit-breaker.sql" relativeToChangelogFile="true"/>
+    <include file="0209-deployment-breaker-probe-permit.sql" relativeToChangelogFile="true"/>
+    <include file="0210-agent-run-one-managed-child.sql" relativeToChangelogFile="true"/>
+    <include file="0210-managed-start-diagnostics.sql" relativeToChangelogFile="true"/>
+    <include file="0211-managed-retry-active-time.sql" relativeToChangelogFile="true"/>
+    <include file="0212-agent-run-gateway-mode.sql" relativeToChangelogFile="true"/>
+    <include file="0213-model-gateway-usage-observation.sql" relativeToChangelogFile="true"/>
+    <include file="0214-product-process-human-hook-operations-trace.sql" relativeToChangelogFile="true"/>
+    <include file="0215-work-graph-version.sql" relativeToChangelogFile="true"/>
+    <include file="0216-agent-task-event-definition-changed.sql" relativeToChangelogFile="true"/>
+    <include file="0217-provider-usage-receipt.sql" relativeToChangelogFile="true"/>
+    <include file="0218-agent-run-journal-cursor.sql" relativeToChangelogFile="true"/>
+    <include file="0219-agent-provenance-previous-commit.sql" relativeToChangelogFile="true"/>
+    <include file="0220-agent-provenance-merge-parent.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

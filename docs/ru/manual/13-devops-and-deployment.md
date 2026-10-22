@@ -126,6 +126,72 @@ controller/worker; dev-stack также имеет Kubernetes-профиль. В
 | `APP_VAULT_TOKEN` | `platform-dev-root-token` | Токен доступа. Dev-значение по умолчанию — для реального развёртывания обязательно сменить. |
 | `APP_VAULT_TRANSIT_KEY_NAME` | `platform-secrets-kek` | Имя ключа Transit-движка (`scripts/init-vault-transit.sh` создаёт его на dev-стенде). |
 
+#### Что хранит Vault и что будет, если он потеряет ключ
+
+Секреты платформы (ключи провайдеров моделей, учётные данные зеркал и реестров, секреты вебхуков) лежат в таблице `secret` в Postgres
+в зашифрованном виде: каждое значение шифруется собственным ключом данных (DEK), а DEK оборачивается ключом шифрования ключей (KEK)
+`platform-secrets-kek` в Transit-движке Vault. **Потеря KEK равна потере всех секретов**: шифртекст в базе остаётся, расшифровать его
+нечем. Платформа в этом случае не падает, а сообщает «ключ не читается из SecretStore» там, где секрет понадобился (например, в проверке
+модели), и запрос уходит без ключа.
+
+Следствия для развёртывания:
+
+- Vault должен хранить данные на постоянном носителе и пережить перезапуск Pod и узла. `vault server -dev` хранит всё в памяти и для
+  этого не годится: на стенде 2026-10-13 перезапуск стёр KEK, `init-vault-transit.sh` создал новый, и потерялись **39 из 40**
+  секретов таблицы `secret` (читается только заново введённый ключ DeepSeek).
+- Резервная копия данных Vault так же важна, как резервная копия базы. Копия базы без копии Vault не восстанавливает секреты.
+- Боевое развёртывание (не dev-стенд): Vault с реплицируемым хранилищем (Raft или Consul), авто-распечатка через облачный KMS или HSM,
+  регулярные снимки (`vault operator raft snapshot save`) и проверенное восстановление из снимка; токен доступа платформы вместо
+  `platform-dev-root-token`.
+
+**Vault стенда (`k8s/dev-stack/vault.yaml`).** Файловое хранилище на томе `vault-data` (`/var/lib/platform-dev-stack/vault-data`).
+Контейнер `bootstrap` при каждом запуске: инициализирует пустое хранилище (одна доля ключа; доля и корневой токен лежат в
+`dev-stack-init.txt` на том же томе, поэтому это dev-уровень надёжности, а не боевой), распечатывает запечатанное, создаёт токен
+`platform-dev-root-token`, включает `transit` и **один раз** создаёт KEK. Если KEK был создан раньше (есть файл-метка
+`dev-stack-kek-created`), а теперь его нет, `bootstrap` **не создаёт новый**, а пишет ошибку в лог: молча созданный новый ключ и есть
+то, как секреты терялись. Резервная копия стенда: остановить Pod `vault` и скопировать каталог `/var/lib/platform-dev-stack/vault-data`
+целиком вместе с копией базы.
+
+Проверка: `scripts/test-vault-persistence.sh` на настоящем образе Vault показывает, что KEK переживает перезапуск, Vault сам
+распечатывается, а потерянный KEK не пересоздаётся (с ключом `--ephemeral` тест воспроизводит прежнее поведение dev-режима и обязан
+упасть).
+
+**Переход со старого dev-Vault на постоянный** (один раз; выполнен на стенде 2026-10-15; платформу не переключайте, пока не выполнен шаг 4).
+Команды даны для rootless podman; `D` — каталог данных, `S` — каталог с конфигурацией, извлечённой из манифеста.
+
+1. Каталог данных и том: `sudo install -d -m 700 -o "$USER" -g "$USER" /var/lib/platform-dev-stack/vault-data`; `kubectl apply -f k8s/dev-stack/persistent-volumes.yaml`.
+2. Конфигурацию и скрипт берут из манифеста, чтобы не было второй копии: ConfigMap `vault-config` (`vault.hcl`, `bootstrap.sh`) и
+   команда контейнера `vault` из `k8s/dev-stack/vault.yaml` (так извлекает их `scripts/test-vault-persistence.sh`). Новый Vault
+   поднимают **рядом со старым на порту 18200**: старый dev-Vault уже занимает 8200 и свой кластерный порт 8201, поэтому 8201 как порт API
+   использовать нельзя.
+
+   ```bash
+   D=/var/lib/platform-dev-stack/vault-data; S=<каталог с vault.hcl, bootstrap.sh, server.sh>
+   podman run -d --name vault-stage --network host --cap-add IPC_LOCK -e VAULT_PORT=18200 -e VAULT_DISABLE_MLOCK=true \
+     -v $D:/vault/file:z -v $S/vault.hcl:/vault/config/vault.hcl:z -v $S/server.sh:/server.sh:z docker.io/hashicorp/vault:1.18 sh /server.sh
+   podman run -d --name vault-stage-boot --network host -e VAULT_PORT=18200 \
+     -v $D:/vault/file:z -v $S/bootstrap.sh:/bootstrap.sh:z docker.io/hashicorp/vault:1.18 sh /bootstrap.sh
+   ```
+
+   `VAULT_DISABLE_MLOCK=true` нужен только здесь (rootless podman не даёт `mlock`; в Pod действует `IPC_LOCK`). Монтирования с `:z`, не `:Z`:
+   общий каталог получает общую метку SELinux, иначе второй контейнер отнимает доступ у первого. В логе `vault-stage-boot` должны
+   появиться «initializing», «unsealed», «created the platform token», «enabled the transit engine» и «created the key-encryption key».
+3. Перенос ключей: `OLD_VAULT_ADDR=http://127.0.0.1:8200 OLD_VAULT_TOKEN=... NEW_VAULT_ADDR=http://127.0.0.1:18200 NEW_VAULT_TOKEN=... DATABASE_URL=...
+   sh scripts/migrate-vault-kek.sh --dry-run`, затем то же без `--dry-run`. Перед этим сохраните копию `id, wrapped_dek` таблицы `secret`
+   (откат: вернуть значения и старый Vault). Нечитаемые секреты скрипт перечисляет и не трогает: они потеряны, их нужно ввести заново
+   (интерфейс Models для ключей провайдеров, реестров и зеркал; вебхуки и секреты развёртывания — их собственные страницы).
+4. Замена, подряд после шага 3 (окно без Vault около 30 секунд, за это время секреты не читаются): `podman stop vault-stage-boot vault-stage`
+   и `podman rm` обоих; `kubectl -n platform-dev delete deployment vault`; `kubectl apply -f k8s/dev-stack/vault.yaml`. Новый Pod находит
+   инициализированное хранилище, сам распечатывается (лог `bootstrap`: «unsealed») и занимает порт 8200. Перезапуск сервера платформы не нужен.
+5. Проверка:
+   - ключ читается: проверка модели на деплойменте с перенесённым ключом возвращает `ok` без примечания «ключ не читается»;
+   - переживает перезапуск: `kubectl -n platform-dev delete pod -l app=vault`, дождаться, пока старый Pod исчезнет и новый станет `2/2`
+     (он сам распечатался), и повторить проверку модели; ключ шифрования остаётся версии 1 (`GET /v1/transit/keys/platform-secrets-kek`);
+   - `scripts/test-vault-persistence.sh` и `scripts/test-migrate-vault-kek.sh` на одноразовых Vault.
+
+Скрипты Vault (`scripts/migrate-vault-kek.sh`, `scripts/test-migrate-vault-kek.sh`, `scripts/test-vault-persistence.sh`) в репозитории без бита
+исполнения: запускайте их как `sh scripts/<имя>.sh`.
+
 ### Хранилище объектов (`BlobStore` — LFS, артефакты)
 
 | Переменная | По умолчанию | Смысл |
@@ -163,6 +229,7 @@ controller/worker; dev-stack также имеет Kubernetes-профиль. В
 |---|---|---|
 | `APP_MCP_RATE_LIMIT_BURST` | `300` | Token bucket: сколько вызовов «про запас» у одного субъекта до срабатывания устойчивого лимита (раздел 11.2). |
 | `APP_MCP_RATE_LIMIT_REFILL_PER_SEC` | `1` | Скорость пополнения (вызовов/сек) после исчерпания резерва. |
+| `APP_MCP_SESSION_KEEP_ALIVE_SECS` | `3900` | Сколько секунд MCP-сессия может не получать ни сообщений клиента, ни ответов инструмента. Вызов инструмента в полёте ничего из этого не шлёт, поэтому значение ограничивает и длительность одного вызова: при 300 с (умолчание rmcp) обрывался каждый вызов дольше пяти минут, например приёмка с холодной сборкой в validation Job, и Job удалялся вместе с ним. По умолчанию больше часового дедлайна validation execution. |
 | `APP_AGENT_RUN_BUDGET_LOW_ACTIONS` / `APP_AGENT_RUN_BUDGET_MEDIUM_ACTIONS` / `APP_AGENT_RUN_BUDGET_HIGH_ACTIONS` | `100` / `50` / `10` | Максимум действий, оцениваемых политикой, для запуска (`Agent Run`, раздел 11.3) низкого/среднего/высокого риска — высокий риск дополнительно всегда требует подтверждения человеком. |
 | `APP_AGENT_RUN_ALLOWED_PATH_GLOBS` | `**/src/**,**/tests/**` | Через запятую — какие пути разрешены для изменений низкого/среднего риска. Значение по умолчанию рассчитано на этот же монорепозиторий — для реального развёртывания задать под свою структуру исходников. |
 | `APP_VALIDATION_IMAGE_ALLOWLIST` | пустая строка в `AppConfig` | Allowlist для `validate_proposed_change`, точное совпадение имени. Пустое значение означает отсутствие ограничения. Корневой `run-platform.sh` подставляет dev-список, включая локальный `rust-validation` image, если переменная не задана; Compose задаёт собственный набор. Вне dev явно указывать ограниченный список. |
@@ -441,6 +508,17 @@ tools, разрешённые его токену и ACL.
    доходит до Job'а как `AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS` (для советника — `AGENT_WORKER_ADVISOR_REQUEST_TIMEOUT_SECONDS`) и
    действует для Job'ов, созданных после сохранения; идущий Job предел не меняет. Сервер и контроллер обновляются вместе: контроллер
    отвергает ленту с незнакомым полем.
+
+   **Предохранитель deployment.** Необязательное поле `provider_circuit_breaker` с двумя числами: `failure_threshold` (от 1 до 100,
+   в форме — «временных отказов подряд до открытия») и `cooldown_seconds` (от 1 до 3600, «пауза, секунд»). Нужны оба числа или ни одного;
+   без поля предохранителя нет. Предохранитель общий для всех задач, ролей и версий этого deployment; пороги читаются из текущей версии.
+   Таймаут, ошибка соединения и временный HTTP-отказ провайдера (408, 429, 5xx) поднимают серию, успешный ответ её обнуляет; отказы 400, 401,
+   403 и отказ по бюджету серию не трогают. На пороге предохранитель открывается: deployment ставится на паузу (`deployment_paused` в ожидании
+   задач), а `model-requests/admit` отвечает `429 deployment_circuit_open` с `retry_at` — это не обращение к модели и не тратит попытки
+   задачи. По окончании паузы ровно один запрос получает probe-разрешение и идёт к модели (`probe_deadline_seconds` в ответе admit, 300 с — по
+   истечении worker обрывает запрос как временный отказ); остальные ждут. Успех probe закрывает предохранитель, временный отказ открывает его
+   снова на полную паузу. Потерянный probe (worker умер, ответ не пришёл) теряет разрешение по истечении 300 с, следующий запрос получает
+   новое. Кнопка «Продолжить сейчас» у ожидающей задачи снимает паузу deployment и вместе с ней закрывает предохранитель этого deployment для всех его задач и обнуляет серию; ожидание из-за открытого предохранителя показано в строке задачи с пояснением в подсказке.
 
    `provider` — slug Provider; `model_id` — имя модели, известное API,
    например Ollama tag. `compatibility_profile` должен поддерживаться
@@ -907,6 +985,131 @@ kubectl get pods -n platform-dev
 APP_RUNTIME_DIR=/home/tolik/enterprise-git-platform-runtime sh ./run-platform.sh up
 ```
 
+#### Model Gateway для managed worker и проверок моделей
+
+Model Gateway принимает вызовы управляемых worker'ов, обращается к
+провайдеру с ключом из хранилища платформы и ведёт admission/ledger
+согласно режиму, закреплённому за run. Он также обслуживает проверки моделей
+из control plane. В репозитории есть dev-развёртывание gateway, но нет
+готового production Helm chart или манифеста сервера; границы Kubernetes
+развёртывания описаны в подразделе 13.2.4.
+
+##### Запуск dev gateway и подключение controller
+
+Из checkout репозитория выполните:
+
+```sh
+sh scripts/run-model-gateway-k8s.sh up
+sh scripts/run-model-gateway-k8s.sh status
+```
+
+Команда `up` применяет dev-манифест, запускает две реплики и создаёт
+необходимые Kubernetes Secrets. `model-gateway-runtime` содержит настройки
+доступа gateway к PostgreSQL и Vault; `model-gateway-control-plane`
+содержит общий сервисный токен для диагностических запросов control plane.
+Повторный запуск сохраняет уже существующие значения. Скрипт и манифест
+находятся в `scripts/run-model-gateway-k8s.sh` и
+`k8s/dev-stack/model-gateway.yaml`; их параметры и dev-значения описаны
+в заголовке скрипта. Не переносите dev-токены и dev-адреса в production.
+
+Для managed worker controller должен разрешать Service gateway. Для
+dev-стенда задайте переменную до запуска существующего controller launcher:
+
+```sh
+export APP_MODEL_GATEWAY_URL=http://model-gateway.platform-dev.svc.cluster.local:8081
+sh scripts/run-agent-controller-k8s.sh up
+```
+
+Launcher передаёт адрес controller через его ConfigMap. Если
+`APP_MODEL_GATEWAY_URL` не задан, сохраняется legacy-маршрут worker'а
+напрямую к Provider, если для него настроены соответствующие credentials;
+само значение `gateway_mode` не включает сетевую маршрутизацию. После
+настройки URL недоступность gateway приводит к временной ошибке вызова:
+worker не переключается автоматически на прямой вызов провайдера.
+
+##### Ключи Provider и режимы Deployment
+
+Ключ провайдера, которым будет пользоваться gateway, должен храниться в
+SecretStore платформы. В **Models → Providers** откройте Provider, выберите
+ввод ключа и вставьте значение в поле пароля. При сохранении сервер шифрует
+секрет через настроенный SecretStore/Vault; UI и API возвращают только
+ссылку на имя и версию, но не plaintext ключа. Укажите этот Provider в
+Deployment. Для вызова через gateway ссылка должна иметь
+`secret_ref.store=platform`; ссылка на Kubernetes или другое внешнее
+хранилище gateway не читает и вызов отклонит. Чтобы перенести существующий
+ключ из внешнего хранилища, введите его значение в платформенную форму
+Provider, проверьте, что в настройке указано хранилище платформы, и только
+после переноса всех других потребителей удаляйте старую копию. Provider без
+ключа остаётся допустимым для endpoint'ов, которым ключ не нужен.
+
+В **Models → Deployments** выберите режим gateway:
+
+* `shadow` (режим по умолчанию): worker продолжает делать admission и
+  сообщать usage; gateway пропускает поток, сохраняет наблюдение и сверяет
+  числа с ledger worker'а. Gateway не создаёт второй ledger расхода.
+* `enforce`: gateway делает admission, резервирует и учитывает расход;
+  worker не дублирует admission и отчёт.
+
+Режим записывается в run при его создании. Изменение Deployment действует
+на новые run и не меняет уже созданные. В shadow-режиме сверку можно
+посмотреть командой `sh scripts/run-model-gateway-k8s.sh report [RUN_ID]`;
+она показывает сравнение gateway и worker и число ledger-записей для run.
+
+##### Проверки моделей на сервере
+
+Проверки и диагностика из control plane используют тот же gateway URL и
+общий Secret `model-gateway-control-plane`. Токен gateway не является
+ключом Provider и не передаётся worker'у: запросы managed worker
+аутентифицируются отдельным run grant. В этом dev-стенде сервер запускается
+локальным бинарём: `run-platform.sh` вызывает `demo/run-demo.sh`, тот
+запускает сервер через `scripts/with-model-gateway.sh`. Когда задан
+`APP_MODEL_GATEWAY_URL`, launcher передаёт серверу URL и
+`APP_GATEWAY_SERVICE_TOKEN`. Если токен явно не задан, launcher читает его
+из ключа `token` Secret `model-gateway-control-plane`, созданного командой
+`sh scripts/run-model-gateway-k8s.sh up`. Используются
+`MODEL_GATEWAY_NAMESPACE` (по умолчанию `platform-dev`) и
+`KUBE_CONTEXT` (по умолчанию текущий контекст). Недоступный, пустой или
+повреждённый Secret останавливает дочерний процесс; токен в вывод не
+печатается.
+
+Service gateway — ClusterIP, поэтому адрес с DNS кластера доступен серверу
+только из подходящей сетевой среды. Для локального бинаря можно держать
+port-forward в отдельном терминале:
+
+```sh
+kubectl -n platform-dev port-forward service/model-gateway 18081:8081
+```
+
+При следующем запуске платформы укажите доступный локальному серверу адрес:
+
+```sh
+APP_RUNTIME_DIR=/home/tolik/enterprise-git-platform-runtime \
+APP_MODEL_GATEWAY_URL=http://127.0.0.1:18081 sh ./run-platform.sh up
+```
+
+При запуске бинаря напрямую используйте тот же launcher:
+`APP_MODEL_GATEWAY_URL=http://127.0.0.1:18081 sh scripts/with-model-gateway.sh /path/to/server`.
+Для runtime-копии сначала обновите скрипты из слитого изменения. Уже
+работающий сервер окружение не перечитывает, его перезапуск выполняет
+оператор. После `ROTATE_SERVICE_TOKEN=1 sh scripts/run-model-gateway-k8s.sh up`
+нужен новый запуск сервера, чтобы он прочитал новый токен; явно экспортированный
+старый токен нужно обновить или убрать. Если server-to-gateway URL не задан,
+проверки модели идут по прежнему пути.
+
+##### Неаутентифицированные health endpoints
+
+`GET /healthz` и `GET /readyz` не требуют аутентификации и возвращают
+только HTTP-статус без тела с внутренними подробностями. `/healthz`
+проверяет только живость процесса; `/readyz` выполняет `SELECT 1` в
+PostgreSQL с коротким таймаутом и отвечает `503`, если БД недоступна.
+Не публикуйте ClusterIP gateway через публичный Ingress/LoadBalancer без
+отдельного сетевого ограничения. Доступность health endpoints ограничивается
+сетевым периметром, а не токеном gateway. NetworkPolicy ограничивает трафик
+только если это обеспечивает CNI-кластер; на dev-стенде с Flannel
+применённая NetworkPolicy не фильтрует пакеты, поэтому здесь она не является
+границей безопасности. Основной model endpoint требует run grant, а
+диагностические endpoints — сервисный токен control plane.
+
 Затем запустите dev web-клиент из каталога `web/` (для HTTPS backend):
 
 ```sh
@@ -915,7 +1118,8 @@ VITE_DEV_HTTPS=true npm run dev -- --host 127.0.0.1
 
 Путь runtime в примере — значение именно этого стенда, замените его на свой.
 Перед запуском сервера проверьте в `kubectl get pvc` и `kubectl get pods`, что
-PostgreSQL, Keycloak, Redpanda, MinIO, Vault и Ollama используют сохранённые
+PostgreSQL, Keycloak, Redpanda, MinIO, Vault (том `vault-data`, см. «Vault
+(KMS для `SecretStore`)») и Ollama используют сохранённые
 тома и готовы; startup-скрипт применит миграции и инициализирует нужные
 сервисы, затем соберёт и запустит сервер. Offline ONNX embedding bundle
 хранится отдельно от Ollama-моделей: при включённом

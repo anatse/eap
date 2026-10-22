@@ -469,7 +469,8 @@ mod tests {
             model_url: "http://127.0.0.1:1".into(),
             model_id: "m".into(),
             model_api_key: "k".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "implement 2.1".into(),
             check_command: Vec::new(),
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
@@ -478,7 +479,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
         }
     }
 

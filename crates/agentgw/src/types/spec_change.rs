@@ -181,6 +181,12 @@ pub struct ListChangeTasksParams {
     pub slug: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetWorkGraphParams {
+    pub system_id: Uuid,
+    pub slug: String,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ChangeRepositoryTasksOutput {
     pub repo_id: Uuid,
@@ -209,6 +215,10 @@ pub struct ChangeTraceArtifactOutput {
     pub repository_change_id: Option<Uuid>,
     pub agent_task_id: Option<Uuid>,
     pub commit_sha: Option<String>,
+    /// The tip an append to an existing branch was built on (`propose-onto-existing-branch`); absent for a write that creates its branch.
+    pub previous_commit_sha: Option<String>,
+    /// The second parent of a merge made by `propose_file_change` with `merge_parent`; absent for any other write.
+    pub merge_parent_sha: Option<String>,
     pub merge_request_id: Option<Uuid>,
 }
 

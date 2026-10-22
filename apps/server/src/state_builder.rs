@@ -133,6 +133,7 @@ pub(crate) async fn build_state(
     let releases: Arc<dyn ReleaseRepository> = Arc::new(PostgresReleaseRepository::new(db_pool.clone()));
     let agent_tasks: Arc<dyn AgentTaskRepository> = Arc::new(PostgresAgentTaskRepository::new(db_pool.clone()));
     let agent_runs: Arc<dyn AgentRunRepository> = Arc::new(PostgresAgentRunRepository::new(db_pool.clone()));
+    let model_ledger: Arc<dyn model_core::ModelLedger> = Arc::new(model_core::PostgresModelLedger::new(db_pool.clone()));
     let conversations: Arc<dyn ConversationRepository> = Arc::new(PostgresConversationRepository::new(db_pool.clone()));
     let model_catalog: Arc<dyn metadata::ModelCatalogRepository> = Arc::new(metadata::PostgresModelCatalogRepository::new(db_pool.clone()));
     let agent_run_feedback: Arc<dyn AgentRunFeedbackRepository> = Arc::new(PostgresAgentRunFeedbackRepository::new(db_pool.clone()));
@@ -323,6 +324,11 @@ pub(crate) async fn build_state(
         releases,
         agent_tasks,
         agent_runs,
+        model_ledger,
+        model_gateway: match (std::env::var("APP_MODEL_GATEWAY_URL"), std::env::var("APP_GATEWAY_SERVICE_TOKEN")) {
+            (Ok(base_url), Ok(service_token)) if !base_url.trim().is_empty() && !service_token.is_empty() => Some(crate::state::ModelGatewayEndpoint { base_url, service_token }),
+            _ => None,
+        },
         conversations,
         model_catalog,
         agent_run_feedback,
@@ -379,6 +385,7 @@ pub(crate) async fn build_state(
         kata_runtime_class: None,
         validation_image_allowlist: Vec::new(),
         mcp_allowed_hosts: vec!["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()],
+        mcp_session_keep_alive: std::time::Duration::from_secs(3900),
         region_role: state::RegionRole::Primary,
         primary_base_url: None,
         blob_store,

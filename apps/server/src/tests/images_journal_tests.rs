@@ -411,6 +411,28 @@ use super::*;
         sqlx::query("UPDATE agent_run SET status = 'completed', finished_at = now() WHERE id = $1").bind(run_id).execute(&pool).await.unwrap();
         let (status, _) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 5), serde_json::json!({"kind": "note", "body": {}})).await;
         assert_eq!(status, StatusCode::CONFLICT);
+
+        // 7. The tail of a run that ended under its worker: the worker announces the last `seq` it issued, and entries up to it are taken
+        // after the end -- nothing above, nothing from anyone else, and the announcement is made once.
+        let (status, body) = put_json_as(&app_of(&fixture), Some(&stranger), &state_uri, serde_json::json!({"cursor": 7})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = put_json_as(&app_of(&fixture), Some(&grant), &state_uri, serde_json::json!({"cursor": 0})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) = put_json_as(&app_of(&fixture), Some(&grant), &state_uri, serde_json::json!({"cursor": 7})).await;
+        assert_eq!((status, body["journal_cursor"].as_i64()), (StatusCode::OK, Some(7)), "{body}");
+        let (status, body) = put_json_as(&app_of(&fixture), Some(&grant), &state_uri, serde_json::json!({"cursor": 9000})).await;
+        assert_eq!((status, body["journal_cursor"].as_i64()), (StatusCode::OK, Some(7)), "the first announcement stands: {body}");
+        let (status, body) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 5), serde_json::json!({"kind": "note", "body": {"tail": 5}})).await;
+        assert_eq!((status, &body["recorded"]), (StatusCode::OK, &serde_json::json!(true)), "an entry up to the cursor is taken after the end: {body}");
+        let (status, body) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 7), serde_json::json!({"kind": "note", "body": {"tail": 7}})).await;
+        assert_eq!((status, &body["recorded"]), (StatusCode::OK, &serde_json::json!(true)), "the cursor itself is taken: {body}");
+        let (status, body) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 8), serde_json::json!({"kind": "note", "body": {"tail": 8}})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "an entry above the cursor is refused: {body}");
+        assert!(row(run_id, 8).await.is_none());
+        let (status, body) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 5), serde_json::json!({"kind": "note", "body": {"tail": "other"}})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "an entry that is there stays as it was: {body}");
+        let (status, body) = put_json_as(&app_of(&fixture), Some(&grant), &uri(run_id, 5), serde_json::json!({"kind": "note", "body": {"tail": 5}})).await;
+        assert_eq!((status, &body["recorded"]), (StatusCode::OK, &serde_json::json!(false)), "the same entry again records nothing: {body}");
     }
 
     /// agent-images-and-run-journal 2.4 (REQ-ARJ-005): the journal is read page by page, by REST and by the MCP tool, with the rights to read the
@@ -623,6 +645,72 @@ use super::*;
         let other = mcp_call_tool(&fixture.app, &sid, Some(&format!("Bearer {grant_c}")), "get_agent_run_journal", serde_json::json!({"repo_id": repo, "run_id": run_a})).await;
         assert!(other["error"].is_object() || other["result"]["isError"] == serde_json::json!(true), "a grant bound to run C reads no journal of run A: {other}");
         assert!(!other.to_string().contains("SECRET-PROMPT-OF-RUN-A"));
+    }
+
+    #[tokio::test]
+    async fn managed_start_diagnostics_project_identically_to_task_and_run_reads() {
+        let fixture = proposal_fixture(false).await;
+        let pool = fixture.pool.clone();
+        let repo = fixture.repo_id.as_uuid();
+        let agent = fixture.agent_bearer.clone();
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = fixture.app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let change_id = output(&call(agent.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await)["repository_change_id"].as_str().unwrap().to_owned();
+        let task_id: Uuid = output(&call(agent.clone(), "create_task", serde_json::json!({"repo_id": repo, "title": "diagnostic projection", "repository_change_id": change_id})).await)["id"].as_str().unwrap().parse().unwrap();
+        output(&call(agent.clone(), "claim_task", serde_json::json!({"repo_id": repo, "task_id": task_id})).await);
+        let make_run = |harness: &'static str| {
+            let agent = agent.clone();
+            let change_id = change_id.clone();
+            let call = &call;
+            async move {
+                output(&call(agent, "create_agent_run", serde_json::json!({"repo_id": repo, "harness": harness, "agent_task_id": task_id, "repository_change_id": change_id})).await)["id"].as_str().unwrap().parse::<Uuid>().unwrap()
+            }
+        };
+        let managed_run = make_run("managed").await;
+        let manual_run = make_run("codex").await;
+        sqlx::query("SELECT agent_task_event_add($1, 'diagnostic', NULL, 'controller', $2)")
+            .bind(task_id)
+            .bind(serde_json::json!({"code":"no_eligible_profile","stage":"profile_selection","retryable":true,"next_action":"retry_after_profile_change"}))
+            .execute(&pool).await.unwrap();
+        sqlx::query("SELECT agent_task_event_add($1, 'diagnostic', $2, 'controller', $3)")
+            .bind(task_id).bind(managed_run)
+            .bind(serde_json::json!({"code":"provider_limit","stage":"provider_limit","retryable":true,"next_action":"wait_until_retry","last_progress_at":null,"retry_at":"2026-10-15T07:00:00Z","operation_key":"internal-operation-secret","raw_error":"MUST-NOT-LEAK"}))
+            .execute(&pool).await.unwrap();
+
+        let owner_token = auth::pat::create(&pool, &fixture.subject, "diagnostic projection reader", None).await.unwrap().token;
+        let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{owner_token}")));
+        let (status, rest_task) = get_json_as(&fixture.app, Some(&basic), &format!("/repos/{repo}/tasks/{task_id}/history")).await;
+        assert_eq!(status, StatusCode::OK, "{rest_task}");
+        let session = mcp_initialize(&fixture.app).await;
+        let mcp_task = output(&mcp_call_tool(&fixture.app, &session, Some(&format!("Bearer {owner_token}")), "get_task_history", serde_json::json!({"repo_id":repo,"task_id":task_id})).await);
+        assert_eq!(rest_task["diagnostics"], mcp_task["diagnostics"]);
+        assert_eq!(rest_task["diagnostics"]["status"], "present");
+        assert_eq!(rest_task["diagnostics"]["events"][0]["code"], "no_eligible_profile");
+        assert_eq!(rest_task["diagnostics"]["events"][1]["code"], "provider_limit");
+        let pre_run_event = rest_task["events"].as_array().unwrap().iter()
+            .find(|event| event["kind"] == "diagnostic" && event["run_id"].is_null()).unwrap();
+        assert_eq!(pre_run_event["diagnostic"]["code"], "no_eligible_profile");
+        assert!(!rest_task.to_string().contains("MUST-NOT-LEAK"));
+        assert!(!mcp_task.to_string().contains("internal-operation-secret"));
+
+        let (status, rest_run) = get_json_as(&fixture.app, Some(&basic), &format!("/repos/{repo}/agent-runs/{managed_run}")).await;
+        assert_eq!(status, StatusCode::OK, "{rest_run}");
+        let mcp_run = output(&mcp_call_tool(&fixture.app, &session, Some(&format!("Bearer {owner_token}")), "get_agent_run", serde_json::json!({"repo_id":repo,"run_id":managed_run})).await);
+        assert_eq!(rest_run["diagnostics"], mcp_run["diagnostics"]);
+        assert_eq!(rest_run["diagnostics"]["events"][0]["next_action"], "wait_until_retry");
+        assert!(!rest_run.to_string().contains("MUST-NOT-LEAK"));
+
+        let (status, manual) = get_json_as(&fixture.app, Some(&basic), &format!("/repos/{repo}/agent-runs/{manual_run}")).await;
+        assert_eq!(status, StatusCode::OK, "{manual}");
+        assert_eq!(manual["diagnostics"]["status"], "manual");
+        assert!(manual["diagnostics"]["events"].as_array().unwrap().is_empty());
+        let mcp_manual = output(&mcp_call_tool(&fixture.app, &session, Some(&format!("Bearer {owner_token}")), "get_agent_run", serde_json::json!({"repo_id":repo,"run_id":manual_run})).await);
+        assert_eq!(manual["diagnostics"], mcp_manual["diagnostics"]);
     }
 
     /// agent-images-and-run-journal 2.5 (REQ-ARJ-004): an entry older than its organization's term is removed with its BODY in the object

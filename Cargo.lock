@@ -9,6 +9,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "bytes",
  "common",
  "futures-core",
  "futures-util",
@@ -84,6 +85,7 @@ dependencies = [
  "k8s-openapi 0.24.0",
  "kube 0.99.0",
  "metadata",
+ "model-core",
  "rdkafka",
  "reqwest 0.13.4",
  "rustls",
@@ -124,6 +126,7 @@ dependencies = [
  "k8s-openapi 0.28.0",
  "kube 4.2.0",
  "metadata",
+ "model-core",
  "reqwest 0.13.4",
  "rmcp",
  "schemars 1.2.2",
@@ -5100,6 +5103,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "model-core"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "common",
+ "metadata",
+ "serde_json",
+ "sqlx",
+ "test-support",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "model-gateway"
+version = "0.0.0"
+dependencies = [
+ "adapter-contracts",
+ "anyhow",
+ "auth",
+ "axum",
+ "chrono",
+ "common",
+ "futures-util",
+ "metadata",
+ "model-core",
+ "reqwest 0.13.4",
+ "secrets",
+ "serde_json",
+ "sha2 0.11.0",
+ "sqlx",
+ "test-support",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "module-lattice"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7745,6 +7790,8 @@ dependencies = [
  "k8s-openapi 0.28.0",
  "kube 4.2.0",
  "metadata",
+ "model-core",
+ "model-gateway",
  "openapiv3",
  "opentelemetry",
  "opentelemetry-appender-tracing",
@@ -10415,6 +10462,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sqlx",
+ "syn 2.0.119",
  "tempfile",
  "tokio",
 ]

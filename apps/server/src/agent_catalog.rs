@@ -301,6 +301,20 @@ mod tests {
         assert_eq!(DispatchCatalog::from_json(&document).unwrap().deployments[0].request_timeout_seconds, Some(900));
     }
 
+    /// `model-gateway` REQ-MGW-006: the name of the response limit is the gateway's own setting. A deployment that carries it still reaches the
+    /// controller as a document the controller parses, and the setting is not in it (the controller's catalog denies unknown fields).
+    #[test]
+    fn a_deployments_output_cap_parameter_does_not_reach_the_controller_feed() {
+        let entities = vec![
+            entity(CatalogKind::Provider, "ollama", 1, json!({"display_name": "o", "kind": "openai-compatible", "base_url": "http://x/v1", "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})),
+            entity(CatalogKind::Deployment, "qwen", 3, json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "capabilities": [], "max_concurrency": 1, "enabled": true, "output_cap_parameter": "max_completion_tokens"})),
+        ];
+        let catalog = build_test_catalog(&entities, &HashSet::new());
+        let document = serde_json::to_vec(&catalog).unwrap();
+        assert!(!String::from_utf8(document.clone()).unwrap().contains("output_cap_parameter"));
+        assert_eq!(DispatchCatalog::from_json(&document).unwrap().deployments.len(), 1);
+    }
+
     /// `skill-sets` REQ-SKS-003: the controller is given a plain skills profile. The
     /// reference is resolved here, so what the controller parses (and it denies
     /// unknown fields) never sees a `set`.
@@ -450,6 +464,66 @@ mod tests {
         let catalog = build_test_catalog(&entities, &HashSet::new());
         assert_eq!(catalog.deployments[0].skills.as_ref().unwrap().notes.as_deref(), Some("Own words."));
         assert!(catalog.deployments[0].ready);
+    }
+
+    /// REQ-HTE-001 (task 1.2): the masking window on the deployment card is what the controller's catalog holds.
+    #[test]
+    fn the_masking_window_of_a_deployment_reaches_the_controller_catalog() {
+        let mut entities = with_a_set("Set words.", 1);
+        assert_eq!(build_test_catalog(&entities, &HashSet::new()).deployments[0].masking, None, "no field: the default window");
+        for e in entities.iter_mut().filter(|e| e.kind == CatalogKind::Deployment) {
+            e.body["masking"] = json!({"window_rounds": 2, "min_chars": 700});
+        }
+        let catalog = build_test_catalog(&entities, &HashSet::new());
+        assert_eq!(catalog.deployments[0].masking, Some(agent_controller_core::MaskingProfile { window_rounds: 2, min_chars: 700 }));
+    }
+
+    /// REQ-MAR-001: a profile of a deployment (`skills`, `history`, `masking`) that this version cannot parse -- a field it does not know,
+    /// the controller and the server being of different versions -- makes the deployment not ready with the reason `configuration` and the
+    /// name of the field. It is not dropped quietly, leaving a deployment that is ready and runs a Job without its profile. The feed is
+    /// the real `build_catalog`; the unknown field is the one the `deny_unknown_fields` of the profile types exist to catch.
+    #[test]
+    fn a_deployment_profile_the_catalog_cannot_parse_is_not_ready_and_names_the_field() {
+        let profiles = [
+            ("skills", json!({"max_chars": 4000, "form": "json-call", "future_field": 1})),
+            ("history", json!({"max_chars": 100, "future_field": 1})),
+            ("masking", json!({"window_rounds": 2, "min_chars": 700, "future_field": 1})),
+            ("input_budget", json!({"high_chars": 200_000, "low_chars": 150_000, "future_field": 1})),
+        ];
+        for (name, bad) in profiles {
+            let mut entities = with_a_set("Set words.", 1);
+            for e in entities.iter_mut().filter(|e| e.kind == CatalogKind::Deployment) {
+                e.body["skills"] = json!({"max_chars": 4000, "form": "json-call", "notes": "Own words."});
+            }
+            let ready = build_test_catalog(&entities, &HashSet::new());
+            assert!(ready.deployments[0].ready, "{name}: the deployment is ready before the profile is spoiled");
+            assert_eq!(serde_json::to_value(&ready.deployments[0]).unwrap()["unready_reason"], Value::Null);
+
+            for e in entities.iter_mut().filter(|e| e.kind == CatalogKind::Deployment) {
+                e.body[name] = bad.clone();
+            }
+            let catalog = build_test_catalog(&entities, &HashSet::new());
+            let served = serde_json::to_value(&catalog.deployments[0]).unwrap();
+            assert_eq!(served["ready"], json!(false), "{name}: a profile the catalog cannot parse must not be dispatched, not run without the profile: {served}");
+            assert_eq!(served["unready_reason"], json!(format!("configuration:{name}.future_field")), "{served}");
+            assert!(DispatchCatalog::from_json(&serde_json::to_vec(&catalog).unwrap()).is_ok(), "{name}: the controller accepts the feed that says so");
+        }
+    }
+
+    /// REQ-MAR-006 (task 6.8): the input marks on the deployment card are what the controller's catalog holds; without them the field is
+    /// absent from the feed, so a controller older than the field still reads it.
+    #[test]
+    fn the_input_budget_of_a_deployment_reaches_the_controller_catalog() {
+        let mut entities = with_a_set("Set words.", 1);
+        let before = build_test_catalog(&entities, &HashSet::new());
+        assert_eq!(before.deployments[0].input_budget, None, "no field: the default marks");
+        assert!(!serde_json::to_string(&before).unwrap().contains("input_budget"), "no marks add no key to the feed");
+        for e in entities.iter_mut().filter(|e| e.kind == CatalogKind::Deployment) {
+            e.body["input_budget"] = json!({"high_chars": 200_000, "low_chars": 150_000});
+        }
+        let catalog = build_test_catalog(&entities, &HashSet::new());
+        assert_eq!(catalog.deployments[0].input_budget, Some(agent_controller_core::InputBudgetProfile { high_chars: 200_000, low_chars: 150_000 }));
+        assert!(DispatchCatalog::from_json(&serde_json::to_vec(&catalog).unwrap()).is_ok());
     }
 
     #[test]

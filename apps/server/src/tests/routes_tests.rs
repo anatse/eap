@@ -94,6 +94,7 @@ use super::*;
         RouteSpec { method: "POST", path: "/orgs/{id}/model-catalog", body: Some(r#"{"kind":"provider","slug":"x","body":{}}"#) },
         RouteSpec { method: "GET", path: "/model-catalog/{id}", body: None },
         RouteSpec { method: "GET", path: "/model-catalog/{id}/budget", body: None },
+        RouteSpec { method: "GET", path: "/model-catalog/{id}/gateway-key", body: None },
         RouteSpec { method: "PUT", path: "/model-catalog/{id}", body: Some(r#"{"expected_version":1,"body":{}}"#) },
         RouteSpec { method: "GET", path: "/model-catalog/{id}/history", body: None },
         RouteSpec { method: "DELETE", path: "/model-catalog/{id}", body: None },

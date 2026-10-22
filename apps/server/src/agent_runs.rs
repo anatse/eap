@@ -43,6 +43,7 @@ pub struct AgentRunResponse {
     pub profile_version: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_catalog_entity_id: Option<Uuid>,
+    pub gateway_mode: String,
     pub status: &'static str,
     pub context_pack_id: Option<Uuid>,
     /// Hash of the immutable Context Pack manifest attached to this run.
@@ -70,6 +71,9 @@ pub struct AgentRunResponse {
     pub risk_class: Option<String>,
     /// Returned only from create; credentials are never repeated by reads.
     pub grant_token: Option<String>,
+    /// Sanitized managed-start diagnostics, populated on single-run reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<agentgw::task_history::DiagnosticProjection>,
     /// `agent-work-continuity` task 2.7 (REQ-AWC-009): the concrete
     /// external operation this run is parked on, when `status` is
     /// `waiting_external` -- a real, linked object, not a bare "blocked"
@@ -156,6 +160,7 @@ impl From<AgentRun> for AgentRunResponse {
             profile_id: run.profile_id,
             profile_version: run.profile_version,
             deployment_catalog_entity_id: run.deployment_catalog_entity_id,
+            gateway_mode: run.gateway_mode,
             status: run.status.as_str(),
             context_pack_id: run.context_pack_id,
             context_pack_manifest_hash: None,
@@ -176,6 +181,7 @@ impl From<AgentRun> for AgentRunResponse {
             policy_decision_id: None,
             risk_class: None,
             grant_token: None,
+            diagnostics: None,
             waiting_external_operation: None,
         }
     }
@@ -951,10 +957,21 @@ pub async fn get_agent_run(
         return response;
     }
     match get_owned(&state, repo_id, run_id).await {
-        Ok(run) => match agent_run_response(&state, run).await {
-            Ok(response) => Json(response).into_response(),
+        Ok(run) => {
+            let diagnostics = match agentgw::task_history::read_run_diagnostics(
+                state.agent_tasks.as_ref(), run.agent_task_id, run.id, run.harness == "managed",
+            ).await {
+                Ok(diagnostics) => diagnostics,
+                Err(error) => return error_response(error),
+            };
+            match agent_run_response(&state, run).await {
+            Ok(mut response) => {
+                response.diagnostics = Some(diagnostics);
+                Json(response).into_response()
+            }
             Err(error) => error_response(error),
-        },
+            }
+        }
         Err(error) => error_response(error),
     }
 }
@@ -1167,6 +1184,7 @@ pub struct RecordDeploymentUsageRequest {
     #[serde(default)] pub deployment_catalog_entity_id: Option<Uuid>,
     #[serde(default)] pub input_tokens: Option<i64>,
     #[serde(default)] pub output_tokens: Option<i64>,
+    #[serde(default)] pub provider_usage: Option<serde_json::Value>,
     pub request_outcome: String,
 }
 
@@ -1176,16 +1194,6 @@ pub struct AdmitDeploymentModelRequest {
     pub origin: String,
     pub estimated_input_tokens: i64,
     #[serde(default)] pub deployment_catalog_entity_id: Option<Uuid>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct DeploymentModelAdmissionResponse {
-    pub request_id: Uuid,
-    pub request_key: String,
-    pub send_to_model: bool,
-    pub request_state: String,
-    pub reserved_tokens: i64,
-    pub max_output_tokens: Option<i64>,
 }
 
 pub async fn admit_deployment_model_request(
@@ -1227,72 +1235,24 @@ pub async fn admit_deployment_model_request(
         }
         Err(error) => return error_response(error),
     };
-    let token_limit = deployment
-        .body
-        .get("token_limit")
-        .and_then(serde_json::Value::as_i64);
-    let window_seconds = deployment
-        .body
-        .get("token_window_seconds")
-        .and_then(serde_json::Value::as_i64);
-    let max_output_tokens = deployment
-        .body
-        .get("max_output_tokens")
-        .and_then(serde_json::Value::as_i64);
-    let admission = metadata::NewDeploymentTokenUsageAdmission {
-        deployment_catalog_entity_id: deployment_id,
-        repo_id,
-        agent_run_id: run_id,
-        subject: claims.subject,
-        request_key: request.request_key,
-        origin: request.origin,
-        estimated_input_tokens: request.estimated_input_tokens,
-        max_output_tokens,
+    let outcome = match model_core::admit(
+        state.model_ledger.as_ref(),
+        &model_core::DeploymentSettings::from_body(&deployment.body),
+        model_core::AdmissionRequest {
+            deployment_id,
+            repo_id,
+            run_id,
+            subject: claims.subject,
+            request_key: request.request_key,
+            origin: request.origin,
+            estimated_input_tokens: request.estimated_input_tokens,
+        },
+    ).await {
+        Ok(outcome) => outcome,
+        Err(error) => return error_response(error),
     };
-    // A request whose reservation exceeds the whole limit can never be admitted: refuse it now, without a retry time.
-    let needed_tokens = request.estimated_input_tokens.max(0).saturating_add(max_output_tokens.unwrap_or_default().max(0)) as u128;
-    if token_limit.is_some_and(|limit| needed_tokens > limit.max(0) as u128) {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "code":"token_request_exceeds_budget",
-                "message":format!("model request reservation ({needed_tokens} tokens: estimated input {} plus response limit {}) is larger than the whole deployment token limit ({}); an empty window does not help, so no retry time is given", request.estimated_input_tokens.max(0), max_output_tokens.unwrap_or_default().max(0), token_limit.unwrap_or_default()),
-                "retry_at":null,
-                "needed_tokens":needed_tokens,
-                "token_limit":token_limit,
-                "estimated_input_tokens":request.estimated_input_tokens.max(0),
-                "max_output_tokens":max_output_tokens,
-            })),
-        ).into_response();
-    }
-    match state.agent_runs.admit_deployment_usage_request(admission, token_limit, window_seconds).await {
-        Ok(Some((event, created))) => (
-            if created { StatusCode::CREATED } else { StatusCode::OK },
-            Json(DeploymentModelAdmissionResponse {
-                request_id: event.id,
-                request_key: event.request_key,
-                send_to_model: created,
-                request_state: event.request_state,
-                reserved_tokens: event.reserved_tokens,
-                max_output_tokens,
-            }),
-        ).into_response(),
-        Ok(None) => {
-            // The refusal says when the budget may admit again, so the worker waits for that instead of guessing.
-            let retry_at = match (token_limit, window_seconds, max_output_tokens) {
-                (Some(limit), Some(window), Some(output)) => match crate::model_catalog::admission_retry_at(&state, deployment_id, limit, window, output, needed_tokens).await {
-                    Ok(at) => at,
-                    Err(error) => return error_response(error),
-                },
-                _ => None,
-            };
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({"code":"token_budget","message":"deployment token budget cannot admit this model request","retry_at":retry_at})),
-            ).into_response()
-        }
-        Err(error) => error_response(error),
-    }
+    // The status, the code and the body of every outcome are the core's: the Model Gateway answers from the same place.
+    (StatusCode::from_u16(outcome.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(outcome.body())).into_response()
 }
 
 #[derive(Debug, Serialize)]
@@ -1305,6 +1265,7 @@ pub struct DeploymentUsageEventResponse {
     pub origin: String,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    pub provider_usage: Option<serde_json::Value>,
     pub is_unknown: bool,
     pub request_outcome: String,
     pub server_recorded_at: chrono::DateTime<chrono::Utc>,
@@ -1333,13 +1294,14 @@ pub async fn record_deployment_usage(
     {
         return error_response(Error::Forbidden("usage receipt requires the active run's grant".into()));
     }
-    let input = metadata::NewDeploymentTokenUsageEvent {
+    let input = model_core::NewDeploymentTokenUsageEvent {
         deployment_catalog_entity_id: deployment_id, repo_id, agent_run_id: run_id,
         subject: claims.subject, request_key: request.request_key, origin: request.origin,
         input_tokens: request.input_tokens, output_tokens: request.output_tokens,
+        provider_usage: request.provider_usage,
         request_outcome: request.request_outcome,
     };
-    match state.agent_runs.record_deployment_usage(input).await {
+    match state.model_ledger.record_deployment_usage(input).await {
         Ok((event, created)) => (
             if created { StatusCode::CREATED } else { StatusCode::OK },
             Json(DeploymentUsageEventResponse {
@@ -1347,6 +1309,7 @@ pub async fn record_deployment_usage(
                 repo_id: event.repo_id.as_uuid(), agent_run_id: event.agent_run_id,
                 request_key: event.request_key, origin: event.origin, input_tokens: event.input_tokens,
                 output_tokens: event.output_tokens, is_unknown: event.is_unknown,
+                provider_usage: event.provider_usage,
                 request_outcome: event.request_outcome, server_recorded_at: event.server_recorded_at, created,
             }),
         ).into_response(),
@@ -1392,7 +1355,7 @@ pub async fn transition_agent_run(
     {
         Ok(run) => {
             if run.status.is_terminal()
-                && let Err(error) = state.agent_runs.mark_unreported_model_requests_unknown(run.id).await
+                && let Err(error) = state.model_ledger.mark_unreported_model_requests_unknown(run.id).await
             {
                 tracing::warn!(%error, run_id = %run.id, "terminal run retained unresolved model request reservations conservatively");
             }

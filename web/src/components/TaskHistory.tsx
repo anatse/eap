@@ -42,6 +42,21 @@ function RunEventJournal({ repoId, event }: { repoId: string; event: TaskHistory
   );
 }
 
+function DiagnosticDetails({ event }: { event: NonNullable<TaskHistoryEvent["diagnostic"]> }) {
+  const { t } = useTranslation();
+  return (
+    <dl className="mt-1 grid gap-x-3 gap-y-0.5 sm:grid-cols-[auto_1fr]" data-testid={`history-diagnostic-${event.seq}`}>
+      <dt className="text-muted-foreground">{t("task_history.diagnostic_code")}</dt><dd>{event.code}</dd>
+      <dt className="text-muted-foreground">{t("task_history.diagnostic_stage")}</dt><dd>{event.stage}</dd>
+      <dt className="text-muted-foreground">{t("task_history.diagnostic_progress")}</dt>
+      <dd>{event.last_progress_at ? new Date(event.last_progress_at).toLocaleString() : t("task_history.diagnostic_unknown")}</dd>
+      <dt className="text-muted-foreground">{t("task_history.diagnostic_next_action")}</dt><dd>{event.next_action}</dd>
+      {event.retry_at && <><dt className="text-muted-foreground">{t("task_history.diagnostic_retry_at")}</dt><dd>{new Date(event.retry_at).toLocaleString()}</dd></>}
+      <dt className="text-muted-foreground">{t("task_history.diagnostic_retryable")}</dt><dd>{t(event.retryable ? "task_history.yes" : "task_history.no")}</dd>
+    </dl>
+  );
+}
+
 export function TaskHistoryPanel({ repoId, taskId }: { repoId: string; taskId: string }) {
   const { t } = useTranslation();
   const [events, setEvents] = useState<TaskHistoryEvent[]>([]);
@@ -83,6 +98,7 @@ export function TaskHistoryPanel({ repoId, taskId }: { repoId: string; taskId: s
               {event.actor && <span className="text-muted-foreground">{event.actor}</span>}
             </div>
             {detail(event, t) && <p className="mt-0.5 break-words">{detail(event, t)}</p>}
+            {event.diagnostic && <DiagnosticDetails event={event.diagnostic} />}
             <RunEventJournal repoId={repoId} event={event} />
           </li>
         ))}

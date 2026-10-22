@@ -6,6 +6,7 @@ mod code;
 mod conversation;
 mod explore;
 mod knowledge;
+mod merge_parent;
 mod merge_request;
 mod platform;
 mod proposal;

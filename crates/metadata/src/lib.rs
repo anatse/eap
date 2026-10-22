@@ -49,6 +49,7 @@ pub mod mcp_audit;
 pub mod merge_gate;
 pub mod merge_request;
 pub mod mirror;
+pub mod outbox;
 pub mod mr_requested_reviewer;
 pub mod mr_review;
 pub mod organization;
@@ -71,8 +72,6 @@ use uuid::Uuid;
 pub use agent_task::{cancel_pending_retries, validate_start_not_before, MAX_START_DELAY_DAYS, AgentTask, AgentTaskBlockedReason, AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, PostgresAgentTaskRepository};
 pub use agent_run::{AgentRun, AgentRunFailure, AgentRunRepository, AgentRunStatus, AgentRunUsageReport, NewAgentRun, PostgresAgentRunRepository};
 pub use agent_run::JournalEntryRow;
-pub use agent_run::{DeploymentTokenBudgetSnapshot, DeploymentTokenUsageEvent, NewDeploymentTokenUsageAdmission, NewDeploymentTokenUsageEvent};
-pub use agent_run::{DeploymentDiagnosticUsageEvent, NewDeploymentDiagnosticUsageReservation};
 pub use agent_run::{validate_failure, FAILURE_CLASSES, MAX_FAILURE_DATA_BYTES};
 pub use agent_run_feedback::{AgentRunFeedbackEvent, AgentRunFeedbackRepository, NewAgentRunFeedbackEvent, PostgresAgentRunFeedbackRepository};
 pub use agent_run_action_budget::{AgentRunActionBudgetOverrides, AgentRunActionBudgetRepository, PostgresAgentRunActionBudgetRepository};
@@ -96,6 +95,7 @@ pub use commit_comment::{
     CommentAttribution, CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, DiffAnchor, DiffSide, PostgresCommitCommentRepository, ReplyTo, ReviewTaskHistory, ReviewTaskState, is_unresolved_blocking_review_task, validate_review_task_transition,
 };
 pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
+pub use model_catalog::rehash_standing_checks;
 pub use model_catalog::{CatalogEntity, CatalogKind, ModelCatalogRepository, PostgresModelCatalogRepository};
 pub use conversation::{ConversationEvent, ConversationMode, ConversationRepository, ConversationSession, ConversationVersionApproval, ConversationVisibility, ExploreRequest, ExploreTurn, NewConversationEvent, QUESTION_STUCK_AFTER_SECS, QuestionRow, QuestionStatus, question_status, NewConversationSession, PostgresConversationRepository, refuse_reserved_shapes_on_plain_append};
 pub use external_issue::{ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository, PostgresExternalIssueRepository};

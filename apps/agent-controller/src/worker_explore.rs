@@ -298,14 +298,58 @@ fn extract_explore_sources(tool: &str, arguments: &Value, result: &Value) -> Vec
 /// better than ten records with ids, scores and paragraphs.
 const EXPLORE_HIT_SNIPPET_CHARS: usize = 240;
 
+/// Keep file reads structurally bounded before JSON serialization. Preserve immutable source and range metadata.
+/// `page_chars` is the deployment's `skills.file_page_chars` (`harness-token-economy`, D2), by default `DEFAULT_FILE_PAGE_CHARS`.
+fn render_file_result(file: &Value, page_chars: usize) -> String {
+    let original = file["content"].as_str().unwrap_or_default();
+    let start_line = file["start_line"].as_u64().unwrap_or(1);
+    let total_lines = file["total_lines"].as_u64().unwrap_or(0);
+    let mut selected = String::new();
+    let mut included_lines = 0u64;
+    let mut clipped_for_size = false;
+    for line in original.split_inclusive('\n') {
+        if selected.chars().count().saturating_add(line.chars().count()) > page_chars {
+            clipped_for_size = true;
+            break;
+        }
+        selected.push_str(line);
+        included_lines += 1;
+    }
+    let end_line = if included_lines == 0 { start_line.saturating_sub(1) } else { start_line + included_lines - 1 };
+    let originally_truncated = file["truncated"].as_bool().unwrap_or(false);
+    let truncated = originally_truncated || clipped_for_size;
+    let next_cursor = if clipped_for_size {
+        (end_line + 1).to_string()
+    } else {
+        file["next_cursor"].as_str().unwrap_or_default().to_owned()
+    };
+    let mut output = json!({
+        "path": file["path"],
+        "source_sha": file["source_sha"],
+        "is_binary": file["is_binary"],
+        "content": selected,
+        "start_line": start_line,
+        "end_line": if clipped_for_size { end_line } else { file["end_line"].as_u64().unwrap_or(end_line) },
+        "total_lines": total_lines,
+        "truncated": truncated,
+    });
+    if !next_cursor.is_empty() {
+        output["next_cursor"] = json!(next_cursor);
+    }
+    output.to_string()
+}
+
 /// What the model reads back for one tool call. A search result (`hits` or
 /// `occurrences`) becomes one labelled line per hit -- the same reference the
 /// worker will list as a source, then the first bit of the hit's own text --
 /// without ids, scores and revisions. Anything that is not a search result is
 /// passed through unchanged. Only what the tool returned is shown; nothing is
 /// added to it, and the worker's source list is built from the raw result.
-pub(super) fn render_explore_result(tool: &str, arguments: &Value, result: &Value) -> String {
+pub(super) fn render_explore_result(tool: &str, arguments: &Value, result: &Value, file_page_chars: usize) -> String {
     let structured = structured_result(result);
+    if structured.get("path").and_then(Value::as_str).is_some() && structured.get("content").and_then(Value::as_str).is_some() {
+        return render_file_result(structured, file_page_chars);
+    }
     if let Some(requirement) = structured.get("requirement").filter(|value| value.is_object()) {
         return render_requirement(requirement);
     }
@@ -577,21 +621,50 @@ impl Worker {
                 continuation: false,
             });
         }
-        for round in completed_round.saturating_add(1)..=EXPLORE_MAX_ROUNDS {
+        let round_limit = self.config.max_model_rounds.min(EXPLORE_MAX_ROUNDS);
+        for round in completed_round.saturating_add(1)..=round_limit {
+            if tool_calls >= self.config.max_tool_calls {
+                let text = "No answer: the explorer reached the pinned profile tool-call limit.";
+                self.publish_explore(text, false, &sources, &trace, Some("The profile tool-call limit was reached."))
+                    .await;
+                self.report_terminal("failed", text, "tool_call_limit").await.ok();
+                self.emit(HarnessEvent::Finished { outcome: "tool_call_limit".into() });
+                bail!("explore reached the pinned profile tool-call limit ({})", self.config.max_tool_calls);
+            }
             self.emit(HarnessEvent::ModelTurnStarted { round });
-            let turn = match self.managed_model_turn("explore", &messages, &tools, None).await {
+            // The last round is an answer, not another search (REQ-HTE-002): the model is asked once to answer from what it found, and a
+            // call it writes anyway is not made. A run limited to one round has nothing found yet, so it is not asked.
+            let final_round = round == round_limit && round > 1;
+            if final_round && !asked_to_conclude {
+                asked_to_conclude = true;
+                messages.push(json!({ "role": "user", "content": CONCLUDE_NOW }));
+            }
+            // The request parameters stay as they were: the provider's prefix cache is keyed on the tool list and on `tool_choice` as well as on
+            // the messages, and changing either loses the cache of the whole request (`evidence/cache-3-2.md`). What forbids a search in
+            // this round is the message above and the check below that a call written in it is not made.
+            let turn = match self.managed_model_turn("explore", &messages, &tools[..], None).await {
                 Ok(turn) => turn,
                 Err(error) => {
                     if let Some(unavailable) = error.downcast_ref::<DeploymentBudgetUnavailable>() {
                         let state = explore_checkpoint_state(&messages, round.saturating_sub(1), &sources, tool_calls, successful_tool_calls, argument_validation_failures, nudged, asked_to_conclude, repaired, corrected_tool_call, last_platform_refusal.as_deref(), asked_to_search_after_refusal, &made_calls, &trace);
                         let reason = unavailable.retry_at.as_ref().map(|retry_at| format!("deployment budget recheck at {retry_at}")).unwrap_or_else(|| "deployment budget wait".to_owned());
                         self.checkpoint_explore(&state, &reason).await?;
+                        // A checkpoint alone leaves the run running after its process exits. Publish the retryable failure only
+                        // after the checkpoint is durable, so the controller can release this attempt and schedule its continuation.
+                        if let Some(failure) = provider_unavailable(&error) {
+                            self.report_terminal_with("failed", &failure.text, "failed", Some((failure.class, failure.data)))
+                                .await.context("report the explore budget wait")?;
+                        }
                         return Err(error);
                     }
                     self.publish_explore("No answer: the model endpoint failed before an answer was produced.", false, &sources, &trace, None).await;
                     return Err(error);
                 }
             };
+            // A call written in the last round is not made; the run ends below as one that gave no answer.
+            if final_round && !turn.tool_calls.is_empty() {
+                break;
+            }
             let assistant_tool_calls = turn
                 .tool_calls
                 .iter()
@@ -742,6 +815,8 @@ impl Worker {
                 "tool_calls": assistant_tool_calls
             }));
             let mut repeated_a_call = false;
+            let mut repeated_tool = None;
+            let mut repeated_fingerprint = None;
             for mut call in turn.tool_calls {
                 tool_calls += 1;
                 let tool_started = std::time::Instant::now();
@@ -780,6 +855,7 @@ impl Worker {
                             let key = (call.name.clone(), cleaned.to_string());
                             if let Some(earlier) = made_calls.get(&key) {
                                 repeated_a_call = true;
+                                repeated_tool = Some(call.name.clone());
                                 Err(match earlier {
                                     None => anyhow!("you already made this exact call and its result is above in this conversation; do not make it again, answer from that result"),
                                     Some(error) => anyhow!("you already made this exact call and it failed: {error}. Do not make it again: change the arguments, or answer"),
@@ -829,7 +905,7 @@ impl Worker {
                     }
                 }
                 let content = match &result {
-                    Ok(value) => render_explore_result(&call.name, &arguments, value),
+                    Ok(value) => render_explore_result(&call.name, &arguments, value, self.config.skills.as_ref().and_then(|profile| profile.file_page_chars).unwrap_or(agent_controller_core::DEFAULT_FILE_PAGE_CHARS)),
                     Err(error) => {
                         let mut body = json!({ "error": error.to_string() });
                         if call.name.ends_with("get_requirement")
@@ -839,6 +915,9 @@ impl Worker {
                         body.to_string()
                     }
                 };
+                if repeated_a_call && repeated_fingerprint.is_none() {
+                    repeated_fingerprint = Some(observation_fingerprint("explore", &call.name, &arguments, &json!({"result": content})));
+                }
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call.id,
@@ -847,6 +926,19 @@ impl Worker {
             }
             let state = explore_checkpoint_state(&messages, round, &sources, tool_calls, successful_tool_calls, argument_validation_failures, nudged, asked_to_conclude, repaired, corrected_tool_call, last_platform_refusal.as_deref(), asked_to_search_after_refusal, &made_calls, &trace);
             self.checkpoint_explore(&state, "after tool results").await?;
+            if repeated_a_call && asked_to_conclude {
+                let tool = repeated_tool.unwrap_or_else(|| "read-only observation".into());
+                let reason = format!("explore repeated the same pinned read-only call to {tool} after the answer reminder");
+                self.emit(HarnessEvent::NoProgress {
+                    stage: "explore".into(), tool,
+                    fingerprint: repeated_fingerprint.unwrap_or_else(|| "unavailable".into()),
+                    repeated_calls: 2,
+                });
+                self.publish_explore(&format!("No answer: {reason}."), false, &sources, &trace, Some(&reason)).await;
+                self.report_terminal("failed", &reason, "no_progress").await.ok();
+                self.emit(HarnessEvent::Finished { outcome: "no_progress".into() });
+                bail!("{reason}");
+            }
             // Asking again for what it already has is a model that will not conclude:
             // ask it once to answer, the same request an empty turn gets.
             if repeated_a_call && !asked_to_conclude {
@@ -860,7 +952,7 @@ impl Worker {
         // No answer within the bound: fail, do not invent one -- but say so to
         // the conversation, where a human is waiting for it.
         self.publish_explore(
-            &format!("No answer: the explorer did not finish within {EXPLORE_MAX_ROUNDS} rounds."),
+            &format!("No answer: the explorer did not finish within {round_limit} rounds."),
             false,
             &sources,
             &trace,
@@ -869,12 +961,12 @@ impl Worker {
         .await;
         self.report_terminal(
             "failed",
-            &format!("explore produced no answer within {EXPLORE_MAX_ROUNDS} rounds"),
+            &format!("explore produced no answer within {round_limit} rounds"),
             "explore_no_answer",
         )
         .await
         .ok();
-        bail!("explore produced no answer within {EXPLORE_MAX_ROUNDS} rounds")
+        bail!("explore produced no answer within {round_limit} rounds")
     }
 }
 
@@ -1019,7 +1111,7 @@ pub(super) mod tests {
                 "initialize" => json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
                 "tools/list" => json!({"tools": [
                     {"name": "find_code_references", "description": "Find real definitions/references of a symbol in an already-indexed repository (see index_repository).", "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "query": {"type": "string"}}, "required": ["repo_id", "query"]}},
-                    {"name": "get_file_content", "description": "read", "inputSchema": {"type": "object"}},
+                    {"name": "get_file_content", "description": "read", "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "path": {"type": "string"}}}},
                     {"name": "get_requirement", "description": "Read one projected OpenSpec requirement by stable or provisional id", "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "requirement_key": {"type": "string"}}, "required": ["repo_id", "requirement_key"]}},
                     {"name": "propose_file_change", "description": "WRITE", "inputSchema": {"type": "object"}},
                     {"name": "semantic_search_architecture", "description": "Find architecture model elements by meaning.", "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "query": {"type": "string"}}, "required": ["repo_id", "query"]}},
@@ -1032,6 +1124,11 @@ pub(super) mod tests {
                     seen.lock().unwrap().push((name.clone(), body["params"]["arguments"].clone()));
                     match name.as_str() {
                         "semantic_search_files" | "semantic_search_specifications" => json!({"structuredContent": {"hits": search_hits.clone()}}),
+                        // A file named `big-*` is a long read of an immutable source: the kind of result the masking replaces.
+                        "get_file_content" if body["params"]["arguments"]["path"].as_str().is_some_and(|path| path.starts_with("big-")) => json!({"structuredContent": {
+                            "path": body["params"]["arguments"]["path"], "source_sha": "a".repeat(40), "content": "a line of the file\n".repeat(150),
+                            "start_line": 1, "end_line": 150, "total_lines": 150, "truncated": false,
+                        }}),
                         "get_tool_skills" if skills_fail => json!({"isError": true, "content": [{"type": "text", "text": "skills are down"}]}),
                         "get_tool_skills" => {
                             let asked: Vec<String> = body["params"]["arguments"]["tools"].as_array().map(|t| t.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect()).unwrap_or_default();
@@ -1124,7 +1221,8 @@ pub(super) mod tests {
             model_url: format!("http://{model}"),
             model_id: "test-model".into(),
             model_api_key: "k".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "where are conversation events stored?".into(),
             check_command: Vec::new(),
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
@@ -1133,7 +1231,7 @@ pub(super) mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
         }
     }
 
@@ -1331,6 +1429,18 @@ pub(super) mod tests {
         assert_eq!(first_requests.lock().unwrap().len(), 1, "the denied second request never reaches the model endpoint");
         assert!(!calls.lock().unwrap().iter().any(|(name, _)| name == "publish_explore_result"), "a budget wait is not published as an answer");
 
+        {
+            let calls = calls.lock().unwrap();
+            let saved = calls.iter().rposition(|(name, _)| name == "create_checkpoint").unwrap();
+            let (reported, (_, terminal)) = calls.iter().enumerate().find(|(_, (name, args))| name == "transition_agent_run" && args["status"] == "failed")
+                .expect("a durable budget checkpoint must be followed by a retryable terminal report");
+            assert!(saved < reported, "the checkpoint must be durable before the run releases its grant");
+            assert_eq!(terminal["outcome"], "failed");
+            assert_eq!(terminal["failure"]["class"], "provider_unavailable");
+            assert_eq!(terminal["failure"]["data"]["limit_source"], "deployment_budget");
+            assert_eq!(terminal["failure"]["data"]["retry_at"], "2030-01-01T00:00:00Z");
+        }
+
         let checkpoint = calls.lock().unwrap().iter().rev().find(|(name, _)| name == "create_checkpoint").unwrap().1.clone();
         assert_eq!(checkpoint["manifest"]["next_step"], "deployment budget recheck at 2030-01-01T00:00:00Z");
         let state_bytes = base64::engine::general_purpose::STANDARD.decode(checkpoint["artifacts"][0]["content_base64"].as_str().unwrap()).unwrap();
@@ -1382,6 +1492,17 @@ pub(super) mod tests {
         assert_eq!(reports.iter().map(|args| (args.get("input_tokens").and_then(Value::as_i64), args.get("output_tokens").and_then(Value::as_i64))).collect::<Vec<_>>(), vec![(Some(7), Some(3)), (Some(11), Some(5))]);
         assert_eq!(test_lock(&requests).iter().map(|body| body.get("_usage_reports_before_request").and_then(Value::as_u64)).collect::<Vec<_>>(), vec![Some(0), Some(1)]);
         assert_eq!(test_lock(&requests).iter().map(|body| body.get("_admissions_before_request").and_then(Value::as_u64)).collect::<Vec<_>>(), vec![Some(1), Some(2)]);
+        let sent = &test_lock(&requests)[0];
+        let input_payload = json!({
+            "model": sent["model"],
+            "messages": sent["messages"],
+            "tools": sent["tools"],
+            "stream": sent["stream"],
+            "stream_options": sent["stream_options"]
+        });
+        let expected_estimate = serde_json::to_vec(&input_payload)?.len().saturating_add(3) / 4;
+        let admission = test_lock(&calls).iter().find(|(name, _)| name == "admit_model_request").unwrap().1.clone();
+        assert_eq!(admission["estimated_input_tokens"].as_u64(), Some(expected_estimate as u64), "estimate must cover actual prompt, offered tools, and request envelope");
         let end = terminal(&calls).context("terminal transition")?;
         assert_eq!((end.get("input_tokens").and_then(Value::as_i64), end.get("output_tokens").and_then(Value::as_i64)), (Some(18), Some(8)));
         Ok(())
@@ -1446,8 +1567,9 @@ pub(super) mod tests {
         let (result, events) = run_explore(explore_config(model, mcp)).await;
         assert!(result.is_err(), "no answer within the bound must be an error");
         assert!(events.iter().all(|e| e["event"] != "explore_answer"), "no answer may be fabricated");
-        assert_eq!(requests.lock().unwrap().len(), 12);
+        assert_eq!(requests.lock().unwrap().len(), 3, "the unchanged observation fingerprint should stop the loop before the round ceiling");
         assert_eq!(terminal(&calls).unwrap()["status"], "failed");
+        assert_eq!(terminal(&calls).unwrap()["outcome"], "no_progress");
     }
 
 
@@ -1585,6 +1707,139 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn pinned_round_limit_stops_before_an_extra_model_post() {
+        let (mcp, _) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let (model, requests) = mock_model(vec![Err(("mcp__semantic_search_files", json!({"query": "x"}))); EXPLORE_MAX_ROUNDS + 1]).await;
+        let mut config = explore_config(model, mcp);
+        config.max_model_rounds = 1;
+        let (result, _) = run_explore(config).await;
+        assert!(result.is_err());
+        assert_eq!(requests.lock().unwrap().len(), 1, "the profile cap must bound actual model POSTs");
+    }
+
+    /// `n` searches with different queries: a model that only searches and never repeats a call, so only the round bound ends it.
+    fn only_searches(n: usize) -> Vec<Result<&'static str, (&'static str, Value)>> {
+        (0..n).map(|i| Err(("mcp__semantic_search_files", json!({"query": format!("query-{i}")})))).collect()
+    }
+
+    /// REQ-HTE-002. The loop is the real `run_explore` against a scripted model that only searches: the request of the last
+    /// round offers no tools and asks, once, for the answer; every round before it is untouched.
+    #[tokio::test]
+    async fn the_last_round_of_an_explore_run_keeps_the_request_parameters_and_asks_for_the_answer() {
+        let (mcp, _) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let mut turns = only_searches(EXPLORE_MAX_ROUNDS - 1);
+        turns.push(Ok("It is in a.rs."));
+        let (model, requests) = mock_model(turns).await;
+        let (result, events) = run_explore(explore_config(model, mcp)).await;
+        result.unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), EXPLORE_MAX_ROUNDS);
+        let asks = |request: &Value| request["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("Write the final answer now"))).count();
+        for (index, request) in requests.iter().enumerate().take(EXPLORE_MAX_ROUNDS - 1) {
+            assert!(request["tools"].as_array().is_some_and(|tools| !tools.is_empty()), "round {} still has its tools", index + 1);
+            assert_eq!(asks(request), 0, "round {} is not asked to answer", index + 1);
+        }
+        let last = &requests[EXPLORE_MAX_ROUNDS - 1];
+        assert!(last["tools"].as_array().is_some_and(|tools| !tools.is_empty()), "the last round is sent with the tool list of the rounds before it: {last}");
+        assert_eq!((last["tools"].clone(), last.get("tool_choice").cloned()), (requests[0]["tools"].clone(), requests[0].get("tool_choice").cloned()), "and with their tool_choice (the provider's prefix cache is keyed on both): {last}");
+        assert_eq!(asks(last), 1);
+        assert_eq!(events.iter().find(|e| e["event"] == "explore_answer").unwrap()["grounded"], true);
+    }
+
+    /// An answer given in the last round that names none of the sources is not shown as based on them.
+    #[tokio::test]
+    async fn an_answer_without_sources_in_the_last_round_is_not_counted_as_an_answer_from_sources() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let mut turns = only_searches(EXPLORE_MAX_ROUNDS - 1);
+        turns.push(Ok("Everything is fine, trust me."));
+        let (model, _) = mock_model(turns).await;
+        let (_, events) = run_explore(explore_config(model, mcp)).await;
+
+        let answer = events.iter().find(|e| e["event"] == "explore_answer").expect("an answer event");
+        assert_eq!(answer["grounded"], false);
+        assert!(answer["text"].as_str().unwrap().starts_with("No verified answer"), "{answer}");
+        assert_eq!(terminal(&calls).unwrap()["outcome"], "explore_ungrounded");
+    }
+
+    /// A call written in the last round is not made, and the run ends as one that gave no answer.
+    #[tokio::test]
+    async fn a_call_written_in_the_last_explore_round_is_not_made() {
+        let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
+        let (model, requests) = mock_model(only_searches(EXPLORE_MAX_ROUNDS + 5)).await;
+        let (result, _) = run_explore(explore_config(model, mcp)).await;
+
+        assert!(result.is_err());
+        assert_eq!(requests.lock().unwrap().len(), EXPLORE_MAX_ROUNDS);
+        assert_eq!(searches(&calls), EXPLORE_MAX_ROUNDS - 1, "the search of the last round is not made");
+        assert_eq!(terminal(&calls).unwrap()["outcome"], "explore_no_answer");
+    }
+
+    /// REQ-HTE-001 through the real explore loop: the request of round 6 holds pointers, with path, lines and `source_sha`, where the
+    /// reads older than the deployment's window were; the reads inside the window stay whole.
+    #[tokio::test]
+    async fn old_file_reads_are_pointers_in_an_explore_request() {
+        let (mcp, _) = mock_mcp(json!([])).await;
+        let mut turns: Vec<_> = (0..5).map(|i| Err(("mcp__get_file_content", json!({"path": format!("big-{i}.txt")})))).collect();
+        turns.push(Ok("It is somewhere in the files."));
+        let (model, requests) = mock_model(turns).await;
+        let mut config = explore_config(model, mcp);
+        config.masking = Some(agent_controller_core::MaskingProfile { window_rounds: 2, min_chars: 500 });
+        let _ = run_explore(config).await;
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        let results: Vec<String> = requests[5]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap_or_default().to_owned()).collect();
+        assert_eq!(results.len(), 5);
+        for old in &results[..3] {
+            let pointer: Value = serde_json::from_str(old).unwrap();
+            assert_eq!(pointer["observation_masked"], true, "{old}");
+            assert_eq!(pointer["source"]["source_sha"], "a".repeat(40));
+            assert_eq!((pointer["source"]["start_line"].as_u64(), pointer["source"]["end_line"].as_u64()), (Some(1), Some(150)));
+            assert!(pointer["source"]["path"].as_str().is_some_and(|path| path.starts_with("big-")));
+        }
+        assert!(results[3..].iter().all(|recent| recent.contains("a line of the file") && !recent.contains("observation_masked")));
+    }
+
+    /// REQ-HTE-001: a deployment that gives no masking window gets its old reads whole, however long the run (the provider's prefix cache).
+    #[tokio::test]
+    async fn without_a_masking_window_the_old_file_reads_stay_whole_in_an_explore_request() {
+        let (mcp, _) = mock_mcp(json!([])).await;
+        let mut turns: Vec<_> = (0..5).map(|i| Err(("mcp__get_file_content", json!({"path": format!("big-{i}.txt")})))).collect();
+        turns.push(Ok("It is somewhere in the files."));
+        let (model, requests) = mock_model(turns).await;
+        let config = explore_config(model, mcp);
+        assert!(config.masking.is_none());
+        let _ = run_explore(config).await;
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        let results: Vec<String> = requests[5]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap_or_default().to_owned()).collect();
+        assert_eq!(results.len(), 5);
+        assert!(results.iter().all(|result| result.contains("a line of the file") && !result.contains("observation_masked")), "{results:?}");
+    }
+
+    /// D2 through the real explore loop: the read of a file the model gets is cut at the deployment's page, not at the build's.
+    #[tokio::test]
+    async fn a_file_read_in_an_explore_request_is_cut_at_the_deployments_page() {
+        let page_of = |file_page_chars: Option<usize>| async move {
+            let (mcp, _) = mock_mcp(json!([])).await;
+            let (model, requests) = mock_model(vec![Err(("mcp__get_file_content", json!({"path": "big-0.txt"}))), Ok("It is somewhere in the files.")]).await;
+            let mut config = explore_config(model, mcp);
+            let page = file_page_chars.map(|chars| format!(r#","file_page_chars":{chars}"#)).unwrap_or_default();
+            config.skills = super::super::skills::parse_skills_profile(&format!(r#"{{"max_chars":4000,"form":"native"{page}}}"#)).unwrap();
+            let _ = run_explore(config).await;
+            let requests = requests.lock().unwrap();
+            let read = requests[1]["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_owned();
+            serde_json::from_str::<Value>(&read).unwrap()
+        };
+        let whole = page_of(None).await;
+        assert_eq!((whole["truncated"].clone(), whole["end_line"].as_u64()), (json!(false), Some(150)), "150 short lines fit the default page: {whole}");
+        let cut = page_of(Some(1024)).await;
+        assert_eq!((cut["truncated"].clone(), cut["end_line"].as_u64(), cut["next_cursor"].as_str()), (json!(true), Some(53), Some("54")), "{cut}");
+    }
+
+    #[tokio::test]
     async fn a_call_with_other_arguments_is_still_made() {
         let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
         let (model, _) = mock_model(vec![Err(("mcp__semantic_search_files", json!({"query": "x"}))), Err(("mcp__semantic_search_files", json!({"query": "y"}))), Ok("It is in a.rs.")]).await;
@@ -1594,16 +1849,15 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn the_request_to_answer_is_sent_once_however_often_the_call_is_repeated() {
+    async fn a_repeated_read_after_the_conclusion_prompt_stops_without_another_model_post() {
         let (mcp, calls) = mock_mcp(json!([{"path": "a.rs", "blob_oid": "abc", "distance": 0.1}])).await;
         let same = || Err(("mcp__semantic_search_files", json!({"query": "x"})));
-        let (model, requests) = mock_model(vec![same(), same(), same(), same(), Ok("It is in a.rs.")]).await;
-        let (result, _) = run_explore(explore_config(model, mcp)).await;
-        result.unwrap();
-        assert_eq!(searches(&calls), 1);
-        let last = requests.lock().unwrap().last().unwrap()["messages"].clone();
-        let asked = last.as_array().unwrap().iter().filter(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("Write the final answer now"))).count();
-        assert_eq!(asked, 1, "{last}");
+        let (model, requests) = mock_model(vec![same(), same(), same(), same(), Ok("This should not be requested.")]).await;
+        let (result, events) = run_explore(explore_config(model, mcp)).await;
+        assert!(result.is_err(), "repeating the same pinned read after the conclusion prompt must stop");
+        assert_eq!(requests.lock().unwrap().len(), 3, "stop before a fourth model POST");
+        assert_eq!(searches(&calls), 1, "the platform sees each identical immutable read once");
+        assert!(events.iter().any(|event| event["event"] == "finished" && event["outcome"] == "no_progress"), "{events:?}");
     }
 
     #[tokio::test]
@@ -1750,11 +2004,50 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn large_file_result_is_bounded_before_serialization_and_keeps_source_cursor() {
+        let content = (1..=100).map(|line| format!("line {line} {}\n", "x".repeat(100))).collect::<String>();
+        let result = json!({"structuredContent": {
+            "path": "src/lib.rs", "source_sha": "abc123", "content": content,
+            "start_line": 1, "end_line": 100, "total_lines": 100,
+            "truncated": false, "is_binary": false
+        }});
+
+        let shown = render_explore_result("mcp__get_file_content", &json!({"path":"src/lib.rs"}), &result, agent_controller_core::DEFAULT_FILE_PAGE_CHARS);
+        let value: Value = serde_json::from_str(&shown).unwrap();
+
+        assert!(shown.chars().count() < 4096, "structured result stays bounded: {}", shown.chars().count());
+        assert_eq!(value["path"], "src/lib.rs");
+        assert_eq!(value["source_sha"], "abc123");
+        assert_eq!(value["truncated"], true);
+        assert!(value["next_cursor"].as_str().is_some());
+        assert!(value["end_line"].as_u64().unwrap() < 100);
+    }
+
+    /// D2: the page of a file read is the deployment's, not the build's. The same 10 KB read is cut at 3 KB by default and shown
+    /// whole under a 16 KB page; a page cuts at a line, and says where the next one starts.
+    #[test]
+    fn the_size_of_a_file_page_is_the_one_asked_for() {
+        let content = "a line of the file\n".repeat(520);
+        let result = json!({"structuredContent": {"path": "src/lib.rs", "source_sha": "abc123", "content": content, "start_line": 1, "end_line": 520, "total_lines": 520, "truncated": false, "is_binary": false}});
+        let shown = |page: usize| serde_json::from_str::<Value>(&render_explore_result("mcp__get_file_content", &json!({"path": "src/lib.rs"}), &result, page)).unwrap();
+
+        let default = shown(agent_controller_core::DEFAULT_FILE_PAGE_CHARS);
+        assert_eq!((default["truncated"].clone(), default["end_line"].as_u64()), (json!(true), Some(161)), "3072 characters are 161 whole lines: {default}");
+        assert_eq!(default["next_cursor"], "162");
+        let large = shown(16 * 1024);
+        assert_eq!((large["truncated"].clone(), large["end_line"].as_u64()), (json!(false), Some(520)), "{large}");
+        assert!(large.get("next_cursor").is_none());
+        assert_eq!(large["content"].as_str().unwrap().len(), 19 * 520);
+        let small = shown(512);
+        assert_eq!(small["end_line"].as_u64(), Some(26), "512 characters are 26 whole lines: {small}");
+    }
+
+    #[test]
     fn a_search_result_is_shown_to_the_model_as_labelled_lines_not_raw_json() {
         let hit = |key: &str, text: &str| json!({"capability_key": "agent-native-sdd", "requirement_key": key, "name": "grant", "distance": 0.13, "requirement_id": "0117f131-6a20-4826-a9cb-c44b6b46bee4", "source_sha": "284c6a6c", "text": text});
         let long = "x".repeat(600);
         let result = json!({"structuredContent": {"hits": [hit("REQ-AGENT-SDD-010", "The platform MUST derive a short-lived run grant."), hit("REQ-AGENT-SDD-011", &long)]}});
-        let shown = render_explore_result("mcp__semantic_search_specifications", &json!({}), &result);
+        let shown = render_explore_result("mcp__semantic_search_specifications", &json!({}), &result, agent_controller_core::DEFAULT_FILE_PAGE_CHARS);
         assert!(shown.contains("1. agent-native-sdd/REQ-AGENT-SDD-010 - The platform MUST derive a short-lived run grant."), "{shown}");
         assert!(shown.contains("2. agent-native-sdd/REQ-AGENT-SDD-011 - xxx"), "{shown}");
         assert!(!shown.contains("requirement_id") && !shown.contains("distance") && !shown.contains("0117f131"), "ids and scores are noise to a small model: {shown}");
@@ -1764,9 +2057,9 @@ pub(super) mod tests {
 
     #[test]
     fn an_empty_search_says_so_and_a_non_search_result_is_left_as_it_is() {
-        let empty = render_explore_result("mcp__semantic_search_files", &json!({}), &json!({"structuredContent": {"hits": []}}));
+        let empty = render_explore_result("mcp__semantic_search_files", &json!({}), &json!({"structuredContent": {"hits": []}}), agent_controller_core::DEFAULT_FILE_PAGE_CHARS);
         assert!(empty.contains("No results"), "{empty}");
-        let file = render_explore_result("mcp__get_file_content", &json!({"path": "a.txt"}), &json!({"structuredContent": {"path": "a.txt", "content": "seed"}}));
+        let file = render_explore_result("mcp__get_file_content", &json!({"path": "a.txt"}), &json!({"structuredContent": {"path": "a.txt", "content": "seed"}}), agent_controller_core::DEFAULT_FILE_PAGE_CHARS);
         assert!(file.contains(r#""content":"seed""#), "{file}");
     }
 
@@ -2484,7 +2777,7 @@ pub(super) mod tests {
         let args = publish_args(&calls).expect("a human is waiting for an answer: publish the refusal");
         assert_eq!(args["grounded"], false);
         assert!(args["answer"].as_str().unwrap().starts_with("No answer"), "{args}");
-        assert_eq!(args["tool_calls"].as_array().unwrap().len(), 12);
+        assert_eq!(args["tool_calls"].as_array().unwrap().len(), 3);
         let order = call_names(&calls);
         assert!(order.iter().position(|n| n == "publish_explore_result").unwrap() < order.iter().rposition(|n| n == "transition_agent_run").unwrap(), "{order:?}");
     }

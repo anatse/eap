@@ -12,10 +12,46 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+/// The answer of the deployment budget to a diagnostic request (REQ-PLW-021).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagnosticReservation {
+    /// The request may be sent; the key reports its usage afterwards.
+    Admitted(String),
+    /// The request is not sent. `code` is one of [`NOT_SENT_CODES`]: `token_budget` (the window cannot take it now) or
+    /// `request_too_large` (no window ever can), and `detail` names the reserve and the limit or the remainder.
+    Denied { code: &'static str, detail: String },
+}
+
+/// The problem codes of a diagnostic whose model request was never sent. Such a result says nothing about the model:
+/// it is not stored as a verdict and does not replace an earlier admission of the same configuration.
+pub const NOT_SENT_CODES: [&str; 3] = ["token_budget", "request_too_large", "admission_failed"];
+
+/// The code and detail of the first problem when the request was not sent, else `None`.
+pub fn not_sent_problem(problems: &[Value]) -> Option<(&str, &str)> {
+    let first = problems.first()?;
+    let code = first.get("code")?.as_str().filter(|code| NOT_SENT_CODES.contains(code))?;
+    Some((code, first.get("detail").and_then(Value::as_str).unwrap_or_default()))
+}
+
 #[async_trait::async_trait]
 pub trait DiagnosticRequestBudget: Send + Sync {
-    async fn reserve(&self, origin: &str, reserved_tokens: i64) -> Result<Option<String>, String>;
+    /// `Err` is a failure of the admission itself; a refusal is [`DiagnosticReservation::Denied`].
+    async fn reserve(&self, origin: &str, reserved_tokens: i64) -> Result<DiagnosticReservation, String>;
     async fn report(&self, request_key: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) -> Result<(), String>;
+}
+
+/// The refusal of the Model Gateway's own admission, told apart from an answer of the provider (REQ-MGW-009): the request was not sent, and
+/// the result says nothing about the model. `None` for anything else.
+pub fn gateway_refusal(status: u16, body: &[u8]) -> Option<(&'static str, String)> {
+    let parsed: Value = serde_json::from_slice(body).ok()?;
+    let code = parsed.get("code")?.as_str()?;
+    let message = parsed.get("message").and_then(Value::as_str).unwrap_or_default();
+    match (status, code) {
+        (429, "token_budget") => Some(("token_budget", message.to_owned())),
+        (422, "request_too_large") => Some(("request_too_large", message.to_owned())),
+        (503, "platform_unavailable") => Some(("admission_failed", "diagnostic admission failed: the model gateway could not reach the platform".to_owned())),
+        _ => None,
+    }
 }
 
 fn diagnostic_usage_token(usage: &Option<Value>, names: &[&str]) -> Option<i64> {
@@ -170,9 +206,9 @@ pub async fn probe_with_budget(base_url: &str, api_key: Option<&str>, model_id: 
     let request_key = if let Some(budget) = budget {
         let estimate = i64::try_from(serde_json::to_vec(&request).map_or(0, |body| body.len()).div_ceil(4)).unwrap_or(i64::MAX);
         match budget.reserve("model_verification", estimate.saturating_add(i64::from(max_output_tokens.unwrap_or_default()))).await {
-            Ok(Some(key)) => Some(key),
-            Ok(None) => { checks.push(check("token_budget", false, "deployment token budget denied this diagnostic request")); return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None }; }
-            Err(error) => { checks.push(check("token_budget", false, format!("diagnostic admission failed: {error}"))); return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None }; }
+            Ok(DiagnosticReservation::Admitted(key)) => Some(key),
+            Ok(DiagnosticReservation::Denied { code, detail }) => { checks.push(check(code, false, detail)); return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None }; }
+            Err(error) => { checks.push(check("admission_failed", false, format!("diagnostic admission failed: {error}"))); return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None }; }
         }
     } else { None };
     let mut input_tokens = None;
@@ -207,6 +243,10 @@ pub async fn probe_with_budget(base_url: &str, api_key: Option<&str>, model_id: 
         Ok(response) => {
             let status = response.status().as_u16();
             let text = response.text().await.unwrap_or_default();
+            if let Some((code, detail)) = gateway_refusal(status, text.as_bytes()) {
+                checks.push(check(code, false, detail));
+                return Probe { ok: false, checks, usage_confirmed: false, input_tokens: None, output_tokens: None };
+            }
             checks.push(check("streaming", false, format!("chat completions answered HTTP {status}: {}", clip(&text))));
             checks.push(check("tool_call", false, "skipped: the request was refused"));
         }
@@ -488,9 +528,9 @@ pub async fn probe_proposal_with_budget(base_url: &str, api_key: Option<&str>, m
             let request_key = if let Some(budget) = budget {
                 let estimate = i64::try_from(serde_json::to_vec(&request).map_or(0, |body| body.len()).div_ceil(4)).unwrap_or(i64::MAX);
                 match budget.reserve("propose_verification", estimate.saturating_add(i64::from(max_output_tokens.unwrap_or_default()))).await {
-                    Ok(Some(key)) => Some(key),
-                    Ok(None) => return not_admitted("token_budget", "deployment token budget denied this diagnostic request".into()),
-                    Err(error) => return not_admitted("token_budget", format!("diagnostic admission failed: {error}")),
+                    Ok(DiagnosticReservation::Admitted(key)) => Some(key),
+                    Ok(DiagnosticReservation::Denied { code, detail }) => return not_admitted(code, detail),
+                    Err(error) => return not_admitted("admission_failed", format!("diagnostic admission failed: {error}")),
                 }
             } else { None };
             let mut builder = client.post(format!("{}/chat/completions", base_url.trim_end_matches('/'))).json(&request);
@@ -509,6 +549,7 @@ pub async fn probe_proposal_with_budget(base_url: &str, api_key: Option<&str>, m
             let generation_id = current.headers().get("x-generation-id").and_then(|value| value.to_str().ok()).map(|value| value.chars().take(160).collect::<String>());
             let retry_after = current.headers().get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok());
             let error_body = current.bytes().await.unwrap_or_default();
+            if let Some((code, detail)) = gateway_refusal(status.as_u16(), &error_body) { return not_admitted(code, detail); }
             let error_detail = safe_provider_error(&error_body, api_key);
             provider_rounds.push(json!({"round":round,"attempt":attempt + 1,"http_status":status.as_u16(),"generation_id":generation_id,"provider_error":error_detail}));
             if !matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504) {
@@ -539,10 +580,11 @@ pub async fn probe_proposal_with_budget(base_url: &str, api_key: Option<&str>, m
                 let mut error_text = error.to_string();
                 if let Some(key) = api_key.filter(|key| !key.is_empty()) { error_text = error_text.replace(key, "[redacted]"); }
                 provider_rounds.push(json!({"round":round,"http_status":provider_status,"generation_id":generation_id,"stream_error":error_text}));
-                let diagnostic = Some(ModelDiagnostic { rounds:propose_loop.rounds() as u32, finish_reason:None, response_text:transcript_text, tool_calls:transcript_calls, provider_rounds });
+                let diagnostic = Some(ModelDiagnostic { rounds:propose_loop.rounds() as u32, finish_reason:matches!(error, StreamError::TruncatedToolArguments { .. }).then(|| "length".to_owned()), response_text:transcript_text, tool_calls:transcript_calls, provider_rounds });
                 let (code, detail, temporarily_unavailable) = match error {
                     StreamError::ProviderError { code:Some(ref code) } if matches!(code.as_str(), "408" | "429" | "502" | "503" | "504") => ("temporarily_unavailable", "provider emitted a transient in-stream error".to_owned(), true),
                     StreamError::ProviderError { code:Some(ref code) } if code == "402" => ("endpoint_refused", "provider emitted an in-stream payment/credit error (HTTP 402)".to_owned(), false),
+                    StreamError::TruncatedToolArguments { .. } => ("response_truncated", format!("the provider stopped the response at its output limit (finish_reason=length) before the tool call was complete; raise the deployment's maximum response tokens: {error_text}"), false),
                     _ => ("invalid_model_stream", format!("provider returned an invalid chat stream: {error_text}"), false),
                 };
                 return ProposalProbe { ok:false, temporarily_unavailable, problems:vec![json!({"code":code,"subject":"","detail":detail})], diagnostic };
@@ -716,9 +758,9 @@ pub async fn probe_coding_with_budget(base_url: &str, api_key: Option<&str>, mod
         let request_key = if let Some(budget) = budget {
             let estimate = i64::try_from(serde_json::to_vec(&request).map_or(0, |body| body.len()).div_ceil(4)).unwrap_or(i64::MAX);
             match budget.reserve("coding_verification", estimate.saturating_add(i64::from(max_output_tokens.unwrap_or_default()))).await {
-                Ok(Some(key)) => Some(key),
-                Ok(None) => return not_admitted("token_budget", "deployment token budget denied this diagnostic request".into()),
-                Err(error) => return not_admitted("token_budget", format!("diagnostic admission failed: {error}")),
+                Ok(DiagnosticReservation::Admitted(key)) => Some(key),
+                Ok(DiagnosticReservation::Denied { code, detail }) => return not_admitted(code, detail),
+                Err(error) => return not_admitted("admission_failed", format!("diagnostic admission failed: {error}")),
             }
         } else { None };
         let mut builder = client.post(format!("{}/chat/completions", base_url.trim_end_matches('/'))).json(&request);
@@ -735,6 +777,7 @@ pub async fn probe_coding_with_budget(base_url: &str, api_key: Option<&str>, mod
             && let Err(error) = budget.report(key, None, None).await { return not_admitted("usage_report", format!("could not record diagnostic usage: {error}")); }
         let status = current.status();
         let error_body = current.bytes().await.unwrap_or_default();
+        if let Some((code, detail)) = gateway_refusal(status.as_u16(), &error_body) { return not_admitted(code, detail); }
         let error_detail = safe_provider_error(&error_body, api_key);
         provider_rounds.push(json!({"attempt":attempt + 1,"http_status":status.as_u16(),"provider_error":error_detail}));
         if !matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504) {
@@ -764,8 +807,14 @@ pub async fn probe_coding_with_budget(base_url: &str, api_key: Option<&str>, mod
             let mut error_text = error.to_string();
             if let Some(key) = api_key.filter(|key| !key.is_empty()) { error_text = error_text.replace(key, "[redacted]"); }
             provider_rounds.push(json!({"http_status":provider_status,"stream_error":error_text}));
-            let diagnostic = Some(ModelDiagnostic { rounds: 1, finish_reason: None, response_text: String::new(), tool_calls: Vec::new(), provider_rounds });
-            return CodingProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code":"invalid_model_stream","subject":"","detail":format!("provider returned an invalid chat stream: {error_text}")})], diagnostic };
+            let truncated = matches!(error, StreamError::TruncatedToolArguments { .. });
+            let diagnostic = Some(ModelDiagnostic { rounds: 1, finish_reason: truncated.then(|| "length".to_owned()), response_text: String::new(), tool_calls: Vec::new(), provider_rounds });
+            let (code, detail) = if truncated {
+                ("response_truncated", format!("the provider stopped the response at its output limit (finish_reason=length) before the tool call was complete; raise the deployment's maximum response tokens: {error_text}"))
+            } else {
+                ("invalid_model_stream", format!("provider returned an invalid chat stream: {error_text}"))
+            };
+            return CodingProbe { ok: false, temporarily_unavailable: false, problems: vec![json!({"code":code,"subject":"","detail":detail})], diagnostic };
         }
     };
     if let (Some(budget), Some(key)) = (budget, successful_request_key.as_deref()) {
@@ -895,12 +944,12 @@ pub(crate) mod tests {
 
     #[async_trait::async_trait]
     impl DiagnosticRequestBudget for RecordingBudget {
-        async fn reserve(&self, _origin: &str, reserved_tokens: i64) -> Result<Option<String>, String> {
+        async fn reserve(&self, _origin: &str, reserved_tokens: i64) -> Result<DiagnosticReservation, String> {
             let index = self.next_key.load(std::sync::atomic::Ordering::SeqCst);
             if self.reports.lock().unwrap().len() != index { return Err("previous diagnostic usage was not reported before the next POST".into()); }
             self.reserved.lock().unwrap().push(reserved_tokens);
             let index = self.next_key.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(Some(format!("diagnostic-test-key-{index}")))
+            Ok(DiagnosticReservation::Admitted(format!("diagnostic-test-key-{index}")))
         }
         async fn report(&self, key: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) -> Result<(), String> {
             self.reports.lock().unwrap().push((key.to_owned(), input_tokens, output_tokens));
@@ -1096,6 +1145,22 @@ pub(crate) mod tests {
         sse(&[json!({"tool_calls": [{"index": 0, "id":"call-proposal", "function": {"name": "submit_proposal", "arguments": arguments.to_string()}}]})])
     }
 
+    /// REQ-MGW-009: only the gateway's own refusals of admission are told apart; the provider's 429 and anything else stay what they were.
+    #[test]
+    fn only_the_gateways_admission_refusals_are_told_apart_from_the_providers_answers() {
+        let body = |code: &str| json!({"code": code, "message": "the request needs 600 tokens"}).to_string().into_bytes();
+        assert_eq!(gateway_refusal(429, &body("token_budget")), Some(("token_budget", "the request needs 600 tokens".to_owned())));
+        assert_eq!(gateway_refusal(422, &body("request_too_large")), Some(("request_too_large", "the request needs 600 tokens".to_owned())));
+        let platform = gateway_refusal(503, &body("platform_unavailable")).expect("the gateway cannot reach the platform");
+        assert_eq!(platform.0, "admission_failed");
+        // A code on the wrong status, a provider's own rate limit and a body that is no JSON are the provider's.
+        assert_eq!(gateway_refusal(500, &body("token_budget")), None);
+        assert_eq!(gateway_refusal(429, &body("rate_limit_exceeded")), None);
+        assert_eq!(gateway_refusal(429, br#"{"error":{"message":"slow down","type":"rate_limit"}}"#), None);
+        assert_eq!(gateway_refusal(429, b"Too Many Requests"), None);
+        assert_eq!(gateway_refusal(503, &body("token_budget")), None);
+    }
+
     fn codes(probe: &ProposalProbe) -> Vec<String> {
         probe.problems.iter().filter_map(|p| p["code"].as_str().map(str::to_owned)).collect()
     }
@@ -1286,6 +1351,57 @@ pub(crate) mod tests {
         let diagnostic = result.diagnostic.as_ref();
         assert!(diagnostic.is_some_and(|value| value.finish_reason.as_deref() == Some("length")), "length completion must be visible: {diagnostic:?}");
         assert!(diagnostic.is_some_and(|value| value.response_text.contains("ran out of tokens")), "partial output must be visible: {diagnostic:?}");
+    }
+
+    /// REQ-PLW-021: a tool call the provider cut off at its output limit is `response_truncated`, told apart from arguments that are
+    /// invalid for no stated reason; both are the model's answer, and neither is mistaken for a request that was not sent.
+    #[tokio::test]
+    async fn a_tool_call_cut_off_by_the_length_limit_is_told_apart_from_unexplained_invalid_json() {
+        let stream = |reason: &str| format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\"function\":{{\"name\":\"submit_proposal\",\"arguments\":\"{{\\\"title\\\":\\\"cut\"}}}}]}},\"finish_reason\":\"{reason}\"}}]}}\n\ndata: [DONE]\n\n"
+        );
+        for (reason, expected, length_visible) in [("length", "response_truncated", true), ("tool_calls", "invalid_model_stream", false)] {
+            let url = serve(behaviour(&["m"], Some(stream(reason)))).await;
+            let proposal = probe_proposal(&url, None, "m", "openai-chat-completions-v1", None, T).await;
+            assert_eq!(codes(&proposal), [expected], "propose, finish_reason {reason}: {proposal:?}");
+            assert_eq!(proposal.diagnostic.as_ref().is_some_and(|value| value.finish_reason.as_deref() == Some("length")), length_visible, "propose: {proposal:?}");
+            assert!(not_sent_problem(&proposal.problems).is_none(), "a model answer is not a request that was not sent");
+            let coding = probe_coding(&url, None, "m", "openai-chat-completions-v1", T).await;
+            assert_eq!(coding.problems[0]["code"], expected, "coding, finish_reason {reason}: {coding:?}");
+        }
+    }
+
+    struct DenyingBudget(DiagnosticReservation);
+
+    #[async_trait::async_trait]
+    impl DiagnosticRequestBudget for DenyingBudget {
+        async fn reserve(&self, _origin: &str, _reserved_tokens: i64) -> Result<DiagnosticReservation, String> { Ok(self.0.clone()) }
+        async fn report(&self, _key: &str, _input: Option<i64>, _output: Option<i64>) -> Result<(), String> { panic!("a request that was not sent has no usage to report") }
+    }
+
+    /// REQ-PLW-021: when the budget refuses the request, no request goes out and every probe says so in the same way, so the
+    /// handlers can keep the result away from the verdicts.
+    #[tokio::test]
+    async fn a_budget_refusal_sends_no_request_and_is_reported_as_not_sent_by_every_probe() {
+        let denied = DenyingBudget(DiagnosticReservation::Denied { code: "token_budget", detail: "the request needs 900 tokens; the deployment token window has 10 of 1000 left".into() });
+        // Nothing listens at this address: a request that went out would be a transport failure, not this answer.
+        let url = "http://127.0.0.1:1/v1";
+        let listed = behaviour(&["m"], None);
+        let seen = listed.seen_bodies.clone();
+        let listing_url = serve(listed).await;
+        let plain = probe_with_budget(&listing_url, None, "m", "openai-chat-completions-v1", Some(50), T, Some(&denied)).await;
+        assert!(seen.lock().unwrap().is_empty(), "the model was not asked");
+        assert!(plain.checks.iter().any(|check| check.name == "token_budget" && !check.ok && check.detail.contains("10 of 1000 left")), "{plain:?}");
+        let proposal = probe_proposal_with_budget(url, None, "m", "openai-chat-completions-v1", None, Some(50), T, Some(&denied)).await;
+        assert_eq!(not_sent_problem(&proposal.problems), Some(("token_budget", "the request needs 900 tokens; the deployment token window has 10 of 1000 left")), "{proposal:?}");
+        assert!(!proposal.temporarily_unavailable);
+        let coding = probe_coding_with_budget(url, None, "m", "openai-chat-completions-v1", Some(50), T, Some(&denied)).await;
+        assert_eq!(not_sent_problem(&coding.problems).map(|(code, _)| code), Some("token_budget"), "{coding:?}");
+        let too_large = DenyingBudget(DiagnosticReservation::Denied { code: "request_too_large", detail: "the request needs 900 tokens, more than 100".into() });
+        let repeated = probe_proposal_repeated_with_budget(url, None, "m", "openai-chat-completions-v1", None, 3, Some(50), T, Some(&too_large)).await;
+        assert_eq!((repeated.ok, repeated.passed, not_sent_problem(&repeated.problems).map(|(code, _)| code)), (false, 0, Some("request_too_large")), "{repeated:?}");
+        // A refusal of the model itself is not "not sent".
+        assert!(not_sent_problem(&[json!({"code": "no_submit_call", "detail": "x"})]).is_none());
     }
 
     #[tokio::test]

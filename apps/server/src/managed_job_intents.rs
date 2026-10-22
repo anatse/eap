@@ -199,6 +199,7 @@ impl From<IntentRow> for ManagedJobIntentResponse {
 /// whatever the slot count: it owns its slot, and the slot gate is for work not yet started. Callers take the lease lock first
 /// ([`LEASE_LOCK`]), so two of them never count the same free slot.
 fn lease_sql(job_created_rule: &str, pick: &str) -> String {
+    let abandoned = metadata::agent_run::run_abandoned_sql("run");
     format!(
         "WITH candidates AS (
             SELECT intent.id, intent.state, intent.profile_id, intent.profile_version, intent.max_concurrency, intent.updated_at,
@@ -235,7 +236,7 @@ fn lease_sql(job_created_rule: &str, pick: &str) -> String {
                 SELECT slot.profile_id, slot.profile_version
                   FROM managed_job_intent slot LEFT JOIN agent_run run ON run.id = slot.run_id
                  WHERE (slot.state = 'pending' AND slot.lease_expires_at > now())
-                    OR slot.state = 'run_created'
+                    OR (slot.state = 'run_created' AND NOT {abandoned})
                     OR (slot.state = 'job_created' AND (run.status IN ('created', 'running') OR run.finished_at > now() - interval '30 seconds'))
                 UNION ALL
                 -- A retry attempt runs under its own run: the intent still names the first run, which has ended. Until the
@@ -562,14 +563,27 @@ pub async fn update(
         }
     }
     let row = match sqlx::query_as::<_, IntentRow>(
-        "UPDATE managed_job_intent
-            SET state = $3,
+        "WITH ownership AS (
+            SELECT EXISTS (
+                SELECT 1
+                  FROM managed_job_intent intent
+                  JOIN agent_task task ON task.id = intent.task_id
+                  JOIN repository repo ON repo.id = task.repo_id
+                  JOIN catalog_entity deployment ON deployment.id = intent.deployment_catalog_entity_id
+                 WHERE intent.id = $1 AND intent.repo_id = $2 AND intent.run_id IS NULL
+                   AND repo.org_id IS DISTINCT FROM deployment.org_id
+            ) AS deployment_outside_repository_organization
+         )
+         UPDATE managed_job_intent
+            SET state = CASE WHEN ownership.deployment_outside_repository_organization AND $3 = 'pending' AND $4 IS NULL THEN 'blocked' ELSE $3 END,
                 run_id = COALESCE($4, run_id),
-                last_error = $5,
+                last_error = CASE WHEN ownership.deployment_outside_repository_organization AND $3 = 'pending' AND $4 IS NULL
+                    THEN 'selected model deployment belongs to a different organization than the task repository' ELSE $5 END,
                 budget_retry_at = CASE WHEN $3 = 'waiting_budget' THEN $6 ELSE NULL END,
-                lease_owner = CASE WHEN $3 IN ('waiting_budget', 'job_created', 'blocked') THEN NULL ELSE lease_owner END,
-                lease_expires_at = CASE WHEN $3 IN ('waiting_budget', 'job_created', 'blocked') THEN NULL ELSE now() + interval '2 minutes' END,
+                lease_owner = CASE WHEN ownership.deployment_outside_repository_organization AND $3 = 'pending' AND $4 IS NULL THEN NULL WHEN $3 IN ('waiting_budget', 'job_created', 'blocked') THEN NULL ELSE lease_owner END,
+                lease_expires_at = CASE WHEN ownership.deployment_outside_repository_organization AND $3 = 'pending' AND $4 IS NULL THEN NULL WHEN $3 IN ('waiting_budget', 'job_created', 'blocked') THEN NULL ELSE now() + interval '2 minutes' END,
                 updated_at = now()
+         FROM ownership
           WHERE id = $1 AND repo_id = $2
             AND lease_owner = $7 AND lease_expires_at > now()
             AND state = $8 AND run_id IS NOT DISTINCT FROM $9
@@ -758,6 +772,9 @@ pub struct ReserveManagedRetryRequest {
     /// Absent: [`DEFAULT_MODEL_LIMIT_WAIT_SECONDS`].
     #[serde(default)]
     pub max_model_limit_wait_seconds: Option<u32>,
+    /// The root pinned profile's active-time budget for the entire retry chain.
+    #[serde(default)]
+    pub max_active_time_seconds: Option<u64>,
 }
 
 /// How long a retry waits after a provider failure that did not say how long to wait.
@@ -797,6 +814,7 @@ pub struct ManagedJobRetryResponse {
     pub root_profile_version: u32,
     pub state: String,
     pub last_error: Option<String>,
+    pub active_time_remaining_seconds: Option<u64>,
     /// The process definition the chain is pinned to (REQ-ACI-020): the intent's, so every retry of the
     /// chain walks the one the first attempt did.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -848,6 +866,8 @@ struct RetryRow {
     state: String,
     last_error: Option<String>,
     #[sqlx(default)]
+    active_time_remaining_seconds: Option<i64>,
+    #[sqlx(default)]
     process: Option<serde_json::Value>,
 }
 
@@ -870,6 +890,7 @@ impl From<RetryRow> for ManagedJobRetryResponse {
             root_profile_version: row.root_profile_version as u32,
             state: row.state,
             last_error: row.last_error,
+            active_time_remaining_seconds: row.active_time_remaining_seconds.and_then(|seconds| u64::try_from(seconds).ok()),
             process: row.process,
         }
     }
@@ -914,7 +935,7 @@ async fn provider_attempt_budget(
                JOIN agent_run run ON run.id = chain.run_id
                JOIN agent_run_failure failure ON failure.run_id = run.id
               WHERE failure.class = 'provider_unavailable'
-                AND failure.data->>'limit_source' IS DISTINCT FROM 'deployment_budget')::bigint,
+                AND COALESCE(failure.data->>'limit_source', '') NOT IN ('deployment_budget', 'circuit_breaker'))::bigint,
              (SELECT min(value) FROM limits)",
     )
     .bind(intent_id)
@@ -982,11 +1003,25 @@ async fn reserve_retry_in_db(
 }
 
 // Deliberate: the reservation takes the chain's whole decision as arguments, as `reserve_retry_in_db` does.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn reserve_retry_paused(
     pool: &sqlx::PgPool, repo_id: RepoId, intent_id: Uuid, expected_run_id: Uuid,
     max_attempts: u32, escalation_depth: u32, escalation_profile: Option<&RetryEscalationProfile>,
     noop_is_legitimate: bool, provider_retry_delay_seconds: u32, model_limit_wait_seconds: u32,
+) -> Result<ReserveManagedRetryResponse, Error> {
+    reserve_retry_paused_with_active_time(
+        pool, repo_id, intent_id, expected_run_id, max_attempts, escalation_depth,
+        escalation_profile, noop_is_legitimate, provider_retry_delay_seconds, model_limit_wait_seconds, None,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reserve_retry_paused_with_active_time(
+    pool: &sqlx::PgPool, repo_id: RepoId, intent_id: Uuid, expected_run_id: Uuid,
+    max_attempts: u32, escalation_depth: u32, escalation_profile: Option<&RetryEscalationProfile>,
+    noop_is_legitimate: bool, provider_retry_delay_seconds: u32, model_limit_wait_seconds: u32,
+    max_active_time_seconds: Option<u64>,
 ) -> Result<ReserveManagedRetryResponse, Error> {
     if max_attempts == 0 || max_attempts > 100 { return Err(Error::InvalidInput("max_attempts must be between 1 and 100".into())); }
     if escalation_depth > 1 { return Err(Error::InvalidInput("escalation_depth must be between 0 and 1".into())); }
@@ -1019,11 +1054,16 @@ async fn reserve_retry_paused(
     if let Some(existing) = sqlx::query_as::<_, RetryRow>(
         "SELECT id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
                 operation_key, profile_id, profile_version, profile_attempt, escalation_level,
-                root_profile_id, root_profile_version, state, last_error
+                root_profile_id, root_profile_version, state, last_error, active_time_remaining_seconds
            FROM managed_job_retry WHERE intent_id = $1 AND parent_run_id = $2"
     ).bind(intent_id).bind(expected_run_id)
         .fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))? {
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        // A retry that a cancel ended is not a reservation: answering "reserved" for it would hand the controller a run identity that is
+        // already cancelled (REQ-PLW-018: a late timeout of the old run on a cancelled task starts nothing).
+        if existing.state == "cancelled" {
+            return Ok(ReserveManagedRetryResponse { decision: "not_retryable".into(), retry: None, blocked_task: None });
+        }
         return Ok(ReserveManagedRetryResponse { decision: if existing.state == "exhausted" { "exhausted" } else { "retry_reserved" }.into(), retry: Some(existing.into()), blocked_task: None });
     }
     // A chain already stopped for decomposition -- by the worker (`task_too_large`) or by an
@@ -1062,6 +1102,49 @@ async fn reserve_retry_paused(
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         return Ok(ReserveManagedRetryResponse { decision: "exhausted".into(), retry: None, blocked_task: None });
     }
+    let active_time_remaining_seconds = if let Some(limit) = max_active_time_seconds {
+        if limit == 0 || limit > i64::MAX as u64 {
+            return Err(Error::InvalidInput("max_active_time_seconds must be between 1 and i64::MAX".into()));
+        }
+        let (run_count, missing_count, spent_seconds): (i64, i64, i64) = sqlx::query_as(
+            "WITH RECURSIVE chain(run_id) AS (
+                 SELECT $1::uuid
+                 UNION
+                 SELECT retry.parent_run_id
+                   FROM managed_job_retry retry JOIN chain ON retry.child_run_id = chain.run_id
+                  WHERE retry.intent_id = $2
+             )
+             SELECT count(run.id)::bigint,
+                    count(*) FILTER (WHERE run.id IS NULL OR run.started_at IS NULL OR run.finished_at IS NULL)::bigint,
+                    COALESCE(ceil(sum(GREATEST(extract(epoch FROM (run.finished_at - run.started_at)), 0))), 0)::bigint
+               FROM chain LEFT JOIN agent_run run ON run.id = chain.run_id AND run.repo_id = $3"
+        ).bind(expected_run_id).bind(intent_id).bind(repo_id.as_uuid())
+         .fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        if run_count == 0 || missing_count > 0 {
+            let message = format!("active-time budget is unknown: {missing_count} run(s) in the retry chain lack start or finish timestamps; retry stopped");
+            sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = $3, updated_at = now() WHERE id = $1 AND repo_id = $2")
+                .bind(intent_id).bind(repo_id.as_uuid()).bind(&message).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+            sqlx::query("UPDATE managed_job_retry SET state = 'exhausted', last_error = $3, updated_at = now() WHERE intent_id = $1 AND child_run_id = $2")
+                .bind(intent_id).bind(expected_run_id).bind(&message).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+            tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+            return Ok(ReserveManagedRetryResponse { decision: "exhausted".into(), retry: None, blocked_task: None });
+        }
+        if spent_seconds >= limit as i64 {
+            let message = format!("active-time budget exhausted: {spent_seconds}s used of {limit}s; retry stopped");
+            sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = $3, updated_at = now() WHERE id = $1 AND repo_id = $2")
+                .bind(intent_id).bind(repo_id.as_uuid()).bind(&message).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+            sqlx::query("UPDATE managed_job_retry SET state = 'exhausted', last_error = $3, updated_at = now() WHERE intent_id = $1 AND child_run_id = $2")
+                .bind(intent_id).bind(expected_run_id).bind(&message).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+            tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+            return Ok(ReserveManagedRetryResponse { decision: "exhausted".into(), retry: None, blocked_task: None });
+        }
+        Some(limit - spent_seconds as u64)
+    } else {
+        None
+    };
+    let active_time_remaining_seconds_db = active_time_remaining_seconds
+        .map(|seconds| i64::try_from(seconds).map_err(|_| Error::InvalidInput("active-time remaining seconds exceed the database range".into())))
+        .transpose()?;
     let prior: Option<(i32, i32, String, i32, Uuid)> = sqlx::query_as(
         "SELECT profile_attempt, escalation_level, root_profile_id, root_profile_version, parent_run_id FROM managed_job_retry WHERE intent_id = $1 AND child_run_id = $2"
     ).bind(intent_id).bind(expected_run_id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
@@ -1126,7 +1209,7 @@ async fn reserve_retry_paused(
         Some((current_profile_id, current_profile_version, profile_attempt + 1, escalation_level))
     } else { escalation };
     let mut provider_limit_exhausted = None;
-    if provider_failure.as_ref().is_some_and(|data| data["limit_source"].as_str() != Some("deployment_budget")) {
+    if provider_failure.as_ref().is_some_and(|data| !matches!(data["limit_source"].as_str(), Some("deployment_budget" | "circuit_breaker"))) {
         let candidate = next.as_ref().map(|(profile_id, version, _, _)| (profile_id.as_str(), *version));
         let (provider_failures, provider_limit) = provider_attempt_budget(&mut tx, intent_id, expected_run_id, candidate).await?;
         if provider_limit.is_some_and(|limit| provider_failures >= i64::from(limit)) {
@@ -1188,17 +1271,18 @@ async fn reserve_retry_paused(
         "INSERT INTO managed_job_retry
             (intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key,
              profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version,
-             not_before, last_error, wait_limit_seconds)
+             not_before, last_error, wait_limit_seconds, active_time_remaining_seconds)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
-                 CASE WHEN $14::bigint IS NULL THEN NULL ELSE now() + ($14::bigint * interval '1 second') END, $15, $16::integer)
+                 CASE WHEN $14::bigint IS NULL THEN NULL ELSE now() + ($14::bigint * interval '1 second') END, $15, $16::integer, $17::bigint)
          ON CONFLICT (intent_id, attempt) DO UPDATE SET updated_at = managed_job_retry.updated_at
          RETURNING id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
                    operation_key, profile_id, profile_version, profile_attempt, escalation_level,
-                   root_profile_id, root_profile_version, state, last_error"
+                   root_profile_id, root_profile_version, state, last_error, active_time_remaining_seconds"
     ).bind(intent_id).bind(repo_id.as_uuid()).bind(task_id)
-        .bind(attempt).bind(expected_run_id).bind(child_run_id).bind(operation_key).bind(next_profile_id)
+        .bind(attempt).bind(expected_run_id).bind(child_run_id).bind(&operation_key).bind(next_profile_id)
         .bind(next_profile_version).bind(next_profile_attempt).bind(next_escalation).bind(root_profile_id)
-        .bind(root_profile_version).bind(pause_seconds).bind(waiting).bind(pause_seconds.map(|_| limit)).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        .bind(root_profile_version).bind(pause_seconds).bind(waiting).bind(pause_seconds.map(|_| limit))
+        .bind(active_time_remaining_seconds_db).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     // REQ-ACI-028 (design §6): a failure that named its reset time pauses the intent's deployment until then. A later
     // pause extends the current one; an earlier one never shortens it. A failure without a reset time pauses nothing.
     let named_reset = provider_failure.as_ref().and_then(|data| data["retry_after_seconds"].as_i64()).is_some_and(|seconds| seconds > 0);
@@ -1208,6 +1292,7 @@ async fn reserve_retry_paused(
         let source = match provider_failure.as_ref().and_then(|data| data["limit_source"].as_str()) {
             Some("provider_header") => "provider_header",
             Some("deployment_budget") => "deployment_budget",
+            Some("circuit_breaker") => "circuit_breaker",
             _ => "provider_body",
         };
         sqlx::query(
@@ -1227,6 +1312,16 @@ async fn reserve_retry_paused(
         .bind(intent_id).bind(expected_run_id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     sqlx::query("UPDATE managed_job_intent SET state = 'blocked', last_error = 'managed retry is tracked by the durable retry ledger', updated_at = now() WHERE id = $1 AND repo_id = $2")
         .bind(intent_id).bind(repo_id.as_uuid()).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+    if pause_seconds.is_some() {
+        metadata::agent_task_event::record_start_diagnostic_in(
+            &mut tx, repo_id.as_uuid(), task_id, "managed-controller", None,
+            &agent_controller_core::start_diagnostics::StartDiagnosticRequest {
+                operation_key: operation_key.clone(),
+                code: agent_controller_core::start_diagnostics::StartDiagnosticCode::ProviderLimit,
+                run_id: Some(child_run_id.to_string()),
+            },
+        ).await?;
+    }
     tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
     Ok(ReserveManagedRetryResponse { decision: "retry_reserved".into(), retry: Some(retry.into()), blocked_task: None })
 }
@@ -1251,7 +1346,7 @@ pub async fn reserve_retry(
         Ok(_) => false,
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
-    match reserve_retry_paused(
+    match reserve_retry_paused_with_active_time(
         &state.db_pool,
         repo_id,
         intent_id,
@@ -1262,6 +1357,7 @@ pub async fn reserve_retry(
         noop_is_legitimate,
         request.provider_retry_delay_seconds.unwrap_or(DEFAULT_PROVIDER_RETRY_DELAY_SECONDS),
         request.max_model_limit_wait_seconds.unwrap_or(DEFAULT_MODEL_LIMIT_WAIT_SECONDS).min(MAX_MODEL_LIMIT_WAIT_SECONDS),
+        request.max_active_time_seconds,
     )
     .await
     {
@@ -1290,7 +1386,7 @@ async fn set_retry_state(
         "UPDATE managed_job_retry SET state = $3, last_error = $4, updated_at = now()
           WHERE id = $1 AND repo_id = $2 AND ($5::text IS NULL OR state = $5)
       RETURNING id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
-                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error",
+                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error, active_time_remaining_seconds",
     )
     .bind(retry_id).bind(repo_id.as_uuid()).bind(state).bind(last_error).bind(expected_state)
     .fetch_optional(&mut **tx).await? {
@@ -1298,7 +1394,7 @@ async fn set_retry_state(
     }
     sqlx::query_as::<_, RetryRow>(
         "SELECT id, intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id,
-                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error
+                operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, last_error, active_time_remaining_seconds
            FROM managed_job_retry WHERE id = $1 AND repo_id = $2",
     )
     .bind(retry_id).bind(repo_id.as_uuid())
@@ -1399,25 +1495,44 @@ pub async fn resume_wait(State(state): State<AppState>, headers: HeaderMap, Path
     if retries_resumed == 0 {
         return error_response(Error::Conflict("the task does not wait for a model limit".into()));
     }
-    let pauses_lifted = match sqlx::query(
+    let lifted: Vec<Uuid> = match sqlx::query_scalar(
         "UPDATE model_deployment_pause SET lifted_by = $3, lifted_at = now(), updated_at = now()
           WHERE paused_until > now() AND lifted_at IS NULL
             AND deployment_catalog_entity_id IN (
                 SELECT intent.deployment_catalog_entity_id FROM managed_job_intent intent
-                 WHERE intent.repo_id = $1 AND intent.task_id = $2 AND intent.deployment_catalog_entity_id IS NOT NULL)",
+                 WHERE intent.repo_id = $1 AND intent.task_id = $2 AND intent.deployment_catalog_entity_id IS NOT NULL)
+        RETURNING deployment_catalog_entity_id",
     )
     .bind(repo_id.as_uuid())
     .bind(task_id)
     .bind(&claims.subject)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await {
-        Ok(result) => result.rows_affected(),
+        Ok(ids) => ids,
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
+    let pauses_lifted = lifted.len() as u64;
+    // REQ-PLW-017 (D17, the user's answer of 2026-10-14): lifting the pause by hand also closes the breaker of the deployment and ends its
+    // series. The generation moves on, so the answer of a probe or of a request that was in flight cannot re-open or heal anything.
+    // Under the lock admission and receipts take, so a request being admitted sees the breaker either before or after, never half.
+    let mut breakers_closed = 0u64;
+    for deployment in &lifted {
+        if let Err(error) = sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))").bind(deployment).execute(&mut *tx).await {
+            return error_response(Error::Other(error.to_string()));
+        }
+        match sqlx::query(
+            "UPDATE model_deployment_breaker SET state = 'closed', consecutive_failures = 0, generation = generation + 1, cooldown_until = NULL,
+                    probe_request_key = NULL, probe_expires_at = NULL, probe_run_id = NULL, updated_at = now()
+              WHERE deployment_catalog_entity_id = $1 AND (state <> 'closed' OR consecutive_failures > 0)",
+        ).bind(deployment).execute(&mut *tx).await {
+            Ok(result) => breakers_closed += result.rows_affected(),
+            Err(error) => return error_response(Error::Other(error.to_string())),
+        }
+    }
     if let Err(error) = tx.commit().await {
         return error_response(Error::Other(error.to_string()));
     }
-    Json(serde_json::json!({ "retries_resumed": retries_resumed, "pauses_lifted": pauses_lifted })).into_response()
+    Json(serde_json::json!({ "retries_resumed": retries_resumed, "pauses_lifted": pauses_lifted, "breakers_closed": breakers_closed })).into_response()
 }
 
 /// The retries the controller reconciles, each with the process its chain is pinned to (REQ-ACI-020).
@@ -1425,6 +1540,7 @@ const LIST_DUE_RETRIES_SQL: &str = "SELECT retry.id, retry.intent_id, retry.repo
                 retry.parent_run_id, retry.child_run_id, retry.operation_key,
                 retry.profile_id, retry.profile_version, retry.profile_attempt, retry.escalation_level,
                 retry.root_profile_id, retry.root_profile_version, retry.state, retry.last_error,
+                retry.active_time_remaining_seconds,
                 (SELECT intent.process FROM managed_job_intent intent WHERE intent.id = retry.intent_id) AS process
            FROM managed_job_retry retry
           WHERE (retry.state IN ('reserved', 'run_created') AND (retry.not_before IS NULL OR retry.not_before <= now())
@@ -1450,6 +1566,24 @@ pub async fn list_due_retries(State(state): State<AppState>, headers: HeaderMap)
     .await {
         Ok(rows) => Json(rows.into_iter().map(ManagedJobRetryResponse::from).collect::<Vec<_>>()).into_response(),
         Err(error) => error_response(Error::Other(error.to_string())),
+    }
+}
+
+/// REQ-MAR-001: the controller reports facts; metadata verifies all durable bindings.
+pub async fn record_start_diagnostic(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo_uuid, task_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<agent_controller_core::start_diagnostics::StartDiagnosticRequest>,
+) -> Response {
+    let claims = match authorize(&state, &headers, RepoId::new(repo_uuid)).await {
+        Ok(claims) => claims, Err(response) => return response,
+    };
+    match metadata::agent_task_event::record_start_diagnostic(
+        &state.db_pool, repo_uuid, task_id, &claims.subject, claims.agent_scope.agent_run_id, &request,
+    ).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error_response(error),
     }
 }
 
@@ -1630,6 +1764,77 @@ mod managed_retry_tests {
         .await
         .unwrap();
         (repo_id, task.id, intent_id)
+    }
+
+    #[tokio::test]
+    async fn returning_a_foreign_deployment_intent_to_pending_releases_its_profile_slot() {
+        let _sweep = crate::tests::GLOBAL_INTENT_SWEEP.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let local_repo = RepoId::generate();
+        let foreign_repo = RepoId::generate();
+        for repo_id in [local_repo, foreign_repo] {
+            sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+                .bind(repo_id.as_uuid())
+                .bind(format!("foreign-intent-{repo_id}"))
+                .bind(format!("/tmp/foreign-intent-{repo_id}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let local_org = common::OrgId::generate();
+        let foreign_org = common::OrgId::generate();
+        state.organizations.create_organization(local_org, None, "Local Intent", common::OrgSlug::new(format!("local_intent_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        state.organizations.create_organization(foreign_org, None, "Foreign Intent", common::OrgSlug::new(format!("foreign_intent_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = CASE id WHEN $1 THEN $3 WHEN $2 THEN $4 END WHERE id IN ($1, $2)")
+            .bind(local_repo.as_uuid()).bind(foreign_repo.as_uuid()).bind(local_org.as_uuid()).bind(foreign_org.as_uuid())
+            .execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, local_org, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        crate::tests::bind_and_invalidate(&state, foreign_org, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let basic = crate::tests::authenticated_as(&pool, "alice").await;
+        let app = crate::build_app(state.clone());
+
+        let deployment = |org_id: common::OrgId, slug: String| {
+            let pool = pool.clone();
+            async move {
+                let id = Uuid::new_v4();
+                sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
+                    .bind(id).bind(org_id.as_uuid()).bind(slug).execute(&pool).await.unwrap();
+                sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 1, '{}', 'test')")
+                    .bind(id).execute(&pool).await.unwrap();
+                id
+            }
+        };
+        let local_deployment = deployment(local_org, format!("local-{}", Uuid::new_v4().simple())).await;
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let local_task = tasks.create(Uuid::new_v4(), local_repo, "local", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let foreign_task = tasks.create(Uuid::new_v4(), foreign_repo, "foreign", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let foreign_intent = Uuid::new_v4();
+        let local_intent = Uuid::new_v4();
+        for (intent_id, repo_id, task_id, deployment_id) in [
+            (foreign_intent, foreign_repo, foreign_task.id, local_deployment),
+            (local_intent, local_repo, local_task.id, local_deployment),
+        ] {
+            sqlx::query("INSERT INTO managed_job_intent (id, repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, attempt, state, selection_explanation, deployment_catalog_entity_id, max_concurrency) VALUES ($1, $2, $3, $4, $4, 'shared-propose', 1, 1, 'pending', '{}', $5, 1)")
+                .bind(intent_id).bind(repo_id.as_uuid()).bind(task_id).bind(format!("foreign-intent-{intent_id}" )).bind(deployment_id)
+                .execute(&pool).await.unwrap();
+        }
+        let lease_owner = Uuid::new_v4();
+        assert_eq!(list_due_among(&pool, lease_owner, &[foreign_intent]).await.unwrap().len(), 1);
+        assert!(list_due_among(&pool, Uuid::new_v4(), &[local_intent]).await.unwrap().is_empty(), "the foreign pending intent currently consumes the shared slug's only slot");
+
+        let (status, response) = rest(&app, &basic, "POST", format!("/repos/{foreign_repo}/managed-job-intents/{foreign_intent}"), Some(serde_json::json!({
+            "state": "pending", "last_error": "platform Agent Run creation returned HTTP 400 Bad Request",
+            "lease_owner": lease_owner, "expected_state": "pending", "expected_run_id": null
+        }))).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["state"], "blocked", "an intent whose deployment belongs to another organization must stop retrying");
+        let (state_name, held_lease): (String, Option<Uuid>) = sqlx::query_as("SELECT state, lease_owner FROM managed_job_intent WHERE id = $1")
+            .bind(foreign_intent).fetch_one(&pool).await.unwrap();
+        assert_eq!(state_name, "blocked");
+        assert_eq!(held_lease, None, "blocking the invalid intent releases its lease atomically");
+        assert_eq!(list_due_among(&pool, Uuid::new_v4(), &[local_intent]).await.unwrap().len(), 1, "the local task gets the freed slot");
     }
 
     #[tokio::test]
@@ -1913,6 +2118,24 @@ mod managed_retry_tests {
         assert_eq!(reservation.retry.as_ref().map(|retry| retry.profile_attempt), Some(1));
     }
 
+    /// plw 4.48 (REQ-PLW-017): a refusal of an open breaker is not a call to the model: it spends neither the provider attempt limit of
+    /// the profile nor an attempt of the chain, as the budget refusal does not.
+    #[tokio::test]
+    async fn an_open_breaker_refusal_does_not_spend_provider_attempt_limit() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let profile = unique_slug("test-profile");
+        let (repo_id, intent_id, root_run) = fixture_for_profile(&pool, &profile).await;
+        pin_profile_provider_limit(&pool, repo_id, &profile, 1, Some(1)).await;
+        sqlx::query("INSERT INTO agent_run_failure (run_id, class, data) VALUES ($1, 'provider_unavailable', $2)")
+            .bind(root_run).bind(serde_json::json!({"limit_source": "circuit_breaker", "retry_after_seconds": 60}))
+            .execute(&pool).await.unwrap();
+
+        let reservation = reserve_retry_paused(&pool, repo_id, intent_id, root_run, 1, 0, None, false, 1, 172_800).await.unwrap();
+
+        assert_eq!(reservation.decision, "retry_reserved");
+        assert_eq!(reservation.retry.as_ref().map(|retry| retry.profile_attempt), Some(1));
+    }
+
     /// REQ-ACI-011: the retry after a provider failure waits -- the provider's own reset time when the failure
     /// carries one, else the profile's delay, never past the cap of 48 hours -- and the controller's due list leaves it out
     /// until then; any other failure is due at once. The retry row says why it waits.
@@ -1943,6 +2166,12 @@ mod managed_retry_tests {
             let waited = seconds_until(retry.id).await.expect("the retry has a not_before");
             assert!((waited - expected.unwrap()).abs() < 5.0, "{data}: waits {waited} s, expected {expected:?}");
             assert!(!due(intent_id).await, "{data}: the due list leaves a waiting retry out");
+            let facts = metadata::agent_task_event::list(&pool, retry.task_id, 0, 500).await.unwrap();
+            let fact = facts.iter().find(|event| event.data["code"] == "provider_limit").expect("the committed 429 wait has a durable diagnostic");
+            assert_eq!(fact.data["retry_id"], serde_json::json!(retry.id));
+            assert_eq!(fact.data["stage"], "provider_limit");
+            assert!(fact.data["retry_at"].as_str().is_some());
+            assert!(fact.run_id.is_none(), "a planned retry is not a created run");
             assert!(retry.last_error.as_deref().is_some_and(|text| text.contains("provider") && text.contains("starts at")), "{:?}", retry.last_error);
             sqlx::query("UPDATE managed_job_retry SET not_before = now() - interval '1 second' WHERE id = $1").bind(retry.id).execute(&pool).await.unwrap();
             assert!(due(intent_id).await, "{data}: once the pause is over the retry is due");
@@ -2467,6 +2696,183 @@ mod managed_retry_tests {
         assert_eq!(lifted_by.as_deref(), Some("alice"), "the pause records the person who lifted it");
     }
 
+    /// plw 4.49 (REQ-PLW-018, D18): the continuation after a timeout is the only managed child of its parent and has a grant of its own;
+    /// cancelling the task before the Job exists ends the waiting retry, the created run and the grant together; a late timeout of the
+    /// old run on the cancelled task starts nothing; and the task comes back only by the explicit command of a person, which keeps the
+    /// history.
+    #[tokio::test]
+    async fn a_timeout_continuation_has_one_parent_and_a_cancel_ends_it_with_its_grant() {
+        use base64::Engine as _;
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, task_id, retry_id, _deployment) = waiting_retry_fixture(&pool).await;
+        let (child, parent, intent_id): (Uuid, Uuid, Uuid) = sqlx::query_as("SELECT child_run_id, parent_run_id, intent_id FROM managed_job_retry WHERE id = $1").bind(retry_id).fetch_one(&pool).await.unwrap();
+        // The controller creates the run under the reservation, with the grant of the run.
+        let runs = PostgresAgentRunRepository::new(pool.clone());
+        let managed = |id: Uuid, parent: Uuid| NewAgentRun {
+            id, repo_id, system_id: None, spec_change_id: None, agent_task_id: Some(task_id), repository_change_id: None, parent_run_id: Some(parent),
+            subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(), provider: None, model_id: None,
+            profile_id: Some("test-profile".into()), profile_version: Some(1), deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
+            model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        };
+        runs.create(managed(child, parent)).await.unwrap();
+        let grant = auth::pat::create_agent_scoped_for_run(&pool, "controller", "agent-run-managed", None, auth::pat::AgentScope::default(), child).await.unwrap();
+        runs.set_grant_id(child, "controller", grant.id).await.unwrap();
+        sqlx::query("UPDATE managed_job_retry SET state = 'run_created' WHERE id = $1").bind(retry_id).execute(&pool).await.unwrap();
+
+        // One parent, one managed child -- whoever asks for a second one.
+        let second = runs.create(managed(Uuid::new_v4(), parent)).await;
+        assert!(matches!(second, Err(Error::Conflict(_))), "a second managed child of one parent is refused: {second:?}");
+        assert!(!retry_due(&pool, retry_id).await, "the continuation waits for the provider");
+
+        // The task is cancelled before the Job exists: the retry, the created run and its grant end together.
+        PostgresAgentTaskRepository::new(pool.clone()).cancel(task_id).await.unwrap();
+        let (retry_state, run_status, revoked): (String, String, bool) = sqlx::query_as(
+            "SELECT retry.state, run.status, (SELECT revoked_at IS NOT NULL FROM personal_access_token WHERE id = $2)
+               FROM managed_job_retry retry JOIN agent_run run ON run.id = retry.child_run_id WHERE retry.id = $1",
+        ).bind(retry_id).bind(grant.id).fetch_one(&pool).await.unwrap();
+        assert_eq!((retry_state.as_str(), run_status.as_str(), revoked), ("cancelled", "cancelled", true));
+        sqlx::query("UPDATE managed_job_retry SET not_before = now() - interval '1 second' WHERE id = $1").bind(retry_id).execute(&pool).await.unwrap();
+        assert!(!retry_due(&pool, retry_id).await, "a cancelled retry is never due, whatever its clock says");
+
+        // The old run reports its timeout late, on the cancelled task: nothing is reserved and the task stays cancelled.
+        let late = reserve_retry_paused(&pool, repo_id, intent_id, parent, 3, 0, None, false, 1, 172_800).await.unwrap();
+        assert_eq!((late.decision.as_str(), late.retry.is_none()), ("not_retryable", true), "the retry a cancel ended is not handed out again: {late:?}");
+        // The same for a chain that never got as far as a retry: the root run times out after its task was cancelled.
+        let (other_repo, other_intent, other_root) = fixture(&pool).await;
+        classify_root(&pool, other_root, "provider_unavailable").await;
+        let other_task: Uuid = sqlx::query_scalar("SELECT task_id FROM managed_job_intent WHERE id = $1").bind(other_intent).fetch_one(&pool).await.unwrap();
+        PostgresAgentTaskRepository::new(pool.clone()).cancel(other_task).await.unwrap();
+        let never = reserve_retry_paused(&pool, other_repo, other_intent, other_root, 3, 0, None, false, 1, 172_800).await.unwrap();
+        assert_eq!((never.decision.as_str(), never.retry.is_none()), ("not_retryable", true), "a timeout on a cancelled task reserves nothing: {never:?}");
+        let none: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(other_intent).fetch_one(&pool).await.unwrap();
+        assert_eq!(none, 0);
+        let task_status: String = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(task_status, "cancelled", "the task is not revived by the timeout of its last run");
+        let retries: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE task_id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(retries, 1, "and no second row appears");
+
+        // Back to the queue only by the command of a person; an agent is refused and history stays.
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Reopen After Timeout", common::OrgSlug::new(format!("reopen_timeout_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id.as_uuid()).execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        crate::tests::bind_and_invalidate(&state, org_id, "reopen-agent", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let human = crate::tests::authenticated_as(&pool, "alice").await;
+        let agent_token = auth::pat::create_agent(&pool, "reopen-agent", "reopen agent", None).await.unwrap().token;
+        let agent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{agent_token}")));
+        let app = crate::build_app(state.clone());
+        let reopen = |authorization: String| {
+            let (app, uri) = (app.clone(), format!("/repos/{repo_id}/tasks/{task_id}/reopen"));
+            async move {
+                let request = axum::http::Request::builder().method("POST").uri(uri).header("authorization", authorization).header("content-type", "application/json").body(axum::body::Body::from("{}")).unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+        let events_before: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task_event WHERE task_id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(reopen(agent).await, StatusCode::FORBIDDEN, "an agent cannot bring a cancelled task back");
+        let still: String = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(still, "cancelled");
+        assert_eq!(reopen(human).await, StatusCode::OK, "a person can");
+        let (status_now, events_after, history): (String, i64, i64) = sqlx::query_as(
+            "SELECT task.status, (SELECT count(*) FROM agent_task_event WHERE task_id = task.id),
+                    (SELECT count(*) FROM managed_job_retry WHERE task_id = task.id) + (SELECT count(*) FROM agent_run WHERE agent_task_id = task.id)
+               FROM agent_task task WHERE task.id = $1",
+        ).bind(task_id).fetch_one(&pool).await.unwrap();
+        assert!(matches!(status_now.as_str(), "open" | "blocked"), "back in the queue: {status_now}");
+        assert!(events_after > events_before, "the return is on the task's record");
+        assert_eq!(history, 3, "the retry and both runs stay as history: {history}");
+    }
+
+    /// plw 4.49 (REQ-PLW-018, D18): a continuation that already has its Job is cancelled by the existing path for an active run -- the
+    /// controller ends the run -- and that ends its grant too, on the record; the grant cannot be used for a late answer afterwards.
+    #[tokio::test]
+    async fn cancelling_a_continuation_that_has_its_job_revokes_its_grant_on_the_record() {
+        use base64::Engine as _;
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, task_id, retry_id, _deployment) = waiting_retry_fixture(&pool).await;
+        let (child, parent): (Uuid, Uuid) = sqlx::query_as("SELECT child_run_id, parent_run_id FROM managed_job_retry WHERE id = $1").bind(retry_id).fetch_one(&pool).await.unwrap();
+        let runs = PostgresAgentRunRepository::new(pool.clone());
+        runs.create(NewAgentRun {
+            id: child, repo_id, system_id: None, spec_change_id: None, agent_task_id: Some(task_id), repository_change_id: None, parent_run_id: Some(parent),
+            subject: "controller".into(), token_kind: "agent".into(), harness: "managed".into(), provider: None, model_id: None,
+            profile_id: Some("test-profile".into()), profile_version: Some(1), deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
+            model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        }).await.unwrap();
+        let grant = auth::pat::create_agent_scoped_for_run(&pool, "controller", "agent-run-managed", None, auth::pat::AgentScope::default(), child).await.unwrap();
+        runs.set_grant_id(child, "controller", grant.id).await.unwrap();
+        runs.transition(child, "controller", AgentRunStatus::Running, None, None, &AgentRunUsageReport::default()).await.unwrap();
+        sqlx::query("UPDATE managed_job_retry SET state = 'job_created' WHERE id = $1").bind(retry_id).execute(&pool).await.unwrap();
+
+        // The task's own cancel leaves a run past `created` alone: a Job is behind it. The run ends through its own path.
+        PostgresAgentTaskRepository::new(pool.clone()).cancel(task_id).await.unwrap();
+        let (status, revoked): (String, bool) = sqlx::query_as("SELECT status, (SELECT revoked_at IS NOT NULL FROM personal_access_token WHERE id = $2) FROM agent_run WHERE id = $1").bind(child).bind(grant.id).fetch_one(&pool).await.unwrap();
+        assert_eq!((status.as_str(), revoked), ("running", false), "the running continuation is not touched by the task's cancel itself");
+
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Cancel Continuation", common::OrgSlug::new(format!("cancel_cont_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id.as_uuid()).execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, org_id, "controller", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let token = auth::pat::create(&pool, "controller", "controller", None).await.unwrap().token;
+        let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let app = crate::build_app(state.clone());
+        let request = axum::http::Request::builder().method("POST").uri(format!("/repos/{repo_id}/agent-runs/{child}/transition")).header("authorization", basic).header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::json!({"status": "cancelled", "summary": "the task was cancelled"}).to_string())).unwrap();
+        assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+
+        let (status, revoked): (String, bool) = sqlx::query_as("SELECT status, (SELECT revoked_at IS NOT NULL FROM personal_access_token WHERE id = $2) FROM agent_run WHERE id = $1").bind(child).bind(grant.id).fetch_one(&pool).await.unwrap();
+        assert_eq!((status.as_str(), revoked), ("cancelled", true), "the cancelled continuation has no usable grant");
+        let on_record: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_provenance WHERE agent_run_id = $1 AND action = 'revoke_agent_run_grant' AND resource_ref = $2").bind(child).bind(grant.id.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(on_record, 1, "the revocation is on the record of the run");
+    }
+
+    /// plw 4.48 (REQ-PLW-017, D17): a person continuing the task lifts the pause of its deployment, and with it closes the breaker
+    /// that held the pause and ends its series; the breaker moves on to a new generation, so the answer of a request that was in flight
+    /// cannot change it. A breaker of another deployment is left alone.
+    #[tokio::test]
+    async fn lifting_the_pause_by_hand_closes_the_breaker_and_ends_its_series() {
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, task_id, retry_id, deployment) = waiting_retry_fixture(&pool).await;
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Lift Breaker", common::OrgSlug::new(format!("lift_breaker_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id.as_uuid()).execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let other = Uuid::new_v4();
+        for id in [deployment, other] {
+            sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
+                .bind(id).bind(org_id.as_uuid()).bind(format!("lift-{}", id.simple())).execute(&pool).await.unwrap();
+        }
+        // The breaker of the task's deployment is open and the pause holds the deployment; another deployment's breaker is open too.
+        sqlx::query("INSERT INTO model_deployment_breaker (deployment_catalog_entity_id, state, consecutive_failures, generation, opened_at, cooldown_until) VALUES ($1, 'open', 0, 4, now(), now() + interval '300 seconds'), ($2, 'open', 0, 7, now(), now() + interval '300 seconds')")
+            .bind(deployment).bind(other).execute(&pool).await.unwrap();
+        let app = crate::build_app(state.clone());
+        let human = crate::tests::authenticated_as(&pool, "alice").await;
+        let request = axum::http::Request::builder().method("POST").uri(format!("/repos/{repo_id}/tasks/{task_id}/resume-wait")).header("authorization", human).body(axum::body::Body::empty()).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(body["breakers_closed"], 1, "{body}");
+        assert!(retry_due(&pool, retry_id).await);
+
+        let row = |id: Uuid| {
+            let pool = pool.clone();
+            async move { sqlx::query_as::<_, (String, i32, i64, bool)>("SELECT state, consecutive_failures, generation, cooldown_until IS NULL FROM model_deployment_breaker WHERE deployment_catalog_entity_id = $1").bind(id).fetch_one(&pool).await.unwrap() }
+        };
+        assert_eq!(row(deployment).await, ("closed".to_owned(), 0, 5, true), "closed, series ended, a new generation");
+        assert_eq!(row(other).await, ("open".to_owned(), 0, 7, false), "the breaker of a deployment the task does not use is left alone");
+    }
+
     /// REQ-ACI-030 (task 4.4): two controllers reserve the continuation of one parent at the same moment. Exactly one retry
     /// row and one child run result; each caller that gets a retry gets that same child.
     #[tokio::test]
@@ -2858,6 +3264,40 @@ mod managed_retry_tests {
         assert!(mcp_after.get("model_limit_wait").is_none(), "{mcp_after}");
     }
 
+    #[tokio::test]
+    async fn start_diagnostics_are_durable_before_a_run_and_bound_to_the_task() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid()).bind(format!("start-diagnostic-{repo_id}")).bind("/tmp/unused").execute(&pool).await.unwrap();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Diagnostics", common::OrgSlug::new(format!("diag_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org.as_uuid()).execute(&pool).await.unwrap();
+        crate::tests::bind_and_invalidate(&state, org, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let basic = crate::tests::authenticated_as(&pool, "alice").await;
+        let app = crate::build_app(state.clone());
+        let task = PostgresAgentTaskRepository::new(pool.clone()).create(Uuid::new_v4(), repo_id, "diagnose", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let body = serde_json::json!({"operation_key": format!("managed:{repo_id}:{}", task.id), "code": "catalog_unavailable"});
+        for _ in 0..3 {
+            let request = Request::builder().method("POST").uri(format!("/repos/{repo_id}/tasks/{}/start-diagnostics", task.id))
+                .header("authorization", basic.clone()).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::NO_CONTENT);
+        }
+        let events = metadata::agent_task_event::list(&pool, task.id, 0, 100).await.unwrap();
+        let facts: Vec<_> = events.iter().filter(|e| e.kind == "diagnostic").collect();
+        assert_eq!(facts.len(), 1, "polling does not flood history");
+        assert_eq!(facts[0].data["stage"], "configuration");
+        assert_eq!(facts[0].data["code"], "catalog_unavailable");
+        assert!(facts[0].data["last_progress_at"].is_null());
+        assert!(facts[0].run_id.is_none());
+        let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run WHERE agent_task_id = $1").bind(task.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(runs, 0);
+    }
+
     /// STS 1.1 (REQ-STS-001, REQ-STS-003): reserving an intent copies the task's start time and the profile's concurrency
     /// limit onto it, so the lease can later be gated by both without asking the task or the catalog again. A task with no
     /// start time gives an intent with none.
@@ -3113,6 +3553,46 @@ mod managed_retry_tests {
         let relet: bool = due.contains(&queue.ids[0]) || sqlx::query_scalar("SELECT lease_expires_at > now() FROM managed_job_intent WHERE id = $1").bind(queue.ids[0]).fetch_one(&pool).await.unwrap();
 
         assert!(relet, "the intent that owns the profile's only slot must still be reconciled");
+    }
+
+    /// REQ-SCR-001: a never-started run older than the abandonment limit releases its managed profile slot.
+    #[tokio::test]
+    async fn an_abandoned_run_created_intent_does_not_hold_its_profile_slot() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let queue = queue(&pool, 1, &[(AgentTaskPriority::Normal, None), (AgentTaskPriority::Normal, None)]).await;
+        let run_id = Uuid::new_v4();
+        PostgresAgentRunRepository::new(pool.clone())
+            .create(NewAgentRun {
+                id: run_id,
+                repo_id: queue.repo_id,
+                system_id: None,
+                spec_change_id: None,
+                agent_task_id: Some(queue.tasks[0]),
+                repository_change_id: None,
+                parent_run_id: None,
+                subject: "controller".into(),
+                token_kind: "agent".into(),
+                harness: "managed".into(),
+                provider: None,
+                model_id: None,
+                profile_id: Some(queue.profile.clone()),
+                profile_version: Some(1),
+                deployment_id: None,
+                deployment_catalog_entity_id: None,
+                deployment_version: None,
+                model_secret_store: None,
+                model_secret_name: None,
+                model_secret_version: None,
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE agent_run SET created_at = now() - interval '25 hours' WHERE id = $1").bind(run_id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE managed_job_intent SET state = 'run_created', run_id = $2 WHERE id = $1")
+            .bind(queue.ids[0]).bind(run_id).execute(&pool).await.unwrap();
+
+        let waiting = queue.sweep_and_leased().await;
+
+        assert!(waiting.contains(&queue.ids[1]), "the abandoned run no longer owns the only profile slot: {waiting:?}");
     }
 
     /// REQ-STS-003 (live run 4.1): the attempts of a chain after the first run under the retry's own run, and the intent still
@@ -3562,5 +4042,114 @@ mod managed_retry_tests {
         execution_for(&pool, queue.repo_id, queue.tasks[1], "paused").await;
         let held = wait_of(queue.tasks[1]).await;
         assert_eq!(held["dispatch_wait"]["reason"].as_str(), Some("execution_paused"), "{held}");
+    }
+
+    #[tokio::test]
+    async fn active_time_budget_counts_run_time_but_excludes_retry_wait() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        sqlx::query(
+            "UPDATE agent_run SET started_at = now() - interval '1 day',
+                                  finished_at = now() - interval '1 day' + interval '3 seconds'
+              WHERE id = $1",
+        )
+        .bind(root_run)
+        .execute(&pool)
+        .await
+        .unwrap();
+        classify_root(&pool, root_run, "provider_unavailable").await;
+
+        let first = reserve_retry_paused_with_active_time(
+            &pool, repo_id, intent_id, root_run, 3, 0, None, false, 300, 172_800, Some(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.decision, "retry_reserved");
+        let first_retry = first.retry.unwrap();
+        assert_eq!(first_retry.active_time_remaining_seconds, Some(7), "the root run spends 3 of 10 seconds");
+        let waiting: bool = sqlx::query_scalar("SELECT not_before > now() FROM managed_job_retry WHERE id = $1")
+            .bind(first_retry.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(waiting, "provider backoff is scheduled");
+        sqlx::query("UPDATE managed_job_retry SET created_at = now() - interval '1 day', not_before = now() - interval '1 second' WHERE id = $1")
+            .bind(first_retry.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        fail_reserved_child(&pool, repo_id, intent_id, &first_retry, "test_failed").await;
+        sqlx::query(
+            "UPDATE agent_run SET started_at = now() - interval '10 seconds',
+                                  finished_at = now() - interval '6 seconds'
+              WHERE id = $1",
+        )
+        .bind(first_retry.child_run_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let second = reserve_retry_paused_with_active_time(
+            &pool, repo_id, intent_id, first_retry.child_run_id, 3, 0, None, false, 300, 172_800, Some(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.decision, "retry_reserved");
+        assert_eq!(second.retry.unwrap().active_time_remaining_seconds, Some(3), "the 4-second retry run spends from the same cumulative budget; the long wait did not");
+    }
+
+    #[tokio::test]
+    async fn active_time_unknown_timestamps_stop_retry_durably() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        sqlx::query("UPDATE agent_run SET started_at = NULL WHERE id = $1")
+            .bind(root_run)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let stopped = reserve_retry_paused_with_active_time(
+            &pool, repo_id, intent_id, root_run, 3, 0, None, false, 300, 172_800, Some(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped.decision, "exhausted");
+        assert!(stopped.retry.is_none(), "unknown duration is not treated as zero");
+        let (state, last_error): (String, String) = sqlx::query_as(
+            "SELECT state, last_error FROM managed_job_intent WHERE id = $1",
+        )
+        .bind(intent_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, "blocked");
+        assert!(last_error.contains("unknown"), "{last_error}");
+    }
+
+    #[tokio::test]
+    async fn active_time_budget_exhaustion_does_not_reserve_another_attempt() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        sqlx::query(
+            "UPDATE agent_run SET started_at = now() - interval '10 seconds', finished_at = now() WHERE id = $1",
+        )
+        .bind(root_run)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let stopped = reserve_retry_paused_with_active_time(
+            &pool, repo_id, intent_id, root_run, 3, 0, None, false, 300, 172_800, Some(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped.decision, "exhausted");
+        assert!(stopped.retry.is_none());
+        let last_error: String = sqlx::query_scalar("SELECT last_error FROM managed_job_intent WHERE id = $1")
+            .bind(intent_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(last_error.contains("10s used of 10s"), "{last_error}");
     }
 }

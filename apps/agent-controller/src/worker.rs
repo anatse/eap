@@ -10,7 +10,7 @@ use std::{
     collections::BTreeMap,
     env,
     path::{Component, Path, PathBuf},
-    process::Stdio,
+    process::{Command as GitCommand, Stdio},
 };
 use tokio::{
     fs,
@@ -44,11 +44,24 @@ const SEARCH_LINES_PER_FILE: usize = 4;
 const SEARCH_MAX_MATCHES: usize = 40;
 const SEARCH_LINE_MAX_CHARS: usize = 200;
 
-/// How many characters of messages a model request carries when the deployment declares no history budget.
-/// About 100k tokens: inside every context window the coding role is admitted to. Live stand 2026-10-01
-/// (task 8.7): without a bound, 30-odd file reads made one request of ~265k tokens and the provider
-/// refused it with 400, ending the attempt.
-const DEFAULT_TOOL_HISTORY_CHARS: usize = 400_000;
+fn git_blob_sha(bytes: &[u8], workspace: &Path) -> Result<String> {
+    use std::io::Write;
+    let mut child = GitCommand::new("git")
+        .args(["hash-object", "--stdin"])
+        .current_dir(workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start git hash-object for checkpoint source")?;
+    child.stdin.take().context("git hash-object stdin is unavailable")?.write_all(bytes)
+        .context("write checkpoint source to git hash-object")?;
+    let output = child.wait_with_output().context("wait for git hash-object")?;
+    if !output.status.success() {
+        bail!("git hash-object failed: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    Ok(String::from_utf8(output.stdout).context("git returned a non-UTF-8 blob hash")?.trim().to_owned())
+}
 
 /// The harness events that are milestones of an attempt and go to the platform (task 5.1): the platform keeps the
 /// same list and refuses any other. Everything else (every turn, every tool call) stays in the Job's log.
@@ -75,43 +88,459 @@ fn clip_strings(value: &mut Value, max_chars: usize) {
     }
 }
 
-/// The newest messages that are never cut: the model's last rounds are what it is working on.
-const KEPT_RECENT_MESSAGES: usize = 8;
+const MASKED_OBSERVATION_FORMAT_VERSION: u64 = 1;
 
-fn message_chars(message: &Value) -> usize {
-    let content = message["content"].as_str().map_or(0, |text| text.chars().count());
-    let calls: usize = message["tool_calls"].as_array().into_iter().flatten().map(|call| call.to_string().chars().count()).sum();
-    content + calls
+/// The loops whose requests carry earlier tool results: the request to the model is masked for these (REQ-HTE-001).
+fn masks_old_observations(origin: &str) -> bool {
+    matches!(origin, "coding-edit" | "propose" | "explore")
 }
 
-/// Cuts the oldest tool results out of `messages` until they fit `budget` characters: each is replaced by a
-/// short note, so every assistant tool call keeps its answer and the order is unchanged. Only tool results are
-/// cut -- the context and the task, the model's own words and its calls stay -- and not the newest
-/// [`KEPT_RECENT_MESSAGES`]. Returns how many results were cut and how many characters that freed.
-fn fit_tool_history(messages: &mut [Value], budget: usize) -> (usize, usize) {
-    let mut total: usize = messages.iter().map(message_chars).sum();
-    let newest_kept = messages.len().saturating_sub(KEPT_RECENT_MESSAGES);
-    let (mut cut, mut freed) = (0, 0);
-    for message in messages.iter_mut().take(newest_kept) {
-        if total <= budget {
-            break;
+fn is_maskable_read_only_tool(name: &str) -> bool {
+    matches!(name,
+        "workspace__read_file" | "workspace__list_files" | "workspace__search_code" |
+        "workspace__search_files" | "mcp__get_file_content" | "mcp__search_code" |
+        "mcp__get_repo_tree" | "mcp__search_commits" | "mcp__semantic_search_files" |
+        "mcp__semantic_search_code" | "mcp__semantic_search_specifications" |
+        "mcp__semantic_search_architecture" | "mcp__find_code_references" |
+        "mcp__get_requirement" | "mcp__list_capabilities")
+}
+
+fn is_error_observation(value: &Value) -> bool {
+    value["isError"].as_bool() == Some(true) || value.get("error").is_some()
+}
+
+/// The pointer that stands for a successful read of a file at an immutable source. It carries what an exact re-read
+/// needs -- the path, the lines that were issued and the `source_sha` -- or there is no pointer: a result without
+/// those coordinates is not masked, because the model could not get the same bytes back.
+fn pinned_read_pointer(observation: &Value, arguments: &Value, repository_id: &str) -> Option<Value> {
+    let source_sha = observation["source_sha"].as_str().filter(|sha| is_git_object_id(sha))?;
+    let path = observation["path"].as_str()?;
+    let (start_line, end_line) = (observation["start_line"].as_u64()?, observation["end_line"].as_u64()?);
+    let mut source = json!({
+        "repository_id": arguments["repo_id"].as_str().unwrap_or(repository_id),
+        "source_sha": source_sha, "path": path, "start_line": start_line, "end_line": end_line,
+    });
+    for field in ["total_lines", "truncated", "next_cursor"] {
+        if let Some(value) = observation.get(field) {
+            source[field] = value.clone();
         }
+    }
+    Some(json!({
+        "observation_masked": true,
+        "formatter_version": MASKED_OBSERVATION_FORMAT_VERSION,
+        "source": source,
+        "arguments": arguments,
+        "note": "An older result, left out of this request. Read these lines again with the same arguments: at this source_sha they are the same."
+    }))
+}
+
+/// The pointer that stands for the successful read-only result `content` of call `call_id`, as text: a pinned read by its coordinates,
+/// any other result by this run's journal entry (only when the journal is on, since that is where the original stays). `None` for an
+/// error, a result already replaced, or one that has no way back. The same input gives the same bytes every time.
+fn observation_pointer(call_id: &str, arguments: &Value, content: &str, repository_id: &str, run_id: &str, journal_enabled: bool) -> Option<String> {
+    let result = serde_json::from_str::<Value>(content).ok()?;
+    if is_error_observation(&result) || result["observation_masked"] == true || result["observation_reused"] == true {
+        return None;
+    }
+    let observation = result.get("structuredContent").filter(|item| item.is_object()).unwrap_or(&result);
+    let pointer = if observation.get("source_sha").is_some() || observation.get("source_ref").is_some() {
+        pinned_read_pointer(observation, arguments, repository_id)
+    } else if journal_enabled {
+        Some(json!({
+            "observation_masked": true,
+            "formatter_version": MASKED_OBSERVATION_FORMAT_VERSION,
+            "tool_call_id": call_id,
+            "original_source": { "run_id": run_id, "journal_kind": "tool_call", "call_id": call_id },
+            "note": "Restore the exact result from this run's journal entry; do not refetch from the current branch."
+        }))
+    } else {
+        None
+    };
+    pointer.map(|pointer| pointer.to_string())
+}
+
+/// The newest rounds of tool results that the bound on the input leaves whole while older ones can still make room.
+const INPUT_BOUND_KEPT_RECENT_ROUNDS: usize = 4;
+
+/// What the bound on the input did to one request copy.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct InputBound {
+    /// The estimate of the request copy after the bound, in characters of its serialized messages and tools.
+    chars: usize,
+    /// Results replaced by this step, and the characters it freed; `None` when the request stayed under the upper mark.
+    step: Option<(usize, usize)>,
+    /// How many results are replaced in this copy, by this step and the ones before it.
+    replaced: usize,
+}
+
+fn serialized_chars(value: &Value) -> usize {
+    value.to_string().chars().count()
+}
+
+/// Bring the request copy `messages` under the upper mark of `budget` by chunked compaction (REQ-MAR-006, D5). The calls in `compacted` --
+/// the ones earlier steps replaced -- are replaced again, each by the same pointer, so a request is only appended to between steps. When
+/// the estimate is over `high_chars`, completed read-only results are replaced oldest first until it is at `low_chars`, newest rounds last;
+/// the results the model has not been shown yet (the round that ends the history), errors, writes, and the rest of the message list stay.
+/// The caller refuses the request when `chars` is still over `high_chars`: what is left is the part that must be sent.
+fn bound_request_input(messages: &mut [Value], tools: &[Value], budget: agent_controller_core::InputBudgetProfile, compacted: &mut std::collections::BTreeSet<String>, repository_id: &str, run_id: &str, journal_enabled: bool) -> InputBound {
+    let mut calls = std::collections::HashMap::<String, (String, Value)>::new();
+    let mut rounds: Vec<Vec<String>> = Vec::new();
+    for message in messages.iter() {
+        let round_calls = message["tool_calls"].as_array().filter(|round_calls| message["role"] == "assistant" && !round_calls.is_empty());
+        let Some(round_calls) = round_calls else { continue };
+        let mut ids = Vec::new();
+        for call in round_calls {
+            let (Some(id), Some(name)) = (call["id"].as_str(), call["function"]["name"].as_str()) else { continue };
+            let arguments = match call["function"]["arguments"].as_str() {
+                Some(raw) => serde_json::from_str::<Value>(raw).unwrap_or(Value::Null),
+                None => call["function"]["arguments"].clone(),
+            };
+            calls.insert(id.to_owned(), (name.to_owned(), arguments));
+            ids.push(id.to_owned());
+        }
+        rounds.push(ids);
+    }
+    let tools_chars = tools.iter().map(serialized_chars).sum::<usize>();
+    let mut replaced = 0usize;
+    let replace = |message: &mut Value, call_id: &str, arguments: &Value| -> Option<usize> {
+        let content = message["content"].as_str()?;
+        let pointer = observation_pointer(call_id, arguments, content, repository_id, run_id, journal_enabled)?;
+        let (was, now) = (serialized_chars(&Value::String(content.to_owned())), serialized_chars(&Value::String(pointer.clone())));
+        if now >= was {
+            return None;
+        }
+        message["content"] = Value::String(pointer);
+        Some(was - now)
+    };
+    // The steps before this one: the same calls, the same pointers.
+    for message in messages.iter_mut() {
         if message["role"] != "tool" {
             continue;
         }
-        let was = message_chars(message);
-        let note = format!("[tool output removed to fit the model's context: {was} characters]");
-        if was <= note.chars().count() {
+        let Some(call_id) = message["tool_call_id"].as_str().map(str::to_owned) else { continue };
+        if !compacted.contains(&call_id) {
             continue;
         }
-        message["content"] = Value::String(note.clone());
-        let saved = was - note.chars().count();
-        total -= saved;
-        freed += saved;
-        cut += 1;
+        let Some((_, arguments)) = calls.get(&call_id) else { continue };
+        if replace(message, &call_id, arguments).is_some() {
+            replaced += 1;
+        }
     }
-    (cut, freed)
+    let mut chars = serialized_chars(&Value::Array(messages.to_vec())) + tools_chars;
+    if chars <= budget.high_chars {
+        return InputBound { chars, step: None, replaced };
+    }
+    // Results of the newest round have not been shown to the model yet: they are the part that must be sent.
+    let shown = rounds.len().saturating_sub(1);
+    let kept_from = rounds.len().saturating_sub(INPUT_BOUND_KEPT_RECENT_ROUNDS);
+    let round_of: std::collections::HashMap<&str, usize> = rounds.iter().enumerate().flat_map(|(index, ids)| ids.iter().map(move |id| (id.as_str(), index))).collect();
+    let (mut results, mut freed) = (0usize, 0usize);
+    // First the rounds older than the newest few; only when that is not enough, the few as well (oldest first, the newest round never).
+    for limit in [kept_from, shown] {
+        for message in messages.iter_mut() {
+            if chars <= budget.low_chars {
+                break;
+            }
+            if message["role"] != "tool" {
+                continue;
+            }
+            let Some(call_id) = message["tool_call_id"].as_str().map(str::to_owned) else { continue };
+            let Some((tool, arguments)) = calls.get(&call_id) else { continue };
+            if !is_maskable_read_only_tool(tool) || compacted.contains(&call_id) || round_of.get(call_id.as_str()).is_none_or(|round| *round >= limit) {
+                continue;
+            }
+            if let Some(saved) = replace(message, &call_id, arguments) {
+                compacted.insert(call_id);
+                chars = chars.saturating_sub(saved);
+                freed += saved;
+                results += 1;
+            }
+        }
+        if chars <= budget.high_chars {
+            break;
+        }
+    }
+    InputBound { chars, step: (results > 0).then_some((results, freed)), replaced: replaced + results }
 }
+
+/// Replace, in the request-only copy `messages`, a successful read-only result older than `profile.window_rounds` tool
+/// rounds and longer than `profile.min_chars` with a pointer (REQ-HTE-001). Errors, results inside the window and
+/// pointers already made stay as they are. A read of a pinned source is replaced by its coordinates; any other result
+/// by a reference to this run's journal, and only when the journal is on, since that is where the original stays.
+/// The loop's own history and its checkpoint are never given to this function. Returns the number of results replaced and
+/// the characters saved.
+fn mask_old_read_only_observations(messages: &mut [Value], profile: agent_controller_core::MaskingProfile, repository_id: &str, run_id: &str, journal_enabled: bool) -> (usize, usize) {
+    let mut calls = std::collections::HashMap::<String, (String, Value)>::new();
+    for message in messages.iter() {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            let (Some(id), Some(name)) = (call["id"].as_str(), call["function"]["name"].as_str()) else { continue };
+            let arguments = match call["function"]["arguments"].as_str() {
+                Some(raw) => serde_json::from_str::<Value>(raw).unwrap_or(Value::Null),
+                None => call["function"]["arguments"].clone(),
+            };
+            calls.insert(id.to_owned(), (name.to_owned(), arguments));
+        }
+    }
+
+    let mut recent_call_ids = std::collections::HashSet::<String>::new();
+    let mut recent_turns = 0usize;
+    for message in messages.iter().rev() {
+        let round_calls = message["tool_calls"].as_array().filter(|round_calls| message["role"] == "assistant" && !round_calls.is_empty());
+        let Some(round_calls) = round_calls else { continue };
+        recent_turns += 1;
+        if recent_turns > profile.window_rounds {
+            break;
+        }
+        recent_call_ids.extend(round_calls.iter().filter_map(|call| call["id"].as_str().map(str::to_owned)));
+    }
+
+    let (mut masked, mut saved) = (0, 0);
+    for message in messages.iter_mut() {
+        if message["role"] != "tool" {
+            continue;
+        }
+        let Some(call_id) = message["tool_call_id"].as_str().map(str::to_owned) else { continue };
+        let Some((tool, arguments)) = calls.get(&call_id) else { continue };
+        if !is_maskable_read_only_tool(tool) || recent_call_ids.contains(&call_id) {
+            continue;
+        }
+        let Some(content) = message["content"].as_str() else { continue };
+        let was = content.chars().count();
+        if was < profile.min_chars {
+            continue;
+        }
+        let Some(pointer) = observation_pointer(&call_id, arguments, content, repository_id, run_id, journal_enabled) else { continue };
+        let now = pointer.chars().count();
+        if now >= was {
+            continue;
+        }
+        message["content"] = Value::String(pointer);
+        saved += was - now;
+        masked += 1;
+    }
+    (masked, saved)
+}
+
+/// Remove only byte-for-byte repeated repository context from working-agreement results.
+/// Keep every scoped rule and the newest full context available to the model.
+fn deduplicate_agreement_context(messages: &mut [Value]) -> (usize, usize) {
+    let mut names = std::collections::HashMap::<String, String>::new();
+    for message in messages.iter() {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(name)) = (call["id"].as_str(), call["function"]["name"].as_str()) {
+                names.insert(id.to_owned(), name.to_owned());
+            }
+        }
+    }
+
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut removed = 0;
+    let mut saved_chars = 0;
+    for message in messages.iter_mut().rev() {
+        if message["role"] != "tool"
+            || !message["tool_call_id"].as_str().and_then(|id| names.get(id)).is_some_and(|name| name.ends_with("get_working_agreement"))
+        {
+            continue;
+        }
+        let Some(content) = message["content"].as_str() else { continue };
+        let Ok(mut result) = serde_json::from_str::<Value>(content) else { continue };
+        let scoped = if result.get("structuredContent").is_some_and(Value::is_object) {
+            result.get_mut("structuredContent").expect("structured content was checked as an object")
+        } else {
+            &mut result
+        };
+        let Some(context) = scoped.get("context").and_then(Value::as_str) else { continue };
+        if seen.insert(context.to_owned()) {
+            continue;
+        }
+        let before = content.chars().count();
+        if let Some(fields) = scoped.as_object_mut() {
+            fields.remove("context");
+            fields.insert("context_reused".into(), json!(true));
+        }
+        let compacted = result.to_string();
+        saved_chars += before.saturating_sub(compacted.chars().count());
+        message["content"] = Value::String(compacted);
+        removed += 1;
+    }
+    (removed, saved_chars)
+}
+
+const PINNED_OBSERVATION_FORMAT_VERSION: u64 = 1;
+
+fn is_git_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Compact only successful observations from immutable source reads. The MCP call has already passed
+/// through the live authorization path before its result reaches this request-only copy.
+fn deduplicate_pinned_read_observations(messages: &mut [Value], repository_id: &str) -> (usize, usize) {
+    let mut calls = std::collections::HashMap::<String, (String, Value)>::new();
+    for message in messages.iter() {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            let (Some(id), Some(name)) = (call["id"].as_str(), call["function"]["name"].as_str()) else { continue };
+            let arguments = match call["function"]["arguments"].as_str() {
+                Some(value) => match serde_json::from_str::<Value>(value) {
+                    Ok(arguments) => arguments,
+                    Err(_) => continue,
+                },
+                None => call["function"]["arguments"].clone(),
+            };
+            calls.insert(id.to_owned(), (name.to_owned(), arguments));
+        }
+    }
+
+    let mut seen = std::collections::HashMap::<String, String>::new();
+    let mut key_by_call_id = std::collections::HashMap::<String, String>::new();
+    let mut reused = 0;
+    let mut saved_chars = 0;
+    for message in messages.iter_mut() {
+        if message["role"] != "tool" {
+            continue;
+        }
+        let Some(call_id) = message["tool_call_id"].as_str().map(str::to_owned) else { continue };
+        let Some((tool, arguments)) = calls.get(&call_id) else { continue };
+        if !matches!(tool.as_str(), "mcp__get_file_content" | "mcp__search_code") {
+            continue;
+        }
+        let Some(content) = message["content"].as_str() else { continue };
+        let Ok(result) = serde_json::from_str::<Value>(content) else { continue };
+        if result["isError"].as_bool() == Some(true) || result.get("error").is_some() {
+            continue;
+        }
+        let observation = result.get("structuredContent").filter(|value| value.is_object()).unwrap_or(&result);
+        if observation["formatter_version"].as_u64() == Some(PINNED_OBSERVATION_FORMAT_VERSION)
+            && let Some(original_id) = observation["observation_reused_from_call_id"].as_str()
+            && let Some(key) = key_by_call_id.get(original_id).cloned() {
+                key_by_call_id.insert(call_id, key);
+                continue;
+            }
+        let Some(source_sha) = observation["source_sha"].as_str().filter(|sha| is_git_object_id(sha)) else { continue };
+        let scope_repository = arguments["repo_id"].as_str().unwrap_or(repository_id);
+        let key = json!({
+            "formatter_version": PINNED_OBSERVATION_FORMAT_VERSION,
+            "repository_id": scope_repository,
+            "tool": tool,
+            "arguments": arguments,
+            "source_sha": source_sha,
+            "observation": observation,
+        }).to_string();
+        key_by_call_id.insert(call_id.clone(), key.clone());
+        let Some(original_id) = seen.get(&key) else {
+            seen.insert(key, call_id);
+            continue;
+        };
+
+        let mut source = json!({"repository_id": scope_repository, "source_sha": source_sha});
+        for field in ["path", "start_line", "end_line", "total_lines", "truncated", "next_cursor"] {
+            if let Some(value) = observation.get(field) {
+                source[field] = value.clone();
+            }
+        }
+        let replacement = json!({
+            "observation_reused": true,
+            "formatter_version": PINNED_OBSERVATION_FORMAT_VERSION,
+            "observation_reused_from_call_id": original_id,
+            "source": source,
+            "arguments": arguments,
+            "note": "This pinned read succeeded again. Full observation remains in the referenced tool result."
+        }).to_string();
+        let original_chars = content.chars().count();
+        let replacement_chars = replacement.chars().count();
+        if replacement_chars < original_chars {
+            saved_chars += original_chars - replacement_chars;
+            message["content"] = Value::String(replacement);
+            reused += 1;
+        }
+    }
+    (reused, saved_chars)
+}
+
+#[cfg(test)]
+mod pinned_observation_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_successful_file_read_uses_pointer_to_original_observation() {
+        let source_sha = "a".repeat(40);
+        let arguments = json!({"repo_id":"repo-1","path":"src/lib.rs","ref":"master","start_line":1,"end_line":2});
+        let source_content = "pub fn answer() {}\n".repeat(40);
+        let result = json!({"structuredContent":{
+            "path":"src/lib.rs","source_sha":source_sha,"content":source_content,
+            "start_line":1,"end_line":40,"total_lines":40,"truncated":false
+        }});
+        let call = |id: &str| json!({"id":id,"type":"function","function":{
+            "name":"mcp__get_file_content","arguments":arguments.to_string()
+        }});
+        let mut messages = vec![
+            json!({"role":"assistant","tool_calls":[call("read-1")]}),
+            json!({"role":"tool","tool_call_id":"read-1","content":result.to_string()}),
+            json!({"role":"assistant","tool_calls":[call("read-2")]}),
+            json!({"role":"tool","tool_call_id":"read-2","content":result.to_string()}),
+        ];
+
+        let (reused, saved_chars) = deduplicate_pinned_read_observations(&mut messages, "repo-1");
+
+        assert_eq!(reused, 1);
+        assert!(saved_chars > 0);
+        assert_eq!(messages[1]["content"], result.to_string(), "keep original evidence");
+        let pointer: Value = serde_json::from_str(messages[3]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(pointer["observation_reused_from_call_id"], "read-1");
+        assert_eq!(pointer["source"]["source_sha"], source_sha);
+        assert_eq!(pointer["source"]["path"], "src/lib.rs");
+    }
+
+    #[test]
+    fn observations_from_different_commits_are_not_reused() {
+        let arguments = json!({"repo_id":"repo-1","path":"src/lib.rs","ref":"master"});
+        let call = |id: &str| json!({"id":id,"type":"function","function":{
+            "name":"mcp__get_file_content","arguments":arguments.to_string()
+        }});
+        let result = |sha: &str| json!({"structuredContent":{
+            "path":"src/lib.rs","source_sha":sha,"content":"pub fn answer() {}\n"
+        }}).to_string();
+        let mut messages = vec![
+            json!({"role":"assistant","tool_calls":[call("read-1")]}),
+            json!({"role":"tool","tool_call_id":"read-1","content":result(&"a".repeat(40))}),
+            json!({"role":"assistant","tool_calls":[call("read-2")]}),
+            json!({"role":"tool","tool_call_id":"read-2","content":result(&"b".repeat(40))}),
+        ];
+
+        let (reused, _) = deduplicate_pinned_read_observations(&mut messages, "repo-1");
+
+        assert_eq!(reused, 0);
+    }
+
+    #[test]
+    fn mutable_status_result_is_never_compacted_as_a_pinned_observation() {
+        let result = json!({"structuredContent":{"status":"OPEN","updated_at":"now"}});
+        let call = |id: &str| json!({"id":id,"type":"function","function":{
+            "name":"mcp__get_merge_request_feedback","arguments":"{}"
+        }});
+        let mut messages = vec![
+            json!({"role":"assistant","tool_calls":[call("status-1")]}),
+            json!({"role":"tool","tool_call_id":"status-1","content":result.to_string()}),
+            json!({"role":"assistant","tool_calls":[call("status-2")]}),
+            json!({"role":"tool","tool_call_id":"status-2","content":result.to_string()}),
+        ];
+        let before = messages.clone();
+
+        let (reused, saved_chars) = deduplicate_pinned_read_observations(&mut messages, "repo-1");
+
+        assert_eq!((reused, saved_chars), (0, 0));
+        assert_eq!(messages, before);
+    }
+}
+
 const MAX_MODEL_ROUNDS: usize = 32;
 
 /// What one worker Job is for. `Coding` is the original behaviour, unchanged;
@@ -130,6 +559,26 @@ impl WorkerMode {
     /// Explore and propose never check out, edit, commit or run a command.
     pub fn is_read_only(self) -> bool {
         matches!(self, WorkerMode::Explore | WorkerMode::Propose)
+    }
+}
+
+/// Who admits a model request and reports its usage (REQ-MGW-008). The controller pins the mode on the run and hands it to the Job.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GatewayMode {
+    /// No gateway: the worker admits, calls the provider and reports.
+    Direct,
+    /// The call goes through the gateway, but the worker still admits and reports; the gateway only observes.
+    Shadow,
+    /// The gateway admits, calls and writes the ledger; the worker does neither admit nor report.
+    Enforce,
+}
+
+fn parse_gateway_mode(value: &str) -> Result<GatewayMode> {
+    match value.trim() {
+        "" => Ok(GatewayMode::Direct),
+        "shadow" => Ok(GatewayMode::Shadow),
+        "enforce" => Ok(GatewayMode::Enforce),
+        other => bail!("AGENT_WORKER_GATEWAY_MODE must be shadow or enforce when set, got {other}"),
     }
 }
 
@@ -161,6 +610,10 @@ pub struct WorkerConfig {
     /// How long a model request may stay silent before it is given up: the deployment's setting
     /// (`AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS`), 180 s when the controller names none.
     pub model_request_timeout: Duration,
+    pub gateway_mode: GatewayMode,
+    /// Profile-pinned limits shared by coding, explore and propose workers.
+    pub max_model_rounds: usize,
+    pub max_tool_calls: usize,
     pub task_prompt: String,
     pub check_command: Vec<String>,
     /// agent-coding-iteration REQ-ACI-013: commands run in order before
@@ -185,6 +638,10 @@ pub struct WorkerConfig {
     /// The deployment's history budget in characters
     /// (`AGENT_WORKER_HISTORY_MAX_CHARS`); `None` means it declares none.
     pub history_max_chars: Option<usize>,
+    /// The deployment's masking window (REQ-HTE-001). None: the default window.
+    pub masking: Option<agent_controller_core::MaskingProfile>,
+    /// The deployment's marks for the input of a coding request (`AGENT_WORKER_INPUT_BUDGET`). None: the default marks.
+    pub input_budget: Option<agent_controller_core::InputBudgetProfile>,
     /// REQ-ACI-018: the process definition a coding run walks (`AGENT_WORKER_PROCESS`, JSON, put there by
     /// the controller from the profile's `process_ref`); `None` means the built-in default.
     pub process: Option<agent_controller_core::ProcessDefinition>,
@@ -236,6 +693,16 @@ impl WorkerConfig {
                 required(name)
             }
         };
+        let max_model_rounds = env::var("AGENT_WORKER_MAX_MODEL_ROUNDS").unwrap_or_else(|_| "32".into())
+            .parse::<usize>().context("AGENT_WORKER_MAX_MODEL_ROUNDS must be an integer")?;
+        let max_tool_calls = env::var("AGENT_WORKER_MAX_TOOL_CALLS").unwrap_or_else(|_| "256".into())
+            .parse::<usize>().context("AGENT_WORKER_MAX_TOOL_CALLS must be an integer")?;
+        if !(1..=128).contains(&max_model_rounds) {
+            bail!("AGENT_WORKER_MAX_MODEL_ROUNDS must be between 1 and 128");
+        }
+        if !(1..=4096).contains(&max_tool_calls) {
+            bail!("AGENT_WORKER_MAX_TOOL_CALLS must be between 1 and 4096");
+        }
         Ok(Self {
             mode,
             repository_id: required("AGENT_WORKER_REPOSITORY_ID")?,
@@ -261,6 +728,9 @@ impl WorkerConfig {
                     .unwrap_or_else(|_| "standard".into()),
             )?,
             model_request_timeout: request_timeout_from_env("AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS")?,
+            gateway_mode: parse_gateway_mode(&env::var("AGENT_WORKER_GATEWAY_MODE").unwrap_or_default())?,
+            max_model_rounds,
+            max_tool_calls,
             task_prompt: required("AGENT_WORKER_TASK_PROMPT")?,
             check_command,
             proof_stages,
@@ -275,6 +745,8 @@ impl WorkerConfig {
             skills: skills::parse_skills_profile(&env::var("AGENT_WORKER_SKILLS").unwrap_or_default())?,
             stage_skillsets: skills::parse_stage_skillsets(&env::var("AGENT_WORKER_STAGE_SKILLSETS").unwrap_or_default())?,
             history_max_chars: history::parse_history_budget(&env::var("AGENT_WORKER_HISTORY_MAX_CHARS").unwrap_or_default())?,
+            masking: parse_masking_profile(&env::var("AGENT_WORKER_MASKING").unwrap_or_default())?,
+            input_budget: parse_input_budget_profile(&env::var("AGENT_WORKER_INPUT_BUDGET").unwrap_or_default())?,
             process: parse_process(&env::var("AGENT_WORKER_PROCESS").unwrap_or_default())?,
             advisor: advisor::advisor_from_env()?,
         })
@@ -300,6 +772,26 @@ fn parse_process(text: &str) -> Result<Option<agent_controller_core::ProcessDefi
 pub enum ModelToolCallMode {
     Standard,
     OllamaJsonContent,
+}
+
+/// `AGENT_WORKER_MASKING`: the deployment's masking profile as JSON; empty means the default window.
+fn parse_masking_profile(raw: &str) -> Result<Option<agent_controller_core::MaskingProfile>> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let profile: agent_controller_core::MaskingProfile = serde_json::from_str(raw).context("AGENT_WORKER_MASKING is not a valid masking profile")?;
+    profile.validate().map_err(|reason| anyhow!("AGENT_WORKER_MASKING: {reason}"))?;
+    Ok(Some(profile))
+}
+
+/// `AGENT_WORKER_INPUT_BUDGET`: the deployment's input marks as JSON; empty means the default marks.
+fn parse_input_budget_profile(raw: &str) -> Result<Option<agent_controller_core::InputBudgetProfile>> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let profile: agent_controller_core::InputBudgetProfile = serde_json::from_str(raw).context("AGENT_WORKER_INPUT_BUDGET is not a valid input budget")?;
+    profile.validate().map_err(|reason| anyhow!("AGENT_WORKER_INPUT_BUDGET: {reason}"))?;
+    Ok(Some(profile))
 }
 
 fn parse_model_tool_call_mode(value: &str) -> Result<ModelToolCallMode> {
@@ -411,6 +903,8 @@ pub enum HarnessEvent {
     /// completes: a manual run that answers no conversation question has
     /// nowhere to publish, and the answer is in the events regardless.
     ExplorePublishFailed { error: String },
+    /// A read-only worker repeated an unchanged pinned observation after the answer reminder.
+    NoProgress { stage: String, tool: String, fingerprint: String, repeated_calls: usize },
     /// Tool skills went into the model's context: which tools, which did not
     /// fit the profile's budget, and how many characters they took.
     SkillsInjected { tools: Vec<String>, omitted: Vec<String>, chars: usize, notes_chars: usize },
@@ -434,11 +928,58 @@ pub enum HarnessEvent {
     ContextUnavailable { error: String },
 }
 
+/// State for detecting a repeated read-only observation without treating a changed source or an effect as repetition.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct NoProgressFingerprint {
+    last: Option<String>,
+    repeats: usize,
+}
+
+fn is_read_only_observation(tool: &str) -> bool {
+    matches!(tool,
+        "workspace__read_file" | "workspace__search"
+            | "mcp__semantic_search_files" | "mcp__semantic_search_specifications"
+            | "mcp__semantic_search_architecture" | "mcp__find_code_references"
+            | "mcp__get_file_content" | "mcp__get_requirement" | "mcp__search_commits"
+            | "mcp__explain_commit" | "mcp__get_blame" | "mcp__get_repo_tree"
+    )
+}
+
+fn observation_fingerprint(stage: &str, tool: &str, arguments: &Value, result: &Value) -> String {
+    use std::hash::{Hash, Hasher};
+    let observation = serde_json::json!({"stage": stage, "tool": tool, "arguments": arguments, "result": result}).to_string();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    observation.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+impl NoProgressFingerprint {
+    fn observe(&mut self, stage: &str, tool: &str, arguments: &Value, result: &Value) -> Option<String> {
+        if !is_read_only_observation(tool) {
+            self.last = None;
+            self.repeats = 0;
+            return None;
+        }
+        let fingerprint = observation_fingerprint(stage, tool, arguments, result);
+        if self.last.as_deref() == Some(&fingerprint) {
+            self.repeats = self.repeats.saturating_add(1);
+        } else {
+            self.last = Some(fingerprint.clone());
+            self.repeats = 0;
+        }
+        (self.repeats >= 2).then_some(fingerprint)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct Usage {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     total_tokens: Option<u64>,
+    /// Whatever else the endpoint reported in `usage` (for example `prompt_tokens_details.cached_tokens`). Nothing here is counted
+    /// or reported to the platform; it is kept so that the run journal shows the endpoint's own account of a request.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
 }
 
 #[cfg(test)]
@@ -453,10 +994,18 @@ fn accumulate_usage(total: &mut Option<Usage>, reported: Option<&Usage>) {
     let Some((input, output)) = reported.and_then(|usage| usage.prompt_tokens.zip(usage.completion_tokens)) else {
         return;
     };
-    let sum = total.get_or_insert(Usage { prompt_tokens: Some(0), completion_tokens: Some(0), total_tokens: Some(0) });
+    let sum = total.get_or_insert(Usage { prompt_tokens: Some(0), completion_tokens: Some(0), total_tokens: Some(0), extra: serde_json::Map::new() });
     sum.prompt_tokens = sum.prompt_tokens.and_then(|value| value.checked_add(input));
     sum.completion_tokens = sum.completion_tokens.and_then(|value| value.checked_add(output));
     sum.total_tokens = sum.total_tokens.and_then(|value| value.checked_add(input.checked_add(output)?));
+}
+
+/// Keep provider counters beside normalized totals. On this OpenAI-compatible response shape, prompt_tokens already
+/// includes the cached portion; cache reads are descriptive and must not be added to input again.
+fn provider_usage_receipt(usage: Option<&Usage>) -> Value {
+    let Some(usage) = usage else { return Value::Null };
+    let original = serde_json::to_value(usage).unwrap_or(Value::Null);
+    model_core::provider_usage_receipt(&original)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -605,6 +1154,9 @@ struct ModelHttpError {
 }
 
 fn model_request_outcome(error: &anyhow::Error) -> &'static str {
+    if error.chain().any(|cause| cause.is::<ModelDeadlineExceeded>()) {
+        return "transient_failure";
+    }
     if let Some(http) = error.chain().find_map(|cause| cause.downcast_ref::<ModelHttpError>()) {
         return match http.status {
             400 | 401 | 403 => "permanent_failure",
@@ -621,16 +1173,65 @@ fn model_request_outcome(error: &anyhow::Error) -> &'static str {
     }
 }
 
+/// The probe request of a half-open breaker ran past the deadline of its permit and was given up.
+#[derive(Debug)]
+pub(super) struct ModelDeadlineExceeded {
+    pub seconds: u64,
+}
+
+impl std::fmt::Display for ModelDeadlineExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "the probe model request ran past its deadline of {} seconds", self.seconds)
+    }
+}
+
+impl std::error::Error for ModelDeadlineExceeded {}
+
 /// Admission refused a model request because the deployment budget is exhausted.
 /// The controller uses the retry time to keep the durable intent waiting.
 #[derive(Debug)]
 pub(super) struct DeploymentBudgetUnavailable {
     pub retry_at: Option<String>,
+    /// `deployment_budget` (the token window is full) or `circuit_breaker` (the deployment's breaker is open, REQ-PLW-017). Neither is
+    /// a call to the model: neither spends an attempt of the chain.
+    pub limit_source: &'static str,
 }
 
 impl std::fmt::Display for DeploymentBudgetUnavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "deployment token budget is unavailable (token_budget)")
+        match self.limit_source {
+            "circuit_breaker" => write!(formatter, "deployment circuit breaker is open (deployment_circuit_open)"),
+            _ => write!(formatter, "deployment token budget is unavailable (token_budget)"),
+        }
+    }
+}
+
+/// What a refused admission means to the worker, from the body of the refusal; `None` for any other refusal.
+fn known_usage(usage: Option<&Usage>) -> Option<(i64, i64)> {
+    usage
+        .and_then(|usage| usage.prompt_tokens.zip(usage.completion_tokens))
+        .and_then(|(input, output)| Some((i64::try_from(input).ok()?, i64::try_from(output).ok()?)))
+}
+
+/// The gateway refuses with the status and code of the server's admit (REQ-MGW-004), so a refusal in enforce becomes the same typed error
+/// the worker raises for the server's own refusal. Anything else is the error of the call, unchanged.
+fn gateway_refusal(error: anyhow::Error) -> anyhow::Error {
+    let refusal = error.downcast_ref::<ModelHttpError>().and_then(|http| admission_refusal(&http.body));
+    refusal.unwrap_or(error)
+}
+
+fn admission_refusal(body: &str) -> Option<anyhow::Error> {
+    let value = serde_json::from_str::<Value>(body).ok()?;
+    let retry_at = || value.get("retry_at").and_then(Value::as_str).map(str::to_owned);
+    match value.get("code").and_then(Value::as_str)? {
+        "token_budget" => Some(anyhow::Error::new(DeploymentBudgetUnavailable { retry_at: retry_at(), limit_source: "deployment_budget" })),
+        "deployment_circuit_open" => Some(anyhow::Error::new(DeploymentBudgetUnavailable { retry_at: retry_at(), limit_source: "circuit_breaker" })),
+        "token_request_exceeds_budget" => Some(anyhow::Error::new(RequestExceedsBudget {
+            message: value.get("message").and_then(Value::as_str).unwrap_or_default().to_owned(),
+            needed_tokens: value.get("needed_tokens").and_then(Value::as_u64),
+            token_limit: value.get("token_limit").and_then(Value::as_u64),
+        })),
+        _ => None,
     }
 }
 
@@ -652,6 +1253,22 @@ impl std::fmt::Display for RequestExceedsBudget {
 }
 
 impl std::error::Error for RequestExceedsBudget {}
+
+/// The part of a coding request that must be sent does not fit under the upper mark of the deployment's input budget, after every completed
+/// read-only result that could be replaced has been (REQ-MAR-006). Refused before the request is admitted or sent: no window mends it.
+#[derive(Debug)]
+pub(super) struct RequestExceedsInputBound {
+    pub chars: usize,
+    pub high_chars: usize,
+}
+
+impl std::fmt::Display for RequestExceedsInputBound {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "the input of a coding request is {} characters after every old read-only result was replaced by a pointer, over the upper mark of {} (input_budget_exceeded)", self.chars, self.high_chars)
+    }
+}
+
+impl std::error::Error for RequestExceedsInputBound {}
 
 impl std::fmt::Display for ModelHttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -690,10 +1307,14 @@ fn provider_unavailable(error: &anyhow::Error) -> Option<AttemptFailure> {
         let retry_after_seconds = budget.retry_at.as_deref()
             .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
             .map(|value| (value.timestamp() - chrono::Utc::now().timestamp()).max(1) as u64);
+        let message = match budget.limit_source {
+            "circuit_breaker" => "provider_unavailable: the deployment circuit breaker is open",
+            _ => "provider_unavailable: deployment token budget is exhausted",
+        };
         return Some(AttemptFailure::new(
             "provider_unavailable",
-            "provider_unavailable: deployment token budget is exhausted".to_owned(),
-            json!({ "status": 429, "retry_after_seconds": retry_after_seconds, "retry_at": budget.retry_at, "limit_source": "deployment_budget" }),
+            message.to_owned(),
+            json!({ "status": 429, "retry_after_seconds": retry_after_seconds, "retry_at": budget.retry_at, "limit_source": budget.limit_source }),
         ));
     }
     if let Some(http) = error.chain().find_map(|cause| cause.downcast_ref::<ModelHttpError>())
@@ -708,11 +1329,22 @@ fn provider_unavailable(error: &anyhow::Error) -> Option<AttemptFailure> {
     if is_model_timeout(error) {
         return Some(AttemptFailure::new("provider_unavailable", "provider_unavailable: the model request went silent".to_owned(), json!({ "status": null, "message": "timeout" })));
     }
+    if error.chain().any(|cause| cause.is::<ModelDeadlineExceeded>()) {
+        return Some(AttemptFailure::new("provider_unavailable", "provider_unavailable: the probe model request ran past its deadline".to_owned(), json!({ "status": null, "message": "probe deadline" })));
+    }
     None
 }
 
 /// The attempt asked for more tokens than the whole limit of its deployment: its own class, because waiting does not mend it.
+/// The same class holds a request whose part that must be sent is over the deployment's input bound (REQ-MAR-006).
 fn request_too_large(error: &anyhow::Error) -> Option<AttemptFailure> {
+    if let Some(bound) = error.chain().find_map(|cause| cause.downcast_ref::<RequestExceedsInputBound>()) {
+        return Some(AttemptFailure::new(
+            "request_too_large",
+            format!("request_too_large: {bound}"),
+            json!({ "reason": "input_budget_exceeded", "input_chars": bound.chars, "high_chars": bound.high_chars, "next_action": "raise the input marks of the deployment or shorten the task; waiting does not mend it" }),
+        ));
+    }
     let refusal = error.chain().find_map(|cause| cause.downcast_ref::<RequestExceedsBudget>())?;
     Some(AttemptFailure::new(
         "request_too_large",
@@ -776,15 +1408,31 @@ impl OpenAiCompatibleAdapter {
         self.stream_chat_with_output_cap(messages, tools, tool_choice, None).await
     }
 
-    async fn stream_chat_with_output_cap(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>, output_cap: Option<u64>) -> Result<AssistantTurn> {
+    fn request_body(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>, output_cap: Option<u64>) -> Value {
         let mut request = json!({"model": self.model, "messages": messages, "tools": tools, "stream": true, "stream_options": { "include_usage": true }});
         if let Some(tool_choice) = tool_choice { request["tool_choice"] = tool_choice; }
         if let Some(output_cap) = output_cap { request["max_tokens"] = json!(output_cap); }
-        let response = self
-            .client
-            .post(&self.url)
-            .bearer_auth(&self.api_key)
-            .json(&request)
+        request
+    }
+
+    /// The sizes of a request and the estimate of its input. The estimate is `model-core`'s: the Model Gateway reads the same function, so the worker and
+    /// the gateway cannot estimate one request differently.
+    fn request_measurements(request: &Value) -> Result<Value> {
+        model_core::request_measurements(request).context("measure the final model request")
+    }
+
+    #[cfg(test)]
+    async fn stream_chat_with_output_cap(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>, output_cap: Option<u64>) -> Result<AssistantTurn> {
+        let request = self.request_body(messages, tools, tool_choice, output_cap);
+        self.stream_chat_request(request, None).await
+    }
+
+    async fn stream_chat_request(&self, request: Value, identity: Option<(&str, &str)>) -> Result<AssistantTurn> {
+        let mut outbound = self.client.post(&self.url).bearer_auth(&self.api_key).json(&request);
+        if let Some((request_key, origin)) = identity {
+            outbound = outbound.header("X-Request-Key", request_key).header("X-Request-Origin", origin);
+        }
+        let response = outbound
             .send()
             .await
             .map_err(|error| if error.is_connect() {
@@ -1309,6 +1957,13 @@ const NEEDS_CLARIFICATION: &str = "needs_clarification";
 /// The terminal report the worker owes the platform for `error`, if it is the attempt's own failure.
 fn terminal_failure_report(error: &anyhow::Error, run_id: &str, previous: Option<&PreviousFailure>) -> Option<(&'static str, String, &'static str)> {
     let failure = error.downcast_ref::<AttemptFailure>()?;
+    if failure.class == "stuck" {
+        let reason = failure.data.get("reason").and_then(Value::as_str)
+            .unwrap_or("the worker exhausted a pinned profile budget or repeated work without progress");
+        let next_action = failure.data.get("next_action").and_then(Value::as_str)
+            .unwrap_or("revise the task or its pinned limits before starting another run");
+        return Some(("failed", truncate(&format!("{reason}; {next_action}. Run {run_id}.")), "no_progress"));
+    }
     if returns_to_design(failure.class) {
         return Some(("failed", truncate(&decomposition_request(failure, run_id, previous)), NEEDS_DECOMPOSITION));
     }
@@ -1353,6 +2008,11 @@ struct EditSignals {
     last_refusal: Option<String>,
     /// The model was still calling tools when the round budget ran out.
     rounds_exhausted: bool,
+    tool_calls_exhausted: bool,
+    tool_calls_used: usize,
+    rounds_used: usize,
+    rounds_limit: usize,
+    tool_calls_limit: usize,
 }
 
 const MAX_FAILURE_EVIDENCE: usize = 4000;
@@ -1377,7 +2037,24 @@ fn classify_failed_check(edited: bool, signals: &EditSignals, exit_code: i32, ou
             return ("invalid_call", json!({ "refused_calls": signals.refused_edit_calls, "last_refusal": signals.last_refusal }));
         }
         if signals.rounds_exhausted {
-            return ("stuck", json!({ "rounds": MAX_MODEL_ROUNDS }));
+            return ("stuck", json!({
+                "reason": "the pinned profile model-round budget is exhausted",
+                "budget": "rounds",
+                "spent": signals.rounds_used,
+                "limit": signals.rounds_limit,
+                "remaining": signals.rounds_limit.saturating_sub(signals.rounds_used),
+                "next_action": "revise the task or its pinned limits; this retry chain will not repeat the exhausted budget"
+            }));
+        }
+        if signals.tool_calls_exhausted {
+            return ("stuck", json!({
+                "reason": "the pinned profile tool-call budget is exhausted",
+                "budget": "tool_calls",
+                "spent": signals.tool_calls_used,
+                "limit": signals.tool_calls_limit,
+                "remaining": signals.tool_calls_limit.saturating_sub(signals.tool_calls_used),
+                "next_action": "revise the task or its pinned limits; this retry chain will not repeat the exhausted budget"
+            }));
         }
         return ("no_edit", json!({}));
     }
@@ -1499,6 +2176,10 @@ pub struct Worker {
     checkpoint_continuation: bool,
     terminal_usage: Option<(u64, u64)>,
     known_usage_count: u64,
+    /// Calls whose completed read-only results the bound on the input of a coding request has replaced by pointers
+    /// (REQ-MAR-006). Remembered from step to step, so the request keeps its bytes between steps and the provider's prefix cache
+    /// is lost once per step, not every round. Never read by the loop's history or its checkpoint.
+    input_compacted: std::collections::BTreeSet<String>,
     /// Where the milestones of this attempt go to be sent to the platform (task 5.1); `None` until the relay starts.
     events_tx: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
     events_relay: Option<tokio::task::JoinHandle<()>>,
@@ -1532,6 +2213,7 @@ impl Worker {
             checkpoint_continuation: false,
             terminal_usage: Some((0, 0)),
             known_usage_count: 0,
+            input_compacted: std::collections::BTreeSet::new(),
             events_tx: None,
             events_relay: None,
             journal: journal::Journal::off(),
@@ -1777,26 +2459,34 @@ impl Worker {
         if untracked["exit_code"].as_i64() != Some(0) {
             bail!("cannot collect untracked checkpoint artifacts: {}", untracked["output"]);
         }
-        let artifacts = checkpoint_changes(
+        let changed_files = checkpoint_changes(
             status["output"].as_str().unwrap_or_default(),
             untracked["output"].as_str().unwrap_or_default(),
-        )?
-        .iter()
-        .map(|(kind, path)| match kind.as_str() {
-            "A" | "M" => {
+        )?;
+        let mut artifacts = Vec::new();
+        let mut file_state = Vec::new();
+        for (kind, path) in &changed_files {
+            match kind.as_str() {
+                "A" | "M" => {
                 let bytes = std::fs::read(self.config.workspace.join(path))
                     .with_context(|| format!("read checkpoint artifact {path}"))?;
-                Ok(json!({
+                let blob_sha = git_blob_sha(&bytes, &self.config.workspace)
+                    .with_context(|| format!("hash checkpoint artifact {path}"))?;
+                artifacts.push(json!({
                     "path": path,
                     "content_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
                     "required": true,
                     "content_type": "application/octet-stream"
-                }))
+                }));
+                file_state.push(json!({ "path": path, "git_blob_sha": blob_sha }));
+                }
+                "D" => {
+                    artifacts.push(json!({"path": path, "is_deleted": true, "required": true}));
+                    file_state.push(json!({ "path": path, "deleted": true }));
+                }
+                other => bail!("unsupported checkpoint status {other} for {path}"),
             }
-            "D" => Ok(json!({"path": path, "is_deleted": true, "required": true})),
-            other => bail!("unsupported checkpoint status {other} for {path}"),
-        })
-        .collect::<Result<Vec<_>>>()?;
+        }
         let mut manifest = json!({
             "repository": { "source_sha": source_sha },
             "task_prompt": self.config.task_prompt,
@@ -1806,7 +2496,36 @@ impl Worker {
                 "tiers": self.check_tiers.load(std::sync::atomic::Ordering::SeqCst),
             },
         });
-        if let Some(process_state) = process_state {
+        if let Some(mut process_state) = process_state {
+            process_state["next"] = json!(reason);
+            process_state["files"] = json!(file_state);
+            process_state["source_hashes"]["repository_base_sha"] = json!(source_sha);
+            let pinned_sources = self.config.stage_skillsets.iter().map(|pin| {
+                let content = serde_json::to_vec(&pin.content).context("serialize pinned stage skillset for checkpoint")?;
+                let content_sha = git_blob_sha(&content, &self.config.workspace).context("hash pinned stage skillset for checkpoint")?;
+                Ok(json!({ "skillset": pin.skillset, "version": pin.version, "content_sha": content_sha }))
+            }).collect::<Result<Vec<_>>>()?;
+            process_state["source_hashes"]["stage_skillsets"] = json!(pinned_sources);
+            let bytes = serde_json::to_vec(&process_state).map_or(usize::MAX, |value| value.len());
+            if bytes > MAX_PROCESS_STATE_BYTES {
+                return Err(MandatoryCheckpointStateTooLarge { bytes }.into());
+            }
+            let summary = json!({
+                "kind": "deterministic_checkpoint_summary",
+                "is_evidence": false,
+                "goal": process_state["goal"].as_str().unwrap_or_default().chars().take(512).collect::<String>(),
+                "next": reason,
+                "plan": process_state["current_plan"],
+                "files": file_state.iter().map(|file| file["path"].clone()).collect::<Vec<_>>(),
+            });
+            self.journal.record("note", None, json!({ "note": "checkpoint_summary", "summary": summary }));
+            let journal_cursor = self.journal.cursor();
+            process_state["journal_cursor"] = json!(journal_cursor);
+            process_state["journal_range"] = json!({
+                "from_seq": if journal_cursor > 0 { Some(1) } else { None },
+                "through_seq": if journal_cursor > 0 { Some(journal_cursor) } else { None },
+            });
+            manifest["summary_checkpoint"] = summary;
             manifest["process_state"] = process_state;
         }
         let checkpoint = self.mcp.call("mcp__create_checkpoint", json!({
@@ -1892,16 +2611,25 @@ impl Worker {
             .context("report terminal managed worker outcome")
     }
 
+    /// Adds the usage a response reported to the totals sent with the terminal transition.
+    fn add_known_usage(&mut self, usage: Option<&Usage>) {
+        if let Some((input, output)) = known_usage(usage) {
+            self.known_usage_count = self.known_usage_count.saturating_add(1);
+            self.terminal_usage = self.terminal_usage.and_then(|(sum_input, sum_output)| {
+                sum_input.checked_add(input as u64).zip(sum_output.checked_add(output as u64))
+            });
+        }
+    }
+
     async fn record_model_response(&mut self, origin: &str, request_key: &str, deployment_catalog_entity_id: Option<&str>, usage: Option<&Usage>, request_outcome: &str) -> Result<()> {
-        let known = usage
-            .and_then(|usage| usage.prompt_tokens.zip(usage.completion_tokens))
-            .and_then(|(input, output)| Some((i64::try_from(input).ok()?, i64::try_from(output).ok()?)));
+        let known = known_usage(usage);
         let mut arguments = json!({
             "repo_id": self.config.repository_id,
             "run_id": self.config.agent_run_id,
             "request_key": request_key,
             "origin": origin,
             "request_outcome": request_outcome,
+            "provider_usage": provider_usage_receipt(usage),
         });
         if let Some(deployment_id) = deployment_catalog_entity_id {
             arguments.as_object_mut().context("usage report arguments are not an object")?
@@ -1916,12 +2644,7 @@ impl Worker {
         for _ in 0..2 {
             match self.mcp.call("mcp__record_agent_run_usage", arguments.clone()).await {
                 Ok(_) => {
-                    if let Some((input, output)) = known {
-                        self.known_usage_count = self.known_usage_count.saturating_add(1);
-                        self.terminal_usage = self.terminal_usage.and_then(|(sum_input, sum_output)| {
-                            sum_input.checked_add(input as u64).zip(sum_output.checked_add(output as u64))
-                        });
-                    }
+                    self.add_known_usage(usage);
                     return Ok(());
                 }
                 Err(error) => last_error = Some(error),
@@ -1935,19 +2658,8 @@ impl Worker {
         .context("persist model response usage before the next request")
     }
 
-    async fn managed_model_turn(&mut self, origin: &str, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
-        let model = self.model.clone();
-        self.managed_model_turn_for(&model, origin, None, messages, tools, tool_choice).await
-    }
-
-    async fn managed_model_turn_for(&mut self, model: &OpenAiCompatibleAdapter, origin: &str, deployment_catalog_entity_id: Option<&str>, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
-        let request_key = format!("{}:{}", self.config.agent_run_id, uuid::Uuid::new_v4());
-        let estimated_input_tokens = serde_json::to_vec(&(messages, tools))
-            .context("serialize managed model request for admission")?
-            .len()
-            .saturating_add(3) / 4;
-        let estimated_input_tokens = i64::try_from(estimated_input_tokens)
-            .context("managed model input estimate exceeds the admission API range")?;
+    /// The server's admission of one model request: records it, reserves its tokens and returns the output cap and the probe deadline.
+    async fn admit_model_request(&self, request_key: &str, origin: &str, estimated_input_tokens: i64, deployment_catalog_entity_id: Option<&str>) -> Result<(Option<u64>, Option<u64>)> {
         let url = format!("{}/repos/{}/agent-runs/{}/model-requests/admit", self.config.platform_url, self.config.repository_id, self.config.agent_run_id);
         let mut admission_request = json!({ "request_key": request_key, "origin": origin, "estimated_input_tokens": estimated_input_tokens });
         if let Some(deployment_id) = deployment_catalog_entity_id {
@@ -1961,21 +2673,8 @@ impl Worker {
         let status = response.status();
         let body = response.text().await.context("read managed model admission")?;
         if !status.is_success() {
-            if let Ok(value) = serde_json::from_str::<Value>(&body)
-                && value.get("code").and_then(Value::as_str) == Some("token_budget")
-            {
-                return Err(anyhow::Error::new(DeploymentBudgetUnavailable {
-                    retry_at: value.get("retry_at").and_then(Value::as_str).map(str::to_owned),
-                }));
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(&body)
-                && value.get("code").and_then(Value::as_str) == Some("token_request_exceeds_budget")
-            {
-                return Err(anyhow::Error::new(RequestExceedsBudget {
-                    message: value.get("message").and_then(Value::as_str).unwrap_or_default().to_owned(),
-                    needed_tokens: value.get("needed_tokens").and_then(Value::as_u64),
-                    token_limit: value.get("token_limit").and_then(Value::as_u64),
-                }));
+            if let Some(refusal) = admission_refusal(&body) {
+                return Err(refusal);
             }
             bail!("managed model admission returned {status}: {}", truncate(&body));
         }
@@ -1984,17 +2683,95 @@ impl Worker {
             bail!("managed model request was already admitted; refusing a duplicate paid call");
         }
         let output_cap = admission.get("max_output_tokens").and_then(Value::as_u64);
-        // The journal gets what is sent: `messages` and `tools` here are the final ones, after the caller cut the history to fit, so a
-        // reader sees what the model saw and not the prompt as it was before it was trimmed (REQ-ARJ-002).
+        let probe_deadline = admission.get("probe_deadline_seconds").and_then(Value::as_u64);
+        Ok((output_cap, probe_deadline))
+    }
+
+    async fn managed_model_turn(&mut self, origin: &str, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
+        let model = self.model.clone();
+        self.managed_model_turn_for(&model, origin, None, messages, tools, tool_choice).await
+    }
+
+    async fn managed_model_turn_for(&mut self, model: &OpenAiCompatibleAdapter, origin: &str, deployment_catalog_entity_id: Option<&str>, messages: &[Value], tools: &[Value], tool_choice: Option<Value>) -> Result<AssistantTurn> {
+        let request_key = format!("{}:{}", self.config.agent_run_id, uuid::Uuid::new_v4());
+        let mut compacted_messages = messages.to_vec();
+        let (pinned_observations_reused, pinned_observation_chars_saved) =
+            deduplicate_pinned_read_observations(&mut compacted_messages, &self.config.repository_id);
+        let (agreement_contexts_deduplicated, agreement_chars_saved) = deduplicate_agreement_context(&mut compacted_messages);
+        // REQ-HTE-001: only the copy sent to the model is masked; the caller's history and its checkpoint keep every result whole.
+        // A deployment without a `masking` profile masks nothing: a rewritten old result changes the request from that message on, and
+        // the provider's prefix cache is lost from there (`evidence/cache-3-2.md`). The profile is for an endpoint without such a cache.
+        let (observations_masked, observation_chars_saved) = match self.config.masking {
+            Some(profile) if masks_old_observations(origin) => {
+                mask_old_read_only_observations(&mut compacted_messages, profile, &self.config.repository_id, &self.config.agent_run_id, self.journal.enabled())
+            }
+            _ => (0, 0)
+        };
+        if observations_masked > 0 {
+            self.emit(HarnessEvent::ToolHistoryTrimmed { results: observations_masked, chars: observation_chars_saved });
+        }
+        // REQ-MAR-006: the input of a coding request is bounded before it is admitted or sent. Over the upper mark, old completed read-only
+        // results are replaced by pointers in one step, down to the lower mark; the calls replaced are remembered, so until the next step
+        // the request only grows at its end. Without marks on the deployment, the defaults apply.
+        let input_bound = if origin == "coding-edit" {
+            let budget = self.config.input_budget.unwrap_or_default();
+            let journal_enabled = self.journal.enabled();
+            let bound = bound_request_input(&mut compacted_messages, tools, budget, &mut self.input_compacted, &self.config.repository_id, &self.config.agent_run_id, journal_enabled);
+            if let Some((results, chars)) = bound.step {
+                self.emit(HarnessEvent::ToolHistoryTrimmed { results, chars });
+                self.journal.record("note", Some(self.journal.current_round() + 1), json!({ "note": "tool_history_trimmed", "results": results, "chars": chars, "input_chars": bound.chars, "high_chars": budget.high_chars, "low_chars": budget.low_chars }));
+            }
+            if bound.chars > budget.high_chars {
+                return Err(anyhow::Error::new(RequestExceedsInputBound { chars: bound.chars, high_chars: budget.high_chars }));
+            }
+            Some(bound)
+        } else {
+            None
+        };
+        let messages = compacted_messages.as_slice();
+        let admission_body = model.request_body(messages, tools, tool_choice.clone(), None);
+        let admission_measurements = OpenAiCompatibleAdapter::request_measurements(&admission_body)?;
+        let estimated_input_tokens = i64::try_from(admission_measurements["estimated_input_tokens"].as_u64().unwrap_or(0))
+            .context("managed model input estimate exceeds the admission API range")?;
+        // REQ-MGW-008: in enforce the gateway admits, caps the output and writes the ledger, so the worker sends the request and
+        // nothing else; a second admit or a report here would be the conflicting repeat the ledger refuses.
+        let gateway_admits = self.config.gateway_mode == GatewayMode::Enforce;
+        let (output_cap, probe_deadline) = if gateway_admits {
+            (None, None)
+        } else {
+            self.admit_model_request(&request_key, origin, estimated_input_tokens, deployment_catalog_entity_id).await?
+        };
+        let request_body = model.request_body(messages, tools, tool_choice.clone(), output_cap);
+        let request_measurements = OpenAiCompatibleAdapter::request_measurements(&request_body)?;
+        // Measurements describe the exact serialized body sent below. Token estimates stay distinct from provider-reported usage.
         let journal_round = if origin.starts_with("advisor") { self.journal.current_round() } else { self.journal.begin_round() };
         if self.journal.enabled() {
             self.journal.record("model_request", Some(journal_round), json!({
                 "origin": origin, "request_key": request_key, "deployment_catalog_entity_id": deployment_catalog_entity_id,
                 "model": model.model, "messages": messages, "tools": tools, "tool_choice": tool_choice, "max_output_tokens": output_cap,
+                "request_measurements": request_measurements,
+                "agreement_contexts_deduplicated": agreement_contexts_deduplicated,
+                "agreement_chars_saved": agreement_chars_saved,
+                "pinned_observations_reused": pinned_observations_reused,
+                "pinned_observation_chars_saved": pinned_observation_chars_saved,
+                "observations_masked": observations_masked,
+                "observation_chars_saved": observation_chars_saved,
+                "input_chars": input_bound.as_ref().map(|bound| bound.chars),
+                "input_results_replaced": input_bound.as_ref().map(|bound| bound.replaced),
+                "input_compaction_step": input_bound.as_ref().and_then(|bound| bound.step).map(|(results, chars)| json!({ "results": results, "chars": chars })),
             }));
         }
         let started = std::time::Instant::now();
-        let result = model.stream_chat_with_output_cap(messages, tools, tool_choice, output_cap).await;
+        // REQ-PLW-017: the request that holds the probe permit of a half-open breaker may run only as long as the permit lives; past that
+        // it is given up as a temporary failure, so a stream that never ends cannot hold the breaker.
+        let call = model.stream_chat_request(request_body, Some((&request_key, origin)));
+        let result = match probe_deadline {
+            Some(seconds) => match tokio::time::timeout(std::time::Duration::from_secs(seconds), call).await {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::Error::new(ModelDeadlineExceeded { seconds })),
+            },
+            None => call.await,
+        };
         if self.journal.enabled() {
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let body = match &result {
@@ -2008,10 +2785,16 @@ impl Worker {
         }
         match result {
             Ok(mut turn) => {
-                self.record_model_response(origin, &request_key, deployment_catalog_entity_id, turn.usage.as_ref(), "success").await?;
+                if gateway_admits {
+                    // The ledger row is the gateway's; the run's own totals still follow what the stream reported.
+                    self.add_known_usage(turn.usage.as_ref());
+                } else {
+                    self.record_model_response(origin, &request_key, deployment_catalog_entity_id, turn.usage.as_ref(), "success").await?;
+                }
                 turn.request_key = request_key;
                 Ok(turn)
             }
+            Err(error) if gateway_admits => Err(gateway_refusal(error)),
             Err(error) => {
                 let request_outcome = model_request_outcome(&error);
                 self.record_model_response(origin, &request_key, deployment_catalog_entity_id, None, request_outcome).await
@@ -2656,7 +3439,11 @@ struct CodingStages<'a> {
     process_identity: Value,
     checkpoint_continuation: bool,
     stage_rounds_used: BTreeMap<String, usize>,
+    tool_calls_used: usize,
+    no_progress: NoProgressFingerprint,
     current_stage: Option<String>,
+    open_errors: Vec<Value>,
+    pending_action: Option<Value>,
     /// The stages the interrupted attempt finished (REQ-ACI-027): not run again, their output restored.
     resumed_stages: Vec<String>,
 }
@@ -2683,7 +3470,11 @@ impl<'a> CodingStages<'a> {
             process_identity: Value::Null,
             checkpoint_continuation: false,
             stage_rounds_used: BTreeMap::new(),
+            tool_calls_used: 0,
+            no_progress: NoProgressFingerprint::default(),
             current_stage: None,
+            open_errors: Vec::new(),
+            pending_action: None,
             resumed_stages: Vec::new(),
         }
     }
@@ -2851,14 +3642,16 @@ impl CodingStages<'_> {
         use agent_controller_core::plan::{check_plan, parse_plan, PlanProblem};
         let mut asked = self.messages.clone();
         asked.push(json!({ "role": "user", "content": PLAN_STAGE_INSTRUCTION }));
+        self.record_stage_round();
+        self.checkpoint_before_model_request("before coding plan model request").await?;
         let turn = match self.worker.managed_model_turn("coding-plan", &asked, &[], None).await {
             Ok(turn) => turn,
             Err(error) => {
+                self.reconcile_failed_model_round(&error).await?;
                 self.checkpoint_budget_refusal(&error).await?;
                 return Err(error);
             }
         };
-        self.record_stage_round();
         accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
         if !turn.text.is_empty() {
             self.worker.emit(HarnessEvent::ModelText { text: turn.text.clone() });
@@ -2900,9 +3693,20 @@ impl CodingStages<'_> {
     /// REQ-ACI-027 (task 3.3): takes over what the interrupted attempt left, from its checkpoint's process state. Only
     /// the same process (id and version) and schema 1 are applied; anything else runs from the first stage, and says why.
     fn resume_from(&mut self, state: &Value) {
-        if state["schema"].as_u64() != Some(1) || state["process"] != self.process_identity {
+        if !matches!(state["schema"].as_u64(), Some(1 | 2)) || state["process"] != self.process_identity {
             self.worker.emit(HarnessEvent::ProcessStateIgnored { reason: "the state is of another process or schema".into() });
             return;
+        }
+        if state["schema"].as_u64() == Some(2) {
+            let current_pins: Result<Vec<Value>> = self.worker.config.stage_skillsets.iter().map(|pin| {
+                let content = serde_json::to_vec(&pin.content).context("serialize pinned stage skillset for restore")?;
+                let content_sha = git_blob_sha(&content, &self.worker.config.workspace).context("hash pinned stage skillset for restore")?;
+                Ok(json!({ "skillset": pin.skillset, "version": pin.version, "content_sha": content_sha }))
+            }).collect();
+            if current_pins.as_ref().map_or(true, |pins| state["source_hashes"]["stage_skillsets"] != json!(pins)) {
+                self.worker.emit(HarnessEvent::ProcessStateIgnored { reason: "a pinned stage skillset changed".into() });
+                return;
+            }
         }
         let stages: Vec<String> = state["completed_stages"].as_array().into_iter().flatten().filter_map(|name| name.as_str().map(str::to_owned)).collect();
         let outputs = &state["stage_outputs"];
@@ -2928,6 +3732,17 @@ impl CodingStages<'_> {
         self.found_paths = state["found_paths"].as_array().into_iter().flatten().filter_map(|path| path.as_str().map(str::to_owned)).collect();
         self.worker.advisor_consultations_used = state["advisor_consultations_used"].as_u64().unwrap_or(0) as u32;
         self.stage_rounds_used = serde_json::from_value(state["stage_rounds_used"].clone()).unwrap_or_default();
+        self.tool_calls_used = state["tool_calls_used"].as_u64().unwrap_or(0) as usize;
+        self.signals.rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, count| sum.saturating_add(*count));
+        self.signals.rounds_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        self.signals.tool_calls_used = self.tool_calls_used;
+        self.signals.tool_calls_limit = self.worker.config.max_tool_calls;
+        self.no_progress = serde_json::from_value(state["no_progress"].clone()).unwrap_or_default();
+        self.open_errors = state["open_errors"].as_array().cloned().unwrap_or_default();
+        self.pending_action = state["pending_actions"].as_array().and_then(|actions| actions.first()).cloned();
+        if self.accepted_plan.is_none() {
+            self.accepted_plan = state.get("current_plan").filter(|plan| !plan.is_null()).cloned();
+        }
         self.completed_stages = stages.clone();
         self.resumed_stages = stages;
     }
@@ -2952,12 +3767,29 @@ impl CodingStages<'_> {
         if let Some(plan) = &self.accepted_plan {
             parts.push(format!("The platform checked and accepted this plan in an earlier run of this task. Carry it out place by place with workspace__edit_file, and change nothing outside these places: {plan}"));
         }
+        if let Some(action) = &self.pending_action {
+            parts.push(format!("An earlier run checkpointed this action before dispatch, and its outcome is unknown. Do not repeat it automatically; inspect the task/run state or ask for clarification: {action}"));
+        }
+        if !self.open_errors.is_empty() {
+            parts.push(format!("Open errors from the previous attempt that still need resolution: {:?}", self.open_errors));
+        }
         (!parts.is_empty()).then(|| parts.join("\n"))
     }
 }
 
 /// REQ-ACI-027: the process state is cut to this many bytes of JSON before it goes into a checkpoint.
 const MAX_PROCESS_STATE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+struct MandatoryCheckpointStateTooLarge { bytes: usize }
+
+impl std::fmt::Display for MandatoryCheckpointStateTooLarge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "mandatory_checkpoint_state_exceeds_budget: {} bytes exceeds {}", self.bytes, MAX_PROCESS_STATE_BYTES)
+    }
+}
+
+impl std::error::Error for MandatoryCheckpointStateTooLarge {}
 
 impl CodingStages<'_> {
     async fn checkpoint_budget_refusal(&mut self, error: &anyhow::Error) -> Result<()> {
@@ -2975,6 +3807,39 @@ impl CodingStages<'_> {
         let stage = self.current_stage.as_deref().unwrap_or("unknown").to_owned();
         let rounds = self.stage_rounds_used.entry(stage).or_default();
         *rounds = rounds.saturating_add(1);
+        self.signals.rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, count| sum.saturating_add(*count));
+        self.signals.rounds_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+    }
+
+    async fn checkpoint_before_model_request(&mut self, reason: &str) -> Result<()> {
+        if self.worker.config.allowed_commands.iter().any(|command| command == "git")
+            && self.worker.config.workspace.join(".git").exists()
+        {
+            self.checkpoint(reason).await?;
+        }
+        Ok(())
+    }
+
+    fn rollback_stage_round(&mut self) {
+        let stage = self.current_stage.as_deref().unwrap_or("unknown");
+        if let Some(rounds) = self.stage_rounds_used.get_mut(stage) {
+            *rounds = rounds.saturating_sub(1);
+            if *rounds == 0 {
+                self.stage_rounds_used.remove(stage);
+            }
+        }
+        self.signals.rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, count| sum.saturating_add(*count));
+    }
+
+    async fn reconcile_failed_model_round(&mut self, error: &anyhow::Error) -> Result<()> {
+        let refused_before_provider = error.chain().any(|cause| {
+            cause.is::<DeploymentBudgetUnavailable>() || cause.is::<RequestExceedsBudget>() || cause.is::<RequestExceedsInputBound>()
+        });
+        if refused_before_provider {
+            self.rollback_stage_round();
+            self.checkpoint_before_model_request("model request refused before provider").await?;
+        }
+        Ok(())
     }
 
     /// The attempt's process state at a boundary, schema 1 (design.md §5.1). Over the limit, `found_paths` go first and
@@ -2990,6 +3855,7 @@ impl CodingStages<'_> {
         if size(&state) > MAX_PROCESS_STATE_BYTES {
             dropped.push("declared_checks".to_owned());
             state["declared_checks"] = json!([]);
+            state["checks"] = json!([]);
         }
         let bytes = size(&state);
         if bytes > MAX_PROCESS_STATE_BYTES {
@@ -3002,6 +3868,7 @@ impl CodingStages<'_> {
 
     /// The state a continuation starts from: what each finished stage left, the checks, and the advisor's count.
     fn process_state(&self) -> Value {
+        let journal_cursor = self.worker.journal.cursor();
         let finished = |stage: &str| self.completed_stages.iter().any(|name| name == stage);
         let mut outputs = serde_json::Map::new();
         if finished("write_test") {
@@ -3015,13 +3882,30 @@ impl CodingStages<'_> {
             outputs.insert("plan".into(), json!({ "accepted_plan": self.accepted_plan }));
         }
         let declared: Vec<Value> = self.declared.iter().flatten().map(|check| json!({ "context": check.context, "verdict": check.verdict, "commands": check.commands })).collect();
+        let mut decisions = Vec::new();
+        if let Some(plan) = &self.accepted_plan {
+            decisions.push(json!({ "kind": "accepted_plan", "plan": plan }));
+        }
         json!({
-            "schema": 1,
+            "schema": 2,
             "process": self.process_identity,
+            "goal": self.worker.config.task_prompt,
+            "constraints": self.worker.scope_paths,
+            "decisions": decisions,
+            "current_plan": self.accepted_plan,
             "completed_stages": self.completed_stages,
             "stage_rounds_used": self.stage_rounds_used,
+            "tool_calls_used": self.tool_calls_used,
+            "no_progress": self.no_progress,
             "stage_outputs": outputs,
             "declared_checks": declared,
+            "checks": declared,
+            "open_errors": self.open_errors,
+            "pending_actions": self.pending_action.clone().into_iter().collect::<Vec<_>>(),
+            "next": self.current_stage.as_deref().unwrap_or("continue current process"),
+            "source_hashes": {},
+            "journal_range": { "from_seq": if journal_cursor > 0 { Some(1) } else { None }, "through_seq": if journal_cursor > 0 { Some(journal_cursor) } else { None } },
+            "journal_cursor": journal_cursor,
             "found_paths": self.found_paths,
             "advisor_consultations_used": self.worker.advisor_consultations_used,
         })
@@ -3029,8 +3913,11 @@ impl CodingStages<'_> {
 
     /// A checkpoint of the workspace that carries the attempt's process state (REQ-ACI-027).
     async fn checkpoint(&mut self, reason: &str) -> Result<String> {
-        let state = self.checkpoint_state();
-        self.worker.checkpoint_workspace_with(reason, state).await
+        let state = self.checkpoint_state().ok_or_else(|| {
+            let bytes = serde_json::to_vec(&self.process_state()).map_or(usize::MAX, |value| value.len());
+            anyhow::Error::new(MandatoryCheckpointStateTooLarge { bytes })
+        })?;
+        self.worker.checkpoint_workspace_with(reason, Some(state)).await
     }
 }
 
@@ -3240,23 +4127,35 @@ impl CodingStages<'_> {
         let mut ended = false;
         let stage_key = self.current_stage.clone().unwrap_or_else(|| "unknown".into());
         let rounds_used = self.stage_rounds_used.get(&stage_key).copied().unwrap_or(0).min(MAX_MODEL_ROUNDS);
-        for round in rounds_used..MAX_MODEL_ROUNDS {
-            self.worker.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
-            let budget = self.worker.config.history_max_chars.unwrap_or(DEFAULT_TOOL_HISTORY_CHARS);
-            let (cut, freed) = fit_tool_history(&mut self.messages, budget);
-            if cut > 0 {
-                self.worker.emit(HarnessEvent::ToolHistoryTrimmed { results: cut, chars: freed });
-                self.worker.journal.record("note", Some(self.worker.journal.current_round() + 1), json!({ "note": "tool_history_trimmed", "results": cut, "chars": freed }));
+        let round_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        self.signals.rounds_limit = round_limit;
+        self.signals.tool_calls_limit = self.worker.config.max_tool_calls;
+        let chain_rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, rounds| sum.saturating_add(*rounds));
+        self.signals.rounds_used = chain_rounds_used;
+        let remaining_rounds = round_limit.saturating_sub(chain_rounds_used);
+        for round in rounds_used..rounds_used.saturating_add(remaining_rounds) {
+            if self.tool_calls_used >= self.worker.config.max_tool_calls {
+                self.signals.tool_calls_exhausted = true;
+                self.signals.tool_calls_used = self.tool_calls_used;
+                return Err(AttemptFailure::new("stuck", format!("coding worker reached the pinned profile tool-call limit ({})", self.worker.config.max_tool_calls), json!({
+                    "reason": "the pinned profile tool-call budget is exhausted", "budget": "tool_calls",
+                    "spent": self.tool_calls_used, "limit": self.worker.config.max_tool_calls, "remaining": 0,
+                    "rounds_spent": self.signals.rounds_used, "rounds_limit": self.signals.rounds_limit,
+                    "next_action": "revise the task or its pinned limits; this retry chain will not repeat the exhausted budget"
+                })).into());
             }
+            self.worker.emit(HarnessEvent::ModelTurnStarted { round: round + 1 });
+            self.record_stage_round();
+            self.checkpoint_before_model_request("before coding model request").await?;
             let offered_tools = self.offered_tools();
             let turn = match self.worker.managed_model_turn("coding-edit", &self.messages, &offered_tools, None).await {
                 Ok(turn) => turn,
                 Err(error) => {
+                    self.reconcile_failed_model_round(&error).await?;
                     self.checkpoint_budget_refusal(&error).await?;
                     return Err(error);
                 }
             };
-            self.record_stage_round();
             accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
             if !turn.text.is_empty() {
                 self.worker.emit(HarnessEvent::ModelText {
@@ -3288,6 +4187,18 @@ impl CodingStages<'_> {
                 break;
             }
             for call in turn.tool_calls {
+                if self.tool_calls_used >= self.worker.config.max_tool_calls {
+                    self.signals.tool_calls_exhausted = true;
+                    self.signals.tool_calls_used = self.tool_calls_used;
+                    return Err(AttemptFailure::new("stuck", format!("coding worker reached the pinned profile tool-call limit ({})", self.worker.config.max_tool_calls), json!({
+                        "reason": "the pinned profile tool-call budget is exhausted", "budget": "tool_calls",
+                        "spent": self.tool_calls_used, "limit": self.worker.config.max_tool_calls, "remaining": 0,
+                        "rounds_spent": self.signals.rounds_used, "rounds_limit": self.signals.rounds_limit,
+                        "next_action": "revise the task or its pinned limits; this retry chain will not repeat the exhausted budget"
+                    })).into());
+                }
+                self.tool_calls_used = self.tool_calls_used.saturating_add(1);
+                self.signals.tool_calls_used = self.tool_calls_used;
                 self.worker.emit(HarnessEvent::ToolStarted {
                     name: call.name.clone(),
                     call_id: call.id.clone(),
@@ -3306,13 +4217,16 @@ impl CodingStages<'_> {
                         &self.worker.config.repository_id,
                         &self.worker.config.agent_run_id,
                     );
+                    self.pending_action = Some(json!({ "tool": &call.name, "call_id": &call.id, "arguments": &arguments, "outcome": "pending" }));
                     self.checkpoint("waiting for human feedback").await?;
                 }
                 let clarification_checkpoint = if requesting_clarification {
+                    self.pending_action = Some(json!({ "tool": &call.name, "call_id": &call.id, "arguments": &arguments, "outcome": "pending" }));
                     Some(self.checkpoint("clarification requested").await?)
                 } else {
                     None
                 };
+                let observed_arguments = arguments.clone();
                 if let Some(checkpoint_id) = clarification_checkpoint.as_deref() {
                     bind_clarification_checkpoint(&mut arguments, checkpoint_id);
                 }
@@ -3339,6 +4253,15 @@ impl CodingStages<'_> {
                     .as_ref()
                     .err()
                     .map(|error| truncate(&error.to_string()));
+                if let Some(message) = error.as_ref() {
+                    self.open_errors.push(json!({ "tool": call.name, "call_id": call.id, "error": message }));
+                    if self.open_errors.len() > 8 {
+                        self.open_errors.remove(0);
+                    }
+                }
+                if waiting_for_human || requesting_clarification {
+                    self.pending_action = None;
+                }
                 let value = result.unwrap_or_else(|error| json!({ "error": error.to_string() }));
                 if requesting_clarification && ok {
                     self.worker.emit(HarnessEvent::WaitingForHuman {
@@ -3378,11 +4301,32 @@ impl CodingStages<'_> {
                     ok,
                     error,
                 });
+                let tool_name = call.name.clone();
+                let no_progress_fingerprint = self.no_progress.observe(&stage_key, &tool_name, &observed_arguments, &value);
                 self.messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call.id,
                     "content": value.to_string()
                 }));
+                if let Some(fingerprint) = no_progress_fingerprint {
+                    let repeated_calls = self.no_progress.repeats;
+                    self.checkpoint("stopped after repeated read-only observation").await?;
+                    self.worker.emit(HarnessEvent::NoProgress {
+                        stage: stage_key.clone(),
+                        tool: tool_name.clone(),
+                        fingerprint: fingerprint.clone(),
+                        repeated_calls,
+                    });
+                    return Err(AttemptFailure::new("stuck", format!("stuck: stage {stage_key} repeated an unchanged read-only observation {repeated_calls} times"), json!({
+                        "reason": "the same pinned read-only observation repeated without progress",
+                        "stage": stage_key, "tool": tool_name, "fingerprint": fingerprint, "repeated_calls": repeated_calls,
+                        "rounds_spent": self.signals.rounds_used, "rounds_limit": self.signals.rounds_limit,
+                        "rounds_remaining": self.signals.rounds_limit.saturating_sub(self.signals.rounds_used),
+                        "tool_calls_spent": self.tool_calls_used, "tool_calls_limit": self.worker.config.max_tool_calls,
+                        "tool_calls_remaining": self.worker.config.max_tool_calls.saturating_sub(self.tool_calls_used),
+                        "next_action": "change the source, phase, or task instructions; do not retry this unchanged observation"
+                    })).into());
+                }
             }
         }
         self.signals.rounds_exhausted = !ended;
@@ -3392,10 +4336,12 @@ impl CodingStages<'_> {
 
 #[cfg(test)]
 mod tests {
+    include!("worker_gateway_tests.rs");
+    include!("worker_shadow_driver.rs");
     use super::{
         terminal_failure_report, attempt_failure_of, classify_failed_check, tail, terminal_arguments, AttemptFailure, CodingStages, EditSignals, PreviousFailure, NEEDS_DECOMPOSITION,
         bind_wait_transition_identity, bind_working_agreement_identity, checkpoint_changes, decode_mcp_envelope, git_name_status_args, mcp_application_error, normalize_tool_schema,
-        parse_command, parse_ollama_json_tool_call, test_lock, truncate, worker_mcp_tool_allowed, ModelToolCallMode,
+        parse_command, parse_ollama_json_tool_call, test_lock, truncate, worker_mcp_tool_allowed, GatewayMode, ModelToolCallMode,
         OpenAiCompatibleAdapter, Worker, WorkerConfig, WorkerMode,
     };
     use std::{
@@ -3565,7 +4511,8 @@ mod tests {
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
@@ -3574,7 +4521,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
         };
         assert!(!config.model_url.contains("openai.com"));
         assert!(!config.model_url.contains("api.openai.com"));
@@ -3595,7 +4542,8 @@ mod tests {
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
@@ -3604,7 +4552,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
         };
         Worker::new(config).unwrap()
     }
@@ -3676,7 +4624,8 @@ mod tests {
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command,
             proof_stages,
@@ -3686,7 +4635,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
         };
         Worker::new(config).unwrap()
     }
@@ -3767,18 +4716,87 @@ mod tests {
         json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": { "name": "workspace__read_file", "arguments": json!({ "path": path }).to_string() } }] }).to_string()
     }
 
+    #[tokio::test]
+    async fn coding_stops_after_two_identical_read_only_observations() -> anyhow::Result<()> {
+        let workspace = unique_workspace("no-progress");
+        fs::create_dir_all(&workspace)?;
+        fs::write(workspace.join("same.txt"), "pinned content")?;
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&workspace).status()?.success());
+        }
+        let (model_url, hits) = mock_model(vec![read_file_call("c1", "same.txt"), read_file_call("c2", "same.txt"), read_file_call("c3", "same.txt"), "done".into()]).await;
+        let (platform, calls) = mock_platform_answering(json!({})).await;
+        let mut worker = worker_talking_to(workspace.clone(), &model_url);
+        worker.config.platform_url = platform;
+        worker.config.allowed_commands.push("git".into());
+        worker.mcp = super::McpBridge::new(&worker.config)?;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"inspect same.txt"})], vec![json!({"type":"function","function":{"name":"workspace__read_file","parameters":{}}})]);
+        let error = host.tool_loop().await.expect_err("unchanged observation must stop the loop");
+        assert!(error.to_string().contains("stuck: stage unknown"), "{error:#}");
+        let terminal = super::terminal_failure_report(&error, "run-1", None)
+            .expect("a no-progress stop must be durably reported to the platform");
+        assert_eq!(terminal.2, "no_progress", "the retry chain must not restart unchanged work");
+        let failure = error.downcast_ref::<super::AttemptFailure>().expect("the durable report carries a typed failure");
+        assert_eq!(failure.class, "stuck");
+        assert_eq!((failure.data["rounds_spent"].as_u64(), failure.data["rounds_limit"].as_u64(), failure.data["rounds_remaining"].as_u64()), (Some(3), Some(32), Some(29)));
+        assert_eq!((failure.data["tool_calls_spent"].as_u64(), failure.data["tool_calls_limit"].as_u64(), failure.data["tool_calls_remaining"].as_u64()), (Some(3), Some(256), Some(253)));
+        assert!(failure.data["next_action"].as_str().is_some_and(|action| action.contains("do not retry")));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let stopped = test_lock(&events).iter().find(|event| event["event"] == "no_progress").cloned().expect("fingerprint diagnostic");
+        assert_eq!(stopped["tool"], "workspace__read_file");
+        assert_eq!(stopped["repeated_calls"], 2);
+        assert!(!stopped["fingerprint"].as_str().unwrap_or_default().is_empty());
+        let first_checkpoint = test_lock(&calls).iter().find(|call| call["name"] == "create_checkpoint").cloned().expect("model round is checkpointed before the POST");
+        assert_eq!(first_checkpoint["arguments"]["manifest"]["process_state"]["stage_rounds_used"]["unknown"], 1);
+        assert_eq!(first_checkpoint["arguments"]["manifest"]["process_state"]["tool_calls_used"], 0);
+        fs::remove_dir_all(workspace)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn coding_tool_call_limit_is_durable_and_stops_before_an_extra_post() -> anyhow::Result<()> {
+        let workspace = unique_workspace("tool-call-limit");
+        fs::create_dir_all(&workspace)?;
+        fs::write(workspace.join("same.txt"), "pinned content")?;
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&workspace).status()?.success());
+        }
+        let (model_url, hits) = mock_model(vec![read_file_call("c1", "same.txt"), read_file_call("c2", "same.txt")]).await;
+        let (platform, _calls) = mock_platform_answering(json!({})).await;
+        let mut worker = worker_talking_to(workspace.clone(), &model_url);
+        worker.config.platform_url = platform;
+        worker.config.allowed_commands.push("git".into());
+        worker.config.max_tool_calls = 1;
+        worker.mcp = super::McpBridge::new(&worker.config)?;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"inspect same.txt"})], vec![json!({"type":"function","function":{"name":"workspace__read_file","parameters":{}}})]);
+        let error = host.tool_loop().await.expect_err("the pinned call limit ends the attempt");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "no extra paid model POST follows the pinned call limit");
+        let terminal = super::terminal_failure_report(&error, "run-1", None).expect("profile exhaustion is durably reported");
+        assert_eq!(terminal.2, "no_progress", "the retry chain cannot reset an exhausted profile budget");
+        let failure = error.downcast_ref::<super::AttemptFailure>().expect("typed failure data is retained");
+        assert_eq!((failure.data["budget"].as_str(), failure.data["spent"].as_u64(), failure.data["limit"].as_u64(), failure.data["remaining"].as_u64()), (Some("tool_calls"), Some(1), Some(1), Some(0)));
+        assert!(failure.data["next_action"].as_str().is_some_and(|action| action.contains("revise the task")));
+        fs::remove_dir_all(workspace)?;
+        Ok(())
+    }
+
     /// agent-images-and-run-journal 2.3 (REQ-ARJ-002): the coding worker journals what went to the model AFTER the history was cut to fit
     /// its context -- not the prompt as it stood before -- and each tool call with its result, in order.
     #[tokio::test]
     async fn a_coding_run_journals_the_trimmed_request_that_was_sent_and_its_tool_calls() -> anyhow::Result<()> {
         let workspace = unique_workspace("journal-coding");
         fs::create_dir_all(&workspace)?;
-        let big = format!("BIGFILE-MARKER {}", "x".repeat(40_000));
+        let big = format!("BIGFILE-MARKER {}", "x".repeat(30_000));
         fs::write(workspace.join("big.txt"), &big)?;
-        fs::write(workspace.join("small.txt"), "small")?;
+        fs::write(workspace.join("big-2.txt"), format!("SECONDBIG-MARKER {}", "y".repeat(30_000)))?;
+        for index in 1..=6 {
+            fs::write(workspace.join(format!("small-{index}.txt")), format!("small {index}"))?;
+        }
         let (model_url, _, requests) = mock_model_recording(vec![
-            read_file_call("c1", "big.txt"), read_file_call("c2", "small.txt"), read_file_call("c3", "small.txt"), read_file_call("c4", "small.txt"),
-            read_file_call("c5", "small.txt"), read_file_call("c6", "small.txt"), read_file_call("c7", "small.txt"), "done".into(),
+            read_file_call("c1", "big.txt"), read_file_call("c2", "big-2.txt"), read_file_call("c3", "small-1.txt"), read_file_call("c4", "small-2.txt"),
+            read_file_call("c5", "small-3.txt"), read_file_call("c6", "small-4.txt"), read_file_call("c7", "small-5.txt"), read_file_call("c8", "small-6.txt"), "done".into(),
         ]).await;
         let (platform, _) = mock_platform_answering(json!({})).await;
         let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(i64, Value)>::new()));
@@ -3795,7 +4813,7 @@ mod tests {
 
         let mut worker = evidence_worker(workspace.clone(), &model_url);
         worker.config.platform_url = platform;
-        worker.config.history_max_chars = Some(2_000);
+        worker.config.input_budget = Some(agent_controller_core::InputBudgetProfile { high_chars: 50_000, low_chars: 35_000 });
         worker.mcp = super::McpBridge::new(&worker.config)?;
         worker.journal = super::journal::Journal::start(&format!("http://{journal_platform}"), "repo", "run", "secret", false).await;
         {
@@ -3807,8 +4825,8 @@ mod tests {
         let mut entries = kept.lock().unwrap().clone();
         entries.sort_by_key(|(seq, _)| *seq);
         let kinds: Vec<&str> = entries.iter().map(|(_, entry)| entry["kind"].as_str().unwrap()).collect();
-        assert_eq!(kinds.iter().filter(|kind| **kind == "model_request").count(), 8, "{kinds:?}");
-        assert_eq!(kinds.iter().filter(|kind| **kind == "tool_call").count(), 7, "{kinds:?}");
+        assert_eq!(kinds.iter().filter(|kind| **kind == "model_request").count(), 9, "{kinds:?}");
+        assert_eq!(kinds.iter().filter(|kind| **kind == "tool_call").count(), 8, "{kinds:?}");
         assert_eq!(entries.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), (1..=entries.len() as i64).collect::<Vec<_>>(), "no gaps");
         // The first tool call carries what the model asked and what the file held.
         let first_tool = entries.iter().find(|(_, entry)| entry["kind"] == "tool_call").map(|(_, entry)| entry["body"].clone()).unwrap();
@@ -3823,9 +4841,13 @@ mod tests {
             assert_eq!(journaled["origin"], "coding-edit");
         }
         let last = requests_in_journal.last().unwrap()["messages"].to_string();
-        assert!(!last.contains("BIGFILE-MARKER"), "the history was cut before the last request, and the journal shows the cut one");
-        assert!(last.contains("tool output removed"), "{last}");
-        assert!(entries.iter().any(|(_, entry)| entry["kind"] == "note" && entry["body"]["note"] == "tool_history_trimmed"), "the cut itself is noted");
+        assert!(!last.contains("BIGFILE-MARKER"), "the old big result was replaced before the last request, and the journal shows the replaced one");
+        assert!(last.contains("observation_masked") && last.contains("SECONDBIG-MARKER"), "a pointer stands for the old result; the newer big one is whole: {last}");
+        let trimmed: Vec<&Value> = entries.iter().filter(|(_, entry)| entry["kind"] == "note" && entry["body"]["note"] == "tool_history_trimmed").map(|(_, entry)| &entry["body"]).collect();
+        assert_eq!(trimmed.len(), 1, "one step: the cut itself is noted once, with its counters: {trimmed:?}");
+        assert_eq!((trimmed[0]["results"].as_u64(), trimmed[0]["high_chars"].as_u64(), trimmed[0]["low_chars"].as_u64()), (Some(1), Some(50_000), Some(35_000)));
+        let steps: Vec<&Value> = requests_in_journal.iter().map(|request| &request["input_compaction_step"]).filter(|step| !step.is_null()).collect();
+        assert_eq!(steps.len(), 1, "the request that carried the step says so in the journal: {steps:?}");
         fs::remove_dir_all(workspace)?;
         Ok(())
     }
@@ -3884,7 +4906,7 @@ mod tests {
     #[test]
     fn a_failed_check_gets_one_class_from_the_evidence_of_the_attempt() {
         let quiet = EditSignals::default();
-        let refused = EditSignals { refused_edit_calls: 2, last_refusal: Some("old_string not found".into()), rounds_exhausted: true };
+        let refused = EditSignals { refused_edit_calls: 2, last_refusal: Some("old_string not found".into()), rounds_exhausted: true, ..EditSignals::default() };
         let exhausted = EditSignals { rounds_exhausted: true, ..EditSignals::default() };
         let rustc = "error[E0308]: mismatched types\n  --> src/a.rs:1:1";
         let cases: [(&str, bool, &EditSignals, &str, &str); 7] = [
@@ -4028,6 +5050,10 @@ mod tests {
                         let head = String::from_utf8_lossy(&request[..start]).to_string();
                         let key = head.lines().find_map(|l| l.to_lowercase().starts_with("authorization:").then(|| l["authorization:".len()..].trim().to_owned()));
                         body["_authorization"] = json!(key);
+                        body["_path"] = json!(head.lines().next().unwrap_or_default().split_whitespace().nth(1));
+                        for (field, header) in [("_request_key", "x-request-key:"), ("_request_origin", "x-request-origin:")] {
+                            body[field] = json!(head.lines().find_map(|line| line.to_lowercase().starts_with(header).then(|| line[header.len()..].trim().to_owned())));
+                        }
                         recorded.lock().unwrap().push(body);
                     }
                 // A reply that is a JSON object with `tool_calls` is streamed as that delta, any other as text.
@@ -4692,14 +5718,90 @@ mod tests {
         host.stage_finished(&stage_of("write_test", Model, &["write_test"])).await.unwrap();
 
         let checkpoints: Vec<Value> = test_lock(&calls).iter().filter(|call| call["name"] == "mcp__create_checkpoint" || call["name"] == "create_checkpoint").cloned().collect();
-        assert_eq!(checkpoints.len(), 2, "one checkpoint per finished stage");
-        let state = &checkpoints[1]["arguments"]["manifest"]["process_state"];
-        assert_eq!(state["schema"], 1);
+        assert_eq!(checkpoints.len(), 3, "one pre-request budget checkpoint plus one per finished stage");
+        let before_request = &checkpoints[0]["arguments"]["manifest"]["process_state"];
+        assert_eq!(before_request["stage_rounds_used"]["plan"], 1);
+        let state = &checkpoints[2]["arguments"]["manifest"]["process_state"];
+        assert_eq!(state["schema"], 2);
         assert_eq!(state["process"], json!({ "id": "t", "version": 1 }));
         assert_eq!(state["completed_stages"], json!(["plan", "write_test"]));
         assert_eq!(state["stage_outputs"]["plan"]["accepted_plan"][0]["symbol"], "answer", "{state}");
         assert_eq!(state["stage_outputs"]["write_test"], json!({ "evidence": { "package": "fixture", "name": "answer_is_forty_two" }, "test_written": true }));
         assert!(state["stage_outputs"].get("prove_red").is_none(), "a stage that did not finish leaves no output");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_coding_checkpoint_persists_structured_state_and_file_hashes_for_restart() {
+        let workspace = cargo_fixture("structured-process-state", FIXTURE_LIB);
+        fs::write(workspace.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+        let expected_blob = StdCommand::new("git").args(["hash-object", "src/lib.rs"]).current_dir(&workspace).output().unwrap();
+        assert!(expected_blob.status.success());
+        let expected_blob = String::from_utf8(expected_blob.stdout).unwrap().trim().to_owned();
+        let (platform, calls) = mock_platform_answering(json!({})).await;
+        let mut worker = evidence_worker(workspace.clone(), "http://127.0.0.1:1");
+        worker.config.platform_url = platform;
+        worker.config.allowed_commands.push("git".into());
+        worker.config.task_prompt = "Implement answer and preserve its evidence".into();
+        worker.scope_paths = vec!["src/lib.rs".into()];
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        let (journal, journal_entries) = super::journal::Journal::capture_for_test();
+        worker.journal = journal;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
+        host.process_identity = json!({ "id": "coding", "version": 1 });
+        host.accepted_plan = Some(json!([{ "file": "src/lib.rs", "symbol": "answer", "change": "return 42" }]));
+        host.completed_stages = vec!["plan".into()];
+        host.current_stage = Some("edit".into());
+
+        host.checkpoint("resume the edit stage").await.unwrap();
+        host.worker.journal.finish().await;
+        let summary = journal_entries.lock().unwrap().iter().find(|entry| entry.body["note"] == "checkpoint_summary").cloned().unwrap();
+        assert_eq!(summary.body["summary"]["is_evidence"], false, "a summary is never verification evidence");
+
+        let checkpoint = {
+            let captured = test_lock(&calls);
+            captured.iter().find(|call| call["name"] == "mcp__create_checkpoint" || call["name"] == "create_checkpoint").unwrap().clone()
+        };
+        let state = &checkpoint["arguments"]["manifest"]["process_state"];
+        assert_eq!(state["goal"], "Implement answer and preserve its evidence");
+        assert_eq!(state["constraints"], json!(["src/lib.rs"]));
+        assert_eq!(state["decisions"][0]["kind"], "accepted_plan");
+        assert_eq!(state["current_plan"][0]["symbol"], "answer");
+        assert_eq!(state["files"][0]["path"], "src/lib.rs");
+        assert_eq!(state["files"][0]["git_blob_sha"], expected_blob);
+        assert_eq!(state["checks"], json!([]));
+        assert_eq!(state["open_errors"], json!([]));
+        assert_eq!(state["pending_actions"], json!([]));
+        assert_eq!(state["next"], "resume the edit stage");
+        assert_eq!(state["source_hashes"]["repository_base_sha"], checkpoint["arguments"]["manifest"]["repository"]["source_sha"]);
+        let state = state.clone();
+        let artifacts = checkpoint["arguments"]["artifacts"].clone();
+        let source_sha = checkpoint["arguments"]["manifest"]["repository"]["source_sha"].clone();
+        drop(host);
+
+        fs::write(workspace.join("src/lib.rs"), FIXTURE_LIB).unwrap();
+        let best = json!({
+            "checkpoint": {
+                "id": "structured-resume", "run_id": "prior-run",
+                "manifest": { "repository": { "source_sha": source_sha }, "process_state": state },
+                "artifacts": artifacts,
+            },
+            "rank": 0, "continuation": true,
+        });
+        let (platform, _) = mock_platform_answering_best(json!({}), best).await;
+        let mut resumed_worker = evidence_worker(workspace.clone(), "http://127.0.0.1:1");
+        resumed_worker.config.platform_url = platform;
+        resumed_worker.config.task_prompt = "Implement answer and preserve its evidence".into();
+        resumed_worker.config.allowed_commands.push("git".into());
+        resumed_worker.mcp = super::McpBridge::new(&resumed_worker.config).unwrap();
+        resumed_worker.restore_best_checkpoint().await.unwrap();
+        assert_eq!(fs::read(workspace.join("src/lib.rs")).unwrap(), b"pub fn answer() -> u32 { 42 }\n");
+        let restored_state = resumed_worker.resume_state.take().unwrap();
+        let mut resumed = CodingStages::new(&mut resumed_worker, Vec::new(), Vec::new());
+        resumed.process_identity = json!({ "id": "coding", "version": 1 });
+        resumed.resume_from(&restored_state);
+        assert_eq!(resumed.accepted_plan.as_ref().unwrap()[0]["symbol"], "answer");
+        assert!(resumed.resumed_context().unwrap().contains("answer"));
         fs::remove_dir_all(workspace).unwrap();
     }
 
@@ -4774,7 +5876,7 @@ mod tests {
             },
             "rank": 0, "continuation": true
         });
-        let (platform, _) = mock_platform_answering_best_with_budget(json!({}), best, false).await;
+        let (platform, _) = mock_platform_answering_best_with_budget(json!({}), best, false, None).await;
         let (model, hits, requests) = mock_model_recording(vec!["edit stage resumed".into()]).await;
         let mut worker = worker_talking_to(workspace.clone(), &model);
         worker.config.platform_url = platform;
@@ -4838,6 +5940,8 @@ mod tests {
         host.accepted_plan = Some(json!((0..2000).map(|n| json!({ "file": "src/lib.rs", "symbol": format!("symbol_{n}"), "change": "y".repeat(60) })).collect::<Vec<_>>()));
         assert!(host.checkpoint_state().is_none(), "a state still over the limit after the cuts is not published");
         assert!(events.lock().unwrap().iter().any(|e| e["event"] == "process_state_dropped" && e["bytes"].as_u64().unwrap() > super::MAX_PROCESS_STATE_BYTES as u64));
+        let error = host.checkpoint("must refuse before model request").await.unwrap_err();
+        assert!(error.downcast_ref::<super::MandatoryCheckpointStateTooLarge>().is_some(), "mandatory state gets a typed refusal: {error:#}");
     }
 
     /// REQ-ACI-027 (task 3.3): the platform's answer on a continuation carries the parent's process state; the worker keeps
@@ -4862,6 +5966,38 @@ mod tests {
             assert_eq!(worker.resume_state, expected, "continuation {continuation}");
         }
         fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn a_continuation_rejects_changed_pins_and_preserves_an_unresolved_action() {
+        let mut worker = evidence_worker(PathBuf::from(env!("CARGO_MANIFEST_DIR")), "http://127.0.0.1:1");
+        worker.config.stage_skillsets = vec![super::skills::StageSkillsetPin {
+            skillset: "edit".into(), version: 2, content: json!({ "prompt": "new pin" }),
+        }];
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let hash_pin = |content: Value| super::git_blob_sha(&serde_json::to_vec(&content).unwrap(), std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let mut changed_pin = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+        changed_pin.process_identity = json!({ "id": "coding", "version": 1 });
+        changed_pin.resume_from(&json!({
+            "schema": 2, "process": { "id": "coding", "version": 1 },
+            "source_hashes": { "stage_skillsets": [{ "skillset": "edit", "version": 1, "content_sha": hash_pin(json!({ "prompt": "old pin" })) }] },
+            "completed_stages": ["plan"], "stage_outputs": {},
+        }));
+        assert!(changed_pin.resumed_stages.is_empty(), "a changed pin must not reuse prior state");
+        assert!(events.lock().unwrap().iter().any(|event| event["event"] == "process_state_ignored"));
+        drop(changed_pin);
+
+        let mut resumed = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+        resumed.process_identity = json!({ "id": "coding", "version": 1 });
+        resumed.resume_from(&json!({
+            "schema": 2, "process": { "id": "coding", "version": 1 }, "source_hashes": { "stage_skillsets": [{ "skillset": "edit", "version": 2, "content_sha": hash_pin(json!({ "prompt": "new pin" })) }] },
+            "completed_stages": [], "stage_outputs": {}, "pending_actions": [{ "tool": "mcp__request_clarification", "call_id": "c-1", "outcome": "pending" }],
+            "open_errors": [{ "tool": "workspace__edit_file", "error": "stale source" }],
+        }));
+        let context = resumed.resumed_context().unwrap();
+        assert!(context.contains("Do not repeat it automatically"), "unknown side effects are not retried: {context}");
+        assert!(context.contains("stale source"), "open errors survive restart: {context}");
     }
 
     /// REQ-ACI-027 (task 3.3): a continuation after a limit on `edit` does not run `write_test`, `prove_red` or `plan` again,
@@ -5135,14 +6271,14 @@ mod tests {
 
     /// [`mock_platform_answering`] whose `get_best_checkpoint` answers `best`.
     async fn mock_platform_answering_best(declared: serde_json::Value, best: serde_json::Value) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
-        mock_platform_answering_best_with_budget(declared, best, false).await
+        mock_platform_answering_best_with_budget(declared, best, false, None).await
     }
 
     async fn mock_platform_budget_refusal(best: serde_json::Value) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
-        mock_platform_answering_best_with_budget(json!({}), best, true).await
+        mock_platform_answering_best_with_budget(json!({}), best, true, None).await
     }
 
-    async fn mock_platform_answering_best_with_budget(declared: serde_json::Value, best: serde_json::Value, refuse_budget: bool) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    async fn mock_platform_answering_best_with_budget(declared: serde_json::Value, best: serde_json::Value, refuse_budget: bool, probe_deadline: Option<u64>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         use tokio::io::AsyncReadExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -5168,7 +6304,9 @@ mod tests {
                         ("429 Too Many Requests", json!({ "code": "token_budget", "retry_at": "2030-01-01T00:00:00Z" }).to_string())
                     } else {
                         let admission = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or(Value::Null);
-                        ("200 OK", json!({ "request_id": "request", "request_key": admission.get("request_key"), "send_to_model": true, "request_state": "reserved", "reserved_tokens": 100, "max_output_tokens": 64 }).to_string())
+                        let mut reply = json!({ "request_id": "request", "request_key": admission.get("request_key"), "send_to_model": true, "request_state": "reserved", "reserved_tokens": 100, "max_output_tokens": 64 });
+                        if let Some(seconds) = probe_deadline { reply["probe_deadline_seconds"] = json!(seconds); }
+                        ("200 OK", reply.to_string())
                     };
                     let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", reply.len(), reply);
                     let _ = socket.write_all(response.as_bytes()).await;
@@ -5506,6 +6644,48 @@ mod tests {
         url
     }
 
+    /// Task 3.2 of `harness-token-economy`: the endpoint reports how much of a prompt it served from its cache in
+    /// `usage.prompt_tokens_details.cached_tokens`. The adapter used to keep three counters and drop the rest, so the run journal could
+    /// never show a hit. The journal records `turn.usage` as it serializes, which is what is asserted here, on a real stream.
+    #[tokio::test]
+    async fn the_usage_the_endpoint_reports_reaches_the_journal_with_its_cache_fields() {
+        let frame = json!({"choices": [], "usage": {"prompt_tokens": 2050, "prompt_tokens_details": {"cached_tokens": 2049}, "completion_tokens": 12, "total_tokens": 2062}});
+        let body = format!("data: {}\n\ndata: {frame}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": {"content": "ok"}}]}));
+        let url = mock_model_answer("200 OK", "", body).await;
+        let adapter = OpenAiCompatibleAdapter {
+            client: OpenAiCompatibleAdapter::build_client(false, std::time::Duration::from_secs(5)).unwrap(),
+            url: format!("{url}/chat/completions"), api_key: "k".into(), model: "m".into(), tool_call_mode: ModelToolCallMode::Standard,
+        };
+
+        let turn = adapter.stream_chat(&[json!({"role": "user", "content": "q"})], &[], None).await.unwrap();
+
+        let journaled = serde_json::to_value(&turn.usage).unwrap();
+        assert_eq!(journaled["prompt_tokens_details"]["cached_tokens"], 2049, "{journaled}");
+        let usage = turn.usage.as_ref().unwrap();
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens, usage.total_tokens), (Some(2050), Some(12), Some(2062)), "the counters are read as before");
+        assert_eq!(super::known_usage(turn.usage.as_ref()), Some((2050, 12)), "what is reported to the platform is still the two counters");
+    }
+
+    #[tokio::test]
+    async fn model_receipt_carries_provider_cache_usage_to_the_existing_ledger_boundary() {
+        let usage = json!({"prompt_tokens": 2050, "prompt_tokens_details": {"cached_tokens": 2049}, "completion_tokens": 12, "total_tokens": 2062, "prompt_cache_write_tokens": 6, "credit": 0.0123});
+        let frame = json!({"choices": [], "usage": usage});
+        let body = format!("data: {}\n\ndata: {frame}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": {"content": "ok"}}]}));
+        let model_url = mock_model_answer("200 OK", "", body).await;
+        let (platform_url, calls) = mock_platform_answering(json!({})).await;
+        let mut worker = worker_talking_to(PathBuf::from("unused-provider-usage-test"), &model_url);
+        worker.config.platform_url = platform_url;
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        worker.managed_model_turn("coding", &[json!({"role": "user", "content": "q"})], &[], None).await.unwrap();
+        let recorded = test_lock(&calls);
+        let receipt = recorded.iter().find(|call| call["name"] == "record_agent_run_usage").expect("the actual provider response is reported");
+        assert_eq!(receipt["arguments"]["provider_usage"]["original"]["prompt_tokens_details"]["cached_tokens"], 2049, "{receipt}");
+        assert_eq!(receipt["arguments"]["provider_usage"]["normalized"]["cache_read_input_tokens"], 2049, "{receipt}");
+        assert_eq!(receipt["arguments"]["provider_usage"]["normalized"]["cache_write_input_tokens"], 6, "{receipt}");
+        assert_eq!(receipt["arguments"]["provider_usage"]["normalized"]["input_tokens"], 2050, "cached tokens are already included in input");
+        assert_eq!(receipt["arguments"]["provider_usage"]["cost"]["provider_reported"]["amount"], 0.0123, "{receipt}");
+    }
+
     /// A daily limit says when it resets in `X-RateLimit-Reset`, not in `Retry-After`: the attempt reports the wait
     /// until that moment, whichever unit the provider uses, and the later of the two answers wins.
     #[test]
@@ -5620,10 +6800,60 @@ mod tests {
         assert!(super::provider_unavailable(&error).is_none(), "waiting does not mend it, so it is not a provider failure");
     }
 
+    /// plw 4.48 (REQ-PLW-017): the refusal of an open breaker is its own code, read by the worker as a wait with the source
+    /// `circuit_breaker`, never as a call to the model and never as a failure of the worker's request.
+    #[test]
+    fn an_open_breaker_is_a_resumable_wait_with_its_own_source() {
+        let refusal = |body: serde_json::Value| super::admission_refusal(&body.to_string());
+        let open = refusal(json!({ "code": "deployment_circuit_open", "retry_at": "2030-01-01T00:00:00Z" })).expect("the open breaker is a known refusal");
+        let failure = super::provider_unavailable(&open).expect("an open breaker pauses the attempt");
+        assert_eq!(failure.class, "provider_unavailable");
+        assert_eq!(failure.data["limit_source"], "circuit_breaker");
+        assert_eq!(failure.data["retry_at"], "2030-01-01T00:00:00Z");
+        assert!(failure.data["retry_after_seconds"].as_i64().is_some_and(|seconds| seconds > 0));
+        assert!(failure.text.contains("circuit breaker"), "{}", failure.text);
+
+        let budget = refusal(json!({ "code": "token_budget", "retry_at": null })).expect("the budget refusal stays known");
+        assert_eq!(super::provider_unavailable(&budget).unwrap().data["limit_source"], "deployment_budget");
+        assert!(refusal(json!({ "code": "token_request_exceeds_budget", "message": "too big" })).unwrap().downcast_ref::<super::RequestExceedsBudget>().is_some());
+        assert!(refusal(json!({ "code": "something_else" })).is_none() && super::admission_refusal("not json").is_none());
+    }
+
+    /// plw 4.48 (REQ-PLW-017): the request that holds the probe permit of a half-open breaker runs only as long as the permit
+    /// allows. A model that accepts the connection and never answers is cut off at the deadline named by admission, by the real client,
+    /// and the receipt says `transient_failure`: a probe that never ends cannot hold the breaker.
+    #[tokio::test]
+    async fn a_probe_request_that_never_ends_is_cut_off_at_the_deadline_of_its_permit() {
+        let (platform, calls) = mock_platform_answering_best_with_budget(json!({}), json!({}), false, Some(1)).await;
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}", silent.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = silent.accept().await { held.push(socket); }
+        });
+        let workspace = unique_workspace("probe-deadline");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut worker = worker_talking_to(workspace.clone(), &model_url);
+        worker.config.platform_url = platform;
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+
+        let started = std::time::Instant::now();
+        let error = worker.managed_model_turn("coding", &[json!({"role":"user","content":"hello"})], &[], None).await.expect_err("the silent model never answers");
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "cut off by the deadline of 1 s, not by a read timeout: {:?}", started.elapsed());
+        assert!(error.chain().any(|cause| cause.is::<super::ModelDeadlineExceeded>()), "{error:#}");
+        assert_eq!(super::model_request_outcome(&error), "transient_failure");
+        assert!(super::provider_unavailable(&error).is_some(), "a probe that ran out of time is a provider failure the chain waits on");
+        let receipt = test_lock(&calls).iter().find(|call| call["name"] == "record_agent_run_usage").cloned().expect("the outcome is reported");
+        assert_eq!(receipt["arguments"]["request_outcome"], "transient_failure", "{receipt}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     #[test]
     fn deployment_budget_refusal_is_a_resumable_provider_failure() {
         let error = anyhow::Error::new(super::DeploymentBudgetUnavailable {
             retry_at: Some("2030-01-01T00:00:00Z".into()),
+            limit_source: "deployment_budget",
         });
 
         let failure = super::provider_unavailable(&error).expect("budget refusal pauses a coding attempt");
@@ -5637,6 +6867,22 @@ mod tests {
     /// Live stand 2026-10-01 (task 8.7): a provider that cannot answer (no credits, a daily limit, a server error)
     /// is the class `provider_unavailable`, reported as a failed attempt so the chain goes on; an error that is the
     /// worker's own request (400, a context that is too long) or the configuration's (401, 403) is not.
+    /// plw 4.47 (REQ-PLW-017): the outcome the worker reports with a model receipt is typed by what happened at the model
+    /// boundary: a refusal of the request itself is permanent, a provider or network state is transient.
+    #[tokio::test]
+    async fn a_model_receipt_carries_the_outcome_the_provider_or_the_network_earned() {
+        let http = |status: u16| anyhow::Error::new(super::ModelHttpError { status, body: String::new(), retry_after: None, limit_source: super::LimitSource::Unknown }).context("run the model stage");
+        for status in [400, 401, 403] {
+            assert_eq!(super::model_request_outcome(&http(status)), "permanent_failure", "{status} is the worker's own request or credential");
+        }
+        for status in [408, 429, 500, 502, 503] {
+            assert_eq!(super::model_request_outcome(&http(status)), "transient_failure", "{status} is the provider's state");
+        }
+        let refused_connection = reqwest::Client::new().get("http://127.0.0.1:1/").send().await.expect_err("nothing listens on port 1");
+        assert_eq!(super::model_request_outcome(&anyhow::Error::new(refused_connection).context("send")), "transient_failure", "a connection failure is transient");
+        assert_eq!(super::model_request_outcome(&anyhow::anyhow!("the model stream was invalid")), "permanent_failure", "an unknown failure is not retried as an outage");
+    }
+
     #[tokio::test]
     async fn a_provider_that_cannot_answer_is_its_own_class_and_the_workers_own_errors_are_not() {
         for (status, extra, class, retry_after) in [
@@ -5736,60 +6982,214 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
-    fn read_call(id: &str) -> String {
-        json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": {
-            "name": "workspace__read_file", "arguments": json!({ "path": "big.txt" }).to_string() } }] }).to_string()
+    #[tokio::test]
+    async fn managed_model_post_compacts_duplicate_pinned_reads_and_keeps_live_history() -> anyhow::Result<()> {
+        let workspace = unique_workspace("pinned-observation-request");
+        fs::create_dir_all(&workspace).unwrap();
+        let (platform_url, _platform_calls) = mock_platform_answering(json!({})).await;
+        let (model_url, _, requests) = mock_model_recording(vec!["answer".to_owned()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &model_url);
+        worker.config.platform_url = platform_url;
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        let adapter = super::OpenAiCompatibleAdapter::new(&worker.config).unwrap();
+
+        let sha = "a".repeat(40);
+        let arguments = json!({"repo_id":worker.config.repository_id,"path":"src/lib.rs","ref":"master"});
+        let source_content = "pub fn answer() {}\n".repeat(40);
+        let result = json!({"structuredContent":{"path":"src/lib.rs","source_sha":sha,"content":source_content}});
+        let call = |id: &str| json!({"id":id,"type":"function","function":{
+            "name":"mcp__get_file_content","arguments":arguments.to_string()
+        }});
+        let messages = vec![
+            json!({"role":"user","content":"Read src/lib.rs."}),
+            json!({"role":"assistant","tool_calls":[call("read-1")]}),
+            json!({"role":"tool","tool_call_id":"read-1","content":result.to_string()}),
+            json!({"role":"assistant","tool_calls":[call("read-2")]}),
+            json!({"role":"tool","tool_call_id":"read-2","content":result.to_string()}),
+        ];
+
+        worker.managed_model_turn_for(&adapter, "coding", None, &messages, &[], None).await?;
+
+        let sent = test_lock(&requests)[0].clone();
+        let sent_messages = sent["messages"].as_array().unwrap();
+        assert!(sent_messages[2]["content"].as_str().unwrap().contains("pub fn answer"));
+        let pointer: Value = serde_json::from_str(sent_messages[4]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(pointer["observation_reused_from_call_id"], "read-1");
+        assert_eq!(pointer["source"]["source_sha"], sha);
+        assert_eq!(messages[4]["content"], result.to_string(), "the durable worker history remains raw");
+        let mut baseline_request = sent.clone();
+        baseline_request["messages"] = serde_json::to_value(&messages)?;
+        let baseline_bytes = serde_json::to_vec(&baseline_request)?.len();
+        let actual_bytes = serde_json::to_vec(&sent)?.len();
+        eprintln!(
+            "request_body_utf8_bytes baseline={baseline_bytes} actual={actual_bytes} saved={}",
+            baseline_bytes.saturating_sub(actual_bytes)
+        );
+        assert!(actual_bytes < baseline_bytes,
+            "actual POST body is smaller than duplicate-observation baseline");
+        fs::remove_dir_all(workspace).unwrap();
+        Ok(())
     }
 
-    /// The history cut keeps what the model works on and pairs every call with an answer: the first prompt and
-    /// the newest messages stay whole, only old tool results shrink to a note, and the order is unchanged.
+    fn read_call(id: &str, path: &str) -> String {
+        json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": {
+            "name": "workspace__read_file", "arguments": json!({ "path": path }).to_string() } }] }).to_string()
+    }
+
     #[test]
-    fn old_tool_results_are_cut_to_a_note_and_the_prompt_and_recent_rounds_stay() {
-        let mut messages = vec![json!({"role": "user", "content": "PROMPT".repeat(100)})];
-        for n in 0..30 {
-            messages.push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("c{n}"), "type": "function", "function": {"name": "workspace__read_file", "arguments": "{}"}}]}));
-            messages.push(json!({"role": "tool", "tool_call_id": format!("c{n}"), "content": "x".repeat(20_000)}));
-        }
+    fn repeated_working_agreement_context_is_removed_but_scoped_rules_remain() {
+        let mut messages = vec![
+            json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"mcp__get_working_agreement"}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":json!({"structuredContent":{"context":"shared rules","rule":{"artifact_type":"specs","text":"spec rule"}}}).to_string()}),
+            json!({"role":"assistant","tool_calls":[{"id":"b","function":{"name":"mcp__get_working_agreement"}}]}),
+            json!({"role":"tool","tool_call_id":"b","content":json!({"structuredContent":{"context":"shared rules","rule":{"artifact_type":"tasks","text":"task rule"}}}).to_string()}),
+        ];
+
+        let (removed, saved_chars) = super::deduplicate_agreement_context(&mut messages);
+
+        assert_eq!(removed, 1);
+        assert!(saved_chars > 0);
+        let first: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+        let latest: Value = serde_json::from_str(messages[3]["content"].as_str().unwrap()).unwrap();
+        assert!(first["structuredContent"].get("context").is_none());
+        assert_eq!(first["structuredContent"]["rule"]["text"], "spec rule");
+        assert_eq!(latest["structuredContent"]["context"], "shared rules");
+        assert_eq!(latest["structuredContent"]["rule"]["text"], "task rule");
+    }
+
+    #[test]
+    fn the_input_budget_is_read_from_the_job_environment_and_a_malformed_one_is_refused() {
+        assert_eq!(super::parse_input_budget_profile("").unwrap(), None, "no variable: the default marks");
+        assert_eq!(
+            super::parse_input_budget_profile(r#"{"high_chars":200000,"low_chars":150000}"#).unwrap(),
+            Some(agent_controller_core::InputBudgetProfile { high_chars: 200_000, low_chars: 150_000 })
+        );
+        assert!(super::parse_input_budget_profile(r#"{"high_chars":100,"low_chars":100}"#).is_err());
+        assert!(super::parse_input_budget_profile(r#"{"high_chars":100}"#).is_err());
+        assert!(super::parse_input_budget_profile(r#"{"high_chars":100,"low_chars":50,"extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn the_masking_window_is_read_from_the_job_environment_and_a_malformed_one_is_refused() {
+        assert_eq!(super::parse_masking_profile("").unwrap(), None, "no variable: the default window");
+        assert_eq!(
+            super::parse_masking_profile(r#"{"window_rounds":2,"min_chars":700}"#).unwrap(),
+            Some(agent_controller_core::MaskingProfile { window_rounds: 2, min_chars: 700 })
+        );
+        assert!(super::parse_masking_profile(r#"{"window_rounds":0,"min_chars":700}"#).is_err());
+        assert!(super::parse_masking_profile(r#"{"window_rounds":2}"#).is_err());
+        assert!(super::parse_masking_profile(r#"{"window_rounds":2,"min_chars":700,"extra":1}"#).is_err());
+    }
+
+    /// Old successful reads point to their exact journal source while recent turns, pins, errors, rules and writes stay intact.
+    fn masked_call(messages: &mut Vec<Value>, id: &str, tool: &str, arguments: Value, result: Value) {
+        messages.push(json!({"role": "assistant", "content": null, "tool_calls": [{"id": id, "type": "function", "function": {"name": tool, "arguments": arguments.to_string()}}]}));
+        messages.push(json!({"role": "tool", "tool_call_id": id, "content": result.to_string()}));
+    }
+
+    fn pinned_result(path: &str) -> Value {
+        json!({"path": path, "source_sha": "a".repeat(40), "content": "line\n".repeat(400), "start_line": 1, "end_line": 400, "total_lines": 900, "truncated": true, "next_cursor": "401"})
+    }
+
+    /// REQ-HTE-001: what is replaced, and what is not, on the copy of the request.
+    #[test]
+    fn old_read_only_results_become_pointers_and_the_rest_stays_whole() {
+        let profile = agent_controller_core::MaskingProfile { window_rounds: 2, min_chars: 500 };
+        let mut messages = vec![json!({"role": "user", "content": "current task"})];
+        masked_call(&mut messages, "pinned", "mcp__get_file_content", json!({"repo_id": "repo-9", "path": "src/a.rs"}), pinned_result("src/a.rs"));
+        masked_call(&mut messages, "bare", "workspace__read_file", json!({"path": "b.txt"}), json!({"content": "x".repeat(2_000)}));
+        masked_call(&mut messages, "failed", "workspace__read_file", json!({"path": "c.txt"}), json!({"error": "no such file", "padding": "x".repeat(2_000)}));
+        masked_call(&mut messages, "write", "workspace__write_file", json!({"path": "d.txt"}), json!({"content": "x".repeat(2_000)}));
+        masked_call(&mut messages, "small", "workspace__read_file", json!({"path": "e.txt"}), json!({"content": "tiny"}));
+        masked_call(&mut messages, "recent-1", "workspace__read_file", json!({"path": "f.txt"}), json!({"content": "x".repeat(2_000)}));
+        masked_call(&mut messages, "recent-2", "mcp__get_file_content", json!({"path": "g.rs"}), pinned_result("g.rs"));
         let before = messages.clone();
 
-        let (cut, freed) = super::fit_tool_history(&mut messages, 100_000);
+        let (masked, saved) = super::mask_old_read_only_observations(&mut messages, profile, "repo-1", "run-1", true);
 
-        let total: usize = messages.iter().map(super::message_chars).sum();
-        assert!(total <= 100_000, "{total}");
-        assert!(cut > 0 && freed > 0);
-        assert_eq!(messages.len(), before.len(), "nothing is dropped, only shrunk");
-        assert_eq!(messages[0], before[0], "the prompt stays whole");
-        let newest = messages.len() - 8; // the number the doc promises, not the constant under test
-        assert_eq!(messages[newest..], before[newest..], "the newest rounds stay whole");
-        for (now, was) in messages.iter().zip(&before) {
-            assert_eq!((&now["role"], &now["tool_call_id"]), (&was["role"], &was["tool_call_id"]), "order and pairing are kept");
+        assert_eq!(masked, 2, "only the pinned read and the bare read are old, successful, read-only and long enough");
+        assert!(saved > 3_000);
+        for kept in [0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14] {
+            assert_eq!(messages[kept], before[kept], "message {kept} stays whole");
         }
-        assert!(messages[2]["content"].as_str().unwrap().starts_with("[tool output removed"), "the oldest result is the first cut");
-        // A budget nothing can meet: everything cuttable is cut, and still the newest rounds stay whole.
-        let mut squeezed = before.clone();
-        super::fit_tool_history(&mut squeezed, 1_000);
-        let newest = squeezed.len() - 8;
-        assert_eq!(squeezed[newest..], before[newest..], "the newest rounds stay whole even when the budget cannot be met");
-        assert!(squeezed[1..newest].iter().filter(|m| m["role"] == "tool").all(|m| m["content"].as_str().unwrap().starts_with("[tool output removed")));
-        // Under budget: untouched.
-        let mut small = before[..3].to_vec();
-        assert_eq!(super::fit_tool_history(&mut small, 1_000_000), (0, 0));
-        assert_eq!(small, before[..3]);
+        let pinned: Value = serde_json::from_str(messages[2]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(pinned["observation_masked"], true);
+        assert_eq!(pinned["source"], json!({"repository_id": "repo-9", "source_sha": "a".repeat(40), "path": "src/a.rs", "start_line": 1, "end_line": 400, "total_lines": 900, "truncated": true, "next_cursor": "401"}));
+        assert_eq!(pinned["arguments"], json!({"repo_id": "repo-9", "path": "src/a.rs"}), "the arguments an exact re-read needs");
+        let bare: Value = serde_json::from_str(messages[4]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(bare["original_source"], json!({"run_id": "run-1", "journal_kind": "tool_call", "call_id": "bare"}));
     }
 
-    /// Through the real tool loop: a model that keeps reading a big file never sends a request larger than the
-    /// budget, and says so as an event, instead of growing until the provider refuses it.
+    /// A result without the coordinates of an exact re-read, or one whose original is nowhere kept, is not replaced.
+    #[test]
+    fn a_result_that_could_not_be_recovered_is_not_masked() {
+        let profile = agent_controller_core::MaskingProfile { window_rounds: 1, min_chars: 500 };
+        let mut messages = vec![json!({"role": "user", "content": "task"})];
+        let mut without_lines = pinned_result("src/a.rs");
+        without_lines.as_object_mut().unwrap().remove("end_line");
+        masked_call(&mut messages, "no-lines", "mcp__get_file_content", json!({"path": "src/a.rs"}), without_lines);
+        masked_call(&mut messages, "bare", "workspace__read_file", json!({"path": "b.txt"}), json!({"content": "x".repeat(2_000)}));
+        masked_call(&mut messages, "latest", "workspace__read_file", json!({"path": "c.txt"}), json!({"content": "x".repeat(2_000)}));
+        let before = messages.clone();
+
+        let (masked, _) = super::mask_old_read_only_observations(&mut messages, profile, "repo-1", "run-1", false);
+
+        assert_eq!(masked, 0, "no line range: no exact re-read; no journal: no place the original stays");
+        assert_eq!(messages, before);
+    }
+
+    /// A result shorter than the threshold stays whole even when a pointer would be shorter still.
+    #[test]
+    fn a_result_shorter_than_the_threshold_stays_whole() {
+        let profile = agent_controller_core::MaskingProfile { window_rounds: 1, min_chars: 1_000 };
+        let read = |lines: usize| json!({"path": "src/a.rs", "source_sha": "a".repeat(40), "content": "line\n".repeat(lines), "start_line": 1, "end_line": lines, "total_lines": lines});
+        let mut messages = vec![json!({"role": "user", "content": "task"})];
+        masked_call(&mut messages, "long", "mcp__get_file_content", json!({"path": "src/a.rs"}), read(400));
+        masked_call(&mut messages, "short", "mcp__get_file_content", json!({"path": "src/a.rs"}), read(100));
+        masked_call(&mut messages, "latest", "mcp__get_file_content", json!({"path": "src/a.rs"}), read(400));
+        let before = messages.clone();
+
+        let (masked, _) = super::mask_old_read_only_observations(&mut messages, profile, "repo-1", "run-1", true);
+
+        assert_eq!(masked, 1);
+        assert_ne!(messages[2], before[2], "the long read is replaced");
+        assert_eq!(messages[4], before[4], "the short read is under the threshold of 1000 and a pointer would be shorter");
+    }
+
+    /// The window is the deployment's setting: the same history, a wider window, fewer pointers.
+    #[test]
+    fn the_window_decides_how_many_results_are_masked() {
+        let history = || {
+            let mut messages = vec![json!({"role": "user", "content": "task"})];
+            for n in 0..6 {
+                masked_call(&mut messages, &format!("c{n}"), "mcp__get_file_content", json!({"path": format!("f{n}.rs")}), pinned_result(&format!("f{n}.rs")));
+            }
+            messages
+        };
+        let count = |window_rounds| super::mask_old_read_only_observations(&mut history(), agent_controller_core::MaskingProfile { window_rounds, min_chars: 500 }, "repo-1", "run-1", true).0;
+        assert_eq!((count(1), count(2), count(4), count(6)), (5, 4, 2, 0));
+    }
+
+    /// REQ-MAR-006 through the real tool loop: a model that keeps reading big files never sends a request larger than the upper mark of the
+    /// deployment's input budget; the cut is a step (an event, a note, counters in the journal) that replaces old completed reads by pointers
+    /// down to the lower mark; and between two steps a request is its predecessor with messages appended, byte for byte, which is what the
+    /// provider's prefix cache needs.
     #[tokio::test]
     async fn the_tool_loop_keeps_every_request_within_the_history_budget() {
         let workspace = unique_workspace("history-budget");
         fs::create_dir_all(&workspace).unwrap();
-        // A file of 300 lines of 100 characters: a read shows its first 24 KiB, as a real long file does.
-        fs::write(workspace.join("big.txt"), format!("{}\n", "y".repeat(99)).repeat(300)).unwrap();
-        let mut replies: Vec<String> = (0..14).map(|n| read_call(&format!("r{n}"))).collect();
+        // 300 lines of 100 characters: a read shows its first 24 KiB, as a real long file does.
+        let big = format!("{}\n", "y".repeat(99)).repeat(300);
+        for n in 0..14 {
+            fs::write(workspace.join(format!("big-{n}.txt")), &big).unwrap();
+        }
+        let mut replies: Vec<String> = (0..14).map(|n| read_call(&format!("r{n}"), &format!("big-{n}.txt"))).collect();
         replies.push("done".to_owned());
         let (url, _hits, requests) = mock_model_recording(replies).await;
         let mut worker = worker_talking_to(workspace.clone(), &url);
-        worker.config.history_max_chars = Some(120_000);
+        worker.config.input_budget = Some(agent_controller_core::InputBudgetProfile { high_chars: 200_000, low_chars: 100_000 });
+        let (journal, journal_entries) = super::journal::Journal::capture_for_test();
+        worker.journal = journal;
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         worker.sink = Some(events.clone());
         let mut host = CodingStages::new(&mut worker, vec![json!({"role": "user", "content": "task"})], Vec::new());
@@ -5799,10 +7199,134 @@ mod tests {
         assert_eq!(text, "done");
         let sizes: Vec<usize> = requests.lock().unwrap().iter().map(|r| r["messages"].to_string().chars().count()).collect();
         assert_eq!(sizes.len(), 15);
-        assert!(sizes.iter().all(|size| *size <= 120_000 + 4_000), "every request stays within the budget (plus JSON framing): {sizes:?}");
-        assert!(sizes.iter().any(|size| *size > 60_000), "the history did grow before it was cut: {sizes:?}");
-        assert!(events.lock().unwrap().iter().any(|e| e["event"] == "tool_history_trimmed"), "{:?}", events.lock().unwrap());
+        assert!(sizes.iter().all(|size| *size <= 200_000), "every request stays under the upper mark: {sizes:?}");
+        assert!(sizes.iter().any(|size| *size > 150_000), "the request did grow to the upper mark before it was brought down: {sizes:?}");
+        let trimmed_events = events.lock().unwrap().iter().filter(|e| e["event"] == "tool_history_trimmed").count();
+        worker.journal.finish().await;
+        let journal_entries = journal_entries.lock().unwrap();
+        let journaled: Vec<&Value> = journal_entries.iter().filter(|entry| entry.kind == "model_request").map(|entry| &entry.body).collect();
+        assert_eq!(journaled.len(), 15);
+        let steps: Vec<usize> = journaled.iter().enumerate().filter(|(_, request)| !request["input_compaction_step"].is_null()).map(|(index, _)| index).collect();
+        assert!(steps.len() >= 2, "a long run takes more than one step: {steps:?}");
+        assert_eq!(trimmed_events, steps.len(), "each step is one event, and the other rounds none");
+        assert_eq!(journal_entries.iter().filter(|entry| entry.kind == "note" && entry.body["note"] == "tool_history_trimmed").count(), steps.len());
+        // Between two steps the request is the previous one with messages added at its end -- the same bytes, not a window moved by age.
+        let requests = requests.lock().unwrap();
+        let mut appended = 0;
+        for index in 1..requests.len() {
+            if steps.contains(&index) {
+                continue;
+            }
+            let (before, after) = (requests[index - 1]["messages"].to_string(), requests[index]["messages"].to_string());
+            let prefix = before.strip_suffix(']').unwrap();
+            assert!(after.starts_with(prefix), "request {index} is not request {} with messages added at the end", index - 1);
+            appended += 1;
+        }
+        assert!(appended >= 10, "most rounds fall between steps: {appended}");
+        // A pointer in the last request stands for a result the journal holds whole, and the newest round is whole.
+        let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+        let masked = messages.iter().filter(|message| message["role"] == "tool").find_map(|message| {
+            let content = message["content"].as_str()?;
+            let value: Value = serde_json::from_str(content).ok()?;
+            (value["observation_masked"] == true).then_some((message, value))
+        }).expect("older completed read-only output must carry a recoverable pointer in the worker POST");
+        let call_id = masked.0["tool_call_id"].as_str().expect("tool result keeps its protocol call id");
+        assert_eq!(masked.1["original_source"]["run_id"], "run");
+        assert_eq!(masked.1["original_source"]["journal_kind"], "tool_call");
+        assert_eq!(masked.1["original_source"]["call_id"], call_id);
+        let original = journal_entries.iter().find(|entry| entry.kind == "tool_call" && entry.body["call_id"] == call_id)
+            .expect("the pointer's exact original tool result is retained in the journal");
+        assert!(original.body["result"].to_string().contains(&"y".repeat(99)), "the journal keeps the result whole, whatever the model is shown");
+        let newest = messages.iter().rev().find(|message| message["role"] == "tool").unwrap();
+        assert!(!newest["content"].as_str().unwrap().contains("observation_masked"), "the result the model has not seen yet is whole");
+        assert!(messages.iter().filter(|message| message["role"] == "assistant").all(|assistant| assistant["tool_calls"].as_array().is_none_or(|calls| calls.iter().all(|call| {
+            messages.iter().any(|message| message["role"] == "tool" && message["tool_call_id"] == call["id"])
+        }))), "tool call/result IDs remain paired");
+        drop(requests);
+        drop(journal_entries);
         fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-MAR-006: a request whose part that must be sent is over the upper mark is refused before the model is called, as its own class.
+    #[tokio::test]
+    async fn a_coding_request_over_the_upper_mark_after_every_old_read_is_replaced_is_refused_before_the_post() {
+        let workspace = unique_workspace("input-refusal");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("big.txt"), "z".repeat(30_000)).unwrap();
+        let (url, hits, requests) = mock_model_recording(vec![read_call("r0", "big.txt"), "done".to_owned()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.config.input_budget = Some(agent_controller_core::InputBudgetProfile { high_chars: 5_000, low_chars: 2_500 });
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role": "user", "content": "task"})], Vec::new());
+
+        let error = host.tool_loop().await.expect_err("the result the model has not seen cannot be replaced, and it does not fit");
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "only the first request was sent; the one that does not fit never was");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        let failure = super::request_too_large(&error).expect("its own class: waiting does not mend it");
+        assert_eq!((failure.class, failure.data["reason"].as_str(), failure.data["high_chars"].as_u64()), ("request_too_large", Some("input_budget_exceeded"), Some(5_000)));
+        assert!(failure.data["input_chars"].as_u64().unwrap() > 5_000);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    fn tool_round(id: &str, name: &str, result: &str) -> [Value; 2] {
+        [
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": id, "type": "function", "function": {"name": name, "arguments": "{\"path\":\"a.txt\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": id, "content": json!({"path": "a.txt", "content": result}).to_string()}),
+        ]
+    }
+
+    fn bounded(messages: &mut [Value], budget: agent_controller_core::InputBudgetProfile, compacted: &mut std::collections::BTreeSet<String>) -> super::InputBound {
+        super::bound_request_input(messages, &[], budget, compacted, "repo-1", "run-1", true)
+    }
+
+    /// REQ-MAR-006: the pure bound. Over the upper mark, the oldest completed reads go first, down to the lower mark; the round the model has
+    /// not seen yet, an error, and a write stay; once replaced a call stays replaced, with the same bytes, in every later request copy.
+    #[test]
+    fn the_input_bound_replaces_the_oldest_completed_reads_and_keeps_them_replaced() {
+        let mut messages = vec![json!({"role": "user", "content": "task"})];
+        for (id, name) in [("c0", "workspace__read_file"), ("c1", "workspace__write_file"), ("c2", "workspace__read_file"), ("c3", "workspace__read_file")] {
+            messages.extend(tool_round(id, name, &"x".repeat(2_000)));
+        }
+        messages[6]["content"] = Value::String(json!({"error": "no such file", "padding": "e".repeat(2_000)}).to_string());
+        let original = messages.clone();
+        let mut compacted = std::collections::BTreeSet::new();
+        // The marks sit just under what the history takes: one old read is enough to come back down.
+        let total = bounded(&mut original.clone(), agent_controller_core::InputBudgetProfile { high_chars: usize::MAX, low_chars: 1 }, &mut std::collections::BTreeSet::new());
+        assert_eq!(total.step, None, "under the upper mark nothing is replaced");
+        let budget = agent_controller_core::InputBudgetProfile { high_chars: total.chars - 100, low_chars: total.chars - 1_000 };
+        let mut copy = original.clone();
+        let bound = bounded(&mut copy, budget, &mut compacted);
+        let (results, freed) = bound.step.expect("over the upper mark: a step");
+        assert_eq!(results, 1, "the step stops at the lower mark: {bound:?}");
+        assert!(freed > 1_000 && bound.chars <= budget.low_chars, "{bound:?}");
+        assert!(compacted.contains("c0"), "the oldest read goes first: {compacted:?}");
+        assert!(!compacted.contains("c1"), "a write stays whole");
+        assert!(!compacted.contains("c3"), "the round the model has not seen stays whole");
+        assert_eq!(copy[6], original[6], "an error stays whole");
+        assert_eq!(copy[0], original[0], "the task stays");
+        let pointer: Value = serde_json::from_str(copy[2]["content"].as_str().unwrap()).unwrap();
+        assert_eq!((pointer["observation_masked"].clone(), pointer["original_source"]["call_id"].clone()), (json!(true), json!("c0")));
+
+        // Later request copies: the original history again, with a message more; the remembered calls are replaced with the same bytes.
+        let mut later = original.clone();
+        later.extend(tool_round("c4", "workspace__read_file", "short"));
+        let again = bounded(&mut later, budget, &mut compacted);
+        assert_eq!(again.step, None, "under the upper mark: no step");
+        assert_eq!(later[2], copy[2], "the pointer of an earlier step is the same bytes");
+        assert_eq!(again.replaced, results);
+    }
+
+    /// REQ-MAR-006: when what must be sent does not fit under the upper mark, the bound leaves it over, and the caller refuses the request.
+    #[test]
+    fn the_input_bound_leaves_a_request_over_the_mark_when_the_part_that_must_be_sent_is_too_big() {
+        let budget = agent_controller_core::InputBudgetProfile { high_chars: 5_000, low_chars: 2_500 };
+        let mut messages = vec![json!({"role": "user", "content": "task"})];
+        messages.extend(tool_round("c0", "workspace__read_file", &"x".repeat(2_000)));
+        messages.extend(tool_round("c1", "workspace__read_file", &"z".repeat(9_000)));
+        let bound = bounded(&mut messages, budget, &mut std::collections::BTreeSet::new());
+        assert!(bound.chars > 5_000, "the newest result is the part that must be sent: {bound:?}");
+        assert!(messages[2]["content"].as_str().unwrap().contains("observation_masked"), "the older read was replaced before giving up");
+        assert!(messages[4]["content"].as_str().unwrap().contains(&"z".repeat(100)));
     }
 
     /// Live stand 2026-10-01 (task 8.7): the worker's MCP session expired while a slow model answered, and the
@@ -6104,7 +7628,8 @@ mod tests {
             model_url: format!("http://{address}"),
             model_id: "internal-coder".into(),
             model_api_key: "secret".into(),
-            model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
+            model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
@@ -6113,7 +7638,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[], None).await.unwrap();
@@ -6142,8 +7667,9 @@ mod tests {
             mode: WorkerMode::Propose,
             repository_id: "repo".into(), agent_run_id: "run".into(), agent_task_id: "task".into(), repository_change_id: "change".into(),
             platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
-            model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, model_request_timeout: std::time::Duration::from_secs(180),
-            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, process: None, advisor: None,
+            model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
+            max_model_rounds: 32, max_tool_calls: 256,
+            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
         };
         let turn = OpenAiCompatibleAdapter::new(&config).unwrap().stream_chat(&[], &[], None).await.unwrap();
         assert_eq!(turn.tool_calls.len(), 1);
@@ -6183,7 +7709,8 @@ mod tests {
             model_url: format!("http://{address}"),
             model_id: "qwen2.5-coder:1.5b-instruct".into(),
             model_api_key: "secret".into(),
-            model_request_timeout: std::time::Duration::from_secs(180), model_tool_call_mode: ModelToolCallMode::OllamaJsonContent,
+            gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180), model_tool_call_mode: ModelToolCallMode::OllamaJsonContent,
+            max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "read a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
@@ -6192,7 +7719,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[], None).await.unwrap();

@@ -63,7 +63,7 @@
 //! `ARCHITECTURE.md` §4.13's "an agent can open an MR" made real, in two
 //! composable calls rather than one — see each tool's own doc for why
 //! "propose-not-merge" holds *structurally* here, not just by convention:
-//! `propose_file_change` cannot touch an existing ref at all, and
+//! `propose_file_change` moves an existing ref only by compare-and-swap from the tip the caller expects, on the branch of the caller's own open merge request, and
 //! `open_merge_request` defaults `is_draft` to `true`, which
 //! `MergeRequestRepository::merge` refuses at the database level until a
 //! human calls `mark_ready`.
@@ -409,6 +409,11 @@ pub struct ProvenanceMeta {
     /// Optional durable Agent Run this action belongs to (Pilot Track PT-1).
     agent_run_id: Option<Uuid>,
     commit_sha: Option<String>,
+    /// `propose-onto-existing-branch` (REQ-PEB-002): the tip an append to an existing branch was built on; `None` for a write that
+    /// creates its branch.
+    previous_commit_sha: Option<String>,
+    /// `propose-onto-existing-branch` (REQ-PEB-003): the second parent of a merge commit; `None` for any other write.
+    merge_parent_sha: Option<String>,
     merge_request_id: Option<Uuid>,
     /// `agent-writes-carry-their-trace`: which level of
     /// `agent_write_trace_policy` decided the trace requirement for this
@@ -746,6 +751,9 @@ pub struct AgentGateway {
     agent_tasks: Arc<dyn AgentTaskRepository>,
     /// Pilot Track PT-1: durable lifecycle for one agent execution.
     agent_runs: Arc<dyn AgentRunRepository>,
+    /// The ledger of model requests (`model-core`), for the receipt of a model request and for the requests a run leaves unreported when it ends.
+    /// Set by the composition root with [`AgentGateway::with_model_ledger`]; a gateway without one refuses a receipt.
+    model_ledger: Option<Arc<dyn model_core::ModelLedger>>,
     context_packs: Arc<dyn ContextPackRepository>,
     checkpoints: Arc<dyn metadata::CheckpointRepository>,
     blob_store: Arc<dyn storage::BlobStore>,
@@ -2068,7 +2076,7 @@ const SEMANTIC_SEARCH_SPECS_MAX_LIMIT: i64 = 50;
 pub const AGENT_RUN_GRANT_TTL_SECONDS: i64 = 3600;
 
 const SEMANTIC_SEARCH_FILES_DEFAULT_LIMIT: i64 = 10;
-const SEARCH_CODE_DEFAULT_LIMIT: i64 = 8;
+const SEARCH_CODE_DEFAULT_LIMIT: i64 = 5;
 const SEMANTIC_SEARCH_CODE_DEFAULT_LIMIT: i64 = 8;
 const SEMANTIC_SEARCH_CODE_MAX_LIMIT: i64 = 20;
 /// Windows of one file in an answer: a long file whose windows are all near must not fill it.
@@ -2123,7 +2131,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     // Read-only: which build and schema this backend runs, so a run can tell a stale server from a bug.
     "get_backend_build_info",
     "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
-    "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "list_product_process_executions",
+    "get_spec_change", "get_change_trace", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "get_work_graph", "list_product_process_executions",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
     "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
@@ -2302,7 +2310,7 @@ impl From<AgentRun> for AgentRunOutput {
             repository_change_id: run.repository_change_id, parent_run_id: run.parent_run_id,
             subject: run.subject, token_kind: run.token_kind, harness: run.harness,
             provider: run.provider, model_id: run.model_id, profile_id: run.profile_id,
-            profile_version: run.profile_version, deployment_catalog_entity_id: run.deployment_catalog_entity_id, status: run.status.as_str().to_string(),
+            profile_version: run.profile_version, deployment_catalog_entity_id: run.deployment_catalog_entity_id, gateway_mode: run.gateway_mode, status: run.status.as_str().to_string(),
             context_pack_id: run.context_pack_id,
             context_pack_manifest_hash: None,
             grant_id: run.grant_id,
@@ -2313,6 +2321,8 @@ impl From<AgentRun> for AgentRunOutput {
             updated_at: run.updated_at, policy_decision_id: None, risk_class: None,
             grant_token: None,
             timeline: Vec::new(),
+            diagnostics: None,
+            usage_receipts: None,
         }
     }
 }
@@ -2755,7 +2765,7 @@ impl AgentGateway {
     /// needed to touch.
     #[tool(
         name = "propose_file_change",
-        description = "Commit one or more file changes onto a brand-new branch (never an existing one), atomically as a single commit — the first step of proposing a change without direct push access to any existing branch. Each file is a full write (content/content_base64, with a real mode), a delete, or -- for a precise change to a large file without reproducing the rest of it -- a diff (old_string/new_string, changing one exact, unique occurrence in the file's current content at base_ref). Call get_working_agreement(repo_id) first if you have not: this repository declares its own rules for what you are about to write"
+        description = "Commit one or more file changes atomically as a single commit, without direct push access to any existing branch: onto a brand-new branch (new_branch; an existing name is refused), or on top of the tip you expect on the branch of your own open merge request (update_branch + expected_old_sha; a branch that moved since is refused and left as it is; the default branch, a protected branch, and a branch with no open merge request of yours are refused). To resolve a merge conflict on that branch, add merge_parent (a commit or ref the target of the merge request already contains): the platform merges it into the tip and the commit gets both as parents. files must then name exactly the conflicting paths, each resolved by a write, a delete or a diff; call once with empty files to get the conflicting paths and their marker blocks in the refusal, and a clean merge needs no files. A change the merge itself needs beyond the conflicts goes in a separate append after it. merge_parent is refused for a merge request from a fork. Each file is a full write (content/content_base64, with a real mode), a delete, or -- for a precise change to a large file without reproducing the rest of it -- a diff (old_string/new_string, changing one exact, unique occurrence in the file's current content at base_ref). Call get_working_agreement(repo_id) first if you have not: this repository declares its own rules for what you are about to write"
     )]
     async fn propose_file_change(
         &self,
@@ -2935,7 +2945,7 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<ConversationEventsParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<Vec<ConversationEventOutput>>, McpError> {
+    ) -> Result<Json<ListConversationEventsOutput>, McpError> {
         self.list_conversation_events_impl(params, parts).await
     }
 
@@ -2989,7 +2999,7 @@ impl AgentGateway {
     /// The template is never substituted, and the agent writes no git itself.
     #[tool(
         name = "submit_proposal",
-        description = "Submit the OpenSpec change (intent, proposal, design, tasks, spec deltas) that answers a conversation. The platform validates it (requirement ids from allocate_requirement_ids, scenarios with WHEN/THEN, tasks with requirement, proof, trap and acyclic dependencies); a valid result becomes a branch and a draft merge request, an invalid one is returned once for repair, and a second invalid one ends the run as proposal_invalid"
+        description = "Submit an OpenSpec change or repair its durable candidate with a bounded compare-and-swap patch. The platform validates the complete candidate and source ledger; a valid result becomes a branch and draft merge request, while a second invalid result ends the run as proposal_invalid"
     )]
     async fn submit_proposal(&self, Parameters(params): Parameters<SubmitProposalParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<SubmitProposalOutput>, McpError> {
         self.submit_proposal_impl(params, parts).await
@@ -3137,13 +3147,13 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<CreateCheckpointParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<serde_json::Value>, McpError> {
-        self.create_checkpoint_impl(params, parts).await
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.create_checkpoint_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     #[tool(name = "get_checkpoint", description = "Read an Agent Run checkpoint and verify every stored artifact")]
-    async fn get_checkpoint(&self, Parameters(params): Parameters<GetCheckpointParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<serde_json::Value>, McpError> {
-        self.get_checkpoint_impl(params, parts).await
+    async fn get_checkpoint(&self, Parameters(params): Parameters<GetCheckpointParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ObjectOutput>, McpError> {
+        self.get_checkpoint_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
 
@@ -3155,12 +3165,12 @@ impl AgentGateway {
     /// grant sees nothing outside its chain. `checkpoint` is `null` when no earlier attempt got past rung 0:
     /// the next attempt then starts from the base, as the first one did.
     #[tool(name = "get_best_checkpoint", description = "The checkpoint of the earlier attempts of this run's chain that passed the highest verification rung, with its artifacts; null when none beats the base. After a model provider's limit, the parent's last checkpoint with continuation true")]
-    async fn get_best_checkpoint(&self, Parameters(params): Parameters<GetAgentRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<serde_json::Value>, McpError> {
-        self.get_best_checkpoint_impl(params, parts).await
+    async fn get_best_checkpoint(&self, Parameters(params): Parameters<GetAgentRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ObjectOutput>, McpError> {
+        self.get_best_checkpoint_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     #[tool(name = "list_checkpoints", description = "List immutable checkpoints for an Agent Run")]
-    async fn list_checkpoints(&self, Parameters(params): Parameters<ListCheckpointsParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<Vec<serde_json::Value>>, McpError> {
+    async fn list_checkpoints(&self, Parameters(params): Parameters<ListCheckpointsParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListCheckpointsOutput>, McpError> {
         self.list_checkpoints_impl(params, parts).await
     }
 
@@ -3588,8 +3598,8 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<ListProductProcessExecutionsParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<serde_json::Value>, McpError> {
-        self.list_product_process_executions_impl(params, parts).await
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.list_product_process_executions_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     /// Lists validated Git product-process definitions, preserving whether a profile reference is pinned.
@@ -3598,8 +3608,8 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<ListProductProcessDefinitionsParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<serde_json::Value>, McpError> {
-        self.list_product_process_definitions_impl(params, parts).await
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.list_product_process_definitions_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     /// Starts one product-process execution for a repository change. Agent Run grants do not
@@ -3609,8 +3619,8 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<StartProductProcessExecutionParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<serde_json::Value>, McpError> {
-        self.start_product_process_execution_impl(params, parts).await
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.start_product_process_execution_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     #[tool(name = "command_product_process_execution", description = "Durably pause, resume, or cancel one product-process execution using an idempotency key and expected revision")]
@@ -3618,8 +3628,8 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<ProductProcessExecutionCommandParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<serde_json::Value>, McpError> {
-        self.command_product_process_execution_impl(params, parts).await
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.command_product_process_execution_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     #[tool(name = "link_task_to_product_process_execution", description = "Explicitly associate one repository-change task with a single product-process execution")]
@@ -3627,8 +3637,8 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<LinkTaskToProductProcessExecutionParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<serde_json::Value>, McpError> {
-        self.link_task_to_product_process_execution_impl(params, parts).await
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.link_task_to_product_process_execution_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     /// Phase 9/9c-1: read a complete System-level change, including its
@@ -3692,6 +3702,16 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ListChangeTasksOutput>, McpError> {
         self.list_change_tasks_impl(params, parts).await
+    }
+
+    /// REQ-ENC-001: the graph of a change as one compact answer.
+    #[tool(name = "get_work_graph", description = "Read the whole graph of a System change in one compact answer: every package (a tasks.md line and its adopted task) of every repository you may read, with repository, status and a short summary, and the dependency edges between them, across repositories too. Prefer this to list_change_tasks when you need the shape of the change, not the full text of each task. Packages in repositories you cannot read are left out and counted in hidden_packages")]
+    async fn get_work_graph(
+        &self,
+        Parameters(params): Parameters<GetWorkGraphParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<spec::WorkGraph>, McpError> {
+        self.get_work_graph_impl(params, parts).await
     }
 
     /// Phase 9/9d-1: reports whether each readable implementation repository
@@ -3776,6 +3796,16 @@ impl ServerHandler for AgentGateway {}
 #[path = "tests/context_manifest_tests.rs"]
 mod context_manifest_tests;
 
+/// rmcp ends a session after `keep_alive` without a session event (a client message or a reply from the tool). A
+/// tool call that runs longer than that sends no event, so the default of 300 seconds cut every long call -- a
+/// validation Job for a cold build -- and dropped its Job with it. The timeout is therefore a setting
+/// (`APP_MCP_SESSION_KEEP_ALIVE_SECS`) that has to cover the longest call a tool is allowed to run.
+pub fn session_manager(keep_alive: std::time::Duration) -> LocalSessionManager {
+    let mut manager = LocalSessionManager::default();
+    manager.session_config.keep_alive = Some(keep_alive);
+    manager
+}
+
 /// Builds the real `tower::Service` `apps/server` mounts at its own MCP
 /// route (`/mcp`) via `axum::Router::route_service`. Stateless session
 /// management (`LocalSessionManager`, in-memory, per-process) is suitable for
@@ -3790,10 +3820,12 @@ mod context_manifest_tests;
 /// caller (here, `main()`, from `config::AppConfig::mcp_allowed_hosts`)
 /// passes the real one. An empty slice is rmcp's own "allow any host"
 /// escape hatch, not "keep rmcp's default".
-pub fn service(gateway: AgentGateway, allowed_hosts: Vec<String>) -> StreamableHttpService<AgentGateway, LocalSessionManager> {
+///
+/// `session_keep_alive` is the idle timeout of one MCP session, see [`session_manager`].
+pub fn service(gateway: AgentGateway, allowed_hosts: Vec<String>, session_keep_alive: std::time::Duration) -> StreamableHttpService<AgentGateway, LocalSessionManager> {
     StreamableHttpService::new(
         move || Ok(gateway.clone()),
-        Arc::new(LocalSessionManager::default()),
+        Arc::new(session_manager(session_keep_alive)),
         StreamableHttpServerConfig::default().with_allowed_hosts(allowed_hosts),
     )
 }

@@ -628,6 +628,24 @@ export interface AgentRunInfo {
   /// operation this run is parked on, present only while `status` is
   /// `waiting_external`.
   waiting_external_operation?: WaitingExternalOperationInfo;
+  diagnostics?: DiagnosticProjection;
+}
+
+export interface ManagedStartDiagnostic {
+  seq: number;
+  run_id: string | null;
+  recorded_at: string;
+  code: string;
+  stage: string;
+  retryable: boolean;
+  next_action: string;
+  last_progress_at: string | null;
+  retry_at: string | null;
+}
+
+export interface DiagnosticProjection {
+  status: "present" | "none" | "not_loaded" | "unavailable" | "manual";
+  events: ManagedStartDiagnostic[];
 }
 
 export interface WaitingExternalOperationInfo {
@@ -2193,6 +2211,11 @@ export async function listAgentRuns(repoId: string, limit?: number): Promise<Age
   return (await res.json()) as AgentRunInfo[];
 }
 
+export async function getAgentRun(repoId: string, runId: string): Promise<AgentRunInfo> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}`), "GET agent run");
+  return (await res.json()) as AgentRunInfo;
+}
+
 export interface ChangeViewInfo {
   id: string;
   repo_id: string;
@@ -2272,12 +2295,14 @@ export interface TaskHistoryEvent {
   actor: string | null;
   data: Record<string, unknown>;
   recorded_at: string;
+  diagnostic?: ManagedStartDiagnostic | null;
   journal: { enabled: boolean; incomplete: boolean; entries: number; state: "written" | "not_written" } | null;
 }
 
 export interface TaskHistoryPage {
   task_id: string;
   events: TaskHistoryEvent[];
+  diagnostics: DiagnosticProjection;
   next_after_seq: number | null;
 }
 
@@ -3741,6 +3766,27 @@ export interface DeploymentTokenBudget {
   history_started_at: string | null;
   history_complete: boolean;
   approximate_mode: boolean;
+  usage_receipts?: Array<{
+    id: string;
+    agent_run_id: string;
+    request_key: string;
+    origin: string;
+    request_state: string;
+    server_recorded_at: string | null;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    provider_usage: {
+      original?: Record<string, unknown> | null;
+      normalized?: { input_tokens?: number | null; uncached_input_tokens?: number | null; cache_read_input_tokens?: number | null; cache_write_input_tokens?: number | null; output_tokens?: number | null; total_tokens?: number | null } | null;
+      cost?: {
+        amount_micros?: number | null;
+        currency?: string | null;
+        price_source?: string | null;
+        price_version?: string | null;
+        provider_reported?: { amount?: number | string | null; unit?: string | null; source?: string | null } | null;
+      } | null;
+    } | null;
+  }>;
   approximation_warning?: string | null;
   /** Set with status "incompatible": the stored response limit that is larger than `token_limit`. */
   max_output_tokens?: number | null;
@@ -3749,6 +3795,53 @@ export interface DeploymentTokenBudget {
 export async function getDeploymentTokenBudget(id: string): Promise<DeploymentTokenBudget> {
   const res = await expectOk(await apiFetch(`/model-catalog/${id}/budget`), "GET deployment token budget");
   return (await res.json()) as DeploymentTokenBudget;
+}
+
+/// Whether the Model Gateway admits the calls of a deployment, as far as its provider's key goes (model-gateway REQ-MGW-007). The server words
+/// nothing and carries no secret: a status, where the key is kept, and its name.
+export interface GatewayKeyStatus {
+  status: "ready" | "outside_platform" | "missing" | "provider_unavailable";
+  /** True when the gateway turns every call to this deployment away. */
+  blocks_calls: boolean;
+  /** `none`: the provider has no key; `platform`: held in the platform's store; `outside`: held elsewhere; null: no provider. */
+  key: "none" | "platform" | "outside" | null;
+  store: string | null;
+  name: string | null;
+  version: number | null;
+}
+
+export async function getGatewayKeyStatus(id: string): Promise<GatewayKeyStatus> {
+  const res = await expectOk(await apiFetch(`/model-catalog/${id}/gateway-key`), "GET deployment gateway key status");
+  return (await res.json()) as GatewayKeyStatus;
+}
+
+export type GatewayComparison = "match" | "mismatch" | "worker_not_reported" | "not_comparable" | "pending";
+export interface GatewayObservation {
+  id: string;
+  deployment_catalog_entity_id: string;
+  repo_id: string;
+  agent_run_id: string;
+  request_key: string | null;
+  comparison: GatewayComparison;
+  gateway_outcome: string;
+  observed_input_tokens: number | null;
+  observed_output_tokens: number | null;
+  worker_input_tokens: number | null;
+  worker_output_tokens: number | null;
+  observed_at: string;
+  compared_at: string | null;
+}
+export interface GatewayObservationReport {
+  counts: Record<GatewayComparison, number>;
+  recent_issues: GatewayObservation[];
+}
+export async function getDeploymentGatewayObservations(id: string): Promise<GatewayObservationReport> {
+  const res = await expectOk(await apiFetch(`/model-catalog/${id}/gateway-observations`), "GET deployment gateway observations");
+  return (await res.json()) as GatewayObservationReport;
+}
+export async function getRunGatewayObservations(repoId: string, runId: string): Promise<GatewayObservationReport> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/gateway-observations`), "GET run gateway observations");
+  return (await res.json()) as GatewayObservationReport;
 }
 
 export async function listCatalog(orgId: string, kind?: CatalogKind): Promise<CatalogEntity[]> {
@@ -3881,6 +3974,9 @@ export interface VerificationCheck {
 
 export interface Verification {
   ok: boolean;
+  /// `false` when the budget refused the model request (REQ-PLW-021): nothing was stored, `ok` says nothing about the model.
+  request_sent?: boolean;
+  not_sent?: { code: "token_budget" | "request_too_large" | "admission_failed"; reason: string } | null;
   checks: VerificationCheck[];
   checked_at: string;
   checked_by: string;
@@ -3929,7 +4025,9 @@ export interface ProposeModelDiagnostic {
 /// Whether a deployment may write proposals (`agent-authored-proposal`, REQ-AAP-008).
 export interface ProposeAdmission {
   role: string;
-  status: "admitted" | "refused" | "temporarily_unavailable";
+  status: "admitted" | "refused" | "temporarily_unavailable" | "not_sent";
+  /// `false` when the latest attempt was refused by the budget before any model request (`status` is `not_sent`).
+  request_sent?: boolean;
   admitted: boolean;
   problems: ProposeProblem[];
   /// Valid proposals in a row the deployment had to write, and how many it wrote.

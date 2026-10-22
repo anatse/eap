@@ -250,6 +250,12 @@ pub struct AppConfig {
     /// disables the check entirely (rmcp's own "not recommended" escape
     /// hatch, kept available but never the default).
     pub mcp_allowed_hosts: String,
+    /// Idle timeout of one MCP session, in seconds (`APP_MCP_SESSION_KEEP_ALIVE_SECS`). rmcp ends a session that has
+    /// seen no client message and no tool reply for this long, and a tool call in flight sends neither: with rmcp's
+    /// own 300 seconds every call that ran longer (a validation Job on a cold build) was cut and its Job dropped. The
+    /// default covers the one-hour deadline of a validation execution plus a margin; it is not a limit on idle clients,
+    /// only on how long the server keeps an abandoned session in memory.
+    pub mcp_session_keep_alive_secs: u64,
     /// NF-21: maximum MCP calls a subject may make before the sustained
     /// refill rate applies. The default (300) fits several agent runs in one
     /// session; `APP_MCP_RATE_LIMIT_BURST` raises or lowers it per stand.
@@ -478,6 +484,7 @@ impl Default for AppConfig {
             tls_cert_path: "./data/server_tls_cert.pem".to_string(),
             tls_key_path: "./data/server_tls_key.pem".to_string(),
             mcp_allowed_hosts: "localhost,127.0.0.1,::1".to_string(),
+            mcp_session_keep_alive_secs: 3900,
             git_clone_base_url: "http://127.0.0.1:8080".to_string(),
             kata_runtime_class: None,
             validation_image_allowlist: String::new(),
@@ -600,6 +607,7 @@ mod tests {
         assert_eq!(cfg.kata_runtime_class, None);
         assert_eq!(cfg.validation_image_allowlist, "", "fail-open default -- empty means no restriction on validation image");
         assert_eq!(cfg.mcp_allowed_hosts, "localhost,127.0.0.1,::1", "matches rmcp's own StreamableHttpServerConfig default");
+        assert_eq!(cfg.mcp_session_keep_alive_secs, 3900, "longer than the one-hour deadline of a validation execution");
         assert_eq!(cfg.mcp_rate_limit_burst, 300.0);
         assert_eq!(cfg.mcp_rate_limit_refill_per_sec, 1.0);
         assert_eq!(cfg.agent_run_budget_low_actions, 100);
@@ -654,6 +662,7 @@ mod tests {
             jail.set_env("APP_EMBEDDING_MODEL_DIR", "/opt/platform/models/multilingual-e5-small");
             jail.set_env("APP_EMBEDDING_BATCH_SIZE", "7");
             jail.set_env("APP_MCP_ALLOWED_HOSTS", "mcp.example.com,192.168.1.89:8080");
+            jail.set_env("APP_MCP_SESSION_KEEP_ALIVE_SECS", "7200");
             let cfg = AppConfig::load().expect("config should load");
             assert_eq!(cfg.bind_addr, "127.0.0.1:9999");
             assert_eq!(cfg.mcp_rate_limit_burst, 100.0);
@@ -675,6 +684,7 @@ mod tests {
             assert_eq!(cfg.embedding_model_dir, "/opt/platform/models/multilingual-e5-small");
             assert_eq!(cfg.embedding_batch_size, 7);
             assert_eq!(cfg.mcp_allowed_hosts, "mcp.example.com,192.168.1.89:8080");
+            assert_eq!(cfg.mcp_session_keep_alive_secs, 7200);
             Ok(())
         });
     }

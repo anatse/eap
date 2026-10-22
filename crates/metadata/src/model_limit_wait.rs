@@ -15,7 +15,7 @@ pub struct ModelLimitWait {
     /// The catalog slug of the deployment the chain waits on, when the catalog still has it.
     pub deployment: Option<String>,
     pub deployment_id: Option<Uuid>,
-    /// `provider_header`, `provider_body`, `deployment_budget` or `unknown` (a failure that named no reset time).
+    /// `provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown` (a failure that named no reset time).
     pub limit_source: String,
     /// When the next attempt starts.
     pub resumes_at: DateTime<Utc>,
@@ -70,7 +70,7 @@ pub async fn for_tasks(pool: &PgPool, task_ids: &[Uuid]) -> Result<HashMap<Uuid,
     Ok(rows
         .into_iter()
         .map(|(task_id, intent_id, resumes_at, limit, deployment_id, deployment, source)| {
-            let source = source.filter(|source| matches!(source.as_str(), "provider_header" | "provider_body" | "deployment_budget")).unwrap_or_else(|| "unknown".to_owned());
+            let source = source.filter(|source| matches!(source.as_str(), "provider_header" | "provider_body" | "deployment_budget" | "circuit_breaker")).unwrap_or_else(|| "unknown".to_owned());
             (
                 task_id,
                 ModelLimitWait {

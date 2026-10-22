@@ -1,0 +1,28 @@
+# Public traits of the contract crates and who implements them (REQ-WSB-002).
+# Checked by `cargo run -p xtask -- lint-spi`.
+#
+# Every public trait of a crate in `contract_crates` MUST have an `impl` outside
+# `#[cfg(test)]`, or an entry under `exceptions` that names the phase which owns the
+# missing implementation (`owner_phase`, written `Ф<number>`) and the reason. An entry
+# without an owner phase is refused. An entry for a trait that does not exist, or that
+# already has an implementation, is refused too: the list only shrinks.
+contract_crates:
+  - adapter-contracts
+
+exceptions:
+  AgentRuntime:
+    owner_phase: "Ф3"
+    reason: >-
+      No runtime is wired through this trait yet; the agent loop runs in the worker. Task 1.2 of
+      the `agent-runtime` change wraps it as `PlatformLoopRuntime`, the first implementation, and task
+      1.3 adds the second (architecture-v2, ADR-V2-004). It was `AgentHarnessAdapter` before task 1.1.
+  ModelCallGate:
+    owner_phase: "Ф3"
+    reason: >-
+      The platform's check in front of every model call of a runtime session. Its first implementation is
+      the platform side of `PlatformLoopRuntime` (task 1.2 of the `agent-runtime` change).
+  ObservabilityAdapter:
+    owner_phase: "Ф2"
+    reason: >-
+      Only a test double implements it. Phase 2 decides whether to implement or delete
+      it, once Evidence `runtime.verified` names a consumer (architecture-v2, ADR-V2-004).

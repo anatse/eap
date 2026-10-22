@@ -4,7 +4,7 @@
 
 use crate::{CatalogEntity, CatalogKind, ModelCatalogRepository, PostgresModelCatalogRepository};
 use agent_controller_core::{
-    AgentProfile, DispatchCatalog, DispatchError, DispatchRequest, DispatchSelection, IsolationClass, HistoryProfile, ModelDeployment,
+    AgentProfile, DispatchCatalog, DispatchError, DispatchRequest, DispatchSelection, IsolationClass, HistoryProfile, InputBudgetProfile, MaskingProfile, ModelDeployment,
     ProfileAssignment, ProfileAssignmentEffect, ProfileAssignmentScope, ProfileRole,
     ProfileRuntime, SecretRef, SkillProfile, TaskRequirements,
 };
@@ -33,6 +33,33 @@ pub async fn current_dispatch_catalog(pool: &PgPool, repo_id: RepoId) -> Result<
     let ready = ready_deployments(pool, &entities).await?;
     let catalog = build_catalog(&entities, &HashSet::new(), &HashSet::new(), &ready, &BTreeMap::new());
     Ok((Some(org_id), catalog))
+}
+
+/// Resolves a product-process profile against the exact catalog version pinned
+/// in its imported definition while retaining current runtimes, assignments,
+/// images, and deployments.
+pub async fn dispatch_catalog_for_profile_version(
+    pool: &PgPool,
+    repo_id: RepoId,
+    profile_slug: &str,
+    profile_version: u32,
+) -> Result<(Option<Uuid>, DispatchCatalog)> {
+    let (organization_id, _) = current_dispatch_catalog(pool, repo_id).await?;
+    let Some(organization_id) = organization_id else {
+        return Ok((None, DispatchCatalog::default()));
+    };
+    let repository = PostgresModelCatalogRepository::new(pool.clone());
+    let mut entities = repository.list(Some(organization_id), None).await?;
+    let current = entities.iter().find(|entity| entity.kind == CatalogKind::Profile && entity.slug == profile_slug)
+        .ok_or_else(|| Error::NotFound(format!("agent profile {profile_slug}")))?;
+    let historical = repository.get_version(current.id, i32::try_from(profile_version)
+        .map_err(|_| Error::Other("pinned profile version exceeds the catalog range".into()))?).await?;
+    entities.retain(|entity| !(entity.kind == CatalogKind::Profile && entity.slug == profile_slug));
+    entities.push(historical);
+    let entities = expand_subtree_assignments(pool, entities).await?;
+    let ready = ready_deployments(pool, &entities).await?;
+    let catalog = build_catalog(&entities, &HashSet::new(), &HashSet::new(), &ready, &BTreeMap::new());
+    Ok((Some(organization_id), catalog))
 }
 
 /// Selects one binding through the controller's own profile/runtime/assignment rules.
@@ -148,6 +175,24 @@ pub fn resolve_skill_set(skills: Option<&Value>, sets: &BTreeMap<&str, &CatalogE
     (Some(profile), false)
 }
 
+/// Parses one profile of a deployment. A profile that does not parse gives `None` and the reason
+/// `configuration:<profile>.<field>` (`configuration:<profile>` when the error names no field), so the
+/// deployment is seen not to run instead of running without it.
+fn profile_or_reason<T: serde::de::DeserializeOwned>(profile: &str, value: Value, reasons: &mut Vec<String>) -> Option<T> {
+    match serde_json::from_value::<T>(value) {
+        Ok(parsed) => Some(parsed),
+        Err(error) => {
+            let message = error.to_string();
+            let field = message.split('`').nth(1).filter(|field| !field.is_empty() && !field.contains(' '));
+            reasons.push(match field {
+                Some(field) => format!("configuration:{profile}.{field}"),
+                None => format!("configuration:{profile}"),
+            });
+            None
+        }
+    }
+}
+
 /// Projects catalog entities into the controller's document. Pure: the same
 /// entities always give the same document.
 ///
@@ -221,6 +266,8 @@ pub fn build_catalog(
             max_attempts: number_or(&e.body, "max_attempts", 3) as u32,
             escalation_depth: number_or(&e.body, "escalation_depth", 1) as u32,
             advisor_consultations_per_attempt: number_or(&e.body, "advisor_consultations_per_attempt", 1) as u32,
+            max_model_rounds: number_or(&e.body, "max_model_rounds", 32) as u32,
+            max_tool_calls: number_or(&e.body, "max_tool_calls", 256) as u32,
             provider_retry_delay_seconds: number_or(&e.body, "provider_retry_delay_seconds", 300) as u32,
             max_model_limit_wait_seconds: number_or(&e.body, "max_model_limit_wait_seconds", 172_800).min(604_800) as u32,
             process_ref: e.body.get("process_ref").and_then(Value::as_str).map(str::to_owned),
@@ -239,8 +286,13 @@ pub fn build_catalog(
             // tools. The controller denies unknown fields, so the reference is resolved
             // here and it is given an ordinary profile.
             let (skills_body, set_missing) = resolve_skill_set(e.body.get("skills"), &skillsets);
-            let skills = skills_body.and_then(|v| serde_json::from_value::<SkillProfile>(v).ok());
-            let history = e.body.get("history").filter(|v| !v.is_null()).and_then(|v| serde_json::from_value::<HistoryProfile>(v.clone()).ok());
+            // A profile this version cannot parse (a field it does not know: the server and the controller are of different
+            // versions) is not dropped quietly: the deployment is not ready, and says which profile and field (REQ-MAR-001).
+            let mut unreadable: Vec<String> = Vec::new();
+            let skills = skills_body.and_then(|v| profile_or_reason::<SkillProfile>("skills", v, &mut unreadable));
+            let history = e.body.get("history").filter(|v| !v.is_null()).and_then(|v| profile_or_reason::<HistoryProfile>("history", v.clone(), &mut unreadable));
+            let masking = e.body.get("masking").filter(|v| !v.is_null()).and_then(|v| profile_or_reason::<MaskingProfile>("masking", v.clone(), &mut unreadable));
+            let input_budget = e.body.get("input_budget").filter(|v| !v.is_null()).and_then(|v| profile_or_reason::<InputBudgetProfile>("input_budget", v.clone(), &mut unreadable));
             Some(ModelDeployment {
                 // Runs and budgets use the stable organization-scoped catalog identity.
                 id: e.id.to_string(),
@@ -254,13 +306,17 @@ pub fn build_catalog(
                 credential_ref: SecretRef { store: text(secret, "store"), name: text(secret, "name"), version: secret.get("version").and_then(Value::as_u64).map(|v| v as u32) },
                 skills,
                 history,
+                masking,
+                input_budget,
                 capabilities: strings(&e.body, "capabilities"),
                 // A deployment whose set is not in the feed must be seen not to run, not
                 // run quietly without the words it was given.
                 ready: flag(&e.body, "enabled")
                     && flag(&provider.body, "enabled")
                     && !set_missing
+                    && unreadable.is_empty()
                     && ready_deployments.contains(&e.id),
+                unready_reason: unreadable.into_iter().next(),
                 max_concurrency: number(&e.body, "max_concurrency") as u32,
                 request_timeout_seconds: e.body.get("request_timeout_seconds").and_then(Value::as_u64),
             })
@@ -287,6 +343,7 @@ pub fn build_catalog(
             Some(ProfileRuntime {
                 profile_id: text(&e.body, "profile_id"),
                 profile_version,
+                organization_id: Some(e.org_id.to_string()),
                 role,
                 deployment_id: deployment.id.to_string(),
                 deployment_version: deployment.version as u32,

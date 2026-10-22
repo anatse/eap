@@ -10,8 +10,9 @@
 //! There is no formal grammar — order and wording differ between changes — so
 //! the reading is tolerant (design D2-A): every `;` segment is matched against
 //! the known shapes, and **a segment that matches none stays in the
-//! description** instead of being dropped. The fields are computed from the
-//! stored line at read time (D1-A); nothing is persisted.
+//! description** instead of being dropped. A malformed repository segment is
+//! retained as a distinct field error so callers can reject it. The fields
+//! are computed from the stored line at read time (D1-A); nothing is persisted.
 
 use regex::Regex;
 use serde::Serialize;
@@ -29,6 +30,12 @@ static EVIDENCE_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:п
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct TaskFields {
     pub description: String,
+    /// Repository path declared by the task's metadata segment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository_path: Option<String>,
+    /// Malformed text beginning with `репозиторий:`; retained for validation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository_binding_error: Option<String>,
     /// The model the line *declares* — a claim in text, not the model that ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -44,6 +51,82 @@ pub struct TaskFields {
     pub proof: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trap: Option<String>,
+}
+
+/// A repository participating in the task's change scope. `path` is the
+/// repository path as it exists in the scope declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRepositoryScope {
+    pub repository_id: uuid::Uuid,
+    pub path: String,
+}
+
+/// One invalid repository binding, anchored to the physical tasks.md line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRepositoryBindingProblem {
+    pub line_number: usize,
+    pub path: Option<String>,
+    pub detail: String,
+}
+
+/// Resolved repository for one parsed checklist item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRepositoryBinding {
+    /// Zero-based index in the `ChangeTask` slice passed to the resolver.
+    pub task_index: usize,
+    pub line_number: usize,
+    pub repository_id: uuid::Uuid,
+}
+
+/// Resolve each task against repository scope using the rules shared by
+/// proposal validation and adoption. A single-repository scope supplies the
+/// default for unbound lines.
+pub fn resolve_task_repository_bindings(
+    tasks: &[crate::ChangeTask],
+    scope: &[TaskRepositoryScope],
+) -> Result<Vec<TaskRepositoryBinding>, Vec<TaskRepositoryBindingProblem>> {
+    let mut problems = Vec::new();
+    let mut bindings = Vec::with_capacity(tasks.len());
+    for (task_index, task) in tasks.iter().enumerate() {
+        let line_number = task.line_number;
+        if let Some(error) = &task.fields.repository_binding_error {
+            problems.push(TaskRepositoryBindingProblem {
+                line_number,
+                path: None,
+                detail: format!("malformed repository binding: {error}"),
+            });
+            continue;
+        }
+        let Some(path) = &task.fields.repository_path else {
+            if scope.len() > 1 {
+                problems.push(TaskRepositoryBindingProblem {
+                    line_number,
+                    path: None,
+                    detail: "repository binding is required when the change has multiple repositories".into(),
+                });
+            } else if let Some(repository) = scope.first() {
+                bindings.push(TaskRepositoryBinding { task_index, line_number, repository_id: repository.repository_id });
+            } else {
+                problems.push(TaskRepositoryBindingProblem { line_number, path: None, detail: "the change scope has no repositories".into() });
+            }
+            continue;
+        };
+        let matches = scope.iter().filter(|repository| repository.path == *path).collect::<Vec<_>>();
+        match matches.as_slice() {
+            [] => problems.push(TaskRepositoryBindingProblem {
+                line_number,
+                path: Some(path.clone()),
+                detail: format!("repository path {path:?} is outside the change scope"),
+            }),
+            [repository] => bindings.push(TaskRepositoryBinding { task_index, line_number, repository_id: repository.repository_id }),
+            _ => problems.push(TaskRepositoryBindingProblem {
+                line_number,
+                path: Some(path.clone()),
+                detail: format!("repository path {path:?} is ambiguous within the change scope"),
+            }),
+        }
+    }
+    if problems.is_empty() { Ok(bindings) } else { Err(problems) }
 }
 
 /// Top-level `( … )` groups outside backticks, as byte ranges including the parens.
@@ -97,7 +180,17 @@ fn lower_starts(segment: &str, prefix: &str) -> bool {
 
 fn is_metadata_group(inner: &str) -> bool {
     let lower = inner.to_lowercase();
-    if REQ_ID.is_match(inner) || ["зависит от", "без зависимостей", "доказательство:", "ловушка:"].iter().any(|m| lower.contains(m)) {
+    if REQ_ID.is_match(inner)
+        || [
+            "зависит от",
+            "без зависимостей",
+            "доказательство:",
+            "ловушка:",
+            "репозиторий:",
+        ]
+            .iter()
+            .any(|m| lower.contains(m))
+    {
         return true;
     }
     // "(Sonnet; …)" / "(Opus → Sonnet)": a model word opening a multi-part group.
@@ -148,7 +241,17 @@ pub fn parse_task_line(text: &str) -> TaskFields {
         Some(_) => None,
         None => {
             let segments = split_segments(text);
-            let marked = segments.iter().skip(1).any(|s| ["зависит от", "без зависимостей", "доказательство:", "ловушка:"].iter().any(|k| lower_starts(s, k)));
+            let marked = segments.iter().skip(1).any(|s| {
+                [
+                    "зависит от",
+                    "без зависимостей",
+                    "доказательство:",
+                    "ловушка:",
+                    "репозиторий:",
+                ]
+                    .iter()
+                    .any(|k| lower_starts(s, k))
+            });
             marked.then(|| text.find(';').unwrap_or(text.len()))
         }
     };
@@ -169,7 +272,27 @@ pub fn parse_task_line(text: &str) -> TaskFields {
         // A bare line has no model segment: its first piece is the description.
         let model_slot = if bare.is_some() { usize::MAX } else { 0 };
         for (index, segment) in split_segments(source).into_iter().enumerate() {
-            if lower_starts(segment, "доказательство:") {
+            if lower_starts(segment, "репозиторий:") {
+                let value = segment["репозиторий:".len()..].trim();
+                let mut paths = value.split_whitespace();
+                match (paths.next(), paths.next()) {
+                    (Some(path), None)
+                        if fields.repository_path.is_none()
+                            && fields.repository_binding_error.is_none() =>
+                    {
+                        fields.repository_path = Some(path.to_string());
+                    }
+                    _ => {
+                        fields.repository_path = None;
+                        fields.repository_binding_error =
+                            Some(match fields.repository_binding_error.take() {
+                                Some(previous) => format!("{previous}; {segment}"),
+                                None => segment.to_string(),
+                            });
+                    }
+                }
+                open = Open::None;
+            } else if lower_starts(segment, "доказательство:") {
                 fields.proof = Some(segment[segment.find(':').unwrap() + 1..].trim().to_string());
                 open = Open::Proof;
             } else if lower_starts(segment, "ловушка:") {

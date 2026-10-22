@@ -52,6 +52,7 @@ pub(super) fn routes(state: &AppState) -> Router<AppState> {
                 state.mcp_gateway_enabled.clone(),
             )
             .with_rate_limit_config(state.mcp_rate_limit_config)
+            .with_model_ledger(state.model_ledger.clone())
             .with_agent_run_budget_config(state.agent_run_budget_config)
             .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone())
             .with_validation_job_runner_if(state.validation_job_runner.clone());
@@ -59,6 +60,7 @@ pub(super) fn routes(state: &AppState) -> Router<AppState> {
                 gateway
             },
                 state.mcp_allowed_hosts.clone(),
+                state.mcp_session_keep_alive,
             ),
         )
         .route(

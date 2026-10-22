@@ -68,8 +68,10 @@ change самодостаточен. Порядок фиксируется в д
 | `agent-runtime-images` | 9 | архив `agent-images-and-run-journal` (REQ-ARI-001…007), `registry-pull-secret` (REQ-ARI-008), `registry-bearer-auth` (REQ-ARI-009) и `registry-auth-followups` (уточнения REQ-ARI-008 и 009) |
 | `agent-run-journal` | 7 | архив `agent-images-and-run-journal` (REQ-ARJ-001…006, 009) |
 | `agent-task-history` | 2 | архив `agent-images-and-run-journal` (REQ-ATH-001…002) |
+| `task-resource-binding` | 5 | архив `task-resource-binding` (REQ-TRB-001…005) |
+| `engineering-change` | 4 | архив `engineering-change` (REQ-ENC-001…004) |
 
-Всего 125 требований в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
+Всего 134 требования в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
 стабильные идентификаторы, хотя бы один сценарий у каждого требования,
 непустой Purpose у каждой capability.
 
@@ -80,7 +82,11 @@ change самодостаточен. Порядок фиксируется в д
 | `intra-region-redundancy` | 0/11 | не начат | **первый по отдаче** |
 | `trustworthy-read-region` | 0/14 | не начат | параллельно первому |
 | `repository-home-region` | 0/12 | не начат | после обоих |
+| `model-gateway` | 24/24 в платформе; в `tasks.md` без `[x]` остались 4.1, 4.2, 4.3, 4.5, 4.6 | все задачи выполнены и влиты, включая живой прогон 5.4 и документацию 5.5 (на 2026-10-20); заметки «Сделано» для пяти задач среза S4 не поставлены | Ф0 `architecture-v2` по задачам завершена; шла параллельно MVP (AV2-D7) |
 | `spec-reading-view` | 9/9 — все задачи выполнены и влиты (1.1–5.1) | закрыт 2026-10-13, готов к архивации | отдельно от трёх выше |
+| `agent-runtime` | 1/5 (выполнена 0.1; платформа change не приняла) | решения D1–D3 приняты 2026-10-20 (сессионный SPI, история в формате платформы, единый stop с причиной); реализация после приёмки workbench 5.1; `worker.rs` и `controller/lib.rs` — согласование пользователя перед 1.2 | Ф3 `architecture-v2` |
+| `harness-token-economy` | 12/14 (открыты 4.1, 4.2) | решения D1–D8 приняты 2026-10-20, поправлены замерами 2026-10-21: provider кэширует префикс, поэтому маскирование по умолчанию выключено, `tools`/`tool_choice` между раундами не меняются, страница чтения 3 КБ; граница размера запроса, цена и приёмка по стоимости переданы в `managed-agent-operability` (6.4, 6.8, 6.9) | независимо |
+| `architecture-v2` | 10/11 (все, кроме отложенной 2.6) | направление принято 2026-10-15; реализация — change'ами фаз Ф0–Ф9 | Ф0 параллельно MVP, Ф1–Ф2 после приёмки workbench 5.1 (AV2-D7) |
 
 Восемь готовых change'ов заархивированы 2026-09-09: дельты слиты в `specs/`,
 каталоги перенесены в `changes/archive/`. `align-openspec-with-upstream`
@@ -349,3 +355,105 @@ Change `registry-auth-followups` заархивирован 2026-10-09 ([`archiv
 ## Durable validation runtime — предложение 2026-10-09
 
 [`durable-validation-runtime`](changes/durable-validation-runtime/proposal.md) устраняет два доказанных препятствия: длительный validation Job теряет MCP-ответ, а server integration test не имеет disposable Postgres внутри Pod. Предлагаются долговечный execution ID, MCP/REST/UI status/logs, isolated service profiles/preflight, deadline/cancel/reconciliation. Это предложение, не принятая capability; реализация начинается после слияния proposal и adoption. Runtime slice нужен для настоящего red/green ai-product-lifecycle-workbench 4.47. Увеличение квоты и shared build cache в этот change не входят.
+
+## Architecture v2 — направление принято 2026-10-15
+
+[`architecture-v2`](changes/architecture-v2/proposal.md) — ревизия архитектуры:
+платформа переходит от Git-centric agent platform к Enterprise Agentic
+Engineering Platform. Главный вывод анализа: центр системы — не Git hosting, а
+`repo_id` как обязательная область действия run'а, задачи, context pack и
+продуктового процесса. Его заменяет пара EngineeringChange + WorkPackage.
+Принятые SPI (`AgentHarnessAdapter`, `ModelAdapter`) не используются; worker
+держит ключ провайдера, поэтому квоты и запрет egress кооперативны.
+
+Все двенадцать решений `AV2-D1…D12` приняты пользователем 2026-10-15
+([design.md, раздел 27](changes/architecture-v2/design.md)):
+
+| № | Решение |
+|---|---|
+| D1 | Гипотеза подтверждена с поправкой: центр — EngineeringChange, Git — source of truth и ресурс |
+| D2 | EngineeringChange — эволюция `spec_change`, одно понятие change'а |
+| D3 | Только собственный Git hosting; `GitProviderAdapter` удаляется |
+| D4 | Model Gateway обязателен для всех managed-вызовов моделей |
+| D5 | Postgres/pgvector + tantivy до измеренного предела |
+| D6 | xDLC — эволюция product_process |
+| D7 | Ф0 параллельно MVP; Ф1–Ф2 после приёмки `ai-product-lifecycle-workbench` 5.1 |
+| D8 | Свой agent loop за `AgentRuntime`; Rig — spike с тремя условиями (раздел 9.2a) |
+| D9 | Engineering Knowledge Graph в Postgres |
+| D10 | Evidence в формате in-toto сейчас, подпись в Ф6+ |
+| D11 | mistral.rs с приёмочным прогоном, fallback vLLM; прогон отложен — GPU-узла нет |
+| D12 | Workstation как execution target — DESIGN NOW / IMPLEMENT LATER |
+
+**Порядок фаз** ([design.md, раздел 24](changes/architecture-v2/design.md)):
+Ф0 границы, SPI и Model Gateway → Ф1 EngineeringChange + WorkGraph → Ф2
+Evidence + xDLC; параллельно Ф3 AgentRuntime, Registry и Evals; далее Ф4
+multi-repo, Ф5 Context Fabric, Ф6 Execution Fabric, Ф7 Knowledge Supply Chain,
+Ф8 multi-agent по WorkGraph, Ф9 closed-loop delivery. Каждая фаза — отдельный
+change со своими REQ-ID.
+
+**Найдено spike'ом 2.1** ([evidence](changes/architecture-v2/evidence/2.1-output-cap.md)):
+решение 3 `model-deployment-token-budget` (`output_cap_parameter`) не
+реализовано, и задачи на него нет. Worker шлёт лимит ответа только как
+`max_tokens`, каталог отвергает поле. **Решено пользователем 2026-10-15
+(вариант B):** решение 3 реализуется в Model Gateway в Ф0, отдельной задачи в
+`model-deployment-token-budget` не будет. До Ф0 квота не совместима с моделями,
+которые принимают только `max_completion_tokens`; это принятое ограничение.
+
+**Найдено spike'ом 2.4** ([design.md, раздел 7.5](changes/architecture-v2/design.md)):
+четыре сущности задач — уровни одной модели, не дубли; три дублирования
+состояния. **Дефект, подтверждённый прогоном:** adopt копирует все задачи
+change'а в каждый репозиторий его scope (3 строки × 2 репозитория → 6 задач);
+для однорепозиторных change'ов не проявляется. **Решение пользователя
+2026-10-15:** исправление — в Ф1; до Ф1 change'ы делаются по одному на
+репозиторий.
+
+Change [`task-resource-binding`](changes/archive/2026-10-20-task-resource-binding/proposal.md)
+исправляет fan-out задач при принятии multi-repo change'а. В каждой строке
+`tasks.md` такого change'а указывается `репозиторий: <path>` в группе
+метаданных; `<path>` — текущий `repository.path` одного из репозиториев его
+`scope.yaml`. Для одного репозитория привязка может отсутствовать, для
+нескольких она обязательна. Валидатор отвергает путь вне scope, неоднозначный
+путь и строку без привязки в multi-repo change'е; принятые решения перечислены в
+[`design.md`](changes/archive/2026-10-20-task-resource-binding/design.md). Пример допустимой строки:
+
+```md
+- [ ] 1.2 Реализовать API для заказов (Sonnet; зависит от 1.1; репозиторий: enterprise-git-platform; REQ-TRB-001; доказательство: тест на настоящем API; ловушка: тест проверяет копию).
+```
+
+Change [`engineering-change`](changes/archive/2026-10-20-engineering-change/proposal.md) (Ф1b) делает граф change'а одним объектом:
+один компактный ответ со всеми пакетами и рёбрами (инструмент `get_work_graph`),
+проверка графа до создания задач и версия графа; пакет — это `agent_task`, нового `work_package_id` нет.
+Решения D1–D7 — в [`design.md`](changes/archive/2026-10-20-engineering-change/design.md).
+**Найдено spike'ом 2.2** ([evidence](changes/architecture-v2/evidence/2.2-gateway-latency.md)):
+hop gateway со стримингом добавляет к TTFT меньше 1 мс по медиане и до 10 мс
+по p95 на Ollama стенда; задержка не мешает Ф0.
+
+**Найдено spike'ом 2.3** ([evidence](changes/architecture-v2/evidence/2.3-keycloak-token-exchange.md)):
+token exchange Keycloak 26.0 не выражает токен агента — audience
+расширяется, а не сужается, `exp` наследуется, поля change/package/capabilities
+игнорируются. Токен агента выпускает Identity Broker платформы; Keycloak
+остаётся источником личности человека.
+
+**Найдено spike'ом 2.5** ([evidence](changes/architecture-v2/evidence/2.5-rig-runtime.md)):
+на `rig-agent` 0.44.0 все три условия раздела 9.2a выполнены с оговорками —
+Rig годится как вторая реализация `AgentRuntime` в Ф3, основной loop остаётся
+платформенным до сравнения на eval-наборе. Агрегат usage в Rig молча занижает
+(использовать usage по вызовам), паузу от отмены различает флаг платформы,
+в checkpoint — только сообщения платформы.
+
+**ADR оформлены** ([adr/](changes/architecture-v2/adr/)): ADR-V2-003 (Model Gateway),
+ADR-V2-004 (SPI только с первой реализацией), ADR-V2-005 (bounded contexts),
+ADR-V2-006 (deployable'ы), ADR-V2-017 (без встроенного pipeline engine). При проверке
+фактов найдено: у `ObservabilityAdapter` нет реализации в production (только тестовый
+double); `knowledge-workers` как отдельный процесс опирается на неизмеренную
+гипотезу и вынесен в условный.
+
+**`ARCHITECTURE.md` приведён в соответствие** (3.2): убраны встроенный pipeline engine и
+фаза 6, `InferenceProvider` и дефолтные модели; добавлены принцип 9 (трейт с первой
+реализацией), Model Gateway и направление v2 в §4.15.
+
+**Состав Ф0 согласован 2026-10-15** ([design.md, раздел 24.1](changes/architecture-v2/design.md)): пять срезов — уборка, gateway-проброс (shadow), gateway принуждает, cutover и отзыв ключа, доказательства и эксплуатация. Решения: токен сессии — существующий run grant; после cutover ключи только в хранилище `platform`; в Ф0 из `metadata` выносится только ядро Model. **Исправлено:** token-budget 2.4 не «заменена», а уже выполнена (commit `7d91af0c7`, 2026-10-07); gateway уберёт её промежуточный механизм в срезе S4. Решено: 5.1 и 5.2 доказываются сейчас на текущем механизме, затем повторяются на gateway (срез S5).
+
+**Change Ф0 предложен** ([`model-gateway`](changes/model-gateway/proposal.md)): REQ-MGW-001…010, REQ-WSB-001…002, 23 задачи. Пять развилок GW-D1…GW-D5 решены пользователем 2026-10-15 по рекомендациям: режим — настройка deployment; deployment в пути URL; умолчание `output_cap_parameter` — `max_tokens`; сквозной метод в `ModelAdapter`; проверки модели через gateway со служебной аутентификацией.
+
+**Следующие шаги:** срез S1; 5.1 и 5.2 `model-deployment-token-budget` на текущем механизме. Change `model-gateway` принят в платформу (23 задачи, зависимости, не разобранные платформой из текста, добавлены явно). Spike 2.6 (mistral.rs) отложен до появления GPU-узла.

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "apps/server",
     "apps/agent-controller",
+    "apps/model-gateway",
     "apps/xtask",
     "crates/adapter-contracts",
     "crates/agent-controller",
@@ -13,6 +14,7 @@ members = [
     "crates/git",
     "crates/intelligence",
     "crates/metadata",
+    "crates/model-core",
     "crates/plugin",
     "crates/search",
     "crates/spec",
@@ -49,6 +51,7 @@ common = { path = "crates/common" }
 git = { path = "crates/git" }
 intelligence = { path = "crates/intelligence" }
 metadata = { path = "crates/metadata" }
+model-core = { path = "crates/model-core" }
 plugin = { path = "crates/plugin" }
 search = { path = "crates/search" }
 spec = { path = "crates/spec" }

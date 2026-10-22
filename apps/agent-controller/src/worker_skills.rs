@@ -30,6 +30,12 @@ pub struct SkillsProfile {
     /// The administrator's notes for this model (`model-skill-binding`).
     #[serde(default)]
     pub notes: Option<String>,
+    /// How many of the last `propose` rounds offer only the tools that end a proposal.
+    #[serde(default)]
+    pub write_deadline_rounds: Option<usize>,
+    /// Characters of a file one read shows the model (`skills.file_page_chars`). Absent: the harness default.
+    #[serde(default)]
+    pub file_page_chars: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -98,6 +104,20 @@ pub fn parse_skills_profile(raw: &str) -> Result<Option<SkillsProfile>> {
     let profile: SkillsProfile = serde_json::from_str(raw).context("AGENT_WORKER_SKILLS is not a valid skills profile")?;
     if profile.max_chars == 0 {
         bail!("AGENT_WORKER_SKILLS max_chars must be greater than 0");
+    }
+    if let Some(rounds) = profile.write_deadline_rounds
+        && !(1..agent_controller_core::propose::MAX_ROUNDS).contains(&rounds)
+    {
+        bail!("AGENT_WORKER_SKILLS write_deadline_rounds must be between 1 and {}", agent_controller_core::propose::MAX_ROUNDS - 1);
+    }
+    if let Some(chars) = profile.file_page_chars
+        && !agent_controller_core::FILE_PAGE_CHARS_RANGE.contains(&chars)
+    {
+        bail!(
+            "AGENT_WORKER_SKILLS file_page_chars must be between {} and {}",
+            agent_controller_core::FILE_PAGE_CHARS_RANGE.start(),
+            agent_controller_core::FILE_PAGE_CHARS_RANGE.end()
+        );
     }
     Ok(Some(profile))
 }
@@ -275,7 +295,7 @@ mod tests {
     /// The Job environment carries the whole profile, so a worker that rejected
     /// `notes` would fail every run of a deployment that has them.
     fn profile_with_notes(max_chars: usize, notes: Option<&str>) -> SkillsProfile {
-        SkillsProfile { max_chars, form: SkillsForm::Native, tools: None, notes: notes.map(str::to_owned) }
+        SkillsProfile { max_chars, form: SkillsForm::Native, tools: None, notes: notes.map(str::to_owned), write_deadline_rounds: None, file_page_chars: None }
     }
 
     /// REQ-MSB-002: the notes come after the cards, are marked as the
@@ -329,8 +349,19 @@ mod tests {
         assert_eq!(plain, r#"- mcp__x: Does x. Arguments: query (required), limit (optional). Call: {"name":"mcp__x","arguments":{"query":"<query>"}}"#);
     }
 
+    #[test]
+    fn the_file_page_size_is_read_from_the_job_environment_and_a_value_outside_its_bounds_is_refused() {
+        let parsed = parse_skills_profile(r#"{"max_chars":4000,"form":"native","file_page_chars":12288}"#).unwrap().unwrap();
+        assert_eq!(parsed.file_page_chars, Some(12_288));
+        assert_eq!(parse_skills_profile(r#"{"max_chars":4000,"form":"native"}"#).unwrap().unwrap().file_page_chars, None);
+        for refused in ["0", "511", "65537"] {
+            let error = parse_skills_profile(&format!(r#"{{"max_chars":4000,"form":"native","file_page_chars":{refused}}}"#)).unwrap_err();
+            assert!(format!("{error:#}").contains("file_page_chars must be between 512 and 65536"), "{error:#}");
+        }
+    }
+
     fn profile(form: SkillsForm, max_chars: usize) -> SkillsProfile {
-        SkillsProfile { max_chars, form, tools: None, notes: None }
+        SkillsProfile { max_chars, form, tools: None, notes: None, write_deadline_rounds: None, file_page_chars: None }
     }
 
     #[test]
@@ -338,7 +369,7 @@ mod tests {
         assert_eq!(parse_skills_profile("").unwrap(), None);
         assert_eq!(parse_skills_profile("  ").unwrap(), None);
         let parsed = parse_skills_profile(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__a"]}"#).unwrap().unwrap();
-        assert_eq!(parsed, SkillsProfile { max_chars: 4000, form: SkillsForm::JsonCall, tools: Some(vec!["mcp__a".into()]), notes: None });
+        assert_eq!(parsed, SkillsProfile { max_chars: 4000, form: SkillsForm::JsonCall, tools: Some(vec!["mcp__a".into()]), notes: None, write_deadline_rounds: None, file_page_chars: None });
     }
 
     #[test]

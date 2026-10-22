@@ -219,9 +219,10 @@ pub trait AgentTaskRepository: Send + Sync {
     /// review or comment returns `None` instead of creating a second task.
     async fn create_review_follow_up(&self, repo_id: RepoId, merge_request_id: Uuid, author_subject: &str) -> Result<Option<AgentTask>>;
 
-    /// Idempotently adopts every source task of one repository change into
-    /// the repo-scoped queue. The unique pair in the database means a
-    /// repeated adoption or a concurrent retry cannot duplicate work.
+    /// Idempotently adopts the source tasks named by `spec_change_task_ids` -- the lines that belong to this repository
+    /// (`spec::SpecStore::tasks_bound_to_repository_change`) -- into the repo-scoped queue. A line of the change that is
+    /// not named is not adopted here. The unique pair in the database means a repeated adoption or a concurrent retry
+    /// cannot duplicate work.
     async fn adopt(
         &self,
         spec_change_id: Uuid,
@@ -229,6 +230,7 @@ pub trait AgentTaskRepository: Send + Sync {
         repo_id: RepoId,
         change_slug: &str,
         author_subject: &str,
+        spec_change_task_ids: &[Uuid],
     ) -> Result<Vec<AgentTask>>;
 
     async fn get(&self, id: Uuid) -> Result<AgentTask>;
@@ -726,15 +728,17 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         repo_id: RepoId,
         change_slug: &str,
         author_subject: &str,
+        spec_change_task_ids: &[Uuid],
     ) -> Result<Vec<AgentTask>> {
-        let insert = "INSERT INTO agent_task (id, repo_id, title, description, priority, status, completed_at, author_subject, spec_change_task_id, repository_change_id) \
+        let insert = "INSERT INTO agent_task (id, repo_id, title, description, priority, status, completed_at, author_subject, spec_change_task_id, repository_change_id, graph_version) \
              SELECT gen_random_uuid(), $3, \
                     'Implement OpenSpec task ' || COALESCE(sct.number, 'item') || \
                     CASE WHEN sct.text = '' THEN '' ELSE ': ' || left(regexp_replace(sct.text, '\\s+', ' ', 'g'), 180) END, \
                     'Adopted from OpenSpec change ' || $4 || ': ' || sct.text, \
-                    'normal', CASE WHEN sct.done THEN 'done' ELSE 'open' END, CASE WHEN sct.done THEN now() ELSE NULL END, $5, sct.id, $2 \
+                    'normal', CASE WHEN sct.done THEN 'done' ELSE 'open' END, CASE WHEN sct.done THEN now() ELSE NULL END, $5, sct.id, $2, \
+                    (SELECT COALESCE(MAX(v.version), 1) FROM work_graph_version v WHERE v.spec_change_id = $1) \
              FROM spec_change_task sct \
-             WHERE sct.spec_change_id = $1 \
+             WHERE sct.spec_change_id = $1 AND sct.id = ANY($6) \
              ON CONFLICT (spec_change_task_id, repository_change_id) \
              WHERE spec_change_task_id IS NOT NULL AND repository_change_id IS NOT NULL DO NOTHING";
         sqlx::query(insert)
@@ -743,6 +747,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
             .bind(repo_id.as_uuid())
             .bind(change_slug)
             .bind(author_subject)
+            .bind(spec_change_task_ids)
             .execute(&self.pool)
             .await
             .map_err(|e| Error::Other(format!("failed to adopt OpenSpec tasks: {e}")))?;
@@ -767,22 +772,38 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
 
         // The dependencies a task declares in its own text ("зависит от 1.1") become edges between the adopted
         // tasks, so a dependent waits, blocked, for its blockers. The reading is the validator's
-        // (`common::task_dependencies`). A number that is no task of this change is skipped here: the validator
-        // names it when the proposal is written. `add_dependency` is idempotent and refuses a loop.
-        let declared: Vec<(Uuid, Option<String>, String)> = sqlx::query_as(
-            "SELECT at.id, sct.number, sct.text FROM agent_task at JOIN spec_change_task sct ON sct.id = at.spec_change_task_id \
-             WHERE at.repository_change_id = $1 AND sct.spec_change_id = $2 ORDER BY sct.position, at.id",
+        // (`common::task_dependencies`). The pass covers every task of the change that exists now, in every
+        // repository (REQ-TRB-005): a repository is adopted on its own, so the edge whose two ends lie in two
+        // repositories is made by the `adopt` that comes second, and `add_dependency` is idempotent for the rest. A
+        // number that is no task of this change is skipped here: the validator names it when the proposal is written.
+        // `add_dependency` refuses a loop and moves only an `open` dependent, never one already under way.
+        let declared: Vec<(Uuid, Option<Uuid>, Option<String>, String)> = sqlx::query_as(
+            "SELECT at.id, at.repository_change_id, sct.number, sct.text FROM agent_task at JOIN spec_change_task sct ON sct.id = at.spec_change_task_id \
+             WHERE sct.spec_change_id = $1 ORDER BY sct.position, at.id",
         )
-        .bind(repository_change_id)
         .bind(spec_change_id)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to read the declared task dependencies: {e}")))?;
-        let by_number: std::collections::BTreeMap<&str, Uuid> = declared.iter().filter_map(|(id, number, _)| number.as_deref().map(|number| (number, *id))).collect();
-        for (blocked, _, text) in &declared {
+        let mut by_number: std::collections::BTreeMap<&str, Vec<(Uuid, Option<Uuid>)>> = std::collections::BTreeMap::new();
+        for (id, task_repository_change, number, _) in &declared {
+            if let Some(number) = number.as_deref() {
+                by_number.entry(number).or_default().push((*id, *task_repository_change));
+            }
+        }
+        for (blocked, blocked_repository_change, _, text) in &declared {
             for dependency in common::task_dependencies::declared_task_dependencies(text) {
-                if let Some(blocker) = by_number.get(dependency.as_str()).filter(|blocker| *blocker != blocked) {
-                    self.add_dependency(*blocked, *blocker, author_subject).await?;
+                // The line's task in the dependent's own repository first (what a change that predates the binding of
+                // lines to repositories has, one copy per repository); otherwise the only task the line has.
+                let candidates = by_number.get(dependency.as_str()).map(Vec::as_slice).unwrap_or_default();
+                let blocker = candidates
+                    .iter()
+                    .find(|(_, task_repository_change)| task_repository_change == blocked_repository_change)
+                    .or(match candidates { [only] => Some(only), _ => None })
+                    .map(|(id, _)| *id)
+                    .filter(|blocker| blocker != blocked);
+                if let Some(blocker) = blocker {
+                    self.add_dependency(*blocked, blocker, author_subject).await?;
                 }
             }
         }
@@ -1187,6 +1208,11 @@ mod tests {
         id
     }
 
+    /// Every line of a change: what adoption was before a line could name its repository.
+    async fn all_task_ids(pool: &PgPool, spec_change_id: Uuid) -> Vec<Uuid> {
+        sqlx::query_scalar("SELECT id FROM spec_change_task WHERE spec_change_id = $1 ORDER BY position").bind(spec_change_id).fetch_all(pool).await.unwrap()
+    }
+
     async fn make_merge_request(pool: &PgPool, repo_id: RepoId) -> Uuid {
         let id = Uuid::new_v4();
         sqlx::query(
@@ -1226,7 +1252,7 @@ mod tests {
         sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(repository_change_id).bind(spec_change_id).bind(implementation_repo.as_uuid()).execute(&pool).await.unwrap();
         let tasks = PostgresAgentTaskRepository::new(pool.clone());
 
-        let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "dag-change", "adopter").await.unwrap();
+        let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "dag-change", "adopter", &all_task_ids(&pool, spec_change_id).await).await.unwrap();
         let by_number = |number: &str| { let pool = pool.clone(); let number = number.to_string(); async move { sqlx::query_as::<_, (Uuid, String, Option<String>)>("SELECT t.id, t.status, t.blocked_reason FROM agent_task t JOIN spec_change_task sct ON sct.id = t.spec_change_task_id WHERE t.repository_change_id = $1 AND sct.number = $2").bind(repository_change_id).bind(number).fetch_one(&pool).await.unwrap() } };
         let edges = || { let pool = pool.clone(); async move { sqlx::query_as::<_, (String, String)>("SELECT blocked.title, blocker.title FROM agent_task_dependency d JOIN agent_task blocked ON blocked.id = d.blocked_task_id JOIN agent_task blocker ON blocker.id = d.blocking_task_id WHERE blocked.repository_change_id = $1 ORDER BY 1, 2").bind(repository_change_id).fetch_all(&pool).await.unwrap().into_iter().map(|(a, b)| (a[24..27].to_string(), b[24..27].to_string())).collect::<Vec<_>>() } };
         assert_eq!(adopted.len(), 4, "four tasks");
@@ -1235,7 +1261,7 @@ mod tests {
         assert_eq!((first.as_str(), second.as_str(), second_reason.as_deref(), third.as_str(), fourth.as_str()), ("open", "blocked", Some("dependencies"), "blocked", "open"), "only a task with nothing to wait for is open");
 
         // A redelivery makes no task and no edge.
-        tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "dag-change", "adopter").await.unwrap();
+        tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "dag-change", "adopter", &all_task_ids(&pool, spec_change_id).await).await.unwrap();
         assert_eq!(edges().await.len(), 3);
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE repository_change_id = $1").bind(repository_change_id).fetch_one(&pool).await.unwrap();
         assert_eq!(count, 4);
@@ -1247,6 +1273,109 @@ mod tests {
         let opened = tasks.unblock_dependents(first_id).await.unwrap();
         assert_eq!(opened.iter().map(|t| &t.title[24..27]).collect::<Vec<_>>(), vec!["1.2"], "2.1 still waits for 1.2");
         assert_eq!(by_number("2.1").await.1, "blocked");
+    }
+
+    /// REQ-TRB-002: `adopt` creates the lines it is told to create and no other line of the change; a later call that names
+    /// another line adds it, and a repeated call adds nothing.
+    #[tokio::test]
+    async fn adopt_creates_only_the_lines_it_is_told_to() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let implementation_repo = make_repo(&pool).await;
+        let spec_repo = make_repo(&pool).await;
+        let (system_id, spec_change_id, repository_change_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')").bind(system_id).bind(format!("subset-{system_id}")).bind(format!("subset_{}", &system_id.simple().to_string()[..16])).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'sha')").bind(spec_repo.as_uuid()).bind(system_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'subset-change', 'sha')").bind(spec_change_id).bind(system_id).bind(spec_repo.as_uuid()).execute(&pool).await.unwrap();
+        let mut ids = Vec::new();
+        for (position, number) in ["1.1", "1.2", "2.1"].into_iter().enumerate() {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Plan', $3, 'Do it', false, $4)").bind(id).bind(spec_change_id).bind(number).bind(position as i32).execute(&pool).await.unwrap();
+            ids.push(id);
+        }
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(repository_change_id).bind(spec_change_id).bind(implementation_repo.as_uuid()).execute(&pool).await.unwrap();
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let numbers = |adopted: &[AgentTask]| { let mut numbers: Vec<String> = adopted.iter().map(|task| task.title[24..27].to_string()).collect(); numbers.sort(); numbers };
+
+        let first = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "subset-change", "adopter", &ids[..2]).await.unwrap();
+        assert_eq!(numbers(&first), vec!["1.1", "1.2"], "only the two named lines");
+        let repeated = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "subset-change", "adopter", &ids[..2]).await.unwrap();
+        assert_eq!(numbers(&repeated), vec!["1.1", "1.2"], "a repeated call adds nothing");
+        let none = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "subset-change", "adopter", &[]).await.unwrap();
+        assert_eq!(numbers(&none), vec!["1.1", "1.2"], "naming no line adds no line");
+        let later = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "subset-change", "adopter", &ids[2..]).await.unwrap();
+        assert_eq!(numbers(&later), vec!["1.1", "1.2", "2.1"], "a later call adds the line it names");
+    }
+
+    /// REQ-TRB-005: repositories are adopted one at a time (the REST route and the MCP tool take one), so the edge whose two
+    /// ends lie in two repositories is made by the `adopt` that comes second, whichever repository that is; a repeated call
+    /// adds no edge, and a dependent that is already under way is not moved.
+    #[tokio::test]
+    async fn adoption_links_a_dependency_across_repositories_whichever_repository_is_adopted_second() {
+        for dependent_repository_first in [true, false] {
+            let pool = test_support::ephemeral_db_pool().await;
+            let spec_repo = make_repo(&pool).await;
+            let (blocker_repo, dependent_repo) = (make_repo(&pool).await, make_repo(&pool).await);
+            let (system_id, spec_change_id) = (Uuid::new_v4(), Uuid::new_v4());
+            let (blocker_change, dependent_change) = (Uuid::new_v4(), Uuid::new_v4());
+            let (blocker_line, dependent_line) = (Uuid::new_v4(), Uuid::new_v4());
+            sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')").bind(system_id).bind(format!("cross-{system_id}")).bind(format!("cross_{}", &system_id.simple().to_string()[..16])).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'sha')").bind(spec_repo.as_uuid()).bind(system_id).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'cross-change', 'sha')").bind(spec_change_id).bind(system_id).bind(spec_repo.as_uuid()).execute(&pool).await.unwrap();
+            for (id, number, text, position) in [(blocker_line, "1.1", "Build the model (Sonnet; REQ-X-001)", 0), (dependent_line, "2.1", "Add the page (Sonnet; зависит от 1.1; REQ-X-001)", 1)] {
+                sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Plan', $3, $4, false, $5)").bind(id).bind(spec_change_id).bind(number).bind(text).bind(position).execute(&pool).await.unwrap();
+            }
+            for (change, repo) in [(blocker_change, blocker_repo), (dependent_change, dependent_repo)] {
+                sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(change).bind(spec_change_id).bind(repo.as_uuid()).execute(&pool).await.unwrap();
+            }
+            let tasks = PostgresAgentTaskRepository::new(pool.clone());
+            let (blocker_ids, dependent_ids) = ([blocker_line], [dependent_line]);
+            let adopt_blocker = || tasks.adopt(spec_change_id, blocker_change, blocker_repo, "cross-change", "adopter", &blocker_ids);
+            let adopt_dependent = || tasks.adopt(spec_change_id, dependent_change, dependent_repo, "cross-change", "adopter", &dependent_ids);
+            let edges = || { let pool = pool.clone(); async move { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_task_dependency d JOIN agent_task a ON a.id = d.blocked_task_id JOIN spec_change_task s ON s.id = a.spec_change_task_id WHERE s.spec_change_id = $1").bind(spec_change_id).fetch_one(&pool).await.unwrap() } };
+            let dependent_status = || { let pool = pool.clone(); async move { sqlx::query_scalar::<_, String>("SELECT status FROM agent_task WHERE spec_change_task_id = $1").bind(dependent_line).fetch_one(&pool).await.unwrap() } };
+
+            if dependent_repository_first {
+                adopt_dependent().await.unwrap();
+                assert_eq!((edges().await, dependent_status().await.as_str()), (0, "open"), "the blocker does not exist yet: no edge, the dependent is open");
+                adopt_blocker().await.unwrap();
+            } else {
+                adopt_blocker().await.unwrap();
+                adopt_dependent().await.unwrap();
+            }
+            assert_eq!((edges().await, dependent_status().await.as_str()), (1, "blocked"), "the second adopt made the edge (dependent repository first: {dependent_repository_first})");
+            adopt_blocker().await.unwrap();
+            adopt_dependent().await.unwrap();
+            assert_eq!(edges().await, 1, "a repeated adopt adds no edge");
+        }
+    }
+
+    /// A change adopted before lines named their repositories has one copy of every line in every repository. A dependency
+    /// there stays inside each repository (the copy in the dependent's own repository wins), and no edge crosses.
+    #[tokio::test]
+    async fn adoption_keeps_a_dependency_inside_each_repository_when_every_repository_has_a_copy_of_the_line() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let spec_repo = make_repo(&pool).await;
+        let repos = [make_repo(&pool).await, make_repo(&pool).await];
+        let (system_id, spec_change_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let (first_line, second_line) = (Uuid::new_v4(), Uuid::new_v4());
+        let changes = [Uuid::new_v4(), Uuid::new_v4()];
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')").bind(system_id).bind(format!("legacy-{system_id}")).bind(format!("legacy_{}", &system_id.simple().to_string()[..16])).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'sha')").bind(spec_repo.as_uuid()).bind(system_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'legacy-change', 'sha')").bind(spec_change_id).bind(system_id).bind(spec_repo.as_uuid()).execute(&pool).await.unwrap();
+        for (id, number, text, position) in [(first_line, "1.1", "Build the model (Sonnet; REQ-X-001)", 0), (second_line, "2.1", "Add the page (Sonnet; зависит от 1.1; REQ-X-001)", 1)] {
+            sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Plan', $3, $4, false, $5)").bind(id).bind(spec_change_id).bind(number).bind(text).bind(position).execute(&pool).await.unwrap();
+        }
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        for (change, repo) in changes.into_iter().zip(repos) {
+            sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(change).bind(spec_change_id).bind(repo.as_uuid()).execute(&pool).await.unwrap();
+            tasks.adopt(spec_change_id, change, repo, "legacy-change", "adopter", &[first_line, second_line]).await.unwrap();
+        }
+        let (all, inside): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(*) FILTER (WHERE a.repository_change_id = b.repository_change_id) FROM agent_task_dependency d \
+             JOIN agent_task a ON a.id = d.blocked_task_id JOIN agent_task b ON b.id = d.blocking_task_id \
+             JOIN spec_change_task s ON s.id = a.spec_change_task_id WHERE s.spec_change_id = $1",
+        ).bind(spec_change_id).fetch_one(&pool).await.unwrap();
+        assert_eq!((all, inside), (2, 2), "one edge per repository, none across");
     }
 
     #[tokio::test]
@@ -1304,12 +1433,12 @@ mod tests {
             .unwrap();
 
         let tasks = PostgresAgentTaskRepository::new(pool.clone());
-        let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adopt-change", "agent-a").await.unwrap();
+        let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adopt-change", "agent-a", &all_task_ids(&pool, spec_change_id).await).await.unwrap();
         assert_eq!(adopted.len(), 2);
         assert!(adopted.iter().all(|task| task.status == AgentTaskStatus::Open && task.spec_change_task_id.is_some() && task.repository_change_id == Some(repository_change_id)));
         let first_ids: Vec<Uuid> = adopted.iter().map(|task| task.id).collect();
 
-        let repeated = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adopt-change", "agent-a").await.unwrap();
+        let repeated = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adopt-change", "agent-a", &all_task_ids(&pool, spec_change_id).await).await.unwrap();
         let repeated_ids: Vec<Uuid> = repeated.iter().map(|task| task.id).collect();
         assert_eq!(repeated_ids, first_ids, "re-adoption must not duplicate queue rows");
 
@@ -1340,13 +1469,13 @@ mod tests {
             .bind(repository_change_id).bind(spec_change_id).bind(implementation_repo.as_uuid()).execute(&pool).await.unwrap();
 
         let tasks = PostgresAgentTaskRepository::new(pool.clone());
-        let first = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adoption-sync", "agent-a").await.unwrap();
+        let first = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adoption-sync", "agent-a", &all_task_ids(&pool, spec_change_id).await).await.unwrap();
         assert_eq!(first[0].status, AgentTaskStatus::Open);
         sqlx::query("UPDATE spec_change_task SET done = true WHERE id = $1").bind(source_task_id).execute(&pool).await.unwrap();
-        let reconciled = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adoption-sync", "agent-a").await.unwrap();
+        let reconciled = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adoption-sync", "agent-a", &all_task_ids(&pool, spec_change_id).await).await.unwrap();
         assert_eq!(reconciled[0].status, AgentTaskStatus::Done);
         assert!(reconciled[0].completed_at.is_some());
-        let repeated = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adoption-sync", "agent-a").await.unwrap();
+        let repeated = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adoption-sync", "agent-a", &all_task_ids(&pool, spec_change_id).await).await.unwrap();
         assert_eq!(repeated[0].status, AgentTaskStatus::Done);
         assert_eq!(repeated[0].id, reconciled[0].id);
     }
@@ -2280,8 +2409,8 @@ mod tests {
             .await
             .unwrap();
 
-        let tasks = PostgresAgentTaskRepository::new(pool);
-        let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "skill-tags-change", "alice").await.unwrap();
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "skill-tags-change", "alice", &all_task_ids(&pool, spec_change_id).await).await.unwrap();
         assert_eq!(adopted.len(), 1);
         assert_eq!(adopted[0].skill_tags, Vec::<String>::new());
     }

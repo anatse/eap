@@ -3,7 +3,7 @@
 use crate::*;
 
 /// One `specs/<capability>/spec.md` of a proposal.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProposalSpecFileParam {
     /// The capability key, a safe path segment (`model-display`).
     pub capability: String,
@@ -20,17 +20,66 @@ pub struct SubmitProposalParams {
     pub agent_run_id: Uuid,
     /// Idempotency key: a retry with the same key returns the proposal already made.
     pub client_event_id: String,
-    pub slug: String,
-    pub title: String,
-    pub intent: String,
-    pub proposal: String,
-    pub design: String,
-    pub tasks: String,
-    pub specs: Vec<ProposalSpecFileParam>,
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub intent: Option<String>,
+    #[serde(default)]
+    pub proposal: Option<String>,
+    #[serde(default)]
+    pub design: Option<String>,
+    #[serde(default)]
+    pub tasks: Option<String>,
+    #[serde(default)]
+    pub specs: Option<Vec<ProposalSpecFileParam>>,
+    /// A bounded repair of the durable candidate returned by a prior `repair` response.
+    #[serde(default)]
+    pub repair: Option<ProposalRepairParam>,
     #[serde(default)]
     pub repository_change_id: Option<Uuid>,
     #[serde(default)]
     pub agent_task_id: Option<Uuid>,
+    /// A review follow-up only: one reply per open issue of the merge request it revises
+    /// (`open_review_remarks` of `get_proposal_context`). The platform posts each reply and marks
+    /// the issue `addressed` together with the revision commit.
+    #[serde(default)]
+    pub review_replies: Vec<ProposalReviewReplyParam>,
+}
+
+/// A literal, bounded replacement within one file of the stored candidate.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ProposalRepairPatchParam {
+    /// `intent`, `proposal`, `design`, `tasks`, or `specs/<capability>/spec.md`.
+    pub path: String,
+    /// Exact non-empty text that must occur once in the current candidate file.
+    pub expected_text: String,
+    /// Text replacing that unique occurrence.
+    pub replacement_text: String,
+}
+
+/// Compare-and-swap repair request. At most eight small literal replacements are accepted.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ProposalRepairParam {
+    pub expected_candidate_hash: String,
+    pub patches: Vec<ProposalRepairPatchParam>,
+}
+
+/// The answer to one open review issue: what the revision changed for it, or why it did not.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ProposalReviewReplyParam {
+    pub comment_id: Uuid,
+    pub reply: String,
+}
+
+/// An open issue of the review a follow-up run revises the proposal for.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ProposalReviewRemark {
+    pub comment_id: Uuid,
+    pub body: String,
+    pub file_path: Option<String>,
+    pub line: Option<i32>,
 }
 
 /// The agent could not write a proposal from what the conversation says
@@ -65,9 +114,22 @@ pub struct SubmitProposalOutput {
     pub outcome: String,
     pub attempt: i64,
     pub problems: Vec<ProposalProblemOutput>,
+    /// Hash of the complete durable candidate that a bounded repair must name.
+    pub candidate_hash: Option<String>,
+    /// Missing source references. Pin and range are null when the legacy ledger did not retain them.
+    pub missing_sources: Vec<ProposalMissingSourceOutput>,
     pub branch: Option<String>,
     pub commit: Option<String>,
     pub merge_request_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ProposalMissingSourceOutput {
+    pub kind: String,
+    pub reference: String,
+    pub path: Option<String>,
+    pub source_sha: Option<String>,
+    pub range: Option<String>,
 }
 
 /// What a proposal run is asked to write about, found through the run's own task.
@@ -98,6 +160,10 @@ pub struct GetProposalContextOutput {
     pub resume_checkpoint: Option<serde_json::Value>,
     /// An already-published proposal for this approved conversation, if one exists.
     pub published_proposal: Option<serde_json::Value>,
+    /// A review follow-up only: the merge request's open issues, each to be answered through
+    /// `submit_proposal.review_replies`, and the slug to keep for the revision.
+    pub open_review_remarks: Vec<ProposalReviewRemark>,
+    pub proposal_slug: Option<String>,
 }
 
 /// A person asks an agent to write the proposal for an approved conversation.

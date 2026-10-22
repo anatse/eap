@@ -223,6 +223,8 @@ impl JenkinsAgentExecutionAdapter {
         params.insert("AGENT_WORKER_WORKSPACE".into(), "/workspace".into());
         params.insert("AGENT_WORKER_MODEL_URL".into(), worker_config.model_url.clone());
         params.insert("AGENT_WORKER_MODEL_ID".into(), worker_config.model_id.clone());
+        params.insert("AGENT_WORKER_MAX_MODEL_ROUNDS".into(), worker_config.max_model_rounds.to_string());
+        params.insert("AGENT_WORKER_MAX_TOOL_CALLS".into(), worker_config.max_tool_calls.to_string());
         params.insert("AGENT_WORKER_MODEL_TOOL_CALL_MODE".into(), worker_config.model_tool_call_mode.clone());
         params.insert("AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS".into(), worker_config.model_request_timeout_seconds.to_string());
         params.insert("AGENT_WORKER_MODE".into(), worker_config.worker_mode.clone());
@@ -239,6 +241,12 @@ impl JenkinsAgentExecutionAdapter {
         }
         if let Some(max_chars) = worker_config.history_max_chars {
             params.insert("AGENT_WORKER_HISTORY_MAX_CHARS".into(), max_chars.to_string());
+        }
+        if let Some(masking) = &worker_config.masking {
+            params.insert("AGENT_WORKER_MASKING".into(), masking.clone());
+        }
+        if let Some(input_budget) = &worker_config.input_budget {
+            params.insert("AGENT_WORKER_INPUT_BUDGET".into(), input_budget.clone());
         }
         if let Some(image) = &worker_config.validation_image {
             params.insert("AGENT_WORKER_VALIDATION_IMAGE".into(), image.clone());
@@ -298,6 +306,8 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
             resolved_skillsets,
             worker_platform_base_url,
             role,
+            max_model_rounds,
+            max_tool_calls,
             process,
             advisor,
             platform,
@@ -324,6 +334,8 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(serde_json::Value::to_string);
         worker_config.worker_mode = worker_mode_for(role).into();
+        worker_config.max_model_rounds = max_model_rounds;
+        worker_config.max_tool_calls = max_tool_calls;
         worker_config.process = process;
         let checkout = platform
             .repository_checkout(repo_id, worker_platform_base_url)
@@ -334,30 +346,14 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
             worker_config.base_ref = base_ref;
         }
 
-        let model_key = if deployment.credential_ref.store == "platform" {
-            let deployment_version = i32::try_from(deployment.version)
-                .map_err(|_| anyhow::anyhow!("deployment version exceeds the platform API range"))?;
-            Some(platform.model_credential(repo_id, run_id, &deployment.id, deployment_version).await?)
-        } else {
-            None
-        };
-        let advisor_key = match advisor.as_ref().filter(|advisor| advisor.credential_ref.store == "platform") {
-            Some(advisor) => {
-                let version = i32::try_from(advisor.version)
-                    .map_err(|_| anyhow::anyhow!("advisor deployment version exceeds the platform API range"))?;
-                Some(platform.advisor_credential(repo_id, run_id, &advisor.id, version).await?)
-            }
-            None => None,
-        };
+        // REQ-MGW-001: the platform issues no provider key, and this adapter does not route a run through the gateway, so a key
+        // held in the platform SecretStore cannot reach its model.
+        if deployment.credential_ref.store == "platform" || advisor.as_ref().is_some_and(|advisor| advisor.credential_ref.store == "platform") {
+            anyhow::bail!("the deployment's key is in the platform SecretStore and the platform issues no provider key; the Jenkins adapter does not route runs through the model gateway");
+        }
 
         let credential_id = Self::credential_id(&spec.operation_key);
-        let mut secret = serde_json::json!({"platform_token": grant_token});
-        if let Some(key) = &model_key {
-            secret["model_api_key"] = (*key).clone().into();
-        }
-        if let Some(key) = &advisor_key {
-            secret["advisor_api_key"] = (*key).clone().into();
-        }
+        let secret = serde_json::json!({"platform_token": grant_token});
         self.create_credential(&credential_id, &secret.to_string()).await?;
 
         let params = self.build_params(
@@ -773,6 +769,8 @@ pipeline {
             task_prompt: "n/a".into(),
             profile_id: None,
             profile_version: None,
+            max_model_rounds: 32,
+            max_tool_calls: 256,
             checkpoint_id: "checkpoint-live".into(),
             fencing_epoch: 1,
             grant_token: grant_token.into(),

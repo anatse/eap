@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Bot, CheckCircle2, ChevronDown, CircleDot, Clock, GitBranch, GitPullRequest, Lightbulb, Search, ShieldCheck, User, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
-import { approveAgentRunPolicy, getCurrentUser, listAgentActivity, listAgentRunFeedback, listAgentRunPolicyEvaluations, listAgentRuns, type AgentActivityEntry, type AgentRunFeedbackEvent, type AgentRunInfo, type AgentRunPolicyEvaluation, type CurrentUser, type UserInfo } from "@/api";
+import { approveAgentRunPolicy, getAgentRun, getCurrentUser, listAgentActivity, listAgentRunFeedback, listAgentRunPolicyEvaluations, listAgentRuns, type AgentActivityEntry, type AgentRunFeedbackEvent, type AgentRunInfo, type AgentRunPolicyEvaluation, type CurrentUser, type UserInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -472,6 +472,7 @@ function RunDetail({
   const [policyEvaluations, setPolicyEvaluations] = useState<AgentRunPolicyEvaluation[] | null>(null);
   const [evidenceError, setEvidenceError] = useState(false);
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
+  const [diagnosticRun, setDiagnosticRun] = useState<AgentRunInfo | null>(null);
 
   async function loadEvidence() {
     try {
@@ -487,7 +488,9 @@ function RunDetail({
     setFeedback(null);
     setPolicyEvaluations(null);
     setEvidenceError(false);
+    setDiagnosticRun(null);
     void loadEvidence();
+    getAgentRun(repoId, run.id).then(setDiagnosticRun).catch(() => setDiagnosticRun(null));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repoId, run.id]);
 
@@ -515,6 +518,21 @@ function RunDetail({
         <Badge variant="outline">{t(`agent_activity_page.statuses.${run.status}`)}</Badge>
       </div>
       <p className="mt-1 text-sm text-muted-foreground">{synthesizeRunSummary(run, entries, t)}</p>
+      {diagnosticRun?.diagnostics && (
+        <div className="mt-2 rounded-md border p-2 text-xs" data-testid="agent-run-diagnostics">
+          <div className="font-medium">{t("task_history.diagnostics_title")}</div>
+          {diagnosticRun.diagnostics.status === "manual" ? <p>{t("task_history.diagnostic_manual")}</p> : diagnosticRun.diagnostics.events.length === 0 ? (
+            <p className="mt-1 text-muted-foreground">{t(`task_history.diagnostics_${diagnosticRun.diagnostics.status}`)}</p>
+          ) : diagnosticRun.diagnostics.events.map((event) => (
+            <div key={event.seq} className="mt-1 border-t pt-1">
+              <p>{event.code} · {event.stage}</p>
+              <p>{t("task_history.diagnostic_progress")}: {event.last_progress_at ? new Date(event.last_progress_at).toLocaleString() : t("task_history.diagnostic_unknown")}</p>
+              <p>{t("task_history.diagnostic_next_action")}: {event.next_action}</p>
+              {event.retry_at && <p>{t("task_history.diagnostic_retry_at")}: {new Date(event.retry_at).toLocaleString()}</p>}
+            </div>
+          ))}
+        </div>
+      )}
       <p className="mt-2 text-xs text-muted-foreground">{t("agent_activity_page.run_started", { date: new Date(run.created_at).toLocaleString() })}</p>
       {run.parent_run_id && (
         <p className="mt-1 text-xs text-muted-foreground">

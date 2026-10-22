@@ -31,19 +31,33 @@ pub struct GetRepoTreeOutput {
 pub struct GetFileContentParams {
     pub repo_id: Uuid,
     pub path: String,
+    /// A branch/tag or immutable commit SHA. Empty means the default branch.
     #[serde(default)]
     pub r#ref: String,
+    /// 1-based inclusive range. Omit both for the first page.
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    /// 1-based inclusive range end.
+    #[serde(default)]
+    pub end_line: Option<usize>,
+    /// Decimal next-line cursor returned by the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct GetFileContentOutput {
     pub path: String,
+    pub source_sha: String,
     pub size: usize,
     pub is_binary: bool,
-    /// Present only for valid-UTF-8, non-binary content — same
-    /// "nothing useful to render otherwise" reasoning `apps/server::browse::BlobResponse`
-    /// already uses; an agent gets the same real signal a human browsing
-    /// the same file over REST would.
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// Present only for valid-UTF-8, non-binary content.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
 }
@@ -112,7 +126,7 @@ pub struct SearchCodeParams {
     /// publish`). Words of three letters or more count; a word matches however the code spells it
     /// (`snake_case`, `CamelCase`, `kebab-case`). Not a regular expression.
     pub query: String,
-    /// How many files to return (default 8, at most 20).
+    /// How many files to return (default 5, at most 20).
     #[serde(default)]
     pub limit: Option<i64>,
     /// Only search under this directory or file, e.g. `crates/agentgw`.
@@ -142,6 +156,8 @@ pub struct SearchCodeHit {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SearchCodeOutput {
+    /// The resolved commit that was searched.
+    pub source_sha: String,
     /// The words of the query that were searched for.
     pub words: Vec<String>,
     /// Files that held at least one word, before the cut to `limit`.

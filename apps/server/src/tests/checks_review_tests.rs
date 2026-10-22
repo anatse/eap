@@ -48,6 +48,57 @@ use super::*;
         assert_eq!(linked, 1);
     }
 
+    /// plw 4.47 acceptance: an MCP session ends after `mcp_session_keep_alive` without a session event, and a tool call
+    /// in flight sends none. The setting therefore bounds how long one call may run: rmcp's own 300 seconds cut every
+    /// validation Job that compiled for longer and dropped the Job with the call.
+    #[tokio::test]
+    async fn the_session_idle_timeout_bounds_how_long_a_tool_call_may_run() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        state.validation_job_runner = Some(Arc::new(|_sha: String, _image: String, _commands: Vec<agentgw::ValidationCommand>| {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                Ok(agentgw::ValidateProposedChangeOutput {
+                    succeeded: true, outcome: "completed".into(), logs: "slow job done\n".into(), sandbox_profile: "isolated".into(),
+                    implementation_sha: None, check_context: None, evidence_url: None, task_id: None,
+                })
+            })
+        }));
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Slow Call Org", common::OrgSlug::new(format!("slow_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = create_repo_in_org(&state, org_id, &format!("slow-call-{}", Uuid::new_v4().simple())).await;
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        let subject = format!("slow-agent-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&state, org_id, &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let agent = format!("Bearer {}", auth::pat::create_agent(&state.db_pool, &subject, "slow agent", None).await.unwrap().token);
+        let args = serde_json::json!({"repo_id": repo_id.as_uuid(), "ref": "main", "image": "any-image", "command": ["true"]});
+
+        // The session would be gone after one second, the Job takes three: the call is cut and has no result.
+        state.mcp_session_keep_alive = std::time::Duration::from_secs(1);
+        let cut_app = build_app(state.clone());
+        let session = mcp_initialize(&cut_app).await;
+        let (cut_app_for_call, session_for_call, agent_for_call, args_for_call) = (cut_app.clone(), session.clone(), agent.clone(), args.clone());
+        let cut = tokio::time::timeout(std::time::Duration::from_secs(20), tokio::spawn(async move {
+            mcp_call_tool(&cut_app_for_call, &session_for_call, Some(&agent_for_call), "validate_proposed_change", args_for_call).await
+        })).await;
+        let completed = matches!(&cut, Ok(Ok(result)) if result["result"]["structuredContent"]["succeeded"] == true);
+        assert!(!completed, "a call longer than the idle timeout must not complete: {cut:?}");
+
+        // The same call under a timeout that covers it completes with the Job's answer.
+        // (A cut call leaves its execution active until the lease lapses, which counts against the principal's quota: another principal.)
+        let second_subject = format!("slow-agent-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&state, org_id, &second_subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let second_agent = format!("Bearer {}", auth::pat::create_agent(&state.db_pool, &second_subject, "slow agent", None).await.unwrap().token);
+        state.mcp_session_keep_alive = std::time::Duration::from_secs(30);
+        let app = build_app(state);
+        let session = mcp_initialize(&app).await;
+        let done = mcp_call_tool(&app, &session, Some(&second_agent), "validate_proposed_change", args).await;
+        assert_eq!(done["result"]["structuredContent"]["succeeded"], true, "{done}");
+        assert!(done["result"]["structuredContent"]["logs"].as_str().unwrap_or_default().contains("slow job done"), "{done}");
+    }
+
     /// agent-coding-iteration ACI28 path B (task 3.7, REQ-ACI-015, REQ-ACI-022): the declared check
     /// of a task's requirement runs on the attempt's base in the validation Job, leaves its Check Run
     /// on that exact SHA, and its verdict is read from the Job's log: red, green, or no test at all.

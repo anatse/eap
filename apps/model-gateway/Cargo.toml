@@ -1,0 +1,37 @@
+[package]
+name = "model-gateway"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "model-gateway"
+path = "src/main.rs"
+
+[dependencies]
+adapter-contracts = { workspace = true }
+anyhow = "1"
+auth = { workspace = true }
+axum = "0.8"
+common = { workspace = true }
+futures-util = "0.3"
+metadata = { workspace = true }
+model-core = { workspace = true, features = ["admission"] }
+secrets = { workspace = true }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+test-support = { workspace = true }

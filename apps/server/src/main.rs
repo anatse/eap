@@ -39,6 +39,7 @@ mod commit_comments;
 mod conversations;
 mod model_catalog;
 mod model_catalog_import;
+mod model_gateway_observations;
 mod model_verify;
 mod oci_registry;
 mod agent_catalog;
@@ -240,6 +241,13 @@ async fn serve(cfg: AppConfig, options: BootOptions) {
         .connect(&cfg.database_url)
         .await
         .unwrap_or_else(|e| panic!("failed to connect to database at {}: {e}", cfg.database_url));
+
+    // The configuration hash of a deployment no longer contains the version of its secret; the checks that are valid today are moved to
+    // the hash they now have, so this start does not take them away. Nothing to move on every later start.
+    match metadata::rehash_standing_checks(&db_pool).await {
+        Ok(moved) => tracing::info!(moved, "standing model checks carried over to the current configuration hash"),
+        Err(error) => tracing::warn!(%error, "failed to carry the standing model checks over to the current configuration hash"),
+    }
 
     let event_producer = EventProducer::new(&cfg.kafka_brokers)
         .await

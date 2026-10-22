@@ -6,7 +6,7 @@ Delivery, результаты исполнения и проверки возв
 
 ## ADDED Requirements
 
-Следующие REQ-PLW-016…018 предложены дополнением 2026-10-09; пользователь принял D16 и D17 2026-10-13, уточнения D17 после ревью — 2026-10-14, D18 остаётся к принятию;
+Следующие REQ-PLW-016…018 предложены дополнением 2026-10-09; пользователь принял D16 и D17 2026-10-13, уточнения D17 после ревью — 2026-10-14, D18 принят 2026-10-14;
 прочие требования и их статус принятия этим дополнением не меняются.
 
 ### Requirement: Provider-попытки имеют отдельный лимит закреплённого профиля
@@ -78,6 +78,22 @@ Late/duplicate/foreign receipt MUST NOT менять новый permit или и
 #### Scenario: Не ошибка сервиса
 - **WHEN** модель отвечает 400/401/403 либо budget admission отказал до запроса
 - **THEN** серия временных provider-отказов не увеличивается, прежний постоянный отказ и бюджетная пауза сохраняются
+
+#### Scenario: Breaker открывается, пропускает один probe и закрывается
+<!-- acceptance: required -->
+<!-- verify: context=ci/plw-breaker; command=sh scripts/verify-plw-breaker.sh -->
+- **WHEN** deployment с порогом 2 и cooldown 300 получает два временных отказа подряд, затем истекает cooldown, а несколько запросов просят admission
+- **THEN** после порога deployment стоит на паузе и admission отвечает deployment_circuit_open с retry_at без записи в ledger и без расхода coding max_attempts и max_provider_attempts, а после cooldown ровно один запрос получает probe permit, остальным отказано
+- **AND** успех probe закрывает breaker новым поколением, временный отказ открывает его снова на полный cooldown, потерянный probe теряет permit по сроку 300 с, а поздний или чужой ответ ничего не меняет
+- **AND** probe-запрос worker обрывает по сроку permit как временный отказ, а ручное снятие паузы закрывает открытый breaker и обнуляет серию
+
+#### Scenario: Receipt хранит типизированный исход один раз
+<!-- acceptance: required -->
+<!-- verify: context=ci/plw-model-outcome; command=sh scripts/verify-plw-model-outcome.sh -->
+- **WHEN** managed Run получил admission request key и присылает receipt с исходом success, transient_failure или permanent_failure, затем повторяет его, в том числе с другим исходом
+- **THEN** исход хранится как authoritative request_outcome в одной записи, повтор и receipt с иным исходом её не меняют
+- **AND** receipt без admission, чужого subject либо для deployment, не закреплённого на Run, отклоняется и ничего не записывает, а receipt закреплённого advisor deployment принимается
+- **AND** worker типизирует отказ модели: HTTP 400/401/403 это permanent_failure, 408/429/5xx и сбой соединения это transient_failure
 
 ### Requirement: Timeout допускает продолжение активной цепочки без обхода отмены
 <!-- id: REQ-PLW-018 -->

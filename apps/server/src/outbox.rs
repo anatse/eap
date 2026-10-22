@@ -47,7 +47,7 @@ use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
-const OUTBOX_NOTIFY_CHANNEL: &str = "platform_outbox";
+use metadata::outbox::OUTBOX_NOTIFY_CHANNEL;
 
 /// NF-17: writes one generic `outbox` row. Takes `executor: impl
 /// PgExecutor` (not a bare `&PgPool`) specifically so a caller that's
@@ -63,24 +63,7 @@ pub async fn record_event<'e, E>(executor: E, repo_id: Uuid, topic: &str, key: &
 where
     E: sqlx::PgExecutor<'e>,
 {
-    // PostgreSQL delivers NOTIFY only after the surrounding transaction
-    // commits. Keeping the insert and notification in one statement means a
-    // rolled-back event cannot wake the relay for a row that never existed.
-    sqlx::query(
-        "WITH inserted AS (\
-            INSERT INTO outbox (repo_id, topic, event_key, payload) VALUES ($1, $2, $3, $4)\
-            RETURNING 1\
-        ) SELECT pg_notify($5, $6) FROM inserted",
-    )
-    .bind(repo_id)
-    .bind(topic)
-    .bind(key)
-    .bind(payload)
-    .bind(OUTBOX_NOTIFY_CHANNEL)
-    .bind(repo_id.to_string())
-    .execute(executor)
-    .await?;
-    Ok(())
+    metadata::outbox::record_event(executor, repo_id, topic, key, payload).await
 }
 
 /// Writes one `outbox` row per `(old, new, ref)` update, all inside a

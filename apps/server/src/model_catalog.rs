@@ -16,20 +16,14 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use common::{Error, OrgId, SecretId};
-use metadata::{CatalogEntity, CatalogKind, NewDeploymentDiagnosticUsageReservation};
+use metadata::{CatalogEntity, CatalogKind};
+use model_core::{deployment_budget_retry_at, deployment_budget_usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
 type RoleAdmissionRow = (bool, Value, chrono::DateTime<chrono::Utc>, String, i32, i32, String);
 type ProbeVerificationRow = (bool, Value, chrono::DateTime<chrono::Utc>, String, Option<String>, Option<String>, bool, Option<i64>, Option<i64>);
-type ModelCredentialRunRow = (Uuid, String, Option<String>, Option<Uuid>, Option<i32>, Option<String>, Option<String>, Option<i32>, Option<String>, Option<i32>);
-
-struct DeploymentBudgetUsage {
-    used: u128,
-    reserved: u128,
-    unknown: usize,
-}
 
 pub(crate) struct ManagedDeploymentBudget {
     pub available: bool,
@@ -45,157 +39,6 @@ pub(crate) fn budget_config_conflict(body: &Value) -> Option<(i64, i64)> {
     let limit = body.get("token_limit").and_then(Value::as_i64)?;
     let max_output = body.get("max_output_tokens").and_then(Value::as_i64)?;
     (max_output > limit).then_some((max_output, limit))
-}
-
-// Each expiry index is guarded by a comparison with the vector length.
-#[allow(clippy::indexing_slicing)]
-fn deployment_budget_retry_at(
-    snapshot: &metadata::DeploymentTokenBudgetSnapshot,
-    usage: &DeploymentBudgetUsage,
-    token_limit: i64,
-    window_seconds: i64,
-    needed_tokens: u128,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    // A request larger than the whole limit can never fit, so no window expiry helps: refuse without a retry time.
-    if needed_tokens > token_limit as u128 {
-        return None;
-    }
-    let fits = |known_used: u128, unknown_left: usize| {
-        unknown_left == 0 && known_used.saturating_add(usage.reserved).saturating_add(needed_tokens) <= token_limit as u128
-    };
-    if fits(usage.used, usage.unknown) {
-        return Some(snapshot.now);
-    }
-    let is_unknown = |event: &metadata::DeploymentTokenUsageEvent| {
-        event.request_state == "unknown" || event.is_unknown || event.input_tokens.is_none_or(|tokens| tokens < 0) || event.output_tokens.is_none_or(|tokens| tokens < 0)
-    };
-    let event_tokens = |event: &metadata::DeploymentTokenUsageEvent| {
-        u128::try_from(event.input_tokens.unwrap_or_default()).unwrap_or_default()
-            .saturating_add(u128::try_from(event.output_tokens.unwrap_or_default()).unwrap_or_default())
-    };
-    let expiry = |event: &metadata::DeploymentTokenUsageEvent| {
-        chrono::Duration::try_seconds(window_seconds).and_then(|window| event.server_recorded_at.checked_add_signed(window))
-    };
-    let mut expiries = snapshot.events.iter().filter(|event| event.request_state != "reserved").filter_map(|event| expiry(event).map(|at| (at, Some(event), None)))
-        .chain(snapshot.diagnostic_events.iter().filter(|event| event.request_state != "reserved").filter_map(|event| event.server_recorded_at.and_then(|recorded| chrono::Duration::try_seconds(window_seconds).and_then(|window| recorded.checked_add_signed(window))).map(|at| (at, None, Some(event)))))
-        .collect::<Vec<_>>();
-    expiries.sort_by_key(|(at, _, _)| *at);
-    let mut known_used = usage.used;
-    let mut unknown_left = usage.unknown;
-    let mut index = 0;
-    while index < expiries.len() {
-        let at = expiries[index].0;
-        while index < expiries.len() && expiries[index].0 == at {
-            if let Some(event) = expiries[index].1 {
-                if is_unknown(event) { unknown_left = unknown_left.saturating_sub(1); }
-                else { known_used = known_used.saturating_sub(event_tokens(event)); }
-            } else if let Some(event) = expiries[index].2 {
-                if event.request_state == "unknown" { unknown_left = unknown_left.saturating_sub(1); }
-                else { known_used = known_used.saturating_sub(u128::try_from(event.input_tokens.unwrap_or_default()).unwrap_or_default().saturating_add(u128::try_from(event.output_tokens.unwrap_or_default()).unwrap_or_default())); }
-            }
-            index += 1;
-        }
-        if fits(known_used, unknown_left) { return Some(at); }
-    }
-    None
-}
-
-fn deployment_budget_usage(
-    snapshot: &metadata::DeploymentTokenBudgetSnapshot,
-    max_output_tokens: i64,
-) -> DeploymentBudgetUsage {
-    let tokens_or_zero = |tokens: Option<i64>| match tokens {
-        Some(tokens) if tokens >= 0 => tokens as u128,
-        _ => 0,
-    };
-    let is_unknown = |event: &metadata::DeploymentTokenUsageEvent| {
-        event.request_state == "unknown"
-            || event.is_unknown
-            || event.input_tokens.is_none_or(|tokens| tokens < 0)
-            || event.output_tokens.is_none_or(|tokens| tokens < 0)
-    };
-    let event_tokens = |event: &metadata::DeploymentTokenUsageEvent| {
-        tokens_or_zero(event.input_tokens).saturating_add(tokens_or_zero(event.output_tokens))
-    };
-    let used = snapshot
-        .events
-        .iter()
-        .filter(|event| event.request_state == "known" && !is_unknown(event))
-        .fold(0_u128, |total, event| {
-            total.saturating_add(event_tokens(event))
-        })
-        .saturating_add(
-            snapshot
-                .diagnostic_events
-                .iter()
-                .filter(|event| event.request_state == "known")
-                .fold(0_u128, |total, event| {
-                    total
-                        .saturating_add(tokens_or_zero(event.input_tokens))
-                        .saturating_add(tokens_or_zero(event.output_tokens))
-                }),
-        );
-    let reserved = snapshot
-        .events
-        .iter()
-        .filter(|event| event.request_state == "reserved")
-        .fold(0_u128, |total, event| {
-            let tokens = if event.reserved_tokens > 0 {
-                event.reserved_tokens
-            } else {
-                event
-                    .estimated_input_tokens
-                    .saturating_add(max_output_tokens)
-            };
-            total.saturating_add(tokens as u128)
-        })
-        .saturating_add(
-            snapshot
-                .diagnostic_events
-                .iter()
-                .filter(|event| event.request_state == "reserved")
-                .fold(0_u128, |total, event| {
-                    total.saturating_add(event.reserved_tokens as u128)
-                }),
-        );
-    let diagnostic_unknown = snapshot
-        .diagnostic_events
-        .iter()
-        .filter(|event| {
-            event.request_state == "unknown"
-                || (event.request_state == "known"
-                    && (event.input_tokens.is_none() || event.output_tokens.is_none()))
-        })
-        .count();
-    let unknown = snapshot
-        .events
-        .iter()
-        .filter(|event| {
-            event.request_state == "unknown"
-                || (event.request_state == "known" && is_unknown(event))
-        })
-        .count()
-        .saturating_add(diagnostic_unknown);
-    DeploymentBudgetUsage {
-        used,
-        reserved,
-        unknown,
-    }
-}
-
-/// REQ-ACI-026 (ACI 5.1): when a refused admission may next be re-estimated, from the same window the budget endpoint
-/// reads. `None` when the window has no event that frees room.
-pub(crate) async fn admission_retry_at(
-    state: &AppState,
-    deployment_id: Uuid,
-    token_limit: i64,
-    window_seconds: i64,
-    max_output_tokens: i64,
-    needed_tokens: u128,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>, Error> {
-    let snapshot = state.agent_runs.deployment_usage_window(deployment_id, window_seconds).await?;
-    let usage = deployment_budget_usage(&snapshot, max_output_tokens);
-    Ok(deployment_budget_retry_at(&snapshot, &usage, token_limit, window_seconds, needed_tokens))
 }
 
 pub(crate) async fn managed_deployment_budget_available(
@@ -220,7 +63,7 @@ pub(crate) async fn managed_deployment_budget_available(
     };
     let max_output_tokens = entity.body.get("max_output_tokens").and_then(Value::as_i64).unwrap_or_default();
     let snapshot = state
-        .agent_runs
+        .model_ledger
         .deployment_usage_window(id, window_seconds)
         .await?;
     let usage = deployment_budget_usage(&snapshot, max_output_tokens);
@@ -234,7 +77,7 @@ pub(crate) async fn managed_deployment_budget_available(
 }
 
 struct CatalogDiagnosticBudget {
-    repository: std::sync::Arc<dyn metadata::AgentRunRepository>,
+    repository: std::sync::Arc<dyn model_core::ModelLedger>,
     deployment_id: Uuid,
     operation_id: Uuid,
     token_limit: Option<i64>,
@@ -243,20 +86,15 @@ struct CatalogDiagnosticBudget {
 
 #[async_trait::async_trait]
 impl crate::model_verify::DiagnosticRequestBudget for CatalogDiagnosticBudget {
-    async fn reserve(&self, origin: &str, reserved_tokens: i64) -> Result<Option<String>, String> {
-        // REQ-PLW-020: a request larger than the whole limit never fits, so it is refused as such: no model call, no wait.
-        if let Some(limit) = self.token_limit.filter(|limit| reserved_tokens > *limit) {
-            return Err(format!("request_too_large: the request needs {reserved_tokens} tokens (input estimate plus response limit), more than the whole deployment token limit of {limit}; waiting for a new window does not help"));
+    async fn reserve(&self, origin: &str, reserved_tokens: i64) -> Result<crate::model_verify::DiagnosticReservation, String> {
+        use crate::model_verify::DiagnosticReservation::{Admitted, Denied};
+        let settings = model_core::DeploymentSettings { token_limit: self.token_limit, window_seconds: self.window_seconds, max_output_tokens: None };
+        // One decision with the gateway's: `model_core::admit_diagnostic` is what both call.
+        match model_core::admit_diagnostic(self.repository.as_ref(), &settings, self.deployment_id, self.operation_id, origin, reserved_tokens).await.map_err(|error| error.to_string())? {
+            model_core::DiagnosticAdmission::Admitted { request_key } => Ok(Admitted(request_key)),
+            model_core::DiagnosticAdmission::TooLarge { detail } => Ok(Denied { code: "request_too_large", detail }),
+            model_core::DiagnosticAdmission::Busy { detail } => Ok(Denied { code: "token_budget", detail }),
         }
-        let key = Uuid::new_v4().to_string();
-        let admitted = self.repository.admit_diagnostic_usage_request(NewDeploymentDiagnosticUsageReservation {
-            deployment_catalog_entity_id: self.deployment_id,
-            operation_id: self.operation_id,
-            request_key: key.clone(),
-            origin: origin.to_owned(),
-            reserved_tokens,
-        }, self.token_limit, self.window_seconds).await.map_err(|error| error.to_string())?;
-        Ok(admitted.then_some(key))
     }
 
     async fn report(&self, request_key: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) -> Result<(), String> {
@@ -269,6 +107,49 @@ impl crate::model_verify::DiagnosticRequestBudget for CatalogDiagnosticBudget {
         }
         Err(last_error.unwrap_or_else(|| "diagnostic usage report failed".into()))
     }
+}
+
+/// Where one model verification sends its requests, and with what.
+struct ProbeRoute {
+    base_url: String,
+    api_key: Option<String>,
+    /// The budget the control plane reserves from itself: only on the direct path. Through the gateway, the gateway admits.
+    budget: Option<CatalogDiagnosticBudget>,
+    note: Option<String>,
+}
+
+impl ProbeRoute {
+    fn budget(&self) -> Option<&dyn crate::model_verify::DiagnosticRequestBudget> {
+        self.budget.as_ref().map(|budget| budget as &dyn crate::model_verify::DiagnosticRequestBudget)
+    }
+}
+
+/// The route of a verification of `entity` for the diagnostic `origin` (REQ-MGW-009). With a Model Gateway configured, the requests go to it with
+/// the control plane's secret, and the control plane neither reads the provider's key nor reserves the budget. Without one, the verification
+/// calls the provider itself, as before the cutover.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+// JSON Value reads return Null for absent keys.
+#[allow(clippy::indexing_slicing)]
+async fn probe_route(state: &AppState, entity: &CatalogEntity, provider: &Value, origin: &str) -> Result<ProbeRoute, Response> {
+    if let Some(gateway) = &state.model_gateway {
+        let note = (provider["secret_ref"]["store"].as_str() != Some("platform")).then(|| "the key is held outside the platform, so the probe ran without it".to_owned());
+        return Ok(ProbeRoute {
+            base_url: format!("{}/v1/deployments/{}/diagnostics/{}/{origin}", gateway.base_url.trim_end_matches('/'), entity.id, Uuid::new_v4()),
+            api_key: Some(gateway.service_token.clone()),
+            budget: None,
+            note,
+        });
+    }
+    let (api_key, note) = provider_key(state, entity.org_id, provider).await?;
+    let budget = CatalogDiagnosticBudget {
+        repository: state.model_ledger.clone(),
+        deployment_id: entity.id,
+        operation_id: Uuid::new_v4(),
+        token_limit: entity.body.get("token_limit").and_then(Value::as_i64),
+        window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64),
+    };
+    Ok(ProbeRoute { base_url: provider["base_url"].as_str().unwrap_or_default().to_owned(), api_key, budget: Some(budget), note })
 }
 
 #[derive(Debug, Serialize)]
@@ -480,7 +361,7 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let window_seconds = entity.body.get("token_window_seconds").and_then(Value::as_i64);
     let max_output_tokens = entity.body.get("max_output_tokens").and_then(Value::as_i64).unwrap_or_default();
     let Some((token_limit, window_seconds)) = token_limit.zip(window_seconds) else {
-        let history_started_at = state.agent_runs.deployment_usage_history_started_at(id).await.map_err(error_response)?;
+        let history_started_at = state.model_ledger.deployment_usage_history_started_at(id).await.map_err(error_response)?;
         return Ok(Json(serde_json::json!({
             "status":"disabled", "deployment_catalog_entity_id":id, "token_limit":null,
             "token_window_seconds":null, "used_tokens":null, "remaining_tokens":null,
@@ -488,7 +369,7 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
             "history_started_at":history_started_at, "history_complete":false, "approximate_mode":false
         })));
     };
-    let snapshot = state.agent_runs.deployment_usage_window(id, window_seconds).await.map_err(error_response)?;
+    let snapshot = state.model_ledger.deployment_usage_window(id, window_seconds).await.map_err(error_response)?;
     let usage = deployment_budget_usage(&snapshot, max_output_tokens);
     let used = usage.used;
     let reserved = usage.reserved;
@@ -496,23 +377,66 @@ pub async fn budget(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let conflict = budget_config_conflict(&entity.body);
     let status = if conflict.is_some() { "incompatible" } else if unknown > 0 { "unknown" } else if used.saturating_add(reserved) >= token_limit as u128 { "exhausted" } else { "available" };
     let remaining = if status == "unknown" { 0 } else { (token_limit as u128).saturating_sub(used).saturating_sub(reserved).min(i64::MAX as u128) as i64 };
-    let expiry = |event: &metadata::DeploymentTokenUsageEvent| {
+    let expiry = |event: &model_core::DeploymentTokenUsageEvent| {
         chrono::Duration::try_seconds(window_seconds).and_then(|window| event.server_recorded_at.checked_add_signed(window))
     };
     let diagnostic_expiries = snapshot.diagnostic_events.iter().filter(|e| e.request_state != "reserved")
         .filter_map(|e| e.server_recorded_at.and_then(|at| chrono::Duration::try_seconds(window_seconds).and_then(|window| at.checked_add_signed(window))));
     let next_expiry = snapshot.events.iter().filter(|event| event.request_state != "reserved").filter_map(expiry).chain(diagnostic_expiries).min();
     let retry_at = deployment_budget_retry_at(&snapshot, &usage, token_limit, window_seconds, 1);
+    let usage_receipts: Vec<_> = snapshot.events.iter().rev().take(50).map(|event| serde_json::json!({
+        "id": event.id, "agent_run_id": event.agent_run_id, "request_key": event.request_key,
+        "origin": event.origin, "request_state": event.request_state,
+        "server_recorded_at": event.server_recorded_at, "input_tokens": event.input_tokens,
+        "output_tokens": event.output_tokens, "provider_usage": event.provider_usage,
+    })).collect();
     Ok(Json(serde_json::json!({
         "status":status, "deployment_catalog_entity_id":id, "token_limit":token_limit,
         "token_window_seconds":window_seconds, "used_tokens":used.min(i64::MAX as u128) as i64,
         "remaining_tokens":remaining, "reserved_tokens":reserved, "unknown_events":unknown,
         "next_expiry_at":next_expiry, "retry_at":retry_at,
         "history_started_at":snapshot.history_started_at, "history_complete":false,
+        "usage_receipts":usage_receipts,
         "approximate_mode":true,
         "approximation_warning":"Оценка input токенов приблизительная, поддержка output cap провайдером не подтверждена; размер перерасхода не гарантируется.",
         "max_output_tokens":conflict.map(|(max_output, _)| max_output),
     })))
+}
+
+/// REQ-MGW-007: whether the Model Gateway admits calls to this deployment, and if not, why. The rule is `model_core::KeySource`, the one the gateway
+/// applies to every call, so this answer cannot say "ready" for a deployment the gateway turns away. The answer carries codes and names, never a
+/// key and never a secret id; the page words them.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn gateway_key(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Value>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let entity = state.model_catalog.get(id).await.map_err(error_response)?;
+    if entity.kind != CatalogKind::Deployment {
+        return Err(error_response(Error::NotFound("deployment not found".into())));
+    }
+    state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(entity.org_id)), Action::Read)
+        .await.map_err(authn::forbidden)?;
+
+    let slug = entity.body.get("provider").and_then(Value::as_str).unwrap_or_default();
+    let providers = state.model_catalog.list(Some(entity.org_id), Some(CatalogKind::Provider)).await.map_err(error_response)?;
+    // The gateway turns a call away when the provider is missing or switched off, whatever its key.
+    let Some(provider) = providers.iter().find(|provider| provider.slug == slug && provider.body.get("enabled") == Some(&Value::Bool(true))) else {
+        return Ok(Json(serde_json::json!({ "status": "provider_unavailable", "blocks_calls": true, "key": null, "store": null, "name": null, "version": null })));
+    };
+    let answer = |status: &str, key: &str, store: Option<&str>, name: Option<&str>, version: Option<i64>| {
+        Json(serde_json::json!({ "status": status, "blocks_calls": status != "ready", "key": key, "store": store, "name": name, "version": version }))
+    };
+    Ok(match model_core::KeySource::of_provider(&provider.body) {
+        model_core::KeySource::NoKey => answer("ready", "none", None, None, None),
+        model_core::KeySource::Outside { store, name } => answer("outside_platform", "outside", Some(&store), Some(&name), None),
+        model_core::KeySource::Platform { name, version } => {
+            // One row per name holds the current version; a reference that pins another version finds nothing, as it does at the gateway.
+            let current: Option<i32> = sqlx::query_scalar("SELECT version FROM catalog_secret WHERE org_id = $1 AND name = $2")
+                .bind(entity.org_id).bind(&name).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
+            let found = current.is_some_and(|current| version.is_none_or(|pinned| pinned == i64::from(current)));
+            answer(if found { "ready" } else { "missing" }, "platform", Some("platform"), Some(&name), version)
+        }
+    })
 }
 
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
@@ -885,26 +809,26 @@ pub(crate) async fn require_platform_secret(state: &AppState, org_id: Uuid, kind
 /// Why a registry's credentials cannot be used (the secret is not where or what it must be), or a failure of the platform itself.
 enum RegistryCredentialsError {
     Unusable(String),
-    Internal(Response),
+    Internal(Box<Response>),
 }
 
 /// The registry's pull credentials, when it has any: a platform secret holding `username:password`, split at the FIRST colon (a password
 /// may hold colons). A secret held outside the platform cannot be read here, and an image of such a registry cannot be verified.
 async fn registry_credentials_core(state: &AppState, org_id: Uuid, registry: &Value) -> Result<Option<crate::oci_registry::Credentials>, RegistryCredentialsError> {
-    let secret = &registry["secret_ref"];
+    let Some(secret) = registry.get("secret_ref") else { return Ok(None) };
     if secret.is_null() {
         return Ok(None);
     }
-    if secret["store"].as_str() != Some("platform") {
+    if secret.get("store").and_then(Value::as_str) != Some("platform") {
         return Err(RegistryCredentialsError::Unusable("its credentials are held outside the platform, which cannot read them".to_owned()));
     }
-    let name = secret["name"].as_str().unwrap_or_default();
+    let name = secret.get("name").and_then(Value::as_str).unwrap_or_default();
     let row: Option<(Uuid,)> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2")
         .bind(org_id)
         .bind(name)
         .fetch_optional(&state.db_pool)
         .await
-        .map_err(|e| RegistryCredentialsError::Internal(error_response(Error::Other(e.to_string()))))?;
+        .map_err(|e| RegistryCredentialsError::Internal(Box::new(error_response(Error::Other(e.to_string())))))?;
     let Some((secret_id,)) = row else {
         return Err(RegistryCredentialsError::Unusable(format!("secret {name} does not exist in this organization")));
     };
@@ -922,7 +846,7 @@ async fn registry_credentials_core(state: &AppState, org_id: Uuid, registry: &Va
 async fn registry_credentials(state: &AppState, org_id: Uuid, registry_slug: &str, registry: &Value) -> Result<Option<crate::oci_registry::Credentials>, Response> {
     registry_credentials_core(state, org_id, registry).await.map_err(|failure| match failure {
         RegistryCredentialsError::Unusable(why) => (StatusCode::UNPROCESSABLE_ENTITY, format!("registry {registry_slug}: {why}")).into_response(),
-        RegistryCredentialsError::Internal(response) => response,
+        RegistryCredentialsError::Internal(response) => *response,
     })
 }
 
@@ -957,28 +881,28 @@ pub async fn registry_pull_credential(State(state): State<AppState>, headers: He
         return Err(error_response(Error::Forbidden("the run repository has no organization".into())));
     };
     let profiles = state.model_catalog.list(Some(org_id), Some(CatalogKind::Profile)).await.map_err(error_response)?;
-    let current = profiles.iter().find(|p| p.slug == profile_slug).filter(|p| p.body["ready"] == true)
+    let current = profiles.iter().find(|p| p.slug == profile_slug).filter(|p| p.body.get("ready").and_then(Value::as_bool) == Some(true))
         .ok_or_else(|| error_response(Error::Conflict("the run's profile was revoked or is not ready".into())))?;
     let claims = require_admin(&state, claims, org_id, Some(current)).await?;
     let pinned = state.model_catalog.get_version(current.id, profile_version).await.map_err(error_response)?;
-    let image_slug = pinned.body["image"].as_str().filter(|slug| !slug.is_empty())
+    let image_slug = pinned.body.get("image").and_then(Value::as_str).filter(|slug| !slug.is_empty())
         .ok_or_else(|| error_response(Error::Conflict("the run's profile names no image of the catalog".into())))?;
     let images = state.model_catalog.list(Some(org_id), Some(CatalogKind::Image)).await.map_err(error_response)?;
-    let image = images.iter().find(|image| image.slug == image_slug).filter(|image| image.body["deleted"] != true)
+    let image = images.iter().find(|image| image.slug == image_slug).filter(|image| image.body.get("deleted").and_then(Value::as_bool) != Some(true))
         .ok_or_else(|| error_response(Error::Conflict("the run's image is no longer in the catalog".into())))?;
     let registries = state.model_catalog.list(Some(org_id), Some(CatalogKind::Registry)).await.map_err(error_response)?;
-    let registry_slug = image.body["registry"].as_str().unwrap_or_default();
-    let registry = registries.iter().find(|registry| registry.slug == registry_slug && registry.body["deleted"] != true)
+    let registry_slug = image.body.get("registry").and_then(Value::as_str).unwrap_or_default();
+    let registry = registries.iter().find(|registry| registry.slug == registry_slug && registry.body.get("deleted").and_then(Value::as_bool) != Some(true))
         .ok_or_else(|| error_response(Error::Conflict("the registry of the run's image is no longer in the catalog".into())))?;
     let credentials = match registry_credentials_core(&state, org_id, &registry.body).await {
         Ok(Some(credentials)) => credentials,
         Ok(None) => return Ok(StatusCode::NO_CONTENT.into_response()),
         Err(RegistryCredentialsError::Unusable(why)) => return Err(error_response(Error::Conflict(format!("registry {registry_slug}: {why}")))),
-        Err(RegistryCredentialsError::Internal(response)) => return Err(response),
+        Err(RegistryCredentialsError::Internal(response)) => return Err(*response),
     };
-    let reference = image.body["reference"].as_str().unwrap_or_default();
+    let reference = image.body.get("reference").and_then(Value::as_str).unwrap_or_default();
     let registry_host = metadata::model_catalog::reference_host(reference).ok_or_else(|| error_response(Error::Conflict("the image reference has no host".into())))?;
-    let secret_name = registry.body["secret_ref"]["name"].as_str().unwrap_or_default().to_owned();
+    let secret_name = registry.body.get("secret_ref").and_then(|secret| secret.get("name")).and_then(Value::as_str).unwrap_or_default().to_owned();
     let event = events::ModelCatalogChanged {
         org_id: org_id.to_string(), entity_id: Some(registry.id.to_string()),
         kind: Some("secret".to_owned()), slug: Some(secret_name), version: None,
@@ -1257,9 +1181,19 @@ pub(crate) async fn accept_unverified(state: &AppState, entity: &CatalogEntity, 
     record(state, entity.org_id, Some(entity), "verification_overridden", actor).await;
 }
 
+/// Why a diagnostic request was not sent (REQ-PLW-021): `token_budget`, `request_too_large` or `admission_failed`.
+#[derive(Debug, Serialize)]
+pub struct NotSent {
+    pub code: &'static str,
+    pub reason: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct VerificationResponse {
     pub ok: bool,
+    /// `false` when the budget refused the model request: nothing was stored and `ok` says nothing about the model.
+    pub request_sent: bool,
+    pub not_sent: Option<NotSent>,
     pub checks: Value,
     pub checked_at: chrono::DateTime<chrono::Utc>,
     pub checked_by: String,
@@ -1297,27 +1231,28 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let provider = provider_body(&state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
 
-    let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
+    let route = probe_route(&state, &entity, &provider, "model_verification").await?;
+    let note = route.note.clone();
 
     let max_output_tokens = deployment_response_limit(&entity.body);
-    let budget = CatalogDiagnosticBudget {
-        repository: state.agent_runs.clone(),
-        deployment_id: entity.id,
-        operation_id: Uuid::new_v4(),
-        token_limit: entity.body.get("token_limit").and_then(Value::as_i64),
-        window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64),
-    };
     let result = crate::model_verify::probe_with_budget(
-        provider["base_url"].as_str().unwrap_or_default(),
-        api_key.as_deref(),
+        &route.base_url,
+        route.api_key.as_deref(),
         entity.body["model_id"].as_str().unwrap_or_default(),
         entity.body["compatibility_profile"].as_str().unwrap_or_default(),
         max_output_tokens,
         PROBE_TIMEOUT,
-        Some(&budget),
+        route.budget(),
     )
     .await;
     let checks = serde_json::to_value(&result.checks).map_err(|e| error_response(Error::Other(e.to_string())))?;
+    // REQ-PLW-021: a request the budget refused never reached the model. It is not a result, so the standing verification of this
+    // configuration stays as it is; the answer says the request was not sent and why.
+    if let Some(refusal) = result.checks.iter().find(|check| !check.ok && crate::model_verify::NOT_SENT_CODES.contains(&check.name)) {
+        record(&state, entity.org_id, Some(&entity), "verification_not_sent", &claims.subject).await;
+        let reason = refusal.detail.clone();
+        return Ok(Json(VerificationResponse { ok: false, request_sent: false, not_sent: Some(NotSent { code: refusal.name, reason }), checks, checked_at: chrono::Utc::now(), checked_by: claims.subject, accepted_by: None, accepted_reason: None, usage_confirmed: false, input_tokens: None, output_tokens: None, usage_warning: None, note }));
+    }
     let row = sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, Option<String>, Option<String>)>(
         "INSERT INTO catalog_verification (entity_id, config_hash, ok, checks, checked_by, usage_confirmed, input_tokens, output_tokens) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (entity_id, config_hash) DO UPDATE SET ok = EXCLUDED.ok, checks = EXCLUDED.checks, checked_by = EXCLUDED.checked_by, usage_confirmed = EXCLUDED.usage_confirmed, input_tokens = EXCLUDED.input_tokens, output_tokens = EXCLUDED.output_tokens, checked_at = now() \
@@ -1340,7 +1275,7 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
     } else if entity.body.get("token_limit").and_then(Value::as_i64).is_some() {
         Some("Режим квоты приблизительный: оценка input и поддержка output cap провайдером не подтверждены; размер перерасхода не гарантируется.".to_owned())
     } else { None };
-    Ok(Json(VerificationResponse { ok: result.ok, checks, checked_at: row.0, checked_by: claims.subject, accepted_by: row.1, accepted_reason: row.2, usage_confirmed: result.usage_confirmed, input_tokens: result.input_tokens, output_tokens: result.output_tokens, usage_warning, note }))
+    Ok(Json(VerificationResponse { ok: result.ok, request_sent: true, not_sent: None, checks, checked_at: row.0, checked_by: claims.subject, accepted_by: row.1, accepted_reason: row.2, usage_confirmed: result.usage_confirmed, input_tokens: result.input_tokens, output_tokens: result.output_tokens, usage_warning, note }))
 }
 
 /// The provider's key when the platform holds it, or why the probe ran without
@@ -1373,6 +1308,8 @@ pub struct AdmissionResponse {
     pub role: &'static str,
     /// Result of the most recent probe; a temporary provider outage does not revoke a prior admission.
     pub status: &'static str,
+    /// `false` when the model request of the latest attempt was never sent (`status` is `not_sent`): the attempt says nothing about the model.
+    pub request_sent: bool,
     pub admitted: bool,
     pub problems: Value,
     /// How many valid proposals the deployment had to write in a row, and how many it wrote.
@@ -1426,33 +1363,33 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
     }
     let provider = provider_body(&state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
-    let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
+    let route = probe_route(&state, &entity, &provider, "propose_verification").await?;
+    let note = route.note.clone();
     let notes = deployment_notes(&state, &entity).await?;
     let required = request.and_then(|Json(r)| r.attempts).unwrap_or(DEFAULT_ADMISSION_ATTEMPTS).clamp(1, MAX_ADMISSION_ATTEMPTS);
     let max_output_tokens = deployment_response_limit(&entity.body);
-    let budget = CatalogDiagnosticBudget { repository: state.agent_runs.clone(), deployment_id: entity.id, operation_id: Uuid::new_v4(), token_limit: entity.body.get("token_limit").and_then(Value::as_i64), window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64) };
     let result = crate::model_verify::probe_proposal_repeated_with_budget(
-        provider["base_url"].as_str().unwrap_or_default(),
-        api_key.as_deref(),
+        &route.base_url,
+        route.api_key.as_deref(),
         entity.body["model_id"].as_str().unwrap_or_default(),
         entity.body["compatibility_profile"].as_str().unwrap_or_default(),
         notes.as_deref(),
         required,
         max_output_tokens,
         PROBE_TIMEOUT,
-        Some(&budget),
+        route.budget(),
     )
     .await;
-    let status = if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
+    let status = if !result.ok && crate::model_verify::not_sent_problem(&result.problems).is_some() { "not_sent" } else if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
     let diagnostic = result.diagnostic;
     let problems = Value::Array(result.problems);
     let (checked_at, admitted, required, passed): (chrono::DateTime<chrono::Utc>, bool, i32, i32) = sqlx::query_as(
         "INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, problems, checked_by, required, passed, status) VALUES ($1, $2, 'propose', $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (entity_id, config_hash, role) DO UPDATE SET \
-           ok = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.ok ELSE EXCLUDED.ok END, \
+           ok = CASE WHEN EXCLUDED.status IN ('temporarily_unavailable', 'not_sent') THEN catalog_role_admission.ok ELSE EXCLUDED.ok END, \
            problems = EXCLUDED.problems, checked_by = EXCLUDED.checked_by, \
-           required = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.required ELSE EXCLUDED.required END, \
-           passed = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.passed ELSE EXCLUDED.passed END, \
+           required = CASE WHEN EXCLUDED.status IN ('temporarily_unavailable', 'not_sent') THEN catalog_role_admission.required ELSE EXCLUDED.required END, \
+           passed = CASE WHEN EXCLUDED.status IN ('temporarily_unavailable', 'not_sent') THEN catalog_role_admission.passed ELSE EXCLUDED.passed END, \
            status = EXCLUDED.status, checked_at = now() \
          RETURNING checked_at, ok, required, passed",
     )
@@ -1467,8 +1404,8 @@ pub async fn verify_propose(State(state): State<AppState>, headers: HeaderMap, P
     .fetch_one(&state.db_pool)
     .await
     .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    record(&state, entity.org_id, Some(&entity), match status { "admitted" => "admitted_propose", "temporarily_unavailable" => "admission_probe_unavailable_propose", _ => "admission_refused_propose" }, &claims.subject).await;
-    Ok(Json(AdmissionResponse { role: "propose", status, admitted, problems, required: required as u32, passed: passed as u32, checked_at, checked_by: claims.subject, note, diagnostic }))
+    record(&state, entity.org_id, Some(&entity), match status { "admitted" => "admitted_propose", "temporarily_unavailable" => "admission_probe_unavailable_propose", "not_sent" => "admission_not_sent_propose", _ => "admission_refused_propose" }, &claims.subject).await;
+    Ok(Json(AdmissionResponse { role: "propose", status, request_sent: status != "not_sent", admitted, problems, required: required as u32, passed: passed as u32, checked_at, checked_by: claims.subject, note, diagnostic }))
 }
 
 /// The standing admission of a deployment's current configuration, if any.
@@ -1490,7 +1427,7 @@ pub async fn propose_admission(State(state): State<AppState>, headers: HeaderMap
             .fetch_optional(&state.db_pool)
             .await
             .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    Ok(Json(row.map(|(ok, problems, checked_at, checked_by, required, passed, status)| AdmissionResponse { role: "propose", status: match status.as_str() { "temporarily_unavailable" => "temporarily_unavailable", "admitted" => "admitted", _ => "refused" }, admitted: ok, problems, required: required as u32, passed: passed as u32, checked_at, checked_by, note: None, diagnostic: None })))
+    Ok(Json(row.map(|(ok, problems, checked_at, checked_by, required, passed, status)| AdmissionResponse { role: "propose", request_sent: status != "not_sent", status: match status.as_str() { "temporarily_unavailable" => "temporarily_unavailable", "not_sent" => "not_sent", "admitted" => "admitted", _ => "refused" }, admitted: ok, problems, required: required as u32, passed: passed as u32, checked_at, checked_by, note: None, diagnostic: None })))
 }
 
 /// Deployments (by entity id) admitted to `propose` for their current
@@ -1531,31 +1468,31 @@ pub async fn verify_coding(State(state): State<AppState>, headers: HeaderMap, Pa
     }
     let provider = provider_body(&state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
-    let (api_key, note) = provider_key(&state, entity.org_id, &provider).await?;
+    let route = probe_route(&state, &entity, &provider, "coding_verification").await?;
+    let note = route.note.clone();
     let required = request.and_then(|Json(r)| r.attempts).unwrap_or(DEFAULT_ADMISSION_ATTEMPTS).clamp(1, MAX_ADMISSION_ATTEMPTS);
     let max_output_tokens = deployment_response_limit(&entity.body);
-    let budget = CatalogDiagnosticBudget { repository: state.agent_runs.clone(), deployment_id: entity.id, operation_id: Uuid::new_v4(), token_limit: entity.body.get("token_limit").and_then(Value::as_i64), window_seconds: entity.body.get("token_window_seconds").and_then(Value::as_i64) };
     let result = crate::model_verify::probe_coding_repeated_with_budget(
-        provider["base_url"].as_str().unwrap_or_default(),
-        api_key.as_deref(),
+        &route.base_url,
+        route.api_key.as_deref(),
         entity.body["model_id"].as_str().unwrap_or_default(),
         entity.body["compatibility_profile"].as_str().unwrap_or_default(),
         required,
         max_output_tokens,
         PROBE_TIMEOUT,
-        Some(&budget),
+        route.budget(),
     )
     .await;
-    let status = if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
+    let status = if !result.ok && crate::model_verify::not_sent_problem(&result.problems).is_some() { "not_sent" } else if result.temporarily_unavailable { "temporarily_unavailable" } else if result.ok { "admitted" } else { "refused" };
     let diagnostic = result.diagnostic;
     let problems = Value::Array(result.problems);
     let (checked_at, admitted, required, passed): (chrono::DateTime<chrono::Utc>, bool, i32, i32) = sqlx::query_as(
         "INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, problems, checked_by, required, passed, status) VALUES ($1, $2, 'coding', $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (entity_id, config_hash, role) DO UPDATE SET \
-           ok = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.ok ELSE EXCLUDED.ok END, \
+           ok = CASE WHEN EXCLUDED.status IN ('temporarily_unavailable', 'not_sent') THEN catalog_role_admission.ok ELSE EXCLUDED.ok END, \
            problems = EXCLUDED.problems, checked_by = EXCLUDED.checked_by, \
-           required = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.required ELSE EXCLUDED.required END, \
-           passed = CASE WHEN EXCLUDED.status = 'temporarily_unavailable' THEN catalog_role_admission.passed ELSE EXCLUDED.passed END, \
+           required = CASE WHEN EXCLUDED.status IN ('temporarily_unavailable', 'not_sent') THEN catalog_role_admission.required ELSE EXCLUDED.required END, \
+           passed = CASE WHEN EXCLUDED.status IN ('temporarily_unavailable', 'not_sent') THEN catalog_role_admission.passed ELSE EXCLUDED.passed END, \
            status = EXCLUDED.status, checked_at = now() \
          RETURNING checked_at, ok, required, passed",
     )
@@ -1570,8 +1507,8 @@ pub async fn verify_coding(State(state): State<AppState>, headers: HeaderMap, Pa
     .fetch_one(&state.db_pool)
     .await
     .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    record(&state, entity.org_id, Some(&entity), match status { "admitted" => "admitted_coding", "temporarily_unavailable" => "admission_probe_unavailable_coding", _ => "admission_refused_coding" }, &claims.subject).await;
-    Ok(Json(AdmissionResponse { role: "coding", status, admitted, problems, required: required as u32, passed: passed as u32, checked_at, checked_by: claims.subject, note, diagnostic }))
+    record(&state, entity.org_id, Some(&entity), match status { "admitted" => "admitted_coding", "temporarily_unavailable" => "admission_probe_unavailable_coding", "not_sent" => "admission_not_sent_coding", _ => "admission_refused_coding" }, &claims.subject).await;
+    Ok(Json(AdmissionResponse { role: "coding", status, request_sent: status != "not_sent", admitted, problems, required: required as u32, passed: passed as u32, checked_at, checked_by: claims.subject, note, diagnostic }))
 }
 
 /// The standing admission of a deployment's current configuration to `coding`, if any.
@@ -1593,7 +1530,7 @@ pub async fn coding_admission(State(state): State<AppState>, headers: HeaderMap,
             .fetch_optional(&state.db_pool)
             .await
             .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    Ok(Json(row.map(|(ok, problems, checked_at, checked_by, required, passed, status)| AdmissionResponse { role: "coding", status: match status.as_str() { "temporarily_unavailable" => "temporarily_unavailable", "admitted" => "admitted", _ => "refused" }, admitted: ok, problems, required: required as u32, passed: passed as u32, checked_at, checked_by, note: None, diagnostic: None })))
+    Ok(Json(row.map(|(ok, problems, checked_at, checked_by, required, passed, status)| AdmissionResponse { role: "coding", request_sent: status != "not_sent", status: match status.as_str() { "temporarily_unavailable" => "temporarily_unavailable", "not_sent" => "not_sent", "admitted" => "admitted", _ => "refused" }, admitted: ok, problems, required: required as u32, passed: passed as u32, checked_at, checked_by, note: None, diagnostic: None })))
 }
 
 /// Deployments (by entity id) admitted to `coding` for their current
@@ -1645,7 +1582,7 @@ pub async fn verification(State(state): State<AppState>, headers: HeaderMap, Pat
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    Ok(Json(row.map(|(ok, checks, checked_at, checked_by, accepted_by, accepted_reason, usage_confirmed, input_tokens, output_tokens)| VerificationResponse { ok, checks, checked_at, checked_by, accepted_by, accepted_reason, usage_confirmed, input_tokens, output_tokens, usage_warning: (!usage_confirmed).then(|| "Проверка не подтвердила полный usage модели.".to_owned()), note: None })))
+    Ok(Json(row.map(|(ok, checks, checked_at, checked_by, accepted_by, accepted_reason, usage_confirmed, input_tokens, output_tokens)| VerificationResponse { ok, request_sent: true, not_sent: None, checks, checked_at, checked_by, accepted_by, accepted_reason, usage_confirmed, input_tokens, output_tokens, usage_warning: (!usage_confirmed).then(|| "Проверка не подтвердила полный usage модели.".to_owned()), note: None })))
 }
 
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
@@ -1727,232 +1664,11 @@ async fn check_assignment(state: &AppState, org_id: Uuid, kind: CatalogKind, bod
     Ok(())
 }
 
-// ---- the key of a deployment, for one run (REQ-MPA-003, REQ-APA-006) --------
-
-#[derive(Debug, Deserialize)]
-pub struct ModelCredentialRequest {
-    pub deployment_id: String,
-    pub deployment_version: i32,
-    /// REQ-ACI-016: `advisor` asks for the key of the run's profile's advisor deployment instead of the
-    /// run's own deployment. Absent: the run's own key.
-    #[serde(default)]
-    pub role: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct ModelCredentialResponse {
-    pub name: String,
-    pub version: i32,
-    pub value: String,
-}
-
-/// The one place the plaintext of a provider key leaves the SecretStore: to the
-/// controller, for one live run, so it can hand it to that run's Job as a
-/// Secret that lives only as long as the run. Refused unless the caller
-/// administers the deployment's organization, the repository belongs to that
-/// organization, the run belongs to the repository and has not ended, and the
-/// deployment's key is one the platform holds. Every resolution is audited with
-/// the run, never with the value.
-// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
-#[allow(clippy::result_large_err)]
-// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
-#[allow(clippy::indexing_slicing)]
-pub async fn model_credential(State(state): State<AppState>, headers: HeaderMap, Path((repo_id, run_id)): Path<(Uuid, Uuid)>, Json(request): Json<ModelCredentialRequest>) -> Result<Response, Response> {
-    let claims = authn::authenticate(&state, &headers).await?;
-    match request.role.as_deref() {
-        None => {}
-        Some("advisor") => return advisor_credential(state, claims, repo_id, run_id, request).await,
-        Some(_) => return Err(error_response(Error::InvalidInput("role must be advisor when given".into()))),
-    }
-    let run: Option<ModelCredentialRunRow> = sqlx::query_as(
-        "SELECT repo_id, status, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, profile_id, profile_version FROM agent_run WHERE id = $1"
-    ).bind(run_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
-    match run {
-        Some((run_repo, status, Some(deployment_slug), deployment_entity_id, Some(deployment_version), Some(store), Some(name), secret_version, Some(profile_id), Some(profile_version)))
-            if run_repo == repo_id && matches!(status.as_str(), "created" | "running") => {
-                if deployment_version != request.deployment_version || store != "platform" {
-                    return Err(error_response(Error::Forbidden("the requested credential is not bound to this run".into())));
-                }
-                let repo_org: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1").bind(repo_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
-                let Some((Some(org_id),)) = repo_org else {
-                    return Err(error_response(Error::Forbidden("the run repository has no model deployment organization".into())));
-                };
-                let deployments = state.model_catalog.list(Some(org_id), Some(CatalogKind::Deployment)).await.map_err(error_response)?;
-                let current_deployment = deployments.into_iter().find(|d| {
-                    deployment_entity_id.map_or(d.slug == deployment_slug, |id| d.id == id)
-                }).ok_or_else(|| error_response(Error::Conflict("the run's deployment is no longer available".into())))?;
-                let requested_entity_id = Uuid::parse_str(&request.deployment_id).ok();
-                if requested_entity_id.map_or(request.deployment_id != current_deployment.slug, |id| id != current_deployment.id) {
-                    return Err(error_response(Error::Forbidden("the requested credential is not bound to this run".into())));
-                }
-                let deployment = state.model_catalog.get_version(current_deployment.id, deployment_version).await.map_err(error_response)?;
-                let claims = require_admin(&state, claims, deployment.org_id, Some(&deployment)).await?;
-                let repo_org: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1").bind(repo_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
-                if repo_org.and_then(|r| r.0) != Some(deployment.org_id) {
-                    return Err(error_response(Error::Forbidden("the repository does not belong to the deployment's organization".into())));
-                }
-                if deployment.body["enabled"] != true {
-                    return Err(error_response(Error::Conflict("the run's deployment is disabled".into())));
-                }
-                // model-deployment-token-budget task 2.4, decision 1 (design.md): while the deployment's
-                // quota is on, the key goes only to a run that already holds a live admitted reservation
-                // on this deployment -- a worker built before admission (2.1/2.2) never calls the admit
-                // route, so it never has one, and this is what stops it from reaching the provider.
-                if deployment.body.get("token_limit").and_then(Value::as_i64).is_some() {
-                    let admitted: Option<(Uuid,)> = sqlx::query_as(
-                        "SELECT id FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND agent_run_id = $2 AND request_state = 'reserved' LIMIT 1",
-                    ).bind(deployment.id).bind(run_id).fetch_optional(&state.db_pool).await
-                        .map_err(|e| error_response(Error::Other(e.to_string())))?;
-                    if admitted.is_none() {
-                        return Err(error_response(Error::Forbidden("the run has no live admitted model request on this deployment's token budget".into())));
-                    }
-                }
-                let profiles = state.model_catalog.list(Some(deployment.org_id), Some(CatalogKind::Profile)).await.map_err(error_response)?;
-                let profile = profiles.iter().find(|p| p.slug == profile_id && p.version == profile_version)
-                    .filter(|p| p.body["ready"] == true)
-                    .ok_or_else(|| error_response(Error::Conflict("the run's profile was revoked or changed".into())))?;
-                // A runtime names its profile by slug and follows its current version, as the agent
-                // catalog serves it (`agent_catalog::build_catalog`); the version stored when the
-                // runtime was written is not a revocation of later profile versions (live stand
-                // 2026-09-30: every run of an edited profile was refused its key). The profile check
-                // above already pins the run to a current, ready version.
-                let runtimes = state.model_catalog.list(Some(deployment.org_id), Some(CatalogKind::Runtime)).await.map_err(error_response)?;
-                if !runtimes.iter().any(|runtime| {
-                    runtime.body["enabled"] == true
-                        && runtime.body["profile_id"] == profile.slug
-                        && runtime.body["deployment"] == deployment.slug
-                }) {
-                    return Err(error_response(Error::Conflict("the run's profile/deployment runtime was revoked".into())));
-                }
-                let provider_slug = deployment.body["provider"].as_str().unwrap_or_default();
-                let providers = state.model_catalog.list(Some(deployment.org_id), Some(CatalogKind::Provider)).await.map_err(error_response)?;
-                let provider = providers.iter().find(|provider| provider.slug == provider_slug)
-                    .filter(|provider| provider.body["enabled"] == true)
-                    .ok_or_else(|| error_response(Error::Conflict("the run's model provider was revoked or disabled".into())))?;
-                let provider = &provider.body;
-                let secret_ref = &provider["secret_ref"];
-                if secret_ref["store"].as_str() != Some("platform")
-                    || secret_ref["name"].as_str() != Some(name.as_str())
-                    || secret_ref["version"].as_i64() != secret_version.map(i64::from) {
-                    return Err(error_response(Error::Conflict("the run's model credential reference was revoked or rotated".into())));
-                }
-                let version = secret_version.ok_or_else(|| error_response(Error::Conflict("the run has no pinned SecretStore version".into())))?;
-                let row: Option<(Uuid,)> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2 AND version = $3")
-                    .bind(deployment.org_id).bind(&name).bind(version).fetch_optional(&state.db_pool).await
-                    .map_err(|e| error_response(Error::Other(e.to_string())))?;
-                let Some((secret_id,)) = row else { return Err(error_response(Error::Conflict("the run's model credential was revoked or rotated".into()))); };
-                let value = state.secret_store.resolve(SecretId::new(secret_id)).await.map_err(error_response)?;
-                let value = String::from_utf8(value.as_bytes().to_vec()).map_err(|_| error_response(Error::Other("the stored key is not text".into())))?;
-                let event = events::ModelCatalogChanged {
-                    org_id: deployment.org_id.to_string(), entity_id: Some(deployment.id.to_string()),
-                    kind: Some("secret".to_owned()), slug: Some(name.clone()), version: Some(version),
-                    action: "secret_resolved".to_owned(), actor: claims.subject.clone(),
-                    occurred_at: chrono::Utc::now().to_rfc3339(), run_id: Some(run_id.to_string()),
-                };
-                let payload = serde_json::to_value(&event).expect("ModelCatalogChanged always serializes");
-                outbox::record_event(&state.db_pool, deployment.org_id, events::MODEL_CATALOG_CHANGED_TOPIC, &format!("resolve:{run_id}:{}", Uuid::new_v4()), &payload)
-                    .await.map_err(|e| error_response(Error::Other(format!("could not record the resolution: {e}"))))?;
-                let mut response = Json(ModelCredentialResponse { name, version, value }).into_response();
-                response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
-                Ok(response)
-            }
-        Some((run_repo, ..)) if run_repo != repo_id => Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
-        Some((_, status, ..)) if !matches!(status.as_str(), "created" | "running") => Err(error_response(Error::Conflict("the run is not live: a credential is issued only to a run that has not ended".into()))),
-        Some(_) => Err(error_response(Error::Forbidden("the run has no complete managed model credential binding".into()))),
-        None => Err(error_response(Error::NotFound(format!("agent run {run_id}")))),
-    }
-}
-
-/// REQ-ACI-016: issue the advisor deployment credential pinned to this live run. The profile and
-/// advisor deployment versions come from the run's immutable bindings; catalog updates cannot redirect
-/// the credential to a newer advisor. The key goes into the Job's Secret beside, never in place of, the
-/// run's own key and grant. A deployment outside the profile's pinned advisor binding is refused.
-// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
-#[allow(clippy::result_large_err)]
-// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
-#[allow(clippy::indexing_slicing)]
-async fn advisor_credential(state: AppState, claims: auth::Claims, repo_id: Uuid, run_id: Uuid, request: ModelCredentialRequest) -> Result<Response, Response> {
-    let other = |e: Error| error_response(e);
-    let run = state.agent_runs.get(run_id).await.map_err(other)?;
-    if run.repo_id.as_uuid() != repo_id {
-        return Err(error_response(Error::NotFound(format!("agent run {run_id}"))));
-    }
-    if !matches!(run.status, metadata::AgentRunStatus::Created | metadata::AgentRunStatus::Running) {
-        return Err(error_response(Error::Conflict("the run is not live: a credential is issued only to a run that has not ended".into())));
-    }
-    let profile_slug = run.profile_id.clone().ok_or_else(|| error_response(Error::Forbidden("the run has no profile, so no advisor".into())))?;
-    let profile_version = run.profile_version.ok_or_else(|| error_response(Error::Forbidden("the run has no pinned profile version".into())))?;
-    let org: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1").bind(repo_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
-    let Some((Some(org_id),)) = org else {
-        return Err(error_response(Error::Forbidden("the run repository has no model deployment organization".into())));
-    };
-    let profiles = state.model_catalog.list_with_deleted(Some(org_id), Some(CatalogKind::Profile)).await.map_err(other)?;
-    let profile_entity = profiles.into_iter().find(|p| p.slug == profile_slug)
-        .ok_or_else(|| error_response(Error::Conflict("the run's profile is no longer available".into())))?;
-    let profile = state.model_catalog.get_version(profile_entity.id, profile_version).await.map_err(other)?;
-    if profile.body["ready"] != true {
-        return Err(error_response(Error::Conflict("the run's pinned profile is not ready".into())));
-    }
-    let advisor_slug = profile.body["advisor_deployment"].as_str().filter(|slug| !slug.is_empty())
-        .ok_or_else(|| error_response(Error::Forbidden("the run's profile names no advisor deployment".into())))?;
-    if profile.body["advisor_consultations_per_attempt"].as_u64() == Some(0) {
-        return Err(error_response(Error::Forbidden("the run's profile allows no advisor consultation".into())));
-    }
-    let advisor_pin: Option<(Option<Uuid>, Option<i32>)> = sqlx::query_as(
-        "SELECT advisor_deployment_catalog_entity_id, advisor_deployment_version FROM agent_run WHERE id = $1",
-    ).bind(run_id).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
-    let Some((Some(advisor_entity_id), Some(advisor_version))) = advisor_pin else {
-        return Err(error_response(Error::Forbidden("the run has no pinned advisor deployment".into())));
-    };
-    let current = state.model_catalog.get_version(advisor_entity_id, advisor_version).await.map_err(other)?;
-    if current.org_id != org_id || current.slug != advisor_slug {
-        return Err(error_response(Error::Conflict("the run's advisor pin does not match its profile version".into())));
-    }
-    let requested_entity_id = Uuid::parse_str(&request.deployment_id).ok();
-    if requested_entity_id.map_or(request.deployment_id != current.slug, |id| id != current.id) || advisor_version != request.deployment_version {
-        return Err(error_response(Error::Forbidden("the requested credential is not the run's advisor".into())));
-    }
-    let claims = require_admin(&state, claims, current.org_id, Some(&current)).await?;
-    if current.body["enabled"] != true {
-        return Err(error_response(Error::Conflict("the advisor deployment is disabled".into())));
-    }
-    // model-deployment-token-budget task 2.4, decision 1: the advisor's own deployment is
-    // quotable on its own budget (2.2); the same admission-bound key rule applies to it.
-    if current.body.get("token_limit").and_then(Value::as_i64).is_some() {
-        let admitted: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND agent_run_id = $2 AND request_state = 'reserved' LIMIT 1",
-        ).bind(current.id).bind(run_id).fetch_optional(&state.db_pool).await
-            .map_err(|e| other(Error::Other(e.to_string())))?;
-        if admitted.is_none() {
-            return Err(error_response(Error::Forbidden("the run has no live admitted model request on the advisor deployment's token budget".into())));
-        }
-    }
-    let provider_slug = current.body["provider"].as_str().unwrap_or_default();
-    let providers = state.model_catalog.list(Some(org_id), Some(CatalogKind::Provider)).await.map_err(other)?;
-    let provider = providers.iter().find(|p| p.slug == provider_slug).filter(|p| p.body["enabled"] == true)
-        .ok_or_else(|| error_response(Error::Conflict("the advisor's model provider was revoked or disabled".into())))?;
-    let secret_ref = &provider.body["secret_ref"];
-    let (Some("platform"), Some(name), Some(version)) = (secret_ref["store"].as_str(), secret_ref["name"].as_str(), secret_ref["version"].as_i64().and_then(|v| i32::try_from(v).ok())) else {
-        return Err(error_response(Error::Conflict("the advisor's provider key is not in the platform SecretStore".into())));
-    };
-    let row: Option<(Uuid,)> = sqlx::query_as("SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2 AND version = $3")
-        .bind(org_id).bind(name).bind(version).fetch_optional(&state.db_pool).await.map_err(|e| error_response(Error::Other(e.to_string())))?;
-    let Some((secret_id,)) = row else { return Err(error_response(Error::Conflict("the advisor's model credential was revoked or rotated".into()))); };
-    let value = state.secret_store.resolve(SecretId::new(secret_id)).await.map_err(error_response)?;
-    let value = String::from_utf8(value.as_bytes().to_vec()).map_err(|_| error_response(Error::Other("the stored key is not text".into())))?;
-    let event = events::ModelCatalogChanged {
-        org_id: org_id.to_string(), entity_id: Some(current.id.to_string()),
-        kind: Some("secret".to_owned()), slug: Some(name.to_owned()), version: Some(version),
-        action: "advisor_secret_resolved".to_owned(), actor: claims.subject.clone(),
-        occurred_at: chrono::Utc::now().to_rfc3339(), run_id: Some(run_id.to_string()),
-    };
-    let payload = serde_json::to_value(&event).expect("ModelCatalogChanged always serializes");
-    outbox::record_event(&state.db_pool, org_id, events::MODEL_CATALOG_CHANGED_TOPIC, &format!("resolve:{run_id}:{}", Uuid::new_v4()), &payload)
-        .await.map_err(|e| error_response(Error::Other(format!("could not record the resolution: {e}"))))?;
-    let mut response = Json(ModelCredentialResponse { name: name.to_owned(), version, value }).into_response();
-    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
-    Ok(response)
-}
+// ---- no key of a deployment leaves the platform for a run (REQ-MGW-001) --------
+//
+// There used to be a route here that handed the plaintext of a deployment's key to the controller for one live run. The gateway holds the
+// key now (it resolves it from the SecretStore on every call), the run holds only its grant, and nothing in the platform returns the value
+// of a provider key to a client.
 
 #[cfg(test)]
 // Test fixtures deliberately assert by panicking and index their known response shape.
@@ -2013,71 +1729,5 @@ mod skill_tool_tests {
 
         assert!(process_stage_problem(&json!({"model_id": "m"}), &registered()).is_none(), "not a process body at all");
         assert!(process_stage_problem(&json!({"stages": [{"name": "plan", "kind": "model", "skills": ["plan-v1"]}]}), &registered()).is_none(), "a model stage without tools is fine");
-    }
-}
-
-#[cfg(test)]
-// Test fixtures deliberately assert by panicking.
-#[allow(clippy::unwrap_used, clippy::panic)]
-mod deployment_budget_retry_tests {
-    use super::*;
-    use chrono::{DateTime, TimeZone};
-    use common::RepoId;
-
-    fn known_event(recorded_at: DateTime<chrono::Utc>, input: i64, output: i64) -> metadata::DeploymentTokenUsageEvent {
-        metadata::DeploymentTokenUsageEvent {
-            id: Uuid::new_v4(),
-            deployment_catalog_entity_id: Uuid::new_v4(),
-            repo_id: RepoId::new(Uuid::new_v4()),
-            agent_run_id: Uuid::new_v4(),
-            request_key: Uuid::new_v4().to_string(),
-            origin: "explore".into(),
-            input_tokens: Some(input),
-            output_tokens: Some(output),
-            is_unknown: false,
-            request_state: "known".into(),
-            request_outcome: "success".into(),
-            reserved_tokens: 0,
-            estimated_input_tokens: input,
-            server_recorded_at: recorded_at,
-        }
-    }
-
-    // Window 3600 s, limit 1000. One known response of 500 tokens recorded 600 s ago.
-    fn one_response_snapshot(now: DateTime<chrono::Utc>) -> metadata::DeploymentTokenBudgetSnapshot {
-        metadata::DeploymentTokenBudgetSnapshot {
-            now,
-            history_started_at: None,
-            events: vec![known_event(now - chrono::Duration::seconds(600), 300, 200)],
-            diagnostic_events: vec![],
-        }
-    }
-
-    #[test]
-    fn a_refused_request_waits_until_its_own_reservation_fits() {
-        let now = chrono::Utc.with_ymd_and_hms(2026, 10, 7, 12, 0, 0).unwrap();
-        let snapshot = one_response_snapshot(now);
-        let usage = deployment_budget_usage(&snapshot, 500);
-        // 500 used, room for 500; the refused request needs 800 (300 input + 500 output cap).
-        let retry_at = deployment_budget_retry_at(&snapshot, &usage, 1000, 3600, 800);
-        // Retry only once the 600 s-old response leaves the window: now - 600 s + 3600 s.
-        assert_eq!(retry_at, Some(now + chrono::Duration::seconds(3000)));
-    }
-
-    #[test]
-    fn a_request_larger_than_the_limit_never_waits() {
-        let now = chrono::Utc.with_ymd_and_hms(2026, 10, 7, 12, 0, 0).unwrap();
-        let snapshot = one_response_snapshot(now);
-        let usage = deployment_budget_usage(&snapshot, 500);
-        // 1200 needed > 1000 limit: no window expiry can ever admit it.
-        assert_eq!(deployment_budget_retry_at(&snapshot, &usage, 1000, 3600, 1200), None);
-    }
-
-    #[test]
-    fn a_request_that_fits_now_is_retried_now() {
-        let now = chrono::Utc.with_ymd_and_hms(2026, 10, 7, 12, 0, 0).unwrap();
-        let snapshot = one_response_snapshot(now);
-        let usage = deployment_budget_usage(&snapshot, 500);
-        assert_eq!(deployment_budget_retry_at(&snapshot, &usage, 1000, 3600, 500), Some(now));
     }
 }

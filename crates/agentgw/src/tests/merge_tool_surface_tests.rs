@@ -181,8 +181,14 @@
     #[test]
     fn every_platform_tool_the_coding_worker_calls_itself_is_in_its_own_tools_list() {
         let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/agent-controller/src/worker.rs"));
-        // Everything before the test module: `#[cfg(test)]` also marks single statements of production code.
-        let production = source.split("\n#[cfg(test)]\nmod ").next().unwrap();
+        let test_regions = common::test_regions::rust_test_regions(source);
+        let production = source
+            .lines()
+            .enumerate()
+            .filter(|(index, _)| !common::test_regions::in_regions(&test_regions, index + 1))
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>()
+            .join("\n");
         let mut called = std::collections::BTreeSet::new();
         for part in production.split(".call(").skip(1) {
             let part = part.trim_start();

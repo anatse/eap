@@ -550,7 +550,8 @@ use super::*;
         assert!(state.spec.queue_product_process_human_review_hooks(pinned_execution_id, review_id, review_mr_id).await.unwrap(),
             "redelivery must preserve the original human phase and pinned hook");
 
-        let human_phases: Vec<(String, i32, String, Option<Uuid>, Option<Uuid>, Option<String>, Option<i32>, serde_json::Value)> =
+        type HumanPhaseRow = (String, i32, String, Option<Uuid>, Option<Uuid>, Option<String>, Option<i32>, serde_json::Value);
+        let human_phases: Vec<HumanPhaseRow> =
             sqlx::query_as("SELECT phase, phase_order, status, agent_task_id, agent_run_id, resolved_profile_id, resolved_profile_version, resolved_skillsets
                               FROM product_process_phase_invocation WHERE execution_id = $1 AND stage_id = 'review'
                               ORDER BY phase_order, attempt_number")
@@ -668,7 +669,7 @@ use super::*;
                     (SELECT count(*) FROM conversation_session WHERE repo_id = $1 AND client_key = $2)",
         ).bind(repo_id.as_uuid()).bind(format!("{change_id}:ai-product-lifecycle:git-discovery-unresolved"))
             .fetch_one(&state.db_pool).await.unwrap();
-        assert_eq!((after_execution, after_task, after_outbox), (before_execution + 1, before_task + 2, before_outbox + 13),
+        assert_eq!((after_execution, after_task, after_outbox), (before_execution + 1, before_task + 2, before_outbox + 15),
             "two new-key starts and the review after hook persist their task and lifecycle events");
         assert_eq!(working_sessions, 1, "REST and MCP retries must reuse the one transactionally prepared Explore session");
 
@@ -981,6 +982,8 @@ use super::*;
             "the production migration path must include review/rework history");
         assert!(migrations.iter().any(|name| name == "0205-product-process-human-hook-outbox.sql"),
             "the production migration path must include durable human hook dispatch");
+        assert!(migrations.iter().any(|name| name == "0214-product-process-human-hook-operations-trace.sql"),
+            "the production migration path must include operations-trace-compatible human hook dispatch");
     }
 
     #[tokio::test]

@@ -62,6 +62,7 @@ pub struct AgentRunOutput {
     pub profile_id: Option<String>,
     pub profile_version: Option<i32>,
     pub deployment_catalog_entity_id: Option<Uuid>,
+    pub gateway_mode: String,
     pub status: String,
     pub context_pack_id: Option<Uuid>,
     /// Hash of the immutable Context Pack manifest attached to this run.
@@ -91,6 +92,27 @@ pub struct AgentRunOutput {
     pub grant_token: Option<String>,
     /// Ordered, server-observed facts attached to this run.
     pub timeline: Vec<AgentRunTimelineEntry>,
+    /// Shared, sanitized diagnostic view. Populated on the single-run read, not list summaries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<crate::task_history::DiagnosticProjection>,
+    /// Per-request usage receipts are included only by `get_agent_run`, never by list responses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_receipts: Option<Vec<AgentRunUsageReceiptOutput>>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AgentRunUsageReceiptOutput {
+    pub id: Uuid,
+    pub deployment_catalog_entity_id: Uuid,
+    pub request_key: String,
+    pub origin: String,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub request_state: String,
+    pub request_outcome: String,
+    pub is_unknown: bool,
+    pub provider_usage: Option<serde_json::Value>,
+    pub server_recorded_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -271,6 +293,8 @@ pub struct RecordAgentRunUsageParams {
     #[serde(default)] pub deployment_catalog_entity_id: Option<Uuid>,
     #[serde(default)] pub input_tokens: Option<i64>,
     #[serde(default)] pub output_tokens: Option<i64>,
+    /// Provider counters with their normalized interpretation and price evidence (or explicit unknowns).
+    #[serde(default)] pub provider_usage: Option<serde_json::Value>,
     pub request_outcome: String,
 }
 
@@ -284,6 +308,7 @@ pub struct RecordAgentRunUsageOutput {
     pub origin: String,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    pub provider_usage: Option<serde_json::Value>,
     pub is_unknown: bool,
     pub request_outcome: String,
     pub server_recorded_at: chrono::DateTime<chrono::Utc>,
@@ -411,4 +436,25 @@ pub struct GetCheckpointParams {
 pub struct ListCheckpointsParams {
     pub repo_id: Uuid,
     pub run_id: Uuid,
+}
+
+/// A JSON object whose members the tool does not fix. `serde_json::Value` has no root `type`, and
+/// MCP clients require `outputSchema.type` to be `"object"`, so this states it.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub struct ObjectOutput(pub serde_json::Value);
+
+impl schemars::JsonSchema for ObjectOutput {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ObjectOutput".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({ "type": "object" })
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListCheckpointsOutput {
+    pub checkpoints: Vec<serde_json::Value>,
 }

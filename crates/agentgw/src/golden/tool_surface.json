@@ -74,7 +74,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -436,7 +436,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -890,7 +890,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -1115,7 +1115,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -1315,7 +1315,8 @@
     },
     "name": "command_product_process_execution",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -1533,7 +1534,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -1900,6 +1901,136 @@
             "created_at"
           ],
           "type": "object"
+        },
+        "AgentRunUsageReceiptOutput": {
+          "properties": {
+            "deployment_catalog_entity_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "input_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "is_unknown": {
+              "type": "boolean"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "output_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_usage": true,
+            "request_key": {
+              "type": "string"
+            },
+            "request_outcome": {
+              "type": "string"
+            },
+            "request_state": {
+              "type": "string"
+            },
+            "server_recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "deployment_catalog_entity_id",
+            "request_key",
+            "origin",
+            "request_state",
+            "request_outcome",
+            "is_unknown",
+            "server_recorded_at"
+          ],
+          "type": "object"
+        },
+        "DiagnosticProjection": {
+          "properties": {
+            "events": {
+              "items": {
+                "$ref": "#/$defs/ManagedStartDiagnostic"
+              },
+              "type": "array"
+            },
+            "status": {
+              "description": "`present`, `none`, `not_loaded`, `unavailable`, or `manual`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "events"
+          ],
+          "type": "object"
+        },
+        "ManagedStartDiagnostic": {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "last_progress_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "next_action": {
+              "type": "string"
+            },
+            "recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "retry_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "seq": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "stage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "seq",
+            "recorded_at",
+            "code",
+            "stage",
+            "retryable",
+            "next_action"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1936,12 +2067,26 @@
             "null"
           ]
         },
+        "diagnostics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiagnosticProjection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Shared, sanitized diagnostic view. Populated on the single-run read, not list summaries."
+        },
         "finished_at": {
           "format": "date-time",
           "type": [
             "string",
             "null"
           ]
+        },
+        "gateway_mode": {
+          "type": "string"
         },
         "grant_id": {
           "format": "uuid",
@@ -2109,6 +2254,16 @@
           "format": "date-time",
           "type": "string"
         },
+        "usage_receipts": {
+          "description": "Per-request usage receipts are included only by `get_agent_run`, never by list responses.",
+          "items": {
+            "$ref": "#/$defs/AgentRunUsageReceiptOutput"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "usage_source": {
           "type": [
             "string",
@@ -2122,6 +2277,7 @@
         "subject",
         "token_kind",
         "harness",
+        "gateway_mode",
         "status",
         "journal_enabled",
         "journal_incomplete",
@@ -2228,7 +2384,8 @@
     },
     "name": "create_checkpoint",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -2632,7 +2789,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -3606,6 +3763,136 @@
             "created_at"
           ],
           "type": "object"
+        },
+        "AgentRunUsageReceiptOutput": {
+          "properties": {
+            "deployment_catalog_entity_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "input_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "is_unknown": {
+              "type": "boolean"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "output_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_usage": true,
+            "request_key": {
+              "type": "string"
+            },
+            "request_outcome": {
+              "type": "string"
+            },
+            "request_state": {
+              "type": "string"
+            },
+            "server_recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "deployment_catalog_entity_id",
+            "request_key",
+            "origin",
+            "request_state",
+            "request_outcome",
+            "is_unknown",
+            "server_recorded_at"
+          ],
+          "type": "object"
+        },
+        "DiagnosticProjection": {
+          "properties": {
+            "events": {
+              "items": {
+                "$ref": "#/$defs/ManagedStartDiagnostic"
+              },
+              "type": "array"
+            },
+            "status": {
+              "description": "`present`, `none`, `not_loaded`, `unavailable`, or `manual`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "events"
+          ],
+          "type": "object"
+        },
+        "ManagedStartDiagnostic": {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "last_progress_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "next_action": {
+              "type": "string"
+            },
+            "recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "retry_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "seq": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "stage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "seq",
+            "recorded_at",
+            "code",
+            "stage",
+            "retryable",
+            "next_action"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3642,12 +3929,26 @@
             "null"
           ]
         },
+        "diagnostics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiagnosticProjection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Shared, sanitized diagnostic view. Populated on the single-run read, not list summaries."
+        },
         "finished_at": {
           "format": "date-time",
           "type": [
             "string",
             "null"
           ]
+        },
+        "gateway_mode": {
+          "type": "string"
         },
         "grant_id": {
           "format": "uuid",
@@ -3815,6 +4116,16 @@
           "format": "date-time",
           "type": "string"
         },
+        "usage_receipts": {
+          "description": "Per-request usage receipts are included only by `get_agent_run`, never by list responses.",
+          "items": {
+            "$ref": "#/$defs/AgentRunUsageReceiptOutput"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "usage_source": {
           "type": [
             "string",
@@ -3828,6 +4139,7 @@
         "subject",
         "token_kind",
         "harness",
+        "gateway_mode",
         "status",
         "journal_enabled",
         "journal_incomplete",
@@ -4037,7 +4349,8 @@
     },
     "name": "get_best_checkpoint",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -4300,8 +4613,22 @@
               "format": "date-time",
               "type": "string"
             },
+            "merge_parent_sha": {
+              "description": "The second parent of a merge made by `propose_file_change` with `merge_parent`; absent for any other write.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "merge_request_id": {
               "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "previous_commit_sha": {
+              "description": "The tip an append to an existing branch was built on (`propose-onto-existing-branch`); absent for a write that creates its branch.",
               "type": [
                 "string",
                 "null"
@@ -4415,7 +4742,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -4517,7 +4844,8 @@
     },
     "name": "get_checkpoint",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -4981,16 +5309,45 @@
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "cursor": {
+          "default": null,
+          "description": "Decimal next-line cursor returned by the previous page.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "end_line": {
+          "default": null,
+          "description": "1-based inclusive range end.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "path": {
           "type": "string"
         },
         "ref": {
           "default": "",
+          "description": "A branch/tag or immutable commit SHA. Empty means the default branch.",
           "type": "string"
         },
         "repo_id": {
           "format": "uuid",
           "type": "string"
+        },
+        "start_line": {
+          "default": null,
+          "description": "1-based inclusive range. Omit both for the first page.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -5004,14 +5361,25 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "content": {
-          "description": "Present only for valid-UTF-8, non-binary content — same\n\"nothing useful to render otherwise\" reasoning `apps/server::browse::BlobResponse`\nalready uses; an agent gets the same real signal a human browsing\nthe same file over REST would.",
+          "description": "Present only for valid-UTF-8, non-binary content.",
           "type": [
             "string",
             "null"
           ]
         },
+        "end_line": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "is_binary": {
           "type": "boolean"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "path": {
           "type": "string"
@@ -5020,12 +5388,33 @@
           "format": "uint",
           "minimum": 0,
           "type": "integer"
+        },
+        "source_sha": {
+          "type": "string"
+        },
+        "start_line": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_lines": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
         }
       },
       "required": [
         "path",
+        "source_sha",
         "size",
-        "is_binary"
+        "is_binary",
+        "start_line",
+        "end_line",
+        "total_lines",
+        "truncated"
       ],
       "type": "object"
     }
@@ -5924,6 +6313,36 @@
             "text"
           ],
           "type": "object"
+        },
+        "ProposalReviewRemark": {
+          "description": "An open issue of the review a follow-up run revises the proposal for.",
+          "properties": {
+            "body": {
+              "type": "string"
+            },
+            "comment_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "file_path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "line": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "comment_id",
+            "body"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -5943,6 +6362,19 @@
             "$ref": "#/$defs/ProposalContextMessage"
           },
           "type": "array"
+        },
+        "open_review_remarks": {
+          "description": "A review follow-up only: the merge request's open issues, each to be answered through\n`submit_proposal.review_replies`, and the slug to keep for the revision.",
+          "items": {
+            "$ref": "#/$defs/ProposalReviewRemark"
+          },
+          "type": "array"
+        },
+        "proposal_slug": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "published_proposal": {
           "description": "An already-published proposal for this approved conversation, if one exists."
@@ -5969,7 +6401,8 @@
         "session_id",
         "task_id",
         "instruction",
-        "messages"
+        "messages",
+        "open_review_remarks"
       ],
       "type": "object"
     }
@@ -6314,6 +6747,20 @@
                 "null"
               ]
             },
+            "repository_binding_error": {
+              "description": "Malformed text beginning with `репозиторий:`; retained for validation.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "repository_path": {
+              "description": "Repository path declared by the task's metadata segment.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "requirements": {
               "items": {
                 "type": "string"
@@ -6459,6 +6906,79 @@
     "name": "get_task_history",
     "outputSchema": {
       "$defs": {
+        "DiagnosticProjection": {
+          "properties": {
+            "events": {
+              "items": {
+                "$ref": "#/$defs/ManagedStartDiagnostic"
+              },
+              "type": "array"
+            },
+            "status": {
+              "description": "`present`, `none`, `not_loaded`, `unavailable`, or `manual`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "events"
+          ],
+          "type": "object"
+        },
+        "ManagedStartDiagnostic": {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "last_progress_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "next_action": {
+              "type": "string"
+            },
+            "recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "retry_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "seq": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "stage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "seq",
+            "recorded_at",
+            "code",
+            "stage",
+            "retryable",
+            "next_action"
+          ],
+          "type": "object"
+        },
         "RunJournalMark": {
           "description": "What a run says about its detailed journal, so the page can offer the rounds or say none was written.",
           "properties": {
@@ -6495,6 +7015,17 @@
               ]
             },
             "data": true,
+            "diagnostic": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ManagedStartDiagnostic"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sanitized managed-start fact. Raw operation IDs and catalog snapshots stay in storage."
+            },
             "journal": {
               "anyOf": [
                 {
@@ -6536,6 +7067,10 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "diagnostics": {
+          "$ref": "#/$defs/DiagnosticProjection",
+          "description": "`not_loaded` means another history page can still contain diagnostics."
+        },
         "events": {
           "items": {
             "$ref": "#/$defs/TaskHistoryEventOutput"
@@ -6557,7 +7092,8 @@
       },
       "required": [
         "task_id",
-        "events"
+        "events",
+        "diagnostics"
       ],
       "type": "object"
     }
@@ -6653,6 +7189,157 @@
       },
       "required": [
         "skills"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Read the whole graph of a System change in one compact answer: every package (a tasks.md line and its adopted task) of every repository you may read, with repository, status and a short summary, and the dependency edges between them, across repositories too. Prefer this to list_change_tasks when you need the shape of the change, not the full text of each task. Packages in repositories you cannot read are left out and counted in hidden_packages",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "slug": {
+          "type": "string"
+        },
+        "system_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system_id",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "name": "get_work_graph",
+    "outputSchema": {
+      "$defs": {
+        "WorkGraphEdge": {
+          "properties": {
+            "blocked": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "blocked_number": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "blocking": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "blocking_number": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "blocked",
+            "blocking"
+          ],
+          "type": "object"
+        },
+        "WorkPackageNode": {
+          "properties": {
+            "blocked_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "graph_version": {
+              "description": "The graph version the task was created from (a task that predates versions reads as 1); absent for a line without a task.",
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "number": {
+              "description": "The number of the `tasks.md` line the package comes from.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "repo_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "repository": {
+              "description": "`repository.path` of the package's repository.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "description": "The task status, or `not_adopted` for a line without a task.",
+              "type": "string"
+            },
+            "summary": {
+              "description": "The start of the line's description, at most [`WORK_PACKAGE_SUMMARY_CHARS`] characters.",
+              "type": "string"
+            },
+            "task_id": {
+              "description": "The adopted task; absent for a line no repository has adopted yet.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "summary"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "edges": {
+          "items": {
+            "$ref": "#/$defs/WorkGraphEdge"
+          },
+          "type": "array"
+        },
+        "graph_version": {
+          "description": "The version of the graph as it is now: 1 for a change adopted before graph versions existed and for one never changed\nafter its adoption.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "hidden_packages": {
+          "description": "Packages left out because their repository is not readable by the caller.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "packages": {
+          "items": {
+            "$ref": "#/$defs/WorkPackageNode"
+          },
+          "type": "array"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "slug",
+        "graph_version",
+        "packages",
+        "edges",
+        "hidden_packages"
       ],
       "type": "object"
     }
@@ -7301,7 +7988,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -7565,7 +8252,8 @@
     },
     "name": "link_task_to_product_process_execution",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -7778,12 +8466,26 @@
                 "null"
               ]
             },
+            "diagnostics": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DiagnosticProjection"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Shared, sanitized diagnostic view. Populated on the single-run read, not list summaries."
+            },
             "finished_at": {
               "format": "date-time",
               "type": [
                 "string",
                 "null"
               ]
+            },
+            "gateway_mode": {
+              "type": "string"
             },
             "grant_id": {
               "format": "uuid",
@@ -7951,6 +8653,16 @@
               "format": "date-time",
               "type": "string"
             },
+            "usage_receipts": {
+              "description": "Per-request usage receipts are included only by `get_agent_run`, never by list responses.",
+              "items": {
+                "$ref": "#/$defs/AgentRunUsageReceiptOutput"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "usage_source": {
               "type": [
                 "string",
@@ -7964,6 +8676,7 @@
             "subject",
             "token_kind",
             "harness",
+            "gateway_mode",
             "status",
             "journal_enabled",
             "journal_incomplete",
@@ -8091,6 +8804,136 @@
           "required": [
             "event_type",
             "created_at"
+          ],
+          "type": "object"
+        },
+        "AgentRunUsageReceiptOutput": {
+          "properties": {
+            "deployment_catalog_entity_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "input_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "is_unknown": {
+              "type": "boolean"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "output_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_usage": true,
+            "request_key": {
+              "type": "string"
+            },
+            "request_outcome": {
+              "type": "string"
+            },
+            "request_state": {
+              "type": "string"
+            },
+            "server_recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "deployment_catalog_entity_id",
+            "request_key",
+            "origin",
+            "request_state",
+            "request_outcome",
+            "is_unknown",
+            "server_recorded_at"
+          ],
+          "type": "object"
+        },
+        "DiagnosticProjection": {
+          "properties": {
+            "events": {
+              "items": {
+                "$ref": "#/$defs/ManagedStartDiagnostic"
+              },
+              "type": "array"
+            },
+            "status": {
+              "description": "`present`, `none`, `not_loaded`, `unavailable`, or `manual`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "events"
+          ],
+          "type": "object"
+        },
+        "ManagedStartDiagnostic": {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "last_progress_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "next_action": {
+              "type": "string"
+            },
+            "recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "retry_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "seq": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "stage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "seq",
+            "recorded_at",
+            "code",
+            "stage",
+            "retryable",
+            "next_action"
           ],
           "type": "object"
         }
@@ -8448,7 +9291,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -8504,6 +9347,20 @@
               ]
             },
             "proof": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "repository_binding_error": {
+              "description": "Malformed text beginning with `репозиторий:`; retained for validation.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "repository_path": {
+              "description": "Repository path declared by the task's metadata segment.",
               "type": [
                 "string",
                 "null"
@@ -8573,8 +9430,16 @@
     "name": "list_checkpoints",
     "outputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "items": true,
-      "type": "array"
+      "properties": {
+        "checkpoints": {
+          "items": true,
+          "type": "array"
+        }
+      },
+      "required": [
+        "checkpoints"
+      ],
+      "type": "object"
     }
   },
   {
@@ -8815,10 +9680,18 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "items": {
-        "$ref": "#/$defs/ConversationEventOutput"
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/$defs/ConversationEventOutput"
+          },
+          "type": "array"
+        }
       },
-      "type": "array"
+      "required": [
+        "events"
+      ],
+      "type": "object"
     }
   },
   {
@@ -9094,7 +9967,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -9148,7 +10021,8 @@
     },
     "name": "list_product_process_definitions",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -9173,7 +10047,8 @@
     },
     "name": "list_product_process_executions",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -9936,7 +10811,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -10690,7 +11565,7 @@
     }
   },
   {
-    "description": "Commit one or more file changes onto a brand-new branch (never an existing one), atomically as a single commit — the first step of proposing a change without direct push access to any existing branch. Each file is a full write (content/content_base64, with a real mode), a delete, or -- for a precise change to a large file without reproducing the rest of it -- a diff (old_string/new_string, changing one exact, unique occurrence in the file's current content at base_ref). Call get_working_agreement(repo_id) first if you have not: this repository declares its own rules for what you are about to write",
+    "description": "Commit one or more file changes atomically as a single commit, without direct push access to any existing branch: onto a brand-new branch (new_branch; an existing name is refused), or on top of the tip you expect on the branch of your own open merge request (update_branch + expected_old_sha; a branch that moved since is refused and left as it is; the default branch, a protected branch, and a branch with no open merge request of yours are refused). To resolve a merge conflict on that branch, add merge_parent (a commit or ref the target of the merge request already contains): the platform merges it into the tip and the commit gets both as parents. files must then name exactly the conflicting paths, each resolved by a write, a delete or a diff; call once with empty files to get the conflicting paths and their marker blocks in the refusal, and a clean merge needs no files. A change the merge itself needs beyond the conflicts goes in a separate append after it. merge_parent is refused for a merge request from a fork. Each file is a full write (content/content_base64, with a real mode), a delete, or -- for a precise change to a large file without reproducing the rest of it -- a diff (old_string/new_string, changing one exact, unique occurrence in the file's current content at base_ref). Call get_working_agreement(repo_id) first if you have not: this repository declares its own rules for what you are about to write",
     "inputSchema": {
       "$defs": {
         "FileChangeParam": {
@@ -10776,12 +11651,28 @@
           "description": "Branch/tag short name or commit sha to base the change on. Empty\nmeans the repository's own default branch.",
           "type": "string"
         },
+        "expected_old_sha": {
+          "default": null,
+          "description": "The tip `update_branch` is expected to be at: the commit is built on it and the\nref moves by compare-and-swap, so a branch that has moved since is refused and\nleft as it is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "files": {
           "description": "NF-23: one real commit, atomically covering every entry — either\nall of them land in the resulting tree, or (a bad path, a\n`git` failure partway through) none do; there is no partially-\napplied tree a caller could ever observe.",
           "items": {
             "$ref": "#/$defs/FileChangeParam"
           },
           "type": "array"
+        },
+        "merge_parent": {
+          "default": null,
+          "description": "`propose-onto-existing-branch` (REQ-PEB-003): with `update_branch`, make the commit a merge of the branch\ntip and this commit (SHA or ref) that the target of the branch's open merge request already contains. The\nplatform merges the two itself, and `files` must name exactly the paths that conflict, each resolved by a\nwrite, a delete or a diff. A clean merge takes an empty `files`. Refused with `new_branch`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "message": {
           "type": "string"
@@ -10795,7 +11686,8 @@
           ]
         },
         "new_branch": {
-          "description": "The branch this change is committed to. Must not already exist —\n`propose_file_change` always creates a fresh branch, and refuses\n(rather than silently overwriting) if one by this name is already\nthere, including the repository's own default branch.",
+          "default": "",
+          "description": "The branch this change is committed to. Must not already exist —\nthis mode creates a fresh branch, and refuses (rather than silently\noverwriting) if one by this name is already there, including the\nrepository's own default branch. Exactly one of `new_branch` and\n`update_branch` is given.",
           "type": "string"
         },
         "prompt_hash": {
@@ -10817,11 +11709,18 @@
             "string",
             "null"
           ]
+        },
+        "update_branch": {
+          "default": null,
+          "description": "`propose-onto-existing-branch` (REQ-PEB-001): instead of a fresh branch,\nappend the commit to this existing branch (short name), on top of\n`expected_old_sha`. Needs `expected_old_sha`; excludes `new_branch` and\n`base_ref`. The default branch is refused.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
         "repo_id",
-        "new_branch",
         "files",
         "message",
         "author_name",
@@ -10838,6 +11737,50 @@
         },
         "commit": {
           "type": "string"
+        },
+        "merge_parent": {
+          "description": "Only for a merge (`merge_parent`): the resolved second parent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "merge_request_id": {
+          "description": "Only for a merge: the open merge request whose target holds `merge_parent`.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "merged_path_count": {
+          "description": "Only for a merge: how many paths `merged_paths` would hold without the cap.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "merged_paths": {
+          "description": "Only for a merge: the paths the merge brought in without a resolution (the first 200).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "resolved_paths": {
+          "description": "Only for a merge: the conflicting paths the caller's `files` resolved.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [
@@ -11137,6 +12080,10 @@
             "null"
           ]
         },
+        "provider_usage": {
+          "default": null,
+          "description": "Provider counters with their normalized interpretation and price evidence (or explicit unknowns)."
+        },
         "repo_id": {
           "format": "uuid",
           "type": "string"
@@ -11200,6 +12147,7 @@
             "null"
           ]
         },
+        "provider_usage": true,
         "repo_id": {
           "format": "uuid",
           "type": "string"
@@ -11386,7 +12334,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -11616,7 +12564,7 @@
               "type": "integer"
             },
             "limit_source": {
-              "description": "`provider_header`, `provider_body`, `deployment_budget` or `unknown`.",
+              "description": "`provider_header`, `provider_body`, `deployment_budget`, `circuit_breaker` or `unknown`.",
               "type": "string"
             },
             "resumes_at": {
@@ -12216,7 +13164,7 @@
       "properties": {
         "limit": {
           "default": null,
-          "description": "How many files to return (default 8, at most 20).",
+          "description": "How many files to return (default 5, at most 20).",
           "format": "int64",
           "type": [
             "integer",
@@ -12321,6 +13269,10 @@
           },
           "type": "array"
         },
+        "source_sha": {
+          "description": "The resolved commit that was searched.",
+          "type": "string"
+        },
         "truncated": {
           "description": "The search stopped at its byte limit before it read the whole tree.",
           "type": "boolean"
@@ -12334,6 +13286,7 @@
         }
       },
       "required": [
+        "source_sha",
         "words",
         "files_matched",
         "truncated",
@@ -13053,7 +14006,8 @@
     },
     "name": "start_product_process_execution",
     "outputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema"
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
     }
   },
   {
@@ -13139,9 +14093,68 @@
     }
   },
   {
-    "description": "Submit the OpenSpec change (intent, proposal, design, tasks, spec deltas) that answers a conversation. The platform validates it (requirement ids from allocate_requirement_ids, scenarios with WHEN/THEN, tasks with requirement, proof, trap and acyclic dependencies); a valid result becomes a branch and a draft merge request, an invalid one is returned once for repair, and a second invalid one ends the run as proposal_invalid",
+    "description": "Submit an OpenSpec change or repair its durable candidate with a bounded compare-and-swap patch. The platform validates the complete candidate and source ledger; a valid result becomes a branch and draft merge request, while a second invalid result ends the run as proposal_invalid",
     "inputSchema": {
       "$defs": {
+        "ProposalRepairParam": {
+          "description": "Compare-and-swap repair request. At most eight small literal replacements are accepted.",
+          "properties": {
+            "expected_candidate_hash": {
+              "type": "string"
+            },
+            "patches": {
+              "items": {
+                "$ref": "#/$defs/ProposalRepairPatchParam"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "expected_candidate_hash",
+            "patches"
+          ],
+          "type": "object"
+        },
+        "ProposalRepairPatchParam": {
+          "description": "A literal, bounded replacement within one file of the stored candidate.",
+          "properties": {
+            "expected_text": {
+              "description": "Exact non-empty text that must occur once in the current candidate file.",
+              "type": "string"
+            },
+            "path": {
+              "description": "`intent`, `proposal`, `design`, `tasks`, or `specs/<capability>/spec.md`.",
+              "type": "string"
+            },
+            "replacement_text": {
+              "description": "Text replacing that unique occurrence.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "expected_text",
+            "replacement_text"
+          ],
+          "type": "object"
+        },
+        "ProposalReviewReplyParam": {
+          "description": "The answer to one open review issue: what the revision changed for it, or why it did not.",
+          "properties": {
+            "comment_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "reply": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "comment_id",
+            "reply"
+          ],
+          "type": "object"
+        },
         "ProposalSpecFileParam": {
           "description": "One `specs/<capability>/spec.md` of a proposal.",
           "properties": {
@@ -13180,13 +14193,36 @@
           "type": "string"
         },
         "design": {
-          "type": "string"
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "intent": {
-          "type": "string"
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "proposal": {
-          "type": "string"
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repair": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalRepairParam"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A bounded repair of the durable candidate returned by a prior `repair` response."
         },
         "repo_id": {
           "format": "uuid",
@@ -13200,44 +14236,93 @@
             "null"
           ]
         },
+        "review_replies": {
+          "description": "A review follow-up only: one reply per open issue of the merge request it revises\n(`open_review_remarks` of `get_proposal_context`). The platform posts each reply and marks\nthe issue `addressed` together with the revision commit.",
+          "items": {
+            "$ref": "#/$defs/ProposalReviewReplyParam"
+          },
+          "type": "array"
+        },
         "session_id": {
           "format": "uuid",
           "type": "string"
         },
         "slug": {
-          "type": "string"
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "specs": {
+          "default": null,
           "items": {
             "$ref": "#/$defs/ProposalSpecFileParam"
           },
-          "type": "array"
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "tasks": {
-          "type": "string"
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "title": {
-          "type": "string"
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
         "repo_id",
         "session_id",
         "agent_run_id",
-        "client_event_id",
-        "slug",
-        "title",
-        "intent",
-        "proposal",
-        "design",
-        "tasks",
-        "specs"
+        "client_event_id"
       ],
       "type": "object"
     },
     "name": "submit_proposal",
     "outputSchema": {
       "$defs": {
+        "ProposalMissingSourceOutput": {
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "range": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reference": {
+              "type": "string"
+            },
+            "source_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "reference"
+          ],
+          "type": "object"
+        },
         "ProposalProblemOutput": {
           "properties": {
             "code": {
@@ -13270,6 +14355,13 @@
             "null"
           ]
         },
+        "candidate_hash": {
+          "description": "Hash of the complete durable candidate that a bounded repair must name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "commit": {
           "type": [
             "string",
@@ -13282,6 +14374,13 @@
             "string",
             "null"
           ]
+        },
+        "missing_sources": {
+          "description": "Missing source references. Pin and range are null when the legacy ledger did not retain them.",
+          "items": {
+            "$ref": "#/$defs/ProposalMissingSourceOutput"
+          },
+          "type": "array"
         },
         "outcome": {
           "description": "`created`, `repair` (one more submission is allowed) or `proposal_invalid` (the run is over).",
@@ -13297,7 +14396,8 @@
       "required": [
         "outcome",
         "attempt",
-        "problems"
+        "problems",
+        "missing_sources"
       ],
       "type": "object"
     }
@@ -13610,6 +14710,136 @@
             "created_at"
           ],
           "type": "object"
+        },
+        "AgentRunUsageReceiptOutput": {
+          "properties": {
+            "deployment_catalog_entity_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "input_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "is_unknown": {
+              "type": "boolean"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "output_tokens": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider_usage": true,
+            "request_key": {
+              "type": "string"
+            },
+            "request_outcome": {
+              "type": "string"
+            },
+            "request_state": {
+              "type": "string"
+            },
+            "server_recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "deployment_catalog_entity_id",
+            "request_key",
+            "origin",
+            "request_state",
+            "request_outcome",
+            "is_unknown",
+            "server_recorded_at"
+          ],
+          "type": "object"
+        },
+        "DiagnosticProjection": {
+          "properties": {
+            "events": {
+              "items": {
+                "$ref": "#/$defs/ManagedStartDiagnostic"
+              },
+              "type": "array"
+            },
+            "status": {
+              "description": "`present`, `none`, `not_loaded`, `unavailable`, or `manual`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "events"
+          ],
+          "type": "object"
+        },
+        "ManagedStartDiagnostic": {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "last_progress_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "next_action": {
+              "type": "string"
+            },
+            "recorded_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "retry_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "seq": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "stage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "seq",
+            "recorded_at",
+            "code",
+            "stage",
+            "retryable",
+            "next_action"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -13646,12 +14876,26 @@
             "null"
           ]
         },
+        "diagnostics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiagnosticProjection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Shared, sanitized diagnostic view. Populated on the single-run read, not list summaries."
+        },
         "finished_at": {
           "format": "date-time",
           "type": [
             "string",
             "null"
           ]
+        },
+        "gateway_mode": {
+          "type": "string"
         },
         "grant_id": {
           "format": "uuid",
@@ -13819,6 +15063,16 @@
           "format": "date-time",
           "type": "string"
         },
+        "usage_receipts": {
+          "description": "Per-request usage receipts are included only by `get_agent_run`, never by list responses.",
+          "items": {
+            "$ref": "#/$defs/AgentRunUsageReceiptOutput"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "usage_source": {
           "type": [
             "string",
@@ -13832,6 +15086,7 @@
         "subject",
         "token_kind",
         "harness",
+        "gateway_mode",
         "status",
         "journal_enabled",
         "journal_incomplete",

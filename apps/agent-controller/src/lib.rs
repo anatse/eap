@@ -22,6 +22,65 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
+use agent_controller_core::start_diagnostics::{StartDiagnosticCode, StartDiagnosticRequest};
+
+#[derive(Debug)]
+struct StartFailure(StartDiagnosticCode);
+impl std::fmt::Display for StartFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "managed startup: {:?}", self.0) }
+}
+impl std::error::Error for StartFailure {}
+
+#[derive(Debug)]
+struct CreatedRunFailure(String);
+impl std::fmt::Display for CreatedRunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "managed startup stopped after creating run {}", self.0) }
+}
+impl std::error::Error for CreatedRunFailure {}
+
+fn start_failure_code(error: &anyhow::Error, fallback: StartDiagnosticCode) -> StartDiagnosticCode {
+    if let Some(failure) = error.downcast_ref::<StartFailure>() { failure.0 }
+    else if error.downcast_ref::<BudgetUnavailable>().is_some() { StartDiagnosticCode::ProviderLimit }
+    else if error.downcast_ref::<ProfileAtCapacity>().is_some() { StartDiagnosticCode::CapacityWait }
+    else if error.downcast_ref::<ClaimConflict>().is_some() { StartDiagnosticCode::ClaimConflict }
+    else if error.downcast_ref::<GrantLostAfterRestart>().is_some() { StartDiagnosticCode::GrantLost }
+    else { fallback }
+}
+
+#[derive(Clone, Copy)]
+struct DiagnosticTarget<'a> {
+    repo: &'a str,
+    task: &'a str,
+    operation: &'a str,
+    run: Option<&'a str>,
+}
+impl<'a> DiagnosticTarget<'a> {
+    fn plan(plan: &'a agent_controller_core::DispatchPlan) -> Self {
+        Self { repo: &plan.repo_id, task: &plan.task_id, operation: &plan.operation_key, run: None }
+    }
+    fn intent(intent: &'a ManagedJobIntent) -> Self {
+        Self { repo: &intent.repo_id, task: &intent.task_id, operation: &intent.operation_key, run: intent.run_id.as_deref() }
+    }
+    fn retry(retry: &'a ManagedJobRetry) -> Self {
+        Self { repo: &retry.repo_id, task: &retry.task_id, operation: &retry.operation_key, run: Some(&retry.child_run_id) }
+    }
+    fn with_run(self, run: &'a str) -> Self { Self { run: Some(run), ..self } }
+    async fn report(self, client: &PlatformTaskClient, code: StartDiagnosticCode) {
+        // A diagnostic outage (including an old server's 404) must not change dispatch ownership or outcome.
+        if let Err(error) = client.record_start_diagnostic(self, code).await {
+            tracing::warn!(repo_id = self.repo, task_id = self.task, operation_key = self.operation, ?code, %error, "managed startup diagnostic could not be persisted");
+        }
+    }
+    async fn checked<T>(self, client: &PlatformTaskClient, result: anyhow::Result<T>, fallback: StartDiagnosticCode) -> anyhow::Result<T> {
+        if let Err(error) = &result { self.report_error(client, error, fallback).await; }
+        result
+    }
+    async fn report_error(self, client: &PlatformTaskClient, error: &anyhow::Error, fallback: StartDiagnosticCode) {
+        let run = error.downcast_ref::<CreatedRunFailure>().map(|failure| failure.0.as_str()).or(self.run);
+        DiagnosticTarget { repo: self.repo, task: self.task, operation: self.operation, run }
+            .report(client, start_failure_code(error, fallback)).await;
+    }
+}
 
 /// Configuration loaded by the controller process.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -272,6 +331,8 @@ struct ManagedWorkerConfig {
     model_tool_call_mode: String,
     /// Seconds of silence from the provider after which the worker gives a model request up: the deployment's own setting.
     model_request_timeout_seconds: u64,
+    max_model_rounds: u32,
+    max_tool_calls: u32,
     model_secret_name: String,
     model_secret_key: String,
     task_prompt: String,
@@ -288,6 +349,12 @@ struct ManagedWorkerConfig {
     /// Character budget for conversation history, from the deployment's
     /// `history` profile. None: the worker receives no history variable.
     history_max_chars: Option<usize>,
+    /// The deployment's `masking` profile as JSON (`harness-token-economy`, REQ-HTE-001). None: the
+    /// worker receives no variable and uses the default window.
+    masking: Option<String>,
+    /// The deployment's `input_budget` profile as JSON (`managed-agent-operability`, REQ-MAR-006). None: the
+    /// worker receives no variable and uses the default marks.
+    input_budget: Option<String>,
     /// ACI28 path B: the image the platform runs a task's declared checks in
     /// (`APP_WORKER_VALIDATION_IMAGE`). None: the worker receives no variable.
     validation_image: Option<String>,
@@ -300,7 +367,14 @@ struct ManagedWorkerConfig {
     /// REQ-ACI-016: the advisor deployment's settings, put into the worker's environment. None: no advisor.
     advisor: Option<AdvisorSettings>,
     deployment_trace: Option<String>,
+    gateway_url: Option<String>,
+    /// The run's pinned gateway mode (`shadow` or `enforce`) once `configure_worker_gateway` routed it; the worker needs it to know
+    /// whether the gateway or itself admits and reports each model request. `None`: the direct path.
+    gateway_mode: Option<String>,
 }
+
+fn profile_default_max_model_rounds() -> u32 { 32 }
+fn profile_default_max_tool_calls() -> u32 { 256 }
 
 impl AdvisorSettings {
     /// Where the worker reads the advisor's key: from the run Secret, under its own entry, when the key lives
@@ -308,7 +382,7 @@ impl AdvisorSettings {
     /// otherwise. Either way it is never the executor's entry.
     fn for_deployment(advisor: &agent_controller_core::ModelDeployment, run_secret: &str, kubernetes_key: &str) -> anyhow::Result<Self> {
         let (secret_name, secret_key) = match advisor.credential_ref.store.as_str() {
-            "platform" => (run_secret.to_owned(), ADVISOR_KEY_IN_RUN_SECRET.to_owned()),
+            "platform" => (run_secret.to_owned(), "token".to_owned()),
             "kubernetes" => (advisor.credential_ref.name.clone(), kubernetes_key.to_owned()),
             other => anyhow::bail!("advisor deployment {} uses unsupported credential store {other}", advisor.id),
         };
@@ -317,7 +391,7 @@ impl AdvisorSettings {
 }
 
 /// What the worker needs to call the advisor: its model, and where its key comes from. The key is the
-/// advisor deployment's own -- the worker never reuses its executor key or the run's grant for it.
+/// advisor deployment's own on the direct path; through the gateway it uses the run's grant.
 #[derive(Clone, Debug)]
 struct AdvisorSettings {
     deployment_catalog_entity_id: String,
@@ -348,6 +422,8 @@ struct ManagedCreateRequest<'a> {
     resolved_skillsets: Option<&'a serde_json::Value>,
     worker_platform_base_url: &'a str,
     role: agent_controller_core::ProfileRole,
+    max_model_rounds: u32,
+    max_tool_calls: u32,
     /// The stage list a coding run walks (REQ-ACI-018), serialized: what the profile's `process_ref`
     /// resolved to in the catalog, or the built-in default. `None` for roles that walk no process.
     process: Option<String>,
@@ -451,21 +527,9 @@ fn with_image_pull_secret(mut body: DynamicObject, pull_secret: Option<&str>) ->
     body
 }
 
-/// Key of the model API key inside the per-run Secret (the grant is under `token`).
-const MODEL_KEY_IN_RUN_SECRET: &str = "model_api_key";
-/// Key of the advisor's API key inside the per-run Secret, beside the executor's.
-const ADVISOR_KEY_IN_RUN_SECRET: &str = "advisor_api_key";
-
-/// The immutable per-run Secret: the run's grant and, when the deployment's key
-/// lives in the platform SecretStore, that key. Both go away with the run.
-fn managed_run_secret(name: &str, run_id: &str, grant_token: &str, model_api_key: Option<&str>, advisor_api_key: Option<&str>) -> serde_json::Value {
-    let mut data = serde_json::json!({"token": grant_token});
-    if let Some(key) = model_api_key {
-        data[MODEL_KEY_IN_RUN_SECRET] = key.into();
-    }
-    if let Some(key) = advisor_api_key {
-        data[ADVISOR_KEY_IN_RUN_SECRET] = key.into();
-    }
+/// The immutable per-run Secret: the run's grant and nothing else. The platform issues no provider key (REQ-MGW-001); the gateway holds
+/// it. The Secret goes away with the run.
+fn managed_run_secret(name: &str, run_id: &str, grant_token: &str) -> serde_json::Value {
     serde_json::json!({
         "apiVersion": "v1",
         "kind": "Secret",
@@ -475,7 +539,7 @@ fn managed_run_secret(name: &str, run_id: &str, grant_token: &str, model_api_key
         }},
         "type": "Opaque",
         "immutable": true,
-        "stringData": data,
+        "stringData": {"token": grant_token},
     })
 }
 
@@ -550,6 +614,8 @@ impl ManagedWorkerConfig {
             model_id: model("APP_WORKER_MODEL_ID", deployment.map(|d| d.model_id.clone()))?,
             model_tool_call_mode: tool_call_mode,
             model_request_timeout_seconds: deployment.and_then(|d| d.request_timeout_seconds).unwrap_or(agent_controller_core::DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS),
+            max_model_rounds: profile_default_max_model_rounds(),
+            max_tool_calls: profile_default_max_tool_calls(),
             model_secret_name: model("APP_WORKER_MODEL_SECRET_NAME", deployment.map(|d| d.credential_ref.name.clone()))?,
             model_secret_key: env("APP_WORKER_MODEL_SECRET_KEY").unwrap_or_else(|| "api_key".into()),
             task_prompt,
@@ -561,16 +627,20 @@ impl ManagedWorkerConfig {
             worker_mode: "coding".into(),
             skills: None,
             stage_skillsets: None,
-            history_max_chars: None,
+            history_max_chars: None, masking: None, input_budget: None,
             validation_image: env("APP_WORKER_VALIDATION_IMAGE").filter(|image| !image.trim().is_empty()),
             evidence_test_command: env("APP_WORKER_EVIDENCE_TEST_COMMAND").filter(|command| !command.trim().is_empty()),
             process: None,
             advisor: None,
             deployment_trace: None,
+            gateway_url: env("APP_MODEL_GATEWAY_URL"),
+            gateway_mode: None,
         };
         if let Some(deployment) = deployment {
             config.skills = deployment.skills.as_ref().map(serde_json::to_string).transpose()?;
             config.history_max_chars = deployment.history.as_ref().map(|h| h.max_chars);
+            config.masking = deployment.masking.as_ref().map(serde_json::to_string).transpose()?;
+            config.input_budget = deployment.input_budget.as_ref().map(serde_json::to_string).transpose()?;
             config.deployment_trace = Some(format!("{}@{}", deployment.id, deployment.version));
             config
                 .model_url
@@ -632,6 +702,10 @@ pub struct ResumedAgentRun {
     pub profile_id: Option<String>,
     #[serde(default)]
     pub profile_version: Option<u32>,
+    #[serde(default = "profile_default_max_model_rounds")]
+    pub max_model_rounds: u32,
+    #[serde(default = "profile_default_max_tool_calls")]
+    pub max_tool_calls: u32,
     pub checkpoint_id: String,
     pub fencing_epoch: i64,
     pub grant_token: String,
@@ -679,6 +753,12 @@ struct AgentRunStatusResponse {
     status: String,
     #[serde(default)]
     outcome: Option<String>,
+    #[serde(default)]
+    agent_task_id: Option<String>,
+    #[serde(default)]
+    gateway_mode: Option<String>,
+    #[serde(default)]
+    deployment_catalog_entity_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -753,6 +833,8 @@ pub struct ManagedJobRetry {
     pub root_profile_version: u32,
     pub state: String,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub active_time_remaining_seconds: Option<u64>,
     /// The process definition the chain is pinned to (REQ-ACI-020), as its intent holds it.
     #[serde(default)]
     pub process: Option<serde_json::Value>,
@@ -1001,6 +1083,11 @@ impl KubernetesJobClient {
     /// the Agent Run and claimed the task. The token is delivered only through
     /// an immutable namespaced Secret; it is never placed in a Job label or log.
     pub(crate) async fn create_managed(&self, request: ManagedCreateRequest<'_>) -> anyhow::Result<()> {
+        self.create_managed_with_env(request, &|name| std::env::var(name).ok()).await
+    }
+
+    /// `create_managed` with the controller's settings read from `env`, so a test states them instead of mutating the process.
+    async fn create_managed_with_env(&self, request: ManagedCreateRequest<'_>, env: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<()> {
         let ManagedCreateRequest {
             spec,
             deployment,
@@ -1013,6 +1100,8 @@ impl KubernetesJobClient {
             resolved_skillsets,
             worker_platform_base_url,
             role,
+            max_model_rounds,
+            max_tool_calls,
             process,
             advisor,
             platform,
@@ -1026,19 +1115,22 @@ impl KubernetesJobClient {
         if worker_platform_base_url.trim().is_empty() {
             anyhow::bail!("worker-visible platform base URL is empty");
         }
-        let mut worker_config = ManagedWorkerConfig::from_env_for_deployment(
+        let mut worker_config = ManagedWorkerConfig::for_deployment_with(
             worker_platform_base_url,
             task_prompt,
             deployment,
-        )?;
+            env,
+        ).map_err(|error| error.context(StartFailure(StartDiagnosticCode::BindingInvalid)))?;
         worker_config.stage_skillsets = resolved_skillsets
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(serde_json::Value::to_string);
         worker_config.worker_mode = worker_mode_for(role).into();
+        worker_config.max_model_rounds = max_model_rounds;
+        worker_config.max_tool_calls = max_tool_calls;
         worker_config.process = process;
         // The repository of this task, found before anything is created: a repository the platform cannot tell stops the
         // Job from starting, it does not fall back to some other repository.
-        let checkout = platform.repository_checkout(repo_id, worker_platform_base_url).await.map_err(|error| error.context("find the repository of the task to clone"))?;
+        let checkout = platform.repository_checkout(repo_id, worker_platform_base_url).await.map_err(|error| error.context(StartFailure(StartDiagnosticCode::CheckoutUnavailable)))?;
         worker_config.repository_url = checkout.clone_url;
         if let Some(base_ref) = checkout.base_ref {
             worker_config.base_ref = base_ref;
@@ -1049,63 +1141,40 @@ impl KubernetesJobClient {
             worker_config.advisor = Some(AdvisorSettings::for_deployment(advisor, &secret_name, &worker_config.model_secret_key)?);
         }
         let key_in_platform = deployment.credential_ref.store == "platform";
-        let observed = self.list_by_operation_key(&spec.operation_key).await?;
+        let observed = self.list_by_operation_key(&spec.operation_key).await.map_err(|error| error.context(StartFailure(StartDiagnosticCode::JobLookupFailed)))?;
         if observed.len() > 1 {
             anyhow::bail!("refusing to reconcile multiple Jobs for operation key {}", spec.operation_key);
         }
         if observed.len() == 1 {
             return Ok(());
         }
-        if key_in_platform {
-            worker_config.model_secret_name = secret_name.clone();
-            worker_config.model_secret_key = MODEL_KEY_IN_RUN_SECRET.into();
+        let through_gateway = platform.configure_worker_gateway(
+            &mut worker_config, repo_id, run_id, &secret_name,
+        ).await.map_err(|error| error.context(StartFailure(StartDiagnosticCode::BindingInvalid)))?;
+        // REQ-MGW-001: the platform issues no provider key. A key in the platform SecretStore reaches the model only through the gateway,
+        // so a run that is not routed through it cannot be started; this says why instead of starting a Job that fails at the model.
+        if (key_in_platform || advisor_in_platform) && !through_gateway {
+            return Err(anyhow::anyhow!("the deployment's key is in the platform SecretStore and the platform issues no provider key: route the run through the model gateway (APP_MODEL_GATEWAY_URL)")
+                .context(StartFailure(StartDiagnosticCode::ModelSecretFailed)));
         }
         let mut created_secret = false;
         match self.secrets.get(&secret_name).await {
-            Ok(existing) => {
-                // An immutable Secret cannot be topped up: one made without the
-                // key would start a Job that fails at the model, far from the cause.
-                if key_in_platform && existing.data.get("data").and_then(|d| d.get(MODEL_KEY_IN_RUN_SECRET)).is_none() {
-                    anyhow::bail!("run Secret {secret_name} exists without the model key for deployment {}", deployment.id);
-                }
-                if advisor_in_platform && existing.data.get("data").and_then(|d| d.get(ADVISOR_KEY_IN_RUN_SECRET)).is_none() {
-                    anyhow::bail!("run Secret {secret_name} exists without the advisor key");
-                }
-            }
+            Ok(_) => {}
             Err(error) if is_not_found(&error) => {
                 let grant_token = grant_token.ok_or_else(|| anyhow::Error::new(GrantLostAfterRestart))?;
                 if grant_token.trim().is_empty() {
-                    anyhow::bail!("managed Agent Run did not return a grant token");
+                    return Err(anyhow::anyhow!("managed Agent Run did not return a grant token").context(StartFailure(StartDiagnosticCode::GrantLost)));
                 }
-                let model_key = if key_in_platform {
-                    let deployment_version = i32::try_from(deployment.version)
-                        .map_err(|_| anyhow::anyhow!("deployment version exceeds the platform API range"))?;
-                    Some(
-                        platform
-                            .model_credential(repo_id, run_id, &deployment.id, deployment_version)
-                            .await?,
-                    )
-                } else {
-                    None
-                };
-                let advisor_key = match advisor.as_ref().filter(|advisor| advisor.credential_ref.store == "platform") {
-                    Some(advisor) => {
-                        let version = i32::try_from(advisor.version)
-                            .map_err(|_| anyhow::anyhow!("advisor deployment version exceeds the platform API range"))?;
-                        Some(platform.advisor_credential(repo_id, run_id, &advisor.id, version).await?)
-                    }
-                    None => None,
-                };
-                let secret = managed_run_secret(&secret_name, run_id, grant_token, model_key.as_deref(), advisor_key.as_deref());
+                let secret = managed_run_secret(&secret_name, run_id, grant_token);
                 self.secrets
                     .create(&PostParams::default(), &serde_json::from_value(secret)?)
-                    .await?;
+                    .await.map_err(|error| anyhow::Error::new(error).context(StartFailure(StartDiagnosticCode::ModelSecretFailed)))?;
                 created_secret = true;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(anyhow::Error::new(error).context(StartFailure(StartDiagnosticCode::ModelSecretFailed))),
         }
         // REQ-ARI-008: the credentials of the registry of the image, as a pull Secret of this run.
-        let pull_secret = self.ensure_pull_secret(platform, repo_id, run_id).await?;
+        let pull_secret = self.ensure_pull_secret(platform, repo_id, run_id).await.map_err(|error| error.context(StartFailure(StartDiagnosticCode::PullSecretFailed)))?;
         let body = with_image_pull_secret(
             job_manifest_for_run(
                 spec,
@@ -1129,7 +1198,8 @@ impl KubernetesJobClient {
             if already_exists {
                 return Ok(());
             }
-            return Err(error.into());
+            let code = if job_create_error_is_definite_rejection(&error) { StartDiagnosticCode::JobSubmitRejected } else { StartDiagnosticCode::JobSubmitUnknown };
+            return Err(anyhow::Error::new(error).context(StartFailure(code)));
         }
         tracing::info!(
             namespace = %self.namespace,
@@ -1161,6 +1231,8 @@ impl KubernetesJobClient {
                 tracing::warn!(job = %job_name, run_id = %run_id, "skipping managed Job without repo-id label");
                 continue;
             };
+            let task_label = job.labels().get("platform.example/managed-task").cloned();
+            let operation_key = job.annotations().get("platform.example/operation-key").cloned();
             let phase = match observed_job(job) {
                 Ok(observed) => observed.phase,
                 Err(error) => {
@@ -1169,13 +1241,26 @@ impl KubernetesJobClient {
                 }
             };
             let status = match client.agent_run_status(&repo_id, &run_id).await {
-                Ok(status) => status.status,
+                Ok(status) => status,
                 Err(error) => {
+                    if let (Some(task), Some(operation)) = (task_label.as_deref(), operation_key.as_deref()) {
+                        DiagnosticTarget { repo: &repo_id, task, operation, run: Some(&run_id) }.report(client, StartDiagnosticCode::CallbackFailed).await;
+                    }
                     tracing::warn!(job = %job_name, repo_id = %repo_id, run_id = %run_id, %error, "managed Job status could not be read; continuing sweep");
                     continue;
                 }
             };
-            match (phase, status.as_str()) {
+            let task = status.agent_task_id.as_deref().or(task_label.as_deref());
+            let target = task.zip(operation_key.as_deref()).map(|(task, operation)| DiagnosticTarget { repo: &repo_id, task, operation, run: Some(&run_id) });
+            if let Some(target) = target {
+                match phase {
+                    agent_controller_core::JobPhase::Pending => target.report(client, StartDiagnosticCode::WorkerStartPending).await,
+                    agent_controller_core::JobPhase::Failed => target.report(client, StartDiagnosticCode::WorkerStartFailed).await,
+                    agent_controller_core::JobPhase::Succeeded if matches!(status.status.as_str(), "created" | "running") => target.report(client, StartDiagnosticCode::WorkerOutcomeMissing).await,
+                    _ => {}
+                }
+            }
+            match (phase, status.status.as_str()) {
                 (_, "waiting_feedback" | "waiting_human" | "waiting_external") => {
                     // The worker has checkpointed and yielded ownership. Its
                     // Job may exit successfully without a terminal run state;
@@ -1186,6 +1271,7 @@ impl KubernetesJobClient {
                 }
                 (agent_controller_core::JobPhase::Pending | agent_controller_core::JobPhase::Running, "created") => {
                     if let Err(error) = client.transition_agent_run(&repo_id, &run_id, "running", "managed Kubernetes Job is running", "job_running").await {
+                        if let Some(target) = target { target.report(client, StartDiagnosticCode::CallbackFailed).await; }
                         tracing::warn!(job = %job_name, repo_id = %repo_id, run_id = %run_id, %error, "managed Agent Run transition failed; continuing sweep");
                     }
                 }
@@ -1193,6 +1279,7 @@ impl KubernetesJobClient {
                     if !is_terminal_agent_run(status) =>
                 {
                     if let Err(error) = client.transition_agent_run(&repo_id, &run_id, "failed", "managed Kubernetes Job failed", "job_failed").await {
+                        if let Some(target) = target { target.report(client, StartDiagnosticCode::CallbackFailed).await; }
                         tracing::warn!(job = %job_name, repo_id = %repo_id, run_id = %run_id, %error, "managed Agent Run failure transition failed; continuing sweep");
                     } else if let Err(error) = self.delete_managed_secret_for_run(&run_id).await {
                         tracing::warn!(job = %job_name, run_id = %run_id, %error, "managed Secret cleanup failed; continuing sweep");
@@ -1275,11 +1362,18 @@ impl KubernetesJobClient {
             worker_platform_base_url,
             Some(&recovery.task_prompt),
         )?;
+        worker_config.max_model_rounds = recovery.max_model_rounds;
+        worker_config.max_tool_calls = recovery.max_tool_calls;
         let task = PlatformTaskClient::task_details(platform, &recovery.repo_id, &recovery.task_id).await?;
         worker_config.stage_skillsets = task.resolved_skillsets
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(|pins| pins.to_string());
         worker_config.base_ref = recovery.workspace.branch.clone();
+        // The recovery Secret carries only the grant, so whether the run is routed changes nothing here.
+        let _ = platform.configure_worker_gateway(
+            &mut worker_config, &recovery.repo_id, &recovery.run_id,
+            &format!("agent-recovery-{}", recovery.run_id),
+        ).await?;
         self.create_recovery_with(spec, recovery, &worker_config, platform).await
     }
 
@@ -1594,10 +1688,12 @@ mod product_process_profile_tests {
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
             deadline_seconds: 60, max_attempts: 1, escalation_depth: 0, advisor_consultations_per_attempt: 0,
+            max_model_rounds: 32, max_tool_calls: 256,
             process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 30, max_model_limit_wait_seconds: 3600,
         };
         let runtime = |id: &str| agent_controller_core::ProfileRuntime {
             profile_id: id.into(), profile_version: 1, role: agent_controller_core::ProfileRole::Explore,
+            organization_id: None,
             deployment_id: "explore-model".into(), deployment_version: 1, priority: 1, max_concurrency: 1, allowed_networks: Vec::new(),
         };
         let catalog = agent_controller_core::DispatchCatalog {
@@ -1690,6 +1786,7 @@ fn job_manifest_for_run(
     let run_label = label_value(run_id);
     let labels = body.metadata.labels.get_or_insert_with(Default::default);
     labels.insert("platform.example/managed-run".into(), run_label.clone());
+    labels.insert("platform.example/managed-task".into(), label_value(task_id));
     labels.insert(
         "platform.example/managed-repo".into(),
         label_value(repo_id),
@@ -1719,9 +1816,13 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_MODEL_ID", "value": worker_config.model_id},
             {"name": "AGENT_WORKER_MODEL_TOOL_CALL_MODE", "value": worker_config.model_tool_call_mode},
             {"name": "AGENT_WORKER_MODEL_REQUEST_TIMEOUT_SECONDS", "value": worker_config.model_request_timeout_seconds.to_string()},
+            {"name": "AGENT_WORKER_MAX_MODEL_ROUNDS", "value": worker_config.max_model_rounds.to_string()},
+            {"name": "AGENT_WORKER_MAX_TOOL_CALLS", "value": worker_config.max_tool_calls.to_string()},
             {"name": "AGENT_WORKER_SKILLS", "value": worker_config.skills},
             {"name": "AGENT_WORKER_STAGE_SKILLSETS", "value": worker_config.stage_skillsets},
             {"name": "AGENT_WORKER_HISTORY_MAX_CHARS", "value": worker_config.history_max_chars.map(|n| n.to_string())},
+            {"name": "AGENT_WORKER_MASKING", "value": worker_config.masking},
+            {"name": "AGENT_WORKER_INPUT_BUDGET", "value": worker_config.input_budget},
             {"name": "AGENT_WORKER_VALIDATION_IMAGE", "value": worker_config.validation_image},
             {"name": "AGENT_WORKER_EVIDENCE_TEST_COMMAND", "value": worker_config.evidence_test_command},
             {"name": "AGENT_WORKER_PROCESS", "value": worker_config.process},
@@ -1744,6 +1845,13 @@ fn job_manifest_for_run(
             },
             {"name": "AGENT_WORKER_TLS_INSECURE", "value": worker_config.tls_insecure}
         ]);
+    if let Some(mode) = &worker_config.gateway_mode {
+        // The worker of an enforce run neither admits nor reports: the gateway does both (REQ-MGW-008).
+        body.data["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .expect("managed Job environment is an array")
+            .push(serde_json::json!({"name": "AGENT_WORKER_GATEWAY_MODE", "value": mode}));
+    }
     if let Some(advisor) = &worker_config.advisor {
         let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
             .as_array_mut()
@@ -1774,6 +1882,18 @@ fn job_manifest_for_run(
             .as_array_mut()
             .expect("managed Job environment is an array");
         env.retain(|entry| entry["name"] != "AGENT_WORKER_HISTORY_MAX_CHARS");
+    }
+    if worker_config.masking.is_none() {
+        let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .expect("managed Job environment is an array");
+        env.retain(|entry| entry["name"] != "AGENT_WORKER_MASKING");
+    }
+    if worker_config.input_budget.is_none() {
+        let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .expect("managed Job environment is an array");
+        env.retain(|entry| entry["name"] != "AGENT_WORKER_INPUT_BUDGET");
     }
     // An unset optional variable is left out, so the worker's own default applies.
     body.data["spec"]["template"]["spec"]["containers"][0]["env"]
@@ -2000,38 +2120,6 @@ impl PlatformTaskClient {
         Ok(body.get("org_id").and_then(serde_json::Value::as_str).map(str::to_owned))
     }
 
-    /// The plaintext of the deployment's key, for one live run. The platform
-    /// records each issue with the run; the value is not logged here, and an
-    /// error carries the status only.
-    pub async fn model_credential(&self, repo_id: &str, run_id: &str, deployment_id: &str, deployment_version: i32) -> anyhow::Result<String> {
-        self.credential(repo_id, run_id, deployment_id, deployment_version, None).await
-    }
-
-    /// REQ-ACI-016: the key of the advisor deployment the run's profile names, issued like the run's own.
-    pub async fn advisor_credential(&self, repo_id: &str, run_id: &str, deployment_id: &str, deployment_version: i32) -> anyhow::Result<String> {
-        self.credential(repo_id, run_id, deployment_id, deployment_version, Some("advisor")).await
-    }
-
-    async fn credential(&self, repo_id: &str, run_id: &str, deployment_id: &str, deployment_version: i32, role: Option<&str>) -> anyhow::Result<String> {
-        let mut body = serde_json::json!({"deployment_id": deployment_id, "deployment_version": deployment_version});
-        if let Some(role) = role {
-            body["role"] = role.into();
-        }
-        let response = self
-            .http
-            .post(format!("{}/repos/{repo_id}/agent-runs/{run_id}/model-credential", self.base_url))
-            .basic_auth("git", Some(&self.bearer_token))
-            .json(&body)
-            .send()
-            .await?;
-        let status = response.status();
-        if !status.is_success() {
-            anyhow::bail!("platform refused the model credential for deployment {deployment_id}: HTTP {status}");
-        }
-        let body: serde_json::Value = response.json().await?;
-        body.get("value").and_then(serde_json::Value::as_str).map(str::to_owned).ok_or_else(|| anyhow::anyhow!("platform model credential response has no value"))
-    }
-
     /// REQ-ARI-008: the credentials of the registry of the image the run's profile runs, for one live run. `None` when that registry holds none
     /// (anonymous): the Job then gets no pull secret. The password is not logged and an error carries the status only.
     pub async fn registry_pull_credential(&self, repo_id: &str, run_id: &str) -> anyhow::Result<Option<RegistryPullCredential>> {
@@ -2218,6 +2306,14 @@ impl PlatformTaskClient {
         Ok(())
     }
 
+    async fn record_start_diagnostic(&self, target: DiagnosticTarget<'_>, code: StartDiagnosticCode) -> anyhow::Result<()> {
+        let request = StartDiagnosticRequest { operation_key: target.operation.into(), code, run_id: target.run.map(str::to_owned) };
+        let response = self.http.post(format!("{}/repos/{}/tasks/{}/start-diagnostics", self.base_url, target.repo, target.task))
+            .basic_auth("git", Some(&self.bearer_token)).timeout(Duration::from_secs(5)).json(&request).send().await?;
+        if !response.status().is_success() { anyhow::bail!("platform diagnostic write returned HTTP {}", response.status()); }
+        Ok(())
+    }
+
     pub async fn update_managed_intent(
         &self,
         repo_id: &str,
@@ -2301,6 +2397,7 @@ impl PlatformTaskClient {
         escalation_profile: Option<(&str, u32, u32)>,
         provider_retry_delay_seconds: u32,
         model_limit_wait_seconds: u32,
+        max_active_time_seconds: Option<u64>,
     ) -> anyhow::Result<ManagedRetryReservation> {
         let url = format!("{}/repos/{repo_id}/managed-job-intents/{intent_id}/retry", self.base_url);
         let response = self.http.post(url)
@@ -2311,6 +2408,7 @@ impl PlatformTaskClient {
                 "escalation_depth": escalation_depth,
                 "provider_retry_delay_seconds": provider_retry_delay_seconds,
                 "max_model_limit_wait_seconds": model_limit_wait_seconds,
+                "max_active_time_seconds": max_active_time_seconds,
                 "escalation_profile": escalation_profile.map(|(profile_id, profile_version, max_attempts)| serde_json::json!({
                     "profile_id": profile_id, "profile_version": profile_version, "max_attempts": max_attempts
                 }))
@@ -2530,6 +2628,38 @@ impl PlatformTaskClient {
         Ok(response.json().await?)
     }
 
+    /// Read the run's immutable binding, never the current deployment's mode. No setting preserves the direct path.
+    async fn configure_worker_gateway(
+        &self,
+        config: &mut ManagedWorkerConfig,
+        repo_id: &str,
+        run_id: &str,
+        run_secret: &str,
+    ) -> anyhow::Result<bool> {
+        let gateway_url = config.gateway_url.clone();
+        let Some(gateway_url) = gateway_url.as_deref().map(str::trim).filter(|url| !url.is_empty()) else { return Ok(false) };
+        let run = self.agent_run_status(repo_id, run_id).await?;
+        if !matches!(run.gateway_mode.as_deref(), Some("shadow" | "enforce")) { return Ok(false) }
+        let deployment_id = run.deployment_catalog_entity_id.as_deref()
+            .filter(|id| !id.is_empty()).ok_or_else(|| anyhow::anyhow!("gateway run has no pinned deployment identity"))?;
+        let url = reqwest::Url::parse(gateway_url).map_err(|error| anyhow::anyhow!("invalid APP_MODEL_GATEWAY_URL: {error}"))?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            anyhow::bail!("APP_MODEL_GATEWAY_URL must be an HTTP URL");
+        }
+        let base = gateway_url.trim_end_matches('/');
+        config.model_url = format!("{base}/v1/deployments/{deployment_id}");
+        config.gateway_mode = run.gateway_mode.clone();
+        // The same run-scoped PAT as AGENT_WORKER_PLATFORM_TOKEN, not the provider key retained for rollback.
+        config.model_secret_name = run_secret.to_owned();
+        config.model_secret_key = "token".into();
+        if let Some(advisor) = &mut config.advisor {
+            advisor.model_url = format!("{base}/v1/deployments/{}", advisor.deployment_catalog_entity_id);
+            advisor.secret_name = run_secret.to_owned();
+            advisor.secret_key = "token".into();
+        }
+        Ok(true)
+    }
+
     async fn agent_run_status(
         &self,
         repo_id: &str,
@@ -2709,7 +2839,7 @@ impl PlatformTaskClient {
                 if let Err(cancel_error) = self.cancel_agent_run(repo_id, &run.id).await {
                     tracing::error!(run_id = %run.id, %cancel_error, "failed to compensate Agent Run after claim race");
                 }
-                Err(claim_error)
+                Err(claim_error.context(CreatedRunFailure(run.id)))
             }
         }
     }
@@ -2997,8 +3127,8 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
-    if let Some(operation) = adapter.lookup(idempotency_key).await?
-        && adapter.observe(&operation).await?.is_some()
+    if let Some(operation) = adapter.lookup(idempotency_key).await.map_err(|error| error.context(StartFailure(StartDiagnosticCode::JobLookupFailed)))?
+        && adapter.observe(&operation).await.map_err(|error| error.context(StartFailure(StartDiagnosticCode::JobLookupFailed)))?.is_some()
     {
         return Ok(());
     }
@@ -3062,6 +3192,18 @@ async fn settle_intent_without_profile(client: &PlatformTaskClient, intent: &Man
     state
 }
 
+/// A sweep blocked before per-operation reconciliation still explains the already durable attempts.
+async fn diagnose_due_startup(client: &PlatformTaskClient, code: StartDiagnosticCode) {
+    match client.list_due_managed_intents().await {
+        Ok(intents) => for intent in intents { DiagnosticTarget::intent(&intent).report(client, code).await; },
+        Err(error) => tracing::warn!(%error, "startup diagnostics could not enumerate managed intents"),
+    }
+    match client.list_due_managed_retries().await {
+        Ok(retries) => for retry in retries { DiagnosticTarget::retry(&retry).report(client, code).await; },
+        Err(error) => tracing::warn!(%error, "startup diagnostics could not enumerate managed retries"),
+    }
+}
+
 async fn reconcile_managed_intents(
     client: &PlatformTaskClient,
     adapter: &impl AgentExecutionAdapter,
@@ -3073,12 +3215,14 @@ async fn reconcile_managed_intents(
     let intents = client.list_due_managed_intents().await?;
     let repositories: std::collections::HashSet<String> = intents.iter().map(|intent| intent.repo_id.clone()).collect();
     for intent in intents {
+        let target = DiagnosticTarget::intent(&intent);
         let selection = match persisted_profile_selection(catalog, &intent) {
             Ok(selection) => selection,
             Err(error) => {
                 metrics.set_state(ControllerState::Waiting);
                 metrics.blocked();
                 let state = settle_intent_without_profile(client, &intent, &error).await;
+                target.report(client, StartDiagnosticCode::RetryProfileUnavailable).await;
                 tracing::warn!(
                     intent_id = %intent.id,
                     operation_key = %intent.operation_key,
@@ -3113,13 +3257,14 @@ async fn reconcile_managed_intents(
                     ?error,
                     "managed intent reconciliation is blocked by an invalid Job spec"
                 );
+                target.report(client, StartDiagnosticCode::JobSpecInvalid).await;
                 continue;
             }
         };
 
         if intent.state == "job_created"
             && let Some(run_id) = intent.run_id.as_deref() {
-                let run = client.agent_run_status(&intent.repo_id, run_id).await?;
+                let run = target.checked(client, client.agent_run_status(&intent.repo_id, run_id).await, StartDiagnosticCode::CallbackFailed).await?;
                 if is_terminal_agent_run(&run.status) {
                     if continues_after_run(&run) {
                         let retry_context = ManagedJobRetry {
@@ -3129,16 +3274,17 @@ async fn reconcile_managed_intents(
                             operation_key: intent.operation_key.clone(), profile_id: selection.profile.id.clone(),
                             profile_version: selection.profile.version, profile_attempt: 1, escalation_level: 0,
                             root_profile_id: selection.profile.id.clone(), root_profile_version: selection.profile.version,
-                            state: intent.state.clone(), last_error: intent.last_error.clone(), process: None,
+                            state: intent.state.clone(), last_error: intent.last_error.clone(), active_time_remaining_seconds: None, process: None,
                         };
-                        let escalation = escalation_candidate(client, catalog, &retry_context).await?;
-                        let reservation = client.reserve_managed_retry(
+                        let escalation = target.checked(client, escalation_candidate(client, catalog, &retry_context).await, StartDiagnosticCode::RetryProfileUnavailable).await?;
+                        let reservation = target.checked(client, client.reserve_managed_retry(
                             &intent.repo_id, &intent.id, run_id, selection.profile.max_attempts,
                             selection.profile.escalation_depth,
                             escalation.as_ref().map(|(id, version, attempts)| (id.as_str(), *version, *attempts)),
                             selection.profile.provider_retry_delay_seconds,
                             selection.profile.max_model_limit_wait_seconds,
-                        ).await?;
+                            Some(selection.profile.deadline_seconds),
+                        ).await, StartDiagnosticCode::RetryPreparationFailed).await?;
                         tracing::info!(
                             intent_id = %intent.id,
                             parent_run_id = %run_id,
@@ -3180,6 +3326,7 @@ async fn reconcile_managed_intents(
                     %error,
                     "managed Job loss reconciliation is blocked"
                 );
+                target.report(client, StartDiagnosticCode::JobLookupFailed).await;
                 continue;
             }
         }
@@ -3196,6 +3343,7 @@ async fn reconcile_managed_intents(
                     metrics.set_state(ControllerState::Waiting);
                     metrics.blocked();
                     tracing::warn!(intent_id = %intent.id, %run_id, %error, "managed intent reconciliation could not read its Agent Run");
+                    target.report(client, StartDiagnosticCode::CallbackFailed).await;
                     continue;
                 }
             }
@@ -3210,6 +3358,7 @@ async fn reconcile_managed_intents(
                         %error,
                         "managed intent reconciliation could not read its task description"
                     );
+                    target.report(client, StartDiagnosticCode::TaskReadFailed).await;
                     continue;
                 }
             };
@@ -3235,6 +3384,7 @@ async fn reconcile_managed_intents(
                 Ok(result) => result,
                 Err(error) => {
                     if block_intent_on_claim_conflict(client, &intent.repo_id, &intent.id, &error).await {
+                        target.report_error(client, &error, StartDiagnosticCode::ClaimConflict).await;
                         tracing::info!(intent_id = %intent.id, task_id = %intent.task_id, "the task was claimed by another executor; its dispatch intent is ended");
                         continue;
                     }
@@ -3256,6 +3406,7 @@ async fn reconcile_managed_intents(
                         %error,
                         "managed intent reconciliation could not create its Agent Run"
                     );
+                    target.report_error(client, &error, StartDiagnosticCode::RunPreparationFailed).await;
                     continue;
                 }
             };
@@ -3277,6 +3428,7 @@ async fn reconcile_managed_intents(
                     %error,
                     "managed intent reconciliation could not persist Agent Run identity"
                 );
+                target.with_run(&run.id).report(client, StartDiagnosticCode::RunBindingFailed).await;
                 continue;
             }
             (
@@ -3289,6 +3441,7 @@ async fn reconcile_managed_intents(
             )
         };
 
+        let target = target.with_run(&run_id);
         let Some(repository_change_id) = repository_change_id else {
             metrics.set_state(ControllerState::Waiting);
             metrics.blocked();
@@ -3308,15 +3461,16 @@ async fn reconcile_managed_intents(
                 %error,
                 "managed intent reconciliation is blocked without repository change trace"
             );
+            target.report(client, StartDiagnosticCode::TraceMissing).await;
             continue;
         };
 
-        let process = process_for_run(
+        let process = target.checked(client, process_for_run(
             catalog,
             &selection.profile,
             selection.runtime.role,
             intent.process.as_ref(),
-        )?;
+        ), StartDiagnosticCode::ProcessUnavailable).await?;
         let advisor = advisor_for_run(catalog, &selection.profile, selection.runtime.role);
         match submit_managed_once(adapter, &spec.operation_key, || {
             adapter.submit(
@@ -3332,6 +3486,8 @@ async fn reconcile_managed_intents(
                     resolved_skillsets: resolved_skillsets.as_ref(),
                     worker_platform_base_url,
                     role: selection.runtime.role,
+                    max_model_rounds: selection.profile.max_model_rounds,
+                    max_tool_calls: selection.profile.max_tool_calls,
                     process,
                     advisor,
                     platform: client,
@@ -3341,7 +3497,7 @@ async fn reconcile_managed_intents(
         .await
         {
             Ok(()) => {
-                client
+                target.checked(client, client
                     .update_managed_intent(
                         &intent.repo_id,
                         &intent.id,
@@ -3349,7 +3505,7 @@ async fn reconcile_managed_intents(
                         Some(&run_id),
                         None,
                     )
-                    .await?;
+                    .await, StartDiagnosticCode::JobBindingFailed).await?;
                 metrics.claim();
                 tracing::info!(
                     intent_id = %intent.id,
@@ -3357,10 +3513,12 @@ async fn reconcile_managed_intents(
                     run_id = %run_id,
                     "managed intent reconciled from the durable platform ledger"
                 );
+                target.report(client, StartDiagnosticCode::JobConfirmed).await;
             }
             Err(error) => {
                 metrics.set_state(ControllerState::Waiting);
                 metrics.blocked();
+                target.report(client, start_failure_code(&error, StartDiagnosticCode::JobSubmitUnknown)).await;
                 if error.downcast_ref::<GrantLostAfterRestart>().is_some() {
                     match end_intent_whose_run_cannot_start(client, &intent, &run_id, Some(&error)).await {
                         Ok(_) => tracing::warn!(intent_id = %intent.id, %run_id, "managed intent ended: its Agent Run grant was lost with a controller restart; the run is cancelled"),
@@ -3498,33 +3656,48 @@ async fn reconcile_managed_retries(
                 let _ = client.update_managed_retry(&retry.repo_id, &retry.id, "blocked", Some(&message)).await;
                 metrics.blocked();
                 tracing::warn!(retry_id = %retry.id, %error, "managed retry profile is unavailable");
+                DiagnosticTarget::retry(&retry).report(client, StartDiagnosticCode::RetryProfileUnavailable).await;
                 continue;
             }
         };
-        let spec = match agent_controller_core::build_job_spec(&retry.operation_key, &selection.profile_selection()) {
+        let mut retry_profile = selection.profile_selection();
+        if let Some(remaining) = retry.active_time_remaining_seconds {
+            retry_profile.profile.deadline_seconds = retry_profile.profile.deadline_seconds.min(remaining);
+        }
+        let spec = match agent_controller_core::build_job_spec(&retry.operation_key, &retry_profile) {
             Ok(value) => value,
             Err(error) => {
                 let message = format!("{error:?}");
                 let _ = client.update_managed_retry(&retry.repo_id, &retry.id, "blocked", Some(&message)).await;
                 metrics.blocked();
                 tracing::warn!(retry_id = %retry.id, ?error, "managed retry Job spec is invalid");
+                DiagnosticTarget::retry(&retry).report(client, StartDiagnosticCode::JobSpecInvalid).await;
                 continue;
             }
         };
         if retry.state == "job_created" {
-            let run = client.agent_run_status(&retry.repo_id, &retry.child_run_id).await?;
+            let run = DiagnosticTarget::retry(&retry).checked(client, client.agent_run_status(&retry.repo_id, &retry.child_run_id).await, StartDiagnosticCode::CallbackFailed).await?;
             if is_terminal_agent_run(&run.status) {
                 if continues_after_run(&run) {
-                    let escalation = escalation_candidate(client, catalog, &retry).await?;
-                    let root_depth = catalog.profiles.iter()
-                        .find(|profile| profile.id == retry.root_profile_id && profile.version == retry.root_profile_version)
-                        .map(|profile| profile.escalation_depth).unwrap_or(0);
-                    let reservation = client.reserve_managed_retry(
+                    let escalation = DiagnosticTarget::retry(&retry).checked(client, escalation_candidate(client, catalog, &retry).await, StartDiagnosticCode::RetryProfileUnavailable).await?;
+                    let root_profile = catalog.profiles.iter()
+                        .find(|profile| profile.id == retry.root_profile_id && profile.version == retry.root_profile_version);
+                    let root_depth = root_profile.map(|profile| profile.escalation_depth).unwrap_or(0);
+                    let root_active_time = root_profile.map(|profile| profile.deadline_seconds);
+                    if retry.active_time_remaining_seconds.is_some() && root_active_time.is_none() {
+                        let message = "the root profile is unavailable; the active-time chain budget cannot be renewed";
+                        let _ = client.update_managed_retry(&retry.repo_id, &retry.id, "blocked", Some(message)).await;
+                        metrics.blocked();
+                        DiagnosticTarget::retry(&retry).report(client, StartDiagnosticCode::RetryProfileUnavailable).await;
+                        continue;
+                    }
+                    let reservation = DiagnosticTarget::retry(&retry).checked(client, client.reserve_managed_retry(
                         &retry.repo_id, &retry.intent_id, &retry.child_run_id, selection.profile.max_attempts,
                         root_depth, escalation.as_ref().map(|(id, version, attempts)| (id.as_str(), *version, *attempts)),
                         selection.profile.provider_retry_delay_seconds,
                         selection.profile.max_model_limit_wait_seconds,
-                    ).await?;
+                        root_active_time,
+                    ).await, StartDiagnosticCode::RetryPreparationFailed).await?;
                     if reservation.decision == "retry_reserved" {
                         tracing::info!(intent_id = %retry.intent_id, parent_run_id = %retry.child_run_id, "bounded managed retry reserved");
                     } else {
@@ -3543,9 +3716,9 @@ async fn reconcile_managed_retries(
             }
         }
 
-        let operation = adapter.lookup(&retry.operation_key).await?;
+        let operation = DiagnosticTarget::retry(&retry).checked(client, adapter.lookup(&retry.operation_key).await, StartDiagnosticCode::JobLookupFailed).await?;
         if let Some(operation) = operation
-            && adapter.observe(&operation).await?.is_some()
+            && DiagnosticTarget::retry(&retry).checked(client, adapter.observe(&operation).await, StartDiagnosticCode::JobLookupFailed).await?.is_some()
         {
             if retry.state != "job_created" {
                 client.update_managed_retry(&retry.repo_id, &retry.id, "job_created", None).await?;
@@ -3561,6 +3734,7 @@ async fn reconcile_managed_retries(
                 let _ = client.update_managed_retry_from(&retry.repo_id, &retry.id, "blocked", Some(&message), Some(&retry.state)).await;
                 metrics.blocked();
                 tracing::warn!(retry_id = %retry.id, run_id = %retry.child_run_id, %error, "managed retry run preparation failed");
+                DiagnosticTarget::retry(&retry).report(client, start_failure_code(&error, StartDiagnosticCode::RetryPreparationFailed)).await;
                 continue;
             }
         };
@@ -3568,16 +3742,17 @@ async fn reconcile_managed_retries(
             client.update_managed_retry(&retry.repo_id, &retry.id, "run_created", None).await?;
         }
         let Some(repository_change_id) = task.repository_change_id.as_deref() else {
+            DiagnosticTarget::retry(&retry).report(client, StartDiagnosticCode::TraceMissing).await;
             client.update_managed_retry(&retry.repo_id, &retry.id, "blocked", Some("missing repository change trace")).await?;
             metrics.blocked();
             continue;
         };
-        let process = process_for_run(
+        let process = DiagnosticTarget::retry(&retry).checked(client, process_for_run(
             catalog,
             &selection.profile,
             selection.runtime.role,
             retry.process.as_ref(),
-        )?;
+        ), StartDiagnosticCode::ProcessUnavailable).await?;
         let advisor = advisor_for_run(catalog, &selection.profile, selection.runtime.role);
         match submit_managed_once(adapter, &retry.operation_key, || {
             adapter.submit(ManagedCreateRequest {
@@ -3592,6 +3767,8 @@ async fn reconcile_managed_retries(
                 resolved_skillsets: task.resolved_skillsets.as_ref(),
                 worker_platform_base_url,
                 role: selection.runtime.role,
+                max_model_rounds: selection.profile.max_model_rounds,
+                max_tool_calls: selection.profile.max_tool_calls,
                 process,
                 advisor,
                 platform: client,
@@ -3600,7 +3777,8 @@ async fn reconcile_managed_retries(
         .await
         {
             Ok(()) => {
-                client.update_managed_retry(&retry.repo_id, &retry.id, "job_created", None).await?;
+                DiagnosticTarget::retry(&retry).checked(client, client.update_managed_retry(&retry.repo_id, &retry.id, "job_created", None).await, StartDiagnosticCode::JobBindingFailed).await?;
+                DiagnosticTarget::retry(&retry).report(client, StartDiagnosticCode::JobConfirmed).await;
                 metrics.claim();
                 tracing::info!(retry_id = %retry.id, parent_run_id = %retry.parent_run_id, run_id = %run.id, attempt = retry.attempt, "managed retry Job created");
             }
@@ -3609,6 +3787,7 @@ async fn reconcile_managed_retries(
                 let _ = client.update_managed_retry(&retry.repo_id, &retry.id, "run_created", Some(&message)).await;
                 metrics.blocked();
                 tracing::warn!(retry_id = %retry.id, run_id = %run.id, %error, "managed retry remains due for reconciliation");
+                DiagnosticTarget::retry(&retry).report(client, start_failure_code(&error, StartDiagnosticCode::JobSubmitUnknown)).await;
             }
         }
     }
@@ -3666,8 +3845,10 @@ async fn dispatch_managed_plan(
     metrics: &ControllerMetrics,
     plan: &agent_controller_core::DispatchPlan,
 ) -> anyhow::Result<()> {
+        let target = DiagnosticTarget::plan(plan);
         let catalog_now = metrics.catalog.current();
         let Some(catalog) = &catalog_now else {
+            target.report(client, StartDiagnosticCode::CatalogUnavailable).await;
             tracing::warn!(task_id = %plan.task_id, "managed dispatch blocked: profile catalog is not configured");
             return Ok(());
         };
@@ -3677,6 +3858,7 @@ async fn dispatch_managed_plan(
             Err(error) => {
                 metrics.blocked();
                 tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: invalid process profile binding");
+                target.report(client, StartDiagnosticCode::BindingInvalid).await;
                 return Ok(());
             }
         };
@@ -3687,6 +3869,7 @@ async fn dispatch_managed_plan(
             Ok(org) => org,
             Err(error) => {
                 tracing::warn!(task_id = %plan.task_id, repo_id = %plan.repo_id, %error, "could not resolve the repository's organization; organization-scoped profile rules cannot apply to this dispatch");
+                target.report(client, StartDiagnosticCode::RepositoryLookupFailed).await;
                 None
             }
         };
@@ -3720,6 +3903,7 @@ async fn dispatch_managed_plan(
                 metrics.set_state(ControllerState::Waiting);
                 metrics.blocked();
                 tracing::warn!(task_id = %plan.task_id, ?error, "managed dispatch blocked: no eligible profile");
+                target.report(client, StartDiagnosticCode::NoEligibleProfile).await;
                 return Ok(());
             }
         };
@@ -3739,6 +3923,7 @@ async fn dispatch_managed_plan(
             metrics.set_state(ControllerState::Waiting);
             metrics.blocked();
             tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: selection explanation could not be persisted");
+            target.report(client, StartDiagnosticCode::SelectionPersistenceFailed).await;
             return Ok(());
         }
         if capacity_wait > Duration::ZERO {
@@ -3749,6 +3934,7 @@ async fn dispatch_managed_plan(
             Err(error) => {
                 metrics.blocked();
                 tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: the profile's process could not be resolved");
+                target.report(client, StartDiagnosticCode::ProcessUnavailable).await;
                 return Ok(());
             }
         };
@@ -3771,6 +3957,7 @@ async fn dispatch_managed_plan(
                 metrics.set_state(ControllerState::Waiting);
                 metrics.blocked();
                 tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: durable intent could not be reserved");
+                target.report(client, start_failure_code(&error, StartDiagnosticCode::ReservationFailed)).await;
                 return Ok(());
             }
         };
@@ -3791,13 +3978,15 @@ async fn dispatch_managed_plan(
                 actual_version = intent.profile_version,
                 "managed dispatch blocked: durable intent profile changed"
             );
+            DiagnosticTarget::intent(&intent).report(client, StartDiagnosticCode::ProfileMismatch).await;
             return Ok(());
         }
-        let intent = match client.acquire_managed_intent_lease(intent).await {
+        let intent = match client.acquire_managed_intent_lease(intent.clone()).await {
             Ok(intent) => intent,
             Err(error) => {
                 metrics.redelivery();
                 tracing::debug!(task_id = %plan.task_id, %error, "managed intent is already being reconciled by another controller");
+                DiagnosticTarget::intent(&intent).report(client, StartDiagnosticCode::LeaseUnavailable).await;
                 return Ok(());
             }
         };
@@ -3817,6 +4006,7 @@ async fn dispatch_managed_plan(
                     metrics.set_state(ControllerState::Waiting);
                     metrics.blocked();
                     tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: task description could not be read");
+                    DiagnosticTarget::intent(&intent).report(client, StartDiagnosticCode::TaskReadFailed).await;
                     return Ok(());
                 }
             };
@@ -3844,10 +4034,12 @@ async fn dispatch_managed_plan(
                 Ok(result) => result,
                 Err(error) => {
                     if block_intent_on_claim_conflict(client, &plan.repo_id, &intent.id, &error).await {
+                        DiagnosticTarget::intent(&intent).report_error(client, &error, StartDiagnosticCode::ClaimConflict).await;
                         tracing::info!(task_id = %plan.task_id, "the task was claimed by another executor; its dispatch intent is ended");
                         return Ok(());
                     }
                     leave_intent_pending_after_dispatch_error(client, &plan.repo_id, &intent.id, &error).await;
+                    DiagnosticTarget::intent(&intent).report_error(client, &error, StartDiagnosticCode::RunPreparationFailed).await;
                     tracing::warn!(task_id = %plan.task_id, %error, "managed controller could not create and claim task");
                     return Ok(());
                 }
@@ -3865,6 +4057,7 @@ async fn dispatch_managed_plan(
                 metrics.set_state(ControllerState::Waiting);
                 metrics.blocked();
                 tracing::warn!(task_id = %plan.task_id, run_id = %run.id, %error, "managed dispatch blocked: Agent Run identity was not durably recorded");
+                DiagnosticTarget::intent(&intent).with_run(&run.id).report(client, StartDiagnosticCode::RunBindingFailed).await;
                 return Ok(());
             }
             (
@@ -3878,6 +4071,7 @@ async fn dispatch_managed_plan(
                 task.resolved_skillsets,
             )
         };
+        let target = DiagnosticTarget::intent(&intent).with_run(&run_id);
         let Some(repository_change_id) = repository_change_id else {
             metrics.set_state(ControllerState::Waiting);
             metrics.blocked();
@@ -3897,6 +4091,7 @@ async fn dispatch_managed_plan(
                 %error,
                 "managed dispatch blocked without repository change trace"
             );
+            target.report(client, StartDiagnosticCode::TraceMissing).await;
             return Ok(());
         };
         let namespace = std::env::var("APP_AGENT_CONTROLLER_NAMESPACE")
@@ -3915,12 +4110,12 @@ async fn dispatch_managed_plan(
         ) {
             (Ok(spec), Ok(worker_url), Ok(kubernetes)) => {
                 let role = dispatch_role(&plan.skill_tags);
-                let process = process_for_run(
+                let process = target.checked(client, process_for_run(
                     catalog,
                     &selection.profile,
                     role,
                     intent.process.as_ref(),
-                )?;
+                ), StartDiagnosticCode::ProcessUnavailable).await?;
                 let advisor =
                     advisor_for_run(catalog, &selection.profile, role);
                 submit_managed_once(&kubernetes, &spec.operation_key, || {
@@ -3936,6 +4131,8 @@ async fn dispatch_managed_plan(
                         resolved_skillsets: resolved_skillsets.as_ref(),
                         worker_platform_base_url: &worker_url,
                         role,
+                        max_model_rounds: selection.profile.max_model_rounds,
+                        max_tool_calls: selection.profile.max_tool_calls,
                         process,
                         advisor,
                         platform: client,
@@ -3943,15 +4140,16 @@ async fn dispatch_managed_plan(
                 })
                 .await
             }
-            (Err(error), _, _) => Err(anyhow::anyhow!(format!("{error:?}"))),
+            (Err(error), _, _) => Err(anyhow::anyhow!(format!("{error:?}")).context(StartFailure(StartDiagnosticCode::JobSpecInvalid))),
             (_, Err(_), _) => Err(anyhow::anyhow!(
                 "worker-visible platform base URL is not configured"
-            )),
-            (_, _, Err(error)) => Err(error),
+            ).context(StartFailure(StartDiagnosticCode::WorkerUrlMissing))),
+            (_, _, Err(error)) => Err(error.context(StartFailure(StartDiagnosticCode::KubernetesUnavailable))),
         };
         match job_result {
             Ok(()) => {
-                client
+                target.report(client, StartDiagnosticCode::JobConfirmed).await;
+                target.checked(client, client
                     .update_managed_intent(
                         &plan.repo_id,
                         &intent.id,
@@ -3959,7 +4157,7 @@ async fn dispatch_managed_plan(
                         Some(&run_id),
                         None,
                     )
-                    .await?;
+                    .await, StartDiagnosticCode::JobBindingFailed).await?;
                 metrics.claim();
                 tracing::info!(
                     task_id = %plan.task_id,
@@ -3971,6 +4169,7 @@ async fn dispatch_managed_plan(
                 );
             }
             Err(error) => {
+                target.report(client, start_failure_code(&error, StartDiagnosticCode::JobSubmitUnknown)).await;
                 metrics.set_state(ControllerState::Waiting);
                 metrics.blocked();
                 let error_text = error.to_string();
@@ -4101,14 +4300,18 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                         metrics.set_state(ControllerState::Waiting);
                                         metrics.blocked();
                                         tracing::warn!("durable managed intent reconciliation is blocked: worker-visible platform base URL is not configured");
+                                        diagnose_due_startup(client, StartDiagnosticCode::WorkerUrlMissing).await;
                                     }
                                 }
+                            } else {
+                                diagnose_due_startup(client, StartDiagnosticCode::CatalogUnavailable).await;
                             }
                         }
                         Err(error) => {
                             metrics.set_state(ControllerState::Waiting);
                             metrics.blocked();
                             tracing::warn!(%error, "recovery Job reconciliation cannot connect to Kubernetes");
+                            diagnose_due_startup(client, StartDiagnosticCode::KubernetesUnavailable).await;
                         }
                     }
                 }
@@ -4177,6 +4380,8 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                     continue;
                                 }
                             };
+                            resumed.max_model_rounds = selection.profile.max_model_rounds;
+                            resumed.max_tool_calls = selection.profile.max_tool_calls;
                             let operation_key = format!("recovery:{}:{}", recovery.repo_id, recovery.checkpoint_id);
                             let spec = match agent_controller_core::build_job_spec(&operation_key, &selection) {
                                 Ok(spec) => spec,
@@ -4287,11 +4492,12 @@ impl std::error::Error for ConfigError {}
 
 #[cfg(test)]
 mod tests {
+    include!("controller_gateway_tests.rs");
     /// REQ-ACI-022: the worker reports `verified_noop` as `completed`; the controller must still ask the
     /// server, or an attempt that did nothing would end the chain as a success.
     #[test]
     fn a_completed_verified_noop_goes_to_the_server_for_its_decision() {
-        let run = |status: &str, outcome: Option<&str>| AgentRunStatusResponse { status: status.into(), outcome: outcome.map(str::to_owned) };
+        let run = |status: &str, outcome: Option<&str>| AgentRunStatusResponse { status: status.into(), outcome: outcome.map(str::to_owned), agent_task_id: None, gateway_mode: None, deployment_catalog_entity_id: None };
         assert!(continues_after_run(&run("completed", Some("verified_noop"))));
         assert!(continues_after_run(&run("failed", Some("verified_noop"))));
         assert!(continues_after_run(&run("failed", Some("failed"))));
@@ -4331,6 +4537,98 @@ mod tests {
     }
 
     const TASK_OPEN: &str = r#"{"id":"t","status":"open","claimed_by":null,"repository_change_id":"c","description":"d"}"#;
+
+    #[tokio::test]
+    async fn missing_catalog_persists_a_pre_run_diagnostic() {
+        let (base, seen) = recording_platform(vec![("POST /repos/r/tasks/t/start-diagnostics", "204 No Content", "")]).await;
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        let plan = agent_controller_core::DispatchPlan {
+            repo_id: "r".into(), task_id: "t".into(), operation_key: "managed:r:t".into(),
+            decision: agent_controller_core::DispatchDecision::ManagedWorker, skill_tags: vec![],
+        };
+        dispatch_managed_plan(&client, &ControllerMetrics::default(), &plan).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["POST /repos/r/tasks/t/start-diagnostics"], "a configuration failure must survive the controller log, without creating a run");
+    }
+
+    /// Real dispatcher boundaries, through the HTTP client used by production. Error bodies must never become diagnostic text.
+    #[tokio::test]
+    async fn start_diagnostics_cover_selection_reservation_and_budget_refusals() {
+        use axum::{body::Bytes, http::{Method, Uri}};
+        #[derive(Default)]
+        struct Platform { mode: &'static str, facts: Mutex<Vec<serde_json::Value>>, calls: Mutex<Vec<String>> }
+        async fn handle(State(state): State<Arc<Platform>>, method: Method, uri: Uri, body: Bytes) -> (StatusCode, axum::Json<serde_json::Value>) {
+            let path = uri.path();
+            state.calls.lock().unwrap().push(format!("{method} {path}"));
+            let json = |status, value| (status, axum::Json(value));
+            if path.ends_with("/start-diagnostics") {
+                state.facts.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+                return json(StatusCode::NO_CONTENT, serde_json::Value::Null);
+            }
+            if path.ends_with("/dispatch-evaluation") { return json(StatusCode::NO_CONTENT, serde_json::Value::Null); }
+            if path == "/repos/r" { return json(StatusCode::OK, serde_json::json!({"org_id": null, "clone_path": "org/repo"})); }
+            if path == "/repos/r/tasks/t" { return json(StatusCode::OK, serde_json::from_str(TASK_OPEN).unwrap()); }
+            if path == "/repos/r/agent-runs" {
+                return if matches!(state.mode, "secret" | "reject") { json(StatusCode::CREATED, serde_json::from_str(RUN).unwrap()) }
+                    else { json(StatusCode::TOO_MANY_REQUESTS, serde_json::json!({"code": "token_budget", "retry_at": "2030-01-01T00:00:00Z"})) };
+            }
+            if path.ends_with("/claim") { return json(StatusCode::OK, serde_json::from_str(TASK_OWN_CLAIM).unwrap()); }
+            if path == "/repos/r/managed-job-intents" && state.mode == "reserve" {
+                return json(StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({"error": "secret=do-not-persist"}));
+            }
+            if path == "/managed-job-intents/due" {
+                let run = (state.mode == "submit").then_some("run-1");
+                return json(StatusCode::OK, serde_json::json!([{"id": "i", "repo_id": "r", "task_id": "t", "dedup_key": "managed:r:t", "operation_key": "managed:r:t", "profile_id": "weak", "profile_version": 1, "attempt": 1, "run_id": run, "state": "pending", "last_error": null, "lease_owner": "11111111-1111-4111-8111-111111111111"}]));
+            }
+            if path == "/repos/r/agent-runs/run-1" { return json(StatusCode::OK, serde_json::json!({"status": "created"})); }
+            if path.ends_with("/registry-pull-credential") { return json(StatusCode::NO_CONTENT, serde_json::Value::Null); }
+            if path == "/product-process-executions/cancelling-work" || path.ends_with("/product-process-executions/pausing") {
+                return json(StatusCode::OK, serde_json::json!([]));
+            }
+            let update: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            json(StatusCode::OK, serde_json::json!({"id": "i", "repo_id": "r", "task_id": "t", "dedup_key": "managed:r:t", "operation_key": "managed:r:t", "profile_id": "weak", "profile_version": 1, "attempt": 1, "run_id": update.get("run_id"), "state": update["state"].as_str().unwrap_or("pending"), "last_error": null, "lease_owner": "11111111-1111-4111-8111-111111111111"}))
+        }
+        for (mode, expected) in [("no_profile", "no_eligible_profile"), ("reserve", "reservation_failed"), ("budget", "provider_limit"),
+            ("submit", "job_submit_unknown"), ("secret", "model_secret_failed"), ("reject", "job_submit_rejected")] {
+            let state = Arc::new(Platform { mode, ..Default::default() });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new().fallback(handle).with_state(state.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            let metrics = ControllerMetrics::default();
+            let mut profile = catalog_profile();
+            profile.capabilities = vec!["explore".into()];
+            let catalog = agent_controller_core::DispatchCatalog {
+                profiles: if mode == "no_profile" { vec![] } else { vec![profile] },
+                // A key in the platform SecretStore reaches the model only through the gateway, which this platform stand-in has none of: that
+                // run stops with `model_secret_failed` (mode "secret"). The Job the cluster refuses is one with a key the cluster holds.
+                deployments: vec![if mode == "reject" {
+                    agent_controller_core::ModelDeployment { credential_ref: agent_controller_core::SecretRef { store: "kubernetes".into(), name: "model-key".into(), version: Some(1) }, ..test_deployment() }
+                } else { test_deployment() }],
+                runtimes: vec![agent_controller_core::ProfileRuntime { profile_id: "weak".into(), profile_version: 1, organization_id: None,
+                    role: agent_controller_core::ProfileRole::Explore, deployment_id: "dep".into(), deployment_version: 1,
+                    priority: 0, max_concurrency: 1, allowed_networks: vec![] }],
+                ..Default::default()
+            };
+            metrics.catalog.seed_env(Some(catalog.clone()));
+            let client = PlatformTaskClient::new(&base, "pat").unwrap();
+            let plan = agent_controller_core::DispatchPlan { repo_id: "r".into(), task_id: "t".into(), operation_key: "managed:r:t".into(),
+                decision: agent_controller_core::DispatchDecision::ManagedWorker, skill_tags: vec!["explore".into()] };
+            if matches!(mode, "submit" | "secret" | "reject") {
+                let (cluster, _) = fake_cluster(mode == "reject").await;
+                if mode == "submit" {
+                    reconcile_managed_intents(&client, &RecordingExecutionAdapter::default(), &cluster, &catalog, "http://worker", &metrics).await.unwrap();
+                } else {
+                    reconcile_managed_intents(&client, &cluster, &cluster, &catalog, "http://worker", &metrics).await.unwrap();
+                }
+            } else { dispatch_managed_plan(&client, &metrics, &plan).await.unwrap(); }
+            let facts = state.facts.lock().unwrap();
+            assert!(facts.iter().any(|fact| fact["code"] == expected), "{mode}: {facts:?}");
+            assert!(!serde_json::to_string(&*facts).unwrap().contains("do-not-persist"));
+            if matches!(mode, "submit" | "secret" | "reject") { assert!(facts.iter().any(|fact| fact["run_id"] == "run-1")); }
+            if !matches!(mode, "secret" | "reject") { assert!(!state.calls.lock().unwrap().iter().any(|call| call.ends_with("/claim")), "no run was admitted"); }
+            server.abort();
+        }
+    }
     const TASK_TAKEN: &str = r#"{"id":"t","status":"in_progress","claimed_by":"somebody","repository_change_id":"c","description":"d"}"#;
     const TASK_OWN_CLAIM: &str = r#"{"id":"t","status":"in_progress","claimed_by":"controller","repository_change_id":"c","description":"d"}"#;
     const RUN: &str = r#"{"id":"run-1","status":"created","grant_id":"g","grant_token":"tok"}"#;
@@ -4349,7 +4647,7 @@ mod tests {
                 version: Some(1),
             },
             skills: None,
-            history: None,
+            history: None, masking: None, input_budget: None, unready_reason: None,
             capabilities: vec![],
             ready: true,
             max_concurrency: 1,
@@ -4426,10 +4724,11 @@ mod tests {
             id: id.into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: depth, advisor_consultations_per_attempt: 0, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: depth, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
         };
         let runtime = |id: &str, priority: i32| agent_controller_core::ProfileRuntime {
             profile_id: id.into(), profile_version: 1, role: agent_controller_core::ProfileRole::Coding,
+            organization_id: None,
             deployment_id: "model".into(), deployment_version: 1, priority, max_concurrency: 1, allowed_networks: Vec::new(),
         };
         let catalog = agent_controller_core::DispatchCatalog {
@@ -4440,7 +4739,7 @@ mod tests {
                 id: "model".into(), version: 1, provider: "openai-compatible".into(), model_id: "model".into(),
                 base_url: "https://model.internal/v1".into(), compatibility_profile: "openai-chat-completions-v1".into(),
                 credential_ref: agent_controller_core::SecretRef { store: "kubernetes".into(), name: "model-credentials".into(), version: Some(1) },
-                capabilities: vec!["streaming".into(), "tool_calling".into()], ready: true, max_concurrency: 1, skills: None, history: None,
+                capabilities: vec!["streaming".into(), "tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1, skills: None, history: None, masking: None, input_budget: None,
              request_timeout_seconds: None, }],
             runtimes: vec![runtime("weak", 1), runtime("strong", 2)],
             assignments: Vec::new(),
@@ -4454,7 +4753,7 @@ mod tests {
             id: "retry-1".into(), intent_id: "i".into(), repo_id: "r".into(), task_id: "t".into(), attempt: 2,
             parent_run_id: "run-1".into(), child_run_id: "run-2".into(), operation_key: "o".into(),
             profile_id: "weak".into(), profile_version: 1, profile_attempt: 2, escalation_level: 0,
-            root_profile_id: "weak".into(), root_profile_version: 1, state: "job_created".into(), last_error: None, process: None,
+            root_profile_id: "weak".into(), root_profile_version: 1, state: "job_created".into(), last_error: None, active_time_remaining_seconds: None, process: None,
         };
         let offered = escalation_candidate(&client, &catalog, &retry).await.unwrap();
         assert_eq!(offered.map(|(id, version, _)| (id, version)), Some(("strong".to_owned(), 1)));
@@ -4742,41 +5041,6 @@ mod tests {
         assert!(client.repository_org_id("nope").await.is_err(), "an unknown repository is an error, not a silent None");
     }
 
-    #[tokio::test]
-    async fn the_model_key_is_fetched_for_the_run_and_a_refusal_carries_no_value() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let log = seen.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else { return };
-                let log = log.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
-                    log.lock().unwrap().push(head.clone());
-                    let (status, body) = if head.starts_with("POST /repos/r1/agent-runs/live/model-credential ") {
-                        ("200 OK", r#"{"name":"k","version":1,"value":"sk-fetched"}"#)
-                    } else {
-                        ("409 Conflict", r#"{"error":"the run is not live"}"#)
-                    };
-                    let reply = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
-                    let _ = socket.write_all(reply.as_bytes()).await;
-                });
-            }
-        });
-        let client = PlatformTaskClient::new(&base, "pat").unwrap();
-        assert_eq!(client.model_credential("r1", "live", "dep-a", 3).await.unwrap(), "sk-fetched");
-        let request = seen.lock().unwrap()[0].clone();
-        let lowered = request.to_lowercase();
-        assert!(lowered.contains("authorization: basic") && request.contains(r#"{"deployment_id":"dep-a","deployment_version":3}"#), "{request}");
-        let error = client.model_credential("r1", "ended", "dep-a", 3).await.unwrap_err().to_string();
-        assert!(error.contains("409") && error.contains("dep-a"), "{error}");
-    }
-
     /// REQ-ARI-008: the credentials of the registry of the run's image are asked of the platform for this run; `204` is an anonymous registry
     /// (`None`), a refusal is an error that names the run and the status and holds nothing the platform said, and the password is not in what
     /// a log line can print.
@@ -4889,14 +5153,12 @@ mod tests {
     }
 
     #[test]
-    fn the_run_secret_carries_the_model_key_only_for_a_platform_held_key() {
-        let plain = managed_run_secret("agent-managed-run-r", "r", "grant", None, None);
-        assert_eq!(plain["stringData"], serde_json::json!({"token": "grant"}), "a cluster-held key adds nothing");
-        let held = managed_run_secret("agent-managed-run-r", "r", "grant", Some("sk-1"), None);
-        assert_eq!(held["stringData"], serde_json::json!({"token": "grant", "model_api_key": "sk-1"}));
-        assert_eq!(held["immutable"], true);
-        // The cleanup selects the Secret by this label; the key must go with it.
-        assert_eq!(held["metadata"]["labels"]["platform.example/managed-run"], "r");
+    fn the_run_secret_carries_the_grant_and_no_provider_key() {
+        let secret = managed_run_secret("agent-managed-run-r", "r", "grant");
+        assert_eq!(secret["stringData"], serde_json::json!({"token": "grant"}));
+        assert_eq!(secret["immutable"], true);
+        // The cleanup selects the Secret by this label; the grant must go with it.
+        assert_eq!(secret["metadata"]["labels"]["platform.example/managed-run"], "r");
     }
 
     #[test]
@@ -4979,15 +5241,15 @@ mod tests {
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(),
-            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180,
+            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256,
             worker_mode: "coding".into(),
             skills: None,
             stage_skillsets: None,
-            history_max_chars: None,
+            history_max_chars: None, masking: None, input_budget: None,
             process: None, advisor: None,
             validation_image: None,
             evidence_test_command: None,
-            deployment_trace: None,
+            deployment_trace: None, gateway_url: None, gateway_mode: None,
         }
     }
 
@@ -5020,7 +5282,7 @@ mod tests {
         agent_controller_core::AgentProfile { unready_reason: None,
             id: "weak".into(), version: 1, ready: true, capabilities: vec![], allowed_tools: vec![], isolation: agent_controller_core::IsolationClass::Standard,
             image_digest: "x@sha256:y".into(), service_account: "sa".into(), cpu_limit: "1".into(), memory_limit: "1Gi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 1, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 1, max_model_rounds: 32, max_tool_calls: 256, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
         }
     }
 
@@ -5037,9 +5299,9 @@ mod tests {
             base_ref: "master".into(), model_url: "https://model.internal/v1".into(), model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(), model_secret_key: "api_key".into(), task_prompt: "Implement the task".into(),
             check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(),
-            tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, worker_mode: "coding".into(), skills: None,
+            tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256, worker_mode: "coding".into(), skills: None,
             stage_skillsets: None,
-            history_max_chars: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None,
+            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None, gateway_url: None, gateway_mode: None,
         }
     }
 
@@ -5157,11 +5419,11 @@ mod tests {
     }
 
     /// REQ-ACI-016: the Job carries the advisor under the advisor's own key. Its secret reference is not
-    /// the executor's, and the run Secret holds both keys side by side, so no one key stands for two models.
+    /// the executor's, so no one key stands for two models.
     #[test]
     fn the_job_gets_the_advisors_own_key_beside_the_executors() {
         let mut config = test_worker_config();
-        config.advisor = Some(AdvisorSettings { deployment_catalog_entity_id: "advisor-deployment-id".into(), model_url: "https://strong.internal/v1".into(), model_id: "strong-model".into(), secret_name: "agent-managed-run-1".into(), secret_key: ADVISOR_KEY_IN_RUN_SECRET.into(), request_timeout_seconds: 180 });
+        config.advisor = Some(AdvisorSettings { deployment_catalog_entity_id: "advisor-deployment-id".into(), model_url: "https://strong.internal/v1".into(), model_id: "strong-model".into(), secret_name: "agent-managed-run-1".into(), secret_key: "api_key".into(), request_timeout_seconds: 180 });
         let spec = test_job_spec();
         let manifest = serde_json::to_value(job_manifest_for_run(&spec, "agent-managed-run-1", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
         let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap();
@@ -5171,12 +5433,12 @@ mod tests {
         assert_eq!(named("AGENT_WORKER_ADVISOR_MODEL_ID").unwrap()["value"], "strong-model");
         let advisor_key = named("AGENT_WORKER_ADVISOR_API_KEY").unwrap()["valueFrom"]["secretKeyRef"].clone();
         let executor_key = named("AGENT_WORKER_MODEL_API_KEY").unwrap()["valueFrom"]["secretKeyRef"].clone();
-        assert_eq!(advisor_key["key"], "advisor_api_key");
+        assert_eq!(advisor_key["key"], "api_key");
         assert_ne!(advisor_key, executor_key, "the advisor never reads the executor's key");
         assert!(!serde_json::to_string(&manifest).unwrap().contains("grant"), "no grant value in the manifest");
 
-        let secret = managed_run_secret("agent-managed-run-1", "run-1", "GRANT", Some("sk-exec"), Some("sk-advisor"));
-        assert_eq!(secret["stringData"], serde_json::json!({"token": "GRANT", "model_api_key": "sk-exec", "advisor_api_key": "sk-advisor"}));
+        let secret = managed_run_secret("agent-managed-run-1", "run-1", "GRANT");
+        assert_eq!(secret["stringData"], serde_json::json!({"token": "GRANT"}), "the run Secret holds the grant only");
 
         // No advisor: the worker gets none of the variables, so it cannot half-have one.
         config.advisor = None;
@@ -5221,7 +5483,7 @@ mod tests {
         let mut advisor = test_deployment();
         advisor.id = "strong".into();
         let platform = AdvisorSettings::for_deployment(&advisor, "agent-managed-run-1", "api_key").unwrap();
-        assert_eq!((platform.secret_name.as_str(), platform.secret_key.as_str()), ("agent-managed-run-1", "advisor_api_key"));
+        assert_eq!((platform.secret_name.as_str(), platform.secret_key.as_str()), ("agent-managed-run-1", "token"));
         advisor.credential_ref.store = "kubernetes".into();
         advisor.credential_ref.name = "strong-credentials".into();
         let kube = AdvisorSettings::for_deployment(&advisor, "agent-managed-run-1", "api_key").unwrap();
@@ -5280,37 +5542,12 @@ mod tests {
         });
         let client = PlatformTaskClient::new(&base, "pat").unwrap();
 
-        client.reserve_managed_retry("r", "i", "run", 3, 0, None, 900, 172_800).await.unwrap();
+        client.reserve_managed_retry("r", "i", "run", 3, 0, None, 900, 172_800, Some(3_600)).await.unwrap();
 
         let sent: serde_json::Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
         assert_eq!(sent["provider_retry_delay_seconds"], 900, "{sent}");
         assert_eq!(sent["max_attempts"], 3);
-    }
-
-    /// REQ-ACI-016: the advisor's key is asked of the platform as the advisor's, not as the run's own.
-    #[tokio::test]
-    async fn the_advisors_key_is_asked_for_by_role() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let kept = bodies.clone();
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let text = String::from_utf8_lossy(&buf[..n]).to_string();
-                kept.lock().unwrap().push(text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned());
-                let body = r#"{"name":"k","version":1,"value":"sk-advisor"}"#;
-                let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
-            }
-        });
-        let client = PlatformTaskClient::new(&base, "pat").unwrap();
-        assert_eq!(client.advisor_credential("r", "run", "strong", 2).await.unwrap(), "sk-advisor");
-        client.model_credential("r", "run", "dep", 1).await.unwrap();
-        let sent: Vec<serde_json::Value> = bodies.lock().unwrap().iter().map(|b| serde_json::from_str(b).unwrap()).collect();
-        assert_eq!(sent[0], serde_json::json!({"deployment_id": "strong", "deployment_version": 2, "role": "advisor"}));
-        assert!(sent[1].get("role").is_none(), "the run's own key is asked for without a role: {}", sent[1]);
+        assert_eq!(sent["max_active_time_seconds"], 3_600);
     }
 
     use agent_controller_core::{DispatchDecision, DispatchMode};
@@ -5367,6 +5604,8 @@ mod tests {
             max_attempts: 3,
             escalation_depth: 1,
             advisor_consultations_per_attempt: 0,
+            max_model_rounds: 32,
+            max_tool_calls: 256,
             process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
         };
         let selection = agent_controller_core::ProfileSelection {
@@ -5442,18 +5681,18 @@ mod tests {
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(),
-            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180,
+            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256,
             worker_mode: "coding".into(),
             skills: None,
             stage_skillsets: Some(serde_json::json!([{
                 "entity_id": "skillset-1", "skillset": "stage-brief", "version": 2,
                 "content_hash": "sha256", "content": {"notes": "pinned notes"}
             }]).to_string()),
-            history_max_chars: None,
+            history_max_chars: None, masking: None, input_budget: None,
             process: None, advisor: None,
             validation_image: None,
             evidence_test_command: None,
-            deployment_trace: None,
+            deployment_trace: None, gateway_url: None, gateway_mode: None,
         };
         let manifest = serde_json::to_value(job_manifest_for_run(
             &spec,
@@ -5544,15 +5783,15 @@ mod tests {
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(),
             tls_insecure: "false".into(),
-            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180,
+            model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256,
             worker_mode: "explore".into(),
             skills: Some(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#.into()),
             stage_skillsets: None,
-            history_max_chars: None,
+            history_max_chars: None, masking: None, input_budget: None,
             process: None, advisor: None,
             validation_image: Some("registry.internal/validation:1".into()),
             evidence_test_command: Some("cargo test -p {package} {name} -- --exact".into()),
-            deployment_trace: Some("qwen-explorer@1".into()),
+            deployment_trace: Some("qwen-explorer@1".into()), gateway_url: None, gateway_mode: None,
         };
         let manifest = serde_json::to_value(job_manifest_for_run(
             &spec,
@@ -5599,7 +5838,7 @@ mod tests {
             deadline_seconds: 60,
         };
         let mut deployment = deployment_for_test("ollama-json-content-v1");
-        deployment.skills = Some(agent_controller_core::SkillProfile { max_chars: 4000, form: agent_controller_core::SkillForm::JsonCall, tools: None, notes: Some("For requirements use the requirement search.".into()) });
+        deployment.skills = Some(agent_controller_core::SkillProfile { max_chars: 4000, form: agent_controller_core::SkillForm::JsonCall, tools: None, notes: Some("For requirements use the requirement search.".into()), write_deadline_rounds: None, file_page_chars: None });
         let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment, &stale_env).unwrap();
         let manifest = serde_json::to_value(job_manifest_for_run(&spec, "s", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
         let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap();
@@ -5621,7 +5860,9 @@ mod tests {
             deadline_seconds: 60,
         };
         let env_names = |deployment: &agent_controller_core::ModelDeployment| {
-            let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), deployment, &stale_env).unwrap();
+            let mut config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), deployment, &stale_env).unwrap();
+            config.max_model_rounds = 2;
+            config.max_tool_calls = 3;
             let manifest = serde_json::to_value(job_manifest_for_run(&spec, "s", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
             manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap().clone()
         };
@@ -5631,6 +5872,66 @@ mod tests {
         let env = env_names(&deployment);
         let entry = env.iter().find(|e| e["name"] == "AGENT_WORKER_HISTORY_MAX_CHARS").expect("the budget must reach the Job");
         assert_eq!(entry["value"], "6000");
+        assert_eq!(env.iter().find(|e| e["name"] == "AGENT_WORKER_MAX_MODEL_ROUNDS").unwrap()["value"], "2");
+        assert_eq!(env.iter().find(|e| e["name"] == "AGENT_WORKER_MAX_TOOL_CALLS").unwrap()["value"], "3");
+    }
+
+    /// REQ-HTE-001 (task 1.2): the masking window on the deployment card reaches the Job as the value the worker parses,
+    /// and a deployment without one sends no variable, so the worker's default window applies.
+    #[test]
+    fn a_job_gets_the_masking_window_of_its_deployment_and_none_without_one() {
+        let spec = agent_controller_core::ManagedJobSpec {
+            name: "managed-job-masking".into(),
+            operation_key: "managed:repo:masking".into(),
+            image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(),
+            runtime_class: None,
+            cpu_limit: "100m".into(),
+            memory_limit: "256Mi".into(),
+            deadline_seconds: 60,
+        };
+        let env = |deployment: &agent_controller_core::ModelDeployment| {
+            let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), deployment, &stale_env).unwrap();
+            let manifest = serde_json::to_value(job_manifest_for_run(&spec, "s", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
+            manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap().clone()
+        };
+        let mut deployment = deployment_for_test("ollama-json-content-v1");
+        assert!(!env(&deployment).iter().any(|e| e["name"] == "AGENT_WORKER_MASKING"), "no profile, no variable");
+        deployment.masking = Some(agent_controller_core::MaskingProfile { window_rounds: 2, min_chars: 700 });
+        let env = env(&deployment);
+        let value = env.iter().find(|e| e["name"] == "AGENT_WORKER_MASKING").expect("the window must reach the Job")["value"].as_str().unwrap().to_owned();
+        let parsed: agent_controller_core::MaskingProfile = serde_json::from_str(&value).unwrap();
+        assert_eq!(parsed, agent_controller_core::MaskingProfile { window_rounds: 2, min_chars: 700 });
+        assert!(!env.iter().any(|e| e["name"] == "AGENT_WORKER_HISTORY_MAX_CHARS"), "the masking window is not the history budget");
+    }
+
+    /// REQ-MAR-006 (task 6.8): the input marks on the deployment card reach the Job as the value the worker parses, and a deployment
+    /// without them sends no variable, so the worker's default marks apply.
+    #[test]
+    fn a_job_gets_the_input_budget_of_its_deployment_and_none_without_one() {
+        let spec = agent_controller_core::ManagedJobSpec {
+            name: "managed-job-input-budget".into(),
+            operation_key: "managed:repo:input-budget".into(),
+            image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(),
+            runtime_class: None,
+            cpu_limit: "100m".into(),
+            memory_limit: "256Mi".into(),
+            deadline_seconds: 60,
+        };
+        let env = |deployment: &agent_controller_core::ModelDeployment| {
+            let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), deployment, &stale_env).unwrap();
+            let manifest = serde_json::to_value(job_manifest_for_run(&spec, "s", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
+            manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap().clone()
+        };
+        let mut deployment = deployment_for_test("ollama-json-content-v1");
+        assert!(!env(&deployment).iter().any(|e| e["name"] == "AGENT_WORKER_INPUT_BUDGET"), "no marks, no variable");
+        deployment.input_budget = Some(agent_controller_core::InputBudgetProfile { high_chars: 200_000, low_chars: 150_000 });
+        let env = env(&deployment);
+        let value = env.iter().find(|e| e["name"] == "AGENT_WORKER_INPUT_BUDGET").expect("the marks must reach the Job")["value"].as_str().unwrap().to_owned();
+        let parsed: agent_controller_core::InputBudgetProfile = serde_json::from_str(&value).unwrap();
+        assert_eq!(parsed, agent_controller_core::InputBudgetProfile { high_chars: 200_000, low_chars: 150_000 });
+        assert!(!env.iter().any(|e| e["name"] == "AGENT_WORKER_MASKING"), "the marks are not the masking window");
     }
 
     /// REQ-ACI-018: the Job carries the process its profile names -- the catalog's document, not the
@@ -5645,7 +5946,7 @@ mod tests {
             id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, process_ref: process_ref.map(str::to_owned), advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, process_ref: process_ref.map(str::to_owned), advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
         };
         let catalog = agent_controller_core::DispatchCatalog { processes: vec![weak_cycle.clone()], ..Default::default() };
         let spec = agent_controller_core::ManagedJobSpec {
@@ -5680,7 +5981,7 @@ mod tests {
             id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, process_ref: Some("weak-model-cycle".into()), advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, process_ref: Some("weak-model-cycle".into()), advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
         };
         // The chain began under version 1; the catalog now serves version 2.
         let catalog = agent_controller_core::DispatchCatalog { processes: vec![second.clone()], ..Default::default() };
@@ -5805,6 +6106,8 @@ mod tests {
                 max_attempts: 3,
                 escalation_depth: 1,
                 advisor_consultations_per_attempt: 0,
+                max_model_rounds: 32,
+                max_tool_calls: 256,
                 process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
             },
             excluded: Vec::new(),
@@ -5915,6 +6218,8 @@ mod tests {
                 max_attempts: 3,
                 escalation_depth: 1,
                 advisor_consultations_per_attempt: 0,
+                max_model_rounds: 32,
+                max_tool_calls: 256,
                 process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
             }],
             processes: Vec::new(),
@@ -5934,11 +6239,12 @@ mod tests {
                 ready: true,
                 max_concurrency: 1,
                 skills: None,
-                history: None,
+                history: None, masking: None, input_budget: None, unready_reason: None,
              request_timeout_seconds: None, }],
             runtimes: vec![agent_controller_core::ProfileRuntime {
                 profile_id: "rust".into(),
                 profile_version: 3,
+                organization_id: None,
                 role: agent_controller_core::ProfileRole::Coding,
                 deployment_id: "model".into(),
                 deployment_version: 1,
@@ -6084,12 +6390,18 @@ mod tests {
     struct FakeCluster {
         requests: std::sync::Mutex<Vec<(String, String, serde_json::Value)>>,
         secrets: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
+        jobs: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
+        retain_jobs: bool,
         reject_jobs: bool,
     }
 
     async fn fake_cluster(reject_jobs: bool) -> (KubernetesJobClient, std::sync::Arc<FakeCluster>) {
+        fake_cluster_with_job_retention(reject_jobs, false).await
+    }
+
+    async fn fake_cluster_with_job_retention(reject_jobs: bool, retain_jobs: bool) -> (KubernetesJobClient, std::sync::Arc<FakeCluster>) {
         use axum::{body::Bytes, http::{Method, Uri}};
-        let cluster = std::sync::Arc::new(FakeCluster { requests: Default::default(), secrets: Default::default(), reject_jobs });
+        let cluster = std::sync::Arc::new(FakeCluster { requests: Default::default(), secrets: Default::default(), jobs: Default::default(), retain_jobs, reject_jobs });
         async fn handle(State(cluster): State<std::sync::Arc<FakeCluster>>, method: Method, uri: Uri, body: Bytes) -> (StatusCode, axum::Json<serde_json::Value>) {
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
             let path = uri.path().to_owned();
@@ -6118,7 +6430,27 @@ mod tests {
                 }
             }
             if path.ends_with("/jobs") && method == Method::POST {
+                if cluster.retain_jobs && !cluster.reject_jobs {
+                    let name = body["metadata"]["name"].as_str().unwrap().to_owned();
+                    let mut jobs = cluster.jobs.lock().unwrap();
+                    if jobs.contains_key(&name) { return status(409, "AlreadyExists"); }
+                    jobs.insert(name, body.clone());
+                }
                 return if cluster.reject_jobs { status(422, "Invalid") } else { (StatusCode::CREATED, axum::Json(body)) };
+            }
+            if path.ends_with("/jobs") && method == Method::GET {
+                let selector = uri.query().unwrap_or_default().replace("%3D", "=").replace("%2F", "/");
+                let jobs: Vec<_> = cluster.jobs.lock().unwrap().values().filter(|job| {
+                    job["metadata"]["labels"].as_object().is_some_and(|labels| labels.iter().any(|(key, value)| selector.ends_with(&format!("{key}={}", value.as_str().unwrap_or_default()))))
+                }).cloned().collect();
+                return ok(serde_json::json!({"apiVersion": "batch/v1", "kind": "JobList", "metadata": {}, "items": jobs}));
+            }
+            if cluster.retain_jobs && method == Method::GET
+                && let Some((_, name)) = path.rsplit_once("/jobs/") {
+                return match cluster.jobs.lock().unwrap().get(name) {
+                    Some(job) => ok(job.clone()),
+                    None => status(404, "NotFound"),
+                };
             }
             status(404, "NotFound")
         }
@@ -6131,6 +6463,8 @@ mod tests {
         let api = |group: &str, kind: &str| Api::<DynamicObject>::namespaced_with(client.clone(), "ns", &ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(group, "v1", kind)));
         (KubernetesJobClient { jobs: api("batch", "Job"), secrets: api("", "Secret"), namespace: "ns".into() }, cluster)
     }
+
+    include!("controller_quota_driver.rs");
 
     const LOCKED_CREDENTIAL_ROUTE: &str = "POST /repos/r1/agent-runs/run-1/registry-pull-credential";
     const LOCKED_CREDENTIAL: &str = r#"{"registry_host":"registry.corp:5000","username":"puller","password":"pw:with:colons"}"#;
@@ -6274,6 +6608,8 @@ mod tests {
         })
         .await;
         assert!(first.is_err());
+        let error = first.unwrap_err();
+        assert_eq!(start_failure_code(&error, StartDiagnosticCode::JobSubmitUnknown), StartDiagnosticCode::JobSubmitUnknown);
 
         submit_managed_once(&adapter, "retry:parent:2", || async {
             submits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -6282,6 +6618,46 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(submits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn start_diagnostics_observe_worker_failure_and_pending_through_kubernetes() {
+        use axum::{body::Bytes, http::{Method, Uri}};
+        async fn platform(State(facts): State<Arc<Mutex<Vec<serde_json::Value>>>>, method: Method, uri: Uri, body: Bytes) -> axum::Json<serde_json::Value> {
+            if uri.path().ends_with("/start-diagnostics") {
+                facts.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+            }
+            if method == Method::GET { axum::Json(serde_json::json!({"status": "created", "agent_task_id": "t"})) }
+            else { axum::Json(serde_json::json!({})) }
+        }
+        async fn kubernetes(State(status): State<serde_json::Value>, uri: Uri) -> axum::Json<serde_json::Value> {
+            if uri.path().ends_with("/jobs") {
+                axum::Json(serde_json::json!({"kind": "JobList", "apiVersion": "batch/v1", "metadata": {}, "items": [{
+                    "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "worker", "namespace": "ns",
+                        "labels": {"platform.example/managed-run": "run-1", "platform.example/managed-repo": "r", "platform.example/managed-task": "t"},
+                        "annotations": {"platform.example/operation-key": "managed:r:t"}}, "status": status
+                }]}))
+            } else { axum::Json(serde_json::json!({"kind": "SecretList", "apiVersion": "v1", "metadata": {}, "items": []})) }
+        }
+        for (status, expected) in [(serde_json::json!({"failed": 1}), "worker_start_failed"), (serde_json::json!({}), "worker_start_pending")] {
+            let facts = Arc::new(Mutex::new(Vec::new()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new().fallback(platform).with_state(facts.clone());
+            let platform_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = Router::new().fallback(kubernetes).with_state(status);
+            let kube_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let client = kube::Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap();
+            let api = |group: &str, kind: &str| Api::<DynamicObject>::namespaced_with(client.clone(), "ns", &ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(group, "v1", kind)));
+            let cluster = KubernetesJobClient { jobs: api("batch", "Job"), secrets: api("", "Secret"), namespace: "ns".into() };
+            cluster.managed_jobs(&PlatformTaskClient::new(&base, "pat").unwrap()).await.unwrap();
+            let recorded = facts.lock().unwrap();
+            assert!(recorded.iter().any(|fact| fact["code"] == expected && fact["run_id"] == "run-1" && fact["operation_key"] == "managed:r:t"), "{recorded:?}");
+            platform_server.abort(); kube_server.abort();
+        }
     }
 
     /// REQ-STS-003: an open task without an intent goes through the same selection as the event that opened it. With no profile

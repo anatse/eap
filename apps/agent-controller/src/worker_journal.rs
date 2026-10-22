@@ -56,7 +56,8 @@ impl Shared {
 
 pub(super) struct Journal {
     tx: Option<UnboundedSender<Job>>,
-    handle: Option<JoinHandle<()>>,
+    /// The sender; it gives back the entries the platform would not take because the run was over.
+    handle: Option<JoinHandle<Vec<Job>>>,
     next_seq: AtomicI32,
     round: AtomicI32,
     shared: Arc<Shared>,
@@ -98,25 +99,51 @@ impl Journal {
         let (sender_target, sender_shared) = (target.clone(), shared.clone());
         let handle = tokio::spawn(async move {
             let mut failures_in_a_row = 0u32;
+            // Entries the run being over kept back: once one is, every later one would be, so they are not sent one by one.
+            let mut kept_back = Vec::new();
             while let Some(job) = rx.recv().await {
+                if !kept_back.is_empty() {
+                    kept_back.push(job);
+                    continue;
+                }
                 if failures_in_a_row >= GIVE_UP_AFTER {
                     sender_shared.note_missing(job.seq);
                     continue;
                 }
-                if send_entry(&sender_target, &job).await {
-                    failures_in_a_row = 0;
-                    sender_shared.acked.fetch_max(job.seq, Ordering::SeqCst);
-                } else {
-                    failures_in_a_row += 1;
-                    sender_shared.note_missing(job.seq);
+                match send_entry(&sender_target, &job).await {
+                    Sent::Recorded => {
+                        failures_in_a_row = 0;
+                        sender_shared.acked.fetch_max(job.seq, Ordering::SeqCst);
+                    }
+                    Sent::RunOver => kept_back.push(job),
+                    Sent::NotRecorded => {
+                        failures_in_a_row += 1;
+                        sender_shared.note_missing(job.seq);
+                    }
                 }
             }
+            kept_back
         });
         Self { tx: Some(tx), handle: Some(handle), next_seq: AtomicI32::new(0), round: AtomicI32::new(0), shared, base: Some(target) }
     }
 
     pub(super) fn enabled(&self) -> bool {
         self.tx.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn capture_for_test() -> (Self, Arc<std::sync::Mutex<Vec<JournalEntry>>>) {
+        let entries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, mut rx) = unbounded_channel::<Job>();
+        let captured = entries.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                captured.lock().expect("journal test capture lock").push(job.entry);
+            }
+            Vec::new()
+        });
+        let shared = Arc::new(Shared::default());
+        (Self { tx: Some(tx), handle: Some(handle), next_seq: AtomicI32::new(0), round: AtomicI32::new(0), shared, base: None }, entries)
     }
 
     /// The next model round: the request that starts it and the tool calls it asks for carry the same number.
@@ -128,6 +155,10 @@ impl Journal {
         self.round.load(Ordering::SeqCst)
     }
 
+    pub(super) fn cursor(&self) -> i32 {
+        self.next_seq.load(Ordering::SeqCst)
+    }
+
     /// Queues one entry. Never waits and never fails the caller.
     pub(super) fn record(&self, kind: &str, round: Option<i32>, body: Value) {
         let Some(tx) = &self.tx else { return };
@@ -136,42 +167,78 @@ impl Journal {
     }
 
     /// Sends what is queued, then reports a gap if there is one. Bounded: a platform that went silent does not hold the run.
+    ///
+    /// A run can end under its worker: the platform ends a propose run inside `submit_proposal`, or the terminal transition goes out before
+    /// the last entries are sent. The platform then refuses them as "the run is over". They are kept back, and here, when no more entries can
+    /// be issued, the worker says the last `seq` it issued (the cursor); the platform takes entries up to it and none above, and the kept-back
+    /// ones are sent again.
     pub(super) async fn finish(&mut self) {
         self.tx = None;
         let Some(handle) = self.handle.take() else { return };
-        if timeout(FLUSH_TIMEOUT, handle).await.is_err() {
-            // Whatever was queued after the last acknowledgement is not known to be recorded.
-            let queued = self.next_seq.load(Ordering::SeqCst);
-            let acked = self.shared.acked.load(Ordering::SeqCst);
-            if queued > acked {
-                self.shared.note_missing(acked + 1);
+        let kept_back = match timeout(FLUSH_TIMEOUT, handle).await {
+            Ok(kept_back) => kept_back.unwrap_or_default(),
+            Err(_) => {
+                // Whatever was queued after the last acknowledgement is not known to be recorded.
+                let queued = self.next_seq.load(Ordering::SeqCst);
+                let acked = self.shared.acked.load(Ordering::SeqCst);
+                if queued > acked {
+                    self.shared.note_missing(acked + 1);
+                }
+                Vec::new()
+            }
+        };
+        if let (Some(target), Some(first)) = (self.base.as_ref(), kept_back.first()) {
+            let cursor = self.next_seq.load(Ordering::SeqCst);
+            if put_state(target, &JournalGap { first_missing_seq: None, cursor: Some(cursor) }).await {
+                for job in &kept_back {
+                    if send_entry(target, job).await == Sent::Recorded {
+                        self.shared.acked.fetch_max(job.seq, Ordering::SeqCst);
+                    } else {
+                        self.shared.note_missing(job.seq);
+                    }
+                }
+            } else {
+                eprintln!("{}", json!({ "event": "journal_cursor_not_reported", "cursor": cursor }));
+                self.shared.note_missing(first.seq);
             }
         }
         let first_missing = self.shared.first_missing.load(Ordering::SeqCst);
         let (Some(target), true) = (self.base.as_ref(), first_missing > 0) else { return };
-        let gap = JournalGap { first_missing_seq: first_missing };
-        for attempt in 0..=RETRY_DELAYS_MS.len() {
-            let sent = target.client.put(format!("{}/journal-state", target.run_url)).basic_auth("git", Some(&target.token)).json(&gap).send().await.and_then(reqwest::Response::error_for_status);
-            if sent.is_ok() {
-                return;
-            }
-            if let Some(delay) = RETRY_DELAYS_MS.get(attempt) {
-                tokio::time::sleep(Duration::from_millis(*delay)).await;
-            }
+        if !put_state(target, &JournalGap { first_missing_seq: Some(first_missing), cursor: None }).await {
+            eprintln!("{}", json!({ "event": "journal_gap_not_reported", "first_missing_seq": first_missing }));
         }
-        eprintln!("{}", json!({ "event": "journal_gap_not_reported", "first_missing_seq": first_missing }));
     }
 }
 
+/// How the platform took one entry.
+#[derive(Debug, PartialEq, Eq)]
+enum Sent {
+    Recorded,
+    /// Not recorded: refused, or the store did not answer after the retries.
+    NotRecorded,
+    /// The run is over and the platform takes entries only up to the cursor the worker announces (see `Journal::finish`).
+    RunOver,
+}
+
 /// One entry to the platform, retried for a failure that may pass (the store is busy or down); not for one that will not (the entry is refused).
-async fn send_entry(target: &Target, job: &Job) -> bool {
+async fn send_entry(target: &Target, job: &Job) -> Sent {
     for attempt in 0..=RETRY_DELAYS_MS.len() {
         let sent = target.client.put(format!("{}/journal/{}", target.run_url, job.seq)).basic_auth("git", Some(&target.token)).json(&job.entry).send().await;
         match sent {
-            Ok(response) if response.status().is_success() => return true,
+            Ok(response) if response.status().is_success() => return Sent::Recorded,
+            Ok(response) if response.status().as_u16() == 409 => {
+                // Other conflicts (an entry that holds different content, a run without a journal) will not pass; "the run is over" will, once the cursor is said.
+                let status = response.status().as_u16();
+                let text = response.text().await.unwrap_or_default();
+                if text.contains("the run is over") {
+                    return Sent::RunOver;
+                }
+                eprintln!("{}", json!({ "event": "journal_entry_refused", "seq": job.seq, "status": status }));
+                return Sent::NotRecorded;
+            }
             Ok(response) if !matches!(response.status().as_u16(), 408 | 429 | 500..=599) => {
                 eprintln!("{}", json!({ "event": "journal_entry_refused", "seq": job.seq, "status": response.status().as_u16() }));
-                return false;
+                return Sent::NotRecorded;
             }
             _ => {}
         }
@@ -180,6 +247,20 @@ async fn send_entry(target: &Target, job: &Job) -> bool {
         }
     }
     eprintln!("{}", json!({ "event": "journal_entry_not_recorded", "seq": job.seq }));
+    Sent::NotRecorded
+}
+
+/// Says something about the journal to the platform (`PUT .../journal-state`), retried like an entry. `true` when the platform took it.
+async fn put_state(target: &Target, state: &JournalGap) -> bool {
+    for attempt in 0..=RETRY_DELAYS_MS.len() {
+        let sent = target.client.put(format!("{}/journal-state", target.run_url)).basic_auth("git", Some(&target.token)).json(state).send().await.and_then(reqwest::Response::error_for_status);
+        if sent.is_ok() {
+            return true;
+        }
+        if let Some(delay) = RETRY_DELAYS_MS.get(attempt) {
+            tokio::time::sleep(Duration::from_millis(*delay)).await;
+        }
+    }
     false
 }
 

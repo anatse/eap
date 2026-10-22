@@ -19,7 +19,7 @@
 CARGO ?= cargo
 NPM ?= npm
 
-.PHONY: help check fmt fmt-check lint lint-deps audit build build-release test web-build web-lint web-install pr ci clean
+.PHONY: help check fmt fmt-check lint lint-deps lint-spi audit build build-release test web-build web-lint web-install pr ci clean
 
 help:
 	@echo "Targets:"
@@ -28,6 +28,7 @@ help:
 	@echo "  fmt-check     cargo fmt --all -- --check"
 	@echo "  lint          cargo clippy --workspace --all-targets -D warnings + lint-deps (via xtask clippy-report)"
 	@echo "  lint-deps     xtask lint-deps (crate dependency-direction check)"
+	@echo "  lint-spi      xtask lint-spi (every public contract trait has a production impl or an owned exception)"
 	@echo "  audit         cargo deny check (advisories/bans/licenses/sources) + cargo audit -- needs cargo-deny/cargo-audit installed"
 	@echo "  build         cargo build --workspace"
 	@echo "  build-release cargo build --workspace --release"
@@ -59,11 +60,18 @@ fmt-check:
 # at the repo root so a CI job can show the real diagnostics on the PR
 # itself (see `demo/jenkins/Jenkinsfile.example`), not just its own
 # console log.
-lint: lint-deps
+lint: lint-deps lint-spi lint-truncated
 	$(CARGO) run --release -p xtask -- clippy-report
 
 lint-deps:
 	$(CARGO) run --release -p xtask -- lint-deps
+
+.PHONY: lint-truncated
+lint-truncated:
+	$(CARGO) run --release -p xtask -- lint-truncated
+
+lint-spi:
+	$(CARGO) run --release -p xtask -- lint-spi
 
 # Real dependency-supply-chain gate: advisories/license/banned-crate/
 # source checks against `deny.toml`'s own committed, dated, Russian-

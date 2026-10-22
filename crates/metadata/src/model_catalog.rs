@@ -179,6 +179,10 @@ struct DeploymentBody {
     #[serde(default)]
     history: Option<Value>,
     #[serde(default)]
+    masking: Option<Value>,
+    #[serde(default)]
+    input_budget: Option<Value>,
+    #[serde(default)]
     capabilities: Vec<String>,
     max_concurrency: u32,
     enabled: bool,
@@ -194,7 +198,46 @@ struct DeploymentBody {
     /// the worker's default of 180 s; models that think for minutes before the first token need more.
     #[serde(default)]
     request_timeout_seconds: Option<i64>,
+    /// REQ-PLW-017: after `failure_threshold` transient provider failures in a row the deployment pauses for `cooldown_seconds`.
+    /// Absent or null: no breaker. The settings belong to the deployment entity and are read from its current version.
+    #[serde(default)]
+    provider_circuit_breaker: Option<CircuitBreakerBody>,
+    #[serde(default)]
+    gateway_mode: Option<String>,
+    /// REQ-MGW-006: the name under which the Model Gateway sends the response limit: `max_tokens` (the default when absent),
+    /// `max_completion_tokens`, or `none` (the limit is reserved but not sent).
+    #[serde(default)]
+    output_cap_parameter: Option<String>,
+    /// Prompt cache behavior confirmed for this deployment's exact provider/proxy/adapter path.
+    #[serde(default)]
+    prompt_cache: Option<PromptCacheBody>,
 }
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PromptCacheBody {
+    mode: String,
+    #[serde(default)]
+    retention: Option<String>,
+}
+
+const PROMPT_CACHE_MODES: [&str; 4] = ["automatic", "explicit", "unsupported", "unknown"];
+
+const OUTPUT_CAP_PARAMETER_MESSAGE: &str = "output_cap_parameter must be one of max_tokens, max_completion_tokens or none";
+
+/// The settings of a deployment's circuit breaker: both numbers or no breaker at all.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CircuitBreakerBody {
+    failure_threshold: i64,
+    cooldown_seconds: i64,
+}
+
+/// Bounds of a breaker's `failure_threshold`: one failure is already a pattern for some providers, above a hundred the breaker never acts.
+pub const CIRCUIT_BREAKER_THRESHOLD_RANGE: std::ops::RangeInclusive<i64> = 1..=100;
+/// Bounds of a breaker's `cooldown_seconds`: up to an hour, the longest a provider outage is waited out without a person.
+pub const CIRCUIT_BREAKER_COOLDOWN_SECONDS_RANGE: std::ops::RangeInclusive<i64> = 1..=3600;
 
 /// The bounds of a deployment's `request_timeout_seconds`: below ten seconds no provider answers, above an hour a dead
 /// connection holds the worker's attempt longer than its own deadline.
@@ -376,6 +419,8 @@ struct ImageBody {
 fn default_profile_max_attempts() -> u32 { 3 }
 fn default_profile_escalation_depth() -> u32 { 1 }
 fn default_profile_advisor_consultations_per_attempt() -> u32 { 1 }
+fn default_profile_max_model_rounds() -> u32 { 32 }
+fn default_profile_max_tool_calls() -> u32 { 256 }
 fn default_profile_provider_retry_delay_seconds() -> u32 { 300 }
 fn default_profile_max_model_limit_wait_seconds() -> u32 { 172_800 }
 
@@ -412,6 +457,10 @@ struct ProfileBody {
     escalation_depth: u32,
     #[serde(default = "default_profile_advisor_consultations_per_attempt")]
     advisor_consultations_per_attempt: u32,
+    #[serde(default = "default_profile_max_model_rounds")]
+    max_model_rounds: u32,
+    #[serde(default = "default_profile_max_tool_calls")]
+    max_tool_calls: u32,
     /// REQ-ACI-018: the stage sequence this profile's cycle uses, by slug of
     /// a `Process` entity. Absent means the controller's built-in default
     /// sequence. Deliberately separate from `max_attempts`/`escalation_depth`/
@@ -626,6 +675,26 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             Ok(Vec::new())
         }
         CatalogKind::Deployment => {
+            if body.get("gateway_mode").is_some_and(|mode| !matches!(mode.as_str(), Some("shadow" | "enforce"))) {
+                return Err(invalid("gateway_mode must be either shadow or enforce"));
+            }
+            if body.get("output_cap_parameter").is_some_and(|name| !matches!(name.as_str(), Some("max_tokens" | "max_completion_tokens" | "none"))) {
+                return Err(invalid(OUTPUT_CAP_PARAMETER_MESSAGE));
+            }
+            if let Some(cache) = body.get("prompt_cache") {
+                let mode = cache.get("mode").and_then(Value::as_str).filter(|mode| PROMPT_CACHE_MODES.contains(mode));
+                let Some(mode) = mode else { return Err(invalid("prompt_cache.mode must be automatic, explicit, unsupported or unknown")) };
+                let retention = cache.get("retention").filter(|value| !value.is_null());
+                if retention.is_some_and(|value| value.as_str() != Some("24h")) {
+                    return Err(invalid("prompt_cache.retention must be 24h"));
+                }
+                if retention.is_some() && mode != "explicit" {
+                    return Err(invalid("prompt_cache.retention is only available in explicit mode"));
+                }
+                if mode == "explicit" && body.get("gateway_mode").and_then(Value::as_str) != Some("enforce") {
+                    return Err(invalid("explicit prompt_cache requires gateway_mode=enforce"));
+                }
+            }
             let body: DeploymentBody = serde_json::from_value(body.clone()).map_err(|e| invalid(format!("invalid deployment: {e}")))?;
             non_empty("model_id", &body.model_id)?;
             match (body.token_limit, body.token_window_seconds) {
@@ -654,6 +723,34 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.request_timeout_seconds.is_some_and(|seconds| !MODEL_REQUEST_TIMEOUT_SECONDS_RANGE.contains(&seconds)) {
                 return Err(invalid(format!("request_timeout_seconds must be between {} and {} seconds", MODEL_REQUEST_TIMEOUT_SECONDS_RANGE.start(), MODEL_REQUEST_TIMEOUT_SECONDS_RANGE.end())));
+            }
+            if body.gateway_mode.as_deref().is_some_and(|mode| !matches!(mode, "shadow" | "enforce")) {
+                return Err(invalid("gateway_mode must be either shadow or enforce"));
+            }
+            if body.output_cap_parameter.as_deref().is_some_and(|name| !matches!(name, "max_tokens" | "max_completion_tokens" | "none")) {
+                return Err(invalid(OUTPUT_CAP_PARAMETER_MESSAGE));
+            }
+            if let Some(cache) = &body.prompt_cache {
+                if !PROMPT_CACHE_MODES.contains(&cache.mode.as_str()) {
+                    return Err(invalid("prompt_cache.mode must be automatic, explicit, unsupported or unknown"));
+                }
+                if cache.retention.as_deref().is_some_and(|retention| retention != "24h") {
+                    return Err(invalid("prompt_cache.retention must be 24h"));
+                }
+                if cache.retention.is_some() && cache.mode != "explicit" {
+                    return Err(invalid("prompt_cache.retention is only available in explicit mode"));
+                }
+                if cache.mode == "explicit" && body.gateway_mode.as_deref() != Some("enforce") {
+                    return Err(invalid("explicit prompt_cache requires gateway_mode=enforce"));
+                }
+            }
+            if let Some(breaker) = &body.provider_circuit_breaker {
+                if !CIRCUIT_BREAKER_THRESHOLD_RANGE.contains(&breaker.failure_threshold) {
+                    return Err(invalid(format!("provider_circuit_breaker.failure_threshold must be between {} and {}", CIRCUIT_BREAKER_THRESHOLD_RANGE.start(), CIRCUIT_BREAKER_THRESHOLD_RANGE.end())));
+                }
+                if !CIRCUIT_BREAKER_COOLDOWN_SECONDS_RANGE.contains(&breaker.cooldown_seconds) {
+                    return Err(invalid(format!("provider_circuit_breaker.cooldown_seconds must be between {} and {} seconds", CIRCUIT_BREAKER_COOLDOWN_SECONDS_RANGE.start(), CIRCUIT_BREAKER_COOLDOWN_SECONDS_RANGE.end())));
+                }
             }
             if !matches!(body.compatibility_profile.as_str(), "openai-chat-completions-v1" | "ollama-json-content-v1") {
                 return Err(invalid(format!("unknown compatibility_profile {}", body.compatibility_profile)));
@@ -686,6 +783,18 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
                     return Err(invalid("history needs exactly max_chars > 0"));
                 }
             }
+            if let Some(masking) = &body.masking {
+                let field = |name: &str| masking.get(name).and_then(Value::as_u64).unwrap_or(0);
+                if field("window_rounds") == 0 || field("min_chars") == 0 || masking.as_object().is_none_or(|o| o.len() != 2) {
+                    return Err(invalid("masking needs exactly window_rounds > 0 and min_chars > 0"));
+                }
+            }
+            if let Some(budget) = &body.input_budget {
+                let field = |name: &str| budget.get(name).and_then(Value::as_u64).unwrap_or(0);
+                if field("low_chars") == 0 || field("high_chars") <= field("low_chars") || budget.as_object().is_none_or(|o| o.len() != 2) {
+                    return Err(invalid("input_budget needs exactly low_chars > 0 and high_chars > low_chars"));
+                }
+            }
             if !valid_slug(&body.provider) {
                 return Err(invalid("deployment.provider must be a provider slug"));
             }
@@ -715,6 +824,12 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.max_attempts == 0 {
                 return Err(invalid("max_attempts must be greater than 0"));
+            }
+            if !(1..=128).contains(&body.max_model_rounds) {
+                return Err(invalid("max_model_rounds must be between 1 and 128"));
+            }
+            if !(1..=4096).contains(&body.max_tool_calls) {
+                return Err(invalid("max_tool_calls must be between 1 and 4096"));
             }
             if body.max_provider_attempts.is_some_and(|limit| !(1..=100).contains(&limit)) {
                 return Err(invalid("max_provider_attempts must be between 1 and 100"));
@@ -972,16 +1087,85 @@ fn db_error(error: sqlx::Error) -> Error {
 }
 
 /// The deployment probe's stable dependency hash; catalog readiness and edits use the same inputs.
+///
+/// REQ-PLW-021: the response limit is part of it, because it changes the request every check sends, so an admission is not
+/// carried over to a deployment whose limit was changed. A deployment without a limit hashes as it always did, so the
+/// admissions of deployments that never set one stay valid. The token limit and its window are not inputs: they decide
+/// whether a check can be sent, not what the model does with it.
+///
+/// The secret is an input by its store and name, not by its version: entering the key again under the same name (a rotation, or the
+/// recovery of a lost key) is the same credential for the same account and does not take the admissions of every deployment of
+/// the provider away. A key that cannot do the work fails at the first real request, which the failure classes and the breaker
+/// handle.
 #[allow(clippy::indexing_slicing)]
 pub fn verification_hash(deployment: &Value, provider: &Value) -> String {
-    let subject = serde_json::json!({
+    hash_subject(deployment, provider, secret_ref_without_version(&provider["secret_ref"]))
+}
+
+/// The hash as it was before the version of the secret left it; only [`rehash_standing_checks`] needs it, to find what to move.
+#[allow(clippy::indexing_slicing)]
+fn legacy_verification_hash(deployment: &Value, provider: &Value) -> String {
+    hash_subject(deployment, provider, provider["secret_ref"].clone())
+}
+
+fn secret_ref_without_version(secret_ref: &Value) -> Value {
+    let mut reference = secret_ref.clone();
+    if let Some(fields) = reference.as_object_mut() {
+        fields.remove("version");
+    }
+    reference
+}
+
+#[allow(clippy::indexing_slicing)]
+fn hash_subject(deployment: &Value, provider: &Value, secret_ref: Value) -> String {
+    let mut subject = serde_json::json!({
         "model_id": deployment["model_id"],
         "compatibility_profile": deployment["compatibility_profile"],
         "base_url": provider["base_url"],
-        "secret_ref": provider["secret_ref"],
+        "secret_ref": secret_ref,
     });
+    if let Some(limit) = deployment.get("max_output_tokens").filter(|limit| !limit.is_null()) {
+        subject["max_output_tokens"] = limit.clone();
+    }
+    if let Some(cache) = deployment.get("prompt_cache").filter(|cache| cache["mode"] != "unknown") {
+        subject["prompt_cache"] = cache.clone();
+    }
     let digest = sha2::Sha256::digest(subject.to_string().as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Moves the standing verification and role admissions of every deployment from the hash it had before the version of the secret left
+/// the hash to the hash it has now, so a server that carries this change does not take away a check that is valid today. Only the
+/// checks of the current configuration are moved (the history under older hashes stays as it is); a check already stored under the
+/// new hash is not overwritten. Safe to run at every start: when nothing is stored under the old hash it does nothing.
+pub async fn rehash_standing_checks(pool: &PgPool) -> Result<u64> {
+    let rows: Vec<(Uuid, Value, Value)> = sqlx::query_as(
+        "SELECT deployment.id, deployment_version.body, provider_version.body
+           FROM catalog_entity deployment
+           JOIN catalog_entity_version deployment_version ON deployment_version.entity_id = deployment.id AND deployment_version.version = deployment.current_version
+           JOIN catalog_entity provider ON provider.org_id = deployment.org_id AND provider.kind = 'provider' AND provider.slug = deployment_version.body->>'provider'
+           JOIN catalog_entity_version provider_version ON provider_version.entity_id = provider.id AND provider_version.version = provider.current_version
+          WHERE deployment.kind = 'deployment'",
+    ).fetch_all(pool).await.map_err(db_error)?;
+    let mut moved = 0;
+    for (entity_id, deployment, provider) in rows {
+        let (old, new) = (legacy_verification_hash(&deployment, &provider), verification_hash(&deployment, &provider));
+        if old == new {
+            continue;
+        }
+        let verification = sqlx::query(
+            "UPDATE catalog_verification SET config_hash = $3
+              WHERE entity_id = $1 AND config_hash = $2
+                AND NOT EXISTS (SELECT 1 FROM catalog_verification kept WHERE kept.entity_id = $1 AND kept.config_hash = $3)",
+        ).bind(entity_id).bind(&old).bind(&new).execute(pool).await.map_err(db_error)?;
+        let admissions = sqlx::query(
+            "UPDATE catalog_role_admission SET config_hash = $3
+              WHERE entity_id = $1 AND config_hash = $2
+                AND NOT EXISTS (SELECT 1 FROM catalog_role_admission kept WHERE kept.entity_id = $1 AND kept.config_hash = $3 AND kept.role = catalog_role_admission.role)",
+        ).bind(entity_id).bind(&old).bind(&new).execute(pool).await.map_err(db_error)?;
+        moved += verification.rows_affected() + admissions.rows_affected();
+    }
+    Ok(moved)
 }
 
 impl PostgresModelCatalogRepository {
@@ -1357,6 +1541,97 @@ mod tests {
         json!({"provider": provider, "model_id": model, "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call"}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})
     }
 
+    #[tokio::test]
+    async fn deployment_gateway_mode_defaults_to_shadow_and_rejects_unknown_modes() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        repo.create(org, CatalogKind::Provider, "ollama", &provider("http://ollama:11434/v1"), "alice").await?;
+        let body = deployment("ollama", "qwen");
+        assert!(validate_body(CatalogKind::Deployment, &body).is_ok());
+        let created = repo.create(org, CatalogKind::Deployment, "shadow", &body, "alice").await?;
+        assert_eq!(created.body.get("gateway_mode"), None);
+        for mode in [json!("observe"), Value::Null] {
+            let mut invalid = body.clone();
+            invalid["gateway_mode"] = mode;
+            let error = validate_body(CatalogKind::Deployment, &invalid).unwrap_err().to_string();
+            assert!(error.contains("gateway_mode") && error.contains("shadow") && error.contains("enforce"), "{error}");
+        }
+        let mut enforce = body;
+        enforce["gateway_mode"] = json!("enforce");
+        assert!(validate_body(CatalogKind::Deployment, &enforce).is_ok());
+        Ok(())
+    }
+
+    /// REQ-MGW-006: the name of the response limit is one of three, absent means `max_tokens`, anything else is refused with the choices named,
+    /// and the setting is kept as typed in the version the catalog stores.
+    #[tokio::test]
+    async fn deployment_output_cap_parameter_accepts_three_names_and_refuses_the_rest() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        repo.create(org, CatalogKind::Provider, "ollama", &provider("http://ollama:11434/v1"), "alice").await?;
+        let body = deployment("ollama", "qwen");
+        assert!(validate_body(CatalogKind::Deployment, &body).is_ok(), "a deployment without the setting stays valid");
+        for name in ["max_tokens", "max_completion_tokens", "none"] {
+            let mut named = body.clone();
+            named["output_cap_parameter"] = json!(name);
+            let created = repo.create(org, CatalogKind::Deployment, &format!("cap-{name}").replace('_', "-"), &named, "alice").await?;
+            assert_eq!(created.body["output_cap_parameter"], json!(name));
+        }
+        for value in [json!("max_output_tokens"), json!(""), json!("None"), Value::Null, json!(5), json!(["none"])] {
+            let mut invalid = body.clone();
+            invalid["output_cap_parameter"] = value.clone();
+            let error = validate_body(CatalogKind::Deployment, &invalid).unwrap_err().to_string();
+            assert!(error.contains("output_cap_parameter") && error.contains("max_tokens") && error.contains("max_completion_tokens") && error.contains("none"), "{value}: {error}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deployment_prompt_cache_modes_are_bounded_and_explicit_retention_requires_gateway_enforcement() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        repo.create(org, CatalogKind::Provider, "ollama", &provider("http://ollama:11434/v1"), "alice").await?;
+
+        let base = deployment("ollama", "qwen");
+        assert!(validate_body(CatalogKind::Deployment, &base).is_ok(), "legacy deployment defaults to unknown without a cache claim");
+        for mode in PROMPT_CACHE_MODES {
+            let mut configured = base.clone();
+            configured["prompt_cache"] = json!({ "mode": mode });
+            if mode == "explicit" {
+                configured["gateway_mode"] = json!("enforce");
+                configured["prompt_cache"]["retention"] = json!("24h");
+            }
+            let created = repo.create(org, CatalogKind::Deployment, &format!("cache-{mode}"), &configured, "alice").await?;
+            assert_eq!(created.body["prompt_cache"]["mode"], json!(mode));
+        }
+
+        let mut explicit_shadow = base.clone();
+        explicit_shadow["prompt_cache"] = json!({ "mode": "explicit" });
+        assert!(validate_body(CatalogKind::Deployment, &explicit_shadow).unwrap_err().to_string().contains("gateway_mode=enforce"));
+        for invalid in [json!("best-effort"), json!(null), json!(24), json!(["automatic"])] {
+            let mut configured = base.clone();
+            configured["prompt_cache"] = json!({ "mode": invalid });
+            assert!(validate_body(CatalogKind::Deployment, &configured).unwrap_err().to_string().contains("prompt_cache.mode"));
+        }
+        let mut bad_retention = base.clone();
+        bad_retention["gateway_mode"] = json!("enforce");
+        bad_retention["prompt_cache"] = json!({ "mode": "explicit", "retention": "12h" });
+        assert!(validate_body(CatalogKind::Deployment, &bad_retention).unwrap_err().to_string().contains("retention must be 24h"));
+        let mut auto_retention = base;
+        auto_retention["prompt_cache"] = json!({ "mode": "automatic", "retention": "24h" });
+        assert!(validate_body(CatalogKind::Deployment, &auto_retention).unwrap_err().to_string().contains("only available in explicit mode"));
+        Ok(())
+    }
+
     /// A deployment carries the worker's silence limit for its model: a whole number of seconds from ten to an hour, kept as typed
     /// through the catalog; a deployment that sets none stays valid (the worker then waits 180 s).
     #[tokio::test]
@@ -1382,6 +1657,93 @@ mod tests {
         for (label, value) in [("below the lower bound", json!(9)), ("zero", json!(0)), ("negative", json!(-5)), ("above the upper bound", json!(3601)), ("fractional", json!(180.5)), ("a string", json!("180")), ("null-like text", json!(""))] {
             let mut body = deployment("ollama", "qwen");
             body["request_timeout_seconds"] = value;
+            assert!(validate_body(CatalogKind::Deployment, &body).is_err(), "{label} must be rejected");
+        }
+        Ok(())
+    }
+
+    /// A server that carries the new hash moves the checks that are valid today to it, so they are not lost by the deploy; checks of
+    /// older configurations stay as history, a check already stored under the new hash is not overwritten, and a second run moves nothing.
+    #[tokio::test]
+    async fn the_checks_valid_today_move_to_the_new_hash_and_nothing_else_does() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        let mut provider_body = provider("http://ollama:11434/v1");
+        provider_body["secret_ref"] = json!({"store": "platform", "name": "key", "version": 4});
+        repo.create(org, CatalogKind::Provider, "ollama", &provider_body, "alice").await?;
+        let deployment_body = deployment("ollama", "qwen");
+        let entity = repo.create(org, CatalogKind::Deployment, "qwen", &deployment_body, "alice").await?;
+        let (old, new) = (super::legacy_verification_hash(&deployment_body, &provider_body), super::verification_hash(&deployment_body, &provider_body));
+        assert_ne!(old, new, "precondition: the version is in the old hash only");
+        let older = super::legacy_verification_hash(&deployment_body, &{ let mut p = provider_body.clone(); p["secret_ref"]["version"] = json!(3); p });
+        let verification = |hash: &str| {
+            let (pool, id, hash) = (pool.clone(), entity.id, hash.to_owned());
+            async move { sqlx::query("INSERT INTO catalog_verification (entity_id, config_hash, ok, checks, checked_by) VALUES ($1, $2, true, '[]'::jsonb, 'alice')").bind(id).bind(hash).execute(&pool).await.unwrap(); }
+        };
+        let admission = |hash: &str, role: &str| {
+            let (pool, id, hash, role) = (pool.clone(), entity.id, hash.to_owned(), role.to_owned());
+            async move { sqlx::query("INSERT INTO catalog_role_admission (entity_id, config_hash, role, ok, checked_by, required, passed, status) VALUES ($1, $2, $3, true, 'alice', 3, 3, 'admitted')").bind(id).bind(hash).bind(role).execute(&pool).await.unwrap(); }
+        };
+        verification(&old).await;
+        verification(&older).await;
+        admission(&old, "propose").await;
+        admission(&old, "coding").await;
+        admission(&new, "coding").await; // already there under the new hash: kept as it is
+        let count = |table: &'static str, hash: &str| {
+            let (pool, id, hash) = (pool.clone(), entity.id, hash.to_owned());
+            async move { sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table} WHERE entity_id = $1 AND config_hash = $2"))).bind(id).bind(hash).fetch_one(&pool).await.unwrap() }
+        };
+
+        let moved = super::rehash_standing_checks(&pool).await?;
+        assert_eq!(moved, 2, "the verification and the propose admission moved; the coding admission already had the new hash");
+        assert_eq!((count("catalog_verification", &new).await, count("catalog_verification", &old).await, count("catalog_verification", &older).await), (1, 0, 1), "history of an older configuration stays");
+        assert_eq!((count("catalog_role_admission", &new).await, count("catalog_role_admission", &old).await), (2, 1), "propose moved, the coding admission under the new hash was not overwritten and the old one stays beside it");
+        assert_eq!(super::rehash_standing_checks(&pool).await?, 0, "a second run has nothing to move");
+        Ok(())
+    }
+
+    /// plw 4.48 (REQ-PLW-017): the breaker of a deployment is a threshold of 1..100 and a cooldown of 1..3600 seconds, both or
+    /// neither; absent or null leaves the breaker off; it round-trips through the catalog.
+    #[tokio::test]
+    async fn a_deployments_circuit_breaker_is_two_bounded_whole_numbers_and_round_trips() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        repo.create(org, CatalogKind::Provider, "ollama", &provider("http://ollama:11434/v1"), "alice").await?;
+
+        let mut guarded = deployment("ollama", "qwen");
+        guarded["provider_circuit_breaker"] = json!({"failure_threshold": 3, "cooldown_seconds": 300});
+        let created = repo.create(org, CatalogKind::Deployment, "guarded", &guarded, "alice").await?;
+        assert_eq!(created.body["provider_circuit_breaker"], json!({"failure_threshold": 3, "cooldown_seconds": 300}));
+        assert_eq!(repo.get(created.id).await?.body, guarded);
+        assert!(validate_body(CatalogKind::Deployment, &deployment("ollama", "qwen")).is_ok(), "no breaker is valid");
+        let mut off = deployment("ollama", "qwen");
+        off["provider_circuit_breaker"] = json!(null);
+        assert!(validate_body(CatalogKind::Deployment, &off).is_ok(), "null leaves the breaker off");
+        for (threshold, cooldown) in [(1, 1), (100, 3600)] {
+            let mut body = deployment("ollama", "qwen");
+            body["provider_circuit_breaker"] = json!({"failure_threshold": threshold, "cooldown_seconds": cooldown});
+            assert!(validate_body(CatalogKind::Deployment, &body).is_ok(), "{threshold}/{cooldown} is within the bounds");
+        }
+        for (label, value) in [
+            ("threshold zero", json!({"failure_threshold": 0, "cooldown_seconds": 300})),
+            ("threshold above 100", json!({"failure_threshold": 101, "cooldown_seconds": 300})),
+            ("cooldown zero", json!({"failure_threshold": 3, "cooldown_seconds": 0})),
+            ("cooldown above an hour", json!({"failure_threshold": 3, "cooldown_seconds": 3601})),
+            ("fractional threshold", json!({"failure_threshold": 2.5, "cooldown_seconds": 300})),
+            ("a threshold alone", json!({"failure_threshold": 3})),
+            ("a cooldown alone", json!({"cooldown_seconds": 300})),
+            ("an unknown field", json!({"failure_threshold": 3, "cooldown_seconds": 300, "half_open_probes": 2})),
+            ("empty object", json!({})),
+            ("a number", json!(3)),
+        ] {
+            let mut body = deployment("ollama", "qwen");
+            body["provider_circuit_breaker"] = value;
             assert!(validate_body(CatalogKind::Deployment, &body).is_err(), "{label} must be rejected");
         }
         Ok(())
@@ -1612,6 +1974,13 @@ mod tests {
             ("skills with no budget", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 0, "form": "json-call"}, "max_concurrency": 1, "enabled": true})),
             ("history with no budget", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "history": {"max_chars": 0}, "max_concurrency": 1, "enabled": true})),
             ("history with a field it does not have", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "history": {"max_chars": 10, "turns": 3}, "max_concurrency": 1, "enabled": true})),
+            ("input_budget with no low mark", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "input_budget": {"high_chars": 100, "low_chars": 0}, "max_concurrency": 1, "enabled": true})),
+            ("input_budget with the low mark not under the high one", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "input_budget": {"high_chars": 100, "low_chars": 100}, "max_concurrency": 1, "enabled": true})),
+            ("input_budget with one mark", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "input_budget": {"high_chars": 100}, "max_concurrency": 1, "enabled": true})),
+            ("input_budget with a field it does not have", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "input_budget": {"high_chars": 100, "low_chars": 50, "max_chars": 9}, "max_concurrency": 1, "enabled": true})),
+            ("masking with no window", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "masking": {"window_rounds": 0, "min_chars": 500}, "max_concurrency": 1, "enabled": true})),
+            ("masking with no threshold", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "masking": {"window_rounds": 4}, "max_concurrency": 1, "enabled": true})),
+            ("masking with a field it does not have", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "masking": {"window_rounds": 4, "min_chars": 500, "max_chars": 9}, "max_concurrency": 1, "enabled": true})),
             ("skills notes that are not text", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call", "notes": 5}, "max_concurrency": 1, "enabled": true})),
             ("skills notes longer than 1500 characters", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 9000, "form": "json-call", "notes": "x".repeat(1501)}, "max_concurrency": 1, "enabled": true})),
             ("skills notes longer than half the budget", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 1000, "form": "json-call", "notes": "x".repeat(501)}, "max_concurrency": 1, "enabled": true})),
@@ -1717,6 +2086,46 @@ mod role_tests {
     }
 
     /// `agent-authored-proposal`: the catalog can say which deployment writes proposals.
+    /// REQ-PLW-021: the response limit is an input of the configuration hash, so an admission is not carried over to a changed
+    /// limit; a deployment that sets no limit keeps the hash it always had; the token limit and its window are not inputs.
+    #[test]
+    fn the_response_limit_changes_the_configuration_hash_and_a_deployment_without_one_keeps_its_hash() {
+        let provider = json!({"base_url": "http://p/v1", "secret_ref": {"store": "kubernetes", "name": "k"}});
+        let deployment = |extra: Value| {
+            let mut body = json!({"model_id": "m", "compatibility_profile": "openai-chat-completions-v1"});
+            for (key, value) in extra.as_object().unwrap() { body[key] = value.clone(); }
+            body
+        };
+        let without = verification_hash(&deployment(json!({})), &provider);
+        assert_eq!(without, "e589ef6e8abf837a7a59b433714535e3807821811c8191ec2a8cd968726ebec5", "no limit: the hash computed before the limit was an input");
+        assert_eq!(without, verification_hash(&deployment(json!({"max_output_tokens": null})), &provider), "an unset limit is no limit");
+        assert_eq!(without, verification_hash(&deployment(json!({"provider_circuit_breaker": {"failure_threshold": 3, "cooldown_seconds": 300}})), &provider), "the breaker is resilience policy, not a model capability: it does not revoke a check");
+        let limited = verification_hash(&deployment(json!({"max_output_tokens": 300})), &provider);
+        assert_ne!(without, limited);
+        assert_ne!(limited, verification_hash(&deployment(json!({"max_output_tokens": 301})), &provider));
+        assert_eq!(limited, verification_hash(&deployment(json!({"max_output_tokens": 300, "token_limit": 5000, "token_window_seconds": 60})), &provider), "the budget does not change what the model is asked");
+        assert_eq!(without, verification_hash(&deployment(json!({"prompt_cache": {"mode": "unknown"}})), &provider), "unknown cache capability is the legacy default");
+        assert_ne!(without, verification_hash(&deployment(json!({"prompt_cache": {"mode": "automatic"}})), &provider), "a declared cache mode is part of the verified deployment configuration");
+        assert_ne!(without, verification_hash(&deployment(json!({"prompt_cache": {"mode": "explicit"}})), &provider), "explicit cache behavior needs a distinct verification identity");
+    }
+
+    /// The hash takes the secret by store and name: a new version of the same secret (a rotation, the recovery of a lost key) keeps the
+    /// admissions of every deployment of the provider; another secret does not.
+    #[test]
+    fn a_new_version_of_the_same_secret_keeps_the_configuration_hash_and_another_secret_does_not() {
+        let deployment = json!({"model_id": "m", "compatibility_profile": "openai-chat-completions-v1"});
+        let provider = |name: &str, version: Option<u32>| {
+            let mut secret = json!({"store": "platform", "name": name});
+            if let Some(version) = version { secret["version"] = json!(version); }
+            json!({"base_url": "http://p/v1", "secret_ref": secret})
+        };
+        let v3 = verification_hash(&deployment, &provider("key", Some(3)));
+        assert_eq!(v3, verification_hash(&deployment, &provider("key", Some(4))), "the same secret under a new version is the same credential");
+        assert_eq!(v3, verification_hash(&deployment, &provider("key", None)), "a reference without a version hashes alike");
+        assert_ne!(v3, verification_hash(&deployment, &provider("other-key", Some(3))), "another secret is another credential");
+        assert_ne!(v3, verification_hash(&deployment, &json!({"base_url": "http://elsewhere/v1", "secret_ref": {"store": "platform", "name": "key", "version": 3}})), "another endpoint is another configuration");
+    }
+
     #[test]
     fn a_runtime_may_take_the_propose_role_and_no_role_that_does_not_exist() {
         for role in ["explore", "coding", "propose"] {
@@ -1732,6 +2141,14 @@ mod role_tests {
     fn profile_iteration_limits_are_validated() {
         let valid = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_attempts":3,"escalation_depth":1,"advisor_consultations_per_attempt":1});
         assert!(validate_body(CatalogKind::Profile, &valid).is_ok());
+
+        for (field, good, bad) in [("max_model_rounds", 128, 129), ("max_tool_calls", 4096, 4097)] {
+            let mut bounded = valid.clone();
+            bounded[field] = json!(good);
+            assert!(validate_body(CatalogKind::Profile, &bounded).is_ok(), "{field}={good}");
+            bounded[field] = json!(bad);
+            assert!(matches!(validate_body(CatalogKind::Profile, &bounded), Err(Error::InvalidInput(_))), "{field}={bad}");
+        }
 
         let mut no_attempts = valid.clone();
         no_attempts["max_attempts"] = json!(0);

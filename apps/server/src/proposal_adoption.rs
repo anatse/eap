@@ -180,12 +180,36 @@ pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> 
             "proposal queue is blocked: change {slug:?} has no repository scope"
         )));
     }
-    for repository_change in repository_changes {
+    // Every repository change is resolved before the first task of any of them exists: a line that cannot be placed
+    // (REQ-TRB-003, REQ-TRB-004) blocks the queue with nothing adopted, so a retry cannot create "the rest".
+    let mut bound_task_ids = Vec::with_capacity(repository_changes.len());
+    for repository_change in &repository_changes {
         if repository_change.spec_change_id != spec_change_id {
             return Err(Error::Conflict(format!(
                 "proposal queue is blocked: repository scope for {slug:?} resolved to another spec change"
             )));
         }
+        let task_ids = state
+            .spec
+            .tasks_bound_to_repository_change(state.metadata.as_ref(), system_id, &slug, repository_change.id)
+            .await
+            .map_err(|error| match error {
+                Error::Conflict(reason) => Error::Conflict(format!("proposal queue is blocked: {reason}")),
+                other => other,
+            })?;
+        if task_ids.is_empty() {
+            return Err(Error::Conflict(format!(
+                "proposal queue is blocked: change {slug:?} has no task line bound to repository {}",
+                repository_change.repo_id
+            )));
+        }
+        bound_task_ids.push(task_ids);
+    }
+    // Every repository is adopted before anything is announced: the last `adopt` sees every task of the change, so a
+    // dependency across repositories (REQ-TRB-005) has its edge, and its dependent is `blocked`, before the first
+    // dependent could be announced as claimable.
+    let mut adopted = Vec::with_capacity(repository_changes.len());
+    for (repository_change, task_ids) in repository_changes.into_iter().zip(bound_task_ids) {
         let tasks = state
             .agent_tasks
             .adopt(
@@ -194,6 +218,7 @@ pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> 
                 repository_change.repo_id,
                 &slug,
                 &subject,
+                &task_ids,
             )
             .await?;
         if tasks.is_empty() {
@@ -202,6 +227,9 @@ pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> 
                 repository_change.repo_id
             )));
         }
+        adopted.push((repository_change, tasks));
+    }
+    for (repository_change, tasks) in adopted {
         state
             .spec
             .mark_repository_change_in_progress(system_id, &slug, repository_change.repo_id)

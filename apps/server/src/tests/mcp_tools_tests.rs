@@ -571,6 +571,9 @@ rules:
         // `agent-writes-carry-their-trace` task 4.1: the trace loop is in the order.
         assert!(context.contains("ensure_operations_change"), "the ad-hoc attribution step must be in the order: {context}");
         assert!(context.contains("create_agent_run"), "opening a run must be in the order: {context}");
+        // `propose-onto-existing-branch` 1.4 (REQ-PEB-002): the rule of writing names both modes and no longer says an existing branch is never written.
+        assert!(context.contains("update_branch") && context.contains("expected_old_sha"), "appending to the branch of an open merge request must be in the order: {context}");
+        assert!(!context.contains("всегда новая ветка"), "the order must not say a branch is always new: {context}");
 
         // And it arrives beside the artifact rules, not instead of them.
         let mut types = content["available_artifact_types"].as_array().unwrap().iter().map(|v| v["artifact_type"].as_str().unwrap()).collect::<Vec<_>>();
@@ -902,6 +905,576 @@ rules:
         .await;
         let bad_pairing_is_error = bad_pairing["error"].is_object() || bad_pairing["result"]["isError"] == serde_json::json!(true);
         assert!(bad_pairing_is_error, "category=issue without severity must be rejected over MCP too, got {bad_pairing}");
+    }
+
+    /// `propose-onto-existing-branch` 1.1 (REQ-PEB-001): `propose_file_change` appends a commit to an existing branch when it is given the
+    /// tip it expects (`update_branch` + `expected_old_sha`). The ref moves by compare-and-swap, so of two calls that expect the same tip
+    /// exactly one lands; a stale tip, an unknown branch, the default branch, a missing `expected_old_sha`, and both modes at once are
+    /// refused and leave the branch where it was. Through the real MCP route, git backend and `propose_file_change_impl`.
+    #[tokio::test]
+    async fn mcp_propose_file_change_appends_to_an_existing_branch_only_from_the_tip_it_expects() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Append Org", common::OrgSlug::new(format!("append_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "append-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("append-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        let agent_token = auth::pat::create_agent(&pool, "append-agent", "append agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let propose = |arguments: serde_json::Value| {
+            let (app, bearer) = (app.clone(), bearer.clone());
+            async move {
+                let session_id = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session_id, Some(&bearer), "propose_file_change", arguments).await
+            }
+        };
+        let is_error = |reply: &serde_json::Value| reply["error"].is_object() || reply["result"]["isError"] == serde_json::json!(true);
+        let content_at = |reference: String| {
+            let (app, bearer) = (app.clone(), bearer.clone());
+            async move {
+                let session_id = mcp_initialize(&app).await;
+                let file = mcp_call_tool(&app, &session_id, Some(&bearer), "get_file_content", serde_json::json!({ "repo_id": repo_id.as_uuid(), "ref": reference, "path": "notes.txt" })).await;
+                file["result"]["structuredContent"]["content"].clone()
+            }
+        };
+        let author = |mut arguments: serde_json::Value| {
+            arguments["repo_id"] = serde_json::json!(repo_id.as_uuid());
+            arguments["author_name"] = serde_json::json!("Append Agent");
+            arguments["author_email"] = serde_json::json!("append-agent@example.com");
+            arguments
+        };
+
+        let base = propose(author(serde_json::json!({ "new_branch": "append-me", "files": [{"path": "notes.txt", "content": "one\ntwo\n"}], "message": "seed" }))).await;
+        let base_commit = base["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("expected a commit sha, got {base}")).to_string();
+        // The mode writes only the branch of an open merge request of the caller (1.2).
+        let session_id = mcp_initialize(&app).await;
+        let opened = mcp_call_tool(&app, &session_id, Some(&bearer), "open_merge_request", serde_json::json!({ "repo_id": repo_id.as_uuid(), "source_branch": "append-me", "target_branch": "main", "title": "append me", "is_draft": false })).await;
+        assert!(opened["result"]["structuredContent"]["id"].is_string(), "{opened}");
+
+        // The append: a commit on top of the tip it expects, on the same branch.
+        let appended = propose(author(serde_json::json!({ "update_branch": "append-me", "expected_old_sha": base_commit, "files": [{"path": "notes.txt", "old_string": "two", "new_string": "two\nthree"}], "message": "append" }))).await;
+        let first = appended["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("an append from the expected tip must land, got {appended}")).to_string();
+        assert_eq!(appended["result"]["structuredContent"]["branch"], serde_json::json!("append-me"), "{appended}");
+        assert_ne!(first, base_commit);
+        assert_eq!(content_at("append-me".into()).await, serde_json::json!("one\ntwo\nthree\n"), "the branch moved to the appended commit");
+        assert_eq!(content_at(base_commit.clone()).await, serde_json::json!("one\ntwo\n"), "the old tip is untouched: the commit is on top of it, not instead of it");
+
+        // A second call that expects the same (now stale) tip does not land, and does not overwrite the first.
+        let stale = propose(author(serde_json::json!({ "update_branch": "append-me", "expected_old_sha": base_commit, "files": [{"path": "notes.txt", "content": "SHOULD NOT LAND\n"}], "message": "stale" }))).await;
+        assert!(is_error(&stale), "a stale expected_old_sha must be refused, got {stale}");
+        assert_eq!(content_at("append-me".into()).await, serde_json::json!("one\ntwo\nthree\n"), "the refused call left the branch as the first append made it");
+
+        // The default branch is refused even with its own, correct tip.
+        let session_id = mcp_initialize(&app).await;
+        let main_file = mcp_call_tool(&app, &session_id, Some(&bearer), "get_file_content", serde_json::json!({ "repo_id": repo_id.as_uuid(), "ref": "main", "path": "seed.txt" })).await;
+        let main_tip = main_file["result"]["structuredContent"]["source_sha"].as_str().unwrap_or_else(|| panic!("the default branch tip, got {main_file}")).to_string();
+        let on_main = propose(author(serde_json::json!({ "update_branch": "main", "expected_old_sha": main_tip, "files": [{"path": "notes.txt", "content": "x\n"}], "message": "m" }))).await;
+        assert!(is_error(&on_main), "the default branch must be refused with its correct tip, got {on_main}");
+        assert!(on_main.to_string().contains("default branch"), "and the refusal says why: {on_main}");
+
+        // The other refusals: the tip is not asked for, the branch is not there, both modes, neither.
+        for (what, arguments) in [
+            ("no expected_old_sha", serde_json::json!({ "update_branch": "append-me", "files": [{"path": "notes.txt", "content": "x\n"}], "message": "m" })),
+            ("an unknown branch", serde_json::json!({ "update_branch": "no-such-branch", "expected_old_sha": first, "files": [{"path": "notes.txt", "content": "x\n"}], "message": "m" })),
+            ("both modes", serde_json::json!({ "new_branch": "other", "update_branch": "append-me", "expected_old_sha": first, "files": [{"path": "notes.txt", "content": "x\n"}], "message": "m" })),
+            ("neither mode", serde_json::json!({ "files": [{"path": "notes.txt", "content": "x\n"}], "message": "m" })),
+        ] {
+            let refused = propose(author(arguments)).await;
+            assert!(is_error(&refused), "{what} must be refused, got {refused}");
+        }
+        assert_eq!(content_at("append-me".into()).await, serde_json::json!("one\ntwo\nthree\n"), "no refusal moved the branch");
+
+        // The old mode is what it was: a new branch, and an existing name still refused.
+        let created = propose(author(serde_json::json!({ "new_branch": "append-me-2", "base_ref": first, "files": [{"path": "notes.txt", "content": "y\n"}], "message": "new" }))).await;
+        assert!(created["result"]["structuredContent"]["commit"].is_string(), "{created}");
+        let existing = propose(author(serde_json::json!({ "new_branch": "append-me", "files": [{"path": "notes.txt", "content": "z\n"}], "message": "again" }))).await;
+        assert!(is_error(&existing), "new_branch still refuses an existing branch, got {existing}");
+    }
+
+    /// `propose-onto-existing-branch` 2.1 (REQ-PEB-003): a repository whose `main` the test moves by hand, the way a teammate's merge moves the
+    /// target of an open merge request, and whose branches the agent writes through MCP.
+    struct MergeFixture {
+        app: Router,
+        bearer: String,
+        repo_id: RepoId,
+        org_id: common::OrgId,
+        state: AppState,
+        // Held for the life of the test: the repositories live in the directory and the state's own URLs point at the listener.
+        _root: tempfile::TempDir,
+        _listener: tokio::net::TcpListener,
+    }
+
+    impl MergeFixture {
+        async fn new(label: &str) -> Self {
+            let repo_root = tempfile::tempdir().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+            let pool = state.db_pool.clone();
+            let org_id = common::OrgId::generate();
+            state
+                .organizations
+                .create_organization(org_id, None, "Merge Org", common::OrgSlug::new(format!("merge{label}_{}", Uuid::new_v4().simple())).unwrap())
+                .await
+                .unwrap();
+            let agent = format!("merge-agent-{label}-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            bind_and_invalidate(&state, org_id, &agent, metadata::Role::Developer, metadata::Effect::Allow).await;
+            let repo_id = RepoId::generate();
+            state.git_backend.create_repo(repo_id).await.unwrap();
+            state
+                .metadata
+                .create_repository(repo_id, common::RepoPath::new(format!("merge{label}-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+                .await
+                .unwrap();
+            seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+            let token = auth::pat::create_agent(&pool, &agent, "merge agent", None).await.unwrap();
+            let bearer = format!("Bearer {}", token.token);
+            let kept = state.clone();
+            Self { app: build_app(state), bearer, repo_id, org_id, state: kept, _root: repo_root, _listener: listener }
+        }
+
+        async fn call(&self, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+            let session_id = mcp_initialize(&self.app).await;
+            mcp_call_tool(&self.app, &session_id, Some(&self.bearer), tool, arguments).await
+        }
+
+        /// `propose_file_change` as the agent, with the repository and the author filled in.
+        async fn propose(&self, mut arguments: serde_json::Value) -> serde_json::Value {
+            arguments["repo_id"] = serde_json::json!(self.repo_id.as_uuid());
+            arguments["author_name"] = serde_json::json!("Merge Agent");
+            arguments["author_email"] = serde_json::json!("merge-agent@example.com");
+            self.call("propose_file_change", arguments).await
+        }
+
+        async fn open_mr(&self, source_branch: &str) -> String {
+            let opened = self.call("open_merge_request", serde_json::json!({ "repo_id": self.repo_id.as_uuid(), "source_branch": source_branch, "target_branch": "main", "title": source_branch, "is_draft": false })).await;
+            opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("the merge request of {source_branch} must open, got {opened}")).to_string()
+        }
+
+        /// A new branch of `base_ref` holding `files`, with its open merge request into `main`: (tip, merge request id).
+        async fn branch_with_mr(&self, name: &str, files: serde_json::Value) -> (String, String) {
+            let made = self.propose(serde_json::json!({ "new_branch": name, "base_ref": "main", "files": files, "message": format!("start {name}") })).await;
+            let tip = made["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("{name} must be created, got {made}")).to_string();
+            (tip, self.open_mr(name).await)
+        }
+
+        /// A commit on `branch` made behind the platform's back, as a merge of a teammate would: the new tip.
+        async fn advance(&self, branch: &str, ops: Vec<git::FileOp>) -> String {
+            let (backend, ref_name) = (&self.state.git_backend, format!("refs/heads/{branch}"));
+            let old = backend.list_refs(self.repo_id).await.unwrap().into_iter().find(|r| r.name == ref_name).unwrap().target;
+            let tree = backend.write_tree_with_files(self.repo_id, old.clone(), &ops).await.unwrap();
+            let commit = backend.create_commit(self.repo_id, tree, std::slice::from_ref(&old), git::Signature { name: "Teammate".into(), email: "teammate@example.com".into() }, "advance").await.unwrap();
+            backend.update_ref(self.repo_id, &ref_name, old, commit.clone()).await.unwrap();
+            commit.to_string()
+        }
+
+        async fn tip(&self, branch: &str) -> String {
+            let ref_name = format!("refs/heads/{branch}");
+            self.state.git_backend.list_refs(self.repo_id).await.unwrap().into_iter().find(|r| r.name == ref_name).unwrap().target.to_string()
+        }
+
+        async fn content_at(&self, reference: &str, path: &str) -> serde_json::Value {
+            let file = self.call("get_file_content", serde_json::json!({ "repo_id": self.repo_id.as_uuid(), "ref": reference, "path": path })).await;
+            file["result"]["structuredContent"]["content"].clone()
+        }
+
+        /// The parents of `commit`, as the real `git` reports them.
+        async fn parents(&self, commit: &str) -> Vec<String> {
+            let output = tokio::process::Command::new("git")
+                .args(["--git-dir", ".", "rev-list", "--parents", "-n", "1", commit])
+                .current_dir(self.state.storage.repo_dir(self.repo_id))
+                .output()
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).split_whitespace().skip(1).map(str::to_owned).collect()
+        }
+
+        async fn mergeability(&self, mr_id: &str) -> String {
+            let feedback = self.call("get_merge_request_feedback", serde_json::json!({ "repo_id": self.repo_id.as_uuid(), "mr_id": mr_id })).await;
+            feedback["result"]["structuredContent"]["mr"]["mergeability"]["status"].as_str().unwrap_or_else(|| panic!("a mergeability status, got {feedback}")).to_string()
+        }
+    }
+
+    fn is_error(reply: &serde_json::Value) -> bool {
+        reply["error"].is_object() || reply["result"]["isError"] == serde_json::json!(true)
+    }
+
+    fn written(path: &str, content: &[u8]) -> git::FileOp {
+        git::FileOp::Write { path: path.into(), mode: git::FileMode::Regular, content: content.to_vec() }
+    }
+
+    /// `propose-onto-existing-branch` 2.1 (REQ-PEB-003), the conflict path against the real MCP, database and git backend. Both sides change one
+    /// line of `app.txt`, the binary `bin.dat` and `del.txt` (changed on the branch, deleted on `main`), and `main` also changes `other.txt`
+    /// alone. A call with an empty `files` is refused with the three conflicting paths and the marker block of the text one. `files` must be
+    /// exactly those paths: leaving one out and adding `other.txt` are each refused, and so is a resolution that keeps a marker of this merge.
+    /// A fixture line `<<<<<<< ours` is no marker. The accepted call makes a commit with the two parents, `other.txt` is the content of `main`,
+    /// not the branch's, and the merge request is `MERGEABLE` again. Every refusal left the branch where it was.
+    #[tokio::test]
+    async fn mcp_propose_file_change_merges_the_target_into_the_branch_and_resolves_exactly_the_conflicting_paths() {
+        use base64::Engine as _;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let fx = MergeFixture::new("conflict").await;
+        fx.advance("main", vec![written("app.txt", b"line1\ncanSave = base\nline3\n"), written("other.txt", b"o\n"), written("bin.dat", &[0, 1, 2, 3]), written("del.txt", b"d\n")]).await;
+        let (feature_tip, mr_id) = fx
+            .branch_with_mr("feature", serde_json::json!([{ "path": "app.txt", "content": "line1\ncanSave = mine\nline3\n" }, { "path": "bin.dat", "content_base64": b64(&[0, 9, 9]) }, { "path": "del.txt", "content": "d-mine\n" }]))
+            .await;
+        let main_tip = fx.advance("main", vec![written("app.txt", b"line1\ncanSave = theirs\nline3\n"), written("other.txt", b"o2\n"), written("bin.dat", &[0, 7, 7]), git::FileOp::Delete { path: "del.txt".into() }]).await;
+        assert_eq!(fx.mergeability(&mr_id).await, "CONFLICT", "the premise: the merge request conflicts with its target");
+
+        let merge = |files: serde_json::Value| fx.propose(serde_json::json!({ "update_branch": "feature", "expected_old_sha": feature_tip, "merge_parent": "main", "files": files, "message": "merge main" }));
+        let paths_of = |refusal: &serde_json::Value| -> Vec<String> { refusal["error"]["data"]["unresolved"].as_array().map(|entries| entries.iter().map(|e| e["path"].as_str().unwrap().to_owned()).collect()).unwrap_or_default() };
+
+        // Empty files: refused, and the refusal is what the agent resolves from.
+        let bare = merge(serde_json::json!([])).await;
+        assert!(is_error(&bare), "a conflicting merge with nothing resolved must be refused, got {bare}");
+        assert_eq!(paths_of(&bare), ["app.txt", "bin.dat", "del.txt"], "the refusal names every conflicting path: {bare}");
+        let block = bare["error"]["data"]["unresolved"][0]["marker_blocks"][0].as_str().unwrap_or_else(|| panic!("the text conflict carries its marker block: {bare}"));
+        assert!(block.starts_with(&format!("<<<<<<< {feature_tip}\n")) && block.ends_with(&format!(">>>>>>> {main_tip}\n")), "the block is labelled with the two oids: {block}");
+        assert!(block.contains("canSave = mine") && block.contains("canSave = theirs"), "and holds both sides: {block}");
+        assert_eq!(bare["error"]["data"]["unresolved"][1]["marker_blocks"], serde_json::json!([]), "a binary conflict has no marker to show");
+
+        // A path left out (the binary and the changed/deleted one have no marker, only the coverage rule catches them).
+        let partial = merge(serde_json::json!([{ "path": "app.txt", "content": "line1\ncanSave = both\nline3\n" }])).await;
+        assert!(is_error(&partial), "a resolution that leaves conflicting paths out must be refused, got {partial}");
+        assert_eq!(paths_of(&partial), ["bin.dat", "del.txt"], "{partial}");
+
+        // A path that did not conflict: a full write of it would undo the change `main` made.
+        let resolution = serde_json::json!([
+            { "path": "app.txt", "content": "line1\ncanSave = both\n<<<<<<< ours\n=======\n>>>>>>> theirs\nline3\n" },
+            { "path": "bin.dat", "content_base64": b64(&[0, 5, 5]) },
+            { "path": "del.txt", "delete": true },
+        ]);
+        let mut overlapping = resolution.clone();
+        overlapping.as_array_mut().unwrap().push(serde_json::json!({ "path": "other.txt", "content": "o-overwritten\n" }));
+        let extra = merge(overlapping).await;
+        assert!(is_error(&extra), "a file that did not conflict must be refused, got {extra}");
+        assert_eq!(extra["error"]["data"]["extra"], serde_json::json!(["other.txt"]), "{extra}");
+
+        // A marker of this merge left in the resolution.
+        let mut marked = resolution.clone();
+        marked[0]["content"] = serde_json::json!(format!("x\n<<<<<<< {feature_tip}\ny\n"));
+        let left = merge(marked).await;
+        assert!(is_error(&left), "a resolution that keeps a marker must be refused, got {left}");
+        assert!(left.to_string().contains("still holds merge markers"), "{left}");
+        assert_eq!(fx.tip("feature").await, feature_tip, "no refusal moved the branch");
+
+        // The resolution: the fixture line `<<<<<<< ours` passes, the commit has the two parents.
+        let done = merge(resolution).await;
+        let out = &done["result"]["structuredContent"];
+        let commit = out["commit"].as_str().unwrap_or_else(|| panic!("the exact resolution must land, got {done}")).to_string();
+        assert_eq!(fx.parents(&commit).await, [feature_tip.clone(), main_tip.clone()], "the first parent is the tip it was built on, the second is merge_parent");
+        assert_eq!(fx.tip("feature").await, commit);
+        assert_eq!((out["merge_parent"].as_str(), out["merge_request_id"].as_str()), (Some(main_tip.as_str()), Some(mr_id.as_str())), "{done}");
+        assert_eq!(out["resolved_paths"], serde_json::json!(["app.txt", "bin.dat", "del.txt"]), "{done}");
+        assert_eq!((&out["merged_paths"], &out["merged_path_count"]), (&serde_json::json!(["other.txt"]), &serde_json::json!(1)), "the paths the merge brought in without a resolution: {done}");
+        assert_eq!(fx.content_at("feature", "other.txt").await, serde_json::json!("o2\n"), "a path only main changed is main's content, not the branch's");
+        assert!(fx.content_at("feature", "app.txt").await.as_str().unwrap().contains("<<<<<<< ours\n=======\n>>>>>>> theirs"), "text that looks like a marker is content");
+        assert_eq!(fx.mergeability(&mr_id).await, "MERGEABLE", "the merge request is mergeable again");
+    }
+
+    /// `propose-onto-existing-branch` 2.1 (REQ-PEB-003): `merge_parent` is refused wherever the call is not a merge of what the target already
+    /// holds, and a clean merge needs no `files`. Refused, each leaving the branch where it was: a commit outside the target's history, an
+    /// ancestor of the tip, a tip that is an ancestor of `merge_parent`, a branch with no history in common, a merge request from a fork, and
+    /// `new_branch` together with `merge_parent`. A clean merge with `files` is refused as well, and without them it makes the two-parent
+    /// commit and leaves the branch's own file alone.
+    #[tokio::test]
+    async fn mcp_propose_file_change_merge_parent_refuses_what_is_not_a_merge_of_the_target_and_takes_a_clean_one() {
+        let fx = MergeFixture::new("refuse").await;
+        let m0 = fx.advance("main", vec![written("a.txt", b"a\n")]).await;
+        let (work_tip, work_mr) = fx.branch_with_mr("work", serde_json::json!([{ "path": "a.txt", "content": "a-work\n" }])).await;
+        let (tidy_tip, tidy_mr) = fx.branch_with_mr("tidy", serde_json::json!([{ "path": "t.txt", "content": "t\n" }])).await;
+        let side = fx.propose(serde_json::json!({ "new_branch": "side", "base_ref": "main", "files": [{ "path": "side.txt", "content": "s\n" }], "message": "side" })).await;
+        let side_tip = side["result"]["structuredContent"]["commit"].as_str().unwrap().to_string();
+        let m1 = fx.advance("main", vec![written("b.txt", b"b\n")]).await;
+
+        // The shapes of history the target does not hold, or that merge nothing.
+        let backend = fx.state.git_backend.clone();
+        let (zero, m0_oid) = (common::Oid::new("0".repeat(40)).unwrap(), common::Oid::new(m0.clone()).unwrap());
+        let signature = || git::Signature { name: "T".into(), email: "t@example.com".into() };
+        backend.update_ref(fx.repo_id, "refs/heads/behind", zero.clone(), m0_oid.clone()).await.unwrap();
+        let root_tree = backend.write_tree_with_files(fx.repo_id, m0_oid.clone(), &[]).await.unwrap();
+        let orphan_commit = backend.create_commit(fx.repo_id, root_tree, &[], signature(), "orphan").await.unwrap();
+        backend.update_ref(fx.repo_id, "refs/heads/orphan", zero, orphan_commit.clone()).await.unwrap();
+        fx.open_mr("behind").await;
+        fx.open_mr("orphan").await;
+        // A merge request from a fork: its target is another repository.
+        let target_repo = RepoId::generate();
+        backend.create_repo(target_repo).await.unwrap();
+        fx.state.metadata.create_repository(target_repo, common::RepoPath::new(format!("mergetarget-{}", Uuid::new_v4().simple())).unwrap(), Some(fx.org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let fork = fx.propose(serde_json::json!({ "new_branch": "forkbranch", "base_ref": "main", "files": [{ "path": "f.txt", "content": "f\n" }], "message": "fork" })).await;
+        let fork_tip = fork["result"]["structuredContent"]["commit"].as_str().unwrap().to_string();
+        let author = fx.state.merge_requests.get(Uuid::parse_str(&work_mr).unwrap()).await.unwrap().author_subject;
+        fx.state.merge_requests.create(Uuid::new_v4(), target_repo, "main", fx.repo_id, "forkbranch", "fork", "d", &author, false, None).await.unwrap();
+
+        let refused = |name: &'static str, tip: String, merge_parent: String, needle: &'static str| {
+            let fx = &fx;
+            async move {
+                let reply = fx.propose(serde_json::json!({ "update_branch": name, "expected_old_sha": tip, "merge_parent": merge_parent, "files": [], "message": "merge" })).await;
+                assert!(is_error(&reply), "{name} with merge_parent {merge_parent} must be refused, got {reply}");
+                assert!(reply.to_string().contains(needle), "{name}: the refusal says {needle:?}, got {reply}");
+                assert_eq!(fx.tip(name).await, tip, "{name}: the refused call left the branch where it was");
+            }
+        };
+        refused("work", work_tip.clone(), side_tip, "not in the history of the target").await;
+        refused("work", work_tip.clone(), m0.clone(), "already contains").await;
+        refused("behind", m0.clone(), "main".into(), "ancestor of merge_parent").await;
+        refused("orphan", orphan_commit.to_string(), "main".into(), "no common history").await;
+        refused("forkbranch", fork_tip, "main".into(), "fork").await;
+        let both = fx.propose(serde_json::json!({ "new_branch": "zzz", "base_ref": "main", "merge_parent": "main", "files": [{ "path": "z.txt", "content": "z\n" }], "message": "m" })).await;
+        assert!(is_error(&both) && both.to_string().contains("goes with update_branch only"), "merge_parent with new_branch must be refused, got {both}");
+        assert_eq!(fx.mergeability(&work_mr).await, "MERGEABLE", "the premise: the target moved without a conflict, so the merge request still merges");
+
+        // A clean merge: files would be a path that did not conflict, and without them the merge needs none.
+        let clean_with_files = fx.propose(serde_json::json!({ "update_branch": "tidy", "expected_old_sha": tidy_tip, "merge_parent": "main", "files": [{ "path": "t.txt", "content": "t2\n" }], "message": "merge" })).await;
+        assert!(is_error(&clean_with_files) && clean_with_files.to_string().contains("not conflicting"), "a clean merge takes no files, got {clean_with_files}");
+        assert_eq!(fx.tip("tidy").await, tidy_tip);
+        let clean = fx.propose(serde_json::json!({ "update_branch": "tidy", "expected_old_sha": tidy_tip, "merge_parent": "main", "files": [], "message": "merge main" })).await;
+        let out = &clean["result"]["structuredContent"];
+        let commit = out["commit"].as_str().unwrap_or_else(|| panic!("a clean merge with no files must land, got {clean}")).to_string();
+        assert_eq!(fx.parents(&commit).await, [tidy_tip, m1.clone()], "the two parents of the clean merge");
+        assert_eq!((&out["resolved_paths"], &out["merged_paths"], &out["merged_path_count"]), (&serde_json::json!([]), &serde_json::json!(["b.txt"]), &serde_json::json!(1)), "{clean}");
+        assert_eq!(fx.content_at("tidy", "t.txt").await, serde_json::json!("t\n"), "the branch's own file is untouched");
+        assert_eq!(fx.content_at("tidy", "b.txt").await, serde_json::json!("b\n"), "and main's new file is in");
+        assert_eq!(fx.mergeability(&tidy_mr).await, "MERGEABLE");
+    }
+
+    /// `propose-onto-existing-branch` 1.5 (REQ-PEB-001): a `propose_file_change` write publishes the push event `git push` publishes, in both modes.
+    /// `git update-ref` fires only the `reference-transaction` hook, which writes no outbox row, so before this a new head reached no push
+    /// consumer. 1a: `new_branch` writes `RepositoryUpdated` with an all-zero `old`. 1: `update_branch` writes it with `old` = `expected_old_sha`.
+    /// 2: in a repository bound to an architecture model, the real conformance trigger consumes that row and the new head gets an
+    /// `architecture/conformance` report, so the Merge Gate stops saying the required check has not reported. Kafka transport between the
+    /// outbox and the consumer is not part of this test: the stored row is handed to the consumer's own `handle`.
+    #[tokio::test]
+    async fn mcp_propose_file_change_publishes_the_push_event_so_the_new_head_gets_its_checks() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Push Event Org", common::OrgSlug::new(format!("pushevent_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "push-event-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("pushevent-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        // Bound to an architecture model, and `architecture/conformance` is a required check of the default branch.
+        let model = architecture::parse("elements:\n  - name: Billing\n    kind: component\n").unwrap();
+        state.architecture.replace_model(repo_id, Some(org_id.as_uuid()), &"1".repeat(40), &model).await.unwrap();
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, false, 0, 0, &["architecture/conformance".to_string()], &[]).await.unwrap();
+        let deps = crate::architecture_conformance::ConformanceDeps {
+            git_backend: state.git_backend.clone(),
+            metadata: state.metadata.clone(),
+            architecture: state.architecture.clone(),
+            code_intel: state.code_intel.clone(),
+            check_runs: state.check_runs.clone(),
+        };
+        let merge_requests = state.merge_requests.clone();
+        let gate_state = state.clone();
+        let agent_token = auth::pat::create_agent(&pool, "push-event-agent", "push event agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let call = |tool: &'static str, mut arguments: serde_json::Value| {
+            let (app, bearer) = (app.clone(), bearer.clone());
+            arguments["repo_id"] = serde_json::json!(repo_id.as_uuid());
+            async move {
+                let session_id = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session_id, Some(&bearer), tool, arguments).await
+            }
+        };
+        let propose = |arguments: serde_json::Value| {
+            let call = &call;
+            async move {
+                let mut arguments = arguments;
+                arguments["author_name"] = serde_json::json!("Push Event Agent");
+                arguments["author_email"] = serde_json::json!("push-event-agent@example.com");
+                let reply = call("propose_file_change", arguments).await;
+                reply["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("a landed commit, got {reply}")).to_string()
+            }
+        };
+        // Every `RepositoryUpdated` row the repository has in the outbox, oldest first, read back as the consumers' own event type.
+        let push_events = || {
+            let pool = pool.clone();
+            async move {
+                let rows: Vec<(String, String, serde_json::Value)> =
+                    sqlx::query_as("SELECT topic, event_key, payload FROM outbox WHERE repo_id = $1 ORDER BY created_at, id").bind(repo_id.as_uuid()).fetch_all(&pool).await.unwrap();
+                rows.into_iter()
+                    .filter(|(topic, ..)| topic == crate::events::REPOSITORY_UPDATED_TOPIC)
+                    .map(|(_, key, payload)| {
+                        assert_eq!(key, repo_id.to_string(), "keyed by repo_id like every push row");
+                        (serde_json::from_value::<crate::events::RepositoryUpdated>(payload.clone()).unwrap(), payload)
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let flush = || {
+            let (pool, deps) = (pool.clone(), deps.clone());
+            async move { crate::architecture_conformance_scheduler::flush_dirty(&pool, &deps, "push-event-test", std::time::Duration::ZERO, Some(repo_id)).await }
+        };
+        // The real Merge Gate and the head it judges: the REST/merge path's own `evaluate_merge_gate_for`.
+        let gate = |mr_id: Uuid| {
+            let state = gate_state.clone();
+            async move {
+                let mr = state.merge_requests.get(mr_id).await.unwrap();
+                let tip = state.git_backend.list_refs(mr.source_repo_id).await.unwrap().into_iter().find(|r| r.name == format!("refs/heads/{}", mr.source_branch)).unwrap().target.to_string();
+                let reasons = crate::merge_requests::evaluate_merge_gate_for(&state, &mr).await.unwrap().reasons;
+                (tip, reasons.join(" | "))
+            }
+        };
+
+        // 1a: a new branch publishes the creation of a ref, like `git push` of a new branch.
+        let zero = "0".repeat(40);
+        let base = propose(serde_json::json!({ "new_branch": "push-event", "files": [{"path": "notes.txt", "content": "one\n"}], "message": "seed" })).await;
+        let created = push_events().await;
+        assert_eq!(created.len(), 1, "the creation of the branch is published once, got {created:?}");
+        assert_eq!((created[0].0.r#ref.as_str(), created[0].0.old.as_str(), created[0].0.new.as_str()), ("refs/heads/push-event", zero.as_str(), base.as_str()), "{:?}", created[0]);
+
+        // Opening the merge request marks its head for conformance on its own (not a push event); flushing runs it.
+        let opened = call("open_merge_request", serde_json::json!({ "source_branch": "push-event", "target_branch": "main", "title": "push event", "is_draft": false })).await;
+        let mr_id = Uuid::parse_str(opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("an mr, got {opened}"))).unwrap();
+        flush().await;
+        let (tip, blockers) = gate(mr_id).await;
+        assert_eq!(tip, base);
+        assert!(!blockers.contains("have not reported"), "the opened head is checked, so the gate sees the report: {blockers}");
+
+        // 1: the append publishes a move from the tip it expected to the commit it made.
+        let appended = propose(serde_json::json!({ "update_branch": "push-event", "expected_old_sha": base, "files": [{"path": "notes.txt", "content": "two\n"}], "message": "append" })).await;
+        let events = push_events().await;
+        assert_eq!(events.len(), 2, "the append is published once more, got {events:?}");
+        assert_eq!((events[1].0.r#ref.as_str(), events[1].0.old.as_str(), events[1].0.new.as_str()), ("refs/heads/push-event", base.as_str(), appended.as_str()), "{:?}", events[1]);
+
+        // Before the consumer sees the row, the appended head has no report and the gate says so.
+        let (tip, blockers) = gate(mr_id).await;
+        assert_eq!(tip, appended);
+        assert!(blockers.contains("required check(s) have not reported a result: architecture/conformance"), "the appended head has no report yet: {blockers}");
+
+        // 2: the real trigger consumes the stored row, the flush runs the check, and the gate no longer blames the missing report.
+        let outcome = crate::architecture_conformance_trigger::handle(&pool, &deps, merge_requests.as_ref(), &serde_json::to_vec(&events[1].1).unwrap()).await;
+        assert!(matches!(outcome, crate::dlq::HandlerOutcome::Handled), "the trigger handles the append row");
+        flush().await;
+        let (_, blockers) = gate(mr_id).await;
+        assert!(!blockers.contains("have not reported"), "the appended head has its architecture/conformance report: {blockers}");
+    }
+
+    /// `propose-onto-existing-branch` 1.2 (REQ-PEB-002, decision D2 = C): the append mode writes only the branch of an open merge request of
+    /// the caller, and not a branch that branch protection closes. A branch without a merge request, a branch of a closed one, a branch
+    /// of someone else's, and a protected branch are refused with their reason and keep their tip; the caller's own open one is not.
+    #[tokio::test]
+    async fn mcp_propose_file_change_append_is_limited_to_the_branch_of_the_callers_own_open_merge_request() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(org_id, None, "Bounds Org", common::OrgSlug::new(format!("bounds_{}", Uuid::new_v4().simple())).unwrap())
+            .await
+            .unwrap();
+        bind_and_invalidate(&state, org_id, "bounds-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state
+            .metadata
+            .create_repository(repo_id, common::RepoPath::new(format!("bounds-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused")
+            .await
+            .unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "guarded-*", true, true, 0, 0, &[], &[]).await.unwrap();
+        let merge_requests = state.merge_requests.clone();
+        let agent_token = auth::pat::create_agent(&pool, "bounds-agent", "bounds agent", None).await.unwrap();
+        let bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+
+        let call = |tool: &'static str, mut arguments: serde_json::Value| {
+            let (app, bearer) = (app.clone(), bearer.clone());
+            arguments["repo_id"] = serde_json::json!(repo_id.as_uuid());
+            async move {
+                let session_id = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session_id, Some(&bearer), tool, arguments).await
+            }
+        };
+        let is_error = |reply: &serde_json::Value| reply["error"].is_object() || reply["result"]["isError"] == serde_json::json!(true);
+        let seed = |branch: &'static str| {
+            let call = &call;
+            async move {
+                let made = call("propose_file_change", serde_json::json!({ "new_branch": branch, "files": [{"path": "notes.txt", "content": "one\n"}], "message": "seed", "author_name": "A", "author_email": "a@example.com" })).await;
+                made["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("a seeded branch {branch}, got {made}")).to_string()
+            }
+        };
+        let append = |branch: &'static str, tip: String| {
+            let call = &call;
+            async move {
+                call("propose_file_change", serde_json::json!({ "update_branch": branch, "expected_old_sha": tip, "files": [{"path": "notes.txt", "content": "two\n"}], "message": "append", "author_name": "A", "author_email": "a@example.com" })).await
+            }
+        };
+        let open_mr = |branch: &'static str| {
+            let call = &call;
+            async move {
+                let opened = call("open_merge_request", serde_json::json!({ "source_branch": branch, "target_branch": "main", "title": branch, "is_draft": false })).await;
+                uuid::Uuid::parse_str(opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("an mr for {branch}, got {opened}"))).unwrap()
+            }
+        };
+
+        // No merge request at all.
+        let tip = seed("bare-branch").await;
+        let refused = append("bare-branch", tip).await;
+        assert!(is_error(&refused) && refused.to_string().contains("has no open merge request"), "a branch without an open merge request must be refused, with its reason: {refused}");
+
+        // A merge request of someone else's.
+        let tip = seed("their-branch").await;
+        merge_requests.create(Uuid::new_v4(), repo_id, "main", repo_id, "their-branch", "theirs", "", "someone-else", false, None).await.unwrap();
+        let refused = append("their-branch", tip).await;
+        assert!(is_error(&refused) && refused.to_string().contains("another author"), "the branch of someone else's merge request must be refused, with its reason: {refused}");
+
+        // A merge request that is closed.
+        let tip = seed("closed-branch").await;
+        let closed = open_mr("closed-branch").await;
+        merge_requests.close(closed).await.unwrap();
+        let refused = append("closed-branch", tip).await;
+        assert!(is_error(&refused) && refused.to_string().contains("has no open merge request"), "the branch of a closed merge request must be refused: {refused}");
+
+        // A branch branch protection closes, even with the caller's own open merge request.
+        let tip = seed("guarded-branch").await;
+        open_mr("guarded-branch").await;
+        let refused = append("guarded-branch", tip).await;
+        assert!(is_error(&refused) && refused.to_string().contains("branch protection"), "a protected branch must be refused by branch protection: {refused}");
+
+        // The caller's own open merge request: allowed, and the tip moves.
+        let tip = seed("own-branch").await;
+        open_mr("own-branch").await;
+        let landed = append("own-branch", tip.clone()).await;
+        let new_tip = landed["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("the caller's own open merge request must be appendable, got {landed}"));
+        assert_ne!(new_tip, tip);
     }
 
     /// `propose_file_change`'s diff mode (`old_string`/`new_string`,

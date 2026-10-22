@@ -301,7 +301,7 @@ refuse"), но чинить это уже после пуша — лишний �
 
 | Инструмент | Параметры | Возвращает | Право |
 |---|---|---|---|
-| `propose_file_change` | `repo_id`, `base_ref?`, `new_branch`, `files[]` (`path` + один режим: `content`/`content_base64`, `delete`, либо `old_string`/`new_string`; `mode?`), `message`, `author_name`, `author_email`, `agent_run_id?`, `repository_change_id?`, `agent_task_id?`, `model_id?`, `prompt_hash?` | Один настоящий коммит на **новой** ветке (`{commit, branch}`). Patch меняет единственное совпадение в файле, прочитанном с точного `base_ref`; неоднозначное или отсутствующее совпадение — ошибка. Токеном агента след обязателен, если эффективная политика репозитория его требует (11.4.1). | **Write** |
+| `propose_file_change` | `repo_id`, `base_ref?`, `new_branch` либо `update_branch` + `expected_old_sha` (+ `merge_parent?`), `files[]` (`path` + один режим: `content`/`content_base64`, `delete`, либо `old_string`/`new_string`; `mode?`), `message`, `author_name`, `author_email`, `agent_run_id?`, `repository_change_id?`, `agent_task_id?`, `model_id?`, `prompt_hash?` | Один настоящий коммит (`{commit, branch}`): на **новой** ветке (`new_branch`; существующее имя отказывается) либо поверх tip `expected_old_sha` в ветке **своего открытого MR** (`update_branch`; ветка, которая сдвинулась, отказывается и остаётся как была; default, защищённые ветки, ветки без открытого MR и чужого MR не принимаются; `base_ref` здесь не нужен). С `merge_parent` (коммит или ref, которые цель MR уже содержит) дописывание становится слиянием: платформа сама сливает его в tip, коммит получает двух родителей `[expected_old_sha, merge_parent]`, а в `files[]` должны быть ровно конфликтные пути, каждый с записью, удалением или diff. Вызов с пустым `files[]` возвращает отказ с путями и блоками маркеров, чистое слияние идёт с пустым `files[]`; лишний путь отказывается, потому что полная запись пути, который принёс `merge_parent`, молча откатила бы изменение цели. Ответ слияния дополнительно несёт `merge_parent`, `merge_request_id`, `resolved_paths`, `merged_paths` и `merged_path_count`. Правка, которой конфликт не требует, идёт отдельным дописыванием после слияния. Для MR из fork `merge_parent` отказывает. Patch меняет единственное совпадение в файле, прочитанном с точного `base_ref`; неоднозначное или отсутствующее совпадение — ошибка. Токеном агента след обязателен, если эффективная политика репозитория его требует (11.4.1). | **Write** |
 | `open_merge_request` | `repo_id`, `source_branch`, `target_branch?`, `title`, `description?`, `is_draft` (по умолчанию **`true`**), `agent_run_id?`, `repository_change_id?`, `agent_task_id?`, `model_id?`, `prompt_hash?`, `stacked_on_mr_id?` | `{id, is_draft}`. Тот же след, что и у `propose_file_change`. | Read |
 
 Режимы `files[]` используют тот же единый `write_tree_with_files` batch:
@@ -433,6 +433,13 @@ MCP-контракт включает `create_conversation_session`,
 - `propose_file_change` может создавать коммиты **только на новой ветке**
   — семантически не способен затронуть уже существующий ref, защищённый
   или нет.
+  Правка уже поданного предложения — не исключение из этого правила, а другой путь:
+  `submit_proposal` пишет платформа, не агент, и только в собственную ветку предложения
+  `agent/proposal/<сессия>/<slug>` атомарным переносом ссылки с проверкой ожидаемого tip
+  (REQ-AAP-017). Повторный вызов с тем же slug добавляет коммит в тот же MR; ревью-follow-up
+  обязан сохранить slug исходного предложения и ответить на каждое открытое замечание
+  (`review_replies`) — платформа публикует ответы и ставит замечаниям `addressed` вместе с
+  коммитом правки. Чужие ветки и ветки по умолчанию этот путь не затрагивает.
 - `open_merge_request` создаёт MR с `is_draft = true` **по умолчанию** —
   это строже, чем сам REST API (`POST /repos/{id}/merge-requests`, у
   которого `draft` по умолчанию `false`). Черновой MR структурно

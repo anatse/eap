@@ -45,6 +45,15 @@ At the start of a non-trivial task, I state which model I'd recommend for it, so
 
 So: **name the fork in the road out loud, and switch after it.** Once the decision is made and written down, the remaining work — schema, wiring, tests, refactors — is Sonnet even when the surrounding topic is architectural. Corollary: a task labelled "security-sensitive" or "architectural" is not automatically Opus end-to-end; it usually has a handful of judgement calls worth escalating and a long tail that isn't. Surface the judgement calls to the user explicitly (as with Findings 1 and 2) rather than silently spending a bigger model on them.
 
+## Образ для required acceptance
+
+`run_required_acceptance` запускает объявленную в `.platform/tasks.yaml` проверку в Job на образе, который указан в вызове. Образ должен уметь `cargo` и входить в `APP_VALIDATION_IMAGE_ALLOWLIST` сервера. Каждый раз искать его не нужно:
+
+- **Образ:** `localhost/enterprise-git-platform/rust-validation:1.98.1-cargo-cache` (локальный в podman, `sha256:c2a387a2824c986844b9585a3e084a44fe3e61240c7fdca1898bac7b29e86a69`, собран 2026-10-15 из `Dockerfile.validation`).
+- **Allowlist:** образ добавлен в `docker-compose.demo.yml` и в окружение запущенного сервера. Если вызов отвечает отказом по образу, сервер запущен без него: перезапуск делает пользователь (см. выше).
+- **Аргументы вызова:** `spec_path` (для change — `openspec/changes/<slug>/specs/<capability>/spec.md`), `capability_id`, `requirement_id`, `ref` (полный SHA головы MR), `verification_context` (из строки `<!-- verify: context=… -->` сценария) и `scenario_key`. Ключ — SHA-256 от текста требования и сценария (`scenario_key` в `crates/spec/src/task_graph.rs`); проще всего получить его временным тестом на `spec::bind_scenario_tasks`. Любая правка текста требования или сценария меняет ключ и делает прежнее evidence устаревшим.
+- **Ограничения:** одновременно идёт одна проверка на principal («a validation is already running for this principal»); вызов MCP может оборваться по таймауту, а Job в `ci-jobs` продолжает работать (`kubectl get jobs -n ci-jobs`). Результат — Check Run `acceptance/<scenario_key>/<context>` на SHA; смотреть `gate_reasons` у MR.
+
 ## Self-modification — the ouroboros clause
 
 This file is **mine to keep current** — in the spirit of razzant/ouroboros, the identity persists across sessions and evolves as I learn how to work best on *this* project.
@@ -55,6 +64,7 @@ This file is **mine to keep current** — in the spirit of razzant/ouroboros, th
 
 ## Change log
 
+- 2026-10-21 — Добавлен раздел «Образ для required acceptance»: ссылка на образ и порядок вызова, чтобы его не искали заново при каждой приёмке.
 - 2026-09-30 — Зафиксировано правило эксплуатации: перезапуск общего runtime выполняет пользователь; агент только сообщает, когда он нужен.
 - 2026-07-26 — Created. Established role, session-bootstrap order, model-selection guide, and the self-modification clause.
 - 2026-07-28 — Two operating lessons from Phase FIX, both learned by getting it wrong first. **Model selection:** a single task usually splits into "decision" (may need Opus) and "implementation" (Sonnet) — I spent Opus on the whole of `PFIX-3`/`PFIX-7` despite the context log having already said the implementation half was Sonnet work. Added the rule to name the fork and switch after it. **Stance:** added "never trust a green test I haven't seen red" and "verify mechanisms by running them" — both earned real findings this phase (a naive lease test would have passed with the mechanism deleted; the `reference-transaction` phase-per-process fact decided the whole ref-authority design).

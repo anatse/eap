@@ -1,0 +1,30 @@
+[package]
+name = "model-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# The estimate of a request's input needs nothing but `serde_json`, so the agent worker takes it without the database stack. The ledger, the
+# circuit breaker, the budget and the admission decision are behind `admission`. The crate depends on no other crate of the platform but `common`
+# (`xtask lint-deps`); its tests make runs through `metadata`, as a dev-dependency.
+[features]
+default = []
+admission = ["dep:async-trait", "dep:chrono", "dep:common", "dep:sqlx", "dep:tracing", "dep:uuid"]
+
+[dependencies]
+async-trait = { version = "0.1", optional = true }
+chrono = { version = "0.4", features = ["serde"], optional = true }
+common = { workspace = true, optional = true }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "macros", "chrono"], optional = true }
+tracing = { version = "0.1", optional = true }
+uuid = { version = "1", optional = true }
+
+[dev-dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+common = { workspace = true }
+metadata = { workspace = true }
+test-support = { workspace = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+uuid = { version = "1", features = ["v4"] }

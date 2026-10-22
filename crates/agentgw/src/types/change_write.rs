@@ -137,10 +137,29 @@ pub struct ProposeFileChangeParams {
     #[serde(default)]
     pub base_ref: String,
     /// The branch this change is committed to. Must not already exist —
-    /// `propose_file_change` always creates a fresh branch, and refuses
-    /// (rather than silently overwriting) if one by this name is already
-    /// there, including the repository's own default branch.
+    /// this mode creates a fresh branch, and refuses (rather than silently
+    /// overwriting) if one by this name is already there, including the
+    /// repository's own default branch. Exactly one of `new_branch` and
+    /// `update_branch` is given.
+    #[serde(default)]
     pub new_branch: String,
+    /// `propose-onto-existing-branch` (REQ-PEB-001): instead of a fresh branch,
+    /// append the commit to this existing branch (short name), on top of
+    /// `expected_old_sha`. Needs `expected_old_sha`; excludes `new_branch` and
+    /// `base_ref`. The default branch is refused.
+    #[serde(default)]
+    pub update_branch: Option<String>,
+    /// The tip `update_branch` is expected to be at: the commit is built on it and the
+    /// ref moves by compare-and-swap, so a branch that has moved since is refused and
+    /// left as it is.
+    #[serde(default)]
+    pub expected_old_sha: Option<String>,
+    /// `propose-onto-existing-branch` (REQ-PEB-003): with `update_branch`, make the commit a merge of the branch
+    /// tip and this commit (SHA or ref) that the target of the branch's open merge request already contains. The
+    /// platform merges the two itself, and `files` must name exactly the paths that conflict, each resolved by a
+    /// write, a delete or a diff. A clean merge takes an empty `files`. Refused with `new_branch`.
+    #[serde(default)]
+    pub merge_parent: Option<String>,
     /// NF-23: one real commit, atomically covering every entry — either
     /// all of them land in the resulting tree, or (a bad path, a
     /// `git` failure partway through) none do; there is no partially-
@@ -166,6 +185,21 @@ pub struct ProposeFileChangeParams {
 pub struct ProposeFileChangeOutput {
     pub commit: String,
     pub branch: String,
+    /// Only for a merge (`merge_parent`): the resolved second parent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_parent: Option<String>,
+    /// Only for a merge: the open merge request whose target holds `merge_parent`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_request_id: Option<Uuid>,
+    /// Only for a merge: the conflicting paths the caller's `files` resolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_paths: Option<Vec<String>>,
+    /// Only for a merge: the paths the merge brought in without a resolution (the first 200).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_paths: Option<Vec<String>>,
+    /// Only for a merge: how many paths `merged_paths` would hold without the cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_path_count: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

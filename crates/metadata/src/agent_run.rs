@@ -129,6 +129,8 @@ pub struct AgentRun {
     /// Organization-scoped stable catalog identity; legacy slug remains in deployment_id.
     pub deployment_catalog_entity_id: Option<Uuid>,
     pub deployment_version: Option<i32>,
+    /// Gateway accounting mode copied from the deployment's current version when this run is created.
+    pub gateway_mode: String,
     pub model_secret_store: Option<String>,
     pub model_secret_name: Option<String>,
     pub model_secret_version: Option<i32>,
@@ -243,91 +245,6 @@ pub struct AgentRunUsageReport {
     pub usage_source: Option<String>,
 }
 
-/// One durable usage observation for one outbound request. Partial token counts are retained but marked unknown.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeploymentTokenUsageEvent {
-    pub id: Uuid,
-    pub deployment_catalog_entity_id: Uuid,
-    pub repo_id: RepoId,
-    pub agent_run_id: Uuid,
-    pub request_key: String,
-    pub origin: String,
-    pub input_tokens: Option<i64>,
-    pub output_tokens: Option<i64>,
-    pub is_unknown: bool,
-    pub request_state: String,
-    pub request_outcome: String,
-    pub reserved_tokens: i64,
-    pub estimated_input_tokens: i64,
-    pub server_recorded_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone)]
-pub struct NewDeploymentTokenUsageEvent {
-    pub deployment_catalog_entity_id: Uuid,
-    pub repo_id: RepoId,
-    pub agent_run_id: Uuid,
-    pub subject: String,
-    pub request_key: String,
-    pub origin: String,
-    pub input_tokens: Option<i64>,
-    pub output_tokens: Option<i64>,
-    pub request_outcome: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct NewDeploymentTokenUsageAdmission {
-    pub deployment_catalog_entity_id: Uuid,
-    pub repo_id: RepoId,
-    pub agent_run_id: Uuid,
-    pub subject: String,
-    pub request_key: String,
-    pub origin: String,
-    pub estimated_input_tokens: i64,
-    pub max_output_tokens: Option<i64>,
-}
-
-// Keep the optional-cap fallback explicit; request data must not use unwrap APIs.
-#[allow(clippy::manual_unwrap_or, clippy::manual_unwrap_or_default)]
-fn output_cap_or_zero(max_output_tokens: Option<i64>) -> i64 {
-    match max_output_tokens {
-        Some(tokens) => tokens,
-        None => 0,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
-pub struct DeploymentDiagnosticUsageEvent {
-    pub id: Uuid,
-    pub deployment_catalog_entity_id: Uuid,
-    pub operation_id: Uuid,
-    pub request_key: String,
-    pub origin: String,
-    pub request_state: String,
-    pub reserved_tokens: i64,
-    pub input_tokens: Option<i64>,
-    pub output_tokens: Option<i64>,
-    pub created_at: DateTime<Utc>,
-    pub server_recorded_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Clone)]
-pub struct NewDeploymentDiagnosticUsageReservation {
-    pub deployment_catalog_entity_id: Uuid,
-    pub operation_id: Uuid,
-    pub request_key: String,
-    pub origin: String,
-    pub reserved_tokens: i64,
-}
-
-#[derive(Debug, Clone)]
-pub struct DeploymentTokenBudgetSnapshot {
-    pub now: DateTime<Utc>,
-    pub history_started_at: Option<DateTime<Utc>>,
-    pub events: Vec<DeploymentTokenUsageEvent>,
-    pub diagnostic_events: Vec<DeploymentDiagnosticUsageEvent>,
-}
-
 #[async_trait]
 pub trait AgentRunRepository: Send + Sync {
     async fn create(&self, run: NewAgentRun) -> Result<AgentRun>;
@@ -356,59 +273,12 @@ pub trait AgentRunRepository: Send + Sync {
     /// JSON object of at most [`MAX_FAILURE_DATA_BYTES`] -- structured evidence, never free text.
     async fn record_failure(&self, run_id: Uuid, subject: &str, class: &str, data: &serde_json::Value) -> Result<AgentRunFailure>;
     async fn failure_of(&self, run_id: Uuid) -> Result<Option<AgentRunFailure>>;
-    async fn record_deployment_usage(
-        &self,
-        event: NewDeploymentTokenUsageEvent,
-    ) -> Result<(DeploymentTokenUsageEvent, bool)>;
-    async fn mark_unreported_model_requests_unknown(&self, run_id: Uuid) -> Result<()>;
-    async fn admit_deployment_usage_request(
-        &self,
-        request: NewDeploymentTokenUsageAdmission,
-        token_limit: Option<i64>,
-        window_seconds: Option<i64>,
-    ) -> Result<Option<(DeploymentTokenUsageEvent, bool)>>;
-    async fn admit_diagnostic_usage_request(&self, request: NewDeploymentDiagnosticUsageReservation, token_limit: Option<i64>, window_seconds: Option<i64>) -> Result<bool>;
-    async fn record_diagnostic_usage(&self, deployment_id: Uuid, request_key: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) -> Result<DeploymentDiagnosticUsageEvent>;
-    async fn deployment_usage_window(
-        &self,
-        deployment_id: Uuid,
-        window_seconds: i64,
-    ) -> Result<DeploymentTokenBudgetSnapshot>;
-    async fn deployment_usage_history_started_at(&self, deployment_id: Uuid) -> Result<Option<DateTime<Utc>>>;
 }
 
 pub struct PostgresAgentRunRepository {
     pool: PgPool,
 }
 
-async fn managed_deployment_is_bound_to_run(
-    pool: &PgPool,
-    run_id: Uuid,
-    repo_id: RepoId,
-    subject: &str,
-    deployment_id: Uuid,
-    origin: &str,
-) -> Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM agent_run r
-             WHERE r.id = $1 AND r.repo_id = $2 AND r.subject = $3
-               AND r.status IN ('created', 'running')
-               AND (
-                    (r.deployment_catalog_entity_id = $4 AND $5 NOT IN ('advisor-plan', 'advisor-failure'))
-                    OR (r.advisor_deployment_catalog_entity_id = $4 AND $5 IN ('advisor-plan', 'advisor-failure'))
-               )
-        )",
-    )
-    .bind(run_id)
-    .bind(repo_id.as_uuid())
-    .bind(subject)
-    .bind(deployment_id)
-    .bind(origin)
-    .fetch_one(pool)
-    .await
-    .map_err(|error| Error::Other(format!("failed to validate managed model deployment binding: {error}")))
-}
 impl PostgresAgentRunRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -434,6 +304,7 @@ struct Row {
     deployment_id: Option<String>,
     deployment_catalog_entity_id: Option<Uuid>,
     deployment_version: Option<i32>,
+    gateway_mode: String,
     model_secret_store: Option<String>,
     model_secret_name: Option<String>,
     model_secret_version: Option<i32>,
@@ -454,7 +325,7 @@ struct Row {
     updated_at: DateTime<Utc>,
 }
 
-const RUN_COLUMNS: &str = "id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, status, context_pack_id, grant_id, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros, usage_source, outcome, summary, journal_enabled, journal_first_missing_seq, created_at, updated_at";
+const RUN_COLUMNS: &str = "id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, gateway_mode, status, context_pack_id, grant_id, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros, usage_source, outcome, summary, journal_enabled, journal_first_missing_seq, created_at, updated_at";
 
 fn row_to_run(row: Row) -> Result<AgentRun> {
     Ok(AgentRun {
@@ -475,6 +346,7 @@ fn row_to_run(row: Row) -> Result<AgentRun> {
         deployment_id: row.deployment_id,
         deployment_catalog_entity_id: row.deployment_catalog_entity_id,
         deployment_version: row.deployment_version,
+        gateway_mode: row.gateway_mode,
         model_secret_store: row.model_secret_store,
         model_secret_name: row.model_secret_name,
         model_secret_version: row.model_secret_version,
@@ -500,7 +372,8 @@ fn row_to_run(row: Row) -> Result<AgentRun> {
 impl AgentRunRepository for PostgresAgentRunRepository {
     async fn create(&self, run: NewAgentRun) -> Result<AgentRun> {
         let query = format!(
-            "INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, journal_enabled) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, \
+            "INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, gateway_mode, journal_enabled) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, \
+            COALESCE((SELECT version.body->>'gateway_mode' FROM catalog_entity entity JOIN catalog_entity_version version ON version.entity_id = entity.id AND version.version = entity.current_version WHERE entity.id = $16 AND entity.kind = 'deployment'), 'shadow'), \
             COALESCE((SELECT o.agent_run_journal_enabled FROM repository r JOIN organization o ON o.id = r.org_id WHERE r.id = $2), false)) RETURNING {RUN_COLUMNS}"
         );
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
@@ -526,7 +399,11 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             .bind(run.model_secret_version)
             .fetch_one(&self.pool)
             .await
-            .map_err(|e| Error::Other(format!("failed to create agent run: {e}")))?;
+            .map_err(|e| match &e {
+                sqlx::Error::Database(database) if database.is_unique_violation() && database.constraint() == Some("agent_run_one_managed_child_per_parent") =>
+                    Error::Conflict("the parent Agent Run already has its managed continuation: a parent gets at most one managed child run".into()),
+                _ => Error::Other(format!("failed to create agent run: {e}")),
+            })?;
         row_to_run(row)
     }
 
@@ -666,238 +543,6 @@ impl AgentRunRepository for PostgresAgentRunRepository {
         Ok(row.map(|(run_id, class, data, recorded_at)| AgentRunFailure { run_id, class, data, recorded_at }))
     }
 
-    async fn record_deployment_usage(&self, event: NewDeploymentTokenUsageEvent) -> Result<(DeploymentTokenUsageEvent, bool)> {
-        if event.request_key.trim().is_empty() || event.request_key.len() > 200 {
-            return Err(Error::InvalidInput("request_key must contain 1 to 200 bytes".into()));
-        }
-        if event.origin.trim().is_empty() || event.origin.len() > 80 {
-            return Err(Error::InvalidInput("origin must contain 1 to 80 bytes".into()));
-        }
-        if !matches!(event.request_outcome.as_str(), "success" | "transient_failure" | "permanent_failure" | "unknown") {
-            return Err(Error::InvalidInput("request_outcome is invalid".into()));
-        }
-        if event.input_tokens.is_some_and(|tokens| tokens < 0) || event.output_tokens.is_some_and(|tokens| tokens < 0) {
-            return Err(Error::InvalidInput("token counts must not be negative".into()));
-        }
-        let owned = managed_deployment_is_bound_to_run(&self.pool, event.agent_run_id, event.repo_id, &event.subject, event.deployment_catalog_entity_id, &event.origin).await?;
-        if !owned { return Err(Error::Forbidden("usage event does not match the owned run and deployment".into())); }
-
-        let unknown = event.input_tokens.is_none() || event.output_tokens.is_none();
-        let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
-        type UsageRow = (Uuid, Uuid, Uuid, Uuid, String, String, Option<i64>, Option<i64>, bool, String, i64, i64, Option<i64>, String, DateTime<Utc>);
-        let existing: Option<UsageRow> = sqlx::query_as(
-            "SELECT id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at \
-             FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = $2 FOR UPDATE",
-        ).bind(event.deployment_catalog_entity_id).bind(&event.request_key).fetch_optional(&mut *tx).await
-            .map_err(|error| Error::Other(format!("failed to read existing deployment usage: {error}")))?;
-        let (row, created) = if let Some(row) = existing {
-            if row.2 != event.repo_id.as_uuid() || row.3 != event.agent_run_id || row.5 != event.origin {
-                return Err(Error::Conflict("request_key was already recorded for a different request".into()));
-            }
-            if row.9 == "reserved" {
-                let updated: UsageRow = sqlx::query_as(
-                    "UPDATE deployment_token_usage_event SET input_tokens = $2, output_tokens = $3, is_unknown = $4, request_state = $5, request_outcome = $6, reserved_tokens = 0, server_recorded_at = clock_timestamp() \
-                     WHERE id = $1 RETURNING id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at",
-                ).bind(row.0).bind(event.input_tokens).bind(event.output_tokens).bind(unknown).bind(if unknown { "unknown" } else { "known" }).bind(&event.request_outcome)
-                    .fetch_one(&mut *tx).await.map_err(|error| Error::Other(format!("failed to finalize model request usage: {error}")))?;
-                (updated, false)
-            } else if row.6 == event.input_tokens && row.7 == event.output_tokens && row.8 == unknown && row.13 == event.request_outcome {
-                (row, false)
-            } else {
-                return Err(Error::Conflict("request_key was already recorded with a different payload".into()));
-            }
-        } else {
-            return Err(Error::Forbidden("model receipt has no matching durable admission".into()));
-        };
-        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
-        Ok((DeploymentTokenUsageEvent {
-            id: row.0, deployment_catalog_entity_id: row.1, repo_id: RepoId::new(row.2), agent_run_id: row.3,
-            request_key: row.4, origin: row.5, input_tokens: row.6, output_tokens: row.7, is_unknown: row.8,
-            request_state: row.9, request_outcome: row.13, reserved_tokens: row.10, estimated_input_tokens: row.11, server_recorded_at: row.14,
-        }, created))
-    }
-
-    async fn mark_unreported_model_requests_unknown(&self, run_id: Uuid) -> Result<()> {
-        sqlx::query(
-            "UPDATE deployment_token_usage_event SET request_state = 'unknown', request_outcome = 'unknown', is_unknown = TRUE, reserved_tokens = 0, server_recorded_at = clock_timestamp() \\
-             WHERE agent_run_id = $1 AND request_state = 'reserved'",
-        )
-        .bind(run_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|error| Error::Other(format!("failed to retain unresolved model request usage: {error}")))?;
-        Ok(())
-    }
-
-    async fn admit_deployment_usage_request(
-        &self,
-        request: NewDeploymentTokenUsageAdmission,
-        token_limit: Option<i64>,
-        window_seconds: Option<i64>,
-    ) -> Result<Option<(DeploymentTokenUsageEvent, bool)>> {
-        if request.request_key.trim().is_empty() || request.request_key.len() > 200 || request.origin.trim().is_empty() || request.origin.len() > 80 {
-            return Err(Error::InvalidInput("model request key or origin is invalid".into()));
-        }
-        // A response limit stands on its own (REQ-PLW-019); only a budget needs one, to know what a request can cost.
-        if request.estimated_input_tokens < 0 || request.max_output_tokens.is_some_and(|tokens| tokens <= 0)
-            || token_limit.is_some_and(|limit| limit <= 0) || window_seconds.is_some_and(|seconds| seconds <= 0)
-            || token_limit.is_some() != window_seconds.is_some() || (token_limit.is_some() && request.max_output_tokens.is_none())
-        {
-            return Err(Error::InvalidInput("model request admission configuration is invalid".into()));
-        }
-        let owned = managed_deployment_is_bound_to_run(&self.pool, request.agent_run_id, request.repo_id, &request.subject, request.deployment_catalog_entity_id, &request.origin).await?;
-        if !owned { return Err(Error::Forbidden("model request does not match the owned run and deployment".into())); }
-
-        let reserved_tokens = request.estimated_input_tokens.saturating_add(output_cap_or_zero(request.max_output_tokens));
-        let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
-            .bind(request.deployment_catalog_entity_id).execute(&mut *tx).await.map_err(|error| Error::Other(error.to_string()))?;
-        type UsageRow = (Uuid, Uuid, Uuid, Uuid, String, String, Option<i64>, Option<i64>, bool, String, i64, i64, Option<i64>, String, DateTime<Utc>);
-        let existing: Option<UsageRow> = sqlx::query_as(
-            "SELECT id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at \
-             FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = $2 FOR UPDATE",
-        ).bind(request.deployment_catalog_entity_id).bind(&request.request_key).fetch_optional(&mut *tx).await
-            .map_err(|error| Error::Other(format!("failed to read existing model request admission: {error}")))?;
-        if let Some(row) = existing {
-            if row.2 != request.repo_id.as_uuid() || row.3 != request.agent_run_id || row.5 != request.origin || row.11 != request.estimated_input_tokens {
-                return Err(Error::Conflict("request_key was already admitted with a different payload".into()));
-            }
-            tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
-            return Ok(Some((DeploymentTokenUsageEvent {
-                id: row.0, deployment_catalog_entity_id: row.1, repo_id: RepoId::new(row.2), agent_run_id: row.3,
-                request_key: row.4, origin: row.5, input_tokens: row.6, output_tokens: row.7, is_unknown: row.8,
-                request_state: row.9, request_outcome: row.13, reserved_tokens: row.10, estimated_input_tokens: row.11, server_recorded_at: row.14,
-            }, false)));
-        }
-        if let (Some(limit), Some(window)) = (token_limit, window_seconds) {
-            let lower = chrono::Utc::now() - chrono::Duration::seconds(window);
-            let output_cap = output_cap_or_zero(request.max_output_tokens);
-            let (used, unknown): (i64, i64) = sqlx::query_as(
-                "SELECT COALESCE(sum(tokens), 0)::bigint, COALESCE(sum(unknown_count), 0)::bigint FROM ( \
-                 SELECT COALESCE(sum(CASE WHEN request_state = 'known' THEN input_tokens + output_tokens WHEN request_state = 'reserved' THEN CASE WHEN reserved_tokens > 0 THEN reserved_tokens ELSE estimated_input_tokens + $3::bigint END ELSE 0 END), 0)::bigint AS tokens, count(*) FILTER (WHERE request_state = 'unknown')::bigint AS unknown_count \
-                   FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND (request_state = 'reserved' OR server_recorded_at > $2) \
-                 UNION ALL SELECT COALESCE(sum(CASE WHEN request_state = 'known' THEN input_tokens + output_tokens ELSE 0 END), 0)::bigint + COALESCE(sum(CASE WHEN request_state = 'reserved' THEN reserved_tokens ELSE 0 END), 0)::bigint, \
-                   count(*) FILTER (WHERE request_state = 'unknown')::bigint FROM deployment_diagnostic_usage_event WHERE deployment_catalog_entity_id = $1 AND (request_state = 'reserved' OR server_recorded_at > $2) \
-                ) usage",
-            ).bind(request.deployment_catalog_entity_id).bind(lower).bind(output_cap).fetch_one(&mut *tx).await
-                .map_err(|error| Error::Other(format!("failed to calculate model request capacity: {error}")))?;
-            if unknown > 0 || used.saturating_add(reserved_tokens) > limit {
-                tx.rollback().await.map_err(|error| Error::Other(error.to_string()))?;
-                return Ok(None);
-            }
-        }
-        let reservation = if token_limit.is_some() { reserved_tokens } else { 0 };
-        let row: UsageRow = sqlx::query_as(
-            "INSERT INTO deployment_token_usage_event (deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens) \
-             VALUES ($1, $2, $3, $4, $5, TRUE, 'reserved', $6, $7, $8) \
-             RETURNING id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at",
-        ).bind(request.deployment_catalog_entity_id).bind(request.repo_id.as_uuid()).bind(request.agent_run_id)
-            .bind(&request.request_key).bind(&request.origin).bind(reservation).bind(request.estimated_input_tokens)
-            .bind(request.max_output_tokens).fetch_one(&mut *tx).await
-            .map_err(|error| Error::Other(format!("failed to persist model request admission: {error}")))?;
-        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
-        Ok(Some((DeploymentTokenUsageEvent {
-            id: row.0, deployment_catalog_entity_id: row.1, repo_id: RepoId::new(row.2), agent_run_id: row.3,
-            request_key: row.4, origin: row.5, input_tokens: row.6, output_tokens: row.7, is_unknown: row.8,
-            request_state: row.9, request_outcome: row.13, reserved_tokens: row.10, estimated_input_tokens: row.11, server_recorded_at: row.14,
-        }, true)))
-    }
-
-    async fn admit_diagnostic_usage_request(&self, request: NewDeploymentDiagnosticUsageReservation, token_limit: Option<i64>, window_seconds: Option<i64>) -> Result<bool> {
-        if request.request_key.trim().is_empty() || request.request_key.len() > 200 || request.origin.trim().is_empty() || request.origin.len() > 80 {
-            return Err(Error::InvalidInput("diagnostic request key or origin is invalid".into()));
-        }
-        if request.reserved_tokens < 0 || token_limit.is_some_and(|value| value <= 0) || window_seconds.is_some_and(|value| value <= 0) || token_limit.is_some() != window_seconds.is_some() {
-            return Err(Error::InvalidInput("diagnostic budget configuration is invalid".into()));
-        }
-        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
-            .bind(request.deployment_catalog_entity_id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-        if let (Some(limit), Some(window)) = (token_limit, window_seconds) {
-            let (now,): (DateTime<Utc>,) = sqlx::query_as("SELECT clock_timestamp()").fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-            let lower = now - chrono::Duration::seconds(window);
-            let (used, unknown): (i64, i64) = sqlx::query_as(
-                "SELECT COALESCE(sum(tokens), 0)::bigint, COALESCE(sum(unknown_count), 0)::bigint FROM ( \
-                 SELECT COALESCE(sum(CASE WHEN request_state = 'known' THEN input_tokens + output_tokens WHEN request_state = 'reserved' THEN CASE WHEN reserved_tokens > 0 THEN reserved_tokens ELSE estimated_input_tokens + COALESCE(max_output_tokens, 0) END ELSE 0 END), 0)::bigint AS tokens, count(*) FILTER (WHERE request_state = 'unknown')::bigint AS unknown_count \
-                   FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 AND (request_state = 'reserved' OR server_recorded_at > $2) \
-                 UNION ALL SELECT COALESCE(sum(CASE WHEN request_state = 'known' THEN input_tokens + output_tokens ELSE 0 END), 0)::bigint + COALESCE(sum(CASE WHEN request_state = 'reserved' THEN reserved_tokens ELSE 0 END), 0)::bigint, \
-                   count(*) FILTER (WHERE request_state = 'unknown')::bigint FROM deployment_diagnostic_usage_event WHERE deployment_catalog_entity_id = $1 AND (request_state = 'reserved' OR server_recorded_at > $2) \
-                ) usage",
-            ).bind(request.deployment_catalog_entity_id).bind(lower).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-            if unknown > 0 || used.saturating_add(request.reserved_tokens) > limit {
-                tx.rollback().await.map_err(|e| Error::Other(e.to_string()))?;
-                return Ok(false);
-            }
-        }
-        let inserted = sqlx::query("INSERT INTO deployment_diagnostic_usage_event (deployment_catalog_entity_id, operation_id, request_key, origin, request_state, reserved_tokens) VALUES ($1, $2, $3, $4, 'reserved', $5) ON CONFLICT (deployment_catalog_entity_id, request_key) DO NOTHING")
-            .bind(request.deployment_catalog_entity_id).bind(request.operation_id).bind(&request.request_key).bind(&request.origin).bind(request.reserved_tokens)
-            .execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-        if inserted.rows_affected() == 0 { return Err(Error::Conflict("diagnostic request key was already admitted".into())); }
-        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
-        Ok(true)
-    }
-
-    async fn record_diagnostic_usage(&self, deployment_id: Uuid, request_key: &str, input_tokens: Option<i64>, output_tokens: Option<i64>) -> Result<DeploymentDiagnosticUsageEvent> {
-        if input_tokens.is_some_and(|value| value < 0) || output_tokens.is_some_and(|value| value < 0) { return Err(Error::InvalidInput("token counts must not be negative".into())); }
-        type DiagnosticRow = (Uuid, Uuid, Uuid, String, String, String, i64, Option<i64>, Option<i64>, DateTime<Utc>, Option<DateTime<Utc>>);
-        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
-        let row: Option<DiagnosticRow> = sqlx::query_as("SELECT id, deployment_catalog_entity_id, operation_id, request_key, origin, request_state, reserved_tokens, input_tokens, output_tokens, created_at, server_recorded_at FROM deployment_diagnostic_usage_event WHERE deployment_catalog_entity_id = $1 AND request_key = $2 FOR UPDATE")
-            .bind(deployment_id).bind(request_key).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-        let Some(row) = row else { return Err(Error::NotFound("diagnostic request reservation not found".into())); };
-        let complete = input_tokens.is_some() && output_tokens.is_some();
-        let next_state = match row.5.as_str() {
-            "reserved" => if complete { "known" } else { "unknown" },
-            "unknown" if complete && row.7.is_none_or(|value| Some(value) == input_tokens) && row.8.is_none_or(|value| Some(value) == output_tokens) => "known",
-            "unknown" if row.7 == input_tokens && row.8 == output_tokens => "unknown",
-            "known" if row.7 == input_tokens && row.8 == output_tokens => "known",
-            _ => return Err(Error::Conflict("diagnostic request was already reported with a different payload".into())),
-        };
-        let updated: DiagnosticRow = sqlx::query_as("UPDATE deployment_diagnostic_usage_event SET request_state = $2, input_tokens = $3, output_tokens = $4, server_recorded_at = COALESCE(server_recorded_at, clock_timestamp()) WHERE id = $1 RETURNING id, deployment_catalog_entity_id, operation_id, request_key, origin, request_state, reserved_tokens, input_tokens, output_tokens, created_at, server_recorded_at")
-            .bind(row.0).bind(next_state).bind(input_tokens).bind(output_tokens).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
-        Ok(DeploymentDiagnosticUsageEvent { id: updated.0, deployment_catalog_entity_id: updated.1, operation_id: updated.2, request_key: updated.3, origin: updated.4, request_state: updated.5, reserved_tokens: updated.6, input_tokens: updated.7, output_tokens: updated.8, created_at: updated.9, server_recorded_at: updated.10 })
-    }
-
-    async fn deployment_usage_window(&self, deployment_id: Uuid, window_seconds: i64) -> Result<DeploymentTokenBudgetSnapshot> {
-        if window_seconds <= 0 {
-            return Err(Error::InvalidInput("token window must be positive".into()));
-        }
-        type WindowRow = (DateTime<Utc>, Option<DateTime<Utc>>, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>, Option<i64>, Option<i64>, Option<bool>, Option<String>, Option<i64>, Option<i64>, Option<DateTime<Utc>>, Option<String>);
-        let rows: Vec<WindowRow> = sqlx::query_as(
-            "WITH clock AS (SELECT clock_timestamp() AS now) \
-             SELECT clock.now, (SELECT min(recorded_at) FROM (SELECT server_recorded_at AS recorded_at FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 UNION ALL SELECT COALESCE(server_recorded_at, created_at) FROM deployment_diagnostic_usage_event WHERE deployment_catalog_entity_id = $1) history), \
-                    e.id, e.deployment_catalog_entity_id, e.repo_id, e.agent_run_id, e.request_key, e.origin, e.input_tokens, e.output_tokens, e.is_unknown, e.request_state, e.reserved_tokens, e.estimated_input_tokens, e.server_recorded_at \
-             FROM clock LEFT JOIN deployment_token_usage_event e ON e.deployment_catalog_entity_id = $1 \
-               AND (e.request_state = 'reserved' OR e.server_recorded_at > CASE WHEN $2::double precision >= 10000000000.0 THEN '-infinity'::timestamptz \
-                 ELSE clock.now - make_interval(secs => $2::double precision) END \
-               ) \
-             ORDER BY e.server_recorded_at ASC"
-        ).bind(deployment_id).bind(window_seconds).fetch_all(&self.pool).await
-            .map_err(|error| Error::Other(format!("failed to read deployment token budget: {error}")))?;
-        let first = rows.first().ok_or_else(|| Error::Other("deployment budget query returned no clock row".into()))?;
-        let now = first.0;
-        let history_started_at = first.1;
-        let events = rows.into_iter().filter_map(|row| Some(DeploymentTokenUsageEvent {
-            id: row.2?, deployment_catalog_entity_id: row.3?, repo_id: RepoId::new(row.4?),
-            agent_run_id: row.5?, request_key: row.6?, origin: row.7?, input_tokens: row.8,
-            output_tokens: row.9, is_unknown: row.10?, request_state: row.11?, request_outcome: row.15?,
-            reserved_tokens: row.12?, estimated_input_tokens: row.13?, server_recorded_at: row.14?,
-        })).collect();
-        let diagnostic_events: Vec<DeploymentDiagnosticUsageEvent> = sqlx::query_as(
-            "SELECT id, deployment_catalog_entity_id, operation_id, request_key, origin, request_state, reserved_tokens, input_tokens, output_tokens, created_at, server_recorded_at \
-             FROM deployment_diagnostic_usage_event WHERE deployment_catalog_entity_id = $1 \
-               AND (request_state = 'reserved' OR server_recorded_at > CASE WHEN $3::double precision >= 10000000000.0 THEN '-infinity'::timestamptz ELSE $2 - make_interval(secs => $3::double precision) END) \
-             ORDER BY COALESCE(server_recorded_at, created_at) ASC",
-        ).bind(deployment_id).bind(now).bind(window_seconds).fetch_all(&self.pool).await
-            .map_err(|error| Error::Other(format!("failed to read diagnostic deployment usage: {error}")))?;
-        Ok(DeploymentTokenBudgetSnapshot { now, history_started_at, events, diagnostic_events })
-    }
-
-    async fn deployment_usage_history_started_at(&self, deployment_id: Uuid) -> Result<Option<DateTime<Utc>>> {
-        sqlx::query_scalar("SELECT min(recorded_at) FROM (SELECT server_recorded_at AS recorded_at FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 UNION ALL SELECT COALESCE(server_recorded_at, created_at) FROM deployment_diagnostic_usage_event WHERE deployment_catalog_entity_id = $1) history")
-            .bind(deployment_id).fetch_one(&self.pool).await
-            .map_err(|error| Error::Other(format!("failed to read deployment usage history start: {error}")))
-    }
 }
 
 /// stale-created-runs (REQ-SCR-001): how long a run may stay `created`, never started, before it counts as abandoned.
@@ -921,7 +566,7 @@ pub fn run_abandoned_sql(alias: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentRunRepository, AgentRunStatus, AgentRunUsageReport, NewAgentRun, NewDeploymentTokenUsageEvent, PostgresAgentRunRepository};
+    use super::{AgentRunRepository, AgentRunStatus, AgentRunUsageReport, NewAgentRun, PostgresAgentRunRepository};
     use common::{Error, RepoId};
     use sqlx::PgPool;
     use uuid::Uuid;
@@ -984,7 +629,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deployment_usage_is_scoped_idempotent_and_preserves_unknown_usage() {
+    async fn a_run_pins_the_deployment_gateway_mode_at_creation() {
+        use serde_json::json;
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
         let org_id = Uuid::new_v4();
@@ -993,76 +639,68 @@ mod tests {
             .bind(org_id).bind(&org_slug).bind(&org_slug).execute(&pool).await.unwrap();
         sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id).execute(&pool).await.unwrap();
         let deployment_id = Uuid::new_v4();
+        let deployment_slug = format!("dep-{}", deployment_id.simple());
         sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
-            .bind(deployment_id).bind(org_id).bind(format!("dep-{}", deployment_id.simple())).execute(&pool).await.unwrap();
+            .bind(deployment_id).bind(org_id).bind(&deployment_slug).execute(&pool).await.unwrap();
+        let legacy_body = json!({"provider":"ollama","model_id":"qwen","enabled":true});
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 1, $2, 'test')")
+            .bind(deployment_id).bind(&legacy_body).execute(&pool).await.unwrap();
         let repository = PostgresAgentRunRepository::new(pool.clone());
-        let run_id = Uuid::new_v4();
-        repository.create(NewAgentRun {
-            id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None,
-            repository_change_id: None, parent_run_id: None, subject: "agent-a".into(),
-            token_kind: "agent".into(), harness: "codex".into(), provider: None, model_id: None,
-            profile_id: None, profile_version: None, deployment_id: Some("dep-test".into()),
-            deployment_catalog_entity_id: Some(deployment_id), deployment_version: Some(1),
-            model_secret_store: Some("platform".into()), model_secret_name: Some("key-test".into()), model_secret_version: Some(1),
-        }).await.unwrap();
-        let request = |request_key: &str, subject: &str, input_tokens, output_tokens| NewDeploymentTokenUsageEvent {
-            deployment_catalog_entity_id: deployment_id, repo_id, agent_run_id: run_id,
-            subject: subject.into(), request_key: request_key.into(), origin: "propose".into(), input_tokens, output_tokens,
-            request_outcome: "success".into(),
+        let create_run = |id| NewAgentRun {
+            id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+            subject: "agent-a".into(), token_kind: "agent".into(), harness: "codex".into(), provider: None, model_id: None,
+            profile_id: Some("worker".into()), profile_version: Some(1), deployment_id: Some(deployment_slug.clone()),
+            deployment_catalog_entity_id: Some(deployment_id), deployment_version: Some(1), model_secret_store: Some("platform".into()),
+            model_secret_name: Some("key".into()), model_secret_version: Some(1),
         };
-        for key in ["req-1", "req-2"] {
-            repository.admit_deployment_usage_request(super::NewDeploymentTokenUsageAdmission {
-                deployment_catalog_entity_id: deployment_id, repo_id, agent_run_id: run_id, subject: "agent-a".into(),
-                request_key: key.into(), origin: "propose".into(), estimated_input_tokens: 20, max_output_tokens: None,
-            }, None, None).await.unwrap().expect("an unbudgeted model request is admitted");
-        }
-        let (first, created) = repository.record_deployment_usage(request("req-1", "agent-a", Some(0), Some(15))).await.unwrap();
-        assert!(!created, "the admission already created the durable event");
-        assert!(!first.is_unknown, "known zero input is still a complete usage report");
-        let (repeat, created) = repository.record_deployment_usage(request("req-1", "agent-a", Some(0), Some(15))).await.unwrap();
-        assert!(!created);
-        assert_eq!(repeat.id, first.id);
-        let conflict = repository.record_deployment_usage(request("req-1", "agent-a", Some(1), Some(15))).await;
-        assert!(matches!(conflict, Err(Error::Conflict(_))), "conflicting retries must not overwrite usage: {conflict:?}");
-        let partial = repository.record_deployment_usage(request("req-2", "agent-a", Some(12), None)).await.unwrap().0;
-        assert!(partial.is_unknown);
-        assert_eq!(partial.input_tokens, Some(12));
-        let foreign = repository.record_deployment_usage(request("req-3", "agent-b", Some(1), Some(1))).await;
-        assert!(matches!(foreign, Err(Error::Forbidden(_))));
-        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1")
-            .bind(deployment_id).fetch_one(&pool).await.unwrap();
-        assert_eq!(rows, 2);
+        let old = Uuid::new_v4();
+        assert_eq!(repository.create(create_run(old)).await.unwrap().gateway_mode, "shadow", "a deployment version without the field means shadow");
+        sqlx::query("INSERT INTO deployment_token_usage_event (deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, reserved_tokens, estimated_input_tokens, request_outcome) VALUES ($1, $2, $3, 'old-ledger-row', 'coding', 4, 5, false, 'known', 0, 4, 'success')")
+            .bind(deployment_id).bind(repo_id.as_uuid()).bind(old).execute(&pool).await.unwrap();
+        let enforce_body = json!({"provider":"ollama","model_id":"qwen","enabled":true,"gateway_mode":"enforce"});
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 2, $2, 'test')")
+            .bind(deployment_id).bind(enforce_body).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE catalog_entity SET current_version = 2 WHERE id = $1").bind(deployment_id).execute(&pool).await.unwrap();
+        let enforce = Uuid::new_v4();
+        assert_eq!(repository.create(create_run(enforce)).await.unwrap().gateway_mode, "enforce");
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 3, $2, 'test')")
+            .bind(deployment_id).bind(legacy_body).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE catalog_entity SET current_version = 3 WHERE id = $1").bind(deployment_id).execute(&pool).await.unwrap();
+        let shadow = Uuid::new_v4();
+        assert_eq!(repository.create(create_run(shadow)).await.unwrap().gateway_mode, "shadow");
+        assert_eq!(repository.get(enforce).await.unwrap().gateway_mode, "enforce", "changing the deployment does not rewrite existing runs");
+        let ledger: Vec<(Uuid, String, i64, i64)> = sqlx::query_as("SELECT agent_run_id, request_key, input_tokens, output_tokens FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 ORDER BY request_key")
+            .bind(deployment_id).fetch_all(&pool).await.unwrap();
+        assert_eq!(ledger, vec![(old, "old-ledger-row".into(), 4, 5)], "mode changes never rewrite prior ledger entries");
     }
 
+    /// plw 4.49 (REQ-PLW-018, D18): one parent Run gets at most one managed child; the refusal is a conflict, not a server error. Runs
+    /// driven by hand (another harness) keep any number of children, as the stand's history has.
     #[tokio::test]
-    async fn a_model_receipt_without_a_durable_admission_is_rejected() {
+    async fn a_parent_run_gets_at_most_one_managed_child() {
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = make_repo(&pool).await;
-        let org_id = Uuid::new_v4();
-        let org_slug = format!("org_{}", org_id.simple());
-        sqlx::query("INSERT INTO organization (id, parent_id, name, slug, path) VALUES ($1, NULL, $2, $3, $3::ltree)")
-            .bind(org_id).bind(&org_slug).bind(&org_slug).execute(&pool).await.unwrap();
-        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id).execute(&pool).await.unwrap();
-        let deployment_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
-            .bind(deployment_id).bind(org_id).bind(format!("dep-{}", deployment_id.simple())).execute(&pool).await.unwrap();
-        let repository = PostgresAgentRunRepository::new(pool);
-        let run_id = Uuid::new_v4();
-        repository.create(NewAgentRun {
-            id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None,
-            repository_change_id: None, parent_run_id: None, subject: "agent-a".into(),
-            token_kind: "agent".into(), harness: "test".into(), provider: None, model_id: None,
-            profile_id: None, profile_version: None, deployment_id: Some("dep-test".into()),
-            deployment_catalog_entity_id: Some(deployment_id), deployment_version: Some(1),
+        let repository = PostgresAgentRunRepository::new(pool.clone());
+        let run = |parent: Option<Uuid>, harness: &str| NewAgentRun {
+            id: Uuid::new_v4(), repo_id, system_id: None, spec_change_id: None, agent_task_id: None,
+            repository_change_id: None, parent_run_id: parent, subject: "agent-a".into(),
+            token_kind: "agent".into(), harness: harness.into(), provider: None, model_id: None,
+            profile_id: None, profile_version: None, deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
             model_secret_store: None, model_secret_name: None, model_secret_version: None,
-        }).await.unwrap();
-
-        let receipt = repository.record_deployment_usage(NewDeploymentTokenUsageEvent {
-            deployment_catalog_entity_id: deployment_id, repo_id, agent_run_id: run_id,
-            subject: "agent-a".into(), request_key: "never-admitted".into(), origin: "propose".into(),
-            input_tokens: Some(1), output_tokens: Some(1), request_outcome: "success".into(),
-        }).await;
-        assert!(matches!(receipt, Err(Error::Forbidden(_))), "a caller cannot mint model receipts without an admission: {receipt:?}");
+        };
+        let parent = repository.create(run(None, "managed")).await.unwrap();
+        let first = repository.create(run(Some(parent.id), "managed")).await.unwrap();
+        let second = repository.create(run(Some(parent.id), "managed")).await;
+        assert!(matches!(second, Err(Error::Conflict(_))), "a second managed child of one parent is refused as a conflict: {second:?}");
+        // The child is itself a parent of one continuation, and another parent is not affected.
+        repository.create(run(Some(first.id), "managed")).await.unwrap();
+        let other = repository.create(run(None, "managed")).await.unwrap();
+        repository.create(run(Some(other.id), "managed")).await.unwrap();
+        // Runs of another harness keep the lineage they always had.
+        let by_hand = repository.create(run(None, "codex")).await.unwrap();
+        repository.create(run(Some(by_hand.id), "codex")).await.unwrap();
+        repository.create(run(Some(by_hand.id), "codex")).await.unwrap();
+        repository.create(run(Some(parent.id), "codex")).await.unwrap();
     }
 
     async fn failed_run(repository: &PostgresAgentRunRepository, repo_id: RepoId, subject: &str) -> Uuid {
@@ -1374,45 +1012,4 @@ mod tests {
         assert_eq!(resumed.input_tokens, Some(100), "still not erased after a second usage-less transition");
     }
 
-    #[tokio::test]
-    async fn concurrent_diagnostic_admission_shares_capacity_and_unknown_blocks_until_reconciled() {
-        use super::{NewDeploymentDiagnosticUsageReservation, PostgresAgentRunRepository};
-        use std::sync::Arc;
-
-        let pool = test_support::ephemeral_db_pool().await;
-        let org_id = Uuid::new_v4();
-        let org_slug = format!("org_{}", org_id.simple());
-        sqlx::query("INSERT INTO organization (id, parent_id, name, slug, path) VALUES ($1, NULL, $2, $3, $3::ltree)")
-            .bind(org_id).bind(&org_slug).bind(&org_slug).execute(&pool).await.unwrap();
-        let deployment_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
-            .bind(deployment_id).bind(org_id).bind(format!("dep-{}", deployment_id.simple())).execute(&pool).await.unwrap();
-        let repository = Arc::new(PostgresAgentRunRepository::new(pool));
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let reserve = |key: String, repository: Arc<PostgresAgentRunRepository>, barrier: Arc<tokio::sync::Barrier>| async move {
-            barrier.wait().await;
-            repository.admit_diagnostic_usage_request(NewDeploymentDiagnosticUsageReservation {
-                deployment_catalog_entity_id: deployment_id, operation_id: Uuid::new_v4(), request_key: key,
-                origin: "model_verification".into(), reserved_tokens: 60,
-            }, Some(100), Some(60)).await.unwrap()
-        };
-        let (first, second) = tokio::join!(reserve("diag-a".into(), repository.clone(), barrier.clone()), reserve("diag-b".into(), repository.clone(), barrier));
-        assert_ne!(first, second, "two concurrent reserves of 60 cannot both fit a 100-token quota");
-        let accepted_key = if first { "diag-a" } else { "diag-b" };
-        repository.record_diagnostic_usage(deployment_id, accepted_key, Some(0), Some(0)).await.unwrap();
-        let unknown_key = "diag-unknown";
-        assert!(repository.admit_diagnostic_usage_request(NewDeploymentDiagnosticUsageReservation {
-            deployment_catalog_entity_id: deployment_id, operation_id: Uuid::new_v4(), request_key: unknown_key.into(),
-            origin: "model_verification".into(), reserved_tokens: 80,
-        }, Some(100), Some(60)).await.unwrap());
-        repository.record_diagnostic_usage(deployment_id, unknown_key, None, None).await.unwrap();
-        assert!(!repository.admit_diagnostic_usage_request(NewDeploymentDiagnosticUsageReservation {
-            deployment_catalog_entity_id: deployment_id, operation_id: Uuid::new_v4(), request_key: "diag-blocked".into(),
-            origin: "model_verification".into(), reserved_tokens: 1,
-        }, Some(100), Some(60)).await.unwrap());
-        repository.record_diagnostic_usage(deployment_id, unknown_key, Some(0), Some(0)).await.unwrap();
-        let late = repository.record_diagnostic_usage(deployment_id, unknown_key, Some(0), Some(0)).await.unwrap();
-        assert_eq!(late.request_state, "known");
-        assert!(matches!(repository.record_diagnostic_usage(deployment_id, unknown_key, Some(1), Some(0)).await, Err(common::Error::Conflict(_))), "a conflicting late report cannot rewrite the durable usage event");
-    }
 }

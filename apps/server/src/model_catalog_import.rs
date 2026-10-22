@@ -41,6 +41,42 @@ pub struct ImportSummary {
 /// One entity to write: kind, slug, body.
 pub type Planned = (CatalogKind, String, Value);
 
+/// The deployment settings the platform keeps and the controller's catalog does not know. The strict parser of the controller's catalog would
+/// refuse them, so they are taken out before it reads the file and put back into the planned body, where the catalog's validator judges them.
+const PLATFORM_DEPLOYMENT_SETTINGS: [&str; 2] = ["gateway_mode", "output_cap_parameter"];
+
+/// Parse the controller catalog while preserving platform-only deployment settings.
+fn plan_import_payload(payload: &[u8]) -> Result<(DispatchCatalog, Vec<Planned>), String> {
+    let mut document: Value = serde_json::from_slice(payload).map_err(|error| error.to_string())?;
+    // (deployment id, setting name) -> the value as written, even a value the validator will refuse.
+    let mut platform_settings: BTreeMap<(String, &str), Value> = BTreeMap::new();
+    if let Some(deployments) = document.get_mut("deployments").and_then(Value::as_array_mut) {
+        for deployment in deployments {
+            if let Some(object) = deployment.as_object_mut() {
+                for name in PLATFORM_DEPLOYMENT_SETTINGS {
+                    if let Some(value) = object.remove(name) {
+                        let id = object.get("id").and_then(Value::as_str).ok_or_else(|| format!("deployment with {name} must have a string id"))?;
+                        platform_settings.insert((id.to_owned(), name), value);
+                    }
+                }
+            }
+        }
+    }
+    let catalog = DispatchCatalog::from_json(&serde_json::to_vec(&document).map_err(|error| error.to_string())?)
+        .map_err(|error| format!("not a controller catalog: {error}"))?;
+    let mut planned = plan(&catalog)?;
+    for (kind, slug, body) in &mut planned {
+        if *kind == CatalogKind::Deployment {
+            for name in PLATFORM_DEPLOYMENT_SETTINGS {
+                if let Some(value) = platform_settings.remove(&(slug.clone(), name)) {
+                    body[name] = value;
+                }
+            }
+        }
+    }
+    Ok((catalog, planned))
+}
+
 fn slugify(text: &str) -> String {
     let mut out = String::new();
     for c in text.to_lowercase().chars() {
@@ -134,10 +170,18 @@ pub fn plan(catalog: &DispatchCatalog) -> Result<Vec<Planned>, String> {
             Some(h) => serde_json::to_value(h).map_err(|e| e.to_string())?,
             None => Value::Null,
         };
+        let masking = match &d.masking {
+            Some(m) => serde_json::to_value(m).map_err(|e| e.to_string())?,
+            None => Value::Null,
+        };
+        let input_budget = match &d.input_budget {
+            Some(b) => serde_json::to_value(b).map_err(|e| e.to_string())?,
+            None => Value::Null,
+        };
         planned.push((
             CatalogKind::Deployment,
             d.id.clone(),
-            json!({"provider": provider, "model_id": d.model_id, "compatibility_profile": d.compatibility_profile, "skills": skills, "history": history, "capabilities": d.capabilities, "max_concurrency": d.max_concurrency, "enabled": d.ready}),
+            json!({"provider": provider, "model_id": d.model_id, "compatibility_profile": d.compatibility_profile, "skills": skills, "history": history, "masking": masking, "input_budget": input_budget, "capabilities": d.capabilities, "max_concurrency": d.max_concurrency, "enabled": d.ready}),
         ));
     }
 
@@ -162,9 +206,7 @@ pub fn plan(catalog: &DispatchCatalog) -> Result<Vec<Planned>, String> {
 pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMap, Path(org_id): Path<Uuid>, body: axum::body::Bytes) -> Result<Json<ImportSummary>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let claims = require_admin(&state, claims, org_id, None).await?;
-    // The controller's own parser: what it would refuse, this refuses.
-    let catalog = DispatchCatalog::from_json(&body).map_err(|e| (StatusCode::BAD_REQUEST, format!("not a controller catalog: {e}")).into_response())?;
-    let planned = plan(&catalog).map_err(|e| (StatusCode::BAD_REQUEST, e).into_response())?;
+    let (catalog, planned) = plan_import_payload(&body).map_err(|e| (StatusCode::BAD_REQUEST, e).into_response())?;
     let existing = state.model_catalog.list(None, None).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
     let mut summary = ImportSummary { skipped: skipped_profiles(&catalog), ..ImportSummary::default() };
     for (kind, slug, body) in planned {
@@ -175,8 +217,8 @@ pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMa
             }
             Some(found) if found.body == body => summary.unchanged.push(label),
             Some(_) => summary.diverged.push(label),
-            None if kind == CatalogKind::Runtime && !profile_in_catalog(&existing, org_id, body["profile_id"].as_str().unwrap_or_default()) => {
-                summary.skipped.push(format!("{label}: its profile {} is not in the catalog (profiles are made on the models page)", body["profile_id"].as_str().unwrap_or_default()));
+            None if kind == CatalogKind::Runtime && !profile_in_catalog(&existing, org_id, body.get("profile_id").and_then(Value::as_str).unwrap_or_default()) => {
+                summary.skipped.push(format!("{label}: its profile {} is not in the catalog (profiles are made on the models page)", body.get("profile_id").and_then(Value::as_str).unwrap_or_default()));
             }
             None => {
                 crate::model_catalog::require_platform_secret(&state, org_id, kind, &body).await?;
@@ -209,4 +251,33 @@ async fn accept_bootstrap(state: &AppState, entity: &metadata::CatalogEntity, ac
     let Ok(provider) = crate::model_catalog::provider_body_for_import(state, entity).await else { return };
     let hash = crate::model_catalog::hash_for(&entity.body, &provider);
     crate::model_catalog::accept_unverified(state, entity, &hash, actor, "loaded from the controller catalog (already running); not verified").await;
+}
+
+#[cfg(test)]
+mod gateway_mode_import_tests {
+    use super::*;
+
+    #[test]
+    fn import_preserves_deployment_gateway_mode_for_catalog_validation() {
+        let payload = br#"{"profiles":[],"deployments":[{"id":"qwen-local","version":1,"provider":"openai-compatible","model_id":"qwen","base_url":"http://ollama:11434/v1","compatibility_profile":"ollama-json-content-v1","credential_ref":{"store":"kubernetes","name":"model-credentials"},"skills":null,"history":null,"capabilities":[],"ready":true,"max_concurrency":1,"gateway_mode":"enforce"}]}"#;
+        let (_, planned) = plan_import_payload(payload).expect("valid controller catalog with platform setting");
+        let deployment = planned.iter().find(|(kind, slug, _)| *kind == CatalogKind::Deployment && slug == "qwen-local").expect("the deployment is planned");
+        assert_eq!(deployment.2.get("gateway_mode"), Some(&json!("enforce")));
+    }
+
+    /// REQ-MGW-006: the name of the response limit survives the import too, and an explicit null is kept for the validator to refuse, not
+    /// dropped as if it were absent.
+    #[test]
+    fn import_preserves_deployment_output_cap_parameter_for_catalog_validation() {
+        let payload = |setting: &str| format!(r#"{{"profiles":[],"deployments":[{{"id":"qwen-local","version":1,"provider":"openai-compatible","model_id":"qwen","base_url":"http://ollama:11434/v1","compatibility_profile":"ollama-json-content-v1","credential_ref":{{"store":"kubernetes","name":"model-credentials"}},"skills":null,"history":null,"capabilities":[],"ready":true,"max_concurrency":1{setting}}}]}}"#);
+        for (setting, expected) in [(r#","output_cap_parameter":"max_completion_tokens""#, json!("max_completion_tokens")), (r#","output_cap_parameter":null"#, Value::Null)] {
+            let (_, planned) = plan_import_payload(payload(setting).as_bytes()).expect("valid controller catalog with a platform setting");
+            let deployment = planned.iter().find(|(kind, slug, _)| *kind == CatalogKind::Deployment && slug == "qwen-local").expect("the deployment is planned");
+            assert_eq!(deployment.2.get("output_cap_parameter"), Some(&expected));
+            assert!(deployment.2.get("output_cap_parameter").is_some());
+        }
+        let (_, planned) = plan_import_payload(payload("").as_bytes()).expect("valid controller catalog without the setting");
+        let deployment = planned.iter().find(|(kind, slug, _)| *kind == CatalogKind::Deployment && slug == "qwen-local").expect("the deployment is planned");
+        assert!(deployment.2.get("output_cap_parameter").is_none(), "a file without the setting writes none");
+    }
 }

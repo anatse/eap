@@ -8,6 +8,7 @@
 
 use async_stream::stream;
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures_core::Stream;
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
@@ -22,6 +23,17 @@ use common::{Error, Result};
 
 pub type ModelStream = Pin<Box<dyn Stream<Item = Result<ModelEvent>> + Send>>;
 
+/// The bytes of a provider's answer, exactly as they arrive.
+pub type RawModelBody = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
+
+/// A provider's answer to a request sent as raw bytes (see [`ModelAdapter::stream_raw`]). The status is the provider's, whatever it is: a refusal
+/// of the provider is an answer to pass on, not a failure of the transport.
+pub struct RawModelResponse {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: RawModelBody,
+}
+
 #[derive(Clone)]
 pub struct OpenAiModelConfig {
     pub base_url: String,
@@ -31,6 +43,11 @@ pub struct OpenAiModelConfig {
     /// No client-side wall-clock deadline by default. The run cancellation
     /// token and the platform's durable attempt policy own lifetime.
     pub request_timeout: Option<Duration>,
+    /// How long a connection may take to be made. `None` leaves the client's own default.
+    pub connect_timeout: Option<Duration>,
+    /// How long the provider may stay silent, between two reads of its answer, before the answer is given up. It does not limit a long
+    /// answer that keeps coming. `None` waits for as long as the cancellation token and the caller allow.
+    pub read_timeout: Option<Duration>,
 }
 
 impl OpenAiModelConfig {
@@ -45,6 +62,8 @@ impl OpenAiModelConfig {
             bearer_token,
             private_ca_pem: None,
             request_timeout: None,
+            connect_timeout: None,
+            read_timeout: None,
         }
     }
 
@@ -55,6 +74,16 @@ impl OpenAiModelConfig {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = Some(timeout);
         self
     }
 }
@@ -287,6 +316,13 @@ pub trait ModelAdapter: Send + Sync {
         request: ModelRequest,
         cancellation: CancellationToken,
     ) -> Result<ModelStream>;
+    /// Sends `body` to the provider as it is, byte for byte, and returns the provider's answer as it arrives. Nothing in the body is parsed, so a
+    /// field the typed [`ModelRequest`] does not know reaches the provider too. The bearer token and the private CA of the adapter apply as
+    /// they do to [`Self::stream_chat`]. A provider's refusal comes back as a response with its own status; only a transport failure is an error.
+    async fn stream_raw(&self, body: Bytes, cancellation: CancellationToken) -> Result<RawModelResponse>;
+    /// Asks the provider which models it lists (`GET /models`) and returns its answer as it comes, with the provider's own status. The bearer
+    /// token and the private CA of the adapter apply as they do to [`Self::stream_raw`].
+    async fn list_models_raw(&self) -> Result<RawModelResponse>;
     fn cancel(&self, cancellation: &CancellationToken) {
         cancellation.cancel();
     }
@@ -321,6 +357,12 @@ impl OpenAiCompatibleModelAdapter {
         let mut builder = reqwest::Client::builder();
         if let Some(timeout) = config.request_timeout {
             builder = builder.timeout(timeout);
+        }
+        if let Some(timeout) = config.connect_timeout {
+            builder = builder.connect_timeout(timeout);
+        }
+        if let Some(timeout) = config.read_timeout {
+            builder = builder.read_timeout(timeout);
         }
         if let Some(pem) = config.private_ca_pem.as_deref() {
             let certificate = reqwest::Certificate::from_pem(pem).map_err(|error| {
@@ -471,6 +513,66 @@ impl ModelAdapter for OpenAiCompatibleModelAdapter {
             }
         };
         Ok(Box::pin(stream))
+    }
+
+    async fn stream_raw(&self, body: Bytes, cancellation: CancellationToken) -> Result<RawModelResponse> {
+        let mut builder = self.client.post(self.completions_url()).header(CONTENT_TYPE, "application/json").body(body);
+        if let Some(token) = &self.bearer_token {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = tokio::select! {
+            _ = cancellation.cancelled() => {
+                return Err(Error::Other(format!("openai-compatible {}", ModelErrorKind::Cancelled.as_str())));
+            }
+            response = builder.send() => response,
+        }
+        .map_err(|error| Error::Unavailable(format!("model request transport: {error}")))?;
+        let status = response.status().as_u16();
+        let content_type = response.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok()).map(str::to_owned);
+        let mut upstream = response.bytes_stream();
+        let body: RawModelBody = Box::pin(stream! {
+            loop {
+                let next = tokio::select! {
+                    _ = cancellation.cancelled() => {
+                        yield Err(Error::Other(format!("openai-compatible {}", ModelErrorKind::Cancelled.as_str())));
+                        break;
+                    }
+                    next = upstream.next() => next,
+                };
+                match next {
+                    Some(Ok(bytes)) => yield Ok(bytes),
+                    Some(Err(error)) => {
+                        yield Err(Error::Unavailable(format!("model stream transport: {error}")));
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        });
+        Ok(RawModelResponse { status, content_type, body })
+    }
+
+    async fn list_models_raw(&self) -> Result<RawModelResponse> {
+        let mut builder = self.client.get(format!("{}/models", self.base_url));
+        if let Some(token) = &self.bearer_token {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = builder.send().await.map_err(|error| Error::Unavailable(format!("model request transport: {error}")))?;
+        let status = response.status().as_u16();
+        let content_type = response.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok()).map(str::to_owned);
+        let mut upstream = response.bytes_stream();
+        let body: RawModelBody = Box::pin(stream! {
+            while let Some(next) = upstream.next().await {
+                match next {
+                    Ok(bytes) => yield Ok(bytes),
+                    Err(error) => {
+                        yield Err(Error::Unavailable(format!("model stream transport: {error}")));
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(RawModelResponse { status, content_type, body })
     }
 }
 

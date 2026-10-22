@@ -10,6 +10,7 @@ pub mod openai_stream;
 pub mod plan;
 pub mod propose;
 pub mod stages;
+pub mod start_diagnostics;
 
 const KUBERNETES_LABEL_MAX_LENGTH: usize = 63;
 const KUBERNETES_HASH_LENGTH: usize = 16;
@@ -258,6 +259,8 @@ pub enum IsolationClass {
 fn profile_default_max_attempts() -> u32 { 3 }
 fn profile_default_escalation_depth() -> u32 { 1 }
 fn profile_default_advisor_consultations_per_attempt() -> u32 { 1 }
+fn profile_default_max_model_rounds() -> u32 { 32 }
+fn profile_default_max_tool_calls() -> u32 { 256 }
 fn profile_default_provider_retry_delay_seconds() -> u32 { 300 }
 fn profile_default_max_model_limit_wait_seconds() -> u32 { 172_800 }
 
@@ -289,6 +292,12 @@ pub struct AgentProfile {
     pub escalation_depth: u32,
     #[serde(default = "profile_default_advisor_consultations_per_attempt")]
     pub advisor_consultations_per_attempt: u32,
+    /// Maximum model rounds for one managed task chain. Existing per-mode worker safety caps may be lower.
+    #[serde(default = "profile_default_max_model_rounds")]
+    pub max_model_rounds: u32,
+    /// Maximum tool calls for one managed task chain.
+    #[serde(default = "profile_default_max_tool_calls")]
+    pub max_tool_calls: u32,
     /// agent-coding-iteration REQ-ACI-018: the stage sequence this profile's
     /// cycle uses, by slug of a `ProcessDefinition` in the same
     /// `DispatchCatalog`. `None` means the built-in default sequence
@@ -450,12 +459,36 @@ pub struct SkillProfile {
     /// a deployment without notes gives the Job exactly what it gave before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// How many of the last `propose` rounds offer only the tools that end a proposal
+    /// (`harness-token-economy`, REQ-HTE-002). Absent: the harness default. Left out of the
+    /// serialized profile when absent, like `notes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_deadline_rounds: Option<usize>,
+    /// How many characters of a file one `get_file_content` result shows the model before it must ask for the next page
+    /// (`harness-token-economy`, D2). Absent: `DEFAULT_FILE_PAGE_CHARS`. Left out of the serialized profile when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_page_chars: Option<usize>,
 }
+
+/// The page of a file read that the model is shown when the deployment says nothing (3 KB, about fifty lines).
+pub const DEFAULT_FILE_PAGE_CHARS: usize = 3 * 1024;
+/// The bounds of `skills.file_page_chars`: the platform returns at most 400 lines per read, and a page under 512 characters is no page.
+pub const FILE_PAGE_CHARS_RANGE: std::ops::RangeInclusive<usize> = 512..=65_536;
 
 impl SkillProfile {
     pub fn validate(&self) -> Result<(), String> {
         if self.max_chars == 0 {
             return Err("skills.max_chars must be greater than zero".into());
+        }
+        if let Some(rounds) = self.write_deadline_rounds
+            && !(1..propose::MAX_ROUNDS).contains(&rounds)
+        {
+            return Err(format!("skills.write_deadline_rounds must be between 1 and {}", propose::MAX_ROUNDS - 1));
+        }
+        if let Some(chars) = self.file_page_chars
+            && !FILE_PAGE_CHARS_RANGE.contains(&chars)
+        {
+            return Err(format!("skills.file_page_chars must be between {} and {}", FILE_PAGE_CHARS_RANGE.start(), FILE_PAGE_CHARS_RANGE.end()));
         }
         Ok(())
     }
@@ -485,6 +518,89 @@ impl HistoryProfile {
         }
         Ok(())
     }
+}
+
+/// When a read-only result stops being repeated in the request to the model: once it is older than
+/// `window_rounds` tool rounds and longer than `min_chars`, the request carries a pointer to it
+/// instead (`harness-token-economy`, REQ-HTE-001). Its own deployment field, apart from
+/// `history.max_chars`, which is the conversation budget of an explorer. Absent: the defaults.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaskingProfile {
+    pub window_rounds: usize,
+    pub min_chars: usize,
+}
+
+impl MaskingProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.window_rounds == 0 {
+            return Err("masking.window_rounds must be greater than zero".into());
+        }
+        if self.min_chars == 0 {
+            return Err("masking.min_chars must be greater than zero".into());
+        }
+        Ok(())
+    }
+}
+
+impl Default for MaskingProfile {
+    /// The window the coding loop has always kept whole, and a result worth a pointer of about 300 characters.
+    fn default() -> Self {
+        Self { window_rounds: 4, min_chars: 1000 }
+    }
+}
+
+/// The bound on the input of a coding request, per deployment (`managed-agent-operability`, REQ-MAR-006, D5): when the estimate of the
+/// request copy passes `high_chars`, old completed read-only results are replaced by pointers in one step until it is at `low_chars`;
+/// between such steps the request is only appended to. If what must stay does not fit under `high_chars`, the request is refused before
+/// it is sent. Its own deployment field, apart from `masking` (a window by age, which changes the request every round). Absent: the defaults.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputBudgetProfile {
+    pub high_chars: usize,
+    pub low_chars: usize,
+}
+
+impl InputBudgetProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.low_chars == 0 {
+            return Err("input_budget.low_chars must be greater than zero".into());
+        }
+        if self.high_chars <= self.low_chars {
+            return Err("input_budget.high_chars must be greater than input_budget.low_chars".into());
+        }
+        Ok(())
+    }
+}
+
+impl Default for InputBudgetProfile {
+    /// 400 000 characters, about 100 000 tokens, was the limit of a coding request before the bound was a setting (it kept every request
+    /// inside the context windows the coding role is admitted to); a step frees a quarter of it.
+    fn default() -> Self {
+        Self { high_chars: 400_000, low_chars: 300_000 }
+    }
+}
+
+fn deserialize_input_budget_profile<'de, D>(deserializer: D) -> Result<Option<InputBudgetProfile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let profile = Option::<InputBudgetProfile>::deserialize(deserializer)?;
+    if let Some(profile) = &profile {
+        profile.validate().map_err(serde::de::Error::custom)?;
+    }
+    Ok(profile)
+}
+
+fn deserialize_masking_profile<'de, D>(deserializer: D) -> Result<Option<MaskingProfile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let profile = Option::<MaskingProfile>::deserialize(deserializer)?;
+    if let Some(profile) = &profile {
+        profile.validate().map_err(serde::de::Error::custom)?;
+    }
+    Ok(profile)
 }
 
 fn deserialize_history_profile<'de, D>(deserializer: D) -> Result<Option<HistoryProfile>, D::Error>
@@ -541,11 +657,21 @@ pub struct ModelDeployment {
     pub skills: Option<SkillProfile>,
     #[serde(default, deserialize_with = "deserialize_history_profile")]
     pub history: Option<HistoryProfile>,
+    #[serde(default, deserialize_with = "deserialize_masking_profile")]
+    pub masking: Option<MaskingProfile>,
+    /// Left out of the serialized deployment when absent, so a feed without the field stays what an older controller reads.
+    #[serde(default, deserialize_with = "deserialize_input_budget_profile", skip_serializing_if = "Option::is_none")]
+    pub input_budget: Option<InputBudgetProfile>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     /// True only when enabled and the current provider/model configuration has
     /// a successful verification or an explicit administrator acceptance.
     pub ready: bool,
+    /// Why a deployment that is otherwise enabled is not ready: `configuration:<profile>.<field>` when the catalog could not
+    /// parse its `skills`, `history` or `masking` (REQ-MAR-001). `None` when it is ready or simply not marked so. Like
+    /// `AgentProfile::unready_reason`; a controller older than this field refuses the feed that carries it, so it is updated first.
+    #[serde(default)]
+    pub unready_reason: Option<String>,
     pub max_concurrency: u32,
     /// Seconds of silence from the provider after which the worker gives a model request up; the deployment's own
     /// setting. `None` means the default of the worker (180 s).
@@ -581,6 +707,10 @@ pub struct ProfileAssignment {
 pub struct ProfileRuntime {
     pub profile_id: String,
     pub profile_version: u32,
+    /// Organization that owns this runtime and its profile in the platform catalog.
+    /// Absent only in legacy single-repository development catalogs.
+    #[serde(default)]
+    pub organization_id: Option<String>,
     pub role: ProfileRole,
     pub deployment_id: String,
     pub deployment_version: u32,
@@ -885,7 +1015,8 @@ impl DispatchCatalog {
                 continue;
             }
             if !profile.ready || !deployment.ready {
-                excluded.push(format!("{key}:{}", profile.unready_reason.as_deref().filter(|_| !profile.ready).unwrap_or("not_ready")));
+                let reason = if !profile.ready { profile.unready_reason.as_deref() } else { deployment.unready_reason.as_deref() };
+                excluded.push(format!("{key}:{}", reason.unwrap_or("not_ready")));
                 continue;
             }
             if profile.isolation < request.requirements.minimum_isolation {
@@ -943,6 +1074,9 @@ impl DispatchCatalog {
     }
 
     fn assignment_allows(&self, runtime: &ProfileRuntime, request: &DispatchRequest) -> bool {
+        if runtime.organization_id.as_ref().is_some_and(|owner| request.organization_id.as_ref() != Some(owner)) {
+            return false;
+        }
         let matches = self.assignments.iter().filter(|assignment| {
             if assignment.profile_id != runtime.profile_id
                 || assignment.profile_version != runtime.profile_version
@@ -957,8 +1091,7 @@ impl DispatchCatalog {
             }
         });
         // A catalog without assignments is the explicitly configured
-        // single-repository development mode. Once assignments exist, the
-        // allow/deny list becomes closed by default.
+        // development mode, but platform-owned runtimes remain organization scoped.
         if self.assignments.is_empty() {
             return true;
         }
@@ -1553,8 +1686,20 @@ mod tests {
             max_attempts: 3,
             escalation_depth: 1,
             advisor_consultations_per_attempt: 1,
+            max_model_rounds: 32,
+            max_tool_calls: 256,
             process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
         }
+    }
+
+    #[test]
+    fn profile_loop_limits_are_deserialized_from_the_pinned_profile() {
+        let mut value = serde_json::to_value(profile("coding", 3, true, IsolationClass::Standard)).unwrap();
+        value["max_model_rounds"] = serde_json::json!(24);
+        value["max_tool_calls"] = serde_json::json!(96);
+        let parsed: AgentProfile = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.max_model_rounds, 24);
+        assert_eq!(parsed.max_tool_calls, 96);
     }
 
     #[test]
@@ -1605,7 +1750,7 @@ mod tests {
                     version: Some(3),
                 },
                 skills: None,
-            history: None,
+            history: None, masking: None, input_budget: None, unready_reason: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
@@ -1613,6 +1758,7 @@ mod tests {
             runtimes: vec![ProfileRuntime {
                 profile_id: "coding".into(),
                 profile_version: 1,
+                organization_id: None,
                 role: ProfileRole::Coding,
                 deployment_id: "local-model".into(),
                 deployment_version: 1,
@@ -1673,14 +1819,14 @@ mod tests {
             stacked.capabilities = vec![format!("{STACK_CAPABILITY_PREFIX}{stack}")];
             stacked
         };
-        let runtime = |id: &str, priority: i32| ProfileRuntime { profile_id: id.into(), profile_version: 1, role: ProfileRole::Coding, deployment_id: "model".into(), deployment_version: 1, priority, max_concurrency: 4, allowed_networks: Vec::new() };
+        let runtime = |id: &str, priority: i32| ProfileRuntime { profile_id: id.into(), profile_version: 1, organization_id: None, role: ProfileRole::Coding, deployment_id: "model".into(), deployment_version: 1, priority, max_concurrency: 4, allowed_networks: Vec::new() };
         DispatchCatalog {
             profiles: vec![stack_profile("node-worker", "node"), stack_profile("java-worker", "java"), stack_profile("rust-worker", "rust")],
             deployments: vec![ModelDeployment {
                 id: "model".into(), version: 1, provider: "internal".into(), model_id: "m".into(), base_url: "https://models.internal/v1".into(),
                 compatibility_profile: "openai-chat-completions-v1".into(),
                 credential_ref: SecretRef { store: "vault".into(), name: "models/coding".into(), version: None },
-                skills: None, history: None, capabilities: Vec::new(), ready: true, max_concurrency: 8,
+                skills: None, history: None, masking: None, input_budget: None, capabilities: Vec::new(), ready: true, unready_reason: None, max_concurrency: 8,
              request_timeout_seconds: None, }],
             runtimes: vec![runtime("node-worker", 100), runtime("java-worker", 50), runtime("rust-worker", 10)],
             stack_dictionaries: [("org-1".to_owned(), ["rust", "node", "java", "kotlin"].map(String::from).to_vec())].into(),
@@ -1746,6 +1892,28 @@ mod tests {
         assert_eq!(dispatch_for(&catalog, Some("org-1"), &["rust"]).0.unwrap().profile.id, "rust-worker");
     }
 
+    /// REQ-MAR-001: a deployment the feed gives as not ready for a profile the catalog could not parse (`unready_reason`) takes no task, the
+    /// refusal names the profile and field instead of the general `not_ready`, and the feed that carries the reason parses as a document.
+    #[test]
+    fn a_deployment_with_an_unreadable_profile_takes_no_task_and_the_refusal_names_the_field() {
+        let mut catalog = stack_catalog();
+        let document = serde_json::to_vec(&catalog).unwrap();
+        for deployment in &mut catalog.deployments {
+            deployment.ready = false;
+            deployment.unready_reason = Some("configuration:skills.future_field".into());
+        }
+        let parsed = DispatchCatalog::from_json(&serde_json::to_vec(&catalog).unwrap()).expect("the feed with a reason parses");
+        assert!(DispatchCatalog::from_json(&document).is_ok(), "a feed without the field parses as before");
+        let Err(DispatchError::NoEligibleProfile { excluded }) = dispatch_for(&parsed, Some("org-1"), &["rust"]).0 else { panic!("a deployment with an unreadable profile must not take the task") };
+        assert!(excluded.iter().any(|reason| reason == "rust-worker@1:configuration:skills.future_field"), "{excluded:?}");
+        // A deployment that is not ready without a reason keeps the general word.
+        for deployment in &mut catalog.deployments {
+            deployment.unready_reason = None;
+        }
+        let Err(DispatchError::NoEligibleProfile { excluded }) = dispatch_for(&catalog, Some("org-1"), &["rust"]).0 else { panic!("not ready takes no task") };
+        assert!(excluded.iter().any(|reason| reason == "rust-worker@1:not_ready"), "{excluded:?}");
+    }
+
     /// The dictionary is the organization's own. Another organization's `rust` is a hint; when the organization is not known, a tag in any
     /// dictionary still counts as a requirement rather than being relaxed into a hint by a failed lookup.
     #[test]
@@ -1778,7 +1946,7 @@ mod tests {
                     version: None,
                 },
                 skills: None,
-            history: None,
+            history: None, masking: None, input_budget: None, unready_reason: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
@@ -1786,6 +1954,7 @@ mod tests {
             runtimes: vec![ProfileRuntime {
                 profile_id: "coding".into(),
                 profile_version: 1,
+                organization_id: None,
                 role: ProfileRole::Coding,
                 deployment_id: "local-model".into(),
                 deployment_version: 1,
@@ -1848,8 +2017,8 @@ mod tests {
             compatibility_profile: "openai-chat-completions-v1".into(),
             credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
             skills: None,
-            history: None,
-            capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
+            history: None, masking: None, input_budget: None,
+            capabilities: vec!["tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1,
          request_timeout_seconds: None, };
         let catalog = DispatchCatalog {
             stack_dictionaries: Default::default(),
@@ -1857,8 +2026,8 @@ mod tests {
             profiles: vec![profile("coding", 1, true, IsolationClass::Standard), profile("explore", 1, true, IsolationClass::Standard)],
             deployments: vec![deployment("coding-model", "coding-model"), deployment("explore-model", "explore-model")],
             runtimes: vec![
-                ProfileRuntime { profile_id: "coding".into(), profile_version: 1, role: ProfileRole::Coding, deployment_id: "coding-model".into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] },
-                ProfileRuntime { profile_id: "explore".into(), profile_version: 1, role: ProfileRole::Explore, deployment_id: "explore-model".into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] },
+                ProfileRuntime { profile_id: "coding".into(), profile_version: 1, organization_id: None, role: ProfileRole::Coding, deployment_id: "coding-model".into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] },
+                ProfileRuntime { profile_id: "explore".into(), profile_version: 1, organization_id: None, role: ProfileRole::Explore, deployment_id: "explore-model".into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] },
             ],
             assignments: Vec::new(),
         };
@@ -1885,9 +2054,9 @@ mod tests {
             id: id.into(), version: 1, provider: "openai-compatible".into(), model_id: format!("{id}-model"), base_url: "http://model.internal/v1".into(),
             compatibility_profile: "openai-chat-completions-v1".into(),
             credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
-            skills: None, history: None, capabilities: vec!["tool_calling".into()], ready: true, max_concurrency: 1,
+            skills: None, history: None, masking: None, input_budget: None, capabilities: vec!["tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1,
          request_timeout_seconds: None, };
-        let runtime = |profile: &str, role, deployment: &str| ProfileRuntime { profile_id: profile.into(), profile_version: 1, role, deployment_id: deployment.into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] };
+        let runtime = |profile: &str, role, deployment: &str| ProfileRuntime { profile_id: profile.into(), profile_version: 1, organization_id: None, role, deployment_id: deployment.into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] };
         let catalog = DispatchCatalog {
             stack_dictionaries: Default::default(),
             processes: Vec::new(),
@@ -1923,7 +2092,7 @@ mod tests {
                 version: Some(9),
             },
             skills: None,
-            history: None,
+            history: None, masking: None, input_budget: None, unready_reason: None,
             capabilities: vec!["tool_calling".into()],
             ready: true,
             max_concurrency: 2,
@@ -1987,6 +2156,44 @@ mod tests {
         assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"max_chars":0}"#)).is_err());
         assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"max_chars":10,"turns":3}"#)).is_err(), "an unknown field must fail, not be ignored");
         assert!(serde_json::from_str::<ModelDeployment>(&with("{}")).is_err());
+    }
+
+    #[test]
+    fn model_deployment_accepts_an_input_budget_and_refuses_a_malformed_one() {
+        let base = r#"{
+            "id":"model","version":1,"provider":"internal","model_id":"model",
+            "base_url":"http://model/v1","compatibility_profile":"openai-chat-completions-v1",
+            "credential_ref":{"store":"kubernetes","name":"model-credentials"},
+            "capabilities":[],"ready":true,"max_concurrency":1
+        }"#;
+        assert_eq!(serde_json::from_str::<ModelDeployment>(base).unwrap().input_budget, None, "no field: the defaults apply");
+        let with = |budget: &str| base.replace("\"capabilities\":[]", &format!("\"input_budget\":{budget},\"capabilities\":[]"));
+        let ok: ModelDeployment = serde_json::from_str(&with(r#"{"high_chars":200000,"low_chars":150000}"#)).unwrap();
+        assert_eq!(ok.input_budget, Some(InputBudgetProfile { high_chars: 200_000, low_chars: 150_000 }));
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100,"low_chars":0}"#)).is_err());
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100,"low_chars":100}"#)).is_err(), "the low mark is under the high one");
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100}"#)).is_err());
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100,"low_chars":50,"extra":1}"#)).is_err());
+        assert_eq!(InputBudgetProfile::default(), InputBudgetProfile { high_chars: 400_000, low_chars: 300_000 });
+    }
+
+    #[test]
+    fn model_deployment_accepts_a_masking_window_and_refuses_a_malformed_one() {
+        let base = r#"{
+            "id":"model","version":1,"provider":"internal","model_id":"model",
+            "base_url":"http://model/v1","compatibility_profile":"openai-chat-completions-v1",
+            "credential_ref":{"store":"kubernetes","name":"model-credentials"},
+            "capabilities":[],"ready":true,"max_concurrency":1
+        }"#;
+        assert_eq!(serde_json::from_str::<ModelDeployment>(base).unwrap().masking, None, "no field: the defaults apply");
+        let with = |masking: &str| base.replace("\"capabilities\":[]", &format!("\"masking\":{masking},\"capabilities\":[]"));
+        let ok: ModelDeployment = serde_json::from_str(&with(r#"{"window_rounds":2,"min_chars":500}"#)).unwrap();
+        assert_eq!(ok.masking, Some(MaskingProfile { window_rounds: 2, min_chars: 500 }));
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"window_rounds":0,"min_chars":500}"#)).is_err());
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"window_rounds":2,"min_chars":0}"#)).is_err());
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"window_rounds":2}"#)).is_err(), "both values are given");
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"window_rounds":2,"min_chars":5,"max_chars":9}"#)).is_err(), "an unknown field must fail, not be ignored");
+        assert_eq!(MaskingProfile::default(), MaskingProfile { window_rounds: 4, min_chars: 1000 });
     }
 
     #[test]
@@ -2258,5 +2465,20 @@ mod tests {
         assert_eq!(encoded["profile_version"], 7);
         assert!(encoded.get("token").is_none());
         assert!(encoded.get("secret").is_none());
+    }
+
+    /// `skills.file_page_chars` (`harness-token-economy`, D2): absent is the default, and a value outside the bounds is refused.
+    #[test]
+    fn a_file_page_size_must_be_inside_its_bounds() {
+        let skills = |page: &str| serde_json::from_str::<SkillProfile>(&format!(r#"{{"max_chars":4000,"form":"native"{page}}}"#)).unwrap();
+        assert!(skills("").validate().is_ok());
+        assert_eq!(skills("").file_page_chars, None);
+        assert!(skills(r#","file_page_chars":512"#).validate().is_ok());
+        assert!(skills(r#","file_page_chars":65536"#).validate().is_ok());
+        for refused in [0, 511, 65_537] {
+            let error = skills(&format!(r#","file_page_chars":{refused}"#)).validate().unwrap_err();
+            assert!(error.contains("file_page_chars must be between 512 and 65536"), "{error}");
+        }
+        assert!(!serde_json::to_string(&skills("")).unwrap().contains("file_page_chars"), "absent stays absent in the Job's profile");
     }
 }

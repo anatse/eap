@@ -367,24 +367,33 @@ fn next_page(headers: &reqwest::header::HeaderMap) -> Option<String> {
     target.starts_with("/v2/").then(|| target.to_owned())
 }
 
-/// One list of names the registry serves page by page (`/v2/_catalog`, `/v2/<name>/tags/list`): at most `max` of them, and whether there
-/// were more. `field` is the JSON key holding the names.
-async fn list_names(client: &reqwest::Client, base_url: &str, first_path: String, field: &str, max: usize, access: Access<'_>, scope: &str, what: &str) -> Result<(Vec<String>, bool), RegistryError> {
+/// The path and limits for one paged list of registry names.
+struct NameList {
+    first_path: String,
+    field: String,
+    max: usize,
+    scope: String,
+    what: String,
+}
+
+/// One list of names the registry serves page by page (`/v2/_catalog`, `/v2/<name>/tags/list`): at most the requested number, and whether there
+/// were more.
+async fn list_names(client: &reqwest::Client, base_url: &str, access: Access<'_>, request: NameList) -> Result<(Vec<String>, bool), RegistryError> {
     let mut names: Vec<String> = Vec::new();
-    let mut path = Some(first_path);
+    let mut path = Some(request.first_path);
     while let Some(current) = path {
-        let response = fetch(client, base_url, &format!("{}{current}", base_url.trim_end_matches('/')), false, access, scope).await?;
+        let response = fetch(client, base_url, &format!("{}{current}", base_url.trim_end_matches('/')), false, access, &request.scope).await?;
         match response.status().as_u16() {
             200 => {}
-            404 => return Err(RegistryError::NotFound(format!("registry {base_url} does not serve {what}"))),
+            404 => return Err(RegistryError::NotFound(format!("registry {base_url} does not serve {}", request.what))),
             401 | 403 => return Err(auth_error(base_url, access.credentials)),
-            other => return Err(RegistryError::Other(format!("registry {base_url} answered {other} to the request for {what}"))),
+            other => return Err(RegistryError::Other(format!("registry {base_url} answered {other} to the request for {}", request.what))),
         }
         let next = next_page(response.headers());
-        let body: serde_json::Value = response.json().await.map_err(|e| RegistryError::Other(format!("registry {base_url} sent {what} that is not JSON: {}", e.without_url())))?;
-        names.extend(body.get(field).and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str).map(str::to_owned));
-        if names.len() > max {
-            names.truncate(max);
+        let body: serde_json::Value = response.json().await.map_err(|e| RegistryError::Other(format!("registry {base_url} sent {} that is not JSON: {}", request.what, e.without_url())))?;
+        names.extend(body.get(&request.field).and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str).map(str::to_owned));
+        if names.len() > request.max {
+            names.truncate(request.max);
             return Ok((names, true));
         }
         path = next;
@@ -395,12 +404,12 @@ async fn list_names(client: &reqwest::Client, base_url: &str, first_path: String
 /// The repositories of a registry through its catalog API (`GET /v2/_catalog`), paged. A registry that does not serve it (GHCR, Docker Hub,
 /// part of Harbor/ECR) answers 404 or refuses: the message then says to list repository names by hand instead.
 pub async fn list_repositories(client: &reqwest::Client, base_url: &str, access: Access<'_>, max: usize) -> Result<(Vec<String>, bool), RegistryError> {
-    list_names(client, base_url, "/v2/_catalog?n=100".to_owned(), "repositories", max, access, "registry:catalog:*", "its repository catalog (set use_catalog_api to false and list repository names)").await
+    list_names(client, base_url, access, NameList { first_path: "/v2/_catalog?n=100".to_owned(), field: "repositories".to_owned(), max, scope: "registry:catalog:*".to_owned(), what: "its repository catalog (set use_catalog_api to false and list repository names)".to_owned() }).await
 }
 
 /// The tags of one repository (`GET /v2/<name>/tags/list`), paged.
 pub async fn list_tags(client: &reqwest::Client, base_url: &str, repository: &str, access: Access<'_>, max: usize) -> Result<(Vec<String>, bool), RegistryError> {
-    list_names(client, base_url, format!("/v2/{repository}/tags/list?n=100"), "tags", max, access, &format!("repository:{repository}:pull"), &format!("the tags of {repository}")).await
+    list_names(client, base_url, access, NameList { first_path: format!("/v2/{repository}/tags/list?n=100"), field: "tags".to_owned(), max, scope: format!("repository:{repository}:pull"), what: format!("the tags of {repository}") }).await
 }
 
 /// `agents/*`-style names: `*` is any part of the name, everything else is itself.
@@ -419,6 +428,10 @@ pub fn repository_matches(pattern: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item<T>(items: &[T], index: usize) -> &T {
+        items.get(index).expect("the expected test item is present")
+    }
 
     #[test]
     fn a_repository_pattern_means_any_part_for_a_star_and_the_name_otherwise() {
@@ -484,8 +497,8 @@ mod tests {
         let hits = service.hits();
         assert_eq!(hits.len(), 2, "the tags reuse the token of the manifest (same scope); the catalog has its own: {hits:?}");
         assert!(hits.iter().all(|hit| hit.basic.as_deref() == Some(format!("{USER}:{PASSWORD}").as_str())), "a basic login sends the credentials of the registry");
-        assert_eq!(hits[0].scopes, vec!["repository:agents/node:pull".to_owned()], "the scope of the challenge is asked for");
-        assert_eq!(hits[1].scopes, vec!["registry:catalog:*".to_owned()]);
+        assert_eq!(item(&hits, 0).scopes, vec!["repository:agents/node:pull".to_owned()], "the scope of the challenge is asked for");
+        assert_eq!(item(&hits, 1).scopes, vec!["registry:catalog:*".to_owned()]);
     }
 
     /// An anonymous login sends no credentials, and a scope already in the address is the one asked for (not asked twice).
@@ -500,11 +513,11 @@ mod tests {
         head_manifest(&client, &registry.url(), "agents/node", &digest, access).await.expect("an anonymous token reads a public repository");
         let hits = service.hits();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].basic, None, "anonymous means no Authorization header, even when the registry has a secret");
+        assert_eq!(item(&hits, 0).basic, None, "anonymous means no Authorization header, even when the registry has a secret");
 
         let with_scope = login(false, format!("{}?service=test-registry&scope=repository:agents/node:pull", service.url()), "access_token");
-        head_manifest(&client, &registry.url(), "agents/node", &digest, Access { credentials: None, login: Some(&with_scope) }).await.unwrap();
-        assert_eq!(service.hits()[1].scopes, vec!["repository:agents/node:pull".to_owned()], "the scope of the address is not added a second time");
+        head_manifest(&client, &registry.url(), "agents/node", &digest, Access { credentials: None, login: Some(&with_scope) }).await.expect("test fixture operation succeeds");
+        assert_eq!(item(&service.hits(), 1).scopes, vec!["repository:agents/node:pull".to_owned()], "the scope of the address is not added a second time");
     }
 
     /// Each way the token path fails says its own reason, and none of them says a password or a token.
@@ -523,32 +536,32 @@ mod tests {
         };
 
         // The token service refuses the password.
-        let refused = run(&wrong, &good).await.unwrap_err();
+        let refused = run(&wrong, &good).await.expect_err("the operation is refused");
         assert!(matches!(refused, RegistryError::Unauthorized(_)), "{refused:?}");
         assert!(refused.to_string().contains("token service") && refused.to_string().contains("rejected the credentials"), "{refused}");
 
         // The token service is not there.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let gone = format!("http://127.0.0.1:{}/token", closed.local_addr().unwrap().port());
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("test fixture operation succeeds");
+        let gone = format!("http://127.0.0.1:{}/token", closed.local_addr().expect("test fixture operation succeeds").port());
         drop(closed);
-        let unreachable = run(&right, &login(true, gone, "token")).await.unwrap_err();
+        let unreachable = run(&right, &login(true, gone, "token")).await.expect_err("the operation is refused");
         assert!(matches!(unreachable, RegistryError::Unreachable(_)), "{unreachable:?}");
         assert!(unreachable.to_string().contains("token service 127.0.0.1"), "{unreachable}");
 
         // The answer has no such field.
-        let no_field = run(&right, &login(true, service.url(), "access_token")).await.unwrap_err();
+        let no_field = run(&right, &login(true, service.url(), "access_token")).await.expect_err("the operation is refused");
         assert!(matches!(no_field, RegistryError::Other(_)), "{no_field:?}");
         assert!(no_field.to_string().contains("access_token"), "the message names the field that is missing: {no_field}");
 
         // The service forbids it outright.
         service.set_mode(Mode::Refuse);
-        let forbidden = run(&right, &good).await.unwrap_err();
+        let forbidden = run(&right, &good).await.expect_err("the operation is refused");
         assert!(matches!(forbidden, RegistryError::Unauthorized(_)) && forbidden.to_string().contains("token service"), "{forbidden:?}");
 
         // A token without the scope: the registry refuses it, and the platform asks for a token once, not again.
         service.set_mode(Mode::NoAccess);
         let before = service.hits().len();
-        let no_scope = run(&right, &good).await.unwrap_err();
+        let no_scope = run(&right, &good).await.expect_err("the operation is refused");
         assert!(matches!(no_scope, RegistryError::Unauthorized(_)), "{no_scope:?}");
         assert!(no_scope.to_string().contains("did not accept the token"), "{no_scope}");
         assert_eq!(service.hits().len() - before, 1, "one try to get a token per request, no loop");
@@ -556,7 +569,7 @@ mod tests {
         // A registry that asks for a token and has no address for it in its settings: the message says what to set, and no service is called.
         service.set_mode(Mode::Issue);
         let before = service.hits().len();
-        let none = head_manifest(&client, &base, "agents/node", &digest, Access { credentials: Some(&right), login: None }).await.unwrap_err();
+        let none = head_manifest(&client, &base, "agents/node", &digest, Access { credentials: Some(&right), login: None }).await.expect_err("the operation is refused");
         assert!(matches!(none, RegistryError::TokenAuthUnsupported(_)), "{none:?}");
         assert!(none.to_string().contains("set login_type and login_url"), "{none}");
         assert_eq!(service.hits().len(), before);
@@ -589,9 +602,9 @@ mod tests {
         assert_eq!(tags.len(), 20, "the first 20 tags, cut at the limit asked: {tags:?}");
 
         // Without the settings the platform says what to set (and sends nothing anywhere); with the other service's address the registry refuses the token.
-        let bare = head_manifest(&client, "https://registry-1.docker.io", "library/alpine", "3.20", Access::default()).await.unwrap_err();
+        let bare = head_manifest(&client, "https://registry-1.docker.io", "library/alpine", "3.20", Access::default()).await.expect_err("the operation is refused");
         assert!(matches!(bare, RegistryError::TokenAuthUnsupported(_)) && bare.to_string().contains("set login_type and login_url"), "{bare}");
-        let wrong = head_manifest(&client, "https://registry-1.docker.io", "library/alpine", "3.20", Access { credentials: None, login: Some(&ghcr) }).await.unwrap_err();
+        let wrong = head_manifest(&client, "https://registry-1.docker.io", "library/alpine", "3.20", Access { credentials: None, login: Some(&ghcr) }).await.expect_err("the operation is refused");
         assert!(matches!(wrong, RegistryError::Unauthorized(_)), "{wrong:?}");
         println!("without settings: {bare}\nwith the wrong service: {wrong}");
     }
@@ -614,24 +627,24 @@ mod tests {
         };
 
         // The service wants a password and the login is anonymous: the text is about the anonymous login, not about credentials that were not sent.
-        let refused = head(None, &anonymous).await.unwrap_err();
+        let refused = head(None, &anonymous).await.expect_err("the operation is refused");
         assert!(matches!(refused, RegistryError::Unauthorized(_)), "{refused:?}");
         assert!(refused.to_string().contains("anonymous login") && refused.to_string().contains("login_type basic"), "{refused}");
         assert!(!refused.to_string().contains("credentials of the registry"), "{refused}");
         // A wrong password is still the credentials that were rejected.
-        let wrong = head(Some(&credentials("not-the-password")), &basic).await.unwrap_err();
+        let wrong = head(Some(&credentials("not-the-password")), &basic).await.expect_err("the operation is refused");
         assert!(wrong.to_string().contains("rejected the credentials of the registry"), "{wrong}");
 
         // A basic login with no secret: the text says to set one, and the service is not called.
         let before = service.hits().len();
-        let no_secret = head(None, &basic).await.unwrap_err();
+        let no_secret = head(None, &basic).await.expect_err("the operation is refused");
         assert!(matches!(no_secret, RegistryError::Unauthorized(_)), "{no_secret:?}");
         assert!(no_secret.to_string().contains("needs credentials: set a secret on the registry"), "{no_secret}");
         assert_eq!(service.hits().len() - before, 0, "the service is not asked without credentials");
 
         // A broken service: its status code, and not "rejected".
         service.set_mode(Mode::Fail);
-        let broken = head(Some(&right), &basic).await.unwrap_err();
+        let broken = head(Some(&right), &basic).await.expect_err("the operation is refused");
         assert!(matches!(broken, RegistryError::Other(_)), "{broken:?}");
         assert!(broken.to_string().contains("answered 500") && !broken.to_string().contains("rejected"), "{broken}");
     }
@@ -660,24 +673,24 @@ mod tests {
         assert_eq!(hits.len(), 2, "{hits:?}");
         assert!(hits.iter().all(|hit| hit.method == "POST"), "an OAuth2 login never sends a GET: {hits:?}");
         let field = |hit: &super::token_service::Hit, name: &str| hit.form.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
-        assert_eq!(field(&hits[0], "grant_type").as_deref(), Some("password"));
-        assert_eq!((field(&hits[0], "username").as_deref(), field(&hits[0], "password").as_deref()), (Some(USER), Some(PASSWORD)), "the credentials are in the form");
-        assert_eq!(field(&hits[0], "service").as_deref(), Some(super::token_service::SERVICE), "the service is the registry's own, not the address's");
-        assert_eq!(field(&hits[0], "client_id").as_deref(), Some(OAUTH2_CLIENT_ID));
-        assert_eq!(field(&hits[0], "scope").as_deref(), Some("repository:agents/node:pull"));
-        assert_eq!(field(&hits[1], "scope").as_deref(), Some("registry:catalog:*"));
+        assert_eq!(field(item(&hits, 0), "grant_type").as_deref(), Some("password"));
+        assert_eq!((field(item(&hits, 0), "username").as_deref(), field(item(&hits, 0), "password").as_deref()), (Some(USER), Some(PASSWORD)), "the credentials are in the form");
+        assert_eq!(field(item(&hits, 0), "service").as_deref(), Some(super::token_service::SERVICE), "the service is the registry's own, not the address's");
+        assert_eq!(field(item(&hits, 0), "client_id").as_deref(), Some(OAUTH2_CLIENT_ID));
+        assert_eq!(field(item(&hits, 0), "scope").as_deref(), Some("repository:agents/node:pull"));
+        assert_eq!(field(item(&hits, 1), "scope").as_deref(), Some("registry:catalog:*"));
         assert!(hits.iter().all(|hit| hit.basic.is_none() && !format!("{:?}", hit.query).contains(PASSWORD)), "the password is neither a header nor in the address: {hits:?}");
 
         // A wrong password, and a service whose answer lacks the field.
-        let refused = head_manifest(&client, &registry.url(), "agents/node", &digest, Access { credentials: Some(&wrong), login: Some(&settings) }).await.unwrap_err();
+        let refused = head_manifest(&client, &registry.url(), "agents/node", &digest, Access { credentials: Some(&wrong), login: Some(&settings) }).await.expect_err("the operation is refused");
         assert!(matches!(refused, RegistryError::Unauthorized(_)) && refused.to_string().contains("rejected the credentials"), "{refused:?}");
         assert!(!refused.to_string().contains("not-the-password"), "{refused}");
         let other_field = TokenLogin { field: "token".to_owned(), ..settings.clone() };
-        let missing = head_manifest(&client, &registry.url(), "agents/node", &digest, Access { credentials: Some(&right), login: Some(&other_field) }).await.unwrap_err();
+        let missing = head_manifest(&client, &registry.url(), "agents/node", &digest, Access { credentials: Some(&right), login: Some(&other_field) }).await.expect_err("the operation is refused");
         assert!(matches!(missing, RegistryError::Other(_)) && missing.to_string().contains("the field token"), "{missing:?}");
         // Without a secret the service is not asked.
         let before = service.hits().len();
-        let none = head_manifest(&client, &registry.url(), "agents/node", &digest, Access { credentials: None, login: Some(&settings) }).await.unwrap_err();
+        let none = head_manifest(&client, &registry.url(), "agents/node", &digest, Access { credentials: None, login: Some(&settings) }).await.expect_err("the operation is refused");
         assert!(none.to_string().contains("needs credentials"), "{none}");
         assert_eq!(service.hits().len(), before);
     }
@@ -687,7 +700,7 @@ mod tests {
     fn a_login_is_read_from_the_body_of_a_registry_in_any_case_with_the_default_field_of_its_type() {
         let body = |extra: serde_json::Value| {
             let mut body = serde_json::json!({"url": "https://r.example", "login_url": "https://auth.example/token"});
-            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            body.as_object_mut().expect("test fixture operation succeeds").extend(extra.as_object().expect("test fixture operation succeeds").clone());
             body
         };
         let kind = |extra: serde_json::Value| TokenLogin::from_registry_body(&body(extra)).map(|login| (login.kind, login.field));
@@ -725,7 +738,7 @@ mod tests {
         assert_eq!(service.hits().len(), 2, "another scope asks the service");
 
         // Another password is not served from the token of the right one: the service is asked, and refuses.
-        let refused = head(&wrong, &settings).await.unwrap_err();
+        let refused = head(&wrong, &settings).await.expect_err("the operation is refused");
         assert!(matches!(refused, RegistryError::Unauthorized(_)) && refused.to_string().contains("rejected the credentials"), "{refused:?}");
         assert_eq!(service.hits().len(), 3);
         // Another service (same registry, same user and password) is asked too.
@@ -742,8 +755,8 @@ mod tests {
         let brief = TokenService::start(&issuer, Some((USER, PASSWORD)), "token").await;
         brief.set_expires_in(TOKEN_SKEW.as_secs());
         let brief_login = login(true, brief.url(), "token");
-        head(&right, &brief_login).await.unwrap();
-        head(&right, &brief_login).await.unwrap();
+        head(&right, &brief_login).await.expect("test fixture operation succeeds");
+        head(&right, &brief_login).await.expect("test fixture operation succeeds");
         assert_eq!(brief.hits().len(), 2, "a token that would live no longer than the skew is not kept");
     }
 
@@ -772,11 +785,11 @@ mod tests {
         service.set_mode(Mode::NoAccess);
         TOKENS.put(key.clone(), "not-a-token".to_owned(), Duration::from_secs(60));
         let before = service.hits().len();
-        let refused = head().await.unwrap_err();
+        let refused = head().await.expect_err("the operation is refused");
         assert!(matches!(refused, RegistryError::Unauthorized(_)) && refused.to_string().contains("did not accept the token"), "{refused:?}");
         assert_eq!(service.hits().len() - before, 1, "a refused kept token and a refused new token cost one request to the service");
         assert_eq!(TOKENS.get(&key), None, "a token the registry refused is not kept");
-        head().await.unwrap_err();
+        head().await.expect_err("the operation is refused");
         assert_eq!(service.hits().len() - before, 2, "and the next call asks again");
     }
 
@@ -827,11 +840,11 @@ mod tests {
         assert_eq!((cache.get(&key(1)).as_deref(), cache.get(&key(3)).as_deref(), cache.get(&key(4)).as_deref()), (Some("t1"), Some("t3"), Some("t4")), "the ended one made room, though it was not the oldest");
         cache.put(key(5), "t5".into(), live);
         assert_eq!(cache.get(&key(1)), None, "then the oldest goes");
-        assert_eq!(cache.entries.lock().unwrap().len(), 3);
+        assert_eq!(cache.entries.lock().expect("test fixture operation succeeds").len(), 3);
         for n in 10..40 {
             cache.put(key(n), "t".into(), live);
         }
-        assert_eq!(cache.entries.lock().unwrap().len(), 3, "never more than the capacity");
+        assert_eq!(cache.entries.lock().expect("test fixture operation succeeds").len(), 3, "never more than the capacity");
         assert_eq!(MAX_CACHED_TOKENS, 256);
     }
 
@@ -1043,7 +1056,7 @@ pub(crate) mod token_service {
                 .unwrap();
             assert!(public.status.success(), "openssl pkey: {}", String::from_utf8_lossy(&public.stderr));
             let hash = <sha2::Sha256 as sha2::Digest>::digest(&public.stdout);
-            let kid = base32(&hash[..30]).as_bytes().chunks(4).map(|group| std::str::from_utf8(group).unwrap()).collect::<Vec<_>>().join(":");
+            let kid = base32(hash.get(..30).expect("SHA-256 digest has at least 30 bytes")).as_bytes().chunks(4).map(|group| std::str::from_utf8(group).unwrap()).collect::<Vec<_>>().join(":");
             Arc::new(Self { dir, kid })
         }
 
@@ -1079,12 +1092,12 @@ pub(crate) mod token_service {
             buffer = (buffer << 8) | u32::from(*byte);
             bits += 8;
             while bits >= 5 {
-                out.push(char::from(ALPHABET[((buffer >> (bits - 5)) & 31) as usize]));
+                out.push(char::from(*ALPHABET.get(((buffer >> (bits - 5)) & 31) as usize).expect("base32 index is within the alphabet")));
                 bits -= 5;
             }
         }
         if bits > 0 {
-            out.push(char::from(ALPHABET[((buffer << (5 - bits)) & 31) as usize]));
+            out.push(char::from(*ALPHABET.get(((buffer << (5 - bits)) & 31) as usize).expect("base32 index is within the alphabet")));
         }
         out
     }

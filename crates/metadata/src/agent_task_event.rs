@@ -19,6 +19,121 @@ pub struct TaskEvent {
     pub recorded_at: DateTime<Utc>,
 }
 
+/// Append a bounded managed-start fact under the same task lock as lifecycle history.
+/// Bindings and times come from storage; this cannot change a task, claim, run or operation state.
+pub async fn record_start_diagnostic(
+    pool: &PgPool,
+    repo_id: Uuid,
+    task_id: Uuid,
+    actor: &str,
+    scoped_run: Option<Uuid>,
+    request: &agent_controller_core::start_diagnostics::StartDiagnosticRequest,
+) -> Result<()> {
+    let mut tx = pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
+    record_start_diagnostic_in(&mut tx, repo_id, task_id, actor, scoped_run, request).await?;
+    tx.commit().await.map_err(|e| Error::Other(e.to_string()))
+}
+
+/// Compose a fact with the existing intent/retry transaction, so a committed provider wait has its evidence.
+pub async fn record_start_diagnostic_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: Uuid,
+    task_id: Uuid,
+    actor: &str,
+    scoped_run: Option<Uuid>,
+    request: &agent_controller_core::start_diagnostics::StartDiagnosticRequest,
+) -> Result<()> {
+    let invalid = || Error::InvalidInput("diagnostic identifiers do not match the managed operation".into());
+    let requested_run = request.run_id.as_deref().map(Uuid::parse_str).transpose().map_err(|_| invalid())?;
+    if scoped_run.is_some() && scoped_run != requested_run {
+        return Err(Error::Forbidden("diagnostic is outside the caller's run".into()));
+    }
+    let task: Option<Uuid> = sqlx::query_scalar("SELECT id FROM agent_task WHERE id = $1 AND repo_id = $2 FOR UPDATE")
+        .bind(task_id).bind(repo_id).fetch_optional(&mut **tx).await.map_err(|e| Error::Other(e.to_string()))?;
+    if task.is_none() { return Err(Error::NotFound("task not found in repository".into())); }
+
+    type StartBinding = (Uuid, Option<Uuid>, Option<Uuid>, Value, Option<DateTime<Utc>>);
+    let current = sqlx::query_as::<_, StartBinding>(
+        "SELECT i.id, j.id, COALESCE(j.child_run_id, i.run_id),
+                jsonb_build_object('profile_id', COALESCE(j.profile_id, i.profile_id), 'profile_version', COALESCE(j.profile_version, i.profile_version),
+                                   'deployment_id', i.selection_explanation->'selected'->'deployment_id',
+                                   'deployment_version', i.selection_explanation->'selected'->'deployment_version'),
+                COALESCE(j.not_before, i.budget_retry_at)
+           FROM managed_job_intent i LEFT JOIN managed_job_retry j ON j.intent_id = i.id AND j.operation_key = $3
+          WHERE i.repo_id = $1 AND i.task_id = $2 AND (i.operation_key = $3 OR j.operation_key = $3)",
+    ).bind(repo_id).bind(task_id).bind(&request.operation_key).fetch_optional(&mut **tx).await.map_err(|e| Error::Other(e.to_string()))?;
+    // A late observation can describe a proven old operation, without borrowing the current attempt's identity.
+    let historical = if current.is_none() && requested_run.is_some() {
+        sqlx::query_as::<_, StartBinding>(
+            "SELECT (data->>'intent_id')::uuid, (data->>'retry_id')::uuid, run_id, data->'catalog_snapshot', (data->>'retry_at')::timestamptz
+               FROM agent_task_event WHERE task_id = $1 AND kind = 'diagnostic' AND run_id = $2
+                    AND data->>'operation_key' = $3 AND data->>'intent_id' IS NOT NULL ORDER BY seq DESC LIMIT 1",
+        ).bind(task_id).bind(requested_run).bind(&request.operation_key).fetch_optional(&mut **tx).await.map_err(|e| Error::Other(e.to_string()))?
+    } else { None };
+    let is_historical = historical.is_some();
+    let binding = current.or(historical);
+    if binding.is_none() && request.operation_key != format!("managed:{repo_id}:{task_id}") {
+        return Err(invalid());
+    }
+    if binding.as_ref().and_then(|b| b.2).is_some_and(|id| requested_run.is_some_and(|run| run != id)) {
+        return Err(invalid());
+    }
+    if let Some(run) = requested_run {
+        let belongs_elsewhere: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM managed_job_intent WHERE repo_id = $1 AND run_id = $2 AND operation_key <> $3)
+                 OR EXISTS (SELECT 1 FROM managed_job_retry WHERE repo_id = $1 AND child_run_id = $2 AND operation_key <> $3)",
+        ).bind(repo_id).bind(run).bind(&request.operation_key).fetch_one(&mut **tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        if belongs_elsewhere && !is_historical { return Err(invalid()); }
+    }
+    let run = if let Some(id) = requested_run {
+        sqlx::query_as::<_, (Uuid, Value)>(
+            "SELECT id, jsonb_build_object('profile_id', profile_id, 'profile_version', profile_version,
+                                          'deployment_id', deployment_id, 'deployment_version', deployment_version)
+               FROM agent_run WHERE id = $1 AND repo_id = $2 AND agent_task_id = $3 AND harness = 'managed'",
+        ).bind(id).bind(repo_id).bind(task_id).fetch_optional(&mut **tx).await.map_err(|e| Error::Other(e.to_string()))?
+    } else { None };
+    if let Some(id) = requested_run.filter(|_| run.is_none()) {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM agent_run WHERE id = $1)")
+            .bind(id).fetch_one(&mut **tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        if exists || binding.as_ref().is_none_or(|b| b.1.is_none() || b.2 != Some(id)) { return Err(invalid()); }
+    }
+    let run_id = run.as_ref().map(|r| r.0);
+    let progress: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT max(recorded_at) FROM agent_run_event WHERE run_id = $1 AND event IN
+            ('started', 'checkout_completed', 'plan_accepted', 'check_finished', 'committed', 'finished')",
+    ).bind(run_id).fetch_one(&mut **tx).await.map_err(|e| Error::Other(e.to_string()))?;
+    let code = if request.code == agent_controller_core::start_diagnostics::StartDiagnosticCode::WorkerStartFailed && progress.is_some() {
+        agent_controller_core::start_diagnostics::StartDiagnosticCode::WorkerFailed
+    } else { request.code };
+    let (stage, retryable, next_action) = code.guidance();
+    let parent_run: Option<Uuid> = if let Some(retry_id) = binding.as_ref().and_then(|b| b.1) {
+        sqlx::query_scalar("SELECT parent_run_id FROM managed_job_retry WHERE id = $1").bind(retry_id)
+            .fetch_optional(&mut **tx).await.map_err(|e| Error::Other(e.to_string()))?
+    } else { None };
+    let pins = run.as_ref().map(|r| r.1.clone()).or_else(|| binding.as_ref().map(|b| b.3.clone())).unwrap_or(Value::Null);
+    let mut data = serde_json::json!({
+        "code": code, "stage": stage, "retryable": retryable, "next_action": next_action,
+        "operation_key": request.operation_key, "intent_id": binding.as_ref().map(|b| b.0),
+        "retry_id": binding.as_ref().and_then(|b| b.1), "run_id": run_id,
+        "parent_run_id": parent_run,
+        "expected_run_id": requested_run, "catalog_snapshot": pins,
+        "last_progress_at": progress.map(|time| time.to_rfc3339()),
+        "retry_at": binding.as_ref().and_then(|b| b.4).map(|time| time.to_rfc3339()),
+    });
+    if data.to_string().len() > 4096 { return Err(Error::InvalidInput("diagnostic exceeds its bound".into())); }
+    let previous: Option<Value> = sqlx::query_scalar(
+        "SELECT data - 'observed_at' FROM agent_task_event WHERE task_id = $1 AND kind = 'diagnostic'
+            AND data->>'operation_key' = $2 AND data->'expected_run_id' = $3 ORDER BY seq DESC LIMIT 1",
+    ).bind(task_id).bind(&request.operation_key).bind(serde_json::json!(requested_run)).fetch_optional(&mut **tx).await.map_err(|e| Error::Other(e.to_string()))?;
+    if previous.as_ref() != Some(&data) {
+        let observed: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()").fetch_one(&mut **tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        data["observed_at"] = serde_json::json!(observed.to_rfc3339());
+        sqlx::query("SELECT agent_task_event_add($1, 'diagnostic', $2, $3, $4)")
+            .bind(task_id).bind(run_id).bind(actor).bind(data).execute(&mut **tx).await.map_err(|e| Error::Other(e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// The events of a task after `after_seq`, oldest first, at most `limit` (1..=500).
 pub async fn list(pool: &PgPool, task_id: Uuid, after_seq: i32, limit: i64) -> Result<Vec<TaskEvent>> {
     sqlx::query_as("SELECT seq, kind, run_id, actor, data, recorded_at FROM agent_task_event WHERE task_id = $1 AND seq > $2 ORDER BY seq LIMIT $3")
@@ -69,6 +184,72 @@ mod tests {
     use crate::agent_task::{AgentTaskPriority, AgentTaskRepository, PostgresAgentTaskRepository};
     use common::RepoId;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn start_diagnostics_preserve_operation_identity_progress_and_rollback_evidence() {
+        use agent_controller_core::start_diagnostics::{StartDiagnosticCode as Code, StartDiagnosticRequest};
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, '/tmp/unused')").bind(repo.as_uuid()).bind(format!("diag-{repo}")).execute(&pool).await.unwrap();
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let task = tasks.create(Uuid::new_v4(), repo, "start", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let other = tasks.create(Uuid::new_v4(), repo, "other", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let run = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness, agent_task_id, profile_id, profile_version) VALUES ($1, $2, 'controller', 'agent', 'managed', $3, 'coder', 7)")
+            .bind(run).bind(repo.as_uuid()).bind(task.id).execute(&pool).await.unwrap();
+        let intent: Uuid = sqlx::query_scalar("INSERT INTO managed_job_intent (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, run_id, state) VALUES ($1, $2, 'diag-key', 'diag-key', 'coder', 7, $3, 'run_created') RETURNING id")
+            .bind(repo.as_uuid()).bind(task.id).bind(run).fetch_one(&pool).await.unwrap();
+        let fact = |code| StartDiagnosticRequest { operation_key: "diag-key".into(), code, run_id: Some(run.to_string()) };
+        for code in [Code::ModelSecretFailed, Code::PullSecretFailed, Code::JobSubmitUnknown, Code::WorkerStartFailed, Code::CallbackFailed] {
+            record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", None, &fact(code)).await.unwrap();
+        }
+        let events = list(&pool, task.id, 0, 500).await.unwrap();
+        let unknown = events.iter().find(|e| e.data["code"] == "job_submit_unknown").unwrap();
+        assert_eq!(unknown.run_id, Some(run));
+        assert_eq!(unknown.data["intent_id"], json!(intent));
+        assert_eq!(unknown.data["catalog_snapshot"]["profile_version"], 7);
+        assert_eq!(unknown.data["next_action"], "lookup_operation");
+        assert_eq!(unknown.data["retryable"], false);
+        assert!(unknown.data["last_progress_at"].is_null());
+        let status: String = sqlx::query_scalar("SELECT status FROM agent_run WHERE id = $1").bind(run).fetch_one(&pool).await.unwrap();
+        assert_eq!(status, "created", "observations do not fabricate lifecycle results");
+        assert!(record_start_diagnostic(&pool, repo.as_uuid(), other.id, "controller", None, &fact(Code::CallbackFailed)).await.is_err());
+        assert!(record_start_diagnostic(&pool, repo.as_uuid(), task.id, "other", Some(Uuid::new_v4()), &fact(Code::CallbackFailed)).await.is_err());
+        let wrong_operation = StartDiagnosticRequest { operation_key: "foreign-operation".into(), ..fact(Code::CallbackFailed) };
+        assert!(record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", None, &wrong_operation).await.is_err());
+        let forged_pre_run = StartDiagnosticRequest { operation_key: format!("managed:{repo}:{}", task.id), ..fact(Code::CallbackFailed) };
+        assert!(record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", None, &forged_pre_run).await.is_err());
+
+        sqlx::query("INSERT INTO agent_run_event (run_id, seq, event) VALUES ($1, 1, 'checkout_completed')").bind(run).execute(&pool).await.unwrap();
+        record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", Some(run), &fact(Code::CallbackFailed)).await.unwrap();
+        let last = list(&pool, task.id, 0, 500).await.unwrap().pop().unwrap();
+        assert!(last.data["last_progress_at"].as_str().is_some());
+
+        // Execute the actual rollback directives, retaining both old history and new diagnostics.
+        let migration = include_str!("../../../db/changelogs/0210-managed-start-diagnostics.sql");
+        let rollback = migration.lines().filter_map(|line| line.strip_prefix("--rollback ")).collect::<Vec<_>>().join("\n");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(rollback)).execute(&pool).await.unwrap();
+        assert_eq!(list(&pool, task.id, 0, 500).await.unwrap().len(), events.len() + 1);
+        tasks.claim(task.id, "controller").await.unwrap();
+        assert_eq!(list(&pool, task.id, 0, 500).await.unwrap().last().unwrap().kind, "claimed");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(test_support::extract_changeset(migration, "ai-author:0210-managed-start-diagnostics"))).execute(&pool).await.unwrap();
+        record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", None, &fact(Code::WorkerStartPending)).await.unwrap();
+        assert_eq!(list(&pool, task.id, 0, 500).await.unwrap().last().unwrap().data["code"], "worker_start_pending");
+        record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", None, &fact(Code::WorkerStartFailed)).await.unwrap();
+        assert_eq!(list(&pool, task.id, 0, 500).await.unwrap().last().unwrap().data["code"], "worker_failed", "a proven worker progress distinguishes work failure from startup failure");
+
+        let successor = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness, agent_task_id) VALUES ($1, $2, 'controller', 'agent', 'managed', $3)")
+            .bind(successor).bind(repo.as_uuid()).bind(task.id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE managed_job_intent SET operation_key = 'next-attempt', run_id = $2 WHERE id = $1")
+            .bind(intent).bind(successor).execute(&pool).await.unwrap();
+        record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", Some(run), &fact(Code::CallbackFailed)).await.unwrap();
+        let late = list(&pool, task.id, 0, 500).await.unwrap().pop().unwrap();
+        assert_eq!(late.run_id, Some(run));
+        assert_eq!(late.data["operation_key"], "diag-key");
+        let active: Uuid = sqlx::query_scalar("SELECT run_id FROM managed_job_intent WHERE id = $1").bind(intent).fetch_one(&pool).await.unwrap();
+        assert_eq!(active, successor, "late facts never replace the current attempt");
+    }
 
     /// agent-task-history 2.6 (REQ-ATH-001): a task that is created, waits for an image of its stack, is dispatched, claimed, run, failed,
     /// retried and escalated, released, cancelled, reopened and completed has its history, in the order it happened, written by the platform

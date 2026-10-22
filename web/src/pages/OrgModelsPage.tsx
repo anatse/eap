@@ -7,9 +7,11 @@ import {
   type CatalogKind,
   type CatalogSecretRef,
   type DeploymentTokenBudget,
+  type GatewayKeyStatus,
   createCatalogEntity,
   deleteCatalogEntity,
   getDeploymentTokenBudget,
+  getGatewayKeyStatus,
   getDeploymentVerification,
   getOrg,
   getOrgDescendants,
@@ -37,6 +39,7 @@ import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { ImagePicker, OrgImagesSections } from "@/components/OrgImages";
+import { GatewayObservations } from "@/components/GatewayObservations";
 import { Textarea } from "@/components/ui/textarea";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -142,6 +145,8 @@ export function OrgModelsPage() {
   // Which deployments the controller may offer to the `coding` role (REQ-ACI-024).
   const [codingAdmissions, setCodingAdmissions] = useState<Record<string, ProposeAdmission | null>>({});
   const [deploymentBudgets, setDeploymentBudgets] = useState<Record<string, BudgetState>>({});
+  // Whether the Model Gateway admits each deployment's calls (REQ-MGW-007); null: the status could not be read.
+  const [gatewayKeys, setGatewayKeys] = useState<Record<string, GatewayKeyStatus | null>>({});
   const [admitting, setAdmitting] = useState<{ id: string; role: AdmissionRole } | null>(null);
   const [admissionResult, setAdmissionResult] = useState<{ slug: string; role: AdmissionRole; admission: ProposeAdmission } | null>(null);
   const [repos, setRepos] = useState<RepoSummary[]>([]);
@@ -165,6 +170,9 @@ export function OrgModelsPage() {
       );
       setCodingAdmissions(Object.fromEntries(admittedCoding));
       setDeploymentBudgets({});
+      setGatewayKeys(Object.fromEntries(await Promise.all(
+        loaded.filter((e) => e.kind === "deployment").map(async (e) => [e.id, await getGatewayKeyStatus(e.id).catch(() => null)] as const),
+      )));
       setEntities(loaded);
       // The key registry is a separate endpoint; the page still works without it.
       setSecrets(await listCatalogSecrets(orgId).catch(() => []));
@@ -243,7 +251,8 @@ export function OrgModelsPage() {
     setVerifying(entity.id);
     try {
       const verification = await verifyDeployment(entity.id);
-      setVerifications((v) => ({ ...v, [entity.id]: verification }));
+      // A request the budget refused is no verdict: the standing verification badge stays as it was.
+      if (verification.request_sent !== false) setVerifications((v) => ({ ...v, [entity.id]: verification }));
       setResult({ slug: entity.slug, verification });
       return verification;
     } catch (e) {
@@ -323,8 +332,8 @@ export function OrgModelsPage() {
             {of("deployment").map((e) => (
               <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
                 detail={<><span className="font-mono">{text(e.body, "model_id")}</span><span className="ml-2 text-muted-foreground">{text(e.body, "provider")} · {text(e.body, "compatibility_profile")}</span></>}
-                extra={[e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
-                budget={<DeploymentBudgetStatus state={deploymentBudgets[e.id]} />}
+                extra={[t("org_models.gateway_mode_value", { mode: text(e.body, "gateway_mode") || "shadow" }), t("org_models.output_cap_value", { name: text(e.body, "output_cap_parameter") || "max_tokens" }), e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
+                budget={<><GatewayKeyBadge status={gatewayKeys[e.id]} /><DeploymentBudgetStatus state={deploymentBudgets[e.id]} /><GatewayObservations key={e.id} deploymentId={e.id} /></>}
                 verification={<><VerificationBadge verification={verifications[e.id] ?? null} /><AdmissionBadge role="propose" admission={admissions[e.id] ?? null} /><AdmissionBadge role="coding" admission={codingAdmissions[e.id] ?? null} /></>}
                 onVerify={() => void runVerify(e)} verifying={verifying === e.id}
                 onAdmit={() => void runAdmit(e, "propose")} admitting={admitting?.id === e.id && admitting.role === "propose"} admitted={admissions[e.id]?.admitted === true}
@@ -507,6 +516,23 @@ function Row({ entity, detail, extra, budget, onEdit, onToggle, onDelete, verifi
   );
 }
 
+/// Says whether the Model Gateway admits this deployment's calls. A deployment whose key is held outside the platform is not "ready": the gateway
+/// reads keys from the platform's store only, and the page names where the key is and what to do.
+function GatewayKeyBadge({ status }: { status: GatewayKeyStatus | null | undefined }) {
+  const { t } = useTranslation();
+  if (status === undefined) return null;
+  if (status === null) return <div className="mt-1 text-xs text-muted-foreground" data-testid="gateway-key-unavailable">{t("org_models.gateway_key_unavailable")}</div>;
+  if (!status.blocks_calls) {
+    return <div className="mt-1 text-xs text-muted-foreground" data-testid="gateway-key-ready">{status.key === "none" ? t("org_models.gateway_key_ready_none") : t("org_models.gateway_key_ready_platform", { name: status.name ?? "" })}</div>;
+  }
+  const reason = status.status === "outside_platform"
+    ? t("org_models.gateway_key_outside", { store: status.store ?? "", name: status.name ?? "" })
+    : status.status === "missing"
+      ? t("org_models.gateway_key_missing", { name: status.name ?? "" })
+      : t("org_models.gateway_key_provider");
+  return <div className="mt-1 text-xs text-destructive" role="alert" data-testid="gateway-key-blocked" data-status={status.status}>{reason}</div>;
+}
+
 function DeploymentBudgetStatus({ state }: { state: BudgetState | undefined }) {
   const { t } = useTranslation();
   if (!state) return <div className="mt-1 text-xs text-muted-foreground" data-testid="deployment-budget-loading">{t("org_models.budget_loading")}</div>;
@@ -532,6 +558,27 @@ function DeploymentBudgetStatus({ state }: { state: BudgetState | undefined }) {
       {budget.status === "incompatible" && <div role="alert" className="text-destructive">{t("org_models.budget_incompatible_reason", { max_output: budget.max_output_tokens ?? 0, limit: budget.token_limit ?? 0 })}</div>}
       {budget.status !== "disabled" && <div>{t("org_models.budget_retry", { time: formatTime(budget.retry_at) })} · {t("org_models.budget_next_expiry", { time: formatTime(budget.next_expiry_at) })}</div>}
       {!budget.history_complete && <div>{t("org_models.budget_history", { time: formatTime(budget.history_started_at) })}</div>}
+      {(budget.usage_receipts?.length ?? 0) > 0 && <div className="mt-1 border-t pt-1" data-testid="provider-usage-receipts">
+        <div className="font-medium">{t("org_models.usage_receipts")}</div>
+        <div className="flex flex-col gap-1">
+          {budget.usage_receipts?.slice(-5).reverse().map(receipt => {
+            const normalized = receipt.provider_usage?.normalized;
+            const cost = receipt.provider_usage?.cost;
+            const known = (value: number | null | undefined) => value ?? t("org_models.usage_receipt_unknown");
+            const providerCost = cost?.provider_reported;
+            const costText = cost?.amount_micros != null && cost.currency && cost.price_source && cost.price_version
+              ? t("org_models.usage_receipt_cost", { amount: (cost.amount_micros / 1_000_000).toFixed(6), currency: cost.currency, source: cost.price_source, version: cost.price_version })
+              : providerCost?.amount != null && providerCost.unit && providerCost.source
+                ? t("org_models.usage_receipt_provider_cost", { amount: providerCost.amount, unit: providerCost.unit, source: providerCost.source })
+                : t("org_models.usage_receipt_cost", { amount: t("org_models.usage_receipt_unknown"), currency: "", source: t("org_models.usage_receipt_unknown"), version: t("org_models.usage_receipt_unknown") });
+            return <div key={receipt.id} className="text-muted-foreground" data-testid="provider-usage-receipt">
+              <span>{receipt.origin} · {receipt.request_state} · {receipt.request_key}</span>
+              <span className="block">{t("org_models.usage_receipt_cache", { read: known(normalized?.cache_read_input_tokens), uncached: known(normalized?.uncached_input_tokens), write: known(normalized?.cache_write_input_tokens), output: known(normalized?.output_tokens) })}</span>
+              <span className="block">{costText}</span>
+            </div>;
+          })}
+        </div>
+      </div>}
       {budget.approximate_mode && <div className="text-amber-700 dark:text-amber-400">{t("org_models.budget_approximate")}</div>}
       {checkedAt && <div className="text-muted-foreground">{t("org_models.budget_checked_at", { time: checkedAt })}</div>}
     </div>
@@ -559,6 +606,7 @@ function AdmissionBadge({ role, admission }: { role: AdmissionRole; admission: P
   const { t } = useTranslation();
   if (!admission) return <Badge variant="secondary" className="ml-1">{t(`org_models.${role}_not_admitted_yet`)}</Badge>;
   const count = t("org_models.propose_checks", { passed: admission.passed, required: admission.required });
+  if (admission.status === "not_sent") return <Badge variant="outline" className="ml-1 border-amber-500 text-amber-700 dark:text-amber-400" title={t("org_models.admission_not_sent_detail", { admitted: admission.admitted ? t(`org_models.${role}_admitted`) : t(`org_models.${role}_not_admitted_yet`) })}>{t(`org_models.${role}_not_sent`)}</Badge>;
   if (admission.status === "temporarily_unavailable") return <Badge variant="outline" className="ml-1 border-amber-500 text-amber-700 dark:text-amber-400" title={t("org_models.admission_temporary_detail", { admitted: admission.admitted ? t(`org_models.${role}_admitted`) : t(`org_models.${role}_not_admitted_yet`) })}>{t(`org_models.${role}_temporarily_unavailable`)}</Badge>;
   return admission.admitted ? <Badge className="ml-1" title={count}>{t(`org_models.${role}_admitted`)} · {count}</Badge> : <Badge variant="destructive" className="ml-1" title={count}>{t(`org_models.${role}_refused`)} · {count}</Badge>;
 }
@@ -574,9 +622,10 @@ function AdmissionResultDialog({ slug, role, admission, onClose }: { slug: strin
         <DialogHeader>
           <DialogTitle>{t(role === "coding" ? "org_models.coding_admission_of" : "org_models.admission_of", { slug })}</DialogTitle>
         </DialogHeader>
-        <Alert variant={admission.status === "temporarily_unavailable" ? "default" : admission.admitted ? "default" : "destructive"}>
+        <Alert variant={admission.status === "temporarily_unavailable" || admission.status === "not_sent" ? "default" : admission.admitted ? "default" : "destructive"}>
           <AlertCircle />
-          <AlertTitle>{admission.status === "temporarily_unavailable" ? t("org_models.admission_temporary") : admission.admitted ? t(passedKey) : t(failedKey)}</AlertTitle>
+          <AlertTitle>{admission.status === "not_sent" ? t("org_models.admission_not_sent") : admission.status === "temporarily_unavailable" ? t("org_models.admission_temporary") : admission.admitted ? t(passedKey) : t(failedKey)}</AlertTitle>
+          {admission.status === "not_sent" && <AlertDescription>{t("org_models.admission_not_sent_detail", { admitted: admission.admitted ? t(`org_models.${role}_admitted`) : t(`org_models.${role}_not_admitted_yet`) })}</AlertDescription>}
           {admission.status === "temporarily_unavailable" && <AlertDescription>{t("org_models.admission_temporary_detail", { admitted: admission.admitted ? t(`org_models.${role}_admitted`) : t(`org_models.${role}_not_admitted_yet`) })}</AlertDescription>}
         </Alert>
         <p className="text-sm" data-testid="admission-checks">{t(checksKey, { passed: admission.passed, required: admission.required })}</p>
@@ -624,9 +673,10 @@ function VerificationResultDialog({ slug, verification, onClose }: { slug: strin
         <DialogHeader>
           <DialogTitle>{t("org_models.verification_of", { slug })}</DialogTitle>
         </DialogHeader>
-        <Alert variant={verification.ok ? "default" : "destructive"}>
+        <Alert variant={verification.request_sent === false ? "default" : verification.ok ? "default" : "destructive"} data-testid={verification.request_sent === false ? "verification-not-sent" : undefined}>
           <AlertCircle />
-          <AlertTitle>{verification.ok ? t("org_models.verification_passed") : t("org_models.verification_not_passed")}</AlertTitle>
+          <AlertTitle>{verification.request_sent === false ? t("org_models.verification_not_sent") : verification.ok ? t("org_models.verification_passed") : t("org_models.verification_not_passed")}</AlertTitle>
+          {verification.request_sent === false && <AlertDescription>{t(`org_models.not_sent_${verification.not_sent?.code ?? "token_budget"}`, { defaultValue: t("org_models.not_sent_token_budget") })} {verification.not_sent?.reason}</AlertDescription>}
         </Alert>
         <ul className="flex flex-col gap-2 text-sm" data-testid="verification-checks">
           {verification.checks.map((check) => (
@@ -811,6 +861,16 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [maxOutputTokens, setMaxOutputTokens] = useState(body.max_output_tokens == null ? "" : String(body.max_output_tokens));
   // How long a worker waits for the provider to send anything before it gives the model request up. Empty: the worker's 180 s.
   const [requestTimeout, setRequestTimeout] = useState(body.request_timeout_seconds == null ? "" : String(body.request_timeout_seconds));
+  // REQ-PLW-017: after this many transient provider failures in a row the deployment pauses for the cooldown. Both empty: no breaker.
+  const breaker = body.provider_circuit_breaker as { failure_threshold?: number; cooldown_seconds?: number } | null | undefined;
+  const [breakerThreshold, setBreakerThreshold] = useState(breaker?.failure_threshold == null ? "" : String(breaker.failure_threshold));
+  const [breakerCooldown, setBreakerCooldown] = useState(breaker?.cooldown_seconds == null ? "" : String(breaker.cooldown_seconds));
+  const [gatewayMode, setGatewayMode] = useState(text(body, "gateway_mode") || "shadow");
+  const promptCache = body.prompt_cache as { mode?: string; retention?: string } | null | undefined;
+  const [promptCacheMode, setPromptCacheMode] = useState(promptCache?.mode || "unknown");
+  const [promptCacheRetention, setPromptCacheRetention] = useState(promptCache?.retention === "24h");
+  // REQ-MGW-006: the name under which the gateway sends the response limit. A deployment saved before the setting existed sends max_tokens.
+  const [outputCap, setOutputCap] = useState(text(body, "output_cap_parameter") || "max_tokens");
   const skills = body.skills as { max_chars?: number; form?: string; notes?: string | null; tools?: string[] | null; set?: string | null } | null | undefined;
   const [skillForm, setSkillForm] = useState<string>(skills?.form ?? "json-call");
   const [skillChars, setSkillChars] = useState(String(skills?.max_chars ?? 4000));
@@ -822,6 +882,14 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [skillSet, setSkillSet] = useState(skills?.set ?? "");
   const history = body.history as { max_chars?: number } | null | undefined;
   const [historyChars, setHistoryChars] = useState(history?.max_chars ? String(history.max_chars) : "");
+  // REQ-HTE-001: when an old read-only result is replaced by a pointer in the request. Both empty: no masking.
+  const masking = body.masking as { window_rounds?: number; min_chars?: number } | null | undefined;
+  const [maskWindow, setMaskWindow] = useState(masking?.window_rounds ? String(masking.window_rounds) : "");
+  const [maskMinChars, setMaskMinChars] = useState(masking?.min_chars ? String(masking.min_chars) : "");
+  // REQ-MAR-006: the marks of the input of a coding request. Both empty: the default marks.
+  const inputBudget = body.input_budget as { high_chars?: number; low_chars?: number } | null | undefined;
+  const [inputHigh, setInputHigh] = useState(inputBudget?.high_chars ? String(inputBudget.high_chars) : "");
+  const [inputLow, setInputLow] = useState(inputBudget?.low_chars ? String(inputBudget.low_chars) : "");
   const [capabilities, setCapabilities] = useState(list(body, "capabilities").join(",") || "tool_calling,streaming");
   const [concurrency, setConcurrency] = useState(String(num(body, "max_concurrency", 1)));
   // runtime
@@ -884,18 +952,39 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           setBusy(false);
           return;
         }
+        if (!validBreaker) {
+          setError(t("org_models.breaker_invalid"));
+          setBusy(false);
+          return;
+        }
+        if (!validMasking) {
+          setError(t("org_models.mask_invalid"));
+          setBusy(false);
+          return;
+        }
+        if (!validInputBudget) {
+          setError(t("org_models.input_budget_invalid"));
+          setBusy(false);
+          return;
+        }
         next = {
           provider: providerSlug,
           model_id: modelId,
           compatibility_profile: compat,
           skills: skillForm === "none" ? null : buildSkills(skills, Number(skillChars), skillForm, skillNotes, skillTools, skillSet),
           history: historyChars.trim() === "" ? null : { max_chars: Number(historyChars) },
+          masking: buildMasking(maskWindow, maskMinChars),
+          input_budget: buildInputBudget(inputHigh, inputLow),
           capabilities: csv(capabilities),
           max_concurrency: Number(concurrency),
           token_limit: tokenBudgetEnabled ? Number(tokenLimit) : null,
           token_window_seconds: tokenBudgetEnabled ? Number(tokenWindowSeconds) : null,
           max_output_tokens: maxOutputTokens.trim() === "" ? null : Number(maxOutputTokens),
           ...(requestTimeout.trim() === "" ? {} : { request_timeout_seconds: Number(requestTimeout) }),
+          ...(breakerThreshold.trim() === "" ? {} : { provider_circuit_breaker: { failure_threshold: Number(breakerThreshold), cooldown_seconds: Number(breakerCooldown) } }),
+          gateway_mode: gatewayMode,
+          prompt_cache: { mode: promptCacheMode, ...(promptCacheMode === "explicit" && promptCacheRetention ? { retention: "24h" } : {}) },
+          output_cap_parameter: outputCap,
           enabled,
         };
       } else if (kind === "skillset") {
@@ -919,6 +1008,13 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const validProviderLimit = maxProviderAttempts.trim() === "" || (Number.isInteger(Number(maxProviderAttempts)) && Number(maxProviderAttempts) >= 1 && Number(maxProviderAttempts) <= 100);
   const validProfileLimits = Number.isInteger(Number(maxAttempts)) && Number(maxAttempts) >= 1 && validProviderLimit && Number.isInteger(Number(escalationDepth)) && Number(escalationDepth) >= 0 && Number(escalationDepth) <= 1 && Number.isInteger(Number(advisorConsultations)) && Number(advisorConsultations) >= 0;
   const validRequestTimeout = requestTimeout.trim() === "" || (Number.isInteger(Number(requestTimeout)) && Number(requestTimeout) >= 10 && Number(requestTimeout) <= 3600);
+  const validPromptCache = promptCacheMode !== "explicit" || gatewayMode === "enforce";
+  const breakerEmpty = breakerThreshold.trim() === "" && breakerCooldown.trim() === "";
+  const validMasking = maskWindow.trim() === "" === (maskMinChars.trim() === "");
+  const validInputBudget = (inputHigh.trim() === "" && inputLow.trim() === "")
+    || (Number.isInteger(Number(inputHigh)) && Number.isInteger(Number(inputLow)) && inputHigh.trim() !== "" && inputLow.trim() !== "" && Number(inputLow) > 0 && Number(inputHigh) > Number(inputLow));
+  const validBreaker = breakerEmpty || (Number.isInteger(Number(breakerThreshold)) && breakerThreshold.trim() !== "" && Number(breakerThreshold) >= 1 && Number(breakerThreshold) <= 100
+    && Number.isInteger(Number(breakerCooldown)) && breakerCooldown.trim() !== "" && Number(breakerCooldown) >= 1 && Number(breakerCooldown) <= 3600);
   const positiveWhole = (value: string) => value.trim() !== "" && Number.isSafeInteger(Number(value)) && Number(value) > 0;
   // The response limit stands on its own; only a budget needs one, to know what a request can cost (REQ-PLW-019).
   const validMaxOutput = maxOutputTokens.trim() === "" || positiveWhole(maxOutputTokens);
@@ -927,7 +1023,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const budgetConflict = tokenBudgetEnabled && validTokenBudget && Number(maxOutputTokens) > Number(tokenLimit);
   const validSlug = isValidCatalogSlug(slug);
   const slugInvalid = !editing && slug.length > 0 && !validSlug;
-  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && !budgetConflict && validMaxOutput && validRequestTimeout)) && (!needsConfirm || confirmExternal);
+  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && !budgetConflict && validMaxOutput && validRequestTimeout && validBreaker && validMasking && validPromptCache && validInputBudget)) && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -1047,6 +1143,40 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 <Input aria-label={t("org_models.request_timeout_label")} type="number" min={10} max={3600} step={1} placeholder="180" value={requestTimeout} onChange={(e) => setRequestTimeout(e.target.value)} />
               </Field>
               {!validRequestTimeout && <p className="text-xs text-destructive" role="alert">{t("org_models.request_timeout_invalid")}</p>}
+              <Field label={t("org_models.breaker_threshold_label")} hint={t("org_models.breaker_hint")}>
+                <Input aria-label={t("org_models.breaker_threshold_label")} type="number" min={1} max={100} step={1} value={breakerThreshold} onChange={(e) => setBreakerThreshold(e.target.value)} />
+              </Field>
+              <Field label={t("org_models.breaker_cooldown_label")}>
+                <Input aria-label={t("org_models.breaker_cooldown_label")} type="number" min={1} max={3600} step={1} value={breakerCooldown} onChange={(e) => setBreakerCooldown(e.target.value)} />
+              </Field>
+              {!validBreaker && <p className="text-xs text-destructive" role="alert">{t("org_models.breaker_invalid")}</p>}
+              <Field label={t("org_models.gateway_mode_label")} hint={t("org_models.gateway_mode_hint")}>
+                <select aria-label={t("org_models.gateway_mode_label")} className={SELECT_CLASS} value={gatewayMode} onChange={(e) => setGatewayMode(e.target.value)}>
+                  <option value="shadow">{t("org_models.gateway_mode_shadow")}</option>
+                  <option value="enforce">{t("org_models.gateway_mode_enforce")}</option>
+                </select>
+              </Field>
+              <Field label={t("org_models.prompt_cache_mode_label")} hint={t("org_models.prompt_cache_mode_hint")}>
+                <select aria-label={t("org_models.prompt_cache_mode_label")} className={SELECT_CLASS} value={promptCacheMode} onChange={(e) => setPromptCacheMode(e.target.value)}>
+                  <option value="unknown">{t("org_models.prompt_cache_unknown")}</option>
+                  <option value="automatic">{t("org_models.prompt_cache_automatic")}</option>
+                  <option value="explicit">{t("org_models.prompt_cache_explicit")}</option>
+                  <option value="unsupported">{t("org_models.prompt_cache_unsupported")}</option>
+                </select>
+              </Field>
+              {promptCacheMode === "explicit" && (
+                <>
+                  <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={promptCacheRetention} onChange={(e) => setPromptCacheRetention(e.target.checked)} />{t("org_models.prompt_cache_retention_24h")}</label>
+                  {!validPromptCache && <p className="text-xs text-destructive" role="alert">{t("org_models.prompt_cache_requires_gateway")}</p>}
+                </>
+              )}
+              <Field label={t("org_models.output_cap_label")} hint={t("org_models.output_cap_hint")}>
+                <select aria-label={t("org_models.output_cap_label")} className={SELECT_CLASS} value={outputCap} onChange={(e) => setOutputCap(e.target.value)}>
+                  <option value="max_tokens">{t("org_models.output_cap_max_tokens")}</option>
+                  <option value="max_completion_tokens">{t("org_models.output_cap_max_completion_tokens")}</option>
+                  <option value="none">{t("org_models.output_cap_none")}</option>
+                </select>
+              </Field>
               <Field label={t("org_models.compatibility")} hint={t("org_models.compatibility_hint")}>
                 <select className={SELECT_CLASS} value={compat} onChange={(e) => setCompat(e.target.value)}>
                   {COMPATIBILITY.map((c) => <option key={c} value={c}>{c}</option>)}
@@ -1074,6 +1204,20 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
               <Field label={t("org_models.history_chars")}>
                 <Input type="number" min={1} value={historyChars} placeholder={t("org_models.history_off")} onChange={(e) => setHistoryChars(e.target.value)} />
               </Field>
+              <Field label={t("org_models.mask_window")}>
+                <Input type="number" min={1} value={maskWindow} placeholder={t("org_models.mask_off")} onChange={(e) => setMaskWindow(e.target.value)} />
+              </Field>
+              <Field label={t("org_models.mask_min_chars")}>
+                <Input type="number" min={1} value={maskMinChars} placeholder={t("org_models.mask_off")} onChange={(e) => setMaskMinChars(e.target.value)} />
+              </Field>
+              {!validMasking && <p className="text-xs text-destructive" role="alert">{t("org_models.mask_invalid")}</p>}
+              <Field label={t("org_models.input_high")}>
+                <Input type="number" min={2} value={inputHigh} placeholder={t("org_models.input_default", { value: 400000 })} onChange={(e) => setInputHigh(e.target.value)} />
+              </Field>
+              <Field label={t("org_models.input_low")}>
+                <Input type="number" min={1} value={inputLow} placeholder={t("org_models.input_default", { value: 300000 })} onChange={(e) => setInputLow(e.target.value)} />
+              </Field>
+              {!validInputBudget && <p className="text-xs text-destructive" role="alert">{t("org_models.input_budget_invalid")}</p>}
               <Field label={t("org_models.capabilities")}><Input value={capabilities} onChange={(e) => setCapabilities(e.target.value)} /></Field>
               <Field label={t("org_models.concurrency")}><Input type="number" value={concurrency} onChange={(e) => setConcurrency(e.target.value)} /></Field>
             </>
@@ -1148,6 +1292,20 @@ export function buildSkills(
   if (names.length > 0) next.tools = names;
   else delete next.tools;
   return next;
+}
+
+/// The masking window to save: nothing when both fields are empty (no masking); otherwise both values. The form
+/// refuses a half-filled window (`validMasking`), so no default stands in for the missing field.
+function buildMasking(windowRounds: string, minChars: string): { window_rounds: number; min_chars: number } | null {
+  if (windowRounds.trim() === "" || minChars.trim() === "") return null;
+  return { window_rounds: Number(windowRounds), min_chars: Number(minChars) };
+}
+
+/// The input marks to save: nothing when both fields are empty (the default marks apply); otherwise both values. The form
+/// refuses a half-filled pair or a low mark that is not under the high one (`validInputBudget`).
+function buildInputBudget(highChars: string, lowChars: string): { high_chars: number; low_chars: number } | null {
+  if (highChars.trim() === "" || lowChars.trim() === "") return null;
+  return { high_chars: Number(highChars), low_chars: Number(lowChars) };
 }
 
 /// The body of a skill set: a name, and notes and tools when filled in.

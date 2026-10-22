@@ -22,6 +22,20 @@ use secrets::SecretStore;
 use std::sync::Arc;
 use storage::RepositoryStorage;
 
+/// Where the control plane asks the model through the Model Gateway (`model-gateway` REQ-MGW-009), and the secret it presents. Without it the
+/// control plane's model verifications call the provider themselves, as before the cutover.
+#[derive(Clone)]
+pub struct ModelGatewayEndpoint {
+    pub base_url: String,
+    pub service_token: String,
+}
+
+impl std::fmt::Debug for ModelGatewayEndpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("ModelGatewayEndpoint").field("base_url", &self.base_url).field("service_token", &"<redacted>").finish()
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub storage: Arc<dyn RepositoryStorage>,
@@ -116,6 +130,11 @@ pub struct AppState {
     /// The transport's MCP session remains separate from this product-level
     /// object, which is why REST and MCP share this repository.
     pub agent_runs: Arc<dyn AgentRunRepository>,
+    /// The ledger of model requests and the circuit breaker of a deployment (`model-core`): what a model request has taken and whether the
+    /// next one may be sent. The platform server and the Model Gateway answer from the same code.
+    pub model_ledger: Arc<dyn model_core::ModelLedger>,
+    /// The Model Gateway the model verifications go through, when one is configured (`APP_MODEL_GATEWAY_URL` and `APP_GATEWAY_SERVICE_TOKEN`).
+    pub model_gateway: Option<ModelGatewayEndpoint>,
     /// Durable human/agent conversation sessions and append-only protocol events.
     pub conversations: Arc<dyn ConversationRepository>,
     /// `model-provider-admin`: versioned providers, model deployments and runtimes.
@@ -361,6 +380,9 @@ pub struct AppState {
     /// helper that never touches this field still behaves like an
     /// un-configured server, not a wide-open one.
     pub mcp_allowed_hosts: Vec<String>,
+    /// From `config::AppConfig::mcp_session_keep_alive_secs`: how long an MCP session may see no event, and with it
+    /// how long one tool call may run. `build_state` uses the config default.
+    pub mcp_session_keep_alive: std::time::Duration,
     /// Phase 5, P5-4: parsed once from `config::AppConfig::region_role`
     /// at startup (see that field's own doc) — a real, loud panic on an
     /// unrecognized value rather than a silent fallback to `Primary`.
