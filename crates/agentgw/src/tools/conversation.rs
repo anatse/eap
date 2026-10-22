@@ -17,7 +17,7 @@ impl AgentGateway {
         Ok(Json(session.into()))
     }
 
-    pub(crate) async fn list_conversation_events_impl(&self, params: ConversationEventsParams, parts: http::request::Parts) -> Result<Json<Vec<ConversationEventOutput>>, McpError> {
+    pub(crate) async fn list_conversation_events_impl(&self, params: ConversationEventsParams, parts: http::request::Parts) -> Result<Json<ListConversationEventsOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_conversation_events", path: None, resource_ref: "" }).await?;
@@ -27,7 +27,7 @@ impl AgentGateway {
             .list_events(params.session_id, params.after_sequence.unwrap_or(0), params.limit.unwrap_or(100))
             .await
             .map_err(Self::map_conversation_error)?;
-        Ok(Json(events.into_iter().map(Into::into).collect()))
+        Ok(Json(ListConversationEventsOutput { events: events.into_iter().map(Into::into).collect() }))
     }
 
     pub(crate) async fn append_conversation_event_impl(&self, params: AppendConversationEventParams, parts: http::request::Parts) -> Result<Json<ConversationEventOutput>, McpError> {

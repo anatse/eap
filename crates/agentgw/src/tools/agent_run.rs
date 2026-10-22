@@ -276,7 +276,7 @@ impl AgentGateway {
         Ok(Json(serde_json::json!({"checkpoint": self.verified_checkpoint_output(checkpoint).await?, "rank": rank, "continuation": false})))
     }
 
-    pub(crate) async fn list_checkpoints_impl(&self, params: ListCheckpointsParams, parts: http::request::Parts) -> Result<Json<Vec<serde_json::Value>>, McpError> {
+    pub(crate) async fn list_checkpoints_impl(&self, params: ListCheckpointsParams, parts: http::request::Parts) -> Result<Json<ListCheckpointsOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_checkpoints", path: None, resource_ref: "" }).await?;
@@ -284,7 +284,7 @@ impl AgentGateway {
         let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
         if run.repo_id != repo_id { return Err(McpError::invalid_request("run is not in this repository", None)); }
         let checkpoints = self.checkpoints.list_for_run(params.run_id).await.map_err(Self::map_agent_run_error)?;
-        Ok(Json(checkpoints.into_iter().map(|checkpoint| serde_json::json!({"id": checkpoint.id, "run_id": checkpoint.run_id, "task_id": checkpoint.task_id, "state": "PUBLISHED", "manifest_hash": checkpoint.manifest_hash, "created_at": checkpoint.created_at})).collect()))
+        Ok(Json(ListCheckpointsOutput { checkpoints: checkpoints.into_iter().map(|checkpoint| serde_json::json!({"id": checkpoint.id, "run_id": checkpoint.run_id, "task_id": checkpoint.task_id, "state": "PUBLISHED", "manifest_hash": checkpoint.manifest_hash, "created_at": checkpoint.created_at})).collect() }))
     }
 
     pub(crate) async fn create_agent_run_impl(&self, params: CreateAgentRunParams, parts: http::request::Parts) -> Result<Json<AgentRunOutput>, McpError> {
