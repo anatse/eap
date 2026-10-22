@@ -16,6 +16,39 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+pub(crate) struct GatewaySecretResolver {
+    pool: sqlx::PgPool,
+    store: std::sync::Arc<dyn secrets::SecretStore>,
+}
+
+impl GatewaySecretResolver {
+    pub(crate) fn new(pool: sqlx::PgPool, store: std::sync::Arc<dyn secrets::SecretStore>) -> Self {
+        Self { pool, store }
+    }
+}
+
+#[async_trait::async_trait]
+impl agentgw::ExternalMcpSecretResolver for GatewaySecretResolver {
+    async fn resolve(&self, org_id: Uuid, reference: &Value) -> Result<Option<String>, String> {
+        if reference.get("store").and_then(Value::as_str) != Some("platform") {
+            return Err("MCP secret reference must use the platform store".into());
+        }
+        let name = reference.get("name").and_then(Value::as_str).ok_or("MCP secret reference has no name")?;
+        let version = reference.get("version").and_then(Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok()).filter(|value| *value > 0)
+            .ok_or("MCP secret reference has an invalid version")?;
+        let secret_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT secret_id FROM catalog_secret WHERE org_id = $1 AND name = $2 AND version = $3",
+        ).bind(org_id).bind(name).bind(version).fetch_optional(&self.pool).await
+            .map_err(|_| "MCP secret reference could not be loaded")?;
+        let Some(secret_id) = secret_id else { return Ok(None) };
+        let secret = self.store.resolve(common::SecretId::new(secret_id)).await
+            .map_err(|_| "MCP secret could not be resolved")?;
+        let value = String::from_utf8(secret.as_bytes().to_vec()).map_err(|_| "MCP secret is not valid UTF-8")?;
+        Ok(Some(value))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateConnection {

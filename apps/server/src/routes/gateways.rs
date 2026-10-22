@@ -55,7 +55,10 @@ pub(super) fn routes(state: &AppState) -> Router<AppState> {
             .with_model_ledger(state.model_ledger.clone())
             .with_agent_run_budget_config(state.agent_run_budget_config)
             .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone())
-            .with_validation_job_runner_if(state.validation_job_runner.clone());
+            .with_validation_job_runner_if(state.validation_job_runner.clone())
+            .with_external_mcp_secret_resolver(Arc::new(crate::external_mcp::GatewaySecretResolver::new(
+                state.db_pool.clone(), state.secret_store.clone(),
+            )));
                 gateway.start_validation_dispatcher();
                 gateway
             },

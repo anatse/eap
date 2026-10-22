@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-trait = "0.1"
 architecture = { workspace = true }
 auth = { workspace = true }
 # NF-23: decodes `propose_file_change`'s own `content_base64` field (a
@@ -46,6 +47,7 @@ futures = "0.3"
 # plain HTTP to Jenkins' own REST API -- the same minimal feature set
 # `apps/agent-controller`'s own Jenkins adapter already uses.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query", "form"] }
+regex = "1"
 storage = { workspace = true }
 # Phase 9/9c-1: expose the platform's projected OpenSpec facts through the
 # same MCP gateway that already exposes repository/code intelligence tools.

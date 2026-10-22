@@ -1,3 +1,114 @@
+/// A live MCP list reaches the worker's real managed model POST after its allowlist is applied.
+#[tokio::test]
+async fn managed_model_post_includes_only_pinned_external_tools_from_mcp() -> anyhow::Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let workspace = unique_workspace("worker-external-mcp");
+    fs::create_dir_all(&workspace)?;
+    let (model, _, captured) = mock_model_recording(vec!["answer".into()]).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let platform = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = socket.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let end = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .unwrap_or(request.len());
+            let body: Value = request
+                .get(end + 4..)
+                .and_then(|bytes| serde_json::from_slice(bytes).ok())
+                .unwrap_or(Value::Null);
+            let method = body["method"].as_str().unwrap_or_default();
+            let response_body = if method == "notifications/initialized" {
+                String::new()
+            } else {
+                let result = match method {
+                    "initialize" => {
+                        json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}})
+                    }
+                    "tools/list" => json!({"tools":[
+                        {"name":"external__notes__read_note","description":"read a note","inputSchema":{"type":"object","properties":{"note":{"type":"string"}}}},
+                        {"name":"submit_review","description":"not allowed in managed mode","inputSchema":{"type":"object"}}
+                    ]}),
+                    _ => json!({}),
+                };
+                json!({"jsonrpc":"2.0","id":body["id"],"result":result}).to_string()
+            };
+            let session = if method == "notifications/initialized" {
+                String::new()
+            } else {
+                "Mcp-Session-Id: external-test\r\n".to_owned()
+            };
+            let status = if method == "notifications/initialized" {
+                "202 Accepted"
+            } else {
+                "200 OK"
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\n{session}Content-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response_body}",
+                response_body.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+        }
+    });
+
+    let mut worker = worker_talking_to(workspace.clone(), &model);
+    worker.config.platform_url = platform;
+    worker.config.platform_token = "RUN-GRANT".into();
+    worker.config.gateway_mode = super::GatewayMode::Enforce;
+    worker.mcp = super::McpBridge::new(&worker.config)?;
+    worker.model = OpenAiCompatibleAdapter::new(&worker.config)?;
+    worker.mcp.initialize().await?;
+    let tools = super::permitted_worker_mcp_tools(worker.mcp.tools().await?);
+    worker
+        .managed_model_turn(
+            "coding-edit",
+            &[json!({"role":"user","content":"inspect notes"})],
+            &tools,
+            None,
+        )
+        .await?;
+    let sent = captured.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let names = sent[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        names.contains(&"mcp__external__notes__read_note"),
+        "actual model POST must include the pinned external tool: {names:?}"
+    );
+    assert!(
+        !names.contains(&"mcp__submit_review"),
+        "worker keeps the external tool allowlist: {names:?}"
+    );
+    drop(sent);
+    fs::remove_dir_all(workspace)?;
+    Ok(())
+}
+
 /// Actual managed HTTP calls retain one identity across model, admit and report, on gateway and direct paths.
 #[tokio::test]
 async fn gateway_worker_http_preserves_admission_identity_and_credentials() -> anyhow::Result<()> {
