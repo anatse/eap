@@ -4,7 +4,7 @@ pub use common::{Error, Result};
 
 mod agent_runtime;
 pub use agent_runtime::{
-    AgentRuntime, ModelCallAdmission, ModelCallGate, ModelCallOutcome, ModelCallRequest, RuntimeEvent, RuntimeEventEnvelope, RuntimeReadiness, RuntimeUsage, SessionCheckpoint, SessionId, SessionOutcome, SessionStart, SessionState, StopReason,
+    AgentRuntime, ModelCallAdmission, ModelCallDenial, ModelCallFailure, ModelCallGate, ModelCallOutcome, ModelCallRequest, RuntimeEvent, RuntimeEventEnvelope, RuntimeReadiness, RuntimeUsage, SessionCheckpoint, SessionId, SessionOutcome, SessionStart, SessionState, StopReason,
     AGENT_RUNTIME_CONTRACT_VERSION, CHECKPOINT_FORMAT_VERSION,
 };
 
