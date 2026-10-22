@@ -1810,6 +1810,28 @@
     "coding_admission_checks": "Valid edits in a row: {{passed}} of {{required}}. Admission needs all of them.",
     "admission_usage": "Usage: {{usage}}"
   },
+  "org_mcp": {
+    "title": "External MCP connections",
+    "subtitle": "Organization-owned Streamable HTTP servers, inspected through real protocol requests.",
+    "models_link": "Models and providers",
+    "register_title": "Register a connection",
+    "slug_placeholder": "connection-id",
+    "slug_label": "Connection identifier",
+    "endpoint_label": "Streamable HTTP endpoint",
+    "policy_label": "Allowed tools and effects",
+    "secret_label": "Bearer credential reference",
+    "no_secret": "No credential",
+    "policy_hint": "Enter explicit name:read or name:write entries separated by commas. Remote annotations never change this policy.",
+    "policy_format": "Use tool:read or tool:write entries separated by commas.",
+    "register": "Register",
+    "probe": "Probe connection",
+    "health": "Health",
+    "not_checked": "not checked",
+    "allowed": "Operator allowlist",
+    "discovered": "Discovered tools ({{count}})",
+    "empty": "No external MCP connections are registered.",
+    "secret_warning": "Credentials are stored by reference and never displayed."
+  },
   "org_images": {
     "registries": "Image registries",
     "images": "Agent images",

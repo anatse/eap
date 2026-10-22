@@ -37,6 +37,7 @@ GET /managed-job-intents/due -> 200 [application/json] [
 GET /managed-job-intents/undispatched-tasks -> 200 [application/json] [
 GET /managed-job-retries/due -> 200 [application/json] [
 GET /mcp -> 400 [text/plain; charset=utf-8] Bad Request: missing Host header
+GET /mcp-connections/{id} -> 404 [text/plain; charset=utf-8] catalog entity <uuid>
 GET /me -> 200 [application/json] {
 GET /metrics -> 200 [text/plain; version=0.0.4; charset=utf-8] # HELP platform_operation_requests_total User-visible operation outcom
 GET /model-catalog/{id} -> 404 [text/plain; charset=utf-8] catalog entity <uuid>
@@ -55,6 +56,7 @@ GET /orgs/{id}/agent-run-journal -> 404 [text/plain; charset=utf-8] organization
 GET /orgs/{id}/ancestors -> 404 [text/plain; charset=utf-8] organization <uuid>
 GET /orgs/{id}/branch-protection-defaults -> 404 [text/plain; charset=utf-8] organization <uuid>
 GET /orgs/{id}/descendants -> 404 [text/plain; charset=utf-8] organization <uuid>
+GET /orgs/{id}/mcp-connections -> 404 [text/plain; charset=utf-8] organization <uuid>
 GET /orgs/{id}/model-catalog -> 404 [text/plain; charset=utf-8] organization <uuid>
 GET /orgs/{id}/model-catalog-secrets -> 404 [text/plain; charset=utf-8] organization <uuid>
 GET /orgs/{id}/role-bindings -> 404 [text/plain; charset=utf-8] organization <uuid>
@@ -161,6 +163,7 @@ PATCH /repos/{id}/releases/{release_id} -> 404 [text/plain; charset=utf-8] repos
 PATCH /repos/{id}/tasks/{task_id} -> 404 [text/plain; charset=utf-8] repository <uuid>
 PATCH /repos/{id}/webhooks/{webhook_id} -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 POST /mcp -> 400 [text/plain; charset=utf-8] Bad Request: missing Host header
+POST /mcp-connections/{id}/probe -> 404 [text/plain; charset=utf-8] catalog entity <uuid>
 POST /model-catalog/{id}/verify -> 404 [text/plain; charset=utf-8] catalog entity <uuid>
 POST /model-catalog/{id}/verify-coding -> 404 [text/plain; charset=utf-8] catalog entity <uuid>
 POST /model-catalog/{id}/verify-image -> 404 [text/plain; charset=utf-8] catalog entity <uuid>
@@ -168,6 +171,7 @@ POST /model-catalog/{id}/verify-propose -> 404 [text/plain; charset=utf-8] catal
 POST /orgs -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 POST /orgs/{id}/agent-images/register -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 POST /orgs/{id}/branch-protection-defaults -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
+POST /orgs/{id}/mcp-connections -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 POST /orgs/{id}/model-catalog -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 POST /orgs/{id}/model-catalog/import -> 404 [text/plain; charset=utf-8] organization <uuid>
 POST /orgs/{id}/move -> 404 [text/plain; charset=utf-8] organization <uuid>

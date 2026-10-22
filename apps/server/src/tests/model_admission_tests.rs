@@ -398,6 +398,7 @@ use super::*;
             &serde_json::json!({
                 "provider":"retry-provider", "model_id":"test-model",
                 "compatibility_profile":"openai-chat-completions-v1", "capabilities":[],
+
                 "max_concurrency":1, "enabled":true,
                 "token_limit":1000, "token_window_seconds":3600, "max_output_tokens":500
             }),
@@ -798,6 +799,7 @@ use super::*;
             format!("/model-catalog/{deployment_entity}"),
             format!("/model-catalog/{deployment_entity}/gateway-key"),
             format!("/repos/{}/agent-runs", repos[0].as_uuid()),
+
             format!("/repos/{}/agent-runs/{run_id}", repos[0].as_uuid()),
             format!("/repos/{}/deployment-secret-refs", repos[0].as_uuid()),
         ];
@@ -1198,6 +1200,7 @@ use super::*;
         assert_eq!(rows(deployments[1].id).await, 0, "a refused admit leaves nothing behind");
 
         let (status, receipt) = post_json_as(&app, Some(&grant), &format!("{base}/usage"),
+
             serde_json::json!({"deployment_catalog_entity_id": deployments[1].id, "request_key":"foreign-1", "origin":"coding", "input_tokens":1, "output_tokens":1, "request_outcome":"success"})).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "a receipt for a deployment that is not the Run's: {receipt}");
         assert_eq!(rows(deployments[1].id).await, 0, "a refused receipt records nothing");

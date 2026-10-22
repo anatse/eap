@@ -62,6 +62,7 @@ mod agent_runs;
 mod managed_job_intents;
 mod agent_checkpoints;
 mod external_operations;
+mod external_mcp;
 mod jenkins_adapter;
 mod deployment_secrets;
 mod agent_run_feedback;

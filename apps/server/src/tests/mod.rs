@@ -22,6 +22,7 @@ mod checks_review_tests;
 mod code_intelligence_tests;
 mod conversations_tests;
 mod events_attribution_tests;
+mod external_mcp_tests;
 mod explore_search_tests;
 mod images_journal_tests;
 mod mcp_tools_tests;

@@ -10,6 +10,7 @@ import { CommitDiffPage } from "@/pages/CommitDiffPage";
 import { CommitHistoryPage } from "@/pages/CommitHistoryPage";
 import { OrgsPage } from "@/pages/OrgsPage";
 import { OrgModelsPage } from "@/pages/OrgModelsPage";
+import { OrgMcpConnectionsPage } from "@/pages/OrgMcpConnectionsPage";
 import { OrgDetailPage } from "@/pages/OrgDetailPage";
 import { MergeRequestListPage } from "@/pages/MergeRequestListPage";
 import { MergeRequestDetailPage } from "@/pages/MergeRequestDetailPage";
@@ -148,6 +149,7 @@ function App() {
           <Route path="/orgs" element={<OrgsPage />} />
           <Route path="/orgs/:orgId" element={<OrgDetailPage />} />
           <Route path="/orgs/:orgId/models" element={<OrgModelsPage />} />
+          <Route path="/orgs/:orgId/mcp-connections" element={<OrgMcpConnectionsPage />} />
           <Route path="/search" element={<SearchPage />} />
           <Route path="/cluster" element={<ClusterPage />} />
           <Route path="/ssh-keys" element={<SshKeysPage />} />

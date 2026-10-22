@@ -3699,7 +3699,7 @@ export async function askExplorer(repoId: string, sessionId: string, clientEvent
 
 // ---- model-provider-admin: providers, model deployments, runtimes ----------
 
-export type CatalogKind = "provider" | "deployment" | "runtime" | "profile" | "assignment" | "skillset" | "image" | "registry";
+export type CatalogKind = "provider" | "deployment" | "runtime" | "profile" | "assignment" | "skillset" | "image" | "registry" | "mcp_connection";
 
 export interface CatalogEntity {
   id: string;
@@ -3718,6 +3718,38 @@ export interface CatalogSecretRef {
   version: number;
   updated_by: string;
   updated_at: string;
+}
+
+export interface McpAllowedTool { name: string; effect: "read" | "write" }
+export interface McpConnection {
+  id: string;
+  org_id: string;
+  kind: "mcp_connection";
+  slug: string;
+  version: number;
+  body: {
+    display_name: string;
+    endpoint: string;
+    secret_ref: { store: "platform"; name: string; version: number } | null;
+    allowed_tools: McpAllowedTool[];
+    discovered_tools: Array<Record<string, unknown>>;
+    health: { status: "healthy" | "unhealthy"; diagnostic: string | null; checked_at: string } | null;
+  };
+}
+
+export async function listMcpConnections(orgId: string): Promise<McpConnection[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/mcp-connections`), "GET org MCP connections");
+  return (await res.json()) as McpConnection[];
+}
+
+export async function createMcpConnection(orgId: string, input: { slug: string; endpoint: string; display_name?: string; secret_ref?: { store: "platform"; name: string; version: number }; allowed_tools: McpAllowedTool[] }): Promise<McpConnection> {
+  const res = await expectOk(await apiMutate(`/orgs/${orgId}/mcp-connections`, "POST", input), "POST org MCP connection");
+  return (await res.json()) as McpConnection;
+}
+
+export async function probeMcpConnection(id: string): Promise<McpConnection> {
+  const res = await expectOk(await apiMutate(`/mcp-connections/${id}/probe`, "POST", {}), "POST MCP connection probe");
+  return (await res.json()) as McpConnection;
 }
 
 export interface DeploymentTokenBudget {
