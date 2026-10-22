@@ -236,4 +236,5 @@
     <include file="0216-agent-task-event-definition-changed.sql" relativeToChangelogFile="true"/>
     <include file="0217-provider-usage-receipt.sql" relativeToChangelogFile="true"/>
     <include file="0218-agent-run-journal-cursor.sql" relativeToChangelogFile="true"/>
+    <include file="0219-agent-provenance-previous-commit.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

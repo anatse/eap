@@ -600,6 +600,7 @@ impl AgentGateway {
             }
             (self.resolve_ref(repo_id, &params.base_ref).await?, zero)
         };
+        let previous_commit_sha = update_branch.map(|_| base_oid.to_string());
         let new_tree = self
             .git_backend
             .write_tree_with_files(repo_id, base_oid.clone(), &ops)
@@ -654,6 +655,7 @@ impl AgentGateway {
             agent_task_id: params.agent_task_id,
             agent_run_id: params.agent_run_id,
             commit_sha: Some(commit.to_string()),
+            previous_commit_sha,
             trace_policy_source,
             ..Default::default()
         };

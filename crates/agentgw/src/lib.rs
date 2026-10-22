@@ -409,6 +409,9 @@ pub struct ProvenanceMeta {
     /// Optional durable Agent Run this action belongs to (Pilot Track PT-1).
     agent_run_id: Option<Uuid>,
     commit_sha: Option<String>,
+    /// `propose-onto-existing-branch` (REQ-PEB-002): the tip an append to an existing branch was built on; `None` for a write that
+    /// creates its branch.
+    previous_commit_sha: Option<String>,
     merge_request_id: Option<Uuid>,
     /// `agent-writes-carry-their-trace`: which level of
     /// `agent_write_trace_policy` decided the trace requirement for this
