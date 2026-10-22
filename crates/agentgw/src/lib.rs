@@ -2210,7 +2210,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     // Read-only: which build and schema this backend runs, so a run can tell a stale server from a bug.
     "get_backend_build_info",
     "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
-    "get_spec_change", "get_change_trace", "preview_spec_change_adoption", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "get_work_graph", "list_product_process_executions",
+    "get_spec_change", "get_change_trace", "preview_spec_change_adoption", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "get_work_graph", "get_change_set", "list_product_process_executions",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
     "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
@@ -3798,6 +3798,16 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<spec::WorkGraph>, McpError> {
         self.get_work_graph_impl(params, parts).await
+    }
+
+    /// REQ-MRO-001, REQ-MRO-002: the merge requests of a change as one set.
+    #[tool(name = "get_change_set", description = "Read the merge requests of a System change as one set, in one answer: every merge request the change's tasks left a trace of, repository by repository in the order scope.yaml declared, with its status and target branch, the set's readiness (MERGED, PARTIALLY_MERGED, READY or BLOCKED, computed from the merge requests and never stored) and every repository that has not landed yet with the Merge Gate's reasons. A merge request closed without merging is listed and blocks nothing; a repository with no live merge request is named NO_MERGE_REQUEST. Repositories you may not read are left out and counted. Read-only: a set is merged by a person, not through this tool.")]
+    async fn get_change_set(
+        &self,
+        Parameters(params): Parameters<GetChangeSetParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<GetChangeSetOutput>, McpError> {
+        self.get_change_set_impl(params, parts).await
     }
 
     /// Phase 9/9d-1: reports whether each readable implementation repository

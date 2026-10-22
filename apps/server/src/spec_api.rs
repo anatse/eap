@@ -1674,48 +1674,26 @@ pub async fn get_change_set(State(state): State<AppState>, headers: HeaderMap, P
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    let pool = &state.db_pool;
-    let spec_change_id: Option<Uuid> = match sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2").bind(id).bind(&slug).fetch_optional(pool).await {
-        Ok(found) => found,
-        Err(e) => return error_response(Error::Other(format!("failed to read the change: {e}"))),
-    };
-    let Some(spec_change_id) = spec_change_id else {
-        return (StatusCode::NOT_FOUND, format!("no change {slug:?} in this System")).into_response();
-    };
-    // Ordered by the position `scope.yaml` declared, `repo_id` as the tiebreaker, as a workspace's repositories are.
-    let repository_changes: Vec<(Uuid, Uuid)> = match sqlx::query_as("SELECT id, repo_id FROM repository_change WHERE spec_change_id = $1 ORDER BY position, repo_id").bind(spec_change_id).fetch_all(pool).await {
-        Ok(rows) => rows,
-        Err(e) => return error_response(Error::Other(format!("failed to read the change's repositories: {e}"))),
+    let repositories = match state.spec.traced_merge_requests(id, &slug).await {
+        Ok(Some(repositories)) => repositories,
+        Ok(None) => return (StatusCode::NOT_FOUND, format!("no change {slug:?} in this System")).into_response(),
+        Err(e) => return error_response(e),
     };
 
     let mut members = Vec::new();
     let mut facts = Vec::new();
     let mut omitted_repositories = 0usize;
-    for (repository_change_id, repo_id) in repository_changes {
+    for repository in repositories {
+        let (repository_change_id, repo_id) = (repository.repository_change_id, repository.repo_id);
         if state.authorizer.enforce(&claims, Resource::Repository(RepoId::new(repo_id)), Action::Read).await.is_err() {
             omitted_repositories += 1;
             continue;
         }
-        // The trace: an agent opened the merge request under this repository change, or a task of it is linked to one.
-        type MemberRow = (Uuid, String, String);
-        let rows: Result<Vec<MemberRow>, sqlx::Error> = sqlx::query_as(
-            "SELECT mr.id, mr.status, mr.target_branch FROM merge_request mr WHERE mr.id IN ( \
-                 SELECT ap.merge_request_id FROM agent_provenance ap WHERE ap.repository_change_id = $1 AND ap.action = 'open_merge_request' AND ap.merge_request_id IS NOT NULL \
-                 UNION SELECT t.merge_request_id FROM agent_task t WHERE t.repository_change_id = $1 AND t.merge_request_id IS NOT NULL) \
-             ORDER BY mr.created_at, mr.id",
-        )
-        .bind(repository_change_id)
-        .fetch_all(pool)
-        .await;
-        let rows = match rows {
-            Ok(rows) => rows,
-            Err(e) => return error_response(Error::Other(format!("failed to read the merge requests of the change: {e}"))),
-        };
         let mut live = false;
-        for (merge_request_id, merge_request_status, target_branch) in rows {
-            live |= merge_request_status != "closed";
-            facts.push(set_member(&state, repo_id, Some(merge_request_id), Some(&merge_request_status)).await);
-            members.push(SpecChangeSetMemberResponse { repo_id, repository_change_id, merge_request_id, merge_request_status, target_branch });
+        for merge_request in repository.merge_requests {
+            live |= merge_request.status != "closed";
+            facts.push(set_member(&state, repo_id, Some(merge_request.id), Some(&merge_request.status)).await);
+            members.push(SpecChangeSetMemberResponse { repo_id, repository_change_id, merge_request_id: merge_request.id, merge_request_status: merge_request.status, target_branch: merge_request.target_branch });
         }
         // A repository with no merge request that is still alive has not landed yet, and the set says so.
         if !live {

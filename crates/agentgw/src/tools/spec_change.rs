@@ -557,6 +557,54 @@ impl AgentGateway {
         }
     }
 
+    /// REQ-MRO-001, REQ-MRO-002: the merge requests of a change as one set read from the trace its tasks left. The same members as the REST route (they
+    /// come from the same `SpecStore::traced_merge_requests`) and the same readiness (`spec::change_set::readiness`). The platform does not merge
+    /// a set through this surface: the merge is a person's.
+    pub(crate) async fn get_change_set_impl(&self, params: GetChangeSetParams, parts: http::request::Parts) -> Result<Json<GetChangeSetOutput>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_change_set").await?;
+        let repositories = match self.spec.traced_merge_requests(params.system_id, &params.slug).await {
+            Ok(Some(repositories)) => repositories,
+            Ok(None) => return Err(McpError::invalid_request(format!("no change {:?} in this System", params.slug), None)),
+            Err(e) => return Err(McpError::internal_error(format!("failed to read the merge requests of change {:?}: {e}", params.slug), None)),
+        };
+        let mut members = Vec::new();
+        let mut facts = Vec::new();
+        let mut omitted_repositories = 0usize;
+        for repository in repositories {
+            let (repository_change_id, repo_id) = (repository.repository_change_id, repository.repo_id);
+            if self.authorizer.enforce(&claims, Resource::Repository(RepoId::new(repo_id)), Action::Read).await.is_err() {
+                omitted_repositories += 1;
+                continue;
+            }
+            let mut live = false;
+            for merge_request in repository.merge_requests {
+                live |= merge_request.status != "closed";
+                // An open merge request is judged by the gate, the one `get_merge_request` reports; a merged or closed one needs no verdict.
+                let gate = if matches!(merge_request.status.as_str(), "merged" | "closed") {
+                    None
+                } else {
+                    Some(match self.merge_requests.get(merge_request.id).await {
+                        Ok(mr) => match self.evaluate_merge_gate(&mr).await {
+                            Ok(decision) => spec::change_set::GateVerdict { allowed: decision.allowed, reasons: decision.reasons },
+                            Err(e) => spec::change_set::GateVerdict { allowed: false, reasons: vec![format!("the merge gate could not be evaluated: {e}")] },
+                        },
+                        Err(e) => spec::change_set::GateVerdict { allowed: false, reasons: vec![format!("this repository's merge request could not be read: {e}")] },
+                    })
+                };
+                facts.push(spec::change_set::SetMember { repo_id, merge_request_id: Some(merge_request.id), merge_request_status: Some(merge_request.status.clone()), gate });
+                members.push(ChangeSetMemberOutput { repo_id, repository_change_id, merge_request_id: merge_request.id, merge_request_status: merge_request.status, target_branch: merge_request.target_branch });
+            }
+            // A repository with no merge request that is still alive has not landed yet, and the set says so.
+            if !live {
+                facts.push(spec::change_set::SetMember { repo_id, merge_request_id: None, merge_request_status: None, gate: None });
+            }
+        }
+        let (readiness, outstanding) = spec::change_set::readiness(&facts, spec::change_set::ClosedMergeRequest::Ignored);
+        let outstanding = outstanding.into_iter().map(|entry| ChangeSetOutstandingOutput { repo_id: entry.repo_id, state: entry.state, reasons: entry.reasons }).collect();
+        Ok(Json(GetChangeSetOutput { slug: params.slug, readiness, members, outstanding, omitted_repositories }))
+    }
+
     pub(crate) async fn ensure_system_for_repository_impl(&self, params: EnsureSystemForRepositoryParams, parts: http::request::Parts) -> Result<Json<EnsureSystemForRepositoryOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);

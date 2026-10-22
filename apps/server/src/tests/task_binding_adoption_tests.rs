@@ -419,7 +419,7 @@ fn graph_uri(change: &MergedChange, slug: &str) -> String {
 }
 
 /// A person's token as the MCP surface wants it (`Bearer`); the REST routes take the same token as `Basic`.
-async fn bearer_of(pool: &sqlx::PgPool, subject: &str) -> String {
+pub(super) async fn bearer_of(pool: &sqlx::PgPool, subject: &str) -> String {
     format!("Bearer {}", auth::pat::create(pool, subject, "a person over MCP", None).await.unwrap().token)
 }
 

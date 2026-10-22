@@ -202,6 +202,41 @@ pub struct GetWorkGraphParams {
     pub slug: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetChangeSetParams {
+    pub system_id: Uuid,
+    pub slug: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ChangeSetMemberOutput {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    pub merge_request_id: Uuid,
+    /// `open`, `merged` or `closed`.
+    pub merge_request_status: String,
+    pub target_branch: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ChangeSetOutstandingOutput {
+    pub repo_id: Uuid,
+    /// `OPEN` (mergeable, not yet merged), `BLOCKED`, `CLOSED` or `NO_MERGE_REQUEST`.
+    pub state: String,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct GetChangeSetOutput {
+    pub slug: String,
+    /// `MERGED`, `PARTIALLY_MERGED`, `READY` or `BLOCKED`, computed from the merge requests and never stored.
+    pub readiness: String,
+    pub members: Vec<ChangeSetMemberOutput>,
+    pub outstanding: Vec<ChangeSetOutstandingOutput>,
+    /// Repositories of the change you may not read: left out of `members` and `outstanding`, counted here.
+    pub omitted_repositories: usize,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ChangeRepositoryTasksOutput {
     pub repo_id: Uuid,

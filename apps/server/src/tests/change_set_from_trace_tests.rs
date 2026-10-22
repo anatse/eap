@@ -201,3 +201,118 @@ async fn a_set_whose_gate_allows_its_merge_request_is_ready_and_one_the_gate_ref
     let reasons = blocked["outstanding"][0]["reasons"].to_string();
     assert!(reasons.contains("linked task not yet closed"), "the gate's own reason is kept: {blocked}");
 }
+
+// ---- the MCP tool: the same set, read by an agent ---------------------------------------------------------------------------
+
+async fn read_set_by_mcp(change: &MergedChange, subject: &str) -> serde_json::Value {
+    let app = build_app(change.state.clone());
+    let session = mcp_initialize(&app).await;
+    let bearer = super::task_binding_adoption_tests::bearer_of(&change.pool, subject).await;
+    mcp_call_tool(&app, &session, Some(&bearer), "get_change_set", serde_json::json!({ "system_id": change.system_id.as_uuid(), "slug": change.slug })).await
+}
+
+async fn read_set_by_rest(change: &MergedChange, subject: &str) -> serde_json::Value {
+    let reader = authenticated_as(&change.pool, subject).await;
+    let app = build_app(change.state.clone());
+    let (status, body) = get_json_as(&app, Some(&reader), &format!("/systems/{}/spec/changes/{}/set", change.system_id.as_uuid(), change.slug)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// REQ-MRO-001, REQ-MRO-002: the tool and the route are one reading. A set whose gate allows its merge request, and then one the gate refuses, read the same on both
+/// surfaces: the members, the readiness, and the gate's own reasons.
+#[tokio::test]
+async fn the_mcp_tool_reads_the_set_the_rest_route_reads_ready_and_blocked() {
+    let change = single_repository_change().await;
+    push_branch_with_a_commit(&change, "agent/managed/ready").await;
+    let (merge_request_id, _) = open_traced_merge_request(&change, change.backend, "1.1", "agent/managed/ready").await;
+
+    let rest = read_set_by_rest(&change, "human-reviewer").await;
+    let mcp = read_set_by_mcp(&change, "human-reviewer").await;
+    assert_eq!(rest["readiness"], "READY", "{rest}");
+    assert_eq!(output(&mcp), rest, "the same set on both surfaces: {mcp}");
+
+    let (task_id, _, _) = change.task("1.1").await;
+    sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1").bind(task_id).bind(merge_request_id).execute(&change.pool).await.unwrap();
+    let rest = read_set_by_rest(&change, "human-reviewer").await;
+    let mcp = read_set_by_mcp(&change, "human-reviewer").await;
+    assert_eq!(rest["readiness"], "BLOCKED", "{rest}");
+    assert_eq!(output(&mcp), rest, "the gate's reasons are the same on both surfaces: {mcp}");
+
+    // MRO-D4 on both surfaces: the merge request is closed without merging, it is listed and the repository is named as having none.
+    set_status(&change, merge_request_id, "closed").await;
+    let rest = read_set_by_rest(&change, "human-reviewer").await;
+    let mcp = read_set_by_mcp(&change, "human-reviewer").await;
+    assert_eq!(rest["outstanding"][0]["state"], "NO_MERGE_REQUEST", "{rest}");
+    assert_eq!(output(&mcp), rest, "a closed merge request reads the same on both surfaces: {mcp}");
+}
+
+/// A caller who cannot read one repository gets the set without it, with the omission counted, on both surfaces.
+#[tokio::test]
+async fn a_caller_who_cannot_read_a_repository_gets_the_set_without_it_and_the_omission_counted() {
+    let change = adopted_change().await;
+    for (repo_id, number, branch) in [(change.backend, "1.1", "agent/managed/a"), (change.frontend, "2.1", "agent/managed/b"), (change.third, "3.1", "agent/managed/c")] {
+        open_traced_merge_request(&change, repo_id, number, branch).await;
+    }
+    bind_and_invalidate(&change.state, change.system_id, "limited", metadata::Role::Reader, metadata::Effect::Allow).await;
+    bind_repo_and_invalidate(&change.state, change.system_id, change.frontend, "limited", metadata::Role::Reader, metadata::Effect::Deny).await;
+
+    let rest = read_set_by_rest(&change, "limited").await;
+    let mcp = read_set_by_mcp(&change, "limited").await;
+
+    assert_eq!(rest["omitted_repositories"], 1, "{rest}");
+    let repos: Vec<&str> = rest["members"].as_array().unwrap().iter().filter_map(|member| member["repo_id"].as_str()).collect();
+    assert_eq!(repos.len(), 2, "the repository the caller cannot read is not listed: {rest}");
+    assert!(!repos.contains(&change.frontend.as_uuid().to_string().as_str()), "{rest}");
+    // The branches of these merge requests do not exist, so the gate cannot be evaluated and each surface words that error its own way: the reasons are left
+    // out of this comparison (the test above compares them where the gate does answer).
+    let states = |set: &serde_json::Value| -> Vec<(String, String)> { set["outstanding"].as_array().unwrap().iter().map(|entry| (entry["repo_id"].to_string(), entry["state"].to_string())).collect() };
+    let mcp = output(&mcp);
+    assert_eq!((&mcp["members"], &mcp["readiness"], &mcp["omitted_repositories"], states(&mcp)), (&rest["members"], &rest["readiness"], &rest["omitted_repositories"], states(&rest)), "the same on the MCP surface: {mcp}");
+}
+
+#[tokio::test]
+async fn the_mcp_tool_names_a_change_the_system_does_not_have() {
+    let change = adopted_change().await;
+    let app = build_app(change.state.clone());
+    let session = mcp_initialize(&app).await;
+    let bearer = super::task_binding_adoption_tests::bearer_of(&change.pool, "human-reviewer").await;
+    let called = mcp_call_tool(&app, &session, Some(&bearer), "get_change_set", serde_json::json!({ "system_id": change.system_id.as_uuid(), "slug": "no-such-change" })).await;
+    assert!(called["error"]["message"].as_str().is_some_and(|message| message.contains("no-such-change")), "{called}");
+}
+
+/// REQ-MRO-001, "through its tasks or through the trace": a merge request that only a task of the change is linked to, with no `agent_provenance` row, is in the set.
+#[tokio::test]
+async fn a_merge_request_that_only_a_task_is_linked_to_is_in_the_set() {
+    let change = single_repository_change().await;
+    let merge_request_id = Uuid::new_v4();
+    change.state.merge_requests.create(merge_request_id, change.backend, "main", change.backend, "agent/managed/linked", "Linked", "", "trace-agent", false, None).await.unwrap();
+    let (task_id, _, _) = change.task("1.1").await;
+    sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1").bind(task_id).bind(merge_request_id).execute(&change.pool).await.unwrap();
+
+    let set = read_set_by_rest(&change, "human-reviewer").await;
+
+    let ids: Vec<&str> = set["members"].as_array().unwrap().iter().filter_map(|member| member["merge_request_id"].as_str()).collect();
+    assert_eq!(ids, vec![merge_request_id.to_string().as_str()], "{set}");
+}
+
+/// The members follow the order `scope.yaml` declared (`repository_change.position`), not the order of the ids of the repositories.
+#[tokio::test]
+async fn the_members_follow_the_order_scope_declared_and_not_the_order_of_the_ids() {
+    let change = adopted_change().await;
+    let mut opened = Vec::new();
+    for (repo_id, number, branch) in [(change.backend, "1.1", "agent/managed/a"), (change.frontend, "2.1", "agent/managed/b"), (change.third, "3.1", "agent/managed/c")] {
+        let (merge_request_id, _) = open_traced_merge_request(&change, repo_id, number, branch).await;
+        opened.push((repo_id, merge_request_id));
+    }
+    // Declared the other way round: the third repository first, the backend last.
+    for (position, repo_id) in [(0, change.third), (1, change.frontend), (2, change.backend)] {
+        sqlx::query("UPDATE repository_change SET position = $3 WHERE spec_change_id = $1 AND repo_id = $2").bind(change.spec_change_id).bind(repo_id.as_uuid()).bind(position).execute(&change.pool).await.unwrap();
+    }
+
+    let set = read_set_by_rest(&change, "human-reviewer").await;
+
+    let order: Vec<String> = set["members"].as_array().unwrap().iter().filter_map(|member| member["repo_id"].as_str().map(str::to_owned)).collect();
+    let expected: Vec<String> = [change.third, change.frontend, change.backend].iter().map(|repo| repo.as_uuid().to_string()).collect();
+    assert_eq!(order, expected, "{set}");
+}
