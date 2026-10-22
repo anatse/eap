@@ -76,7 +76,7 @@ detached, каждый Cargo-прогон — в отдельной группе
 в изолированной рабочей копии; каталог `--output` должен ещё не существовать:
 
 ```sh
-python3 openspec/changes/model-gateway/evidence/quota-mutations.py \
+python3 openspec/changes/archive/2026-10-22-model-gateway/evidence/quota-mutations.py \
   --target-dir "$PWD/target" --output /tmp/mgw-quota-red-green-new
 ```
 
