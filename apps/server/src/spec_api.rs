@@ -1792,12 +1792,17 @@ pub async fn create_spec_change_snapshot(
 
 /// `POST /systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt`
 /// materializes the source checklist into the selected repository's queue.
-/// The metadata repository owns idempotence; the spec store owns the D15
-/// lifecycle transition.
+/// The approval fence, the pinned-commit content check and the queue
+/// materialization run in the shared adoption service (`agentgw::adoption`), the
+/// same path the MCP tool `adopt_spec_change` calls, so the two surfaces cannot
+/// disagree (managed-agent-operability 4.1, D3). An optional JSON body may pin
+/// the commit the caller previewed; any other value is refused instead of
+/// adopted, so a stale preview can never silently apply.
 pub async fn adopt_spec_change(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((system_id, slug, repo_id)): Path<(Uuid, String, Uuid)>,
+    body: Option<Json<agentgw::adoption::AdoptionApplyPin>>,
 ) -> Response {
     let system_id = OrgId::new(system_id);
     let claims = match authorize_system_write(&state, &headers, system_id).await {
@@ -1808,96 +1813,54 @@ pub async fn adopt_spec_change(
     if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
         return authn::forbidden(error);
     }
-    let repository_change = match state.spec.list_repository_changes(system_id.as_uuid(), &slug).await {
-        Ok(rows) => match rows.into_iter().find(|row| row.repo_id == repo_id) {
-            Some(row) => row,
-            None => return (StatusCode::NOT_FOUND, format!("repository {repo_id} is not in change {slug:?} scope")).into_response(),
-        },
-        Err(error) => return error_response(error),
-    };
-
-    // A proposal generated from a conversation carries a durable approval
-    // fence in its provenance event.  Before materialising queue rows, prove
-    // that the exact approved proposal commit is still the tip of its source
-    // branch.  A later byte edit therefore blocks adoption until a fresh
-    // proposal/approval is produced; merging an edited MR cannot silently
-    // inherit the old approval.  Changes created outside the conversation
-    // path have no such event and retain the legacy adoption behaviour.
-    let proposal_source = match state.spec.get_change(system_id.as_uuid(), &slug).await {
-        Ok(Some(change)) => change.source_repo_id,
-        Ok(None) => return (StatusCode::NOT_FOUND, format!("spec change {slug:?} is not available")).into_response(),
-        Err(error) => return error_response(error),
-    };
-    let proposal_branch = format!("agent/proposal/{{session_id}}/{slug}");
-    let proposal: Option<(Uuid, String, String, String, String, String, Uuid)> = match sqlx::query_as(
-        "SELECT ce.session_id, ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', ce.payload->>'spec_sha', mr.status, mr.id \
-         FROM conversation_event ce \
-         JOIN conversation_session cs ON cs.id = ce.session_id \
-         JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid \
-         WHERE cs.repo_id = $1 AND ce.kind = 'provenance' \
-           AND ce.payload->>'action' = 'proposal_created' \
-           AND ce.payload->>'branch' = replace($2, '{session_id}', ce.session_id::text) \
-         ORDER BY ce.created_at DESC LIMIT 1",
-    )
-    .bind(proposal_source.as_uuid())
-    .bind(&proposal_branch)
-    .fetch_optional(&state.db_pool)
-    .await
-    {
-        Ok(row) => row,
-        Err(error) => return error_response(Error::Other(format!("failed to inspect proposal approval fence: {error}"))),
-    };
-    if let Some((session_id, branch, approved_commit, intent_sha, spec_sha, mr_status, proposal_merge_request_id)) = proposal {
-        if mr_status != "merged" {
-            return (StatusCode::CONFLICT, "proposal queue is blocked: the approved proposal merge request is not merged").into_response();
-        }
-        let session = match state.conversations.get_session(session_id).await {
-            Ok(session) => session,
-            Err(error) => return error_response(error),
-        };
-        let has_approval = match state.conversations.has_version_approval(session_id, &intent_sha, &spec_sha).await {
-            Ok(value) => value,
-            Err(error) => return error_response(error),
-        };
-        if session.intent_sha.as_deref() != Some(intent_sha.as_str()) || session.spec_sha.as_deref() != Some(spec_sha.as_str()) || !has_approval {
-            return (StatusCode::CONFLICT, "proposal queue is blocked: the exact intent/spec pair has no current human approval").into_response();
-        }
-        let branch_tip = match crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), proposal_source, &branch).await {
-            Ok(tip) => tip,
-            Err(error) => return error_response(error),
-        };
-        if branch_tip.as_str() != approved_commit {
-            return (StatusCode::CONFLICT, format!("proposal queue is blocked: branch {branch:?} changed after approval; approve the new proposal version")).into_response();
-        }
-        if let Err(error) = state.spec.ensure_execution_plan(repository_change.spec_change_id, proposal_merge_request_id, &intent_sha, &spec_sha, &approved_commit).await {
-            return error_response(error);
-        }
+    let source = adoption_source(&state);
+    match agentgw::adoption::apply_adoption(&source, &claims.subject, system_id.as_uuid(), &slug, repo_id, body.map(|Json(pin)| pin)).await {
+        Ok(applied) => Json(SpecChangeAdoptionResponse {
+            repo_id: applied.repository_change.repo_id.as_uuid(),
+            repository_change_id: applied.repository_change.id,
+            repository_change_status: applied.repository_change.status,
+            tasks: applied.tasks.into_iter().map(crate::agent_tasks::AgentTaskResponse::from).collect(),
+        })
+        .into_response(),
+        Err(error) => error_response(error),
     }
+}
 
-    let task_ids = match state.spec.tasks_bound_to_repository_change(state.metadata.as_ref(), system_id.as_uuid(), &slug, repository_change.id).await {
-        Ok(task_ids) => task_ids,
-        Err(error) => return error_response(error),
+/// `GET /systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adoption-preview`
+/// answers what adopting would do before it does it: the pinned identity, the
+/// DAG diff (added, existing, orphaned, dependency edges) and the blockers.
+/// Read-only, and the same reading the MCP tool `preview_spec_change_adoption`
+/// runs — one answer, not two copies (managed-agent-operability 4.1, D3).
+pub async fn preview_spec_change_adoption(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((system_id, slug, repo_id)): Path<(Uuid, String, Uuid)>,
+) -> Response {
+    let system_id = OrgId::new(system_id);
+    let claims = match authorize_system_read(&state, &headers, system_id).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
     };
-    let tasks = match state
-        .agent_tasks
-        .adopt(repository_change.spec_change_id, repository_change.id, repo_id, &slug, &claims.subject, &task_ids)
-        .await
-    {
-        Ok(tasks) if !tasks.is_empty() => tasks,
-        Ok(_) => return (StatusCode::BAD_REQUEST, "the change has no tasks to adopt").into_response(),
-        Err(error) => return error_response(error),
-    };
-    let active = match state.spec.mark_repository_change_in_progress(system_id.as_uuid(), &slug, repo_id).await {
-        Ok(row) => row,
-        Err(error) => return error_response(error),
-    };
-    Json(SpecChangeAdoptionResponse {
-        repo_id: repo_id.as_uuid(),
-        repository_change_id: active.id,
-        repository_change_status: active.status,
-        tasks: tasks.into_iter().map(crate::agent_tasks::AgentTaskResponse::from).collect(),
-    })
-    .into_response()
+    let repo_id = RepoId::new(repo_id);
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
+        return authn::forbidden(error);
+    }
+    let source = adoption_source(&state);
+    match agentgw::adoption::preview_adoption(&source, system_id.as_uuid(), &slug, repo_id).await {
+        Ok(preview) => Json(preview).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+/// The borrowed handles both adoption surfaces pass into the shared service.
+fn adoption_source(state: &AppState) -> agentgw::adoption::AdoptionSourceCtx<'_> {
+    agentgw::adoption::AdoptionSourceCtx {
+        spec: &state.spec,
+        metadata: state.metadata.as_ref(),
+        agent_tasks: state.agent_tasks.as_ref(),
+        git_backend: state.git_backend.as_ref(),
+        db_pool: &state.db_pool,
+    }
 }
 
 // -----------------------------------------------------------------------

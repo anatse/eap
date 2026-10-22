@@ -829,6 +829,9 @@ use super::*;
         // REQ-ACI-009: the requirement the second task cites names the file it edits.
         write("openspec/changes/ctx-change/specs/cap-a/spec.md", "## ADDED Requirements\nAPPROVED-DELTA-TEXT\n\n### Requirement: Scope\n<!-- id: REQ-CTX-001 -->\nThe platform MUST find it.\nИсточник: message:1, file:crates/scope/src/lib.rs, file:missing/nowhere.rs\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n");
         write("crates/scope/src/lib.rs", "// SCOPE-AT-APPROVAL\n");
+        // The adopt tool's own contract: the checklist is already pushed here, and its
+        // line bytes parse to exactly the store rows below (the unified content check).
+        write("openspec/changes/ctx-change/tasks.md", "- [ ] 1.1 First step (proof: the first proof; trap: the first trap)\n- [ ] 2.1 Second step (REQ-CTX-001; edit `scope_symbol` and `text_only_symbol`; proof: SECOND-PROOF; trap: SECOND-TRAP)\n");
         run_git(&["add", "."], dir).await;
         run_git(&["commit", "-m", "the approved change"], dir).await;
         run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;

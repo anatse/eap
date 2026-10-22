@@ -1,0 +1,602 @@
+//! One adoption surface for REST and MCP, over the approved immutable source
+//! (REQ-MAR-003, `managed-agent-operability` 4.1, design D3).
+//!
+//! The MCP tool `adopt_spec_change` and the REST route
+//! `POST /systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt` both go through
+//! [`preview_adoption`] and [`apply_adoption`]: one reading of the approval fence, one
+//! content check of `tasks.md` at the pinned commit, one DAG diff — never two copies that
+//! drift. The merge-time reconciler (`apps/server/src/proposal_adoption.rs`) keeps its own
+//! body: it is an existing, independently proven surface, and this module matches its
+//! semantics for the deleted-branch case instead of replacing it.
+//!
+//! What the fence checks, in order, every time:
+//! 1. the latest `proposal_created` provenance event names a merged Merge Request whose
+//!    merge commit contains the approved commit (`merge_base(approved, merge) == approved`),
+//!    so the merged MR identity — not the branch name — is what proves the adoption;
+//! 2. the reviewer's approval still covers the exact intent/spec sha pair the session pins;
+//! 3. when the source branch is gone, every approved proposal file (`artifact_paths`) is the
+//!    same bytes at the approved commit and at the merge commit, so a deleted branch cannot
+//!    smuggle different content through the merge;
+//! 4. the checklist rows the store carries equal a fresh parse of `tasks.md` at the pinned
+//!    commit — the store is never trusted where Git can be re-read.
+//!
+//! The source branch is a navigation name ([`AdoptionIdentity::navigation`]), never the
+//! authority: a branch that moved after merge does not block adopting the approved
+//! contents. Apply refuses a caller-supplied pin ([`AdoptionApplyPin`]) that is no longer
+//! the current approved commit, so a stale preview can never silently apply.
+
+use common::{Error, Oid, RepoId};
+use git::GitBackend;
+use metadata::{AgentTaskRepository, ConversationRepository};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use std::collections::HashSet;
+use uuid::Uuid;
+
+/// What adoption is read and applied against. Borrowed, so the server and the gateway pass
+/// their own handles without cloning them (the `ChangeTraceSource` pattern).
+pub struct AdoptionSourceCtx<'a> {
+    pub spec: &'a spec::SpecStore,
+    pub metadata: &'a dyn metadata::MetadataRepository,
+    pub agent_tasks: &'a dyn AgentTaskRepository,
+    pub git_backend: &'a dyn GitBackend,
+    pub db_pool: &'a PgPool,
+}
+
+/// The caller pins what it saw. `None` means "adopt the current source"; a value that is no
+/// longer the current approved commit is refused, so a stale preview can never apply.
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+pub struct AdoptionApplyPin {
+    pub pinned_commit: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct AdoptionIdentity {
+    /// Repository the change was created from (where its proposal lives).
+    pub source_repo_id: Uuid,
+    /// The proposal branch, when the change came from a conversation proposal; informative
+    /// only — the authority is `approved_commit`.
+    pub branch: Option<String>,
+    pub approved_commit: Option<String>,
+    /// How the pin was reached: `branch_at_tip` (the branch still names the approved commit),
+    /// `branch_deleted_verified_by_merge` (branch gone; verified through the merge commit),
+    /// `branch_moved` (branch advanced; the approved commit itself is what was checked),
+    /// `branch_unmerged` (the proposal Merge Request is not merged), or `created_from_sha`
+    /// (no proposal provenance; the source import sha is the pin).
+    pub navigation: String,
+    pub intent_sha: Option<String>,
+    pub spec_sha: Option<String>,
+    pub proposal_merge_request_id: Option<Uuid>,
+    /// `merged`, `not_merged`, or `none` (no proposal provenance).
+    pub proposal_state: String,
+    /// The durable execution plan, when one is already bound to the approved version.
+    pub execution_plan_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AdoptionBlocker {
+    /// Stable code a caller keys on: `proposal_not_merged`, `merge_commit_missing`,
+    /// `approved_commit_not_in_merge`, `proposal_content_changed_after_merge`,
+    /// `approval_missing`, `source_content_unavailable`, `source_out_of_sync`,
+    /// `task_binding_refused`, `no_tasks_bound`.
+    pub code: String,
+    pub detail: String,
+}
+
+/// One line of the checklist the apply would materialize this run.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct PlannedTask {
+    pub spec_change_task_id: Option<Uuid>,
+    pub number: Option<String>,
+    /// The checklist text, verbatim after the checkbox and the ordinal.
+    pub text: String,
+    pub done: bool,
+    /// Checklist ordinals this line declares itself dependent on.
+    pub depends_on: Vec<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ExistingTask {
+    pub task_id: Uuid,
+    pub spec_change_task_id: Option<Uuid>,
+    pub number: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AdoptionEdge {
+    /// Checklist ordinal of the dependent line (`"2.1"`).
+    pub from: String,
+    /// Checklist ordinal of the blocking line.
+    pub to: String,
+    /// True when the blocker line is not a bound line of this repository (it belongs to
+    /// another repository of the change).
+    pub cross_repository: bool,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AdoptionPlan {
+    /// Checklist lines the apply would create queue rows for.
+    pub added: Vec<PlannedTask>,
+    /// Lines already materialized in this repository, with their live queue status.
+    pub existing: Vec<ExistingTask>,
+    /// Adopted queue rows whose checklist line no longer exists in the store: worked work a
+    /// re-import replaced. Never deleted silently; shown so a reconcile is a decision.
+    pub orphaned: Vec<ExistingTask>,
+    /// The dependency edges among the repository's adopted tasks, as adoption maintains them.
+    pub edges: Vec<AdoptionEdge>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AdoptionPreview {
+    pub slug: String,
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+    /// The D15 lifecycle state of this repository's change (`in_progress`, …).
+    pub repository_change_status: String,
+    pub identity: Option<AdoptionIdentity>,
+    pub blockers: Vec<AdoptionBlocker>,
+    pub plan: AdoptionPlan,
+}
+
+/// What an apply verified and materialized. REST and MCP take the repository's
+/// own row and `tasks` and map each to its own response shape, so neither
+/// hard-codes the other's serialization.
+#[derive(Debug)]
+pub struct AdoptionApplied {
+    /// The whole repository-change row the apply transitioned (D15 lifecycle).
+    pub repository_change: spec::StoredRepositoryChange,
+    pub tasks: Vec<metadata::AgentTask>,
+    /// The identity the apply verified, so the caller can carry it into the next preview.
+    pub identity: Option<AdoptionIdentity>,
+}
+
+/// The durable facts one fence resolution produces.
+struct Fence {
+    identity: Option<AdoptionIdentity>,
+    /// What the checklist is checked against: the provenance-approved commit, or the source
+    /// import sha for changes that never had a proposal.
+    pinned_commit: Option<String>,
+    approved_commit: Option<String>,
+    approved_intent_sha: Option<String>,
+    approved_spec_sha: Option<String>,
+}
+
+/// The change and the repository whose queue adoption is about, resolved once per call.
+async fn scoped(
+    source: &AdoptionSourceCtx<'_>,
+    system_id: Uuid,
+    slug: &str,
+    repo_id: RepoId,
+) -> Result<(spec::StoredChange, spec::StoredRepositoryChange), Error> {
+    let change = source
+        .spec
+        .get_change(system_id, slug)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("spec change {slug:?} is not available")))?;
+    let repository_change = source
+        .spec
+        .list_repository_changes(system_id, slug)
+        .await?
+        .into_iter()
+        .find(|row| row.repo_id == repo_id)
+        .ok_or_else(|| Error::NotFound(format!("repository {repo_id} is not in change {slug:?} scope")))?;
+    Ok((change, repository_change))
+}
+
+/// Read-only: what adopting this repository would do, before anything is applied.
+pub async fn preview_adoption(source: &AdoptionSourceCtx<'_>, system_id: Uuid, slug: &str, repo_id: RepoId) -> Result<AdoptionPreview, Error> {
+    let (change, repository_change) = scoped(source, system_id, slug, repo_id).await?;
+    let (fence, mut blockers) = resolve_fence(source, &change, repository_change.spec_change_id).await;
+    blockers.extend(content_blockers(source, repository_change.spec_change_id, &change.source_repo_id, &change.slug, &fence).await);
+
+    match source.spec.tasks_bound_to_repository_change(source.metadata, system_id, slug, repository_change.id).await {
+        Ok(bound_ids) if bound_ids.is_empty() => blockers.push(AdoptionBlocker {
+            code: "no_tasks_bound".to_owned(),
+            detail: "no task line of the change binds to this repository".to_owned(),
+        }),
+        Ok(bound_ids) => {
+            // The queue rows this repository already carries decide added vs existing; rows
+            // bound to checklist lines that vanished from the store are laid out separately
+            // so a reconcile is a decision, never a silent drop.
+            let adopted = adopted_into(source, repo_id, repository_change.id).await;
+            let adopted_line_ids: HashSet<Uuid> = adopted.iter().filter_map(|row| row.spec_change_task_id).collect();
+            let bound_set: HashSet<Uuid> = bound_ids.iter().copied().collect();
+
+            let mut added = Vec::new();
+            let mut edges = Vec::new();
+            for line_id in &bound_ids {
+                let Some(task) = change.task(*line_id) else { continue };
+                if !adopted_line_ids.contains(line_id) {
+                    added.push(PlannedTask {
+                        spec_change_task_id: task.id,
+                        number: task.number.clone(),
+                        text: task.text.clone(),
+                        done: task.done,
+                        depends_on: task.fields.depends_on.clone(),
+                    });
+                }
+                for dependency in &task.fields.depends_on {
+                    let Some(target) = change.tasks.iter().find(|t| t.number.as_deref() == Some(dependency.as_str())) else { continue };
+                    edges.push(AdoptionEdge {
+                        from: task.number.clone().unwrap_or_else(unknown_line),
+                        to: target.number.clone().unwrap_or_else(unknown_line),
+                        cross_repository: !bound_set.contains(&target.id.unwrap_or_default()),
+                    });
+                }
+            }
+
+            let existing: Vec<ExistingTask> = adopted
+                .iter()
+                .filter(|row| row.spec_change_task_id.is_some_and(|id| bound_set.contains(&id)))
+                .map(|row| ExistingTask {
+                    task_id: row.id,
+                    spec_change_task_id: row.spec_change_task_id,
+                    number: row.spec_change_task_id.and_then(|id| change.task(id)).and_then(|task| task.number.clone()),
+                    status: row.status.as_str().to_owned(),
+                })
+                .collect();
+            let orphaned: Vec<ExistingTask> = adopted
+                .iter()
+                .filter(|row| row.spec_change_task_id.is_some_and(|id| !change.tasks.iter().any(|task| task.id == Some(id))))
+                .map(|row| ExistingTask {
+                    task_id: row.id,
+                    spec_change_task_id: row.spec_change_task_id,
+                    number: None,
+                    status: row.status.as_str().to_owned(),
+                })
+                .collect();
+
+            return Ok(AdoptionPreview {
+                slug: slug.to_owned(),
+                repo_id: repo_id.as_uuid(),
+                repository_change_id: repository_change.id,
+                repository_change_status: repository_change.status.as_str().to_owned(),
+                identity: fence.identity,
+                blockers,
+                plan: AdoptionPlan { added, existing, orphaned, edges },
+            });
+        }
+        Err(e) => blockers.push(AdoptionBlocker {
+            code: "task_binding_refused".to_owned(),
+            detail: format!("the change's checklist cannot be placed: {e}"),
+        }),
+    }
+
+    // The resting shape: no bindings (or a binding refusal) leaves the plan structurally empty.
+    Ok(AdoptionPreview {
+        slug: slug.to_owned(),
+        repo_id: repo_id.as_uuid(),
+        repository_change_id: repository_change.id,
+        repository_change_status: repository_change.status.as_str().to_owned(),
+        identity: fence.identity,
+        blockers,
+        plan: AdoptionPlan { added: vec![], existing: vec![], orphaned: vec![], edges: vec![] },
+    })
+}
+
+/// Applies the adoption: the fence and the content check run again, the caller's pin is
+/// verified against what they name, the durable execution plan is established, and then the
+/// checklist materializes into the repository's queue (idempotent — `adopt` does not
+/// duplicate rows and does not reopen work already in flight).
+pub async fn apply_adoption(
+    source: &AdoptionSourceCtx<'_>,
+    subject: &str,
+    system_id: Uuid,
+    slug: &str,
+    repo_id: RepoId,
+    pin: Option<AdoptionApplyPin>,
+) -> Result<AdoptionApplied, Error> {
+    let (change, repository_change) = scoped(source, system_id, slug, repo_id).await?;
+    let (fence, mut blockers) = resolve_fence(source, &change, repository_change.spec_change_id).await;
+    blockers.extend(content_blockers(source, repository_change.spec_change_id, &change.source_repo_id, &change.slug, &fence).await);
+    if !blockers.is_empty() {
+        let detail = blockers
+            .iter()
+            .map(|blocker| format!("[{}] {}", blocker.code, blocker.detail))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(Error::Conflict(format!("adoption is blocked: {detail}")));
+    }
+
+    // CAS on the source: the caller pinned an identity, so anything else is refused, with the
+    // two identities named — the same shape the proposal queue uses for approval fences.
+    if let Some(pinned_commit) = pin.and_then(|pin_value| pin_value.pinned_commit) {
+        let current = fence.approved_commit.clone().or_else(|| fence.pinned_commit.clone());
+        match current {
+            Some(current_commit) if current_commit != pinned_commit => {
+                return Err(Error::Conflict(format!(
+                    "adoption refused: pinned_commit {pinned_commit} is not the current approved commit {current_commit}; run the preview again"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                return Err(Error::Conflict("adoption refused: the source has no pinned commit to verify against".to_owned()));
+            }
+        }
+    }
+
+    let identity = fence.identity.as_ref().ok_or_else(|| Error::Other("the adoption fence resolved no identity".to_owned()))?;
+    if let (Some(mr_id), Some(intent_sha), Some(spec_sha), Some(approved_commit)) =
+        (identity.proposal_merge_request_id, fence.approved_intent_sha.clone(), fence.approved_spec_sha.clone(), fence.approved_commit.clone())
+    {
+        // One plan per approved version; a different version re-opens approval instead of
+        // silently re-pinning the running plan (the uniqueness the store enforces).
+        source.spec.ensure_execution_plan(repository_change.spec_change_id, mr_id, &intent_sha, &spec_sha, &approved_commit).await?;
+    }
+
+    let bound_ids = source.spec.tasks_bound_to_repository_change(source.metadata, system_id, slug, repository_change.id).await?;
+    if bound_ids.is_empty() {
+        return Err(Error::InvalidInput("the change has no tasks to adopt".to_owned()));
+    }
+    let tasks = source.agent_tasks.adopt(repository_change.spec_change_id, repository_change.id, repo_id, slug, subject, &bound_ids).await?;
+    if tasks.is_empty() {
+        return Err(Error::InvalidInput("the change has no tasks to adopt".to_owned()));
+    }
+    let active = source.spec.mark_repository_change_in_progress(system_id, slug, repo_id).await?;
+    Ok(AdoptionApplied {
+        repository_change: active,
+        tasks,
+        identity: fence.identity,
+    })
+}
+
+fn unknown_line() -> String {
+    "item".to_owned()
+}
+
+/// The queue rows this repository already carries for one repository change.
+async fn adopted_into(source: &AdoptionSourceCtx<'_>, repo_id: RepoId, repository_change_id: Uuid) -> Vec<metadata::AgentTask> {
+    source
+        .agent_tasks
+        .list_for_repo(repo_id, None)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.repository_change_id == Some(repository_change_id))
+        .collect()
+}
+
+/// Reads the fence for a merged conversation proposal — or the absence of one. Never
+/// mutates: the same resolution answers previews and CAS-checks applies.
+async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChange, spec_change_id: Uuid) -> (Fence, Vec<AdoptionBlocker>) {
+    let mut blockers: Vec<AdoptionBlocker> = Vec::new();
+    let mut fence = Fence {
+        identity: None,
+        pinned_commit: Some(change.created_from_sha.clone()),
+        approved_commit: None,
+        approved_intent_sha: None,
+        approved_spec_sha: None,
+    };
+
+    let proposal_branch = format!("agent/proposal/{{session_id}}/{}", change.slug);
+    let session_row: Option<(Uuid, String, String, String, String, String, Uuid)> = sqlx::query_as(
+        "SELECT ce.session_id, ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', ce.payload->>'spec_sha', mr.status, mr.id \
+         FROM conversation_event ce \
+         JOIN conversation_session cs ON cs.id = ce.session_id \
+         JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid \
+         WHERE cs.repo_id = $1 AND ce.kind = 'provenance' \
+           AND ce.payload->>'action' = 'proposal_created' \
+           AND ce.payload->>'branch' = replace($2, '{session_id}', ce.session_id::text) \
+         ORDER BY ce.created_at DESC LIMIT 1",
+    )
+    .bind(change.source_repo_id.as_uuid())
+    .bind(&proposal_branch)
+    .fetch_optional(source.db_pool)
+    .await
+    .ok()
+    .flatten();
+
+    let Some((session_id, branch, approved_commit, intent_sha, spec_sha, mr_status, mr_id)) = session_row else {
+        // No proposal provenance: the source import sha is the pin, and the identity says so
+        // instead of pretending an approval fence exists (the legacy path both surfaces keep).
+        fence.identity = Some(AdoptionIdentity {
+            source_repo_id: change.source_repo_id.as_uuid(),
+            branch: None,
+            approved_commit: None,
+            navigation: "created_from_sha".to_owned(),
+            intent_sha: None,
+            spec_sha: None,
+            proposal_merge_request_id: None,
+            proposal_state: "none".to_owned(),
+            execution_plan_id: None,
+        });
+        return (fence, blockers);
+    };
+
+    let navigation = if mr_status != "merged" {
+        blockers.push(AdoptionBlocker {
+            code: "proposal_not_merged".to_owned(),
+            detail: format!("the approved proposal merge request is {mr_status}, not merged"),
+        });
+        "branch_unmerged".to_owned()
+    } else {
+        // The approved commit must actually be part of the merge that adopted it, whichever
+        // way the branch now points.
+        let merge_commit: Option<String> = sqlx::query_scalar("SELECT merge_commit_oid FROM merge_request WHERE id = $1")
+            .bind(mr_id)
+            .fetch_optional(source.db_pool)
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+        match (merge_commit, Oid::new(approved_commit.clone())) {
+            (Some(merge_hex), Ok(approved_oid)) => match Oid::new(merge_hex.clone()) {
+                Ok(merge_oid) => match source.git_backend.merge_base(change.source_repo_id, approved_oid.clone(), merge_oid, None).await {
+                    Ok(base) if base == approved_oid => {}
+                    Ok(_) => blockers.push(AdoptionBlocker {
+                        code: "approved_commit_not_in_merge".to_owned(),
+                        detail: format!("approved commit {approved_commit} is not contained in merge request {mr_id}'s merge commit"),
+                    }),
+                    Err(e) => blockers.push(AdoptionBlocker {
+                        code: "approved_commit_not_in_merge".to_owned(),
+                        detail: format!("approved commit {approved_commit} cannot be proven contained in merge request {mr_id}'s merge commit: {e}"),
+                    }),
+                },
+                Err(e) => blockers.push(AdoptionBlocker {
+                    code: "merge_commit_missing".to_owned(),
+                    detail: format!("stored merge commit of merge request {mr_id} is invalid: {e}"),
+                }),
+            },
+            (Some(_), Err(e)) => blockers.push(AdoptionBlocker {
+                code: "merge_commit_missing".to_owned(),
+                detail: format!("stored approved commit is invalid: {e}"),
+            }),
+            (None, _) => blockers.push(AdoptionBlocker {
+                code: "merge_commit_missing".to_owned(),
+                detail: format!("merge request {mr_id} has no merge commit recorded"),
+            }),
+        }
+
+        // The branch is navigation. Its only remaining use: when it is gone, every approved
+        // file is re-read at the merge commit and compared byte for byte with what was
+        // approved — the same test the merge-time reconciler runs.
+        let refs = source.git_backend.list_refs(change.source_repo_id).await.unwrap_or_default();
+        let branch_tip = refs.iter().find(|r| r.name == format!("refs/heads/{branch}")).map(|r| r.target.clone());
+        match branch_tip {
+            Some(tip) if tip.as_str() == approved_commit => "branch_at_tip".to_owned(),
+            Some(_) => "branch_moved".to_owned(),
+            None => {
+                if merge_artifacts_divergent(source, &change.source_repo_id, mr_id, &approved_commit).await {
+                    blockers.push(AdoptionBlocker {
+                        code: "proposal_content_changed_after_merge".to_owned(),
+                        detail: format!("an approved proposal file's bytes in merge request {mr_id}'s merge commit differ from what was approved"),
+                    });
+                }
+                "branch_deleted_verified_by_merge".to_owned()
+            }
+        }
+    };
+
+    let conversations = metadata::PostgresConversationRepository::new(source.db_pool.clone());
+    let approval_holds = match conversations.get_session(session_id).await {
+        Ok(session) => {
+            session.intent_sha.as_deref() == Some(intent_sha.as_str())
+                && session.spec_sha.as_deref() == Some(spec_sha.as_str())
+                && conversations.has_version_approval(session_id, &intent_sha, &spec_sha).await.unwrap_or(false)
+        }
+        Err(_) => false,
+    };
+    if !approval_holds {
+        blockers.push(AdoptionBlocker {
+            code: "approval_missing".to_owned(),
+            detail: "the exact intent/spec pair has no current human approval".to_owned(),
+        });
+    }
+
+    fence.pinned_commit = Some(approved_commit.clone());
+    fence.approved_commit = Some(approved_commit.clone());
+    fence.approved_intent_sha = Some(intent_sha.clone());
+    fence.approved_spec_sha = Some(spec_sha.clone());
+    fence.identity = Some(AdoptionIdentity {
+        source_repo_id: change.source_repo_id.as_uuid(),
+        branch: Some(branch),
+        approved_commit: Some(approved_commit),
+        navigation,
+        intent_sha: Some(intent_sha),
+        spec_sha: Some(spec_sha),
+        proposal_merge_request_id: Some(mr_id),
+        proposal_state: mr_status,
+        execution_plan_id: source.spec.get_execution_plan(spec_change_id).await.ok().flatten().map(|plan| plan.id),
+    });
+    (fence, blockers)
+}
+
+/// With the branch gone, the merge is the only copy of the proposal left in Git; the fence
+/// keeps its force by requiring the approved files' bytes to survive into it unchanged.
+async fn merge_artifacts_divergent(source: &AdoptionSourceCtx<'_>, source_repo_id: &RepoId, mr_id: Uuid, approved_commit: &str) -> bool {
+    let row: Option<(Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT mr.merge_commit_oid, ce.payload->'artifact_paths' FROM conversation_event ce \
+         JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid \
+         WHERE ce.payload->>'merge_request_id' = $1 AND ce.kind = 'provenance' AND ce.payload->>'action' = 'proposal_created' \
+         ORDER BY ce.created_at DESC LIMIT 1",
+    )
+    .bind(mr_id.to_string())
+    .fetch_optional(source.db_pool)
+    .await
+    .ok()
+    .flatten();
+    let Some((Some(merge_hex), artifact_paths)) = row else {
+        return true; // cannot verify: refuse rather than weaken the fence
+    };
+    let (Ok(approved_oid), Ok(merge_oid)) = (Oid::new(approved_commit.to_owned()), Oid::new(merge_hex)) else {
+        return true;
+    };
+    for path in artifact_paths.as_ref().and_then(serde_json::Value::as_array).unwrap_or(&Vec::new()).iter().filter_map(serde_json::Value::as_str) {
+        let approved_blob = source.git_backend.read_blob_at_path(*source_repo_id, approved_oid.clone(), path).await;
+        let merged_blob = source.git_backend.read_blob_at_path(*source_repo_id, merge_oid.clone(), path).await;
+        if !matches!((approved_blob, merged_blob), (Ok(Some(a)), Ok(Some(b))) if a == b) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The checklist rows the store carries, in checklist order: the content check compares a
+/// fresh parse of the approved file against exactly these.
+async fn checklist_rows(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid) -> Vec<(Option<String>, String, bool)> {
+    sqlx::query_as("SELECT number, text, done FROM spec_change_task WHERE spec_change_id = $1 ORDER BY position")
+        .bind(spec_change_id)
+        .fetch_all(source.db_pool)
+        .await
+        .unwrap_or_default()
+}
+
+async fn content_blockers(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid, source_repo_id: &RepoId, slug: &str, fence: &Fence) -> Vec<AdoptionBlocker> {
+    let Some(pinned) = fence.pinned_commit.clone() else {
+        return vec![AdoptionBlocker {
+            code: "source_content_unavailable".to_owned(),
+            detail: "the change carries no pinned commit to verify against".to_owned(),
+        }];
+    };
+    pin_content_blockers(source, spec_change_id, source_repo_id, slug, &pinned).await
+}
+
+async fn pin_content_blockers(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid, source_repo_id: &RepoId, slug: &str, pinned: &str) -> Vec<AdoptionBlocker> {
+    let path = format!("openspec/changes/{slug}/tasks.md");
+    let Ok(pin_oid) = Oid::new(pinned.to_owned()) else {
+        return vec![AdoptionBlocker {
+            code: "source_content_unavailable".to_owned(),
+            detail: format!("the pinned commit {pinned} is not a valid commit name"),
+        }];
+    };
+    let blob = match source.git_backend.read_blob_at_path(*source_repo_id, pin_oid.clone(), &path).await {
+        Ok(Some(blob)) => blob,
+        Ok(None) => {
+            return vec![AdoptionBlocker {
+                code: "source_content_unavailable".to_owned(),
+                detail: format!("{path} does not exist at the pinned commit {pinned}"),
+            }];
+        }
+        Err(e) => {
+            return vec![AdoptionBlocker {
+                code: "source_content_unavailable".to_owned(),
+                detail: format!("{path} at the pinned commit {pinned} cannot be read: {e}"),
+            }];
+        }
+    };
+    let parsed = match spec::parse_tasks(&String::from_utf8_lossy(&blob)) {
+        Ok(tasks) => tasks,
+        Err(e) => {
+            return vec![AdoptionBlocker {
+                code: "source_content_unavailable".to_owned(),
+                detail: format!("{path} at the pinned commit {pinned} does not parse as a checklist: {e}"),
+            }];
+        }
+    };
+    // Every row of the store must be exactly what the approved file parses to; where they
+    // disagree, adopting would materialize content no approval ever covered.
+    let rows = checklist_rows(source, spec_change_id).await;
+    let mismatch = parsed.len() != rows.len()
+        || parsed
+            .iter()
+            .zip(rows.iter())
+            .any(|(parsed, (row_number, row_text, row_done))| parsed.number.as_deref() != row_number.as_deref() || parsed.text != row_text[..] || parsed.done != *row_done);
+    if mismatch {
+        return vec![AdoptionBlocker {
+            code: "source_out_of_sync".to_owned(),
+            detail: format!("{path} at the pinned commit {pinned} is not what the change stored"),
+        }];
+    }
+    vec![]
+}

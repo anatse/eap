@@ -74,6 +74,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/systems/{id}/spec/trace", get(crate::spec_trace::get_spec_trace))
         .route("/systems/{id}/spec/changes/{slug}/snapshot", post(spec_api::create_spec_change_snapshot))
         .route("/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt", post(spec_api::adopt_spec_change))
+        .route(
+            "/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adoption-preview",
+            get(spec_api::preview_spec_change_adoption),
+        )
         // Backlog item 6 (tasks/impove_05_09.md): task 1.7's own
         // `merge_change_set` was fully implemented and documented in
         // openapi.yaml (`mergeChangeSet`) but never actually registered
