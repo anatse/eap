@@ -5,8 +5,11 @@
 //! function says what the set is. Nothing here is stored, and no stored status is consulted: a merge request merged outside the platform's own
 //! set operation shows up on the next read.
 
+use common::{Error, Result};
 use serde::Serialize;
 use uuid::Uuid;
+
+use crate::store::SpecStore;
 
 /// What the Merge Gate said about an open merge request, or why it could not be asked.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -86,6 +89,61 @@ pub fn readiness(members: &[SetMember], closed: ClosedMergeRequest) -> (String, 
         "BLOCKED"
     };
     (readiness.to_owned(), outstanding)
+}
+
+/// A merge request the tasks of a change left a trace of.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TracedMergeRequest {
+    pub id: Uuid,
+    /// `merge_request.status`: `open`, `merged` or `closed`.
+    pub status: String,
+    pub target_branch: String,
+}
+
+/// The merge requests of one repository of a change, oldest first.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepositoryMergeRequests {
+    pub repository_change_id: Uuid,
+    pub repo_id: Uuid,
+    pub merge_requests: Vec<TracedMergeRequest>,
+}
+
+impl SpecStore {
+    /// The set of a change read from the trace (REQ-MRO-001), repository by repository in the order `scope.yaml` declared (`repo_id` breaks a tie). A
+    /// merge request is in the set when an agent opened it under a repository change of this change (`agent_provenance`, action `open_merge_request`)
+    /// or a task of that repository change is linked to it. `None`: the System has no such change. Both the REST route and the MCP tool read it here, so
+    /// that the two cannot disagree about what the set is.
+    pub async fn traced_merge_requests(&self, system_id: Uuid, slug: &str) -> Result<Option<Vec<RepositoryMergeRequests>>> {
+        let read = |what: &'static str| move |e: sqlx::Error| Error::Other(format!("failed to read {what}: {e}"));
+        let spec_change_id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
+            .bind(system_id)
+            .bind(slug)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(read("the change"))?;
+        let Some(spec_change_id) = spec_change_id else { return Ok(None) };
+        let repository_changes: Vec<(Uuid, Uuid)> = sqlx::query_as("SELECT id, repo_id FROM repository_change WHERE spec_change_id = $1 ORDER BY position, repo_id")
+            .bind(spec_change_id)
+            .fetch_all(self.pool())
+            .await
+            .map_err(read("the repositories of the change"))?;
+        let mut repositories = Vec::with_capacity(repository_changes.len());
+        for (repository_change_id, repo_id) in repository_changes {
+            let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+                "SELECT mr.id, mr.status, mr.target_branch FROM merge_request mr WHERE mr.id IN ( \
+                     SELECT ap.merge_request_id FROM agent_provenance ap WHERE ap.repository_change_id = $1 AND ap.action = 'open_merge_request' AND ap.merge_request_id IS NOT NULL \
+                     UNION SELECT t.merge_request_id FROM agent_task t WHERE t.repository_change_id = $1 AND t.merge_request_id IS NOT NULL) \
+                 ORDER BY mr.created_at, mr.id",
+            )
+            .bind(repository_change_id)
+            .fetch_all(self.pool())
+            .await
+            .map_err(read("the merge requests of the change"))?;
+            let merge_requests = rows.into_iter().map(|(id, status, target_branch)| TracedMergeRequest { id, status, target_branch }).collect();
+            repositories.push(RepositoryMergeRequests { repository_change_id, repo_id, merge_requests });
+        }
+        Ok(Some(repositories))
+    }
 }
 
 #[cfg(test)]

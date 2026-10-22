@@ -4443,6 +4443,122 @@
     }
   },
   {
+    "description": "Read the merge requests of a System change as one set, in one answer: every merge request the change's tasks left a trace of, repository by repository in the order scope.yaml declared, with its status and target branch, the set's readiness (MERGED, PARTIALLY_MERGED, READY or BLOCKED, computed from the merge requests and never stored) and every repository that has not landed yet with the Merge Gate's reasons. A merge request closed without merging is listed and blocks nothing; a repository with no live merge request is named NO_MERGE_REQUEST. Repositories you may not read are left out and counted. Read-only: a set is merged by a person, not through this tool.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "slug": {
+          "type": "string"
+        },
+        "system_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system_id",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "name": "get_change_set",
+    "outputSchema": {
+      "$defs": {
+        "ChangeSetMemberOutput": {
+          "properties": {
+            "merge_request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "merge_request_status": {
+              "description": "`open`, `merged` or `closed`.",
+              "type": "string"
+            },
+            "repo_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "repository_change_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "target_branch": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo_id",
+            "repository_change_id",
+            "merge_request_id",
+            "merge_request_status",
+            "target_branch"
+          ],
+          "type": "object"
+        },
+        "ChangeSetOutstandingOutput": {
+          "properties": {
+            "reasons": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "repo_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "state": {
+              "description": "`OPEN` (mergeable, not yet merged), `BLOCKED`, `CLOSED` or `NO_MERGE_REQUEST`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo_id",
+            "state",
+            "reasons"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "members": {
+          "items": {
+            "$ref": "#/$defs/ChangeSetMemberOutput"
+          },
+          "type": "array"
+        },
+        "omitted_repositories": {
+          "description": "Repositories of the change you may not read: left out of `members` and `outstanding`, counted here.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outstanding": {
+          "items": {
+            "$ref": "#/$defs/ChangeSetOutstandingOutput"
+          },
+          "type": "array"
+        },
+        "readiness": {
+          "description": "`MERGED`, `PARTIALLY_MERGED`, `READY` or `BLOCKED`, computed from the merge requests and never stored.",
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "slug",
+        "readiness",
+        "members",
+        "outstanding",
+        "omitted_repositories"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Trace a System change from requirement deltas through repository changes and adopted agent tasks to commits and Merge Requests",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
