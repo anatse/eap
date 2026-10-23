@@ -581,23 +581,27 @@ impl AgentGateway {
             for merge_request in repository.merge_requests {
                 live |= merge_request.status != "closed";
                 // An open merge request is judged by the gate, the one `get_merge_request` reports; a merged or closed one needs no verdict.
+                let mut is_draft = false;
                 let gate = if matches!(merge_request.status.as_str(), "merged" | "closed") {
                     None
                 } else {
                     Some(match self.merge_requests.get(merge_request.id).await {
-                        Ok(mr) => match self.evaluate_merge_gate(&mr).await {
-                            Ok(decision) => spec::change_set::GateVerdict { allowed: decision.allowed, reasons: decision.reasons },
-                            Err(e) => spec::change_set::GateVerdict { allowed: false, reasons: vec![format!("the merge gate could not be evaluated: {e}")] },
-                        },
+                        Ok(mr) => {
+                            is_draft = mr.is_draft;
+                            match self.evaluate_merge_gate(&mr).await {
+                                Ok(decision) => spec::change_set::GateVerdict { allowed: decision.allowed, reasons: decision.reasons },
+                                Err(e) => spec::change_set::GateVerdict { allowed: false, reasons: vec![format!("the merge gate could not be evaluated: {e}")] },
+                            }
+                        }
                         Err(e) => spec::change_set::GateVerdict { allowed: false, reasons: vec![format!("this repository's merge request could not be read: {e}")] },
                     })
                 };
-                facts.push(spec::change_set::SetMember { repo_id, merge_request_id: Some(merge_request.id), merge_request_status: Some(merge_request.status.clone()), gate });
+                facts.push(spec::change_set::SetMember { repo_id, merge_request_id: Some(merge_request.id), merge_request_status: Some(merge_request.status.clone()), is_draft, gate });
                 members.push(ChangeSetMemberOutput { repo_id, repository_change_id, merge_request_id: merge_request.id, merge_request_status: merge_request.status, target_branch: merge_request.target_branch });
             }
             // A repository with no merge request that is still alive has not landed yet, and the set says so.
             if !live {
-                facts.push(spec::change_set::SetMember { repo_id, merge_request_id: None, merge_request_status: None, gate: None });
+                facts.push(spec::change_set::SetMember { repo_id, merge_request_id: None, merge_request_status: None, is_draft: false, gate: None });
             }
         }
         let (readiness, outstanding) = spec::change_set::readiness(&facts, spec::change_set::ClosedMergeRequest::Ignored);
