@@ -316,3 +316,19 @@ async fn the_members_follow_the_order_scope_declared_and_not_the_order_of_the_id
     let expected: Vec<String> = [change.third, change.frontend, change.backend].iter().map(|repo| repo.as_uuid().to_string()).collect();
     assert_eq!(order, expected, "{set}");
 }
+
+/// `multi-repo-orchestration` 2.1 (REQ-MRO-003): the edges the merge order follows are the dependencies the adoption wrote between the tasks of
+/// different repositories, read as the repository of the dependent task and the repository of the task it waits for.
+#[tokio::test]
+async fn the_edges_between_repositories_are_the_dependencies_between_their_tasks() {
+    let change = adopted_change().await;
+
+    let edges = change.state.spec.merge_edges(change.spec_change_id).await.unwrap();
+
+    assert_eq!(edges, vec![spec::merge_order::MergeEdge { dependent: change.frontend.as_uuid(), prerequisite: change.backend.as_uuid() }], "the frontend page waits for the backend model, and the unrelated third repository has no edge");
+    let order = spec::merge_order::merge_order(&[change.backend.as_uuid(), change.frontend.as_uuid(), change.third.as_uuid()], &edges).unwrap();
+    assert_eq!(order, vec![change.backend.as_uuid(), change.frontend.as_uuid(), change.third.as_uuid()]);
+    // Declared the other way round, the edge still puts the backend ahead of the frontend.
+    let order = spec::merge_order::merge_order(&[change.frontend.as_uuid(), change.third.as_uuid(), change.backend.as_uuid()], &edges).unwrap();
+    assert_eq!(order, vec![change.third.as_uuid(), change.backend.as_uuid(), change.frontend.as_uuid()]);
+}
