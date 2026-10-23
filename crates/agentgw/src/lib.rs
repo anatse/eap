@@ -176,6 +176,7 @@ pub mod context_select;
 pub mod validation_services;
 mod jenkins_runner;
 pub mod tool_skills;
+pub mod knowledge_store;
 mod types;
 pub use types::*;
 mod gateway;
