@@ -39,6 +39,7 @@
 
 mod adoption_binding;
 pub mod change_set;
+pub mod merge_order;
 mod dependency_cycles;
 mod work_graph;
 mod archive;
