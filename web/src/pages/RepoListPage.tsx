@@ -16,6 +16,19 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 type SortKey = "path" | "org" | "updated_at";
 type SortDir = "asc" | "desc";
 
+// Compact relative time for the "recently updated" panel ("2 hours ago");
+// anything older than a week falls back to a plain date -- the same real
+// `updated_at` value the table shows, just in its scan-friendly form.
+function timeAgo(date: Date, locale: string): string {
+  const diff = date.getTime() - Date.now();
+  const abs = Math.abs(diff);
+  const rtf = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
+  if (abs < 3_600_000) return rtf.format(Math.round(diff / 60_000), "minute");
+  if (abs < 86_400_000) return rtf.format(Math.round(diff / 3_600_000), "hour");
+  if (abs < 7 * 86_400_000) return rtf.format(Math.round(diff / 86_400_000), "day");
+  return date.toLocaleDateString(locale);
+}
+
 // Keep this list aligned with the server's small file-extension classifier.
 // The API remains the source of truth; these labels only make the filter
 // discoverable instead of requiring a user to guess a supported value.
@@ -25,7 +38,7 @@ const LANGUAGES = [
 ] as const;
 
 export function RepoListPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const [repos, setRepos] = useState<RepoSummary[] | null>(null);
   // Real org paths, not just ids -- found live: with only `org_id` to go
@@ -103,6 +116,26 @@ export function RepoListPage() {
 
   const pagedRepos = useMemo(() => visibleRepos.slice(0, visibleCount), [visibleRepos, visibleCount]);
 
+  // The metric strip and the "recently updated" panel read the same
+  // already-fetched list -- no extra round trips, and every number stays
+  // derived from what the table itself shows (never a second, diverging
+  // source). "Updated in the last 7 days" is the real per-repo
+  // last-push time (`updated_at`, the same signal the table's own
+  // "Last updated" column sorts by); nothing invented to fill the card.
+  const metrics = useMemo(() => {
+    const list = repos ?? [];
+    const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    return {
+      total: list.length,
+      orgs: new Set(list.map((r) => r.org_id).filter(Boolean)).size,
+      updatedThisWeek: list.filter((r) => new Date(r.updated_at).getTime() >= weekAgo).length,
+    };
+  }, [repos]);
+
+  const recentlyUpdated = useMemo(() => {
+    return [...(repos ?? [])].sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()).slice(0, 5);
+  }, [repos]);
+
   function toggleSort(key: SortKey) {
     if (sortKey === key) {
       setSortDir((d) => (d === "asc" ? "desc" : "asc"));
@@ -162,8 +195,28 @@ export function RepoListPage() {
     void load(next);
   }
 
+  function RecentRow({ repo }: { repo: RepoSummary }) {
+    const org = orgPath(repo);
+    return (
+      <Link
+        to={`/repos/${repo.id}/tree`}
+        state={{ repoPath: repo.path, orgId: repo.org_id }}
+        className="flex min-w-0 items-center gap-3 rounded-md px-2 py-2 hover:bg-accent/60"
+      >
+        <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-secondary">
+          <FolderGit2 className="size-3.5 text-muted-foreground" />
+        </span>
+        <span className="min-w-0 flex-1 truncate font-mono text-sm">{repo.path}</span>
+        {org && <Badge variant="outline" className="shrink-0">{org}</Badge>}
+        <span className="shrink-0 text-xs text-muted-foreground" title={new Date(repo.updated_at).toISOString()}>
+          {timeAgo(new Date(repo.updated_at), i18n.language)}
+        </span>
+      </Link>
+    );
+  }
+
   return (
-    <div className="mx-auto max-w-4xl px-4 py-8">
+    <div className="mx-auto max-w-6xl px-4 py-8">
       <div className="mb-4 flex items-center justify-between gap-2">
         <h1 className="font-heading text-lg font-medium">{t("repo_list_page.title")}</h1>
         <div className="flex items-center gap-2">
@@ -200,6 +253,32 @@ export function RepoListPage() {
 
       {repos && (
         <>
+          {/* The design's metric strip: three cards over the same real
+           * fetch the table renders from. */}
+          <div className="mb-6 grid gap-3 sm:grid-cols-3">
+            {([
+              [t("repo_list_page.metric_repositories"), metrics.total],
+              [t("repo_list_page.metric_organizations"), metrics.orgs],
+              [t("repo_list_page.metric_updated_this_week"), metrics.updatedThisWeek],
+            ] as const).map(([label, value]) => (
+              <Card key={label} className="gap-1 px-4 py-3">
+                <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</p>
+                <p className="font-heading text-2xl font-semibold">{value}</p>
+              </Card>
+            ))}
+          </div>
+
+          {recentlyUpdated.length > 0 && (
+            <Card className="mb-6 gap-2 p-4">
+              <h2 className="font-heading text-sm font-medium">{t("repo_list_page.recent_title")}</h2>
+              <div className="flex flex-col divide-y divide-border/60">
+                {recentlyUpdated.map((repo) => (
+                  <RecentRow key={repo.id} repo={repo} />
+                ))}
+              </div>
+            </Card>
+          )}
+
           <div className="mb-3 flex flex-col gap-2 sm:flex-row">
             {repos.length > 8 && (
               <div className="relative min-w-0 flex-1">

@@ -89,37 +89,40 @@ body {
 }
 
 .dark {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
+  /* The "AEP" dark palette from the approved canvas design (deep navy
+   * surfaces, steel-blue borders, one amber accent). Hex, not oklch, so
+   * the values stay diffable against the mockup itself. */
+  --background: #0d1626;
+  --foreground: #f4f8fc;
+  --card: #152135;
+  --card-foreground: #f4f8fc;
+  --popover: #121d2e;
+  --popover-foreground: #f4f8fc;
+  --primary: #e2b261;
+  --primary-foreground: #1e2630;
+  --secondary: #1a2a3e;
+  --secondary-foreground: #dae6f1;
+  --muted: #1a2a3e;
+  --muted-foreground: #8fa5bc;
+  --accent: #263b50;
+  --accent-foreground: #f4f8fc;
   --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
-  --chart-1: oklch(0.87 0 0);
-  --chart-2: oklch(0.556 0 0);
-  --chart-3: oklch(0.439 0 0);
-  --chart-4: oklch(0.371 0 0);
-  --chart-5: oklch(0.269 0 0);
-  --sidebar: oklch(0.205 0 0);
-  --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.269 0 0);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.556 0 0);
+  --border: #25364a;
+  --input: #25364a;
+  --ring: #88c8da;
+  --chart-1: #8bcadb;
+  --chart-2: #75a8dc;
+  --chart-3: #58b98e;
+  --chart-4: #e2b261;
+  --chart-5: #e4a53a;
+  --sidebar: #0a1120;
+  --sidebar-foreground: #f4f8fc;
+  --sidebar-primary: #e2b261;
+  --sidebar-primary-foreground: #1e2630;
+  --sidebar-accent: #263b50;
+  --sidebar-accent-foreground: #f4f8fc;
+  --sidebar-border: #25364a;
+  --sidebar-ring: #88c8da;
 }
 
 @layer base {
