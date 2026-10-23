@@ -361,11 +361,15 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             </Button>
           </div>
         </div>
-        {/* The design's tab bar replaces the flat row of a dozen bordered
-            buttons: the primary browsing flow as underline tabs, the
-            admin-ish tool pages as ghost links on a quieter second row.
-            Every link keeps its role and accessible name, so the e2e
-            selectors that navigate by name are unaffected. */}
+        {/* One tab row with a legible split, mirroring the design and
+            the pattern GitHub established: the LEFT group works on the
+            repository's *content* (browsing, history, branches,
+            releases, MRs, tasks, conversations, the engineering docs,
+            the agent ledger); the RIGHT group (pinned to the right
+            edge) is the repository's *rights and configuration*
+            (approvals, access, branch protection, webhooks, mirrors,
+            settings). Every link keeps its role and accessible name,
+            so the e2e selectors that navigate by name are unaffected. */}
         <nav className="mt-4 flex items-center gap-5 overflow-x-auto border-b border-border">
           {([
             ["tree", "code", Code],
@@ -375,6 +379,11 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             ["merge-requests", "merge_requests", GitPullRequest],
             ["tasks", "tasks", ListTodo],
             ["conversations", "conversations", MessageSquare],
+            ["architecture", "architecture", Network],
+            ["spec", "specifications", ScrollText],
+            ["product-processes", "product_processes", Workflow],
+            ["agent-activity", "agent_activity", Bot],
+            ["mirrors", "mirrors", RefreshCw],
           ] as const).map(([sectionPath, labelKey, Icon]) => {
             const active = sectionPath === "tree" ? section === "tree" || section === "blob" : section === sectionPath;
             return (
@@ -390,32 +399,27 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
               </Link>
             );
           })}
+          <div className="ml-auto flex shrink-0 items-center gap-5">
+            {([
+              ["approvals", "approvals", ShieldAlert],
+              ["access", "access", ShieldCheck],
+              ["branch-protection", "branch_protection", Lock],
+              ["webhooks", "webhooks", Webhook],
+              ["settings", "settings", Settings],
+            ] as const).map(([sectionPath, labelKey, Icon]) => (
+              <Link
+                key={sectionPath}
+                to={`/repos/${repoId}/${sectionPath}`}
+                state={{ repoPath: repoName }}
+                data-active={section === sectionPath}
+                className={`-mb-px flex shrink-0 items-center gap-1.5 border-b-2 pb-2 pt-1 text-sm ${section === sectionPath ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}
+              >
+                <Icon className="size-3.5" />
+                {t(`repo_nav.${labelKey}`)}
+              </Link>
+            ))}
+          </div>
         </nav>
-        <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1">
-          {([
-            ["architecture", "architecture", Network],
-            ["spec", "specifications", ScrollText],
-            ["product-processes", "product_processes", Workflow],
-            ["mirrors", "mirrors", RefreshCw],
-            ["webhooks", "webhooks", Webhook],
-            ["agent-activity", "agent_activity", Bot],
-            ["approvals", "approvals", ShieldAlert],
-            ["access", "access", ShieldCheck],
-            ["branch-protection", "branch_protection", Lock],
-            ["settings", "settings", Settings],
-          ] as const).map(([sectionPath, labelKey, Icon]) => (
-            <Link
-              key={sectionPath}
-              to={`/repos/${repoId}/${sectionPath}`}
-              state={{ repoPath: repoName }}
-              data-active={section === sectionPath}
-              className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground data-[active=true]:text-foreground"
-            >
-              <Icon className="size-3" />
-              {t(`repo_nav.${labelKey}`)}
-            </Link>
-          ))}
-        </div>
       </div>
 
       <ForkRepoDialog
