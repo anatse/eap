@@ -25,6 +25,7 @@ mod events_attribution_tests;
 mod external_mcp_tests;
 mod explore_search_tests;
 mod knowledge_store_tests;
+mod compile_context_tests;
 mod images_journal_tests;
 mod mcp_tools_tests;
 mod model_admission_tests;

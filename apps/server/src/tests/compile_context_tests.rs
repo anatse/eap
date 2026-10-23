@@ -1,0 +1,137 @@
+use super::*;
+use sha2::{Digest as _, Sha256};
+
+    /// context-fabric 1.1 (REQ-CFB-001, REQ-CFB-002, REQ-CFB-003): for the task of an adopted change the platform itself
+    /// compiles a pack, and every item of it says why it is there, where it comes from, what its content hashes to and
+    /// what it costs in tokens. The caller sends the task and a budget and nothing else: no pack is built by the test
+    /// (`create_context_pack` is never called), so the manifest checked is the platform's own answer and not the
+    /// test's input. The files are real commits in a real repository; the digests are computed here from the bytes
+    /// that were committed.
+    ///
+    /// Red on a master without compilation: there is no `compile_context_pack` tool and no `compiled-context` route.
+    /// Run it with `cargo test -p server --bin server compile_context -- --ignored`; context-fabric 3.1 removes the
+    /// `ignore` and makes it green.
+    #[tokio::test]
+    #[ignore = "context-fabric 3.1: the compile endpoint does not exist yet"]
+    async fn the_platform_compiles_a_pack_for_an_adopted_task_with_reason_source_digest_and_tokens_for_every_item() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Compile Org", common::OrgSlug::new(format!("compile_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("compile-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let bare = state.storage.repo_dir(repo_id);
+
+        // The change as it was approved, in a real repository.
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().to_str().unwrap();
+        for args in [&["init", "--initial-branch=main"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "T"]] {
+            run_git(args, dir).await;
+        }
+        let write = |path: &str, text: &str| {
+            let full = work.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        let scope_file = "// COMPILE-SCOPE-FILE\npub fn compiled() {}\n";
+        write("openspec/changes/cmp-change/proposal.md", "# Proposal\nCOMPILE-PROPOSAL-TEXT\n");
+        write("openspec/changes/cmp-change/design.md", "# Design\nCOMPILE-DESIGN-TEXT\n");
+        write("openspec/changes/cmp-change/specs/cap-a/spec.md", "## ADDED Requirements\n\n### Requirement: Compile\n<!-- id: REQ-CMP-001 -->\nThe platform MUST compile it.\nИсточник: file:crates/scope/src/lib.rs\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n");
+        write("crates/scope/src/lib.rs", scope_file);
+        write("openspec/changes/cmp-change/tasks.md", "- [ ] 1.1 Compile step (REQ-CMP-001; proof: COMPILE-PROOF; trap: COMPILE-TRAP)\n");
+        run_git(&["add", "."], dir).await;
+        run_git(&["commit", "-m", "the approved change"], dir).await;
+        run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
+        let approved_sha = String::from_utf8(tokio::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(dir).output().await.unwrap().stdout).unwrap().trim().to_owned();
+
+        let system_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')").bind(system_id).bind(format!("cmp-system-{system_id}")).bind(format!("cmp_sys_{}", &system_id.simple().to_string()[..16])).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)").bind(repo_id.as_uuid()).bind(system_id).bind(&approved_sha).execute(&pool).await.unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'cmp-change', $4)").bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind(&approved_sha).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change_delta (id, spec_change_id, capability_key, requirement_key, operation, name, text, position) VALUES ($1, $2, 'cap-a', 'REQ-CMP-001', 'ADDED', 'A', 'x', 0)").bind(Uuid::new_v4()).bind(spec_change_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Work', '1.1', 'Compile step (REQ-CMP-001; proof: COMPILE-PROOF; trap: COMPILE-TRAP)', false, 0)").bind(Uuid::new_v4()).bind(spec_change_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(Uuid::new_v4()).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let proposal_mr = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) VALUES ($1, $2, 'main', $2, 'agent/proposal/x/cmp-change', 'proposal', 'someone')").bind(proposal_mr).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_execution_plan (spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha) VALUES ($1, $2, 'i', 's', $3)").bind(spec_change_id).bind(proposal_mr).bind(&approved_sha).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at) VALUES ($1, $2, $3, now())").bind(spec_change_id).bind(repo_id.as_uuid()).bind(&approved_sha).execute(&pool).await.unwrap();
+
+        let subject = format!("cmp-agent-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&state, org_id, &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, common::OrgId::new(system_id), &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let agent = format!("Bearer {}", auth::pat::create_agent(&pool, &subject, "compile agent", None).await.unwrap().token);
+        let human = authenticated_as(&pool, &subject).await;
+        let outsider_subject = format!("cmp-outsider-{}", Uuid::new_v4().simple());
+        let outsider = authenticated_as(&pool, &outsider_subject).await;
+        let outsider_agent = format!("Bearer {}", auth::pat::create_agent(&pool, &outsider_subject, "outsider agent", None).await.unwrap().token);
+        let app = build_app(state);
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let adopted = call(agent.clone(), "adopt_spec_change", serde_json::json!({"system_id": system_id, "slug": "cmp-change", "repo_id": repo_id.as_uuid()})).await;
+        assert!(adopted["result"]["structuredContent"]["repository_change_id"].is_string(), "adoption failed: {adopted}");
+        let task_id: Uuid = sqlx::query_scalar("SELECT t.id FROM agent_task t JOIN spec_change_task s ON s.id = t.spec_change_task_id WHERE t.repo_id = $1 AND s.number = '1.1' AND s.spec_change_id = $2").bind(repo_id.as_uuid()).bind(spec_change_id).fetch_one(&pool).await.unwrap();
+        let hex = |text: &str| Sha256::digest(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+
+        // The same compilation over the two doors: the MCP tool and the REST route.
+        let over_mcp = call(agent.clone(), "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000})).await;
+        let manifest = over_mcp["result"]["structuredContent"]["manifest"].clone();
+        assert!(manifest.is_object(), "the platform returned no compiled manifest: {over_mcp}");
+        let uri = format!("/repos/{}/agent-tasks/{task_id}/compiled-context?budget_tokens=20000", repo_id.as_uuid());
+        let (status, over_rest) = get_json_as(&app, Some(&human), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{over_rest}");
+        let item_keys = |manifest: &serde_json::Value| manifest["items"].as_array().unwrap_or_else(|| panic!("no items in {manifest}")).iter().map(|item| item["key"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(item_keys(&over_rest["manifest"]), item_keys(&manifest), "REST and MCP compile the same pack");
+
+        assert_eq!(manifest["schema_version"], 3);
+        assert_eq!(manifest["budget"]["estimate"]["is_estimate"], true, "the token count is named an estimate: {manifest}");
+        assert!(manifest["budget"]["estimate"]["method"].is_string());
+        assert!(manifest["index"]["embedding_model"].is_string(), "the embedding model is recorded: {manifest}");
+        let items = manifest["items"].as_array().unwrap();
+        let by_locator = |locator: &str| items.iter().find(|item| item["source"]["locator"] == locator).unwrap_or_else(|| panic!("no item for {locator} in {manifest}"));
+        // The links of the task, found by the platform: the task itself, the file its requirement names, the change text.
+        let scope = by_locator("crates/scope/src/lib.rs");
+        let proposal = by_locator("openspec/changes/cmp-change/proposal.md");
+        by_locator("openspec/changes/cmp-change/design.md");
+        by_locator(&format!("task:{task_id}"));
+        assert_eq!(scope["digest"], hex(scope_file), "the digest is of the bytes that were committed");
+        assert_eq!(scope["tokens"], (scope_file.chars().count() as u64).div_ceil(4), "the estimate is the stated rule over the content");
+        assert_eq!(scope["source"]["version"], approved_sha, "the source names the commit it was read at");
+        assert_eq!(proposal["digest"], hex("# Proposal\nCOMPILE-PROPOSAL-TEXT\n"));
+        for item in items {
+            assert_eq!(item["lane"], "deterministic", "no search was asked for, so no hit is in the pack: {item}");
+            assert!(item["reason"].as_str().is_some_and(|reason| !reason.is_empty()), "an item without a reason: {item}");
+            assert!(item["source"]["repository_id"].is_string() && item["source"]["locator"].is_string(), "an item without a source: {item}");
+            assert!(item["digest"].as_str().is_some_and(|digest| digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit())), "an item without a digest: {item}");
+            assert!(item["tokens"].as_u64().is_some_and(|tokens| tokens > 0), "an item without a token estimate: {item}");
+            assert!(item.get("content").is_none(), "the manifest holds a digest, not the content: {item}");
+        }
+        let total: u64 = items.iter().map(|item| item["tokens"].as_u64().unwrap()).sum();
+        assert!(total <= 20_000 && manifest["budget"]["used"] == total, "the estimate of the pack is inside the budget: {manifest}");
+
+        // A budget that cannot hold everything keeps the sum inside it and names what did not fit.
+        let tight = call(agent.clone(), "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 8})).await;
+        let tight = tight["result"]["structuredContent"]["manifest"].clone();
+        let kept: u64 = tight["items"].as_array().unwrap().iter().map(|item| item["tokens"].as_u64().unwrap()).sum();
+        assert!(kept <= 8, "{tight}");
+        let left_out = tight["left_out"].as_array().unwrap();
+        assert!(!left_out.is_empty(), "the pack does not hide what it left out: {tight}");
+        for gone in left_out {
+            assert!(gone["reason"].is_string() && gone["tokens"].as_u64().is_some() && gone["cause"] == "budget", "{gone}");
+        }
+
+        // Without access to the repository there is no pack, over either door.
+        let denied = call(outsider_agent, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000})).await;
+        assert!(denied["result"]["structuredContent"]["manifest"].is_null(), "{denied}");
+        let (status, refused) = get_json_as(&app, Some(&outsider), &uri).await;
+        assert!(status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND, "{status}: {refused}");
+    }
