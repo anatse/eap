@@ -191,7 +191,7 @@ export function RepoListPage() {
         state={{ repoPath: repo.path, orgId: repo.org_id }}
         className="flex min-w-0 items-center gap-3 rounded-md px-2 py-2 hover:bg-accent/60"
       >
-        <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-secondary">
+        <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-secondary">
           <FolderGit2 className="size-3.5 text-muted-foreground" />
         </span>
         <span className="min-w-0 flex-1 truncate font-mono text-sm">{repo.path}</span>

@@ -4,6 +4,7 @@ import { Route, Routes } from "react-router";
 import { handleCallback, isAuthenticated, isCallback, login, logout } from "./auth";
 import { AppHeader } from "@/components/AppHeader";
 import { AppSidebar } from "@/components/AppSidebar";
+import { AppTopbar } from "@/components/AppTopbar";
 import { UserDirectoryProvider } from "@/components/UserDirectoryProvider";
 import { RepoListPage } from "@/pages/RepoListPage";
 import { RepoBrowsePage } from "@/pages/RepoBrowsePage";
@@ -131,6 +132,9 @@ function App() {
         <div className="min-w-0 flex-1">
           <div className="lg:hidden">
             <AppHeader onSignOut={handleSignOut} />
+          </div>
+          <div className="hidden lg:block">
+            <AppTopbar />
           </div>
           <Routes>
           <Route path="/" element={<RepoListPage />} />
