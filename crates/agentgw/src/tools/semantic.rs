@@ -85,6 +85,8 @@ impl AgentGateway {
             .search_files(repo_id, self.embedder.model_id(), &query_embedding, limit)
             .await
             .map_err(|e| McpError::internal_error(format!("semantic file search failed: {e}"), None))?;
+        // A path-scoped grant sees only its own paths.
+        let hits: Vec<_> = hits.into_iter().filter(|hit| claims.agent_scope.path_globs.as_ref().is_none_or(|globs| globs.iter().any(|glob| path_glob_matches(&hit.path, glob)))).collect();
         let seen: Vec<String> = hits.iter().map(|hit| hit.path.clone()).collect();
         self.note_run_sources(&claims, "semantic_search_files", "file", seen).await;
         Ok(Json(SemanticSearchFilesOutput {
