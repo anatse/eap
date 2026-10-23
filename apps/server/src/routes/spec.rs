@@ -86,6 +86,7 @@ pub(super) fn routes() -> Router<AppState> {
         // far (see `main.rs`'s own test-module doc for why it couldn't
         // before).
         .route("/systems/{id}/spec/changes/{slug}/workspaces/{workspace_id}/merge", post(spec_api::merge_change_set))
+        .route("/systems/{id}/spec/changes/{slug}/set/merge", post(spec_api::merge_traced_set))
         // Phase 9, 9a-6: platform-allocated, immutable requirement ids (D4/D5).
         .route("/systems/{id}/spec/requirement-ids", post(spec_api::allocate_requirement_ids))
 }
