@@ -174,6 +174,7 @@ pub mod task_history;
 pub mod edit_scope;
 pub mod context_select;
 pub mod validation_services;
+pub mod context_manifest;
 mod jenkins_runner;
 pub mod tool_skills;
 pub mod knowledge_store;
