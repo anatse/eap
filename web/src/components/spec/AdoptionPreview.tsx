@@ -108,7 +108,7 @@ export function AdoptionPreview({
         </Alert>
       )}
       {applied && (
-        <p className="mb-2 text-xs text-emerald-700" aria-live="polite">
+        <p className="mb-2 text-xs text-emerald-700 dark:text-emerald-300" aria-live="polite">
           {t("repo_spec_page.adoption_preview.applied")}
         </p>
       )}
