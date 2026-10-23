@@ -1716,6 +1716,11 @@ fn normalize_tool_schema(schema: Value) -> Value {
 
 fn worker_mcp_tool_allowed(name: &str) -> bool {
     matches!(name, "mcp__get_working_agreement" | "mcp__transition_agent_run" | "mcp__request_clarification")
+        || matches!(name,
+            "mcp__get_merge_request" | "mcp__get_merge_request_feedback" | "mcp__get_diff"
+                | "mcp__list_comments" | "mcp__list_replies" | "mcp__list_review_task_history"
+                | "mcp__post_comment" | "mcp__transition_review_task"
+        )
         || (name.starts_with("mcp__external__") && name.len() > "mcp__external__".len())
 }
 
@@ -4459,12 +4464,24 @@ mod tests {
     }
 
     #[test]
-    fn managed_worker_exposes_only_working_agreement_and_wait_transition_mcp_tools() {
+    fn managed_worker_exposes_scoped_review_follow_up_tools() {
         assert!(worker_mcp_tool_allowed("mcp__get_working_agreement"));
         assert!(worker_mcp_tool_allowed("mcp__transition_agent_run"));
         assert!(worker_mcp_tool_allowed("mcp__request_clarification"));
         assert!(worker_mcp_tool_allowed("mcp__external__notes__read"));
-        assert!(!worker_mcp_tool_allowed("mcp__submit_review"));
+        for tool in [
+            "mcp__get_merge_request",
+            "mcp__get_merge_request_feedback",
+            "mcp__get_diff",
+            "mcp__list_comments",
+            "mcp__list_replies",
+            "mcp__list_review_task_history",
+            "mcp__post_comment",
+            "mcp__transition_review_task",
+        ] {
+            assert!(worker_mcp_tool_allowed(tool), "{tool} must be available to a scoped review follow-up");
+        }
+        assert!(!worker_mcp_tool_allowed("mcp__submit_review"), "the worker cannot cast a human review vote");
         assert!(!worker_mcp_tool_allowed("mcp__submit_conversation_action"));
         assert!(!worker_mcp_tool_allowed("mcp__complete_task"));
     }

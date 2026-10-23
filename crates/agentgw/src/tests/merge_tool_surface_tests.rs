@@ -122,6 +122,45 @@
         assert_eq!(scope.tool_allowlist, Some(vec!["get_file_content".to_string()]));
     }
 
+    /// Review follow-up tools are granted only when both the pinned profile and process ask for them;
+    /// the grant keeps the caller's restriction and the normal stage narrowing.
+    #[test]
+    fn review_follow_up_tools_require_explicit_profile_and_keep_scope() {
+        let repo = RepoId::generate();
+        let review_tools = [
+            "get_merge_request",
+            "get_merge_request_feedback",
+            "get_diff",
+            "list_comments",
+            "list_replies",
+            "list_review_task_history",
+            "post_comment",
+            "transition_review_task",
+        ];
+        let ordinary = run_scope_for_chain(repo, &AgentScope::default(), &[], None, None).tool_allowlist.unwrap();
+        for tool in review_tools {
+            assert!(!ordinary.iter().any(|held| held == tool), "{tool} remains withheld without an explicit profile request");
+        }
+
+        let profile = review_tools.iter().map(|tool| (*tool).to_string()).collect::<Vec<_>>();
+        let process = profile.clone();
+        let explicit = run_scope_for_chain(repo, &AgentScope::default(), &[], Some(&profile), Some(&process)).tool_allowlist.unwrap();
+        for tool in review_tools {
+            assert!(explicit.iter().any(|held| held == tool), "{tool} must be available when both profile and process explicitly request it");
+        }
+
+        let caller = AgentScope {
+            tool_allowlist: Some(vec!["get_file_content".to_string(), "post_comment".to_string()]),
+            ..AgentScope::default()
+        };
+        let caller_narrowed = run_scope_for_chain(repo, &caller, &[], Some(&profile), Some(&process)).tool_allowlist.unwrap();
+        assert!(caller_narrowed.iter().any(|held| held == "post_comment"));
+        assert!(!caller_narrowed.iter().any(|held| held == "transition_review_task"), "the profile cannot widen the caller's grant");
+
+        let process_narrowed = run_scope_for_chain(repo, &AgentScope::default(), &[], Some(&profile), Some(&["get_file_content".to_string()])).tool_allowlist.unwrap();
+        assert!(!process_narrowed.iter().any(|held| review_tools.contains(&held.as_str())), "the process union still narrows review tools");
+    }
+
     /// The tools the coding worker itself calls stay in the grant of a coding run whatever the profile and the
     /// process name (live stand 2026-10-01: a profile without `get_best_checkpoint` and `prove_task_evidence`
     /// broke every attempt at its start); nothing else is let through and nothing the ordinary scope did not
