@@ -161,6 +161,8 @@ async fn resolve_openspec_linkage(pool: &sqlx::PgPool, spec_change_task_id: Uuid
 #[derive(Debug, Serialize)]
 pub struct AgentTaskResponse {
     pub id: Uuid,
+    pub revision: i64,
+    pub attempt_generation: i64,
     pub repo_id: Uuid,
     pub title: String,
     pub description: String,
@@ -297,6 +299,8 @@ impl From<AgentTask> for AgentTaskResponse {
     fn from(t: AgentTask) -> Self {
         AgentTaskResponse {
             id: t.id,
+            revision: t.revision,
+            attempt_generation: t.attempt_generation,
             repo_id: t.repo_id.as_uuid(),
             title: t.title,
             description: t.description,

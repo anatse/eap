@@ -208,6 +208,8 @@ fn lease_sql(job_created_rule: &str, pick: &str) -> String {
               FROM managed_job_intent intent
               JOIN agent_task task ON task.id = intent.task_id
              WHERE (intent.lease_expires_at IS NULL OR intent.lease_expires_at <= now())
+               AND NOT EXISTS (SELECT 1 FROM managed_task_recovery recovery
+                                WHERE recovery.task_id = task.id AND recovery.status <> 'confirmed')
                AND ((intent.state IN ('pending', 'run_created')
                     -- REQ-ACI-028: new work on a deployment whose provider limit is still shut is held, not leased, so the
                     -- task stays open and no run, claim or Job appears.
@@ -393,13 +395,18 @@ pub async fn reserve(
         Ok(transaction) => transaction,
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
-    let linked_execution: Option<(Option<Uuid>,)> = match sqlx::query_as(
-        "SELECT product_process_execution_id FROM agent_task WHERE id = $1 AND repo_id = $2 FOR SHARE",
+    let linked_execution: Option<(Option<Uuid>, bool)> = match sqlx::query_as(
+        "SELECT task.product_process_execution_id,
+                EXISTS (SELECT 1 FROM managed_task_recovery recovery WHERE recovery.task_id = task.id AND recovery.status <> 'confirmed')
+           FROM agent_task task WHERE task.id = $1 AND task.repo_id = $2 FOR SHARE",
     ).bind(request.task_id).bind(repo_id.as_uuid()).fetch_optional(&mut *transaction).await {
         Ok(execution) => execution,
         Err(error) => return error_response(Error::Other(error.to_string())),
     };
-    let execution_status: Option<String> = if let Some((Some(execution_id),)) = linked_execution {
+    if linked_execution.as_ref().is_some_and(|(_, recovery_active)| *recovery_active) {
+        return error_response(Error::Conflict("managed task recovery is stopping the current operation".into()));
+    }
+    let execution_status: Option<String> = if let Some((Some(execution_id), _)) = linked_execution {
         match sqlx::query_scalar("SELECT status FROM product_process_execution WHERE id = $1 FOR SHARE")
             .bind(execution_id).fetch_optional(&mut *transaction).await {
                 Ok(status) => status,
@@ -1543,7 +1550,9 @@ const LIST_DUE_RETRIES_SQL: &str = "SELECT retry.id, retry.intent_id, retry.repo
                 retry.active_time_remaining_seconds,
                 (SELECT intent.process FROM managed_job_intent intent WHERE intent.id = retry.intent_id) AS process
            FROM managed_job_retry retry
-          WHERE (retry.state IN ('reserved', 'run_created') AND (retry.not_before IS NULL OR retry.not_before <= now())
+          WHERE NOT EXISTS (SELECT 1 FROM managed_task_recovery recovery
+                             WHERE recovery.task_id = retry.task_id AND recovery.status <> 'confirmed')
+            AND ((retry.state IN ('reserved', 'run_created') AND (retry.not_before IS NULL OR retry.not_before <= now())
                  AND NOT EXISTS (SELECT 1 FROM agent_task task JOIN product_process_execution execution
                                    ON execution.id = task.product_process_execution_id
                                  WHERE task.id = retry.task_id AND execution.status <> 'active')
@@ -1554,7 +1563,7 @@ const LIST_DUE_RETRIES_SQL: &str = "SELECT retry.id, retry.intent_id, retry.repo
                     SELECT 1 FROM agent_run
                      WHERE agent_run.id = retry.child_run_id
                        AND agent_run.status IN ('created', 'running', 'completed', 'failed', 'cancelled', 'timed_out')
-                ))
+                )))
           ORDER BY retry.updated_at, retry.id LIMIT 100";
 
 pub async fn list_due_retries(State(state): State<AppState>, headers: HeaderMap) -> Response {

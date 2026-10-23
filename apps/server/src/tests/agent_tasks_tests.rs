@@ -1,5 +1,55 @@
 use super::*;
 
+/// managed-agent-operability 3.1 (REQ-MAR-002): a human recovery request is
+/// idempotent and leaves the active task frozen until the controller confirms
+/// that its operation has stopped.
+#[tokio::test]
+async fn managed_recovery_is_human_only_idempotent_and_waits_for_controller_confirmation() {
+    let fixture = proposal_fixture(false).await;
+    let repo = fixture.repo_id.as_uuid();
+    let call = |token: String, name: &'static str, args: serde_json::Value| {
+        let app = fixture.app.clone();
+        async move {
+            let session = mcp_initialize(&app).await;
+            mcp_call_tool(&app, &session, Some(&token), name, args).await
+        }
+    };
+    let change_id = output(&call(fixture.agent_bearer.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await)
+        ["repository_change_id"].as_str().unwrap().to_owned();
+    let task_id = output(&call(fixture.agent_bearer.clone(), "create_task", serde_json::json!({"repo_id": repo, "title": "recover managed execution", "repository_change_id": change_id})).await)
+        ["id"].as_str().unwrap().to_owned();
+    output(&call(fixture.agent_bearer.clone(), "claim_task", serde_json::json!({"repo_id": repo, "task_id": task_id})).await);
+    let run = output(&call(fixture.agent_bearer.clone(), "create_agent_run", serde_json::json!({"repo_id": repo, "harness": "recovery-test", "repository_change_id": change_id, "agent_task_id": task_id})).await).clone();
+    let run_id = run["id"].as_str().unwrap().to_owned();
+    sqlx::query("INSERT INTO managed_job_intent (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, state, run_id) VALUES ($1, $2, $3, $3, 'recovery-test', 1, 'run_created', $4)")
+        .bind(repo).bind(task_id.parse::<Uuid>().unwrap()).bind(format!("managed:{repo}:{task_id}")).bind(run_id.parse::<Uuid>().unwrap())
+        .execute(&fixture.pool).await.unwrap();
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM agent_task WHERE id = $1").bind(task_id.parse::<Uuid>().unwrap()).fetch_one(&fixture.pool).await.unwrap();
+    let idempotency_key = format!("recovery-{}", Uuid::new_v4());
+    let request = serde_json::json!({"expected_revision": revision, "run_id": run_id, "idempotency_key": idempotency_key, "reason": "lost submit response; stop before retry"});
+    let path = format!("/repos/{repo}/tasks/{task_id}/recoveries");
+    let agent_rest = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", fixture.agent_bearer.strip_prefix("Bearer ").unwrap())));
+    let (status, refused) = post_json_as(&fixture.app, Some(&agent_rest), &path, request.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a managed run cannot issue human recovery: {refused}");
+
+    let human = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!(
+        "git:{}", auth::pat::create(&fixture.pool, &fixture.subject, "recovery operator", None).await.unwrap().token
+    )));
+    let (status, recovery) = post_json_as(&fixture.app, Some(&human), &path, request.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "reserve recovery without prematurely reopening: {recovery}");
+    assert_eq!(recovery["status"], "requested", "{recovery}");
+    assert_eq!(recovery["run_id"], run_id, "{recovery}");
+    let confirmation_path = format!("{path}/{}/confirmation", recovery["id"].as_str().unwrap());
+    let (status, refusal) = post_json_as(&fixture.app, Some(&human), &confirmation_path, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a human PAT cannot impersonate the controller stop acknowledgement: {refusal}");
+    let (status, repeated) = post_json_as(&fixture.app, Some(&human), &path, request).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "same idempotency key returns same recovery: {repeated}");
+    assert_eq!(repeated["id"], recovery["id"], "{repeated}");
+    let (task_status, claimant): (String, Option<String>) = sqlx::query_as("SELECT status, claimed_by FROM agent_task WHERE id = $1")
+        .bind(task_id.parse::<Uuid>().unwrap()).fetch_one(&fixture.pool).await.unwrap();
+    assert_eq!((task_status.as_str(), claimant.as_deref()), ("in_progress", Some(fixture.subject.as_str())), "controller confirmation owns the release boundary");
+}
+
     #[tokio::test]
     async fn repeated_initial_task_dispatch_publication_is_deduplicated() {
         let repo_root = tempfile::tempdir().unwrap();

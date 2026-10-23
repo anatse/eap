@@ -802,6 +802,16 @@ struct ProductProcessCancellationWork {
     run_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ManagedTaskRecoveryWork {
+    id: String,
+    repo_id: String,
+    task_id: String,
+    run_id: String,
+    operation_key: String,
+    status: String,
+}
+
 #[derive(Debug)]
 struct BudgetUnavailable {
     retry_at: Option<String>,
@@ -2282,6 +2292,36 @@ impl PlatformTaskClient {
         Ok(response.json::<serde_json::Value>().await?.get("confirmed").and_then(serde_json::Value::as_bool).unwrap_or(false))
     }
 
+    async fn list_managed_task_recoveries(&self) -> anyhow::Result<Vec<ManagedTaskRecoveryWork>> {
+        let mut request = self.http.get(format!("{}/managed-task-recoveries/due", self.base_url))
+            .basic_auth("git", Some(&self.bearer_token));
+        if let Ok(credential) = std::env::var("APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL")
+            && !credential.is_empty() { request = request.header("x-managed-agent-controller-credential", credential); }
+        let response = request.send().await?;
+        if !response.status().is_success() { anyhow::bail!("platform managed task recovery list returned HTTP {}", response.status()); }
+        Ok(response.json().await?)
+    }
+
+    async fn set_managed_task_recovery_status(&self, work: &ManagedTaskRecoveryWork, status: &str) -> anyhow::Result<()> {
+        let mut request = self.http.post(format!("{}/repos/{}/tasks/{}/recoveries/{}/status", self.base_url, work.repo_id, work.task_id, work.id))
+            .basic_auth("git", Some(&self.bearer_token));
+        if let Ok(credential) = std::env::var("APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL")
+            && !credential.is_empty() { request = request.header("x-managed-agent-controller-credential", credential); }
+        let response = request.json(&serde_json::json!({"status": status})).send().await?;
+        if !response.status().is_success() { anyhow::bail!("platform managed task recovery status returned HTTP {}", response.status()); }
+        Ok(())
+    }
+
+    async fn confirm_managed_task_recovery(&self, work: &ManagedTaskRecoveryWork) -> anyhow::Result<()> {
+        let mut request = self.http.post(format!("{}/repos/{}/tasks/{}/recoveries/{}/confirmation", self.base_url, work.repo_id, work.task_id, work.id))
+            .basic_auth("git", Some(&self.bearer_token));
+        if let Ok(credential) = std::env::var("APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL")
+            && !credential.is_empty() { request = request.header("x-managed-agent-controller-credential", credential); }
+        let response = request.json(&serde_json::json!({})).send().await?;
+        if !response.status().is_success() { anyhow::bail!("platform managed task recovery confirmation returned HTTP {}", response.status()); }
+        Ok(())
+    }
+
     pub async fn record_dispatch_evaluation(
         &self,
         repo_id: &str,
@@ -3552,9 +3592,48 @@ async fn reconcile_managed_intents(
             }
         }
     }
+    reconcile_managed_task_recoveries(client, adapter, kubernetes).await?;
     reconcile_product_process_cancellations(client, adapter, kubernetes).await?;
     for repo_id in repositories {
         client.reconcile_product_process_pauses(&repo_id).await?;
+    }
+    Ok(())
+}
+
+async fn reconcile_managed_task_recoveries(
+    client: &PlatformTaskClient,
+    adapter: &impl AgentExecutionAdapter,
+    kubernetes: &KubernetesJobClient,
+) -> anyhow::Result<()> {
+    for work in client.list_managed_task_recoveries().await? {
+        let operation = match adapter.lookup(&work.operation_key).await {
+            Ok(Some(operation)) => Some(operation),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(recovery_id = %work.id, operation_key = %work.operation_key, %error, "managed recovery operation lookup is uncertain");
+                client.set_managed_task_recovery_status(&work, "unknown").await?;
+                continue;
+            }
+        };
+        let cancellation = match operation {
+            Some(operation) => adapter.cancel(&operation).await?,
+            None => AgentExecutionCancellation::Confirmed,
+        };
+        if cancellation != AgentExecutionCancellation::Confirmed {
+            client.set_managed_task_recovery_status(&work, "stopping").await?;
+            continue;
+        }
+        let run = client.agent_run_status(&work.repo_id, &work.run_id).await?;
+        if !is_terminal_agent_run(&run.status) {
+            client.transition_agent_run(
+                &work.repo_id, &work.run_id, "cancelled",
+                "Human recovery confirmed the managed operation stopped before requeue",
+                "human_recovery",
+            ).await?;
+        }
+        kubernetes.delete_managed_secret_for_run(&work.run_id).await?;
+        client.confirm_managed_task_recovery(&work).await?;
+        tracing::info!(recovery_id = %work.id, task_id = %work.task_id, status = %work.status, "managed task recovery confirmed after operation lookup");
     }
     Ok(())
 }
@@ -6451,6 +6530,11 @@ mod tests {
                 }).cloned().collect();
                 return ok(serde_json::json!({"apiVersion": "batch/v1", "kind": "JobList", "metadata": {}, "items": jobs}));
             }
+            if cluster.retain_jobs && method == Method::DELETE
+                && let Some((_, name)) = path.rsplit_once("/jobs/") {
+                cluster.jobs.lock().unwrap().remove(name);
+                return ok(serde_json::json!({"kind": "Status", "apiVersion": "v1", "status": "Success"}));
+            }
             if cluster.retain_jobs && method == Method::GET
                 && let Some((_, name)) = path.rsplit_once("/jobs/") {
                 return match cluster.jobs.lock().unwrap().get(name) {
@@ -6624,6 +6708,48 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(submits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lost_submit_recovery_cancels_the_one_owned_job_before_confirming_requeue() {
+        let (kubernetes, cluster) = fake_cluster_with_job_retention(false, true).await;
+        let operation_key = "managed:r:t";
+        let mut spec = test_job_spec();
+        spec.operation_key = operation_key.into();
+        let submits = std::sync::atomic::AtomicUsize::new(0);
+        let accepted = submit_managed_once(&kubernetes, operation_key, || async {
+            submits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            kubernetes.create(&spec).await?;
+            anyhow::bail!("submit response was lost after Kubernetes accepted the Job")
+        }).await;
+        assert!(accepted.is_err(), "the lost response remains an unknown submit result");
+        assert_eq!(cluster.jobs.lock().unwrap().len(), 1, "the accepted request created one actual disposable Job");
+        submit_managed_once(&kubernetes, operation_key, || async {
+            submits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            kubernetes.create(&spec).await
+        }).await.unwrap();
+        assert_eq!(submits.load(std::sync::atomic::Ordering::SeqCst), 1, "lookup reuses the accepted Job instead of dispatching a second one");
+
+        let recovery = r#"[{"id":"rec-1","repo_id":"r","task_id":"t","run_id":"run-1","operation_key":"managed:r:t","status":"requested"}]"#;
+        let (base, seen) = recording_platform(vec![
+            ("GET /managed-task-recoveries/due", "200 OK", recovery),
+            ("GET /repos/r/agent-runs/run-1", "200 OK", r#"{"status":"created"}"#),
+            ("POST /repos/r/agent-runs/run-1/transition", "200 OK", "{}"),
+            ("POST /repos/r/tasks/t/recoveries/rec-1/status", "200 OK", "{}"),
+            ("POST /repos/r/tasks/t/recoveries/rec-1/confirmation", "200 OK", "{}"),
+        ]).await;
+        let platform = PlatformTaskClient::new(&base, "pat").unwrap();
+        reconcile_managed_task_recoveries(&platform, &kubernetes, &kubernetes).await.unwrap();
+        assert!(cluster.jobs.lock().unwrap().is_empty(), "the first sweep requests deletion and leaves the recovery pending until a later absence observation");
+        let first_sweep = seen.lock().unwrap().clone();
+        assert!(first_sweep.iter().any(|request| request.starts_with("POST /repos/r/tasks/t/recoveries/rec-1/status")));
+        assert!(!first_sweep.iter().any(|request| request.ends_with("/confirmation")), "a delete request alone is not stop confirmation");
+
+        seen.lock().unwrap().clear();
+        reconcile_managed_task_recoveries(&platform, &kubernetes, &kubernetes).await.unwrap();
+        let second_sweep = seen.lock().unwrap().clone();
+        assert!(second_sweep.iter().any(|request| request.ends_with("/confirmation")), "only the later lookup that sees absence confirms recovery");
+        assert!(second_sweep.iter().any(|request| request.ends_with("/transition")), "the stopped old Run is terminal before the task can requeue");
     }
 
     #[tokio::test]

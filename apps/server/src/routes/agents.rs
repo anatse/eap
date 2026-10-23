@@ -40,6 +40,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/repos/{id}/tasks/{task_id}/complete", post(agent_tasks::complete_task))
         .route("/repos/{id}/tasks/{task_id}/cancel", post(agent_tasks::cancel_task))
         .route("/repos/{id}/tasks/{task_id}/reopen", post(agent_tasks::reopen_task))
+        .route("/repos/{id}/tasks/{task_id}/recoveries", post(agent_task_recovery::request_recovery))
+        .route("/repos/{id}/tasks/{task_id}/recoveries/{recovery_id}/status", post(agent_task_recovery::set_recovery_status))
+        .route("/repos/{id}/tasks/{task_id}/recoveries/{recovery_id}/confirmation", post(agent_task_recovery::confirm_recovery))
+        .route("/managed-task-recoveries/due", get(agent_task_recovery::list_due))
         // `agent-task-orchestration` task 1.3 (REQ-AEP-004): the
         // dependency graph's REST surface, cross-repository by design.
         .route(

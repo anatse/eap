@@ -126,6 +126,10 @@ impl AgentTaskPriority {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentTask {
     pub id: Uuid,
+    /// Monotonic CAS token for human task-control commands.
+    pub revision: i64,
+    /// Monotonic attempt fence, advanced only after a managed recovery is confirmed.
+    pub attempt_generation: i64,
     pub repo_id: RepoId,
     pub title: String,
     pub description: String,
@@ -434,6 +438,8 @@ impl PostgresAgentTaskRepository {
 #[derive(sqlx::FromRow)]
 struct Row {
     id: Uuid,
+    revision: i64,
+    attempt_generation: i64,
     repo_id: Uuid,
     title: String,
     description: String,
@@ -456,6 +462,8 @@ struct Row {
 fn row_to_task(row: Row) -> Result<AgentTask> {
     Ok(AgentTask {
         id: row.id,
+        revision: row.revision,
+        attempt_generation: row.attempt_generation,
         repo_id: RepoId::new(row.repo_id),
         title: row.title,
         description: row.description,
@@ -477,7 +485,7 @@ fn row_to_task(row: Row) -> Result<AgentTask> {
 }
 
 const TASK_COLUMNS: &str =
-    "id, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at, spec_change_task_id, repository_change_id, merge_request_id, skill_tags, blocked_reason, start_not_before";
+    "id, revision, attempt_generation, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at, spec_change_task_id, repository_change_id, merge_request_id, skill_tags, blocked_reason, start_not_before";
 
 /// Qualifies every column with a table alias, so `TASK_COLUMNS` can be
 /// reused in the joined reads without `id`/`status`/`created_at` turning
