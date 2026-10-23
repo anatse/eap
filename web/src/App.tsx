@@ -3,6 +3,7 @@ import { AlertCircle, GitBranch } from "lucide-react";
 import { Route, Routes } from "react-router";
 import { handleCallback, isAuthenticated, isCallback, login, logout } from "./auth";
 import { AppHeader } from "@/components/AppHeader";
+import { AppSidebar } from "@/components/AppSidebar";
 import { UserDirectoryProvider } from "@/components/UserDirectoryProvider";
 import { RepoListPage } from "@/pages/RepoListPage";
 import { RepoBrowsePage } from "@/pages/RepoBrowsePage";
@@ -119,9 +120,19 @@ function App() {
 
   return (
     <UserDirectoryProvider>
-      <main className="min-h-screen bg-muted/30">
-        <AppHeader onSignOut={handleSignOut} />
-        <Routes>
+      <main className="flex min-h-screen bg-background">
+        {/* The approved AEP design's left sidebar is the desktop
+            navigation; the old top header stays for narrow screens,
+            where a 240px column would cost too much width. Same links,
+            same accessible names. */}
+        <div className="hidden lg:flex">
+          <AppSidebar onSignOut={handleSignOut} />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="lg:hidden">
+            <AppHeader onSignOut={handleSignOut} />
+          </div>
+          <Routes>
           <Route path="/" element={<RepoListPage />} />
           <Route path="/repos/:repoId/tree/*" element={<RepoBrowsePage mode="tree" />} />
           <Route path="/repos/:repoId/blob/*" element={<RepoBrowsePage mode="blob" />} />
@@ -158,7 +169,8 @@ function App() {
           <Route path="/agents" element={<AgentGuidePage />} />
           <Route path="/docs" element={<ManualPage />} />
           <Route path="/docs/:slug" element={<ManualPage />} />
-        </Routes>
+          </Routes>
+        </div>
       </main>
     </UserDirectoryProvider>
   );

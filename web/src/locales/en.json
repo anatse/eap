@@ -1,6 +1,6 @@
 {
   "app_header": {
-    "brand": "Agentic Engineering Platform (AEP)",
+    "brand": "Agentic Engineering Platform (AEP)", "brand_short": "AEP", "brand_caption": "ENGINEERING PLATFORM", "workspace": "Workspace", "tools": "Tools",
     "repositories": "Repositories",
     "organizations": "Organizations",
     "search": "Search",
