@@ -678,7 +678,7 @@ function RecentCommits({ repoId, currentRef, repoName }: { repoId: string; curre
     <Card className="mb-4 p-4">
       <div className="mb-2 flex items-center justify-between">
         <h2 className="font-heading text-sm font-medium">{t("repo_browse_page.recent_commits")}</h2>
-        <Link to={`/repos/${repoId}/commits`} state={{ repoPath: repoName }} className="text-xs font-medium text-sky-300 hover:underline">
+        <Link to={`/repos/${repoId}/commits`} state={{ repoPath: repoName }} className="text-xs font-medium text-muted-foreground hover:text-foreground hover:underline">
           {t("repo_browse_page.full_history")}
         </Link>
       </div>
@@ -688,7 +688,7 @@ function RecentCommits({ repoId, currentRef, repoName }: { repoId: string; curre
             <Link
               to={`/repos/${repoId}/commits/${c.oid}`}
               state={{ repoPath: repoName }}
-              className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-primary hover:underline"
+              className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-primary/80 hover:underline"
             >
               {c.oid.slice(0, 7)}
             </Link>
