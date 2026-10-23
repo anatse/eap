@@ -142,7 +142,10 @@ export function AppSidebar({ onSignOut }: { onSignOut: () => void }) {
 
       <div className={`mt-auto ${collapsed ? "flex flex-col items-center gap-2" : ""}`}>
         <div className={`items-center ${collapsed ? "flex flex-col gap-2" : "mx-4 mb-2 flex justify-end gap-1"}`}>
-          <LanguageSwitcher />
+          {/* Hidden on the icon rail: the Select's label has nowhere to
+            * fit and pokes past the 56px column -- expand the rail to
+            * reach the language switcher. */}
+          {!collapsed && <LanguageSwitcher />}
           <Button variant="ghost" size="sm" onClick={onSignOut} aria-label={t("app_header.sign_out")}>
             <LogOut />
           </Button>
