@@ -306,3 +306,29 @@ use intelligence::{Embedder as _, VectorIndex as _};
         assert_eq!(answer.hits.len(), 1, "{answer:?}");
     }
 
+    /// REQ-CFB-004 through the whole search lane: the nearest documents belong to a repository the caller cannot read.
+    /// Whatever the budget does with the hits, no name, path or id of that repository reaches the manifest, neither
+    /// among the items nor among the left out nor among the unavailable.
+    #[tokio::test]
+    async fn nothing_of_a_repository_the_caller_cannot_read_reaches_the_manifest_of_a_compiled_pack() {
+        use agentgw::context_manifest::apply;
+        use agentgw::context_search_lane::{compile, search_lane};
+        let fixture = fixture().await;
+        let readable = repo_in(&fixture, fixture.readable_org, "mine").await;
+        let foreign = repo_in(&fixture, fixture.foreign_org, "secret").await;
+        seed(&fixture, fixture.readable_org, readable, &[("mine", "alpha beta gamma")], "docs").await;
+        seed(&fixture, fixture.foreign_org, foreign, &[("secret", "")], "secret-docs").await;
+
+        let answer = fixture.store.query(&claims("reader", None), &query(vec![foreign, readable], 5)).await.unwrap();
+        assert!(!answer.hits.is_empty());
+        let lane = search_lane(&answer, QUERY, &std::collections::HashMap::new(), &agentgw::context_select::Selection::default());
+        let offered = lane.candidates.len();
+        assert!(offered > 0 && !lane.unavailable.is_empty(), "text hits become candidates; the file and the commit hit have no text and are named");
+        // A budget of one token takes at most the smallest hit: the rest is left out, and left out is where a leak would show.
+        let (fitted, unavailable) = compile(&agentgw::context_select::Selection::default(), lane, 1);
+        assert!(!fitted.left_out.is_empty(), "the budget is short");
+        let manifest = apply(serde_json::json!({}), &fitted, &unavailable, fixture.state.embedder.model_id()).unwrap().to_string();
+        assert!(!manifest.contains(&foreign.as_uuid().to_string()) && !manifest.contains("secret"), "the manifest names the foreign repository: {manifest}");
+        assert!(manifest.contains(&readable.as_uuid().to_string()), "the readable repository is there: {manifest}");
+    }
+
