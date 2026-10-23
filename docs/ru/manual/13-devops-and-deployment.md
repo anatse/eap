@@ -389,6 +389,7 @@ ConfigMap/Secrets и перезапускает Deployment; новые знач�
 | Переменная | Обязательность / значение скрипта | Назначение |
 |---|---|---|
 | `APP_AGENT_CONTROLLER_TOKEN` | обязательна | Scoped PAT controller. Хранится в Kubernetes Secret; не помещать в командную историю или репозиторий. |
+| `APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL` | обязательна | Отдельный секрет controller/server не короче 32 байт для подтверждения identity и остановки managed Job. Скрипт передаёт его controller; то же значение задаётся серверу как env var. |
 | `APP_WORKER_REPOSITORY_URL` | обязательна | Git URL репозитория для worker checkout. |
 | `APP_WORKER_BASE_REF` | `master` | Базовая ветка checkout. |
 | `APP_WORKER_MODEL_URL` | обязательна | OpenAI-compatible endpoint, достижимый из pod. |

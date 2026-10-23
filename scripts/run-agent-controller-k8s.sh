@@ -31,6 +31,11 @@ load_image() {
 
 up() {
     : "${APP_AGENT_CONTROLLER_TOKEN:?APP_AGENT_CONTROLLER_TOKEN is required}"
+    : "${APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL:?APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL is required}"
+    [ "${#APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL}" -ge 32 ] || {
+        echo "APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL must contain at least 32 bytes" >&2
+        exit 1
+    }
     : "${APP_WORKER_REPOSITORY_URL:?APP_WORKER_REPOSITORY_URL is required}"
     : "${APP_WORKER_MODEL_URL:?APP_WORKER_MODEL_URL is required}"
     worker_model_id=${APP_WORKER_MODEL_ID:-qwen2.5-coder:1.5b-instruct}
@@ -169,6 +174,7 @@ up() {
         --dry-run=client -o yaml | kubectl apply -f -
     kubectl -n "$namespace" create secret generic agent-controller-token \
         --from-literal=token="$APP_AGENT_CONTROLLER_TOKEN" \
+        --from-literal=controller-credential="$APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL" \
         --dry-run=client -o yaml | kubectl apply -f -
     kubectl -n "$namespace" create secret generic agent-worker-model-credentials \
         --from-literal=api_key="$APP_WORKER_MODEL_API_KEY" \

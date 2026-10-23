@@ -14,6 +14,7 @@ mod availability;
 mod agent_run_journal;
 mod agent_run_journal_retention;
 mod agent_tasks;
+mod agent_task_recovery;
 mod anchor_remap;
 mod agent_tools;
 mod architecture_api;

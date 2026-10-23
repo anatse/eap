@@ -207,6 +207,11 @@ spec:
                 secretKeyRef:
                   name: agent-controller-token
                   key: token
+            - name: APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL
+              valueFrom:
+                secretKeyRef:
+                  name: agent-controller-token
+                  key: controller-credential
           resources:
             requests:
               cpu: 100m
