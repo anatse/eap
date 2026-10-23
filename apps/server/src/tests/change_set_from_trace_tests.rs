@@ -514,3 +514,46 @@ async fn a_repository_with_a_merge_request_still_open_has_not_landed_for_the_one
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert!(refused.to_string().contains(&change.backend.as_uuid().to_string()), "the backend still has a merge request open: {refused}");
 }
+
+// ---- a draft merge request does not make a set ready -----------------------------------------------------------------------
+
+async fn make_draft(change: &MergedChange, merge_request_id: Uuid) {
+    sqlx::query("UPDATE merge_request SET is_draft = true WHERE id = $1").bind(merge_request_id).execute(&change.pool).await.unwrap();
+}
+
+/// REQ-MRO-002, REQ-MRO-004 (found by the live run of 3.2): the Merge Gate does not look at the draft flag and the merge refuses a draft, so a set of drafts
+/// read `READY` and was refused only after the merge had started. A draft blocks the set and says so, on both surfaces.
+#[tokio::test]
+async fn a_set_with_a_draft_merge_request_is_blocked_on_both_surfaces_and_names_the_draft() {
+    let change = adopted_change().await;
+    let opened = three_mergeable_merge_requests(&change).await;
+    let ready = read_set_by_rest(&change, "human-reviewer").await;
+    assert_eq!(ready["readiness"], "READY", "the control: without a draft the set is ready: {ready}");
+
+    make_draft(&change, opened[0].1).await;
+    let rest = read_set_by_rest(&change, "human-reviewer").await;
+    let mcp = read_set_by_mcp(&change, "human-reviewer").await;
+
+    assert_eq!(rest["readiness"], "BLOCKED", "{rest}");
+    let blocked: Vec<&serde_json::Value> = rest["outstanding"].as_array().unwrap().iter().filter(|entry| entry["state"] == "BLOCKED").collect();
+    assert_eq!(blocked.len(), 1, "only the draft blocks: {rest}");
+    assert_eq!(blocked[0]["repo_id"], opened[0].0.as_uuid().to_string(), "{rest}");
+    assert!(blocked[0]["reasons"].to_string().contains("draft"), "the reason names the draft: {rest}");
+    assert_eq!(output(&mcp), rest, "the same on the MCP surface: {mcp}");
+}
+
+/// REQ-MRO-004: a set with a draft is refused before anything merges, and the answer is the refusal of an unready set, not a failure in the middle of the merge.
+#[tokio::test]
+async fn a_set_with_a_draft_merge_request_is_refused_before_the_merge_starts() {
+    let change = adopted_change().await;
+    let opened = three_mergeable_merge_requests(&change).await;
+    make_draft(&change, opened[2].1).await;
+
+    let (status, refused) = merge_set(&change, serde_json::json!({})).await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(refused.is_string() && refused.as_str().unwrap().contains("not ready to merge") && refused.as_str().unwrap().contains("draft"), "refused as an unready set, naming the draft: {refused}");
+    for (_, merge_request_id) in opened {
+        assert_eq!(status_of(&change, merge_request_id).await, "open", "nothing merged");
+    }
+}

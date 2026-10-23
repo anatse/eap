@@ -1623,18 +1623,22 @@ async fn change_set_readiness(
 /// The facts of one member of a set, gathered for [`spec::change_set::readiness`], the one function that says what a set is (REQ-MRO-002). An open
 /// merge request is judged by the real Merge Gate, the same gate the merge path runs, not a second opinion about it.
 async fn set_member(state: &AppState, repo_id: Uuid, merge_request_id: Option<Uuid>, merge_request_status: Option<&str>) -> spec::change_set::SetMember {
+    let mut is_draft = false;
     let gate = match (merge_request_id, merge_request_status) {
         (Some(_), Some("merged" | "closed")) => None,
         (Some(mr_id), _) => Some(match state.merge_requests.get(mr_id).await {
-            Ok(mr) => match crate::merge_requests::evaluate_merge_gate_for(state, &mr).await {
-                Ok(decision) => spec::change_set::GateVerdict { allowed: decision.allowed, reasons: decision.reasons },
-                Err(e) => spec::change_set::GateVerdict { allowed: false, reasons: vec![format!("the merge gate could not be evaluated: {e}")] },
-            },
+            Ok(mr) => {
+                is_draft = mr.is_draft;
+                match crate::merge_requests::evaluate_merge_gate_for(state, &mr).await {
+                    Ok(decision) => spec::change_set::GateVerdict { allowed: decision.allowed, reasons: decision.reasons },
+                    Err(e) => spec::change_set::GateVerdict { allowed: false, reasons: vec![format!("the merge gate could not be evaluated: {e}")] },
+                }
+            }
             Err(e) => spec::change_set::GateVerdict { allowed: false, reasons: vec![format!("this repository's merge request could not be read: {e}")] },
         }),
         (None, _) => None,
     };
-    spec::change_set::SetMember { repo_id, merge_request_id, merge_request_status: merge_request_status.map(str::to_owned), gate }
+    spec::change_set::SetMember { repo_id, merge_request_id, merge_request_status: merge_request_status.map(str::to_owned), is_draft, gate }
 }
 
 fn readiness_response(members: &[spec::change_set::SetMember], closed: spec::change_set::ClosedMergeRequest) -> (String, Vec<SpecChangeOutstandingRepositoryResponse>) {

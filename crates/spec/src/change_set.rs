@@ -25,6 +25,8 @@ pub struct SetMember {
     pub merge_request_id: Option<Uuid>,
     /// The status of the merge request as `merge_request.status` holds it: `open`, `merged` or `closed`. `None` when it could not be read.
     pub merge_request_status: Option<String>,
+    /// A draft merge request cannot be merged, whatever the gate says. Only an open one can be a draft.
+    pub is_draft: bool,
     /// Asked only of an open merge request.
     pub gate: Option<GateVerdict>,
 }
@@ -67,10 +69,18 @@ pub fn readiness(members: &[SetMember], closed: ClosedMergeRequest) -> (String, 
             _ => {
                 // An open merge request the gate allows is still listed: "ready to merge" is not "merged", and an unready set must name the
                 // repository that is still outstanding, not only the ones that are broken.
-                let (state, reasons) = match &member.gate {
+                let (state, mut reasons) = match &member.gate {
                     Some(verdict) if verdict.allowed => ("OPEN", vec!["this repository's merge request is open and its merge gate allows it, but it has not been merged yet".to_owned()]),
                     Some(verdict) => ("BLOCKED", verdict.reasons.clone()),
                     None => ("BLOCKED", vec!["this repository's merge request could not be read".to_owned()]),
+                };
+                // The Merge Gate does not look at the draft flag, and a draft cannot be merged: the set must not read ready, nor start merging, while one is in it.
+                let state = if member.is_draft {
+                    reasons.retain(|reason| !reason.contains("has not been merged yet"));
+                    reasons.push("this repository's merge request is still a draft: mark it ready before the set can merge".to_owned());
+                    "BLOCKED"
+                } else {
+                    state
                 };
                 outstanding.push(Outstanding { repo_id, state: state.into(), reasons });
             }
@@ -159,6 +169,7 @@ mod tests {
             repo_id: Uuid::new_v4(),
             merge_request_id: Some(Uuid::new_v4()),
             merge_request_status: status.map(str::to_owned),
+            is_draft: false,
             gate: allowed.map(|allowed| GateVerdict { allowed, reasons: if allowed { Vec::new() } else { vec!["a required check failed".into()] } }),
         }
     }
@@ -166,6 +177,31 @@ mod tests {
     fn states(members: &[SetMember], closed: ClosedMergeRequest) -> (String, Vec<String>) {
         let (readiness, outstanding) = readiness(members, closed);
         (readiness, outstanding.into_iter().map(|entry| entry.state).collect())
+    }
+
+    #[test]
+    fn a_draft_merge_request_the_gate_allows_still_blocks_the_set_and_says_why() {
+        let draft = SetMember { is_draft: true, ..member(Some("open"), Some(true)) };
+        let members = [member(Some("open"), Some(true)), draft];
+        let (readiness, outstanding) = readiness(&members, ClosedMergeRequest::Ignored);
+        assert_eq!(readiness, "BLOCKED");
+        assert_eq!(outstanding[1].state, "BLOCKED");
+        assert!(outstanding[1].reasons.iter().any(|reason| reason.contains("draft")), "{:?}", outstanding[1].reasons);
+        assert_eq!(outstanding[0].state, "OPEN", "the member that is not a draft stays open");
+    }
+
+    #[test]
+    fn a_draft_the_gate_also_refuses_keeps_the_gate_reason_beside_the_draft_one() {
+        let draft = SetMember { is_draft: true, ..member(Some("open"), Some(false)) };
+        let (_, outstanding) = readiness(&[draft], ClosedMergeRequest::Blocks);
+        assert!(outstanding[0].reasons.iter().any(|reason| reason == "a required check failed"), "{:?}", outstanding[0].reasons);
+        assert!(outstanding[0].reasons.iter().any(|reason| reason.contains("draft")), "{:?}", outstanding[0].reasons);
+    }
+
+    #[test]
+    fn a_merged_member_is_not_held_by_a_stale_draft_flag() {
+        let merged = SetMember { is_draft: true, ..member(Some("merged"), None) };
+        assert_eq!(states(&[merged], ClosedMergeRequest::Blocks).0, "MERGED");
     }
 
     #[test]
@@ -196,7 +232,7 @@ mod tests {
 
     #[test]
     fn a_repository_without_a_merge_request_is_named() {
-        let members = [SetMember { repo_id: Uuid::new_v4(), merge_request_id: None, merge_request_status: None, gate: None }, member(Some("open"), Some(true))];
+        let members = [SetMember { repo_id: Uuid::new_v4(), merge_request_id: None, merge_request_status: None, is_draft: false, gate: None }, member(Some("open"), Some(true))];
         assert_eq!(states(&members, ClosedMergeRequest::Blocks), ("BLOCKED".into(), vec!["NO_MERGE_REQUEST".into(), "OPEN".into()]));
     }
 
@@ -213,7 +249,7 @@ mod tests {
 
     #[test]
     fn a_merge_request_that_could_not_be_read_blocks_the_set() {
-        let members = [SetMember { repo_id: Uuid::new_v4(), merge_request_id: Some(Uuid::new_v4()), merge_request_status: None, gate: None }];
+        let members = [SetMember { repo_id: Uuid::new_v4(), merge_request_id: Some(Uuid::new_v4()), merge_request_status: None, is_draft: false, gate: None }];
         assert_eq!(states(&members, ClosedMergeRequest::Blocks), ("BLOCKED".into(), vec!["BLOCKED".into()]));
     }
 }
