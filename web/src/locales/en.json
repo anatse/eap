@@ -1230,7 +1230,10 @@
       "applying": "Applying…",
       "applied": "Adoption applied; the plan below is refreshed.",
       "nothing_to_add": "Everything is already materialized: an apply would create no queue rows.",
-      "blocked_note": "Blocked: fixing the blockers changes the preview, not this button."
+      "blocked_note": "Blocked: fixing the blockers changes the preview, not this button.",
+      "added": "Would be added to the queue",
+      "existing": "Already in the queue ({{count}})",
+      "edges_count": "Dependency links ({{count}})"
     },
     "capabilities": "Capabilities",
     "no_capabilities_declared": "No capabilities declared.",

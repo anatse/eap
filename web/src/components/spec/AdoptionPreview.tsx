@@ -184,37 +184,64 @@ function Blockers({ blockers }: { blockers: { code: string; detail: string }[] }
   );
 }
 
+/// A quiet status dot for a raw queue-row status: known lifecycle states
+/// get their own hue, anything else a neutral one -- the same "real value,
+/// readable at a glance" approach StatusBadges already takes.
+function statusDotClass(status: string): string {
+  const s = status.toLowerCase();
+  if (s === "done") return "bg-emerald-500";
+  if (s === "in_progress") return "bg-amber-500";
+  if (s === "open") return "bg-sky-500";
+  if (s === "blocked") return "bg-red-500";
+  return "bg-muted-foreground";
+}
+
 function Plan({ plan, repoId }: { plan: { added: AdoptionPreviewPlannedTask[]; existing: AdoptionPreviewExistingTask[]; orphaned: AdoptionPreviewExistingTask[]; edges: AdoptionPreviewEdge[] }; repoId: string }) {
   const { t } = useTranslation();
   return (
-    <div className="flex flex-col gap-1.5">
+    <div className="flex flex-col gap-2.5">
       {plan.added.length > 0 && (
-        <ul className="flex flex-col gap-1">
-          {plan.added.map((line, index) => (
-            <li key={`added-${line.number ?? index}-${index}`} data-testid={`preview-added-${line.number ?? index}`} className="flex flex-wrap items-baseline gap-2">
-              <span className="font-mono tabular-nums">{line.number}</span>
-              <span className="whitespace-pre-wrap">{line.text}</span>
-              {line.depends_on.length > 0 && (
-                <span className="text-muted-foreground">
-                  {t("repo_spec_page.adoption_preview.depends_on", { numbers: line.depends_on.join(", ") })}
-                </span>
-              )}
-            </li>
-          ))}
-        </ul>
+        <div className="flex flex-col gap-1">
+          <span className="text-muted-foreground">{t("repo_spec_page.adoption_preview.added")}</span>
+          <ul className="flex flex-col gap-1">
+            {plan.added.map((line, index) => (
+              <li key={`added-${line.number ?? index}-${index}`} data-testid={`preview-added-${line.number ?? index}`} className="flex flex-wrap items-baseline gap-2">
+                <span className="font-mono tabular-nums">{line.number}</span>
+                <span className="whitespace-pre-wrap">{line.text}</span>
+                {line.depends_on.length > 0 && (
+                  <span className="text-muted-foreground">
+                    {t("repo_spec_page.adoption_preview.depends_on", { numbers: line.depends_on.join(", ") })}
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
       {plan.existing.length > 0 && (
-        <ul className="flex flex-col gap-1">
-          {plan.existing.map((row, index) => (
-            <li key={`existing-${row.task_id}-${index}`} data-testid={`preview-existing-${row.number ?? index}`} className="flex flex-wrap items-center gap-2">
-              <span className="font-mono tabular-nums">{row.number}</span>
-              <Badge variant="outline" className="text-[10px]">{row.status}</Badge>
-              <Link to={`/repos/${repoId}/agent-activity?task=${encodeURIComponent(row.task_id)}`} className="text-primary hover:underline" data-adopted-task={row.task_id}>
-                {t("repo_spec_page.open_in_agent_activity")}
+        <div className="flex flex-col gap-1">
+          <span className="text-muted-foreground">{t("repo_spec_page.adoption_preview.existing", { count: plan.existing.length })}</span>
+          {/* The rows were a monotonous vertical wall of identical
+              "number + status + link" triplets; as a pill grid they scan
+              in seconds -- one glance groups the colors, the whole pill
+              is the link to the run's agent activity. */}
+          <div data-testid="preview-existing-grid" className="flex flex-wrap gap-1.5">
+            {plan.existing.map((row, index) => (
+              <Link
+                key={`existing-${row.task_id}-${index}`}
+                data-testid={`preview-existing-${row.number ?? index}`}
+                to={`/repos/${repoId}/agent-activity?task=${encodeURIComponent(row.task_id)}`}
+                data-adopted-task={row.task_id}
+                className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-xs hover:bg-accent/40"
+                title={t("repo_spec_page.open_in_agent_activity")}
+              >
+                <span className={`size-1.5 shrink-0 rounded-full ${statusDotClass(row.status)}`} />
+                {row.number}
+                <span className="text-[10px] text-muted-foreground">{row.status}</span>
               </Link>
-            </li>
-          ))}
-        </ul>
+            ))}
+          </div>
+        </div>
       )}
       {plan.orphaned.length > 0 && (
         <div data-testid="preview-orphaned" className="flex flex-wrap items-center gap-2">
@@ -227,9 +254,23 @@ function Plan({ plan, repoId }: { plan: { added: AdoptionPreviewPlannedTask[]; e
         </div>
       )}
       {plan.edges.length > 0 && (
-        <div data-testid="preview-edges" className="font-mono text-[11px] text-muted-foreground">
-          {plan.edges.map((edge) => `${edge.from} → ${edge.to}${edge.cross_repository ? " (cross-repository)" : ""}`).join("; ")}
-        </div>
+        /* The dependency edges were one long mono line "1.2 → 1.1; 1.3
+           → 1.2; ..." -- unreadable noise at 25 rows. A collapsible
+           block, open by default (the e2e asserts on the visible text)
+           so the reader can fold it away once oriented. */
+        <details data-testid="preview-edges" open className="text-[11px] text-muted-foreground">
+          <summary className="cursor-pointer select-none hover:text-foreground">
+            {t("repo_spec_page.adoption_preview.edges_count", { count: plan.edges.length })}
+          </summary>
+          <div className="mt-1 leading-relaxed">
+            {plan.edges.map((edge, index) => (
+              <span key={`${edge.from}-${edge.to}-${index}`} className="mr-2 inline-block font-mono">
+                {edge.from} → {edge.to}
+                {edge.cross_repository ? " (cross-repository)" : ""}
+              </span>
+            ))}
+          </div>
+        </details>
       )}
     </div>
   );
