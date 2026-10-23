@@ -1665,6 +1665,19 @@ pub struct SpecChangeSetResponse {
     pub omitted_repositories: usize,
 }
 
+/// The members one repository contributes to a set read from the trace: one per merge request, and a repository with no merge request that is still
+/// alive has not landed yet, so it is a member without one.
+async fn traced_set_members(state: &AppState, repo_id: Uuid, merge_requests: &[spec::change_set::TracedMergeRequest]) -> Vec<spec::change_set::SetMember> {
+    let mut members = Vec::new();
+    for merge_request in merge_requests {
+        members.push(set_member(state, repo_id, Some(merge_request.id), Some(&merge_request.status)).await);
+    }
+    if merge_requests.iter().all(|merge_request| merge_request.status == "closed") {
+        members.push(set_member(state, repo_id, None, None).await);
+    }
+    members
+}
+
 /// `GET /systems/{id}/spec/changes/{slug}/set` (REQ-MRO-001, REQ-MRO-002): the merge requests of a change as one set, read from the trace its tasks
 /// left (`agent_provenance`, action `open_merge_request`, and the tasks' own link to a merge request), with no coordinated workspace. A change the
 /// System does not have is a 404; a change with no merge request has an empty set.
@@ -1689,15 +1702,9 @@ pub async fn get_change_set(State(state): State<AppState>, headers: HeaderMap, P
             omitted_repositories += 1;
             continue;
         }
-        let mut live = false;
+        facts.extend(traced_set_members(&state, repo_id, &repository.merge_requests).await);
         for merge_request in repository.merge_requests {
-            live |= merge_request.status != "closed";
-            facts.push(set_member(&state, repo_id, Some(merge_request.id), Some(&merge_request.status)).await);
             members.push(SpecChangeSetMemberResponse { repo_id, repository_change_id, merge_request_id: merge_request.id, merge_request_status: merge_request.status, target_branch: merge_request.target_branch });
-        }
-        // A repository with no merge request that is still alive has not landed yet, and the set says so.
-        if !live {
-            facts.push(set_member(&state, repo_id, None, None).await);
         }
     }
     let (readiness, outstanding) = readiness_response(&facts, spec::change_set::ClosedMergeRequest::Ignored);
@@ -1938,4 +1945,118 @@ mod tests {
         assert_eq!(projection_status(true, Some("head"), Some("head"), Some("duplicate id")), "error");
         assert_eq!(projection_status(false, None, None, None), "empty");
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct MergeSetRequest {
+    /// Merge this repository alone, once the repositories it waits for have merged. Absent: merge the whole set.
+    #[serde(default)]
+    pub repo_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MergeSetResponse {
+    pub slug: String,
+    /// The order the set merges in: the dependencies between the repositories, then `position` (REQ-MRO-003).
+    pub order: Vec<Uuid>,
+    /// Repositories this call merged, in the order it merged them.
+    pub merged: Vec<Uuid>,
+    /// The repository the operation stopped at, present exactly when it stopped. The ones merged before it stay merged: the operation is not atomic.
+    pub failed: Option<MergeChangeSetFailureResponse>,
+    /// Read again from the merge requests after the call.
+    pub readiness: String,
+    pub outstanding: Vec<SpecChangeOutstandingRepositoryResponse>,
+}
+
+/// `POST /systems/{id}/spec/changes/{slug}/set/merge` (REQ-MRO-003, REQ-MRO-004): merges the set read from the trace, for a human. Nothing is merged
+/// unless the whole set is ready and every merge request is mergeable now; then the repositories merge in the order of the dependencies between them,
+/// the operation stops at the first one that cannot merge and does not touch the rest, and a repeat skips what has merged. It is not atomic and rolls
+/// nothing back. With `repo_id` only that repository merges, and only once the repositories it waits for have. There is no MCP tool for this (MRO-D5).
+pub async fn merge_traced_set(State(state): State<AppState>, headers: HeaderMap, Path((id, slug)): Path<(Uuid, String)>, Json(request): Json<MergeSetRequest>) -> Response {
+    let system_id = OrgId::new(id);
+    let claims = match authorize_system_write(&state, &headers, system_id).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let (Ok(Some(spec_change_id)), Ok(Some(repositories))) = (state.spec.change_id(id, &slug).await, state.spec.traced_merge_requests(id, &slug).await) else {
+        return (StatusCode::NOT_FOUND, format!("no change {slug:?} in this System")).into_response();
+    };
+    // A set the caller cannot see whole cannot be judged ready: the repository left out could be the one that blocks.
+    for repository in &repositories {
+        if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(RepoId::new(repository.repo_id)), Action::Read).await {
+            return authn::forbidden(e);
+        }
+    }
+    if let Some(wanted) = request.repo_id
+        && !repositories.iter().any(|repository| repository.repo_id == wanted)
+    {
+        return (StatusCode::NOT_FOUND, format!("repository {wanted} is not in the set of change {slug:?}")).into_response();
+    }
+
+    let (readiness, outstanding) = traced_set_readiness(&state, &repositories).await;
+    let blocking: Vec<String> = outstanding.iter().filter(|entry| entry.state != "OPEN").map(|entry| format!("{} ({}): {}", entry.repo_id, entry.state, entry.reasons.join("; "))).collect();
+    if !blocking.is_empty() {
+        return error_response(Error::Conflict(format!("this change set is not ready to merge: {}", blocking.join(" | "))));
+    }
+    let by_position: Vec<Uuid> = repositories.iter().map(|repository| repository.repo_id).collect();
+    let edges = match state.spec.merge_edges(spec_change_id).await {
+        Ok(edges) => edges,
+        Err(e) => return error_response(e),
+    };
+    let Some(order) = spec::merge_order::merge_order(&by_position, &edges) else {
+        return error_response(Error::Conflict("the dependencies between the repositories of this change form a cycle, so the set has no merge order".into()));
+    };
+
+    // A repository has landed when it has merged and nothing of it is still open.
+    let landed: std::collections::HashSet<Uuid> = repositories
+        .iter()
+        .filter(|repository| repository.merge_requests.iter().any(|mr| mr.status == "merged") && repository.merge_requests.iter().all(|mr| mr.status != "open"))
+        .map(|repository| repository.repo_id)
+        .collect();
+    if let Some(wanted) = request.repo_id {
+        let first = spec::merge_order::merge_first(wanted, &edges, &order, &landed);
+        if !first.is_empty() {
+            let names = first.iter().map(Uuid::to_string).collect::<Vec<_>>().join(", ");
+            return error_response(Error::Conflict(format!("repository {wanted} waits for other repositories of this change; merge first: {names}")));
+        }
+    }
+
+    let mut merged = Vec::new();
+    let mut failed = None;
+    'repositories: for repo_id in order.iter().filter(|repo_id| request.repo_id.is_none_or(|wanted| wanted == **repo_id)) {
+        let Some(repository) = repositories.iter().find(|repository| repository.repo_id == *repo_id) else { continue };
+        let mut merged_here = false;
+        for merge_request in repository.merge_requests.iter().filter(|mr| mr.status == "open") {
+            let outcome = match state.merge_requests.get(merge_request.id).await {
+                Ok(mr) => crate::merge_requests::merge_one(&state, &claims, RepoId::new(*repo_id), &mr).await.map(|_| ()),
+                Err(e) => Err(crate::merge_requests::MergeFailure::from(e)),
+            };
+            match outcome {
+                Ok(()) => merged_here = true,
+                Err(e) => {
+                    failed = Some(MergeChangeSetFailureResponse { repo_id: *repo_id, merge_request_id: merge_request.id, reason: e.to_string() });
+                    break 'repositories;
+                }
+            }
+        }
+        if merged_here {
+            merged.push(*repo_id);
+        }
+    }
+
+    // Read again from the merge requests, never assembled from what this call did: a merge done elsewhere in between reads the same.
+    let (readiness, outstanding) = match state.spec.traced_merge_requests(id, &slug).await {
+        Ok(Some(repositories)) => traced_set_readiness(&state, &repositories).await,
+        _ => (readiness, outstanding),
+    };
+    let status = if failed.is_some() { StatusCode::CONFLICT } else { StatusCode::OK };
+    (status, Json(MergeSetResponse { slug, order, merged, failed, readiness, outstanding })).into_response()
+}
+
+async fn traced_set_readiness(state: &AppState, repositories: &[spec::change_set::RepositoryMergeRequests]) -> (String, Vec<SpecChangeOutstandingRepositoryResponse>) {
+    let mut facts = Vec::new();
+    for repository in repositories {
+        facts.extend(traced_set_members(state, repository.repo_id, &repository.merge_requests).await);
+    }
+    readiness_response(&facts, spec::change_set::ClosedMergeRequest::Ignored)
 }

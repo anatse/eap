@@ -109,19 +109,23 @@ pub struct RepositoryMergeRequests {
 }
 
 impl SpecStore {
+    /// The id of the change `slug` of a System, or `None` when the System has no such change.
+    pub async fn change_id(&self, system_id: Uuid, slug: &str) -> Result<Option<Uuid>> {
+        sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
+            .bind(system_id)
+            .bind(slug)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(|e| Error::Other(format!("failed to read the change: {e}")))
+    }
+
     /// The set of a change read from the trace (REQ-MRO-001), repository by repository in the order `scope.yaml` declared (`repo_id` breaks a tie). A
     /// merge request is in the set when an agent opened it under a repository change of this change (`agent_provenance`, action `open_merge_request`)
     /// or a task of that repository change is linked to it. `None`: the System has no such change. Both the REST route and the MCP tool read it here, so
     /// that the two cannot disagree about what the set is.
     pub async fn traced_merge_requests(&self, system_id: Uuid, slug: &str) -> Result<Option<Vec<RepositoryMergeRequests>>> {
         let read = |what: &'static str| move |e: sqlx::Error| Error::Other(format!("failed to read {what}: {e}"));
-        let spec_change_id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
-            .bind(system_id)
-            .bind(slug)
-            .fetch_optional(self.pool())
-            .await
-            .map_err(read("the change"))?;
-        let Some(spec_change_id) = spec_change_id else { return Ok(None) };
+        let Some(spec_change_id) = self.change_id(system_id, slug).await? else { return Ok(None) };
         let repository_changes: Vec<(Uuid, Uuid)> = sqlx::query_as("SELECT id, repo_id FROM repository_change WHERE spec_change_id = $1 ORDER BY position, repo_id")
             .bind(spec_change_id)
             .fetch_all(self.pool())

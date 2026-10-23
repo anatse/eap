@@ -264,6 +264,7 @@ POST /repos/{id}/webhooks/{webhook_id}/deliveries/{delivery_id}/redeliver -> 404
 POST /repos/{id}/webhooks/{webhook_id}/rotate-secret -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 POST /ssh-keys -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 POST /systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt -> 404 [text/plain; charset=utf-8] organization <uuid>
+POST /systems/{id}/spec/changes/{slug}/set/merge -> 404 [text/plain; charset=utf-8] organization <uuid>
 POST /systems/{id}/spec/changes/{slug}/snapshot -> 404 [text/plain; charset=utf-8] organization <uuid>
 POST /systems/{id}/spec/changes/{slug}/workspaces/{workspace_id}/merge -> 404 [text/plain; charset=utf-8] organization <uuid>
 POST /systems/{id}/spec/requirement-ids -> 404 [text/plain; charset=utf-8] organization <uuid>

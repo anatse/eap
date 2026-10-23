@@ -174,10 +174,15 @@ async fn single_repository_change() -> MergedChange {
 
 /// A branch with a commit of its own in the backend repository, so that the merge request on it has a source the Merge Gate can read.
 async fn push_branch_with_a_commit(change: &MergedChange, branch: &str) {
-    let base = crate::merge_requests::resolve_branch_tip(change.state.git_backend.as_ref(), change.backend, "main").await.unwrap();
-    let tree = change.state.git_backend.write_tree_with_files(change.backend, base.clone(), &[git::FileOp::Write { path: format!("{branch}.txt"), mode: git::FileMode::Regular, content: b"change\n".to_vec() }]).await.unwrap();
-    let commit = change.state.git_backend.create_commit(change.backend, tree, std::slice::from_ref(&base), git::Signature { name: "trace-agent".into(), email: "agent@example.invalid".into() }, "work").await.unwrap();
-    change.state.git_backend.update_ref(change.backend, &format!("refs/heads/{branch}"), common::Oid::new("0".repeat(40)).unwrap(), commit).await.unwrap();
+    push_branch_in(change, change.backend, branch, &format!("{branch}.txt"), "change\n").await;
+}
+
+/// A branch off `main` of `repo_id` with one file written on it.
+async fn push_branch_in(change: &MergedChange, repo_id: RepoId, branch: &str, path: &str, content: &str) {
+    let base = crate::merge_requests::resolve_branch_tip(change.state.git_backend.as_ref(), repo_id, "main").await.unwrap();
+    let tree = change.state.git_backend.write_tree_with_files(repo_id, base.clone(), &[git::FileOp::Write { path: path.into(), mode: git::FileMode::Regular, content: content.as_bytes().to_vec() }]).await.unwrap();
+    let commit = change.state.git_backend.create_commit(repo_id, tree, std::slice::from_ref(&base), git::Signature { name: "trace-agent".into(), email: "agent@example.invalid".into() }, "work").await.unwrap();
+    change.state.git_backend.update_ref(repo_id, &format!("refs/heads/{branch}"), common::Oid::new("0".repeat(40)).unwrap(), commit).await.unwrap();
 }
 
 /// REQ-MRO-002 on the real Merge Gate: a merge request whose gate allows it makes the set READY and is listed as OPEN, and one the gate refuses (here a
@@ -331,4 +336,181 @@ async fn the_edges_between_repositories_are_the_dependencies_between_their_tasks
     // Declared the other way round, the edge still puts the backend ahead of the frontend.
     let order = spec::merge_order::merge_order(&[change.frontend.as_uuid(), change.third.as_uuid(), change.backend.as_uuid()], &edges).unwrap();
     assert_eq!(order, vec![change.third.as_uuid(), change.backend.as_uuid(), change.frontend.as_uuid()]);
+}
+
+// ---- 2.2: the set merged by one operation ------------------------------------------------------------------------------------
+
+/// A merge request in each of the three repositories, every one mergeable. The frontend page waits for the backend model (the edge of the adoption).
+/// Returns the merge requests as (repo, merge request).
+async fn three_mergeable_merge_requests(change: &MergedChange) -> Vec<(RepoId, Uuid)> {
+    seed_main(change, change.frontend).await;
+    seed_main(change, change.third).await;
+    let mut opened = Vec::new();
+    for (repo_id, number, branch) in [(change.backend, "1.1", "agent/managed/a"), (change.frontend, "2.1", "agent/managed/b"), (change.third, "3.1", "agent/managed/c")] {
+        push_branch_in(change, repo_id, branch, &format!("{branch}.txt"), "change\n").await;
+        opened.push((repo_id, open_traced_merge_request(change, repo_id, number, branch).await.0));
+    }
+    opened
+}
+
+/// `main` with one empty commit in a repository that has none yet (the fixture seeds the backend only).
+async fn seed_main(change: &MergedChange, repo_id: RepoId) {
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path().to_string_lossy().into_owned();
+    run_git(&["init", "-b", "main"], &path).await;
+    run_git(&["config", "user.name", "Integration Test"], &path).await;
+    run_git(&["config", "user.email", "integration@example.invalid"], &path).await;
+    run_git(&["commit", "--allow-empty", "-m", "initial"], &path).await;
+    run_git(&["remote", "add", "origin", &change.state.storage.repo_dir(repo_id).to_string_lossy()], &path).await;
+    run_git(&["push", "origin", "HEAD:refs/heads/main"], &path).await;
+}
+
+async fn declare_positions(change: &MergedChange, order: [RepoId; 3]) {
+    for (position, repo_id) in order.iter().enumerate() {
+        sqlx::query("UPDATE repository_change SET position = $3 WHERE spec_change_id = $1 AND repo_id = $2").bind(change.spec_change_id).bind(repo_id.as_uuid()).bind(position as i32).execute(&change.pool).await.unwrap();
+    }
+}
+
+async fn status_of(change: &MergedChange, merge_request_id: Uuid) -> String {
+    sqlx::query_scalar("SELECT status FROM merge_request WHERE id = $1").bind(merge_request_id).fetch_one(&change.pool).await.unwrap()
+}
+
+async fn merge_set(change: &MergedChange, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    let writer = authenticated_as(&change.pool, "human-reviewer").await;
+    let app = build_app(change.state.clone());
+    post_json_as(&app, Some(&writer), &format!("/systems/{}/spec/changes/{}/set/merge", change.system_id.as_uuid(), change.slug), body).await
+}
+
+fn uuids(value: &serde_json::Value) -> Vec<String> {
+    value.as_array().unwrap_or_else(|| panic!("a list of repositories: {value}")).iter().map(|repo| repo.as_str().unwrap_or_default().to_owned()).collect()
+}
+
+/// REQ-MRO-003, REQ-MRO-004: the set merges in the order of the dependencies and not in the order of `position`. The positions declare the frontend
+/// first, the backend last; the frontend waits for the backend, so the backend merges before it, and the repository nothing waits for keeps its place.
+#[tokio::test]
+async fn a_set_merges_in_the_order_of_the_dependencies_and_not_the_order_of_position() {
+    let change = adopted_change().await;
+    let opened = three_mergeable_merge_requests(&change).await;
+    declare_positions(&change, [change.frontend, change.third, change.backend]).await;
+
+    let (status, merged) = merge_set(&change, serde_json::json!({})).await;
+
+    assert_eq!(status, StatusCode::OK, "{merged}");
+    let expected: Vec<String> = [change.third, change.backend, change.frontend].iter().map(|repo| repo.as_uuid().to_string()).collect();
+    assert_eq!(uuids(&merged["merged"]), expected, "the third repository is free and first by position; the backend goes before the frontend that waits for it: {merged}");
+    assert_eq!(merged["readiness"], "MERGED", "{merged}");
+    for (_, merge_request_id) in opened {
+        assert_eq!(status_of(&change, merge_request_id).await, "merged");
+    }
+}
+
+/// REQ-MRO-004: a set with a repository the gate blocks is refused before any repository merges, and the blocking repository is named.
+#[tokio::test]
+async fn a_set_that_is_not_ready_merges_nothing() {
+    let change = adopted_change().await;
+    let opened = three_mergeable_merge_requests(&change).await;
+    let (task_id, _, _) = change.task("3.1").await;
+    sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1").bind(task_id).bind(opened[2].1).execute(&change.pool).await.unwrap();
+
+    let (status, refused) = merge_set(&change, serde_json::json!({})).await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(refused.to_string().contains(&change.third.as_uuid().to_string()), "the blocking repository is named: {refused}");
+    for (_, merge_request_id) in opened {
+        assert_eq!(status_of(&change, merge_request_id).await, "open", "nothing merged");
+    }
+}
+
+/// REQ-MRO-003: asking for the frontend alone while the backend it waits for is not merged is refused naming the backend; asking for the backend works,
+/// and then the frontend does.
+#[tokio::test]
+async fn a_repository_cannot_merge_before_the_one_it_waits_for() {
+    let change = adopted_change().await;
+    let opened = three_mergeable_merge_requests(&change).await;
+
+    let (status, refused) = merge_set(&change, serde_json::json!({ "repo_id": change.frontend.as_uuid() })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(refused.to_string().contains(&change.backend.as_uuid().to_string()), "the repository to merge first is named: {refused}");
+    assert_eq!(status_of(&change, opened[1].1).await, "open");
+
+    let (status, merged) = merge_set(&change, serde_json::json!({ "repo_id": change.backend.as_uuid() })).await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+    assert_eq!(uuids(&merged["merged"]), vec![change.backend.as_uuid().to_string()], "only the repository asked for: {merged}");
+    assert_eq!(status_of(&change, opened[2].1).await, "open", "the third was not asked for");
+
+    let (status, merged) = merge_set(&change, serde_json::json!({ "repo_id": change.frontend.as_uuid() })).await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+}
+
+/// REQ-MRO-004: a merge that fails in the second repository stops there, the third is untouched, the first stays merged and is not rolled back; the
+/// repeat skips the merged one and goes on from the one that failed.
+#[tokio::test]
+async fn the_merge_stops_at_the_first_failure_and_the_repeat_goes_on_from_the_unmerged() {
+    let change = adopted_change().await;
+    // The frontend branch and the head of the frontend both add the same file with different content: a real conflict at the moment of the merge.
+    seed_main(&change, change.frontend).await;
+    seed_main(&change, change.third).await;
+    push_branch_in(&change, change.backend, "agent/managed/a", "a.txt", "change\n").await;
+    push_branch_in(&change, change.frontend, "agent/managed/b", "clash.txt", "from the branch\n").await;
+    push_branch_in(&change, change.third, "agent/managed/c", "c.txt", "change\n").await;
+    let mut opened = Vec::new();
+    for (repo_id, number, branch) in [(change.backend, "1.1", "agent/managed/a"), (change.frontend, "2.1", "agent/managed/b"), (change.third, "3.1", "agent/managed/c")] {
+        opened.push(open_traced_merge_request(&change, repo_id, number, branch).await.0);
+    }
+    let main_before = crate::merge_requests::resolve_branch_tip(change.state.git_backend.as_ref(), change.frontend, "main").await.unwrap();
+    let tree = change.state.git_backend.write_tree_with_files(change.frontend, main_before.clone(), &[git::FileOp::Write { path: "clash.txt".into(), mode: git::FileMode::Regular, content: b"from main\n".to_vec() }]).await.unwrap();
+    let head = change.state.git_backend.create_commit(change.frontend, tree, std::slice::from_ref(&main_before), git::Signature { name: "t".into(), email: "t@example.invalid".into() }, "clash").await.unwrap();
+    change.state.git_backend.update_ref(change.frontend, "refs/heads/main", main_before.clone(), head.clone()).await.unwrap();
+
+    let (status, stopped) = merge_set(&change, serde_json::json!({})).await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{stopped}");
+    assert_eq!(uuids(&stopped["merged"]), vec![change.backend.as_uuid().to_string()], "{stopped}");
+    assert_eq!(stopped["failed"]["repo_id"], change.frontend.as_uuid().to_string(), "the second repository is named: {stopped}");
+    assert_eq!(status_of(&change, opened[0]).await, "merged", "the first stays merged");
+    assert_eq!(status_of(&change, opened[1]).await, "open");
+    assert_eq!(status_of(&change, opened[2]).await, "open", "the third is not touched");
+
+    // The conflict goes away: the head of the frontend is as it was.
+    change.state.git_backend.update_ref(change.frontend, "refs/heads/main", head, main_before).await.unwrap();
+    let (status, resumed) = merge_set(&change, serde_json::json!({})).await;
+
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(uuids(&resumed["merged"]), vec![change.frontend.as_uuid().to_string(), change.third.as_uuid().to_string()], "the merged repository is skipped: {resumed}");
+    assert_eq!(resumed["readiness"], "MERGED", "{resumed}");
+}
+
+/// REQ-MRO-004: a caller who may write but cannot read one repository of the set cannot have it judged ready or merged: the repository left out could be
+/// the one that blocks. Nothing merges.
+#[tokio::test]
+async fn a_caller_who_cannot_read_a_repository_of_the_set_merges_nothing() {
+    let change = adopted_change().await;
+    let opened = three_mergeable_merge_requests(&change).await;
+    bind_and_invalidate(&change.state, change.system_id, "limited-writer", metadata::Role::Owner, metadata::Effect::Allow).await;
+    bind_repo_and_invalidate(&change.state, change.system_id, change.frontend, "limited-writer", metadata::Role::Reader, metadata::Effect::Deny).await;
+    let writer = authenticated_as(&change.pool, "limited-writer").await;
+    let app = build_app(change.state.clone());
+
+    let (status, refused) = post_json_as(&app, Some(&writer), &format!("/systems/{}/spec/changes/{}/set/merge", change.system_id.as_uuid(), change.slug), serde_json::json!({})).await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    for (_, merge_request_id) in opened {
+        assert_eq!(status_of(&change, merge_request_id).await, "open", "nothing merged");
+    }
+}
+
+/// REQ-MRO-003: a repository with one merge request merged and another still open has not landed, so the repository that waits for it is still refused.
+#[tokio::test]
+async fn a_repository_with_a_merge_request_still_open_has_not_landed_for_the_one_that_waits_for_it() {
+    let change = adopted_change().await;
+    let opened = three_mergeable_merge_requests(&change).await;
+    // A second merge request of the backend, traced to the same task, stays open while the first merges.
+    push_branch_in(&change, change.backend, "agent/managed/a2", "a2.txt", "change\n").await;
+    open_traced_merge_request(&change, change.backend, "1.1", "agent/managed/a2").await;
+    set_status(&change, opened[0].1, "merged").await;
+
+    let (status, refused) = merge_set(&change, serde_json::json!({ "repo_id": change.frontend.as_uuid() })).await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(refused.to_string().contains(&change.backend.as_uuid().to_string()), "the backend still has a merge request open: {refused}");
 }
