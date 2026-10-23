@@ -129,6 +129,13 @@ pub struct ReviewTaskHistory {
 pub fn validate_review_task_transition(comment: &CommitComment, actor_subject: &str, actor_kind: ReviewAuthorKind, target: ReviewTaskState, category_after: Option<CommentCategory>, severity_after: Option<CommentSeverity>) -> Result<()> {
     let current = comment.review_state.ok_or_else(|| Error::InvalidInput("comment is not a review task".to_string()))?;
     if comment.category != Some(CommentCategory::Issue) { return Err(Error::InvalidInput("review tasks require category=issue".to_string())); }
+    if current == ReviewTaskState::Addressed
+        && target == ReviewTaskState::Addressed
+        && category_after == comment.category
+        && severity_after == comment.severity
+    {
+        return Ok(());
+    }
     let allowed = matches!((current, target),
         (ReviewTaskState::Open, ReviewTaskState::Addressed) | (ReviewTaskState::Addressed, ReviewTaskState::Resolved) |
         (ReviewTaskState::Open, ReviewTaskState::Dismissed) | (ReviewTaskState::Addressed, ReviewTaskState::Dismissed) |
@@ -440,6 +447,57 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
             Some(r) => (Some(r.parent_id), Some(r.root_id)),
             None => (None, None),
         };
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
+        let follow_up_task_id: Option<Uuid> = match (agent_run_id, mr_id, root_id) {
+            (Some(run_id), Some(merge_request_id), Some(root_comment_id)) => sqlx::query_scalar(
+                "SELECT task.id
+                   FROM agent_run AS run
+                   JOIN agent_task AS task ON task.id = run.agent_task_id
+                   JOIN agent_task_review_link AS link
+                     ON link.agent_task_id = task.id
+                    AND link.merge_request_id = $2
+                    AND link.comment_id = $3
+                  WHERE run.id = $1
+                    AND task.repo_id = $4
+                    AND task.task_kind = 'review_follow_up'",
+            )
+            .bind(run_id)
+            .bind(merge_request_id)
+            .bind(root_comment_id)
+            .bind(repo_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?,
+            _ => None,
+        };
+        if let (Some(task_id), Some(root_comment_id)) = (follow_up_task_id, root_id) {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2::text, 0))")
+                .bind(task_id)
+                .bind(root_comment_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?;
+            let reply_columns = COMMENT_COLUMNS
+                .split(", ")
+                .map(|column| format!("reply.{column}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let existing: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT {reply_columns}
+                   FROM agent_task_review_link AS link
+                   JOIN commit_comment AS reply ON reply.id = link.reply_comment_id
+                  WHERE link.agent_task_id = $1 AND link.comment_id = $2",
+            )))
+            .bind(task_id)
+            .bind(root_comment_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+            if let Some(existing) = existing {
+                tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+                return row_to_comment(existing);
+            }
+        }
         let query = format!(
             "INSERT INTO commit_comment (id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity, diff_base_sha, diff_head_sha, side, line_end, \
              author_kind, grant_id, grant_name_snapshot, agent_run_id, parent_id, root_id, review_state) \
@@ -467,9 +525,26 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
             .bind(agent_run_id)
             .bind(parent_id)
             .bind(root_id)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
+
+        if let (Some(task_id), Some(root_comment_id)) = (follow_up_task_id, root_id) {
+            let updated = sqlx::query(
+                "UPDATE agent_task_review_link SET reply_comment_id = $3
+                  WHERE agent_task_id = $1 AND comment_id = $2 AND reply_comment_id IS NULL",
+            )
+            .bind(task_id)
+            .bind(root_comment_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+            if updated.rows_affected() != 1 {
+                return Err(Error::Conflict("review follow-up reply identity changed while posting".into()));
+            }
+        }
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
 
         row_to_comment(row)
     }
@@ -531,6 +606,14 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
         };
         if target == ReviewTaskState::Dismissed && reason.map(str::trim).filter(|value| !value.is_empty()).is_none() {
             return Err(Error::InvalidInput("dismissing a review task requires a non-empty reason".to_string()));
+        }
+        if target == ReviewTaskState::Addressed
+            && comment.review_state == Some(target)
+            && comment.category == category
+            && comment.severity == severity
+        {
+            tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+            return Ok(comment);
         }
         validate_review_task_transition(&comment, actor_subject, actor_kind, target, category, severity)?;
         let actor_identity_id = if actor_kind == ReviewAuthorKind::Agent {

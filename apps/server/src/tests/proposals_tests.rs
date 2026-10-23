@@ -407,6 +407,81 @@ use super::*;
         assert_eq!(task_status, "done", "a landed revision closes its review follow-up task");
     }
 
+    /// Replaying the same review reply after the gateway response is lost returns the original
+    /// comment and keeps the follow-up aggregate singular.
+    #[tokio::test]
+    async fn a_review_follow_up_reply_is_idempotent_after_a_lost_gateway_response() {
+        let (fixture, first, comments) = a_run_following_up_a_review(proposal_fixture(true).await, &["One focused correction."]).await;
+        let scoped = auth::pat::create_agent_scoped_for_run(
+            &fixture.pool,
+            &fixture.subject,
+            "review follow-up test grant",
+            None,
+            auth::pat::AgentScope {
+                repo_ids: Some(vec![fixture.repo_id]),
+                path_globs: None,
+                tool_allowlist: Some(vec!["post_comment".into(), "transition_review_task".into()]),
+                agent_run_id: Some(fixture.run_id),
+            },
+            fixture.run_id,
+        ).await.unwrap();
+        let fixture = ProposalFixture { grant: format!("Bearer {}", scoped.token), ..fixture };
+        let mr_id = Uuid::parse_str(first["merge_request_id"].as_str().unwrap()).unwrap();
+        let issue_id = comments[0];
+        let arguments = serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(),
+            "mr_id": mr_id,
+            "parent_id": issue_id,
+            "body": "The correction is included in this revision."
+        });
+
+        let failed_tool = call_as_run(
+            &fixture,
+            "post_comment",
+            serde_json::json!({
+                "repo_id": fixture.repo_id.as_uuid(),
+                "mr_id": mr_id,
+                "parent_id": Uuid::new_v4(),
+                "body": "The correction is included in this revision."
+            }),
+        )
+        .await;
+        assert!(!failed_tool["error"].is_null() || failed_tool["result"]["isError"] == true, "the gateway reports the invalid MR target: {failed_tool}");
+
+        // The first gateway response is intentionally discarded, as if its transport were lost.
+        let first_attempt = call_as_run(&fixture, "post_comment", arguments.clone()).await;
+        assert!(first_attempt["result"]["structuredContent"].is_object(), "first gateway call creates the reply before the response is lost: {first_attempt}");
+        let first_reply_id = first_attempt["result"]["structuredContent"]["id"].as_str().unwrap();
+        let retry = call_as_run(&fixture, "post_comment", arguments).await;
+        assert!(retry["result"]["structuredContent"].is_object(), "the retry returns the saved reply: {retry}");
+        assert_eq!(retry["result"]["structuredContent"]["id"], first_reply_id, "retry must return the original reply id");
+
+        let reply_id = retry["result"]["structuredContent"]["id"].as_str().unwrap();
+        let stored: Vec<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, body, parent_id FROM commit_comment WHERE id = $1 OR root_id = $1 ORDER BY created_at, id",
+        ).bind(issue_id).fetch_all(&fixture.pool).await.unwrap();
+        assert_eq!(stored.len(), 2, "the issue and exactly one reply remain in one thread: {stored:?}");
+        assert_eq!(stored[1].0.to_string(), reply_id);
+        assert_eq!(stored[1].1, "The correction is included in this revision.");
+        assert_eq!(stored[1].2, Some(issue_id));
+        let transition = serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(),
+            "comment_id": issue_id,
+            "state": "addressed"
+        });
+        let _lost_transition_response = call_as_run(&fixture, "transition_review_task", transition.clone()).await;
+        let retried_transition = call_as_run(&fixture, "transition_review_task", transition).await;
+        assert_eq!(retried_transition["result"]["structuredContent"]["review_state"], "addressed", "the retry observes the existing transition: {retried_transition}");
+        let history_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM commit_comment_review_history WHERE comment_id = $1 AND to_state = 'addressed'",
+        ).bind(issue_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(history_count, 1, "a lost transition response does not add another history event");
+        let active: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM agent_task WHERE merge_request_id = $1 AND task_kind = 'review_follow_up' AND status IN ('open', 'in_progress', 'blocked')",
+        ).bind(mr_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(active, 1, "retry keeps one active follow-up aggregate");
+    }
+
     #[tokio::test]
     async fn review_replies_are_refused_for_an_unknown_issue_and_for_a_run_that_follows_no_review() {
         let (fixture, _first, comments) = a_run_following_up_a_review(proposal_fixture(true).await, &["Одно замечание."]).await;
