@@ -35,7 +35,7 @@ impl Lane {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub lane: Lane,
     pub item: SelectedItem,

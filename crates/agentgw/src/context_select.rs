@@ -69,6 +69,14 @@ pub enum ItemKind {
     ScopeFile,
     Dependency,
     ChangeFile,
+    /// The kinds below come from the search lane (`context_search_lane`), one per index.
+    Commit,
+    File,
+    Code,
+    MergeRequest,
+    Specification,
+    Architecture,
+    Decision,
 }
 
 impl ItemKind {
@@ -78,6 +86,13 @@ impl ItemKind {
             Self::ScopeFile => "scope_file",
             Self::Dependency => "dependency",
             Self::ChangeFile => "change_file",
+            Self::Commit => "commit",
+            Self::File => "file",
+            Self::Code => "code",
+            Self::MergeRequest => "merge_request",
+            Self::Specification => "specification",
+            Self::Architecture => "architecture",
+            Self::Decision => "decision",
         }
     }
 }
@@ -111,13 +126,13 @@ pub struct Unavailable {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Selection {
     pub items: Vec<SelectedItem>,
     pub unavailable: Vec<Unavailable>,
 }
 
-fn digest(content: &str) -> String {
+pub(crate) fn digest(content: &str) -> String {
     Sha256::digest(content.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
