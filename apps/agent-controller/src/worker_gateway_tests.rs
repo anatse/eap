@@ -109,6 +109,134 @@ async fn managed_model_post_includes_only_pinned_external_tools_from_mcp() -> an
     Ok(())
 }
 
+/// The coding worker offers its scoped review tools on the real model POST,
+/// then sends the model's reply and addressed calls through the MCP gateway.
+#[tokio::test]
+async fn coding_follow_up_model_calls_reply_and_address_one_merge_request() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const REPO_ID: &str = "b55623ed-10b1-414b-8985-3f8da06df039";
+    const MR_ID: &str = "807e11ae-5057-4d8c-9922-de02da61f277";
+    const ISSUE_ID: &str = "74747474-7474-4747-8474-747474747474";
+    const REPLY_ID: &str = "85858585-8585-4858-8585-858585858585";
+
+    let workspace = unique_workspace("worker-review-follow-up");
+    fs::create_dir_all(&workspace)?;
+    let model_reply = json!({"tool_calls":[
+        {"index":0,"id":"reply-call","type":"function","function":{"name":"mcp__post_comment","arguments":json!({"repo_id":REPO_ID,"mr_id":MR_ID,"parent_id":ISSUE_ID,"body":"Fixed in this change."}).to_string()}},
+        {"index":1,"id":"address-call","type":"function","function":{"name":"mcp__transition_review_task","arguments":json!({"repo_id":REPO_ID,"comment_id":ISSUE_ID,"state":"addressed","reason":"The requested correction is in this merge request."}).to_string()}}
+    ]}).to_string();
+    let (model, _, captured_model) = mock_model_recording(vec![model_reply, "Follow-up complete".into()]).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let platform = format!("http://{}", listener.local_addr()?);
+    let gateway_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let recorded_gateway_calls = gateway_calls.clone();
+    tokio::spawn(async move {
+        // initialize, initialized notification, tools/list, and two model-selected tools.
+        for _ in 0..5 {
+            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = socket.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 { break; }
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let length = head.lines().find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(0);
+                    if request.len() >= end + 4 + length { break; }
+                }
+            }
+            let end = request.windows(4).position(|window| window == b"\r\n\r\n").unwrap_or(request.len());
+            let body: Value = request.get(end + 4..).and_then(|bytes| serde_json::from_slice(bytes).ok()).unwrap_or(Value::Null);
+            let method = body["method"].as_str().unwrap_or_default();
+            let mut status = "200 OK";
+            let response_body = if method == "notifications/initialized" {
+                status = "202 Accepted";
+                String::new()
+            } else {
+                let result = match method {
+                    "initialize" => json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}),
+                    "tools/list" => json!({"tools":[
+                        {"name":"post_comment","description":"Reply to a comment thread","inputSchema":{"type":"object"}},
+                        {"name":"transition_review_task","description":"Address a review issue","inputSchema":{"type":"object"}},
+                        {"name":"submit_review","description":"Human approval or changes requested","inputSchema":{"type":"object"}}
+                    ]}),
+                    "tools/call" => {
+                        let name = body["params"]["name"].as_str().unwrap_or_default();
+                        let arguments = body["params"]["arguments"].clone();
+                        let mr_id = match name {
+                            "post_comment" => {
+                                assert_eq!(arguments["mr_id"], MR_ID);
+                                assert_eq!(arguments["parent_id"], ISSUE_ID);
+                                MR_ID
+                            }
+                            "transition_review_task" => {
+                                assert_eq!(arguments["comment_id"], ISSUE_ID);
+                                assert_eq!(arguments["state"], "addressed");
+                                MR_ID // ISSUE_ID is the issue thread seeded on this current MR.
+                            }
+                            other => panic!("unexpected gateway tool call {other}"),
+                        };
+                        let output = if name == "post_comment" {
+                            json!({"id":REPLY_ID,"parent_id":ISSUE_ID,"root_id":ISSUE_ID,"mr_id":mr_id})
+                        } else {
+                            json!({"id":ISSUE_ID,"review_state":"addressed","mr_id":mr_id})
+                        };
+                        recorded_gateway_calls.lock().unwrap().push(json!({"name":name,"arguments":arguments,"mr_id":mr_id,"result":output}));
+                        json!({"content":[{"type":"text","text":"ok"}],"structuredContent":output})
+                    }
+                    other => panic!("unexpected MCP request {other}"),
+                };
+                json!({"jsonrpc":"2.0","id":body["id"],"result":result}).to_string()
+            };
+            let session = if method == "notifications/initialized" { String::new() } else { "Mcp-Session-Id: review-follow-up\r\n".to_owned() };
+            let response = format!("HTTP/1.1 {status}\r\n{session}Content-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response_body}", response_body.len());
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let mut worker = worker_talking_to(workspace.clone(), &model);
+    worker.config.platform_url = platform;
+    worker.config.platform_token = "RUN-GRANT".into();
+    worker.config.gateway_mode = super::GatewayMode::Enforce;
+    worker.mcp = super::McpBridge::new(&worker.config)?;
+    worker.model = OpenAiCompatibleAdapter::new(&worker.config)?;
+    worker.mcp.initialize().await?;
+    let offered = super::permitted_worker_mcp_tools(worker.mcp.tools().await?);
+    let mut host = super::CodingStages::new(
+        &mut worker,
+        vec![json!({"role":"user","content":"Reply to the issue and mark it addressed."})],
+        offered,
+    );
+    host.current_stage = Some("coding-edit".into());
+    host.stage_tools = vec!["mcp__post_comment".into(), "mcp__transition_review_task".into()];
+    let (_, final_text) = host.tool_loop().await?;
+    assert_eq!(final_text, "Follow-up complete");
+    drop(host);
+
+    let sent = captured_model.lock().unwrap();
+    assert_eq!(sent.len(), 2, "both coding model POSTs were captured");
+    let offered_names = sent[0]["tools"].as_array().unwrap().iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
+    assert!(offered_names.contains(&"mcp__post_comment"), "post_comment missing from model POST: {offered_names:?}");
+    assert!(offered_names.contains(&"mcp__transition_review_task"), "transition tool missing from model POST: {offered_names:?}");
+    assert!(!offered_names.contains(&"mcp__submit_review"), "the managed worker cannot cast a human review vote");
+    drop(sent);
+    let gateway_calls = gateway_calls.lock().unwrap();
+    assert_eq!(gateway_calls.len(), 2, "both model calls reached the gateway mock");
+    assert_eq!(gateway_calls[0]["name"], "post_comment");
+    assert_eq!(gateway_calls[0]["arguments"]["parent_id"], ISSUE_ID, "reply stays in the issue thread");
+    assert_eq!(gateway_calls[0]["result"]["id"], REPLY_ID, "gateway created the reply");
+    assert_eq!(gateway_calls[1]["name"], "transition_review_task");
+    assert_eq!(gateway_calls[1]["arguments"]["state"], "addressed");
+    assert_eq!(gateway_calls[1]["result"]["review_state"], "addressed", "gateway transitioned the issue");
+    assert!(gateway_calls.iter().all(|call| call["mr_id"] == MR_ID), "both gateway calls stay on the current MR: {gateway_calls:?}");
+    fs::remove_dir_all(workspace)?;
+    Ok(())
+}
+
 /// Actual managed HTTP calls retain one identity across model, admit and report, on gateway and direct paths.
 #[tokio::test]
 async fn gateway_worker_http_preserves_admission_identity_and_credentials() -> anyhow::Result<()> {

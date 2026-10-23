@@ -1906,6 +1906,20 @@ pub fn run_scope_for_chain(
     {
         granted_tools.retain(|tool| process_tools.iter().any(|named| named == tool));
     }
+    // Review follow-up is an explicit coding capability: it must be named by
+    // both the immutable profile and the pinned process, and the caller's
+    // grant must not have removed it. These tools stay withheld from ordinary
+    // run grants and are never restored by a wildcard.
+    if !proposing && !exploring && let Some(granted_tools) = &mut scope.tool_allowlist {
+        for tool in REVIEW_FOLLOW_UP_TOOLS {
+            let profile_allows = profile_allowed_tools.is_some_and(|tools| tools.iter().any(|allowed| allowed == tool));
+            let process_allows = process_tools.is_some_and(|tools| tools.iter().any(|named| named == tool));
+            let caller_allows = caller.tool_allowlist.as_ref().is_none_or(|tools| tools.iter().any(|allowed| allowed == tool));
+            if profile_allows && process_allows && caller_allows && !granted_tools.iter().any(|held| held == tool) {
+                granted_tools.push((*tool).to_owned());
+            }
+        }
+    }
     if proposing && let (Some(ordinary), Some(granted_tools)) = (&ordinary, &mut scope.tool_allowlist) {
         for tool in PROPOSE_WORKER_OWN_TOOLS {
             if ordinary.iter().any(|held| held == tool) && !granted_tools.iter().any(|held| held == tool) {
@@ -2186,6 +2200,10 @@ const SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT: i64 = 10;
 #[cfg(test)]
 const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     "cancel_task",
+    // Scoped coding follow-up may restore these only when its pinned profile,
+    // process tool union, and caller grant all name them explicitly.
+    "get_merge_request", "get_merge_request_feedback", "get_diff", "list_comments", "list_replies",
+    "list_review_task_history", "post_comment", "transition_review_task",
     // Human decisions and identity: never an agent's own call.
     "approve_agent_run_policy", "submit_conversation_action", "ensure_system_for_repository",
     // Spawning more executions, or destroying refs, is not a default run power.
@@ -2220,10 +2238,15 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "publish_explore_result", "get_explore_context", "get_tool_skills", "get_conversation_history",
     "request_clarification", "submit_proposal", "request_proposal_input",
     "validate_proposed_change", "run_required_acceptance", "prove_task_evidence", "resolve_task_references",
-    "find_task_references", "get_merge_request", "get_merge_request_feedback", "list_mr_reviews",
-    "submit_review", "get_diff", "list_comments", "list_review_task_history", "transition_review_task", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
+    "find_task_references", "list_mr_reviews",
+    "submit_review", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
     "claim_task", "release_task", "complete_task",
     "list_agent_runs", "get_agent_run", "transition_agent_run", "record_agent_run_usage", "create_context_pack", "get_context_pack", "create_checkpoint", "get_checkpoint", "get_best_checkpoint", "list_checkpoints",
+];
+
+const REVIEW_FOLLOW_UP_TOOLS: &[&str] = &[
+    "get_merge_request", "get_merge_request_feedback", "get_diff", "list_comments", "list_replies",
+    "list_review_task_history", "post_comment", "transition_review_task",
 ];
 
 const SEMANTIC_SEARCH_MRS_MAX_LIMIT: i64 = 50;
