@@ -63,6 +63,7 @@ import { DiffView } from "@/components/DiffView";
 import { LinkedCommitMessage } from "@/components/LinkedCommitMessage";
 import { Markdown } from "@/components/Markdown";
 import { MrReviewersPanel } from "@/components/MrReviewersPanel";
+import { TaskHistoryBadge } from "@/components/TaskHistory";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -1124,6 +1125,7 @@ function TasksTab({
                   )}
                 </div>
                 {task.description && <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{task.description}</p>}
+                <div className="mt-1"><TaskHistoryBadge repoId={repoId} taskId={task.id} /></div>
               </div>
               <div className="flex shrink-0 items-center gap-1">
                 {task.status === "open" && (
