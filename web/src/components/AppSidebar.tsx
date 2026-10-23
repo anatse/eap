@@ -130,12 +130,12 @@ export function AppSidebar({ onSignOut }: { onSignOut: () => void }) {
         </Button>
       )}
 
-      {!collapsed && <p className="px-6 pb-1 font-mono text-[9px] tracking-widest text-muted-foreground">{t("app_header.workspace", { defaultValue: "Рабочее пространство" })}</p>}
+      {!collapsed && <p className="px-6 pb-1 text-[11px] font-medium tracking-wide text-muted-foreground">{t("app_header.workspace", { defaultValue: "Рабочее пространство" })}</p>}
       {WORKSPACE_ITEMS.map((item) => (
         <NavItem key={item.to} to={item.to} icon={item.icon} label={t(`app_header.${item.key}`)} collapsed={collapsed} />
       ))}
 
-      {!collapsed && <p className="px-6 pb-1 pt-6 font-mono text-[9px] tracking-widest text-muted-foreground">{t("app_header.tools", { defaultValue: "Инструменты" })}</p>}
+      {!collapsed && <p className="px-6 pb-1 pt-6 text-[11px] font-medium tracking-wide text-muted-foreground">{t("app_header.tools", { defaultValue: "Инструменты" })}</p>}
       {TOOL_ITEMS.map((item) => (
         <NavItem key={item.to} to={item.to} icon={item.icon} label={t(`app_header.${item.key}`, { defaultValue: item.key })} collapsed={collapsed} />
       ))}
