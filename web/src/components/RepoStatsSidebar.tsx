@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, CircleCheck, Circle, GitFork, Pencil, Star } from "lucide-react";
-import { getRepoStats, starRepo, unstarRepo, updateRepoDescription, type RepoStats } from "@/api";
+import { useTranslation } from "react-i18next";
+import { getRepoStats, listAgentActivity, starRepo, unstarRepo, updateRepoDescription, type AgentActivityEntry, type RepoStats } from "@/api";
 import { formatSize } from "@/lib/format";
+import { timeAgo } from "@/lib/timeago";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -195,9 +197,65 @@ export function RepoStatsSidebar({ repoId }: { repoId: string }) {
               <CommunityStandardRow label="Contributing guide" met={stats.community_standards.contributing} />
             </ul>
           </Card>
+
+          {/* The design's agent-activity card: the platform's own
+           * differentiator, shown beside the repo it acted on. Same real
+           * ledger the Agent Activity page reads (Phase 7, 7E), just the
+           * newest few entries in their scan-friendly form. A repo with
+           * no recorded agent actions (or a failed fetch) simply hides
+           * the card -- absence is a normal state, not an error. */}
+          <AgentActivityCard repoId={repoId} />
         </>
       )}
     </div>
+  );
+}
+
+/// A stable, deterministic accent per agent subject ("implementation-agent",
+/// a scoped grant's subject, ...) -- the same hash-based approach
+/// `languageColor` above uses, so a subject keeps its color across
+/// reloads without a lookup table.
+function subjectColor(subject: string): string {
+  let hash = 0;
+  for (let i = 0; i < subject.length; i++) hash = (hash * 31 + subject.charCodeAt(i)) >>> 0;
+  const hues = [186, 38, 142, 217, 32, 271];
+  return `hsl(${hues[hash % hues.length]} 65% 55%)`;
+}
+
+function AgentActivityCard({ repoId }: { repoId: string }) {
+  const { t, i18n } = useTranslation();
+  const [entries, setEntries] = useState<AgentActivityEntry[] | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    listAgentActivity(repoId, 3)
+      .then((result) => {
+        if (!cancelled) setEntries(result);
+      })
+      .catch(() => {
+        if (!cancelled) setEntries([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [repoId]);
+  if (!entries || entries.length === 0) return null;
+  return (
+    <Card className="p-4">
+      <h3 className="mb-2 font-heading text-sm font-medium">{t("repo_browse_page.agent_activity_title")}</h3>
+      <ul className="flex flex-col gap-2">
+        {entries.map((e, i) => (
+          <li key={i} className="rounded-md bg-muted/60 p-2">
+            <p className="flex items-center gap-1.5 font-mono text-xs">
+              <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: subjectColor(e.subject) }} />
+              <span className="truncate">{e.subject}</span>
+            </p>
+            <p className="mt-1 truncate font-mono text-[10px] text-muted-foreground" title={`${e.action} ${e.resource_ref}`}>
+              {e.action} · {timeAgo(new Date(e.created_at), i18n.language)}
+            </p>
+          </li>
+        ))}
+      </ul>
+    </Card>
   );
 }
 

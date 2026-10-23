@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, History, ListTodo, Lock, MessageSquare, Network, RefreshCw, ScrollText, Settings, ShieldAlert, ShieldCheck, Tag, UserRound, Webhook, Workflow } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
-import { getBlob, getRepo, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
+import { getBlob, getRepo, getCommits, getTree, isNotFound, type BlobContent, type CommitLogPage, type TreeEntry } from "@/api";
+import { timeAgo } from "@/lib/timeago";
 import { highlight } from "@/highlight";
 import { formatSize } from "@/lib/format";
 import { BlameView } from "@/components/BlameView";
@@ -505,6 +506,14 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
                 now shows only the current directory's own README (or the
                 honest "no README" notice), matching GitHub's own newer
                 split-pane browse view. */}
+            {/* The design's recent-commits strip: the newest real page
+                of the default/current branch's history, above the README
+                -- the same real log CommitHistoryPage reads, just in its
+                scan-friendly form. Root of the tree only (the README is
+                also a root-only feature); hidden entirely when the repo
+                has no commits yet. */}
+            {!loading && mode === "tree" && path === "" && <RecentCommits repoId={repoId} currentRef={currentRef} repoName={repoName} />}
+
             {!loading && mode === "tree" && entries && <ReadmePreview repoId={repoId} repoPath={repoName} path={path} refName={currentRef} entries={entries} />}
 
             {!loading && mode === "blob" && blob && (
@@ -641,5 +650,62 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+/// The design's recent-commits strip (the newest real page of the
+/// branch's history, rendered above the README): same `getCommits` log
+/// CommitHistoryPage reads, same real per-commit data -- just the
+/// scan-friendly subset. A "not found" (no commits yet) or any fetch
+/// failure simply hides the strip: absence of history is a normal
+/// state here, not an error worth a scary alert.
+function RecentCommits({ repoId, currentRef, repoName }: { repoId: string; currentRef: string; repoName: string }) {
+  const { t, i18n } = useTranslation();
+  const [page, setPage] = useState<CommitLogPage | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    getCommits(repoId, { ref: currentRef || undefined, limit: 5 })
+      .then((result) => {
+        if (!cancelled && !isNotFound(result)) setPage(result);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [repoId, currentRef]);
+  if (!page || page.commits.length === 0) return null;
+  return (
+    <Card className="mb-4 p-4">
+      <div className="mb-2 flex items-center justify-between">
+        <h2 className="font-heading text-sm font-medium">{t("repo_browse_page.recent_commits")}</h2>
+        <Link to={`/repos/${repoId}/commits`} state={{ repoPath: repoName }} className="text-xs font-medium text-sky-300 hover:underline">
+          {t("repo_browse_page.full_history")}
+        </Link>
+      </div>
+      <ul className="flex flex-col divide-y divide-border/60">
+        {page.commits.map((c) => (
+          <li key={c.oid} className="flex min-w-0 items-center gap-3 py-2">
+            <Link
+              to={`/repos/${repoId}/commits/${c.oid}`}
+              state={{ repoPath: repoName }}
+              className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-primary hover:underline"
+            >
+              {c.oid.slice(0, 7)}
+            </Link>
+            <Link
+              to={`/repos/${repoId}/commits/${c.oid}`}
+              state={{ repoPath: repoName }}
+              className="min-w-0 flex-1 truncate text-sm hover:underline"
+              title={c.message}
+            >
+              {c.message.split("\n")[0]}
+            </Link>
+            <span className="shrink-0 text-xs text-muted-foreground">
+              {c.author.name} · {timeAgo(new Date(c.author_time), i18n.language)}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </Card>
   );
 }
