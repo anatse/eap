@@ -172,6 +172,7 @@ pub mod change_trace;
 pub mod adoption;
 pub mod task_history;
 pub mod edit_scope;
+pub mod knowledge_store;
 pub mod validation_services;
 mod jenkins_runner;
 pub mod tool_skills;

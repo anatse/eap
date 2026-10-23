@@ -137,8 +137,8 @@ use super::*;
     /// A stand-in for the model that has no network and no bundle: a bag of words hashed into 384 dimensions,
     /// so two texts that share words are near. It says nothing about what the real model does; it lets the
     /// indexer, the store and the tool be proved end to end on a real repository and a real database.
-    struct BagOfWordsEmbedder {
-        calls: std::sync::atomic::AtomicUsize,
+    pub(super) struct BagOfWordsEmbedder {
+        pub(super) calls: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
