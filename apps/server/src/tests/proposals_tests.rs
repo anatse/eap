@@ -440,8 +440,8 @@ use super::*;
             "post_comment",
             serde_json::json!({
                 "repo_id": fixture.repo_id.as_uuid(),
-                "mr_id": Uuid::new_v4(),
-                "parent_id": issue_id,
+                "mr_id": mr_id,
+                "parent_id": Uuid::new_v4(),
                 "body": "The correction is included in this revision."
             }),
         )
