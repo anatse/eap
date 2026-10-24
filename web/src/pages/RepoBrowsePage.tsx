@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, History, ListTodo, Lock, MessageSquare, Network, RefreshCw, ScrollText, Settings, ShieldAlert, ShieldCheck, Tag, UserRound, Webhook, Workflow } from "lucide-react";
+import { AlertCircle, Code, Eye, UserRound } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
-import { getBlob, getRepo, getCommits, getTree, isNotFound, type BlobContent, type CommitLogPage, type TreeEntry } from "@/api";
-import { timeAgo } from "@/lib/timeago";
+import { getBlob, getRepo, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
 import { highlight } from "@/highlight";
 import { formatSize } from "@/lib/format";
 import { BlameView } from "@/components/BlameView";
@@ -15,10 +14,10 @@ import { ForkRepoDialog } from "@/components/ForkRepoDialog";
 import { Markdown } from "@/components/Markdown";
 import { ReadmePreview } from "@/components/ReadmePreview";
 import { RefSwitcher } from "@/components/RefSwitcher";
+import { RepoHeader, RepoTabs } from "@/components/RepoShell";
 import { RepoStatsSidebar } from "@/components/RepoStatsSidebar";
 import { RepoTree } from "@/components/RepoTree";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import {
   Breadcrumb,
   BreadcrumbItem,
@@ -73,14 +72,9 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   // had the real path either. When `location.state` doesn't have it,
   // ask the server for the real thing instead of ever trusting the
   // placeholder as if it were real.
-  const [fetchedRepo, setFetchedRepo] = useState<{ path: string; org_id?: string; description?: string | null; visibility?: string } | null>(null);
+  const [fetchedRepo, setFetchedRepo] = useState<{ path: string; org_id?: string; visibility?: string } | null>(null);
   useEffect(() => {
-    // The fetch serves two masters: the real repo path for the breadcrumb/
-    // clone dialog, and the header's own description + visibility badge
-    // (both real `RepoResponse` fields). Arriving via `location.state`
-    // already knows the path, but not the details -- so the fetch now runs
-    // once per repo regardless of how the page was entered.
-    if (fetchedRepo) return;
+    if (locationState?.repoPath) return;
     let cancelled = false;
     // User-reported: landing here without `location.state.repoPath` (a
     // direct link, a refresh, browser back/forward) sometimes left the
@@ -96,7 +90,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
     const load = (isRetry: boolean) => {
       getRepo(repoId)
         .then((repo) => {
-          if (!cancelled) setFetchedRepo({ path: repo.path, org_id: repo.org_id, description: repo.description, visibility: repo.visibility });
+          if (!cancelled) setFetchedRepo({ path: repo.path, org_id: repo.org_id, visibility: repo.visibility });
         })
         .catch((error: unknown) => {
           if (cancelled) return;
@@ -113,7 +107,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
     return () => {
       cancelled = true;
     };
-  }, [repoId, fetchedRepo]);
+  }, [repoId, locationState?.repoPath]);
   // Never a truncated placeholder -- `undefined` here is the genuine
   // "still loading, or the fetch above failed" case, which `CloneUrls`
   // already renders as its own safe "<clone URL>" placeholder rather
@@ -123,11 +117,6 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   const repoName = realRepoPath ?? `${repoId.slice(0, 8)}…`;
   const path = splatPath ?? "";
   const segments = path ? path.split("/") : [];
-  const pathname = location.pathname;
-  // `/repos/:id/<section>/...` -- the segment right after the repo id
-  // decides which tab (or tool link) the header highlights. `tree` and
-  // `blob` are both the Code tab.
-  const section = pathname.split("/")[3] ?? "tree";
   const currentRef = searchParams.get("ref") ?? "";
   const refQuery = currentRef ? `?ref=${encodeURIComponent(currentRef)}` : "";
   const browseLayoutRef = useRef<HTMLDivElement>(null);
@@ -288,138 +277,72 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
     // forms, settings), this one's own content (the tree pane + a long code
     // line) genuinely benefits from real estate a fixed narrow column wastes
     // on anything wider than a laptop screen.
-    <div className="px-6 py-8">
-      <div className="mb-4">
-        <Breadcrumb className="min-w-0">
-          <BreadcrumbList>
-            <BreadcrumbItem>
+    <div className="px-6 py-6">
+      <Breadcrumb className="mb-3 min-w-0">
+        <BreadcrumbList>
+          <BreadcrumbItem>
+            <BreadcrumbLink asChild>
+              <Link to="/">{t("common.repositories")}</Link>
+            </BreadcrumbLink>
+          </BreadcrumbItem>
+          <BreadcrumbSeparator />
+          <BreadcrumbItem>
+            {segments.length === 0 ? (
+              <BreadcrumbPage className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom">{repoName}</BreadcrumbPage>
+            ) : (
               <BreadcrumbLink asChild>
-                <Link to="/">{t("common.repositories")}</Link>
+                <Link
+                  to={`/repos/${repoId}/tree${refQuery}`}
+                  state={{ repoPath: repoName }}
+                  className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom"
+                >
+                  {repoName}
+                </Link>
               </BreadcrumbLink>
-            </BreadcrumbItem>
-            <BreadcrumbSeparator />
-            <BreadcrumbItem>
-              {segments.length === 0 ? (
-                <BreadcrumbPage className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom">{repoName}</BreadcrumbPage>
-              ) : (
-                <BreadcrumbLink asChild>
-                  <Link
-                    to={`/repos/${repoId}/tree${refQuery}`}
-                    state={{ repoPath: repoName }}
-                    className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom"
-                  >
-                    {repoName}
-                  </Link>
-                </BreadcrumbLink>
-              )}
-            </BreadcrumbItem>
-            {segments.map((segment, i) => (
-              <span key={i} className="contents">
-                <BreadcrumbSeparator />
-                <BreadcrumbItem>
-                  {i === segments.length - 1 ? (
-                    <BreadcrumbPage className="font-mono">{segment}</BreadcrumbPage>
-                  ) : (
-                    <BreadcrumbLink asChild>
-                      <Link to={crumbHref(repoId, segments, i, refQuery)} state={{ repoPath: repoName }} className="font-mono">
-                        {segment}
-                      </Link>
-                    </BreadcrumbLink>
-                  )}
-                </BreadcrumbItem>
-              </span>
-            ))}
-          </BreadcrumbList>
-        </Breadcrumb>
-        <div className="mt-3 flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <h1 className="flex items-center gap-2 font-heading text-xl font-semibold">
-              <span className="truncate font-mono">{repoName}</span>
-              {fetchedRepo?.visibility && <Badge variant="outline" className="shrink-0 font-mono text-xs">{fetchedRepo.visibility}</Badge>}
-            </h1>
-            {fetchedRepo?.description && <p className="mt-1 truncate text-sm text-muted-foreground">{fetchedRepo.description}</p>}
-          </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <RefSwitcher
-              repoId={repoId}
-              currentRef={currentRef}
-              // `setSearchParams` navigates but does not carry `location.state`
-              // forward on its own (a real gap found by hand, not assumed) --
-              // without forwarding it explicitly here, switching branches
-              // drops the friendly repo name and the breadcrumb falls back to
-              // the truncated-UUID display, same class of bug UI-1c's own
-              // breadcrumb-state gap was.
-              onChange={(ref) => setSearchParams(ref ? { ref } : {}, { state: location.state })}
-            />
-            <Button variant="outline" size="sm" className="h-8" onClick={() => setCloneOpen(true)}>
-              <Code className="size-3.5 text-muted-foreground" />
-              {t("repo_nav.code")}
-            </Button>
-            <Button variant="outline" size="sm" className="h-8" onClick={() => setForkOpen(true)}>
-              <GitFork className="size-3.5 text-muted-foreground" />
-              {t("repo_nav.fork")}
-            </Button>
-          </div>
+            )}
+          </BreadcrumbItem>
+          {segments.map((segment, i) => (
+            <span key={i} className="contents">
+              <BreadcrumbSeparator />
+              <BreadcrumbItem>
+                {i === segments.length - 1 ? (
+                  <BreadcrumbPage className="font-mono">{segment}</BreadcrumbPage>
+                ) : (
+                  <BreadcrumbLink asChild>
+                    <Link to={crumbHref(repoId, segments, i, refQuery)} state={{ repoPath: repoName }} className="font-mono">
+                      {segment}
+                    </Link>
+                  </BreadcrumbLink>
+                )}
+              </BreadcrumbItem>
+            </span>
+          ))}
+        </BreadcrumbList>
+      </Breadcrumb>
+
+      {/* AEP 2.0: one repo header + one underlined tab row, per the approved
+          canvas redesign -- the old same-weight button strip (17 bordered
+          buttons) is gone; rare instruments live in the tabs' "Ещё" menu. */}
+      <div className="mb-3 flex flex-col gap-3">
+        <RepoHeader repoId={repoId} repoName={repoName} visibility={fetchedRepo?.visibility} onFork={() => setForkOpen(true)} />
+        <RepoTabs repoId={repoId} active="code" refQuery={refQuery} />
+        <div className="flex flex-wrap items-center gap-2">
+          <RefSwitcher
+            repoId={repoId}
+            currentRef={currentRef}
+            // `setSearchParams` navigates but does not carry `location.state`
+            // forward on its own (a real gap found by hand, not assumed) --
+            // without forwarding it explicitly here, switching branches
+            // drops the friendly repo name and the breadcrumb falls back to
+            // the truncated-UUID display, same class of bug UI-1c's own
+            // breadcrumb-state gap was.
+            onChange={(ref) => setSearchParams(ref ? { ref } : {}, { state: location.state })}
+          />
+          <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={() => setCloneOpen(true)}>
+            <Code className="size-3.5 text-muted-foreground" />
+            {t("repo_browse_page.clone", { defaultValue: "Клонировать" })}
+          </Button>
         </div>
-        {/* One tab row with a legible split, mirroring the design and
-            the pattern GitHub established: the LEFT group works on the
-            repository's *content* (browsing, history, branches,
-            releases, MRs, tasks, conversations, the engineering docs,
-            the agent ledger); the RIGHT group (pinned to the right
-            edge) is the repository's *rights and configuration*
-            (approvals, access, branch protection, webhooks, mirrors,
-            settings). Every link keeps its role and accessible name,
-            so the e2e selectors that navigate by name are unaffected. */}
-        <nav className="mt-4 flex items-center gap-5 overflow-x-auto border-b border-border">
-          {([
-            ["tree", "code", Code],
-            ["commits", "history", History],
-            ["branches", "branches", GitBranch],
-            ["releases", "releases", Tag],
-            ["merge-requests", "merge_requests", GitPullRequest],
-            ["tasks", "tasks", ListTodo],
-            ["conversations", "conversations", MessageSquare],
-            ["architecture", "architecture", Network],
-            ["spec", "specifications", ScrollText],
-            ["product-processes", "product_processes", Workflow],
-            ["agent-activity", "agent_activity", Bot],
-            ["mirrors", "mirrors", RefreshCw],
-          ] as const).map(([sectionPath, labelKey, Icon]) => {
-            const active = sectionPath === "tree" ? section === "tree" || section === "blob" : section === sectionPath;
-            return (
-              <Link
-                key={sectionPath}
-                to={`/repos/${repoId}/${sectionPath}${refQuery}`}
-                state={{ repoPath: repoName }}
-                data-active={active}
-                className={`-mb-px flex shrink-0 items-center gap-1.5 border-b-2 pb-2 pt-1 text-sm ${active ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}
-              >
-                <Icon className="size-3.5" />
-                {t(`repo_nav.${labelKey}`)}
-              </Link>
-            );
-          })}
-          <div className="ml-auto flex shrink-0 items-center gap-5">
-            {([
-              ["approvals", "approvals", ShieldAlert],
-              ["access", "access", ShieldCheck],
-              ["branch-protection", "branch_protection", Lock],
-              ["webhooks", "webhooks", Webhook],
-              ["settings", "settings", Settings],
-            ] as const).map(([sectionPath, labelKey, Icon]) => (
-              <Link
-                key={sectionPath}
-                to={`/repos/${repoId}/${sectionPath}`}
-                state={{ repoPath: repoName }}
-                data-active={section === sectionPath}
-                className={`-mb-px flex shrink-0 items-center gap-1.5 border-b-2 pb-2 pt-1 text-sm ${section === sectionPath ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}
-              >
-                <Icon className="size-3.5" />
-                {t(`repo_nav.${labelKey}`)}
-              </Link>
-            ))}
-          </div>
-        </nav>
       </div>
 
       <ForkRepoDialog
@@ -510,14 +433,6 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
                 now shows only the current directory's own README (or the
                 honest "no README" notice), matching GitHub's own newer
                 split-pane browse view. */}
-            {/* The design's recent-commits strip: the newest real page
-                of the default/current branch's history, above the README
-                -- the same real log CommitHistoryPage reads, just in its
-                scan-friendly form. Root of the tree only (the README is
-                also a root-only feature); hidden entirely when the repo
-                has no commits yet. */}
-            {!loading && mode === "tree" && path === "" && <RecentCommits repoId={repoId} currentRef={currentRef} repoName={repoName} />}
-
             {!loading && mode === "tree" && entries && <ReadmePreview repoId={repoId} repoPath={repoName} path={path} refName={currentRef} entries={entries} />}
 
             {!loading && mode === "blob" && blob && (
@@ -654,62 +569,5 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
         </DialogContent>
       </Dialog>
     </div>
-  );
-}
-
-/// The design's recent-commits strip (the newest real page of the
-/// branch's history, rendered above the README): same `getCommits` log
-/// CommitHistoryPage reads, same real per-commit data -- just the
-/// scan-friendly subset. A "not found" (no commits yet) or any fetch
-/// failure simply hides the strip: absence of history is a normal
-/// state here, not an error worth a scary alert.
-function RecentCommits({ repoId, currentRef, repoName }: { repoId: string; currentRef: string; repoName: string }) {
-  const { t, i18n } = useTranslation();
-  const [page, setPage] = useState<CommitLogPage | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    getCommits(repoId, { ref: currentRef || undefined, limit: 5 })
-      .then((result) => {
-        if (!cancelled && !isNotFound(result)) setPage(result);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [repoId, currentRef]);
-  if (!page || page.commits.length === 0) return null;
-  return (
-    <Card className="mb-4 p-4">
-      <div className="mb-2 flex items-center justify-between">
-        <h2 className="font-heading text-sm font-medium">{t("repo_browse_page.recent_commits")}</h2>
-        <Link to={`/repos/${repoId}/commits`} state={{ repoPath: repoName }} className="text-xs font-medium text-muted-foreground hover:text-foreground hover:underline">
-          {t("repo_browse_page.full_history")}
-        </Link>
-      </div>
-      <ul className="flex flex-col divide-y divide-border/60">
-        {page.commits.map((c) => (
-          <li key={c.oid} className="flex min-w-0 items-center gap-3 py-2">
-            <Link
-              to={`/repos/${repoId}/commits/${c.oid}`}
-              state={{ repoPath: repoName }}
-              className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-primary/80 hover:underline"
-            >
-              {c.oid.slice(0, 7)}
-            </Link>
-            <Link
-              to={`/repos/${repoId}/commits/${c.oid}`}
-              state={{ repoPath: repoName }}
-              className="min-w-0 flex-1 truncate text-sm hover:underline"
-              title={c.message}
-            >
-              {c.message.split("\n")[0]}
-            </Link>
-            <span className="shrink-0 text-xs text-muted-foreground">
-              {c.author.name} · {timeAgo(new Date(c.author_time), i18n.language)}
-            </span>
-          </li>
-        ))}
-      </ul>
-    </Card>
   );
 }

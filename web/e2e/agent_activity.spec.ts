@@ -39,6 +39,7 @@ test("a real MCP-recorded agent action is visible on the Agent Activity page", a
   const fixture = await seedAgentActivityFixture(accessToken!, org.id);
 
   await page.goto("/");
+  await page.getByPlaceholder(/Find a repository/).fill(fixture.repoPath);
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
 

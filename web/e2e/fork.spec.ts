@@ -43,6 +43,7 @@ test("fork a real repo from its browse page and land on the real fork", async ({
   const forkPath = `${fixture.repoPath}-fork-${Date.now()}`;
 
   await page.goto("/");
+  await page.getByPlaceholder(/Find a repository/).fill(fixture.repoPath);
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
 

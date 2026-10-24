@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertCircle, ArrowUp, Bot, FileCode, Pencil, ShieldCheck, Trash2, Wrench } from "lucide-react";
+import { AlertCircle, ArrowUp, Bot, FileCode, Maximize2, MessageSquare, Pencil, Pin, PinOff, ShieldCheck, Trash2, Wrench, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams } from "react-router";
 import {
@@ -26,6 +26,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Markdown } from "@/components/Markdown";
+import { useConversationDock } from "@/components/ConversationDock";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -56,15 +57,31 @@ function shortSha(sha: string): string {
   return sha.length > 8 ? sha.slice(0, 8) : sha;
 }
 
+export function RepoConversationPage() {
+  const { repoId = "", sessionId = "" } = useParams<{ repoId: string; sessionId: string }>();
+  return <ConversationView key={`${repoId}:${sessionId}`} repoId={repoId} sessionId={sessionId} variant="page" />;
+}
+
+/// Ready-made first questions for an empty exploration: a blank box with
+/// "start a dialogue" left a person guessing what the explorer can answer.
+const EXPLORE_SUGGESTIONS = ["suggest_overview", "suggest_modules", "suggest_entry"] as const;
+
 /// `mvp-ai-programming-path` tasks 3.1/3.2: the ordered protocol events
 /// (message/tool/provenance/request), read live off the durable store over
 /// SSE. The stream reconnects on its own with `Last-Event-ID`, so a dropped
 /// connection restores history instead of losing or duplicating it; the
 /// durability itself lives in Postgres, not in this connection.
-export function RepoConversationPage() {
+///
+/// One view, two places: the conversation's own page, and the dock on the
+/// right edge of the app where a pinned conversation stays open while the
+/// person works elsewhere (`ConversationDock`). The dock variant drops the
+/// breadcrumb and fits the narrow column; everything it can do is the same.
+export function ConversationView({ repoId, sessionId, variant }: { repoId: string; sessionId: string; variant: "page" | "dock" }) {
   const { t, i18n } = useTranslation();
-  const { repoId = "", sessionId = "" } = useParams<{ repoId: string; sessionId: string }>();
   const navigate = useNavigate();
+  const dock = useConversationDock();
+  const pinned = dock?.isPinned(repoId, sessionId) ?? false;
+  const inDock = variant === "dock";
   const repoName = useRepoDisplayName(repoId);
   const usersBySub = useUserDirectory();
   const [mySubject, setMySubject] = useState<string | null>(null);
@@ -86,7 +103,7 @@ export function RepoConversationPage() {
   // read while it is not finished, and how long it has waited. "Request sent" alone left a person guessing
   // whether it had reached anyone.
   const [requestStatus, setRequestStatus] = useState<{ status: AgentTaskInfo["status"] | "unknown"; sinceMs: number } | null>(null);
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const logRef = useRef<HTMLDivElement>(null);
   // State updates render asynchronously, so this ref closes the same-tick double-submit window.
   const conversationSubmitInFlight = useRef(false);
 
@@ -110,8 +127,11 @@ export function RepoConversationPage() {
     return () => controller.abort();
   }, [repoId, sessionId]);
 
+  // Scrolls the log itself, never the window: `scrollIntoView` also moved
+  // whatever page sat behind the docked conversation.
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    const log = logRef.current;
+    if (log) log.scrollTo({ top: log.scrollHeight, behavior: "smooth" });
   }, [events]);
 
   const refreshQuestions = useCallback(async () => {
@@ -224,7 +244,8 @@ export function RepoConversationPage() {
     if (!window.confirm(t("repo_conversations_page.delete_hint"))) return;
     try {
       await deleteConversationSession(repoId, sessionId);
-      navigate(`/repos/${repoId}/conversations`, { state: { repoPath: repoName } });
+      if (pinned) dock?.unpin();
+      if (!inDock) navigate(`/repos/${repoId}/conversations`, { state: { repoPath: repoName } });
     } catch (e) {
       // The platform says why it refused (an agent is still working, a version was approved).
       setError(String(e));
@@ -309,8 +330,8 @@ export function RepoConversationPage() {
   const submitDraft = () => (isIntent ? askAgentForProposal() : ask());
 
   return (
-    <div className="mx-auto flex h-[calc(100vh-2rem)] max-w-6xl flex-col px-4 py-8">
-      <div className="mb-4 flex items-center justify-between gap-2">
+    <div className={inDock ? "flex h-full min-h-0 flex-col px-3 py-3" : "mx-auto flex h-[calc(100vh-3.25rem)] max-w-6xl flex-col px-4 py-6"}>
+      {!inDock && <div className="mb-4 flex items-center justify-between gap-2">
         <Breadcrumb className="min-w-0">
           <BreadcrumbList>
             <BreadcrumbItem>
@@ -343,10 +364,30 @@ export function RepoConversationPage() {
             {t("repo_conversation_page.reconnecting")}
           </Badge>
         )}
-      </div>
+      </div>}
+
+      {inDock && (
+        <div className="mb-1 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+          <MessageSquare className="size-3.5 shrink-0" />
+          <Link to={`/repos/${repoId}/conversations`} state={{ repoPath: repoName }} className="truncate font-mono hover:text-foreground">
+            {repoName}
+          </Link>
+          {reconnecting && <span className="text-amber-700 dark:text-amber-500" role="status">· {t("repo_conversation_page.reconnecting")}</span>}
+          <span className="ml-auto flex shrink-0 items-center">
+            <Button variant="ghost" size="icon" className="size-7" asChild title={t("repo_conversation_page.dock.open_full")}>
+              <Link to={`/repos/${repoId}/conversations/${sessionId}`} state={{ repoPath: repoName }} aria-label={t("repo_conversation_page.dock.open_full")}>
+                <Maximize2 className="size-3.5" />
+              </Link>
+            </Button>
+            <Button variant="ghost" size="icon" className="size-7" onClick={() => dock?.unpin()} aria-label={t("repo_conversation_page.dock.close")} title={t("repo_conversation_page.dock.close")}>
+              <X className="size-4" />
+            </Button>
+          </span>
+        </div>
+      )}
 
       {session && (
-        <div className="mb-3 flex items-center gap-2" data-testid="conversation-heading">
+        <div className={`flex items-center gap-2 ${inDock ? "mb-2" : "mb-3"}`} data-testid="conversation-heading">
           {editingTitle ? (
             <Input
               autoFocus
@@ -362,7 +403,7 @@ export function RepoConversationPage() {
               aria-label={t("repo_conversation_page.rename")}
             />
           ) : (
-            <h1 className="truncate text-lg font-semibold">{session.title || t("repo_conversations_page.untitled")}</h1>
+            <h1 className={`truncate font-semibold ${inDock ? "text-sm" : "text-lg"}`}>{session.title || t("repo_conversations_page.untitled")}</h1>
           )}
           <Badge variant="outline" className="shrink-0" title={t(`repo_conversations_page.mode_${session.mode}_hint`)}>{t(`repo_conversations_page.mode_${session.mode}`)}</Badge>
           {isOwner && !editingTitle && (
@@ -370,8 +411,21 @@ export function RepoConversationPage() {
               <Pencil className="size-3.5" />
             </Button>
           )}
+          {dock && !inDock && !editingTitle && (
+            <Button
+              variant={pinned ? "secondary" : "ghost"}
+              size="sm"
+              className="ml-auto h-7 shrink-0 gap-1.5 text-xs text-muted-foreground"
+              onClick={() => (pinned ? dock.unpin() : dock.pin({ repoId, sessionId }))}
+              title={t(pinned ? "repo_conversation_page.dock.unpin_hint" : "repo_conversation_page.dock.pin_hint")}
+              data-testid="pin-conversation"
+            >
+              {pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
+              {t(pinned ? "repo_conversation_page.dock.unpin" : "repo_conversation_page.dock.pin")}
+            </Button>
+          )}
           {isOwner && !editingTitle && (
-            <Button variant="ghost" size="icon" className="ml-auto size-7 shrink-0 text-muted-foreground" aria-label={t("repo_conversations_page.delete")} title={t("repo_conversations_page.delete")} onClick={() => void deleteThis()} data-testid="delete-conversation">
+            <Button variant="ghost" size="icon" className={`${dock && !inDock ? "" : "ml-auto "}size-7 shrink-0 text-muted-foreground`} aria-label={t("repo_conversations_page.delete")} title={t("repo_conversations_page.delete")} onClick={() => void deleteThis()} data-testid="delete-conversation">
               <Trash2 className="size-3.5" />
             </Button>
           )}
@@ -386,14 +440,33 @@ export function RepoConversationPage() {
         </Alert>
       )}
 
-      <div className="flex-1 overflow-y-auto rounded-lg border">
+      <div ref={logRef} className="min-h-0 flex-1 overflow-y-auto rounded-lg border">
         {events === null && <div className="p-4 text-sm text-muted-foreground">{t("repo_conversation_page.loading")}</div>}
-        {events && events.length === 0 && <div className="p-4 text-sm text-muted-foreground">{t("repo_conversation_page.empty")}</div>}
+        {events && events.length === 0 && (
+          <div className="flex flex-col gap-3 p-4 text-sm text-muted-foreground">
+            <p>{isIntent ? t("repo_conversation_page.empty_intent") : t("repo_conversation_page.empty")}</p>
+            {!isIntent && session && (
+              <div className="flex flex-col items-start gap-1.5">
+                {EXPLORE_SUGGESTIONS.map((key) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className="rounded-full border px-3 py-1 text-left text-xs text-foreground transition-colors hover:bg-accent"
+                    onClick={() => setDraft(t(`repo_conversation_page.${key}`))}
+                  >
+                    {t(`repo_conversation_page.${key}`)}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         {events && events.length > 0 && (
           <ul className="flex flex-col gap-1 p-3">
             {events.map((event) => (
               <ConversationEventRow
                 key={event.id}
+                repoId={repoId}
                 event={event}
                 isMine={event.actor_subject === mySubject}
                 actorName={resolveDisplayName(usersBySub, event.actor_subject)}
@@ -404,7 +477,6 @@ export function RepoConversationPage() {
             ))}
           </ul>
         )}
-        <div ref={bottomRef} />
       </div>
 
       {isIntent && session?.intent_sha && session.spec_sha && (
@@ -563,9 +635,8 @@ function ActionBar({ repoId, session, enabled, approvedAt, onSubmitted }: { repo
   );
 }
 
-export function ConversationEventRow({ event, isMine, actorName, locale, question, onAskAgain }: { event: ConversationEventInfo; isMine: boolean; actorName: string; locale: string; question?: QuestionInfo; onAskAgain?: (text: string) => void }) {
+export function ConversationEventRow({ repoId, event, isMine, actorName, locale, question, onAskAgain }: { repoId: string; event: ConversationEventInfo; isMine: boolean; actorName: string; locale: string; question?: QuestionInfo; onAskAgain?: (text: string) => void }) {
   const { t } = useTranslation();
-  const { repoId = "" } = useParams<{ repoId: string }>();
   const time = new Date(event.created_at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
 
   const payload = (typeof event.payload === "object" && event.payload !== null ? event.payload : {}) as Record<string, unknown>;
@@ -703,11 +774,19 @@ export function ConversationEventRow({ event, isMine, actorName, locale, questio
     // is a human message.
     const Icon = event.kind === "tool" ? Wrench : event.kind === "provenance" ? FileCode : ShieldCheck;
     return (
-      <li className="flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground">
-        <Icon className="size-3.5 shrink-0" />
-        <span className="font-medium">{t(`repo_conversation_page.event_kind.${event.kind}`)}</span>
-        <span className="truncate font-mono">{JSON.stringify(event.payload)}</span>
-        <span className="ml-auto shrink-0">{time}</span>
+      <li className="px-2 py-1 text-xs text-muted-foreground">
+        {/* The raw payload is for whoever debugs the protocol: folded away
+            by default, so a reader sees one quiet line, not a JSON wall. */}
+        <details>
+          <summary className="flex cursor-pointer list-none items-center gap-2">
+            <Icon className="size-3.5 shrink-0" />
+            <span className="font-medium">{t(`repo_conversation_page.event_kind.${event.kind}`)}</span>
+            {typeof payload.action === "string" && <span className="truncate font-mono">{payload.action}</span>}
+            {typeof payload.name === "string" && <span className="truncate font-mono">{payload.name}</span>}
+            <span className="ml-auto shrink-0">{time}</span>
+          </summary>
+          <pre className="mt-1 max-h-48 overflow-auto rounded border bg-muted/40 p-2 font-mono text-[11px] whitespace-pre-wrap">{JSON.stringify(event.payload, null, 2)}</pre>
+        </details>
       </li>
     );
   }

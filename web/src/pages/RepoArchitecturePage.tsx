@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, AlertTriangle, ArrowRight, Info, Layers, Lock, Network, Pencil } from "lucide-react";
+import { AlertCircle, AlertTriangle, ArrowLeft, ArrowRight, Blocks, Cloud, Info, Layers, Lock, Network, Package, Pencil } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams } from "react-router";
 import {
@@ -297,24 +297,41 @@ function ArchitectureModel({ arch, onEditSource }: { arch: ArchitectureInfo; onE
   );
 }
 
+/// A quiet icon per element kind -- the card's shape tells the kind
+/// before its label does (fewer words on the page, same information).
+const KIND_STYLE: Record<ArchitectureElementInfo["kind"], { icon: typeof Network; tint: string }> = {
+  system: { icon: Network, tint: "text-sky-600 dark:text-sky-300 bg-sky-500/10" },
+  container: { icon: Package, tint: "text-amber-600 dark:text-amber-300 bg-amber-500/10" },
+  component: { icon: Blocks, tint: "text-violet-600 dark:text-violet-300 bg-violet-500/10" },
+  external_system: { icon: Cloud, tint: "text-emerald-600 dark:text-emerald-300 bg-emerald-500/10" },
+};
+
 function ElementCard({ element, anchorId, relations }: { element: ArchitectureElementInfo; anchorId?: string; relations: ArchitectureRelationInfo[] }) {
   const { t } = useTranslation();
+  // The design's "fewer letters" pass on relation rows: the card IS the
+  // element, so a row never repeats its name -- an outgoing relation is
+  // "→ target", an incoming one is "source →". Protocol and port merge
+  // into one chip ("https :8080" -> "https:8080"). Nothing is dropped.
   return (
     <Card id={anchorId} className="scroll-mt-4 p-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="font-medium">{element.name}</span>
-        <Badge variant="outline" className="text-xs capitalize">
+      <div className="flex flex-wrap items-center gap-2.5">
+        {(() => {
+          const { icon: KindIcon, tint } = KIND_STYLE[element.kind];
+          return (
+            <span className={`flex size-8 shrink-0 items-center justify-center rounded-lg ${tint}`}>
+              <KindIcon className="size-4" />
+            </span>
+          );
+        })()}
+        <span className="font-heading text-base font-medium">{element.name}</span>
+        <Badge variant="outline" className="text-[10px] uppercase tracking-wide text-muted-foreground">
           {element.kind.replace("_", " ")}
         </Badge>
-        {element.parent && (
-          <span className="text-xs text-muted-foreground">
-            {t("repo_architecture_page.in")} {element.parent}
-          </span>
-        )}
+        {element.parent && <span className="text-xs text-muted-foreground">{t("repo_architecture_page.in")} {element.parent}</span>}
       </div>
 
       {element.bindings.length > 0 && (
-        <ul className="mt-2 flex flex-col gap-1">
+        <ul className="mt-3 flex flex-col gap-1">
           {element.bindings.map((binding, i) => (
             <li key={i} className="flex items-center gap-1.5 text-xs text-muted-foreground">
               {binding.visible ? (
@@ -334,30 +351,29 @@ function ElementCard({ element, anchorId, relations }: { element: ArchitectureEl
       )}
 
       {relations.length > 0 && (
-        <ul className="mt-2 flex flex-col gap-1 border-t pt-2">
-          {relations.map((relation, i) => (
-            <li key={i} className="flex flex-wrap items-center gap-1.5 text-xs">
-              <span className={relation.from === element.name ? "font-medium" : "text-muted-foreground"}>{relation.from}</span>
-              <ArrowRight className="size-3 text-muted-foreground" />
-              <span className={relation.to === element.name ? "font-medium" : "text-muted-foreground"}>{relation.to}</span>
-              {relation.kind && (
-                <Badge variant="outline" className="text-[10px]">
-                  {relation.kind}
-                </Badge>
-              )}
-              {relation.protocol && (
-                <Badge variant="secondary" className="text-[10px]">
-                  {relation.protocol}
-                </Badge>
-              )}
-              {relation.port && (
-                <Badge variant="secondary" className="text-[10px]">
-                  :{relation.port}
-                </Badge>
-              )}
-              {relation.data && <span className="text-[10px] text-muted-foreground italic">{relation.data}</span>}
-            </li>
-          ))}
+        <ul className="mt-3 flex flex-col gap-0.5 border-t pt-2">
+          {relations.map((relation, i) => {
+            const outgoing = relation.from === element.name;
+            const counterpart = outgoing ? relation.to : relation.from;
+            return (
+              <li key={i} className="-mx-2 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md px-2 py-1 text-xs hover:bg-accent/40">
+                {outgoing ? (
+                  <ArrowRight className="size-3 shrink-0 text-muted-foreground" />
+                ) : (
+                  <ArrowLeft className="size-3 shrink-0 text-muted-foreground" />
+                )}
+                <span className="font-medium">{counterpart}</span>
+                {relation.kind && <span className="font-mono text-[10px] text-muted-foreground">{relation.kind}</span>}
+                {(relation.protocol || relation.port) && (
+                  <Badge variant="secondary" className="font-mono text-[10px]">
+                    {relation.protocol ?? ""}
+                    {relation.port ? `${relation.protocol ? ":" : ""}${relation.port}` : ""}
+                  </Badge>
+                )}
+                {relation.data && <span className="text-[10px] italic text-muted-foreground">{relation.data}</span>}
+              </li>
+            );
+          })}
         </ul>
       )}
 

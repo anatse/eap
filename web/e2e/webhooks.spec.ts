@@ -84,8 +84,11 @@ test("register a webhook through the UI, see a real delivery in its log, then de
 
     // --- Register the webhook through the real UI ---
     await page.goto("/");
+    await page.getByPlaceholder(/Find a repository/).fill(fixture.repoPath);
     await page.getByRole("link", { name: fixture.repoPath }).click();
     await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
+    // Rare repo sections live under the tab row's "More" menu.
+    await page.getByRole("button", { name: "More" }).click();
     await page.getByRole("link", { name: "Webhooks" }).click();
     await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/webhooks$`));
     await expect(page.getByText("No webhooks configured.")).toBeVisible();

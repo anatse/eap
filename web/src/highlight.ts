@@ -6,6 +6,15 @@
 
 import { codeToHtml } from "shiki";
 
+/// The app is dark-first ("AEP 2.0" graphite theme, `main.tsx`'s own
+/// `dark` class), so shiki must render the matching dark grammar colors --
+/// the light theme's ink-on-paper palette is unreadable on the dark
+/// diff/code surfaces. Read live instead of hardcoded, so the promised
+/// future light-theme toggle stays one class flip away here too.
+function activeShikiTheme(): "github-dark" | "github-light" {
+  return document.documentElement.classList.contains("dark") ? "github-dark" : "github-light";
+}
+
 const EXTENSION_TO_LANG: Record<string, string> = {
   rs: "rust",
   ts: "typescript",
@@ -51,7 +60,7 @@ export function languageForPath(path: string): string {
 export async function highlight(code: string, path: string): Promise<string> {
   return codeToHtml(code, {
     lang: languageForPath(path),
-    theme: "github-light",
+    theme: activeShikiTheme(),
   });
 }
 
@@ -64,10 +73,11 @@ export async function highlight(code: string, path: string): Promise<string> {
 /// or a real language shiki's bundled grammar set doesn't cover) rather
 /// than surfacing a thrown error as a broken code block.
 export async function highlightCode(code: string, lang: string): Promise<string> {
+  const theme = activeShikiTheme();
   try {
-    return await codeToHtml(code, { lang, theme: "github-dark" });
+    return await codeToHtml(code, { lang, theme });
   } catch {
-    return codeToHtml(code, { lang: "text", theme: "github-dark" });
+    return codeToHtml(code, { lang: "text", theme });
   }
 }
 
@@ -84,7 +94,7 @@ export async function highlightCode(code: string, lang: string): Promise<string>
 export async function highlightLines(code: string, path: string): Promise<string[]> {
   const html = await codeToHtml(code, {
     lang: languageForPath(path),
-    theme: "github-light",
+    theme: activeShikiTheme(),
   });
   const doc = new DOMParser().parseFromString(html, "text/html");
   const lineSpans = doc.querySelectorAll("code > .line");

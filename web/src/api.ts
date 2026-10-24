@@ -10,17 +10,16 @@ import { config } from "./config";
 export interface RepoSummary {
   id: string;
   path: string;
+  /// Real visibility level (`RepoResponse::visibility`'s own "private" /
+  /// "internal" values) -- surfaced so the repository list can badge each
+  /// row the way the rest of the platform talks about exposure, without a
+  /// second fetch per repository.
+  visibility?: string;
   org_id?: string;
   /// Real last-activity time (`RepoResponse::updated_at`'s own doc) —
   /// the newest real ref update for a repo something has pushed to,
   /// falling back to creation time for one nothing has.
   updated_at: string;
-  /// Real `RepoResponse` fields, present on `GET /repos/{id}` (absent on
-  /// the list endpoint): the header on the repo page reads them for its
-  /// description line and visibility badge. Optional so the list-view
-  /// usage of this type stays honest about what it actually gets.
-  description?: string | null;
-  visibility?: string;
 }
 
 export interface TreeEntry {

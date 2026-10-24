@@ -45,15 +45,14 @@ test("code search, cluster nodes, and mirror sync status all reflect real backen
   // real tantivy query issued from the real UI ---
   // `seedSearchableCommit` itself polls the real search API until the
   // pushed commit is indexed (see its own doc for why the UI side can't
-  // just wait longer instead -- `SearchPage` fires one query per Enter
-  // press, doesn't retry, so the query below is guaranteed to land after
+  // just wait longer instead -- `SearchPage` fires one query per
+  // search, doesn't retry, so the query below is guaranteed to land after
   // indexing is already done, not race it).
   const { repoPath, uniqueTerm } = await seedSearchableCommit(accessToken!, org.id);
   await page.goto("/");
-  await page.getByRole("link", { name: "Search", exact: true }).click();
-  await expect(page).toHaveURL(/\/search$/);
-  await page.getByPlaceholder("Search commit messages…").fill(uniqueTerm);
-  await page.keyboard.press("Enter");
+  await page.getByRole("textbox", { name: "Search repositories and code" }).fill(uniqueTerm);
+  await page.getByRole("button", { name: /^Search commits for/ }).click();
+  await expect(page).toHaveURL(/\/search\?.*type=commits/);
   await expect(page.getByText(uniqueTerm, { exact: false }).first()).toBeVisible();
   await expect(page.getByText(repoPath, { exact: true })).toBeVisible();
 
@@ -73,6 +72,8 @@ test("code search, cluster nodes, and mirror sync status all reflect real backen
   const { repoId } = await seedRepoInOrg(accessToken!, org.id);
 
   await page.goto(`/repos/${repoId}/tree`);
+  // Rare repo sections live under the tab row's "More" menu.
+  await page.getByRole("button", { name: "More" }).click();
   await page.getByRole("link", { name: "Mirrors" }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${repoId}/mirrors$`));
   await expect(page.getByText("No mirrors configured.")).toBeVisible();
