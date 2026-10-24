@@ -6570,6 +6570,10 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "amendment_target": {
+          "description": "True when the selected target is merged and the request creates a separate amendment MR.",
+          "type": "boolean"
+        },
         "instruction": {
           "description": "What the person asked the agent to write.",
           "type": "string"
@@ -6636,7 +6640,8 @@
         "task_id",
         "instruction",
         "messages",
-        "open_review_remarks"
+        "open_review_remarks",
+        "amendment_target"
       ],
       "type": "object"
     }
@@ -13400,10 +13405,19 @@
             "expected_base_sha"
           ],
           "type": "object"
-        }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "amendment_target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalRevisionTargetParam"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "client_event_id": {
           "description": "Stable idempotency key reused by the caller when retrying this request.",
           "type": "string"

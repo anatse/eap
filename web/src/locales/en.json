@@ -251,6 +251,7 @@
       "ask": "Ask the agent again",
       "revise": "Request revision",
       "revise_target": "Revise MR {{mr}} at {{sha}}",
+      "amend_target": "Amend merged MR {{mr}} at {{sha}} (new draft and plan diff)",
       "asking": "Sending…",
       "hint": "The agent reads this conversation and writes an OpenSpec proposal (a draft merge request, or a question in the conversation)",
       "requested": "Request sent, task {{task}}",

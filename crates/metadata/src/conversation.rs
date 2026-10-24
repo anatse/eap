@@ -218,6 +218,7 @@ pub struct ProposalRequest {
 pub struct ProposalRevisionTarget {
     pub merge_request_id: Uuid,
     pub expected_base_sha: String,
+    pub request_mode: String,
 }
 
 type ProposalRequestRow = (Uuid, Uuid, Uuid, String, String, String, String, Option<Uuid>, Option<String>, DateTime<Utc>);
@@ -261,52 +262,37 @@ pub async fn request_proposal(
         if target.expected_base_sha.len() != 40 || !target.expected_base_sha.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) {
             return Err(Error::InvalidInput("expected_base_sha must be a lowercase 40-character commit SHA".to_string()));
         }
-        let target_is_open_proposal: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1 FROM merge_request mr
-                WHERE mr.id = $1 AND mr.status = 'open'
-                  AND mr.source_repo_id = $2 AND mr.target_repo_id = $2
-                  AND mr.source_branch LIKE 'agent/proposal/' || $3::text || '/%'
-                  AND EXISTS (
-                      SELECT 1 FROM conversation_event event
-                      WHERE event.session_id = $3 AND event.kind = 'provenance'
-                        AND event.payload->>'action' IN ('proposal_created', 'proposal_updated')
-                        AND event.payload->>'session_id' = $3::text
-                        AND event.payload->>'merge_request_id' = mr.id::text
-                        AND event.payload->>'branch' = mr.source_branch
-                  )
-            )",
+        let target_proposal: Option<(String, String)> = sqlx::query_as(
+            "SELECT mr.status, event.payload->>'commit'
+               FROM merge_request mr
+               JOIN conversation_event event ON event.payload->>'merge_request_id' = mr.id::text
+              WHERE mr.id = $1 AND mr.status IN ('open', 'merged')
+                AND mr.source_repo_id = $2 AND mr.target_repo_id = $2
+                AND mr.source_branch LIKE 'agent/proposal/' || $3::text || '/%'
+                AND event.session_id = $3 AND event.kind = 'provenance'
+                AND event.payload->>'action' IN ('proposal_created', 'proposal_updated')
+                AND event.payload->>'session_id' = $3::text
+                AND event.payload->>'branch' = mr.source_branch
+              ORDER BY event.sequence DESC LIMIT 1",
         )
         .bind(target.merge_request_id)
         .bind(repo_id.as_uuid())
         .bind(session_id)
-        .fetch_one(pool)
-        .await
-        .map_err(|error| Error::Other(format!("failed to verify the proposal revision target: {error}")))?;
-        if !target_is_open_proposal {
-            return Err(Error::Conflict("the selected merge request is not an open proposal belonging to this conversation".to_string()));
-        }
-        let current_base: Option<String> = sqlx::query_scalar(
-            "SELECT event.payload->>'commit'
-               FROM conversation_event event
-               JOIN merge_request mr ON mr.id::text = event.payload->>'merge_request_id'
-              WHERE event.session_id = $1 AND event.kind = 'provenance'
-                AND event.payload->>'action' IN ('proposal_created', 'proposal_updated')
-                AND event.payload->>'session_id' = $1::text
-                AND event.payload->>'merge_request_id' = $2::text
-                AND event.payload->>'branch' = mr.source_branch
-              ORDER BY event.sequence DESC
-              LIMIT 1",
-        )
-        .bind(session_id)
-        .bind(target.merge_request_id)
         .fetch_optional(pool)
         .await
-        .map_err(|error| Error::Other(format!("failed to read the selected proposal base: {error}")))?;
-        if current_base.as_deref() != Some(target.expected_base_sha.as_str()) {
+        .map_err(|error| Error::Other(format!("failed to verify the proposal revision target: {error}")))?;
+        let Some((status, current_base)) = target_proposal else {
+            return Err(Error::Conflict("the selected merge request is not a proposal belonging to this conversation".to_string()));
+        };
+        if current_base != target.expected_base_sha {
             return Err(Error::Conflict("the selected proposal base is stale; reopen the current merge request and request a new revision".to_string()));
         }
-        "revision"
+        match (status.as_str(), target.request_mode.as_str()) {
+            ("open", "revision") => "revision",
+            ("merged", "amendment") => "amendment",
+            ("open" | "merged", _) => return Err(Error::Conflict("the selected proposal state does not match the requested revision or amendment mode".to_string())),
+            _ => return Err(Error::Conflict("the selected proposal is no longer open or merged".to_string())),
+        }
     } else {
         "initial"
     };
@@ -318,7 +304,7 @@ pub async fn request_proposal(
         .fetch_one(pool)
         .await
         .map_err(|e| Error::Other(format!("failed to derive the proposal task id: {e}")))?;
-    let title = format!("{}: {}", if request_mode == "revision" { "Revise" } else { "Propose" }, instruction.chars().take(80).collect::<String>());
+    let title = format!("{}: {}", match request_mode { "revision" => "Revise", "amendment" => "Amend", _ => "Propose" }, instruction.chars().take(80).collect::<String>());
     let tags = vec!["propose".to_string()];
     let task = match tasks.get(task_id).await {
         Ok(task) => task,

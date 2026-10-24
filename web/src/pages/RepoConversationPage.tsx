@@ -15,6 +15,7 @@ import {
   createConversationProposal,
   getConversationSession,
   getTask,
+  getMergeRequest,
   getCurrentUser,
   appendConversationMessage,
   deleteConversationSession,
@@ -101,6 +102,7 @@ export function ConversationView({ repoId, sessionId, variant }: { repoId: strin
   const [titleDraft, setTitleDraft] = useState("");
   const [agentProposal, setAgentProposal] = useState<{ pending: boolean; taskId: string | null }>({ pending: false, taskId: null });
   const [revisionMode, setRevisionMode] = useState(false);
+  const [proposalTargetStatus, setProposalTargetStatus] = useState<string | null>(null);
   // What is happening to the request an agent was asked to write a proposal for: the task's own status,
   // read while it is not finished, and how long it has waited. "Request sent" alone left a person guessing
   // whether it had reached anyone.
@@ -301,8 +303,18 @@ export function ConversationView({ repoId, sessionId, variant }: { repoId: strin
     return event.kind === "provenance" && (payload.action === "proposal_created" || payload.action === "proposal_updated") && typeof payload.merge_request_id === "string" && typeof payload.commit === "string";
   });
   const latestProposalPayload = latestProposal?.payload as { merge_request_id?: string; commit?: string } | undefined;
+  useEffect(() => {
+    let current = true;
+    setProposalTargetStatus(null);
+    if (latestProposalPayload?.merge_request_id) {
+      void getMergeRequest(repoId, latestProposalPayload.merge_request_id)
+        .then((mergeRequest) => { if (current) setProposalTargetStatus(mergeRequest.status); })
+        .catch(() => { if (current) setProposalTargetStatus(null); });
+    }
+    return () => { current = false; };
+  }, [latestProposalPayload?.merge_request_id, repoId]);
   const revisionTarget: ProposalRevisionTarget | undefined = revisionMode && latestProposalPayload?.merge_request_id && latestProposalPayload.commit
-    ? { merge_request_id: latestProposalPayload.merge_request_id, expected_base_sha: latestProposalPayload.commit }
+    ? { merge_request_id: latestProposalPayload.merge_request_id, expected_base_sha: latestProposalPayload.commit, request_mode: proposalTargetStatus === "merged" ? "amendment" : "revision" }
     : undefined;
 
   // In an intent conversation an answer is a turn of the dialogue with the agent: what is typed goes into the
@@ -513,7 +525,7 @@ export function ConversationView({ repoId, sessionId, variant }: { repoId: strin
           {latestProposalPayload?.merge_request_id && latestProposalPayload.commit && (
             <label className="mr-auto flex items-center gap-2 text-xs text-muted-foreground" data-testid="proposal-revision-target">
               <input type="checkbox" checked={revisionMode} disabled={agentProposal.pending || agentBusy} onChange={(event) => setRevisionMode(event.target.checked)} />
-              {t("repo_conversation_page.agent_proposal.revise_target", { mr: latestProposalPayload.merge_request_id.slice(0, 8), sha: shortSha(latestProposalPayload.commit) })}
+              {t(proposalTargetStatus === "merged" ? "repo_conversation_page.agent_proposal.amend_target" : "repo_conversation_page.agent_proposal.revise_target", { mr: latestProposalPayload.merge_request_id.slice(0, 8), sha: shortSha(latestProposalPayload.commit) })}
             </label>
           )}
           {agentProposal.taskId && (

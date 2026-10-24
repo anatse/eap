@@ -309,6 +309,8 @@ pub struct StoredExecutionPlan {
     pub created_at: DateTime<Utc>,
 }
 
+type StoredExecutionPlanVersionRow = (Uuid, Uuid, String, String, String, DateTime<Utc>, i32);
+
 /// The standing per-repository `operations` change
 /// (`SpecStore::ensure_operations_change`, REQ-AGENT-SDD-036). It has no
 /// `spec_change_id` and no `system_id`/`slug`, so it never appears in a
@@ -2753,9 +2755,9 @@ impl SpecStore {
             .collect())
     }
 
-    /// Creates (or reads) the one execution plan for one exact approved
-    /// proposal version. The unique spec_change_id plus immutable-value
-    /// comparison makes redelivery and restart safe.
+    /// Creates (or reads) an immutable execution-plan version for one exact
+    /// approved proposal. Later approved amendments append a version; older
+    /// plans remain addressable by in-flight verification sessions.
     pub async fn ensure_execution_plan(
         &self,
         spec_change_id: Uuid,
@@ -2765,31 +2767,45 @@ impl SpecStore {
         approved_proposal_commit_sha: &str,
     ) -> Result<StoredExecutionPlan> {
         let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start execution-plan transaction: {e}")))?;
-        sqlx::query(
-            "INSERT INTO spec_execution_plan
-                (spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (spec_change_id) DO NOTHING",
+        sqlx::query("SELECT id FROM spec_change WHERE id = $1 FOR UPDATE")
+            .bind(spec_change_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to lock the spec change for an execution plan: {e}")))?
+            .ok_or_else(|| Error::NotFound(format!("spec change {spec_change_id}")))?;
+        let exact: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT id, created_at FROM spec_execution_plan
+             WHERE spec_change_id = $1 AND proposal_merge_request_id = $2
+               AND approved_intent_sha = $3 AND approved_spec_sha = $4 AND approved_proposal_commit_sha = $5",
         )
-        .bind(spec_change_id)
-        .bind(proposal_merge_request_id)
-        .bind(approved_intent_sha)
-        .bind(approved_spec_sha)
-        .bind(approved_proposal_commit_sha)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| Error::Other(format!("failed to create execution plan: {e}")))?;
-        let row: (Uuid, Uuid, String, String, String, DateTime<Utc>) = sqlx::query_as(
-            "SELECT id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha, created_at
-             FROM spec_execution_plan WHERE spec_change_id = $1 FOR UPDATE",
-        )
-        .bind(spec_change_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| Error::Other(format!("failed to read execution plan: {e}")))?;
-        if row.1 != proposal_merge_request_id || row.2 != approved_intent_sha || row.3 != approved_spec_sha || row.4 != approved_proposal_commit_sha {
-            return Err(Error::Conflict(format!("execution plan for spec change {spec_change_id} is already bound to another approved proposal version")));
+        .bind(spec_change_id).bind(proposal_merge_request_id).bind(approved_intent_sha).bind(approved_spec_sha).bind(approved_proposal_commit_sha)
+        .fetch_optional(&mut *tx).await.map_err(|e| Error::Other(format!("failed to find an existing execution-plan version: {e}")))?;
+        if let Some((id, created_at)) = exact {
+            tx.commit().await.map_err(|e| Error::Other(format!("failed to commit execution-plan read: {e}")))?;
+            return Ok(StoredExecutionPlan { id, spec_change_id, proposal_merge_request_id, approved_intent_sha: approved_intent_sha.to_owned(), approved_spec_sha: approved_spec_sha.to_owned(), approved_proposal_commit_sha: approved_proposal_commit_sha.to_owned(), created_at });
         }
+        let latest: Option<StoredExecutionPlanVersionRow> = sqlx::query_as(
+            "SELECT id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha, created_at, version
+             FROM spec_execution_plan WHERE spec_change_id = $1 ORDER BY version DESC LIMIT 1 FOR UPDATE",
+        )
+        .bind(spec_change_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read the current execution plan: {e}")))?;
+        if let Some(row) = latest.as_ref()
+            && row.1 == proposal_merge_request_id && row.2 == approved_intent_sha && row.3 == approved_spec_sha && row.4 == approved_proposal_commit_sha
+        {
+            tx.commit().await.map_err(|e| Error::Other(format!("failed to commit execution-plan read: {e}")))?;
+            return Ok(StoredExecutionPlan { id: row.0, spec_change_id, proposal_merge_request_id: row.1, approved_intent_sha: row.2.clone(), approved_spec_sha: row.3.clone(), approved_proposal_commit_sha: row.4.clone(), created_at: row.5 });
+        }
+        let version = latest.map_or(1, |row| row.6 + 1);
+        let row: (Uuid, Uuid, String, String, String, DateTime<Utc>) = sqlx::query_as(
+            "INSERT INTO spec_execution_plan (spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha, version)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             RETURNING id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha, created_at",
+        )
+        .bind(spec_change_id).bind(proposal_merge_request_id).bind(approved_intent_sha).bind(approved_spec_sha).bind(approved_proposal_commit_sha).bind(version)
+        .fetch_one(&mut *tx).await.map_err(|e| Error::Other(format!("failed to append execution-plan version: {e}")))?;
         tx.commit().await.map_err(|e| Error::Other(format!("failed to commit execution plan: {e}")))?;
         Ok(StoredExecutionPlan { id: row.0, spec_change_id, proposal_merge_request_id: row.1, approved_intent_sha: row.2, approved_spec_sha: row.3, approved_proposal_commit_sha: row.4, created_at: row.5 })
     }
@@ -2801,7 +2817,7 @@ impl SpecStore {
     pub async fn get_execution_plan(&self, spec_change_id: Uuid) -> Result<Option<StoredExecutionPlan>> {
         let row: Option<ExecutionPlanRow> = sqlx::query_as(
             "SELECT id, spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha, created_at
-             FROM spec_execution_plan WHERE spec_change_id = $1",
+             FROM spec_execution_plan WHERE spec_change_id = $1 ORDER BY version DESC LIMIT 1",
         )
         .bind(spec_change_id)
         .fetch_optional(&self.db_pool)
@@ -3855,9 +3871,15 @@ mod tests {
         let first = store.ensure_execution_plan(spec_change_id, mr_id, "intent-a", "spec-a", "proposal-a").await.unwrap();
         let repeated = store.ensure_execution_plan(spec_change_id, mr_id, "intent-a", "spec-a", "proposal-a").await.unwrap();
         assert_eq!(first, repeated, "redelivery must return the same immutable plan");
-        assert!(matches!(store.ensure_execution_plan(spec_change_id, mr_id, "intent-b", "spec-a", "proposal-a").await, Err(Error::Conflict(_))));
+        let amendment_mr_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) VALUES ($1, $2, 'main', $2, 'amendment', 'Approved amendment', 'human')")
+            .bind(amendment_mr_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let amendment = store.ensure_execution_plan(spec_change_id, amendment_mr_id, "intent-b", "spec-b", "proposal-b").await.unwrap();
+        assert_ne!(amendment.id, first.id);
+        assert_eq!(store.get_execution_plan(spec_change_id).await.unwrap().unwrap(), amendment);
+        assert_eq!(store.ensure_execution_plan(spec_change_id, mr_id, "intent-a", "spec-a", "proposal-a").await.unwrap(), first, "replaying an older approval must not append or promote it");
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM spec_execution_plan WHERE spec_change_id = $1").bind(spec_change_id).fetch_one(&pool).await.unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
     }
 
     async fn insert_artifact(pool: &sqlx::PgPool, repo_id: RepoId, repository_change_id: Uuid, agent_task_id: Uuid, suffix: &str) -> (String, Uuid) {

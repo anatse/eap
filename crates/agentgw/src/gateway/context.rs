@@ -267,7 +267,7 @@ impl AgentGateway {
         let internal = |what: &str, e: &dyn std::fmt::Display| McpError::internal_error(format!("failed to read {what}: {e}"), None);
         // The commit the human approved (the proposal branch tip recorded in the execution
         // plan); a change without a plan falls back to its repository snapshot.
-        let row: Option<(String, Uuid, Option<String>, Option<String>)> = sqlx::query_as("SELECT change.slug, change.repo_id, plan.approved_proposal_commit_sha, snapshot.base_sha FROM spec_change change LEFT JOIN spec_execution_plan plan ON plan.spec_change_id = change.id LEFT JOIN spec_change_snapshot snapshot ON snapshot.spec_change_id = change.id AND snapshot.repo_id = change.repo_id WHERE change.id = $1 AND change.system_id = $2")
+        let row: Option<(String, Uuid, Option<String>, Option<String>)> = sqlx::query_as("SELECT change.slug, change.repo_id, plan.approved_proposal_commit_sha, snapshot.base_sha FROM spec_change change LEFT JOIN LATERAL (SELECT approved_proposal_commit_sha FROM spec_execution_plan WHERE spec_change_id = change.id ORDER BY version DESC LIMIT 1) plan ON TRUE LEFT JOIN spec_change_snapshot snapshot ON snapshot.spec_change_id = change.id AND snapshot.repo_id = change.repo_id WHERE change.id = $1 AND change.system_id = $2")
             .bind(spec_change_id).bind(system_id).fetch_optional(&self.db_pool).await.map_err(|e| internal("the change pin", &e))?;
         let Some((slug, repo_uuid, approved, snapshot)) = row else { return Ok(serde_json::json!({ "available": false, "reason": "the change was not found" })) };
         let (base_sha, pinned_by) = match (approved, snapshot) {

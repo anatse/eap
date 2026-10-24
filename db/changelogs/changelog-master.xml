@@ -243,4 +243,5 @@
     <include file="0222-managed-task-recovery.sql" relativeToChangelogFile="true"/>
     <include file="0223-review-follow-up-reply-idempotency.sql" relativeToChangelogFile="true"/>
     <include file="0224-explicit-proposal-revision-request.sql" relativeToChangelogFile="true"/>
+    <include file="0225-proposal-amendment-plans.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
