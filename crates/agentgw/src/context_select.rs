@@ -176,7 +176,9 @@ pub fn select(input: &SelectionInput) -> Selection {
     let mut scope: Vec<&ScopeFileInput> = input.edit_scope.iter().collect();
     scope.sort_by(|a, b| (via_rank(&a.via), &a.path, &a.repository_id).cmp(&(via_rank(&b.via), &b.path, &b.repository_id)));
     for file in scope {
-        let key = format!("scope_file:{}", file.path);
+        // The path of a file the token may not see is itself out of reach (REQ-CFB-004): the entry says that something is hidden, one for all.
+        let hidden = file.content.is_none() && file.unavailable_reason.as_deref() == Some("path_scope");
+        let key = if hidden { "scope_file:(outside the path scope of the token)".to_owned() } else { format!("scope_file:{}", file.path) };
         if items.iter().any(|item| item.key == key) || unavailable.iter().any(|gone: &Unavailable| gone.key == key) {
             continue;
         }
@@ -330,6 +332,22 @@ mod tests {
         // sha256("a"), computed outside this module.
         assert_eq!(a.digest, "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb");
         assert_eq!(LANE, "deterministic");
+    }
+
+    /// The name of a file outside the path scope of the caller's token is a leak (decision of 2026-10-24, REQ-CFB-004): the entry
+    /// stays, so that the caller sees that part of the task's links is hidden, and it carries no path.
+    #[test]
+    fn a_file_outside_the_path_scope_of_the_token_is_listed_without_its_path() {
+        let hidden = |path: &str, via: &str| ScopeFileInput { unavailable_reason: Some("path_scope".to_owned()), ..scope(path, via, None) };
+        let mut selection_input = input();
+        selection_input.edit_scope.extend([hidden("secret/outside.rs", "source"), hidden("secret/also.rs", "symbol:S")]);
+        let selection = select(&selection_input);
+        let shown = format!("{selection:?}");
+        assert!(!shown.contains("secret/"), "a path outside the scope is in the selection: {shown}");
+        let hidden_entries: Vec<&Unavailable> = selection.unavailable.iter().filter(|gone| gone.reason == "path_scope").collect();
+        assert_eq!(hidden_entries.len(), 1, "the hidden files are one entry, which says that something is hidden: {:?}", selection.unavailable);
+        // A file that is only not found is still named: its path is the task's own and was never out of the caller's reach.
+        assert!(selection.unavailable.iter().any(|gone| gone.key == "scope_file:crates/gone.rs" && gone.reason == "not_found"));
     }
 
     #[test]

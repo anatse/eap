@@ -100,5 +100,9 @@ use super::*;
             let outside: Vec<String> = manifest[list].as_array().unwrap().iter().filter(|entry| entry["kind"] != "change_file" && entry["key"].as_str().is_some_and(|key| key.contains("other/"))).map(|entry| entry["key"].to_string()).collect();
             assert!(outside.is_empty(), "a path outside the token's scope is in `{list}`: {outside:?}");
         }
+        // The file the task names outside the scope is not named either: the entry says that something is hidden, and no more.
+        let unavailable = manifest["unavailable"].as_array().unwrap();
+        assert!(!manifest.to_string().contains("crates/scope"), "the path of a file outside the token's scope is in the manifest: {manifest}");
+        assert!(unavailable.iter().any(|gone| gone["reason"] == "path_scope" && gone["key"].as_str().is_some_and(|key| key.starts_with("scope_file:"))), "the hidden file leaves no trace at all: {unavailable:?}");
         assert!(!answer["contents"].to_string().contains("COMPILE-SCOPE-FILE") && !answer["contents"].to_string().contains("other/"), "text of a path outside the scope was returned: {}", answer["contents"]);
     }
