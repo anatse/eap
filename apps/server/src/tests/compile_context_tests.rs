@@ -273,3 +273,47 @@ use sha2::{Digest as _, Sha256};
         let gone = manifest["unavailable"].as_array().unwrap().iter().find(|gone| gone["key"] == "change_files").unwrap_or_else(|| panic!("the missing change text is not named: {manifest}"));
         assert!(gone["reason"].as_str().is_some_and(|reason| reason.contains("neither an approved proposal commit nor a snapshot")), "{gone}");
     }
+
+    /// A word in backticks leads to files only when it looks like an identifier, and a name the text search finds in more than
+    /// five files points to none of them; the name is said in `unavailable` (CF-D9, REQ-CFB-001). A rare identifier still works.
+    #[tokio::test]
+    async fn a_plain_word_and_a_crowded_name_do_not_pull_files_into_the_scope_but_a_rare_name_does() {
+        let fixture = adopted().await;
+        let Adopted { state, app, repo_id, spec_change_id, task_id, agent, .. } = &fixture;
+        let dir = fixture._work.path().to_str().unwrap().to_owned();
+        let write = |path: &str, text: &str| {
+            let full = fixture._work.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        // `digest` is a plain word found in two files: only its shape keeps it out. `crowded_name` has the shape of an identifier
+        // and sits in seven files: only its frequency keeps it out. `rare_name` has the shape and sits in two.
+        for n in 1..=2 {
+            write(&format!("crates/shape/d{n}.rs"), "let digest = 1; // PLAIN-WORD-FILE\n");
+        }
+        for n in 1..=7 {
+            write(&format!("crates/crowd/c{n}.rs"), "let a = crowded_name(); // CROWDED-FILE\n");
+        }
+        write("crates/rare/r1.rs", "pub fn rare_name() {} // RARE-DEFINITION\n");
+        write("crates/rare/r2.rs", "let b = rare_name(); // RARE-USE\n");
+        run_git(&["add", "."], &dir).await;
+        run_git(&["commit", "-m", "files the task names by their words"], &dir).await;
+        run_git(&["push", state.storage.repo_dir(*repo_id).to_str().unwrap(), "main"], &dir).await;
+        let sha = String::from_utf8(tokio::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&dir).output().await.unwrap().stdout).unwrap().trim().to_owned();
+        sqlx::query("UPDATE spec_change_snapshot SET base_sha = $1 WHERE spec_change_id = $2").bind(&sha).bind(spec_change_id).execute(&state.db_pool).await.unwrap();
+        sqlx::query("UPDATE agent_task SET description = 'Change `digest`, `crowded_name` and `rare_name`.' WHERE id = $1").bind(task_id).execute(&state.db_pool).await.unwrap();
+
+        let answer = mcp_as(app, agent, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 200_000})).await;
+        let manifest = &answer["result"]["structuredContent"]["manifest"];
+        assert!(manifest.is_object(), "{answer}");
+        let keys = |list: &str| -> Vec<String> { manifest[list].as_array().unwrap().iter().map(|entry| entry["key"].as_str().unwrap().to_owned()).collect() };
+        let (items, left_out, unavailable) = (keys("items"), keys("left_out"), keys("unavailable"));
+        let named = |prefix: &str| items.iter().chain(&left_out).any(|key| key.starts_with(prefix));
+        assert!(items.iter().any(|key| key == "scope_file:crates/rare/r1.rs"), "a rare identifier must still lead to its definition: {items:?}");
+        assert!(!named("scope_file:crates/shape/"), "a plain word led to files: {items:?} {left_out:?}");
+        assert!(!named("scope_file:crates/crowd/"), "a name found in seven files led to files: {items:?} {left_out:?}");
+        assert!(unavailable.iter().any(|key| key == "symbol:crowded_name"), "the crowded name is not said: {unavailable:?}");
+        let said = manifest["unavailable"].as_array().unwrap().iter().find(|gone| gone["key"] == "symbol:crowded_name").unwrap();
+        assert_eq!(said["reason"], "ambiguous_symbol", "{said}");
+        assert!(!unavailable.iter().any(|key| key.contains("digest")), "a plain word is dropped without a trace: {unavailable:?}");
+    }
