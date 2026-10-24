@@ -49,7 +49,7 @@ ALTER TABLE agent_task_event DROP CONSTRAINT agent_task_event_kind_check;
 ALTER TABLE agent_task_event ADD CONSTRAINT agent_task_event_kind_check CHECK (kind IN (
     'created', 'claimed', 'released', 'blocked', 'reopened', 'completed', 'cancelled',
     'dispatched', 'waiting', 'run_started', 'run_finished', 'retry_scheduled', 'escalated', 'mr_linked', 'diagnostic',
-    'recovery_requested', 'recovery_confirmed'
+    'definition_changed', 'recovery_requested', 'recovery_confirmed'
 ));
 
 --rollback DROP INDEX managed_task_recovery_due_idx;
