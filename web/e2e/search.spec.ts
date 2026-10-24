@@ -1,8 +1,8 @@
 import { test, expect } from "@playwright/test";
 
-// The page is titled "Code search", so a query typed on it must search the files, not commit
-// messages: the header link opens /search without a `type`, and the first Enter used to hit
-// /search/commits, so the file results only appeared after a click on the other tab.
+// A query typed into the command bar and sent with Enter (nothing picked in the dropdown) opens
+// the full results page on the code tab: the page is titled "Code search", so it must search the
+// files, not commit messages.
 test("a query typed on the search page searches the code at once", async ({ page }) => {
   await page.goto("/");
   await Promise.all([
@@ -14,12 +14,8 @@ test("a query typed on the search page searches the code at once", async ({ page
   await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
   await expect(page.getByRole("heading", { name: "Repositories" })).toBeVisible();
 
-  await page.getByRole("link", { name: /Search/ }).first().click();
-  await expect(page).toHaveURL(/\/search$/);
-  await expect(page.getByRole("tab", { name: "Code" })).toHaveAttribute("data-state", "active");
-
   const codeRequest = page.waitForRequest((r) => r.url().includes("/search/code?q=lifecycle"));
-  await page.getByRole("textbox").first().fill("lifecycle");
+  await page.getByRole("textbox", { name: "Search repositories and code" }).fill("lifecycle");
   await page.keyboard.press("Enter");
   await codeRequest;
   await expect(page).toHaveURL(/\/search\?q=lifecycle&type=code$/);

@@ -47,6 +47,8 @@ test("branch management: create, see it in RefSwitcher's default badge, set defa
   await page.getByPlaceholder(/Find a repository/).fill(fixture.repoPath);
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
+  // Rare repo sections live under the tab row's "More" menu.
+  await page.getByRole("button", { name: "More" }).click();
   await page.getByRole("link", { name: "Branches" }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/branches$`));
   const mainRow = page.locator("li", { hasText: "main" });
@@ -80,6 +82,8 @@ test("branch management: create, see it in RefSwitcher's default badge, set defa
   await page.keyboard.press("Escape");
 
   // --- Set `release` as the new default through the real UI ---
+  // Rare repo sections live under the tab row's "More" menu.
+  await page.getByRole("button", { name: "More" }).click();
   await page.getByRole("link", { name: "Branches" }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/branches$`));
   await page.locator("li", { hasText: "release" }).getByTitle("Set as default").click();

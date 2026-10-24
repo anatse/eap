@@ -3,6 +3,8 @@ import { AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, CheckCircle2, Download, F
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate } from "react-router";
 import { createRepo, importRepo, listOrgs, listRepos, type ImportedRepo, type OrgSummary, type RepoSummary } from "@/api";
+import { timeAgo } from "@/lib/format";
+import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -25,7 +27,7 @@ const LANGUAGES = [
 ] as const;
 
 export function RepoListPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const [repos, setRepos] = useState<RepoSummary[] | null>(null);
   // Real org paths, not just ids -- found live: with only `org_id` to go
@@ -103,6 +105,26 @@ export function RepoListPage() {
 
   const pagedRepos = useMemo(() => visibleRepos.slice(0, visibleCount), [visibleRepos, visibleCount]);
 
+  // The metric strip and the "recently updated" panel read the same
+  // already-fetched list -- no extra round trips, and every number stays
+  // derived from what the table itself shows (never a second, diverging
+  // source). "Updated in the last 7 days" is the real per-repo
+  // last-push time (`updated_at`, the same signal the table's own
+  // "Last updated" column sorts by); nothing invented to fill the card.
+  const metrics = useMemo(() => {
+    const list = repos ?? [];
+    const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    return {
+      total: list.length,
+      orgs: new Set(list.map((r) => r.org_id).filter(Boolean)).size,
+      updatedThisWeek: list.filter((r) => new Date(r.updated_at).getTime() >= weekAgo).length,
+    };
+  }, [repos]);
+
+  const recentlyUpdated = useMemo(() => {
+    return [...(repos ?? [])].sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()).slice(0, 5);
+  }, [repos]);
+
   function toggleSort(key: SortKey) {
     if (sortKey === key) {
       setSortDir((d) => (d === "asc" ? "desc" : "asc"));
@@ -162,15 +184,36 @@ export function RepoListPage() {
     void load(next);
   }
 
+  function RecentRow({ repo }: { repo: RepoSummary }) {
+    const org = orgPath(repo);
+    return (
+      <Link
+        to={`/repos/${repo.id}/tree`}
+        state={{ repoPath: repo.path, orgId: repo.org_id }}
+        className="flex min-w-0 items-center gap-3 rounded-md px-2 py-2 hover:bg-accent/60"
+      >
+        <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-secondary">
+          <FolderGit2 className="size-3.5 text-muted-foreground" />
+        </span>
+        <span className="min-w-0 flex-1 truncate font-mono text-sm">{repo.path}</span>
+        {org && <Badge variant="outline" className="shrink-0">{org}</Badge>}
+        <span className="shrink-0 text-xs text-muted-foreground" title={new Date(repo.updated_at).toISOString()}>
+          {timeAgo(new Date(repo.updated_at), i18n.language)}
+        </span>
+      </Link>
+    );
+  }
+
   return (
-    <div className="mx-auto max-w-4xl px-4 py-8">
+    <div className="mx-auto max-w-6xl px-4 py-8">
       <div className="mb-4 flex items-center justify-between gap-2">
-        <h1 className="font-heading text-lg font-medium">{t("repo_list_page.title")}</h1>
+        <div className="flex items-center gap-2.5">
+          <h1 className="font-heading text-xl font-semibold">{t("repo_list_page.title")}</h1>
+          {repos && (
+            <span className="rounded-full border bg-secondary px-2 py-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">{repos.length}</span>
+          )}
+        </div>
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
-            <Plus className="size-3.5" />
-            {t("repo_list_page.new_repository")}
-          </Button>
           <Button variant="outline" size="sm" onClick={() => setImportOpen(true)}>
             <Download className="size-3.5" />
             {t("repo_list_page.import_repository")}
@@ -178,6 +221,10 @@ export function RepoListPage() {
           <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
             <RefreshCw className={loading ? "animate-spin" : ""} />
             {t("repo_list_page.refresh")}
+          </Button>
+          <Button size="sm" onClick={() => setCreateOpen(true)}>
+            <Plus className="size-3.5" />
+            {t("repo_list_page.new_repository")}
           </Button>
         </div>
       </div>
@@ -200,6 +247,35 @@ export function RepoListPage() {
 
       {repos && (
         <>
+          {/* The design's stat strip: one hairline-bordered band over the
+           * same real fetch the table renders from, values in mono -- the
+           * canvas redesign replaced the old three-card grid. */}
+          <div className="mb-6 flex border-y">
+            {([
+              [t("repo_list_page.metric_repositories"), metrics.total],
+              [t("repo_list_page.metric_organizations"), metrics.orgs],
+              [t("repo_list_page.metric_updated_this_week"), metrics.updatedThisWeek],
+            ] as const).map(([label, value], i) => (
+              <div key={label} className={cn("flex flex-1 items-baseline gap-3 px-4 py-3.5", i > 0 && "border-l")}>
+                <p className="font-heading text-2xl font-semibold tabular-nums">{value}</p>
+                <p className="text-xs text-muted-foreground">{label}</p>
+              </div>
+            ))}
+          </div>
+
+          {/* Hidden while the person filters: they are looking for one
+              repository, and the panel would only push the matches down. */}
+          {recentlyUpdated.length > 0 && !filter.trim() && (
+            <Card className="mb-6 gap-2 p-4">
+              <h2 className="font-heading text-sm font-medium">{t("repo_list_page.recent_title")}</h2>
+              <div className="flex flex-col divide-y divide-border/60">
+                {recentlyUpdated.map((repo) => (
+                  <RecentRow key={repo.id} repo={repo} />
+                ))}
+              </div>
+            </Card>
+          )}
+
           <div className="mb-3 flex flex-col gap-2 sm:flex-row">
             {repos.length > 8 && (
               <div className="relative min-w-0 flex-1">
@@ -247,21 +323,26 @@ export function RepoListPage() {
                   return (
                     <TableRow key={repo.id} className="cursor-pointer" onClick={() => navigate(`/repos/${repo.id}/tree`, { state: { repoPath: repo.path, orgId: repo.org_id } })}>
                       <TableCell>
-                        <Link
-                          to={`/repos/${repo.id}/tree`}
-                          state={{ repoPath: repo.path, orgId: repo.org_id }}
-                          className="flex items-center gap-2 hover:underline"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <FolderGit2 className="size-4 shrink-0 text-muted-foreground" />
-                          <span className="truncate font-mono text-sm">{repo.path}</span>
-                        </Link>
+                        {/* The badge sits beside the link, not in it: the link's
+                            name stays the repository path alone. */}
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Link
+                            to={`/repos/${repo.id}/tree`}
+                            state={{ repoPath: repo.path, orgId: repo.org_id }}
+                            className="flex min-w-0 items-center gap-2 hover:underline"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <FolderGit2 className="size-4 shrink-0 text-muted-foreground" />
+                            <span className="truncate font-mono text-[13px]">{repo.path}</span>
+                          </Link>
+                          {repo.visibility === "private" && <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px] text-muted-foreground">private</Badge>}
+                        </div>
                       </TableCell>
                       <TableCell>
-                        {org ? <Badge variant="outline">{org}</Badge> : <span className="text-xs text-muted-foreground">{t("repo_list_page.no_organization")}</span>}
+                        {org ? <Badge variant="outline" className="font-mono text-[11px] font-normal text-muted-foreground">{org}</Badge> : <span className="text-xs text-muted-foreground">{t("repo_list_page.no_organization")}</span>}
                       </TableCell>
-                      <TableCell className="text-sm text-muted-foreground" title={new Date(repo.updated_at).toISOString()}>
-                        {new Date(repo.updated_at).toLocaleString()}
+                      <TableCell className="text-xs text-muted-foreground tabular-nums" title={new Date(repo.updated_at).toISOString()}>
+                        {timeAgo(new Date(repo.updated_at), i18n.language)}
                       </TableCell>
                     </TableRow>
                   );

@@ -6,6 +6,12 @@ import "./i18n";
 import App from "./App.tsx";
 import { loadRuntimeConfig } from "./config";
 
+// The approved "AEP" design is a dark, deep-navy interface, so dark is
+// the app's default theme. Nothing reads/writes this class yet (no
+// toggle exists) -- a real theme switch is a follow-up, and flipping it
+// off must keep working: the light palette in `index.css` is untouched.
+document.documentElement.classList.add("dark");
+
 // Real Docker Hub feedback (`config.ts`'s own doc has the full "why"):
 // the packaged image's runtime config, if any, must land before the
 // app's first render -- every real config consumer reads it lazily at

@@ -12,7 +12,14 @@
     "signed_in_as": "Signed in as {{subject}}",
     "agent_guide": "MCP tools",
     "docs": "Documentation",
-    "mcp_setup": "Connect MCP"
+    "mcp_setup": "Connect MCP",
+    "nav_platform": "Platform",
+    "nav_agents": "Agents",
+    "nav_system": "System",
+    "brand_long": "Agentic Engineering Platform",
+    "command_search": "Search repositories and code",
+    "stat_strip_updated": "updated in the last 7 days",
+    "show_more_of": "Showing {{shown}} of {{total}}"
   },
   "repo_list_page": {
     "title": "Repositories",
@@ -55,7 +62,12 @@
       "pull_notice": "Pulls the full history from the remote before this dialog closes — large repositories may take a while. Keeps syncing on a schedule afterward until you detach it.",
       "importing": "Importing…",
       "import": "Import"
-    }
+    },
+    "metric_repositories": "Total repositories",
+    "metric_organizations": "Organizations",
+    "metric_updated_this_week": "Updated in the last 7 days",
+    "recent_title": "Recently updated",
+    "recent_empty": "Nothing has been pushed yet."
   },
   "common": {
     "repositories": "Repositories",
@@ -86,7 +98,9 @@
     "branch_protection": "Branch protection",
     "default_reviewers": "Default reviewers",
     "settings": "Settings",
-    "fork": "Fork"
+    "fork": "Fork",
+    "run_agent": "Run agent",
+    "more": "More"
   },
   "product_processes": {
     "title": "Product lifecycles",
@@ -182,7 +196,9 @@
     "cancel": "Cancel",
     "delete": "Delete",
     "delete_title": "Delete the conversation «{{name}}»?",
-    "delete_hint": "The conversation and its messages are deleted for good, and the requests it made that have not started are cancelled. A conversation an agent is working on cannot be deleted, nor one whose version a person approved."
+    "delete_hint": "The conversation and its messages are deleted for good, and the requests it made that have not started are cancelled. A conversation an agent is working on cannot be deleted, nor one whose version a person approved.",
+    "page_hint": "Talk to a platform agent: \"Explore\" asks about the repository, \"Intent\" describes a change an agent turns into a proposal.",
+    "empty_hint": "Start a conversation: ask about the repository or describe a change you have in mind — an agent will prepare a proposal."
   },
   "repo_conversation_page": {
     "loading": "Loading...",
@@ -258,7 +274,19 @@
     "rename": "Rename the conversation",
     "message_placeholder_intent": "Say what should be done, or answer the agent… (Enter to send to the agent, Shift+Enter for a new line)",
     "send_hint_intent": "Send to the agent",
-    "proposal_failed_event": "The agent could not write the proposal · run {{run}}"
+    "proposal_failed_event": "The agent could not write the proposal · run {{run}}",
+    "dock": {
+      "pin": "Pin to side",
+      "unpin": "Unpin",
+      "pin_hint": "Keep this conversation open in the right panel while you work with code, MRs and tasks",
+      "unpin_hint": "Remove the conversation from the right panel",
+      "open_full": "Open full page",
+      "close": "Close panel"
+    },
+    "empty_intent": "Describe what should change and why. The agent will ask clarifying questions and prepare a proposal.",
+    "suggest_overview": "Briefly describe what this repository does",
+    "suggest_modules": "What are the main modules and how do they connect?",
+    "suggest_entry": "Where is the application entry point?"
   },
   "repo_branch_protection_page": {
     "description": "Rules that gate merges into matching branches -- required approvals, required human approvals, required CI checks, and who may push directly. This is the Merge Gate's own real configuration."
@@ -280,7 +308,9 @@
     "source": "Source",
     "blame": "Blame",
     "resize_tree": "Resize repository files pane",
-    "submodule": "submodule"
+    "submodule": "submodule",
+    "clone": "Clone",
+    "agent_activity_title": "Agent activity"
   },
   "repo_branches_page": {
     "new_branch": "New branch",
@@ -1027,7 +1057,9 @@
         "title": "Agent transitioned a run",
         "description": "The agent advanced a run's lifecycle status."
       }
-    }
+    },
+    "title": "Agent runs",
+    "running_now": "running"
   },
   "agent_grants_page": {
     "title": "Agent grants",
@@ -1202,7 +1234,10 @@
       "applying": "Applying…",
       "applied": "Adoption applied; the plan below is refreshed.",
       "nothing_to_add": "Everything is already materialized: an apply would create no queue rows.",
-      "blocked_note": "Blocked: fixing the blockers changes the preview, not this button."
+      "blocked_note": "Blocked: fixing the blockers changes the preview, not this button.",
+      "added": "Would be added to the queue",
+      "existing": "Already in the queue ({{count}})",
+      "edges_count": "Dependency links ({{count}})"
     },
     "capabilities": "Capabilities",
     "no_capabilities_declared": "No capabilities declared.",
@@ -2017,5 +2052,13 @@
     "deleted_one": "{{count}} entry deleted.",
     "deleted_other": "{{count}} entries deleted.",
     "delete_error": "Could not delete the journals."
+  },
+  "global_search": {
+    "repositories": "Repositories",
+    "code": "Code",
+    "searching": "Searching…",
+    "no_code": "No matches in code.",
+    "all_code": "All code results for “{{q}}”",
+    "all_commits": "Search commits for “{{q}}”"
   }
 }

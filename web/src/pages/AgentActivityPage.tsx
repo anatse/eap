@@ -176,6 +176,19 @@ export function AgentActivityPage() {
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
+        {/* AEP 2.0 mockup header: the page is a dispatcher view, so the
+            title carries a live count of what is running right now --
+            the same real run list the pane below renders, never a
+            second diverging source. */}
+        <div className="mt-2 flex items-center gap-2.5">
+          <h1 className="font-heading text-xl font-semibold">{t("agent_activity_page.title", { defaultValue: "Запуски агентов" })}</h1>
+          {runs && (
+            <span className="flex items-center gap-1.5 rounded-full bg-green-500/10 px-2.5 py-0.5 font-mono text-[11px] tabular-nums text-green-500 dark:text-green-400">
+              <span className="size-1.5 rounded-full bg-green-500" />
+              {(runs ?? []).filter((r) => r.status === "running").length} {t("agent_activity_page.running_now", { defaultValue: "работают" })}
+            </span>
+          )}
+        </div>
         <p className="mt-1 text-sm text-muted-foreground">{t("agent_activity_page.description")}</p>
       </div>
 

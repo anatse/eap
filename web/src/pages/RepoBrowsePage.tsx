@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, Bot, Code, Eye, GitBranch, GitFork, GitPullRequest, History, ListTodo, Lock, MessageSquare, Network, RefreshCw, ScrollText, Settings, ShieldAlert, ShieldCheck, Tag, UserRound, Webhook, Workflow } from "lucide-react";
+import { AlertCircle, Code, Eye, UserRound } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { getBlob, getRepo, getTree, isNotFound, type BlobContent, type TreeEntry } from "@/api";
@@ -14,6 +14,7 @@ import { ForkRepoDialog } from "@/components/ForkRepoDialog";
 import { Markdown } from "@/components/Markdown";
 import { ReadmePreview } from "@/components/ReadmePreview";
 import { RefSwitcher } from "@/components/RefSwitcher";
+import { RepoHeader, RepoTabs } from "@/components/RepoShell";
 import { RepoStatsSidebar } from "@/components/RepoStatsSidebar";
 import { RepoTree } from "@/components/RepoTree";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -71,7 +72,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
   // had the real path either. When `location.state` doesn't have it,
   // ask the server for the real thing instead of ever trusting the
   // placeholder as if it were real.
-  const [fetchedRepo, setFetchedRepo] = useState<{ path: string; org_id?: string } | null>(null);
+  const [fetchedRepo, setFetchedRepo] = useState<{ path: string; org_id?: string; visibility?: string } | null>(null);
   useEffect(() => {
     if (locationState?.repoPath) return;
     let cancelled = false;
@@ -89,7 +90,7 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
     const load = (isRetry: boolean) => {
       getRepo(repoId)
         .then((repo) => {
-          if (!cancelled) setFetchedRepo({ path: repo.path, org_id: repo.org_id });
+          if (!cancelled) setFetchedRepo({ path: repo.path, org_id: repo.org_id, visibility: repo.visibility });
         })
         .catch((error: unknown) => {
           if (cancelled) return;
@@ -276,49 +277,55 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
     // forms, settings), this one's own content (the tree pane + a long code
     // line) genuinely benefits from real estate a fixed narrow column wastes
     // on anything wider than a laptop screen.
-    <div className="px-6 py-8">
-      <div className="mb-4 flex items-center justify-between gap-4">
-        <Breadcrumb className="min-w-0">
-          <BreadcrumbList>
-            <BreadcrumbItem>
+    <div className="px-6 py-6">
+      <Breadcrumb className="mb-3 min-w-0">
+        <BreadcrumbList>
+          <BreadcrumbItem>
+            <BreadcrumbLink asChild>
+              <Link to="/">{t("common.repositories")}</Link>
+            </BreadcrumbLink>
+          </BreadcrumbItem>
+          <BreadcrumbSeparator />
+          <BreadcrumbItem>
+            {segments.length === 0 ? (
+              <BreadcrumbPage className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom">{repoName}</BreadcrumbPage>
+            ) : (
               <BreadcrumbLink asChild>
-                <Link to="/">{t("common.repositories")}</Link>
+                <Link
+                  to={`/repos/${repoId}/tree${refQuery}`}
+                  state={{ repoPath: repoName }}
+                  className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom"
+                >
+                  {repoName}
+                </Link>
               </BreadcrumbLink>
-            </BreadcrumbItem>
-            <BreadcrumbSeparator />
-            <BreadcrumbItem>
-              {segments.length === 0 ? (
-                <BreadcrumbPage className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom">{repoName}</BreadcrumbPage>
-              ) : (
-                <BreadcrumbLink asChild>
-                  <Link
-                    to={`/repos/${repoId}/tree${refQuery}`}
-                    state={{ repoPath: repoName }}
-                    className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom"
-                  >
-                    {repoName}
-                  </Link>
-                </BreadcrumbLink>
-              )}
-            </BreadcrumbItem>
-            {segments.map((segment, i) => (
-              <span key={i} className="contents">
-                <BreadcrumbSeparator />
-                <BreadcrumbItem>
-                  {i === segments.length - 1 ? (
-                    <BreadcrumbPage className="font-mono">{segment}</BreadcrumbPage>
-                  ) : (
-                    <BreadcrumbLink asChild>
-                      <Link to={crumbHref(repoId, segments, i, refQuery)} state={{ repoPath: repoName }} className="font-mono">
-                        {segment}
-                      </Link>
-                    </BreadcrumbLink>
-                  )}
-                </BreadcrumbItem>
-              </span>
-            ))}
-          </BreadcrumbList>
-        </Breadcrumb>
+            )}
+          </BreadcrumbItem>
+          {segments.map((segment, i) => (
+            <span key={i} className="contents">
+              <BreadcrumbSeparator />
+              <BreadcrumbItem>
+                {i === segments.length - 1 ? (
+                  <BreadcrumbPage className="font-mono">{segment}</BreadcrumbPage>
+                ) : (
+                  <BreadcrumbLink asChild>
+                    <Link to={crumbHref(repoId, segments, i, refQuery)} state={{ repoPath: repoName }} className="font-mono">
+                      {segment}
+                    </Link>
+                  </BreadcrumbLink>
+                )}
+              </BreadcrumbItem>
+            </span>
+          ))}
+        </BreadcrumbList>
+      </Breadcrumb>
+
+      {/* AEP 2.0: one repo header + one underlined tab row, per the approved
+          canvas redesign -- the old same-weight button strip (17 bordered
+          buttons) is gone; rare instruments live in the tabs' "Ещё" menu. */}
+      <div className="mb-3 flex flex-col gap-3">
+        <RepoHeader repoId={repoId} repoName={repoName} visibility={fetchedRepo?.visibility} onFork={() => setForkOpen(true)} />
+        <RepoTabs repoId={repoId} active="code" refQuery={refQuery} />
         <div className="flex flex-wrap items-center gap-2">
           <RefSwitcher
             repoId={repoId}
@@ -331,141 +338,9 @@ export function RepoBrowsePage({ mode }: { mode: "tree" | "blob" }) {
             // breadcrumb-state gap was.
             onChange={(ref) => setSearchParams(ref ? { ref } : {}, { state: location.state })}
           />
-          <Button variant="outline" size="sm" className="h-8" onClick={() => setCloneOpen(true)}>
+          <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={() => setCloneOpen(true)}>
             <Code className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.code")}
-          </Button>
-          <Link
-            to={`/repos/${repoId}/commits${refQuery}`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <History className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.history")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/branches`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <GitBranch className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.branches")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/releases`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <Tag className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.releases")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/tasks`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <ListTodo className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.tasks")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/conversations`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <MessageSquare className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.conversations")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/merge-requests`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <GitPullRequest className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.merge_requests")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/architecture`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <Network className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.architecture")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/spec`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <ScrollText className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.specifications")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/product-processes`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <Workflow className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.product_processes")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/mirrors`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <RefreshCw className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.mirrors")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/webhooks`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <Webhook className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.webhooks")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/agent-activity`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <Bot className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.agent_activity")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/approvals`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <ShieldAlert className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.approvals")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/access`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <ShieldCheck className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.access")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/branch-protection`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <Lock className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.branch_protection")}
-          </Link>
-          <Link
-            to={`/repos/${repoId}/settings`}
-            state={{ repoPath: repoName }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-sm hover:bg-muted/50"
-          >
-            <Settings className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.settings")}
-          </Link>
-          <Button variant="outline" size="sm" className="h-8" onClick={() => setForkOpen(true)}>
-            <GitFork className="size-3.5 text-muted-foreground" />
-            {t("repo_nav.fork")}
+            {t("repo_browse_page.clone", { defaultValue: "Клонировать" })}
           </Button>
         </div>
       </div>

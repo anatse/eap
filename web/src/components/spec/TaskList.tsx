@@ -167,7 +167,7 @@ function TaskRow({
       id={task.number ? taskDomId(task.number) : undefined}
       data-task-number={task.number ?? undefined}
       aria-current={focused ? "true" : undefined}
-      className={`align-top ${focused ? "bg-amber-50 outline outline-1 -outline-offset-1 outline-amber-400" : ""}`}
+      className={`align-top ${focused ? "bg-amber-50 outline outline-1 -outline-offset-1 outline-amber-400 dark:bg-amber-500/10 dark:outline-amber-500/40" : ""}`}
     >
       <td className="px-3 py-2.5 text-xs tabular-nums">
         {task.number ? (
@@ -233,7 +233,7 @@ function TaskRow({
         <div className="flex flex-col items-start gap-1">
           <TaskStatusBadge status={status} />
           {verdict !== "none" && (
-            <Badge variant="outline" className={`text-[10px] ${verdict === "red" ? "border-red-300 text-red-700" : "border-emerald-300 text-emerald-700"}`}>
+            <Badge variant="outline" className={`text-[10px] ${verdict === "red" ? "border-red-300 text-red-700 dark:border-red-500/40 dark:text-red-300" : "border-emerald-300 text-emerald-700 dark:border-emerald-500/40 dark:text-emerald-300"}`}>
               {verdict === "red" ? t("repo_spec_page.task.verdict_red") : t("repo_spec_page.task.verdict_green")}
             </Badge>
           )}

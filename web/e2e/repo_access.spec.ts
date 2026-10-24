@@ -48,8 +48,11 @@ test("the Access tab shows both a repo-scoped grant and an inherited org-level o
   // Real in-app navigation via the tab link itself, not `page.goto` —
   // proves the nav link RepoBrowsePage wires in actually works.
   await page.goto("/");
+  await page.getByPlaceholder(/Find a repository/).fill(fixture.repoPath);
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
+  // Rare repo sections live under the tab row's "More" menu.
+  await page.getByRole("button", { name: "More" }).click();
   await page.getByRole("link", { name: "Access", exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/access$`));
 
