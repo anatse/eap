@@ -1074,6 +1074,119 @@ use super::*;
     }
 
     #[tokio::test]
+    async fn a_merged_proposal_can_start_an_explicit_amendment_request() {
+        let fixture = proposal_fixture(true).await;
+        the_run_reads_seed_txt(&fixture).await;
+        let first = output(&submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await);
+        assert_eq!(first["outcome"], "created", "{first}");
+        let mr_id = Uuid::parse_str(first["merge_request_id"].as_str().unwrap()).unwrap();
+        let base_sha = first["commit"].as_str().unwrap().to_owned();
+        let human = authenticated_as(&fixture.pool, &fixture.subject).await;
+        let (first_intent_sha, first_spec_sha): (String, String) = sqlx::query_as("SELECT payload->>'intent_sha', payload->>'spec_sha' FROM conversation_event WHERE session_id = $1 AND kind = 'provenance' AND payload->>'merge_request_id' = $2 AND payload->>'action' = 'proposal_created' ORDER BY sequence DESC LIMIT 1")
+            .bind(fixture.session_id).bind(mr_id.to_string()).fetch_one(&fixture.pool).await.unwrap();
+        fixture.state.conversations.approve_version(fixture.session_id, &first_intent_sha, &first_spec_sha, &first_intent_sha, &first_spec_sha, &fixture.subject, "approve-initial-proposal", None, &serde_json::json!({}), &[]).await.unwrap();
+        let (system_id,): (Uuid,) = sqlx::query_as("SELECT system_id FROM system_repository WHERE repo_id = $1 LIMIT 1").bind(fixture.repo_id.as_uuid()).fetch_one(&fixture.pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+            .bind(fixture.repo_id.as_uuid()).bind(system_id).bind(&base_sha).execute(&fixture.pool).await.unwrap();
+        fixture.state.spec.replace_changes(fixture.repo_id, system_id, &[spec::ParsedChangeInput {
+            slug: "show-model".to_string(), title: Some("Показывать модель ответа".to_string()), proposal: Some("Показывать модель ответа под сообщением".to_string()),
+            created_from_sha: base_sha.clone(), archived_at: None, repository_ids: vec![fixture.repo_id.as_uuid()], deltas: vec![],
+            tasks: vec![spec::ChangeTask::new(Some("Реализация".to_string()), Some("1.1".to_string()), "Показывать модель ответа под сообщением".to_string(), false, None)],
+        }]).await.unwrap();
+
+        let (ready_status, ready) = post_json_as(
+            &fixture.app,
+            Some(&human),
+            &format!("/repos/{}/merge-requests/{mr_id}/mark-ready", fixture.repo_id),
+            serde_json::json!({}),
+        ).await;
+        assert_eq!(ready_status, StatusCode::OK, "the human promotes the proposal before merge: {ready}");
+        let (merge_status, merged) = post_json_as(
+            &fixture.app,
+            Some(&human),
+            &format!("/repos/{}/merge-requests/{mr_id}/merge", fixture.repo_id),
+            serde_json::json!({}),
+        ).await;
+        assert_eq!(merge_status, StatusCode::OK, "the real merge endpoint must merge the proposal: {merged}");
+        assert_eq!(merged["status"], "merged");
+        let first_mr = mr_id;
+        crate::proposal_adoption::reconcile_merged_proposal(&fixture.state, first_mr).await.unwrap();
+
+        let (request_status, amendment) = post_json_as(
+            &fixture.app,
+            Some(&human),
+            &format!("/repos/{}/conversations/{}/proposal-request", fixture.repo_id, fixture.session_id),
+            serde_json::json!({
+                "client_event_id": "amendment-1",
+                "instruction": "Add a migration note to the accepted plan",
+                "amendment_target": {"merge_request_id": mr_id, "expected_base_sha": base_sha}
+            }),
+        ).await;
+        assert_eq!(request_status, StatusCode::CREATED, "a merged change starts a new amendment request: {amendment}");
+        assert_eq!(amendment["request_mode"], "amendment", "the request must be pinned as an amendment, not a new independent proposal");
+
+        let amendment_task = Uuid::parse_str(amendment["task_id"].as_str().unwrap()).unwrap();
+        let sid = mcp_initialize(&fixture.app).await;
+        let claimed = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "claim_task", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "task_id": amendment_task })).await;
+        assert!(claimed["result"]["structuredContent"].is_object(), "the amendment task is claimable: {claimed}");
+        let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
+        let made = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": amendment_task, "repository_change_id": operations.id })).await;
+        let run = &made["result"]["structuredContent"];
+        let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("the amendment run is created: {made}")));
+        let run_id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
+        read_seed_txt_for_run(&fixture, run_id, &grant).await;
+        let context = call_with_grant(&fixture, &grant, "get_proposal_context", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "agent_run_id": run_id })).await;
+        let context = output(&context);
+        assert_eq!(context["proposal_slug"], "show-model");
+        assert_eq!(context["amendment_target"], true);
+        let mut amended_candidate = a_real_proposal(&fixture.ids);
+        amended_candidate["proposal"] = serde_json::json!("# Why\nThe accepted plan now includes the amendment.");
+        amended_candidate["design"] = serde_json::json!("# Design\nKeep the existing task and append the newly approved plan version.");
+        amended_candidate["intent"] = serde_json::json!("# Модель ответа\n\nПоказывать ответ и номер принятой версии постановки.\n");
+        amended_candidate["specs"][0]["content"] = serde_json::json!(format!("## ADDED Requirements\n\n### Requirement: Модель видна под ответом\n<!-- id: {} -->\nСтраница разговора MUST показывать модель ответа и версию принятой постановки.\nИсточник: message:1, file:seed.txt\n\n#### Scenario: Ответ с моделью\n- **WHEN** explorer ответил\n- **THEN** под ответом видна модель и версия постановки\n", fixture.ids[0]));
+        let publication = output(&submit_for_run(&fixture, run_id, &grant, "amendment-publish-1", amended_candidate).await);
+        assert_eq!(publication["outcome"], "created", "the amendment is a new MR: {publication}");
+        assert_ne!(publication["merge_request_id"], mr_id.to_string());
+        assert!(publication["branch"].as_str().unwrap().contains("/amendments/"), "the new MR has a distinct amendment branch: {publication}");
+        assert_eq!(proposal_merge_requests(&fixture).await, 2, "one merged proposal and one amendment draft exist");
+
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE repo_id = $1 AND slug = 'show-model'")
+            .bind(fixture.repo_id.as_uuid()).fetch_one(&fixture.pool).await.unwrap();
+        let plan_before: (Uuid, String) = sqlx::query_as("SELECT id, approved_proposal_commit_sha FROM spec_execution_plan WHERE spec_change_id = $1 ORDER BY version DESC LIMIT 1")
+            .bind(spec_change_id).fetch_one(&fixture.pool).await.unwrap();
+        let tasks_before: Vec<(Uuid, i32, String)> = sqlx::query_as("SELECT id, graph_version, status FROM agent_task WHERE spec_change_task_id IN (SELECT id FROM spec_change_task WHERE spec_change_id = $1) ORDER BY id")
+            .bind(spec_change_id).fetch_all(&fixture.pool).await.unwrap();
+        assert!(!tasks_before.is_empty(), "the first approved proposal already adopted task rows");
+        let (intent_sha, spec_sha): (String, String) = sqlx::query_as("SELECT payload->>'intent_sha', payload->>'spec_sha' FROM conversation_event WHERE session_id = $1 AND kind = 'provenance' AND payload->>'merge_request_id' = $2 AND payload->>'action' = 'proposal_created' ORDER BY sequence DESC LIMIT 1")
+            .bind(fixture.session_id).bind(publication["merge_request_id"].as_str().unwrap()).fetch_one(&fixture.pool).await.unwrap();
+        assert!(!fixture.state.conversations.has_version_approval(fixture.session_id, &intent_sha, &spec_sha).await.unwrap(), "the old approval does not authorize the new intent/spec pair");
+        let plan_count: i64 = sqlx::query_scalar("SELECT count(*) FROM spec_execution_plan WHERE spec_change_id = $1").bind(spec_change_id).fetch_one(&fixture.pool).await.unwrap();
+        let tasks_after_publish: Vec<(Uuid, i32, String)> = sqlx::query_as("SELECT id, graph_version, status FROM agent_task WHERE spec_change_task_id IN (SELECT id FROM spec_change_task WHERE spec_change_id = $1) ORDER BY id")
+            .bind(spec_change_id).fetch_all(&fixture.pool).await.unwrap();
+        assert_eq!(plan_count, 1, "an unapproved amendment draft cannot replace or append the execution plan");
+        assert_eq!(tasks_after_publish, tasks_before, "publishing the amendment leaves every adopted task and pin intact");
+
+        fixture.state.conversations.approve_version(fixture.session_id, &intent_sha, &spec_sha, &intent_sha, &spec_sha, &fixture.subject, "approve-amendment", None, &serde_json::json!({}), &[]).await.unwrap();
+        let amendment_mr = Uuid::parse_str(publication["merge_request_id"].as_str().unwrap()).unwrap();
+        let human = authenticated_as(&fixture.pool, &fixture.subject).await;
+        let (ready_status, ready) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{}/merge-requests/{amendment_mr}/mark-ready", fixture.repo_id), serde_json::json!({})).await;
+        assert_eq!(ready_status, StatusCode::OK, "the newly approved amendment is ready: {ready}");
+        let (merge_status, merged_amendment) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{}/merge-requests/{amendment_mr}/merge", fixture.repo_id), serde_json::json!({})).await;
+        assert_eq!(merge_status, StatusCode::OK, "the new approval authorizes merge of the amendment: {merged_amendment}");
+        crate::proposal_adoption::reconcile_merged_proposal(&fixture.state, amendment_mr).await.unwrap();
+        let plans_after_apply: i64 = sqlx::query_scalar("SELECT count(*) FROM spec_execution_plan WHERE spec_change_id = $1").bind(spec_change_id).fetch_one(&fixture.pool).await.unwrap();
+        let tasks_after_apply: Vec<(Uuid, i32, String)> = sqlx::query_as("SELECT id, graph_version, status FROM agent_task WHERE spec_change_task_id IN (SELECT id FROM spec_change_task WHERE spec_change_id = $1) ORDER BY id")
+            .bind(spec_change_id).fetch_all(&fixture.pool).await.unwrap();
+        let latest_plan: (Uuid, i32, Uuid) = sqlx::query_as("SELECT id, version, proposal_merge_request_id FROM spec_execution_plan WHERE spec_change_id = $1 ORDER BY version DESC LIMIT 1")
+            .bind(spec_change_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(plans_after_apply, 2, "the approved amendment appends an immutable plan version");
+        assert_eq!(latest_plan.1, 2);
+        assert_eq!(latest_plan.2, amendment_mr);
+        assert_eq!(tasks_after_apply, tasks_before, "applying the amendment preserves existing task IDs, graph versions, and statuses");
+        assert_ne!(plan_before.0, latest_plan.0);
+    }
+
+    #[tokio::test]
     async fn an_explicit_proposal_revision_is_pinned_to_its_open_mr_and_expected_base() {
         let fixture = proposal_fixture(true).await;
         the_run_reads_seed_txt(&fixture).await;

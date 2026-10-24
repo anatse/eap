@@ -166,6 +166,8 @@ pub struct GetProposalContextOutput {
     pub proposal_slug: Option<String>,
     /// The exact open proposal this human request asks to revise. Empty for a first proposal or a review follow-up.
     pub revision_target: Option<ProposalRevisionTargetContext>,
+    /// True when the selected target is merged and the request creates a separate amendment MR.
+    pub amendment_target: bool,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -186,6 +188,8 @@ pub struct RequestProposalParams {
     /// the request is recorded and when the worker publishes the revision.
     #[serde(default)]
     pub revision_target: Option<ProposalRevisionTargetParam>,
+    #[serde(default)]
+    pub amendment_target: Option<ProposalRevisionTargetParam>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

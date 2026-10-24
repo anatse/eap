@@ -129,7 +129,13 @@ fn propose_user_prompt(context: &Value) -> String {
     if let Some(slug) = context["proposal_slug"].as_str() {
         let session = context["session_id"].as_str().unwrap_or("");
         let selected_target = &context["revision_target"];
-        if selected_target.is_object() {
+        if context["amendment_target"].as_bool() == Some(true) {
+            prompt.push_str(&format!(
+                "\nThe person explicitly requested an amendment to merged change {slug:?} based on merged proposal MR {} at expected proposal commit {}. Keep the same slug. Read the current merged files with get_file_content from the default branch, then submit the complete amended proposal. The platform creates a separate draft amendment MR against the current default branch; its Git diff is the plan diff. Do not apply the amendment or change existing task/run pins. A new approval is required after this MR is merged.",
+                selected_target["merge_request_id"].as_str().unwrap_or("?"),
+                selected_target["expected_base_sha"].as_str().unwrap_or("?"),
+            ));
+        } else if selected_target.is_object() {
             prompt.push_str(&format!(
                 "\nThe person explicitly requested a revision of the existing open proposal MR {} at expected base {}. Keep slug \"{slug}\" exactly. Read the current files with get_file_content (ref \"agent/proposal/{session}/{slug}\", paths under openspec/changes/{slug}/), then submit the whole updated proposal. The platform checks that the selected MR still has this base before it writes.",
                 selected_target["merge_request_id"].as_str().unwrap_or("?"),

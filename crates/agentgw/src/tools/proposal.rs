@@ -78,14 +78,14 @@ fn missing_sources(problems: &[spec::ProposalProblem]) -> Vec<ProposalMissingSou
 impl AgentGateway {
     /// The exact proposal and compare-and-swap base this task is allowed to revise.
     /// Review follow-ups keep their existing behavior and have no user-selected base.
-    async fn followed_proposal(&self, run_id: Uuid) -> Result<Option<(String, Uuid, Option<String>, bool)>, McpError> {
+    async fn followed_proposal(&self, run_id: Uuid) -> Result<Option<(String, Uuid, Option<String>, bool, bool)>, McpError> {
         sqlx::query_as(
-            "SELECT mr.source_branch, mr.id, request.expected_base_sha, task.task_kind = 'review_follow_up'
+            "SELECT mr.source_branch, mr.id, request.expected_base_sha, task.task_kind = 'review_follow_up', request.request_mode = 'amendment'
                FROM agent_run run
                JOIN agent_task task ON task.id = run.agent_task_id
                LEFT JOIN conversation_proposal_request request ON request.agent_task_id = task.id
                JOIN merge_request mr ON mr.id = COALESCE(request.target_merge_request_id, task.merge_request_id)
-              WHERE (task.task_kind = 'review_follow_up' OR request.request_mode = 'revision')
+              WHERE (task.task_kind = 'review_follow_up' OR request.request_mode IN ('revision', 'amendment'))
                 AND run.id = $1",
         )
             .bind(run_id)
@@ -187,15 +187,16 @@ impl AgentGateway {
             .await
             .map_err(Self::map_conversation_error)?;
         let followed = self.followed_proposal(params.agent_run_id).await?;
-        let (open_review_remarks, proposal_slug, revision_target) = match &followed {
-            Some((branch, mr_id, expected_base_sha, review_follow_up)) => (
+        let (open_review_remarks, proposal_slug, revision_target, amendment_target) = match &followed {
+            Some((branch, mr_id, expected_base_sha, review_follow_up, amendment)) => (
                 if *review_follow_up { self.open_review_issues(*mr_id).await?.into_iter().map(|c| ProposalReviewRemark { comment_id: c.id, body: c.body.chars().take(4000).collect(), file_path: c.file_path, line: c.line }).collect() } else { Vec::new() },
                 branch.strip_prefix(&format!("agent/proposal/{}/", session.id)).map(str::to_owned),
                 expected_base_sha.as_ref().map(|expected_base_sha| ProposalRevisionTargetContext { merge_request_id: *mr_id, expected_base_sha: expected_base_sha.clone() }),
+                *amendment,
             ),
-            None => (Vec::new(), None, None),
+            None => (Vec::new(), None, None, false),
         };
-        Ok(Json(GetProposalContextOutput { session_id: session.id, task_id, instruction: request.instruction, intent_sha: session.intent_sha, spec_sha: session.spec_sha, messages, resume_checkpoint, published_proposal, open_review_remarks, proposal_slug, revision_target }))
+        Ok(Json(GetProposalContextOutput { session_id: session.id, task_id, instruction: request.instruction, intent_sha: session.intent_sha, spec_sha: session.spec_sha, messages, resume_checkpoint, published_proposal, open_review_remarks, proposal_slug, revision_target, amendment_target }))
     }
 
     pub(crate) async fn request_proposal_impl(&self, params: RequestProposalParams, parts: http::request::Parts) -> Result<Json<RequestProposalOutput>, McpError> {
@@ -208,9 +209,16 @@ impl AgentGateway {
         }
         let operations = self.spec.ensure_operations_change(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to ensure operations change: {e}"), None))?;
         let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
-        let revision_target = params.revision_target.as_ref().map(|target| metadata::conversation::ProposalRevisionTarget {
+        let (selected_target, request_mode) = match (params.revision_target.as_ref(), params.amendment_target.as_ref()) {
+            (Some(target), None) => (Some(target), "revision"),
+            (None, Some(target)) => (Some(target), "amendment"),
+            (None, None) => (None, "initial"),
+            (Some(_), Some(_)) => return Err(McpError::invalid_request("choose either revision_target or amendment_target", None)),
+        };
+        let revision_target = selected_target.map(|target| metadata::conversation::ProposalRevisionTarget {
             merge_request_id: target.merge_request_id,
             expected_base_sha: target.expected_base_sha.clone(),
+            request_mode: request_mode.to_string(),
         });
         let (task, _link, created) = metadata::conversation::request_proposal(
             &self.db_pool, &conversations, self.agent_tasks.as_ref(), repo_id, params.session_id, &params.client_event_id, &claims.subject, &params.instruction, operations.id,
@@ -328,8 +336,9 @@ impl AgentGateway {
         // in the review changes the content, never the name, or the revision lands as a second,
         // disconnected branch and merge request.
         let followed = self.followed_proposal(params.agent_run_id).await?;
-        let followed_branch = followed.as_ref().map(|(branch, _, _, _)| branch.clone());
-        let review_follow_up = followed.as_ref().is_some_and(|(_, _, _, review_follow_up)| *review_follow_up);
+        let followed_branch = followed.as_ref().map(|(branch, _, _, _, _)| branch.clone());
+        let review_follow_up = followed.as_ref().is_some_and(|(_, _, _, review_follow_up, _)| *review_follow_up);
+        let amendment = followed.as_ref().is_some_and(|(_, _, _, _, amendment)| *amendment);
         if let Some(followed_slug) = followed_branch.as_deref().and_then(|branch| branch.strip_prefix(&format!("agent/proposal/{}/", params.session_id)))
             && followed_slug != slug
         {
@@ -394,7 +403,7 @@ impl AgentGateway {
         // A review follow-up answers every open issue of the merge request it revises: the
         // platform posts the replies and marks the issues addressed with the revision itself.
         let open_remarks = match &followed {
-            Some((_, mr_id, _, true)) => self.open_review_issues(*mr_id).await?,
+            Some((_, mr_id, _, true, _)) => self.open_review_issues(*mr_id).await?,
             _ => Vec::new(),
         };
         if !review_follow_up && !params.review_replies.is_empty() {
@@ -479,7 +488,13 @@ impl AgentGateway {
         }
         files.push((format!("openspec/changes/{slug}/scope.yaml"), change_scope_file(repo_id).into_bytes()));
         let operations: Vec<git::FileOp> = files.iter().map(|(path, content)| git::FileOp::Write { path: path.clone(), mode: git::FileMode::Regular, content: content.clone() }).collect();
-        let branch = format!("agent/proposal/{}/{slug}", params.session_id);
+        let branch = if amendment {
+            let task_id = self.agent_runs.get(params.agent_run_id).await.map_err(Self::map_agent_run_error)?.agent_task_id
+                .ok_or_else(|| McpError::invalid_request("an amendment proposal run must belong to a task", None))?;
+            format!("agent/proposal/{}/amendments/{slug}/{task_id}", params.session_id)
+        } else {
+            format!("agent/proposal/{}/{slug}", params.session_id)
+        };
         let branch_ref = format!("refs/heads/{branch}");
 
         // REQ-AAP-017: the branch name is deterministic in (session_id, slug), so its current
@@ -493,30 +508,37 @@ impl AgentGateway {
             .find(|r| r.name == branch_ref)
             .map(|r| r.target);
 
-        if let Some((target_branch, target_mr_id, expected_base_sha, _)) = &followed {
-            if target_branch != &branch {
+        if let Some((target_branch, target_mr_id, expected_base_sha, _, _)) = &followed {
+            let expected_target_branch = format!("agent/proposal/{}/{slug}", params.session_id);
+            if target_branch != if amendment { &expected_target_branch } else { &branch } {
                 return Err(McpError::invalid_request("the selected proposal belongs to a different session-scoped branch", None));
             }
-            if let Some(expected_base_sha) = expected_base_sha
+            if !amendment && let Some(expected_base_sha) = expected_base_sha
                 && existing_tip.as_ref().map(common::Oid::as_str) != Some(expected_base_sha.as_str())
             {
                 return Err(McpError::invalid_request("the selected proposal base is stale; reopen the current merge request and request a new revision", None));
             }
             let target = self.merge_requests.get(*target_mr_id).await.map_err(|error| McpError::internal_error(format!("failed to read the selected proposal merge request: {error}"), None))?;
-            if target.status != MergeRequestStatus::Open || target.source_branch != branch || target.source_repo_id != repo_id {
-                return Err(McpError::invalid_request("the selected proposal merge request is no longer open or no longer owns this proposal branch", None));
+            let expected_status = if amendment { MergeRequestStatus::Merged } else { MergeRequestStatus::Open };
+            if target.status != expected_status || target.source_branch != *target_branch || target.source_repo_id != repo_id {
+                return Err(McpError::invalid_request("the selected proposal merge request changed state or no longer owns its proposal branch", None));
             }
         }
 
         let (parent, existing_merge_request_id) = match &existing_tip {
-            None if followed.is_some() => return Err(McpError::invalid_request("the selected proposal branch no longer exists", None)),
+            None if followed.is_some() && !amendment => return Err(McpError::invalid_request("the selected proposal branch no longer exists", None)),
             None => (self.resolve_ref(repo_id, "").await?, None),
             Some(tip) => {
                 // The deterministic branch ties every revision to the one merge request its
                 // first successful submission opened -- found in this same conversation's own
                 // history, never guessed from the branch name alone.
-                let prior_mr_id = if let Some((_, target_mr_id, _, _)) = &followed {
-                    *target_mr_id
+                let prior_mr_id = if let Some((_, target_mr_id, _, _, _)) = &followed && !amendment {
+                    Some(*target_mr_id)
+                } else if amendment {
+                    sqlx::query_scalar::<_, Uuid>("SELECT id FROM merge_request WHERE source_repo_id = $1 AND source_branch = $2 ORDER BY created_at DESC LIMIT 1")
+                        .bind(repo_id.as_uuid()).bind(&branch).fetch_optional(&self.db_pool).await
+                        .map_err(|error| McpError::internal_error(format!("failed to recover the amendment merge request: {error}"), None))?
+
                 } else {
                     events
                         .iter()
@@ -530,23 +552,25 @@ impl AgentGateway {
                             }
                             event.payload.get("merge_request_id").and_then(serde_json::Value::as_str).and_then(|v| v.parse::<Uuid>().ok())
                         })
-                        .ok_or_else(|| McpError::internal_error("the proposal branch already exists, but its merge request could not be found in this conversation's own history", None))?
+                        .ok_or_else(|| McpError::internal_error("the proposal branch already exists, but its merge request could not be found in this conversation's own history", None)).map(Some)?
                 };
-                let mr = self
-                    .merge_requests
-                    .get(prior_mr_id)
-                    .await
-                    .map_err(|e| McpError::internal_error(format!("failed to read the existing proposal's merge request: {e}"), None))?;
-                if mr.status != MergeRequestStatus::Open {
-                    return Err(McpError::invalid_request(
-                        format!("the existing proposal's merge request is {:?}, not open; a revision cannot land on it", mr.status),
-                        None,
-                    ));
+                if let Some(prior_mr_id) = prior_mr_id {
+                    let mr = self
+                        .merge_requests
+                        .get(prior_mr_id)
+                        .await
+                        .map_err(|e| McpError::internal_error(format!("failed to read the existing proposal's merge request: {e}"), None))?;
+                    if mr.status != MergeRequestStatus::Open {
+                        return Err(McpError::invalid_request(
+                            format!("the existing proposal's merge request is {:?}, not open; a revision cannot land on it", mr.status),
+                            None,
+                        ));
+                    }
+                    if mr.source_branch != branch || mr.source_repo_id != repo_id {
+                        return Err(McpError::invalid_request("the existing proposal merge request does not own this proposal branch", None));
+                    }
                 }
-                if mr.source_branch != branch || mr.source_repo_id != repo_id {
-                    return Err(McpError::invalid_request("the existing proposal merge request does not own this proposal branch", None));
-                }
-                (tip.clone(), Some(prior_mr_id))
+                (tip.clone(), prior_mr_id)
             }
         };
         let tree = self.git_backend.write_tree_with_files(repo_id, parent.clone(), &operations).await.map_err(|e| McpError::invalid_request(format!("failed to build the proposal tree: {e}"), None))?;
@@ -636,7 +660,7 @@ impl AgentGateway {
             serde_json::json!({
                 "action": action, "authored": "agent-authored", "agent_run_id": run, "session_id": params.session_id,
                 "attempt": attempt,
-                "branch": branch, "commit": commit.to_string(), "merge_request_id": mr_id, "intent_sha": intent_sha, "spec_sha": spec_sha,
+                "branch": branch, "change_slug": slug, "commit": commit.to_string(), "merge_request_id": mr_id, "intent_sha": intent_sha, "spec_sha": spec_sha,
                 "artifact_paths": files.iter().map(|(path, _)| path).collect::<Vec<_>>(),
                 "sources": ledger.seen.iter().collect::<Vec<_>>(),
             }),

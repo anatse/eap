@@ -369,19 +369,19 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         approved_spec_sha: None,
     };
 
-    let proposal_branch = format!("agent/proposal/{{session_id}}/{}", change.slug);
     let session_row: Option<(Uuid, String, String, String, String, String, Uuid)> = sqlx::query_as(
         "SELECT ce.session_id, ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', ce.payload->>'spec_sha', mr.status, mr.id \
          FROM conversation_event ce \
          JOIN conversation_session cs ON cs.id = ce.session_id \
          JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid \
          WHERE cs.repo_id = $1 AND ce.kind = 'provenance' \
-           AND ce.payload->>'action' = 'proposal_created' \
-           AND ce.payload->>'branch' = replace($2, '{session_id}', ce.session_id::text) \
-         ORDER BY ce.created_at DESC LIMIT 1",
+           AND ce.payload->>'action' IN ('proposal_created', 'proposal_updated') \
+           AND COALESCE(ce.payload->>'change_slug', substring(ce.payload->>'branch' from '^agent/proposal/[^/]+/([^/]+)')) = $2 \
+           AND ce.id = (SELECT latest.id FROM conversation_event latest WHERE latest.session_id = cs.id AND latest.kind = 'provenance' AND latest.payload->>'merge_request_id' = mr.id::text AND latest.payload->>'action' IN ('proposal_created', 'proposal_updated') ORDER BY latest.sequence DESC LIMIT 1) \
+         ORDER BY ce.sequence DESC LIMIT 1",
     )
     .bind(change.source_repo_id.as_uuid())
-    .bind(&proposal_branch)
+    .bind(&change.slug)
     .fetch_optional(source.db_pool)
     .await
     .ok()
@@ -508,8 +508,9 @@ async fn merge_artifacts_divergent(source: &AdoptionSourceCtx<'_>, source_repo_i
     let row: Option<(Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
         "SELECT mr.merge_commit_oid, ce.payload->'artifact_paths' FROM conversation_event ce \
          JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid \
-         WHERE ce.payload->>'merge_request_id' = $1 AND ce.kind = 'provenance' AND ce.payload->>'action' = 'proposal_created' \
-         ORDER BY ce.created_at DESC LIMIT 1",
+         WHERE ce.payload->>'merge_request_id' = $1 AND ce.kind = 'provenance' AND ce.payload->>'action' IN ('proposal_created', 'proposal_updated') \
+           AND ce.id = (SELECT latest.id FROM conversation_event latest WHERE latest.session_id = ce.session_id AND latest.kind = 'provenance' AND latest.payload->>'merge_request_id' = $1 AND latest.payload->>'action' IN ('proposal_created', 'proposal_updated') ORDER BY latest.sequence DESC LIMIT 1) \
+         ORDER BY ce.sequence DESC LIMIT 1",
     )
     .bind(mr_id.to_string())
     .fetch_optional(source.db_pool)
