@@ -2223,6 +2223,8 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     // The journal holds the prompts and answers of a run: for people and analysts, not for a worker's own use.
     "get_agent_run_journal",
     "get_task_history",
+    // Organization-admin catalog data is not available to run-scoped workers.
+    "list_agent_profiles",
     "list_conversation_events",
     "list_product_process_definitions",
 ];
@@ -2512,6 +2514,17 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<BackendBuildInfo>, McpError> {
         self.get_backend_build_info_impl(GetBackendBuildInfoParams {}, parts).await
+    }
+
+    /// Lists organization profiles and their runtime/assignment metadata for an operator.
+    /// The tool requires Admin on the organization and omits credentials and secret references.
+    #[tool(name = "list_agent_profiles", description = "List agent profiles, runtime roles and assignments for an organization the caller administers; no credentials or secret values are returned")]
+    async fn list_agent_profiles(
+        &self,
+        Parameters(params): Parameters<ListAgentProfilesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListAgentProfilesOutput>, McpError> {
+        self.list_agent_profiles_impl(params, parts).await
     }
 
     /// Reserve one or more real, collision-free OpenSpec requirement ids

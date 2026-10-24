@@ -5,7 +5,35 @@
     #[test]
     fn allows_mark_ready_but_never_exposes_a_merge_tool() {
         let registered = AgentGateway::registered_tool_names();
+    use super::{pilot_agent_run_scope, pilot_continuation_scope, pilot_proposal_scope, process_tool_union, run_scope_for_chain, run_scope_for_task, AgentGateway};
+    use auth::pat::AgentScope;
+    use common::RepoId;
+
+    #[test]
+    fn allows_mark_ready_but_never_exposes_a_merge_tool() {
+        let registered = AgentGateway::registered_tool_names();
         assert!(registered.iter().any(|tool| tool.name == "mark_ready"));
+        assert!(registered.iter().any(|tool| tool.name == "list_agent_profiles"));
+        assert!(!registered.iter().any(|tool| tool.name == "merge" || tool.name.starts_with("merge_")));
+
+        let child = pilot_agent_run_scope(RepoId::generate(), &AgentScope::default());
+        let allowed = child.tool_allowlist.expect("child grants have an explicit tool allowlist");
+        assert!(allowed.iter().any(|tool| tool == "mark_ready"));
+        assert!(allowed.iter().any(|tool| tool == "get_working_agreement"));
+        assert!(!allowed.iter().any(|tool| tool == "merge" || tool.starts_with("merge_")));
+    }
+
+
+    #[test]
+    fn every_registered_tool_is_either_in_the_run_scope_or_deliberately_withheld() {
+        use super::{AGENT_RUN_TOOLS, AGENT_RUN_WITHHELD_TOOLS};
+        let registered: Vec<String> = AgentGateway::registered_tool_names().into_iter().map(|tool| tool.name).collect();
+        let unclassified: Vec<&String> = registered
+            .iter()
+            .filter(|name| !AGENT_RUN_TOOLS.contains(&name.as_str()) && !AGENT_RUN_WITHHELD_TOOLS.contains(&name.as_str()))
+            .collect();
+        assert!(
+            unclassified.is_empty(),
         assert!(!registered.iter().any(|tool| tool.name == "merge" || tool.name.starts_with("merge_")));
 
         let child = pilot_agent_run_scope(RepoId::generate(), &AgentScope::default());
