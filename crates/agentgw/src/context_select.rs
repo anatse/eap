@@ -11,8 +11,13 @@
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::context_manifest::estimate_tokens;
+
 /// The lane every item of this layer carries in the manifest.
 pub const LANE: &str = "deterministic";
+
+/// The most characters of one scope file a pack shows (1250 estimated tokens, CF-D8): what the worker's render has always cut a file at.
+pub const SCOPE_FILE_CAP_CHARS: usize = 5_000;
 
 #[derive(Debug, Clone)]
 pub struct TaskInput {
@@ -117,6 +122,8 @@ pub struct SelectedItem {
     /// SHA-256 of `content`, lowercase hex.
     pub digest: String,
     pub content: String,
+    /// Estimated tokens of the whole file when `content` is only its first part (CF-D8); `None` when `content` is whole.
+    pub full_tokens: Option<u64>,
 }
 
 /// A linked item the platform could not hand over. Named, never dropped.
@@ -171,6 +178,7 @@ pub fn select(input: &SelectionInput) -> Selection {
         source: ItemSource { repository_id: task.repository_id, version: Some(task.source_sha.clone()), locator: format!("task:{}", task.id) },
         digest: digest(&task_text),
         content: task_text,
+        full_tokens: None,
     });
 
     let mut scope: Vec<&ScopeFileInput> = input.edit_scope.iter().collect();
@@ -183,14 +191,22 @@ pub fn select(input: &SelectionInput) -> Selection {
             continue;
         }
         match &file.content {
-            Some(content) => items.push(SelectedItem {
-                kind: ItemKind::ScopeFile,
-                key,
-                reason: format!("file named by the task ({})", file.via),
-                source: ItemSource { repository_id: file.repository_id, version: Some(file.source_sha.clone()), locator: file.path.clone() },
-                digest: digest(content),
-                content: content.clone(),
-            }),
+            Some(content) => {
+                // A big file shows its beginning only, so that it does not take the budget of the files after it (CF-D8).
+                let (shown, full_tokens) = match content.char_indices().nth(SCOPE_FILE_CAP_CHARS) {
+                    Some((end, _)) => (&content[..end], Some(estimate_tokens(content))),
+                    None => (content.as_str(), None),
+                };
+                items.push(SelectedItem {
+                    kind: ItemKind::ScopeFile,
+                    key,
+                    reason: format!("file named by the task ({})", file.via),
+                    source: ItemSource { repository_id: file.repository_id, version: Some(file.source_sha.clone()), locator: file.path.clone() },
+                    digest: digest(shown),
+                    content: shown.to_owned(),
+                    full_tokens,
+                });
+            }
             None => unavailable.push(Unavailable { key, reason: file.unavailable_reason.clone().unwrap_or_else(|| "not_found".to_owned()) }),
         }
     }
@@ -213,6 +229,7 @@ pub fn select(input: &SelectionInput) -> Selection {
             source: ItemSource { repository_id: dependency.repository_id, version: dependency.merge_commit.clone(), locator: format!("task:{}", dependency.task_id) },
             digest: digest(&content),
             content,
+            full_tokens: None,
         });
     }
 
@@ -231,6 +248,7 @@ pub fn select(input: &SelectionInput) -> Selection {
                 source: ItemSource { repository_id: file.repository_id, version: Some(file.source_sha.clone()), locator: file.path.clone() },
                 digest: digest(content),
                 content: content.clone(),
+                full_tokens: None,
             }),
             None => unavailable.push(Unavailable { key, reason: "not_found".to_owned() }),
         }
@@ -348,6 +366,34 @@ mod tests {
         assert_eq!(hidden_entries.len(), 1, "the hidden files are one entry, which says that something is hidden: {:?}", selection.unavailable);
         // A file that is only not found is still named: its path is the task's own and was never out of the caller's reach.
         assert!(selection.unavailable.iter().any(|gone| gone.key == "scope_file:crates/gone.rs" && gone.reason == "not_found"));
+    }
+
+    /// context-fabric CF-D8: a big file is cut to the same limit the render had, so it does not push the other files out of the budget.
+    #[test]
+    fn a_big_scope_file_is_cut_to_the_cap_and_says_how_big_it_was() {
+        let big = "x".repeat(16_000);
+        let mut selection_input = input();
+        selection_input.edit_scope = vec![scope("crates/big.rs", "source", Some(&big)), scope("crates/exact.rs", "source", Some(&"y".repeat(SCOPE_FILE_CAP_CHARS))), scope("crates/small.rs", "source", Some("small"))];
+        let selection = select(&selection_input);
+        let item = |key: &str| selection.items.iter().find(|item| item.key == key).unwrap_or_else(|| panic!("no {key}"));
+
+        let cut = item("scope_file:crates/big.rs");
+        assert_eq!(cut.content.chars().count(), SCOPE_FILE_CAP_CHARS);
+        assert!(big.starts_with(&cut.content), "the shown text is the beginning of the file");
+        assert_eq!(cut.full_tokens, Some(4_000), "the full size is the estimate of the whole file");
+        assert_eq!(cut.digest, digest(&cut.content), "the digest is of the text shown, not of the file");
+        // A file exactly at the cap and a small one are whole and not marked.
+        assert_eq!((item("scope_file:crates/exact.rs").full_tokens, item("scope_file:crates/exact.rs").content.chars().count()), (None, SCOPE_FILE_CAP_CHARS));
+        assert_eq!((item("scope_file:crates/small.rs").full_tokens, item("scope_file:crates/small.rs").content.as_str()), (None, "small"));
+    }
+
+    #[test]
+    fn the_cap_counts_characters_not_bytes() {
+        let selection_input = SelectionInput { edit_scope: vec![scope("crates/ru.rs", "source", Some(&"ж".repeat(SCOPE_FILE_CAP_CHARS + 1)))], ..input() };
+        let selection = select(&selection_input);
+        let cut = selection.items.iter().find(|item| item.key == "scope_file:crates/ru.rs").unwrap();
+        assert_eq!(cut.content.chars().count(), SCOPE_FILE_CAP_CHARS);
+        assert_eq!(cut.full_tokens, Some(1_251));
     }
 
     #[test]

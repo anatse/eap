@@ -108,7 +108,7 @@ pub fn apply(mut body: Value, fitted: &Fitted, unavailable: &[crate::context_sel
 
 fn item_json(placed: &Placed) -> Value {
     let item = &placed.item;
-    json!({
+    let mut value = json!({
         "key": item.key,
         "kind": item.kind.as_str(),
         "lane": placed.lane.as_str(),
@@ -116,7 +116,13 @@ fn item_json(placed: &Placed) -> Value {
         "source": { "repository_id": item.source.repository_id, "version": item.source.version, "locator": item.source.locator },
         "digest": item.digest,
         "tokens": placed.tokens,
-    })
+    });
+    // `digest` and `tokens` are of the text shown; a cut item also says how big the whole was.
+    if let (Some(full_tokens), Some(object)) = (item.full_tokens, value.as_object_mut()) {
+        object.insert("truncated".to_owned(), json!(true));
+        object.insert("full_tokens".to_owned(), json!(full_tokens));
+    }
+    value
 }
 
 fn left_out_json(placed: &Placed) -> Value {
@@ -142,8 +148,21 @@ mod tests {
                 source: ItemSource { repository_id: Uuid::nil(), version: Some("0123456789abcdef0123456789abcdef01234567".to_owned()), locator: key.to_owned() },
                 digest: format!("digest-{key}"),
                 content,
+                full_tokens: None,
             },
         }
+    }
+
+    #[test]
+    fn a_cut_item_is_marked_in_the_manifest_with_its_full_size_and_a_whole_one_is_not() {
+        let mut cut = candidate(Lane::Deterministic, "scope_file:cut", 400);
+        cut.item.full_tokens = Some(4_000);
+        let whole = candidate(Lane::Deterministic, "scope_file:whole", 400);
+        let fitted = fit(vec![cut, whole], 10_000);
+        let manifest = apply(json!({}), &fitted, &[], "model").unwrap();
+        let items = manifest["items"].as_array().unwrap();
+        assert_eq!((items[0]["truncated"].clone(), items[0]["full_tokens"].clone(), items[0]["tokens"].clone()), (json!(true), json!(4_000), json!(100)), "{manifest}");
+        assert!(items[1].get("truncated").is_none() && items[1].get("full_tokens").is_none(), "{manifest}");
     }
 
     fn keys(placed: &[Placed]) -> Vec<&str> {
