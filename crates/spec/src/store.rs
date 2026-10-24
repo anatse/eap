@@ -2747,8 +2747,6 @@ impl SpecStore {
         Ok(rows
             .into_iter()
             .map(|(id, spec_change_id, repo_id, status)| StoredRepositoryChange {
-            .into_iter()
-            .map(|(id, spec_change_id, repo_id, status)| StoredRepositoryChange {
                 id,
                 spec_change_id,
                 repo_id: RepoId::new(repo_id),
@@ -2829,6 +2827,13 @@ impl SpecStore {
             id,
             spec_change_id,
             proposal_merge_request_id,
+            approved_intent_sha,
+            approved_spec_sha,
+            approved_proposal_commit_sha,
+            created_at,
+        }))
+    }
+
     /// Returns the SPEC repository plus every repository declared in the
     /// change scope. `UNION` intentionally de-duplicates the SPEC repository
     /// if a scope file mentions it; D16 stores one baseline per repository.
@@ -3866,14 +3871,10 @@ mod tests {
         let first = store.ensure_execution_plan(spec_change_id, mr_id, "intent-a", "spec-a", "proposal-a").await.unwrap();
         let repeated = store.ensure_execution_plan(spec_change_id, mr_id, "intent-a", "spec-a", "proposal-a").await.unwrap();
         assert_eq!(first, repeated, "redelivery must return the same immutable plan");
-        assert!(matches!(store.ensure_execution_plan(spec_change_id, mr_id, "intent-b", "spec-a", "proposal-a").await, Err(Error::Conflict(_))));
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM spec_execution_plan WHERE spec_change_id = $1").bind(spec_change_id).fetch_one(&pool).await.unwrap();
-        assert_eq!(count, 1);
-    }
-
-    async fn insert_artifact(pool: &sqlx::PgPool, repo_id: RepoId, repository_change_id: Uuid, agent_task_id: Uuid, suffix: &str) -> (String, Uuid) {
-        let sha = format!("commit-{suffix}");
-        let mr_id = Uuid::new_v4();
+        let amendment_mr_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) VALUES ($1, $2, 'main', $2, 'amendment', 'Approved amendment', 'human')")
+            .bind(amendment_mr_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let amendment = store.ensure_execution_plan(spec_change_id, amendment_mr_id, "intent-b", "spec-b", "proposal-b").await.unwrap();
         assert_ne!(amendment.id, first.id);
         assert_eq!(store.get_execution_plan(spec_change_id).await.unwrap().unwrap(), amendment);
         assert_eq!(store.ensure_execution_plan(spec_change_id, mr_id, "intent-a", "spec-a", "proposal-a").await.unwrap(), first, "replaying an older approval must not append or promote it");
@@ -3905,6 +3906,9 @@ mod tests {
     }
 
     async fn insert_success_check(pool: &sqlx::PgPool, repo_id: RepoId, sha: &str, conclusion: &str) {
+        sqlx::query("INSERT INTO mr_status_check (repo_id, sha, context, status, conclusion) VALUES ($1, $2, $3, 'completed', $4)")
+            .bind(repo_id.as_uuid())
+            .bind(sha)
             .bind(format!("lifecycle/{sha}"))
             .bind(conclusion)
             .execute(pool)
