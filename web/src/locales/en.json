@@ -18,6 +18,8 @@
     "nav_system": "System",
     "brand_long": "Agentic Engineering Platform",
     "command_search": "Search repositories and code",
+    "collapse_sidebar": "Collapse sidebar",
+    "expand_sidebar": "Expand sidebar",
     "stat_strip_updated": "updated in the last 7 days",
     "show_more_of": "Showing {{shown}} of {{total}}"
   },

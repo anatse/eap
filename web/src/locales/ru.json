@@ -18,6 +18,8 @@
     "nav_system": "Система",
     "brand_long": "Agentic Engineering Platform",
     "command_search": "Поиск репозиториев и кода",
+    "collapse_sidebar": "Свернуть панель",
+    "expand_sidebar": "Развернуть панель",
     "stat_strip_updated": "обновлялись за 7 дней",
     "show_more_of": "Показано {{shown}} из {{total}}"
   },
