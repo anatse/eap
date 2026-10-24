@@ -346,6 +346,28 @@ pub struct ContextPackRepositoryStaleness {
     pub is_stale: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CompileContextPackParams {
+    /// The repository of the task.
+    pub repo_id: Uuid,
+    /// A task of an adopted change.
+    pub agent_task_id: Uuid,
+    /// The most the items may add up to, as an estimate of tokens (default 6000).
+    #[serde(default)] pub budget_tokens: Option<u64>,
+    /// Search hits taken from each index (default 5); 0 turns the search lane off.
+    #[serde(default)] pub hits_per_kind: Option<i64>,
+}
+
+/// What `compile_context_pack` answers: the manifest, and the text of the items it lists.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct CompiledContextOutput {
+    pub task_id: Uuid,
+    /// Schema version 3: every item with its reason, source, digest, tokens and lane; what did not fit; what could not be read.
+    pub manifest: serde_json::Value,
+    /// The text of each item of `manifest.items`, by its `key`. The manifest itself holds digests only.
+    pub contents: std::collections::BTreeMap<String, String>,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ContextPackOutput {
     pub id: Uuid,

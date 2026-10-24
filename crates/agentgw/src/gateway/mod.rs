@@ -8,5 +8,6 @@ mod events;
 mod spec_link;
 mod run_policy;
 mod context;
+mod compile;
 mod validation;
 mod external_mcp;

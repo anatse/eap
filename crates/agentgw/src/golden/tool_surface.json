@@ -1472,6 +1472,74 @@
     }
   },
   {
+    "description": "Compile the Context Pack of a task of an adopted change: the platform selects the items by the task's links and by search under a token budget, and returns the manifest (reason, source, digest, token estimate and lane of every item, and what did not fit) with the text of each item",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "agent_task_id": {
+          "description": "A task of an adopted change.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "budget_tokens": {
+          "default": null,
+          "description": "The most the items may add up to, as an estimate of tokens (default 6000).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "hits_per_kind": {
+          "default": null,
+          "description": "Search hits taken from each index (default 5); 0 turns the search lane off.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "repo_id": {
+          "description": "The repository of the task.",
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id",
+        "agent_task_id"
+      ],
+      "type": "object"
+    },
+    "name": "compile_context_pack",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "contents": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The text of each item of `manifest.items`, by its `key`. The manifest itself holds digests only.",
+          "type": "object"
+        },
+        "manifest": {
+          "description": "Schema version 3: every item with its reason, source, digest, tokens and lane; what did not fit; what could not be read."
+        },
+        "task_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "manifest",
+        "contents"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Mark a claimed task done",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

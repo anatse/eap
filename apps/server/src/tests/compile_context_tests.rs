@@ -1,23 +1,31 @@
 use super::*;
+use intelligence::VectorIndex as _;
 use sha2::{Digest as _, Sha256};
 
-    /// context-fabric 1.1 (REQ-CFB-001, REQ-CFB-002, REQ-CFB-003): for the task of an adopted change the platform itself
-    /// compiles a pack, and every item of it says why it is there, where it comes from, what its content hashes to and
-    /// what it costs in tokens. The caller sends the task and a budget and nothing else: no pack is built by the test
-    /// (`create_context_pack` is never called), so the manifest checked is the platform's own answer and not the
-    /// test's input. The files are real commits in a real repository; the digests are computed here from the bytes
-    /// that were committed.
-    ///
-    /// Red on a master without compilation: there is no `compile_context_pack` tool and no `compiled-context` route.
-    /// Run it with `cargo test -p server --bin server compile_context -- --ignored`; context-fabric 3.1 removes the
-    /// `ignore` and makes it green.
-    #[tokio::test]
-    #[ignore = "context-fabric 3.1: the compile endpoint does not exist yet"]
-    async fn the_platform_compiles_a_pack_for_an_adopted_task_with_reason_source_digest_and_tokens_for_every_item() {
+    const GEARBOX_TEXT: &str = "GEARBOX-FILE-TEXT calibrate the sprocket\n";
+    const SCOPE_FILE: &str = "// COMPILE-SCOPE-FILE\npub fn compiled() {}\n";
+
+    /// An adopted change with one task, in a real repository and a real database, and the callers around it.
+    struct Adopted {
+        state: AppState,
+        app: axum::Router,
+        repo_id: RepoId,
+        task_id: Uuid,
+        approved_sha: String,
+        agent: String,
+        human: String,
+        outsider: String,
+        outsider_agent: String,
+        _repo_root: tempfile::TempDir,
+        _work: tempfile::TempDir,
+    }
+
+    async fn adopted() -> Adopted {
         let repo_root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let mut state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        state.embedder = Arc::new(super::explore_search_tests::BagOfWordsEmbedder { calls: std::sync::atomic::AtomicUsize::new(0) });
         let pool = state.db_pool.clone();
         let org_id = common::OrgId::generate();
         state.organizations.create_organization(org_id, None, "Compile Org", common::OrgSlug::new(format!("compile_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
@@ -37,11 +45,12 @@ use sha2::{Digest as _, Sha256};
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(full, text).unwrap();
         };
-        let scope_file = "// COMPILE-SCOPE-FILE\npub fn compiled() {}\n";
+        let scope_file = SCOPE_FILE;
         write("openspec/changes/cmp-change/proposal.md", "# Proposal\nCOMPILE-PROPOSAL-TEXT\n");
         write("openspec/changes/cmp-change/design.md", "# Design\nCOMPILE-DESIGN-TEXT\n");
         write("openspec/changes/cmp-change/specs/cap-a/spec.md", "## ADDED Requirements\n\n### Requirement: Compile\n<!-- id: REQ-CMP-001 -->\nThe platform MUST compile it.\nИсточник: file:crates/scope/src/lib.rs\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n");
         write("crates/scope/src/lib.rs", scope_file);
+        write("docs/gearbox.md", GEARBOX_TEXT);
         write("openspec/changes/cmp-change/tasks.md", "- [ ] 1.1 Compile step (REQ-CMP-001; proof: COMPILE-PROOF; trap: COMPILE-TRAP)\n");
         run_git(&["add", "."], dir).await;
         run_git(&["commit", "-m", "the approved change"], dir).await;
@@ -69,17 +78,37 @@ use sha2::{Digest as _, Sha256};
         let outsider_subject = format!("cmp-outsider-{}", Uuid::new_v4().simple());
         let outsider = authenticated_as(&pool, &outsider_subject).await;
         let outsider_agent = format!("Bearer {}", auth::pat::create_agent(&pool, &outsider_subject, "outsider agent", None).await.unwrap().token);
-        let app = build_app(state);
-        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
-            let app = app.clone();
-            async move {
-                let session = mcp_initialize(&app).await;
-                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
-            }
-        };
-        let adopted = call(agent.clone(), "adopt_spec_change", serde_json::json!({"system_id": system_id, "slug": "cmp-change", "repo_id": repo_id.as_uuid()})).await;
+        let app = build_app(state.clone());
+        let adopted = mcp_as(&app, &agent, "adopt_spec_change", serde_json::json!({"system_id": system_id, "slug": "cmp-change", "repo_id": repo_id.as_uuid()})).await;
         assert!(adopted["result"]["structuredContent"]["repository_change_id"].is_string(), "adoption failed: {adopted}");
         let task_id: Uuid = sqlx::query_scalar("SELECT t.id FROM agent_task t JOIN spec_change_task s ON s.id = t.spec_change_task_id WHERE t.repo_id = $1 AND s.number = '1.1' AND s.spec_change_id = $2").bind(repo_id.as_uuid()).bind(spec_change_id).fetch_one(&pool).await.unwrap();
+        Adopted { state, app, repo_id, task_id, approved_sha, agent, human, outsider, outsider_agent, _repo_root: repo_root, _work: work }
+    }
+
+    async fn mcp_as(app: &axum::Router, bearer: &str, tool: &str, args: serde_json::Value) -> serde_json::Value {
+        let session = mcp_initialize(app).await;
+        mcp_call_tool(app, &session, Some(bearer), tool, args).await
+    }
+
+    /// context-fabric 1.1 (REQ-CFB-001, REQ-CFB-002, REQ-CFB-003): for the task of an adopted change the platform itself
+    /// compiles a pack, and every item of it says why it is there, where it comes from, what its content hashes to and
+    /// what it costs in tokens. The caller sends the task and a budget and nothing else: no pack is built by the test
+    /// (`create_context_pack` is never called), so the manifest checked is the platform's own answer and not the
+    /// test's input. The files are real commits in a real repository; the digests are computed here from the bytes
+    /// that were committed.
+    ///
+    /// It was red on a master without compilation (no `compile_context_pack` tool, no `compiled-context` route);
+    /// context-fabric 3.1 added both and removed the `ignore`.
+    #[tokio::test]
+    async fn the_platform_compiles_a_pack_for_an_adopted_task_with_reason_source_digest_and_tokens_for_every_item() {
+        let fixture = adopted().await;
+        let Adopted { app, repo_id, task_id, approved_sha, agent, human, outsider, outsider_agent, .. } = &fixture;
+        let (repo_id, task_id) = (*repo_id, *task_id);
+        let scope_file = SCOPE_FILE;
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = app.clone();
+            async move { mcp_as(&app, &bearer, tool, args).await }
+        };
         let hex = |text: &str| Sha256::digest(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
 
         // The same compilation over the two doors: the MCP tool and the REST route.
@@ -87,7 +116,7 @@ use sha2::{Digest as _, Sha256};
         let manifest = over_mcp["result"]["structuredContent"]["manifest"].clone();
         assert!(manifest.is_object(), "the platform returned no compiled manifest: {over_mcp}");
         let uri = format!("/repos/{}/agent-tasks/{task_id}/compiled-context?budget_tokens=20000", repo_id.as_uuid());
-        let (status, over_rest) = get_json_as(&app, Some(&human), &uri).await;
+        let (status, over_rest) = get_json_as(app, Some(human), &uri).await;
         assert_eq!(status, StatusCode::OK, "{over_rest}");
         let item_keys = |manifest: &serde_json::Value| manifest["items"].as_array().unwrap_or_else(|| panic!("no items in {manifest}")).iter().map(|item| item["key"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
         assert_eq!(item_keys(&over_rest["manifest"]), item_keys(&manifest), "REST and MCP compile the same pack");
@@ -105,7 +134,7 @@ use sha2::{Digest as _, Sha256};
         by_locator(&format!("task:{task_id}"));
         assert_eq!(scope["digest"], hex(scope_file), "the digest is of the bytes that were committed");
         assert_eq!(scope["tokens"], (scope_file.chars().count() as u64).div_ceil(4), "the estimate is the stated rule over the content");
-        assert_eq!(scope["source"]["version"], approved_sha, "the source names the commit it was read at");
+        assert_eq!(scope["source"]["version"], *approved_sha, "the source names the commit it was read at");
         assert_eq!(proposal["digest"], hex("# Proposal\nCOMPILE-PROPOSAL-TEXT\n"));
         for item in items {
             assert_eq!(item["lane"], "deterministic", "no search was asked for, so no hit is in the pack: {item}");
@@ -130,8 +159,80 @@ use sha2::{Digest as _, Sha256};
         }
 
         // Without access to the repository there is no pack, over either door.
-        let denied = call(outsider_agent, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000})).await;
+        let denied = call(outsider_agent.clone(), "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000})).await;
         assert!(denied["result"]["structuredContent"]["manifest"].is_null(), "{denied}");
-        let (status, refused) = get_json_as(&app, Some(&outsider), &uri).await;
+        let (status, refused) = get_json_as(app, Some(outsider), &uri).await;
         assert!(status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND, "{status}: {refused}");
+    }
+
+    /// context-fabric 3.1 (REQ-CFB-001, REQ-CFB-002, REQ-CFB-003): the search lane of the compilation, over a real index.
+    /// The task is the same adopted one; the index holds, in its repository, a code window, a file that exists in the
+    /// repository, and a commit that does not. The stand-in embedder is the bag of words of `explore_search_tests`, so the
+    /// test proves what the platform does with the hits (lane, reason, content read from git, order, budget, determinism)
+    /// and says nothing about how near the real model would find them.
+    #[tokio::test]
+    async fn the_search_lane_follows_the_links_and_never_displaces_them_and_the_same_input_compiles_to_the_same_pack() {
+        let fixture = adopted().await;
+        let Adopted { state, app, repo_id, task_id, agent, .. } = &fixture;
+        let (repo_id, task_id) = (*repo_id, *task_id);
+        let index = state.vector_index.as_ref();
+        let model = state.embedder.model_id().to_owned();
+        let vector = state.embedder.embed(&["calibrate the sprocket gearbox".to_owned()]).await.unwrap().remove(0);
+        let blob = format!("{:040x}", Uuid::new_v4().as_u128());
+        let phantom_commit = format!("{:040x}", Uuid::new_v4().as_u128());
+        let chunk = intelligence::CodeChunkRow { start_line: 1, end_line: 5, preview: "fn sprocket_gearbox() { /* CODE-WINDOW-TEXT */ }".to_owned(), is_test: false, embedding: vector.clone() };
+        index.replace_code_chunks(repo_id, "src/sprocket.rs", &blob, &blob, &model, &[chunk]).await.unwrap();
+        index.upsert_file_embedding(repo_id, "docs/gearbox.md", &blob, &blob, &model, &vector).await.unwrap();
+        index.upsert_commit_embedding(repo_id, &phantom_commit, &model, &vector).await.unwrap();
+
+        let compile = |args: serde_json::Value| {
+            let app = app.clone();
+            let agent = agent.clone();
+            async move { mcp_as(&app, &agent, "compile_context_pack", args).await["result"]["structuredContent"].clone() }
+        };
+        let args = |budget: u64, hits: i64| serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": budget, "hits_per_kind": hits});
+        let answer = compile(args(20_000, 5)).await;
+        let manifest = &answer["manifest"];
+        let items = manifest["items"].as_array().unwrap_or_else(|| panic!("no manifest: {answer}"));
+        let lane_of = |lane: &str| items.iter().filter(|item| item["lane"] == lane).collect::<Vec<_>>();
+        let retrieved = lane_of("retrieved");
+
+        // The hits are in the pack as retrieved items with the query and the distance for a reason.
+        let code = retrieved.iter().find(|item| item["source"]["locator"] == "src/sprocket.rs#L1-L5").unwrap_or_else(|| panic!("no code hit: {manifest}"));
+        assert!(code["reason"].as_str().unwrap().contains("search hit for") && code["reason"].as_str().unwrap().contains("distance"), "{code}");
+        assert_eq!(answer["contents"][code["key"].as_str().unwrap()], "fn sprocket_gearbox() { /* CODE-WINDOW-TEXT */ }");
+        // A file hit carries no text of its own: the platform read it from git, and the digest is of what it read.
+        let file = retrieved.iter().find(|item| item["source"]["locator"] == "docs/gearbox.md").unwrap_or_else(|| panic!("no file hit: {manifest}"));
+        assert_eq!(answer["contents"][file["key"].as_str().unwrap()], GEARBOX_TEXT);
+        assert_eq!(file["digest"], Sha256::digest(GEARBOX_TEXT.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+        // A commit the repository does not hold has no text: it is named, not dropped and not invented.
+        let phantom_key = format!("commit:{}:{phantom_commit}", repo_id.as_uuid());
+        assert!(manifest["unavailable"].as_array().unwrap().iter().any(|gone| gone["key"] == phantom_key.as_str()), "{manifest}");
+        assert!(!items.iter().any(|item| item["key"] == phantom_key.as_str()));
+        // Every item of the manifest has its text, and only those.
+        let keys: std::collections::BTreeSet<&str> = items.iter().map(|item| item["key"].as_str().unwrap()).collect();
+        let contents: std::collections::BTreeSet<&str> = answer["contents"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, contents, "the text returned is the text of the items listed");
+        // The links come first.
+        let first_retrieved = items.iter().position(|item| item["lane"] == "retrieved").unwrap();
+        assert!(items[..first_retrieved].iter().all(|item| item["lane"] == "deterministic") && items[first_retrieved..].iter().all(|item| item["lane"] == "retrieved"), "{manifest}");
+
+        // The same input at the same index compiles to the same items in the same order.
+        let again = compile(args(20_000, 5)).await;
+        let order = |answer: &serde_json::Value| answer["manifest"]["items"].as_array().unwrap().iter().map(|item| item["key"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(order(&again), order(&answer));
+
+        // A budget that holds the links and not the hits keeps every link and names every hit it left out.
+        let linked_tokens: u64 = lane_of("deterministic").iter().map(|item| item["tokens"].as_u64().unwrap()).sum();
+        let tight = compile(args(linked_tokens, 5)).await;
+        let tight_items = tight["manifest"]["items"].as_array().unwrap();
+        assert_eq!(tight_items.len(), lane_of("deterministic").len(), "all the links stay: {tight}");
+        assert!(tight_items.iter().all(|item| item["lane"] == "deterministic"));
+        let left_out = tight["manifest"]["left_out"].as_array().unwrap();
+        assert!(left_out.len() >= 2 && left_out.iter().all(|gone| gone["lane"] == "retrieved" && gone["cause"] == "budget"), "{tight}");
+
+        // The search lane can be turned off: then nothing is retrieved and the links are as before.
+        let off = compile(args(20_000, 0)).await;
+        assert!(off["manifest"]["items"].as_array().unwrap().iter().all(|item| item["lane"] == "deterministic"), "{off}");
+        assert_eq!(off["manifest"]["items"].as_array().unwrap().len(), lane_of("deterministic").len());
     }
