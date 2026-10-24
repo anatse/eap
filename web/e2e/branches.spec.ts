@@ -56,7 +56,7 @@ test("branch management: create, see it in RefSwitcher's default badge, set defa
   await expect(mainRow.getByText("default", { exact: true })).toBeVisible();
 
   // --- Create a new branch from main through the real UI ---
-  await page.getByRole("button", { name: "New branch" }).click();
+  await page.getByRole("button", { name: "New branch", exact: true }).click();
   await page.getByPlaceholder("Branch name").fill("release");
   const sourceBranch = page.getByRole("dialog").getByRole("combobox", { name: "Source branch" });
   await expect(sourceBranch).toHaveText("main");

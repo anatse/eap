@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { AlertCircle, ArrowUp, Bot, FileCode, Maximize2, MessageSquare, Pencil, Pin, PinOff, ShieldCheck, Trash2, Wrench, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams } from "react-router";
@@ -485,18 +485,21 @@ export function ConversationView({ repoId, sessionId, variant }: { repoId: strin
         )}
         {events && events.length > 0 && (
           <ul className="flex flex-col gap-1 p-3">
-            {events.map((event) => (
-              <ConversationEventRow
-                key={event.id}
-                repoId={repoId}
-                event={event}
-                isMine={event.actor_subject === mySubject}
-                actorName={resolveDisplayName(usersBySub, event.actor_subject)}
-                locale={i18n.language}
-                question={questions.find((q) => q.client_event_id === event.client_event_id)}
-                onAskAgain={(text) => void askAgain(text)}
-              />
-            ))}
+            {groupToolCalls(events).map((block) => {
+              const row = (event: ConversationEventInfo) => (
+                <ConversationEventRow
+                  key={event.id}
+                  repoId={repoId}
+                  event={event}
+                  isMine={event.actor_subject === mySubject}
+                  actorName={resolveDisplayName(usersBySub, event.actor_subject)}
+                  locale={i18n.language}
+                  question={questions.find((q) => q.client_event_id === event.client_event_id)}
+                  onAskAgain={(text) => void askAgain(text)}
+                />
+              );
+              return Array.isArray(block) ? <ToolCallGroup key={block[0].id} calls={block} renderRow={row} /> : row(block);
+            })}
           </ul>
         )}
       </div>
@@ -738,17 +741,7 @@ export function ConversationEventRow({ repoId, event, isMine, actorName, locale,
             {payload.grounded === true ? t("repo_conversation_page.explore.grounded", { count: sources.length }) : t("repo_conversation_page.explore.ungrounded")}
           </span>
         </div>
-        {sources.length > 0 && (
-          <ul className="mt-1.5 flex flex-col gap-0.5 font-mono">
-            {sources.map((source, index) => (
-              <li key={index} className="truncate">
-                <span className="text-muted-foreground">{String(source.kind)} </span>
-                {String(source.reference)}
-                {typeof source.revision === "string" && source.revision ? <span className="text-muted-foreground"> @{shortSha(source.revision)}</span> : null}
-              </li>
-            ))}
-          </ul>
-        )}
+        {sources.length > 0 && <SourceList sources={sources} />}
       </li>
     );
   }
@@ -832,6 +825,85 @@ export function ConversationEventRow({ repoId, event, isMine, actorName, locale,
         )}
       </div>
     </li>
+  );
+}
+
+/// A run of tool calls this long folds into one summary line.
+const TOOL_GROUP_MIN = 4;
+
+function isAgentToolCall(event: ConversationEventInfo): boolean {
+  const payload = event.payload as { agent_run_id?: unknown } | null;
+  return event.kind === "tool" && typeof payload === "object" && payload !== null && typeof payload.agent_run_id === "string";
+}
+
+/// Consecutive tool calls of an agent run, grouped: a real explore run
+/// makes dozens of searches before it answers, and one line per call
+/// buried the question and the answer between them. A short run stays
+/// as it is.
+function groupToolCalls(events: ConversationEventInfo[]): (ConversationEventInfo | ConversationEventInfo[])[] {
+  const blocks: (ConversationEventInfo | ConversationEventInfo[])[] = [];
+  let run: ConversationEventInfo[] = [];
+  const flush = () => {
+    if (run.length >= TOOL_GROUP_MIN) blocks.push(run);
+    else blocks.push(...run);
+    run = [];
+  };
+  for (const event of events) {
+    if (isAgentToolCall(event)) run.push(event);
+    else {
+      flush();
+      blocks.push(event);
+    }
+  }
+  flush();
+  return blocks;
+}
+
+function ToolCallGroup({ calls, renderRow }: { calls: ConversationEventInfo[]; renderRow: (event: ConversationEventInfo) => ReactNode }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const failed = calls.filter((e) => (e.payload as { ok?: unknown }).ok !== true).length;
+  return (
+    <li className="flex flex-col">
+      <button type="button" className="flex items-center gap-2 px-2 py-1 text-left text-xs text-muted-foreground hover:text-foreground" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+        <Wrench className="size-3.5 shrink-0" />
+        <span className="font-medium">{t("repo_conversation_page.explore.tool_calls", { count: calls.length })}</span>
+        {failed > 0 && <span className="text-destructive">{t("repo_conversation_page.explore.tool_calls_failed", { count: failed })}</span>}
+        <span className="underline underline-offset-2">{open ? t("repo_conversation_page.explore.tool_calls_hide") : t("repo_conversation_page.explore.tool_calls_show")}</span>
+      </button>
+      {open && <ul className="flex flex-col gap-1">{calls.map(renderRow)}</ul>}
+    </li>
+  );
+}
+
+/// How many sources an explorer's answer shows before "show all".
+const SOURCES_PREVIEW = 5;
+
+/// The files an explorer read for one answer. A real run can cite dozens
+/// (found live: a 40-file wall pushed the answer itself off screen), so
+/// the first few are shown and the rest open on request.
+function SourceList({ sources }: { sources: Array<Record<string, unknown>> }) {
+  const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(false);
+  const shown = expanded ? sources : sources.slice(0, SOURCES_PREVIEW);
+  const hidden = sources.length - shown.length;
+  return (
+    <>
+      <ul className="mt-1.5 flex flex-col gap-0.5 font-mono">
+        {shown.map((source, index) => (
+          <li key={index} className="truncate">
+            <span className="text-muted-foreground">{String(source.kind)} </span>
+            {String(source.reference)}
+            {typeof source.revision === "string" && source.revision ? <span className="text-muted-foreground"> @{shortSha(source.revision)}</span> : null}
+          </li>
+        ))}
+      </ul>
+      {(hidden > 0 || (expanded && sources.length > SOURCES_PREVIEW)) && (
+        <button type="button" className="mt-1 text-muted-foreground underline underline-offset-2 hover:text-foreground" onClick={() => setExpanded((v) => !v)}>
+          {hidden > 0 ? t("repo_conversation_page.explore.sources_more", { count: hidden }) : t("repo_conversation_page.explore.sources_less")}
+        </button>
+      )}
+    </>
   );
 }
 

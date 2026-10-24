@@ -72,8 +72,11 @@ test("SSH clone URL, key registration, real SSH clone, and immediate revocation"
     // clone address is org-qualified (`resolveRepoAddress`'s own split,
     // matching `orgs.spec.ts`'s identical assertion), not the bare path
     // this used to be when the fixture was org-less.
-    const httpsUrl = `${API_BASE}/${orgSlug}/${fixture.repoPath}.git`;
-    await expect(page.getByText(httpsUrl, { exact: true })).toBeVisible();
+    // The HTTPS base is whatever API address the web app is configured
+    // with (`API_BASE` directly, or the dev server's `/api` proxy), so the
+    // check pins the org-qualified path, not one particular host.
+    const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    await expect(page.getByText(new RegExp(`^https://\\S+/${escaped(orgSlug)}/${escaped(fixture.repoPath)}\\.git$`))).toBeVisible();
     await page.getByRole("button", { name: "SSH", exact: true }).click();
     const sshUrl = `ssh://git@127.0.0.1:2233/${orgSlug}/${fixture.repoPath}.git`;
     await expect(page.getByText(sshUrl, { exact: true })).toBeVisible();
