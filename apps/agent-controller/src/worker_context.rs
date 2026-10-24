@@ -27,11 +27,18 @@ const SCOPE_FILE_CAP_CHARS: usize = 5_000;
 /// The most keys the "not shown" note names; the rest is a count, so a long list of candidates cannot bloat the prompt.
 const MAX_NOT_SHOWN_KEYS: usize = 30;
 
+/// A key that names a file the model could open: the manifest lists the discussions and commits of a search before its code.
+fn is_file_key(key: &str) -> bool {
+    ["scope_file:", "code:", "file:"].iter().any(|kind| key.starts_with(kind))
+}
+
 fn not_shown_note(keys: &[String]) -> String {
     if keys.is_empty() {
         return String::new();
     }
-    let named = keys.iter().take(MAX_NOT_SHOWN_KEYS).map(String::as_str).collect::<Vec<_>>().join(", ");
+    let files = keys.iter().filter(|key| is_file_key(key));
+    let others = keys.iter().filter(|key| !is_file_key(key));
+    let named = files.chain(others).take(MAX_NOT_SHOWN_KEYS).map(String::as_str).collect::<Vec<_>>().join(", ");
     match keys.len().checked_sub(MAX_NOT_SHOWN_KEYS).filter(|rest| *rest > 0) {
         Some(rest) => format!(" Not shown for size: {named}, and {rest} more."),
         None => format!(" Not shown for size: {named}."),
@@ -757,6 +764,20 @@ mod tests {
         let exact: Vec<String> = keys.iter().take(30).cloned().collect();
         assert!(!not_shown_note(&exact).contains("more"), "30 keys fit whole");
         assert_eq!(not_shown_note(&[]), "");
+    }
+
+    #[test]
+    fn files_are_named_before_discussions_in_the_not_shown_list() {
+        let mut keys: Vec<String> = (0..39).map(|i| format!("decision:r:{i}")).collect();
+        keys.push("scope_file:src/late_scope.rs".to_owned());
+        keys.extend((0..9).map(|i| format!("code:r:src/late{i}.rs:1-9")));
+        keys.push("file:r:docs/late.md".to_owned());
+        let note = not_shown_note(&keys);
+        assert!(note.contains("src/late_scope.rs") && note.contains("src/late8.rs") && note.contains("docs/late.md"), "{note}");
+        assert!(note.contains("decision:r:0,") && !note.contains("decision:r:29"), "the rest fill the places the files leave: {note}");
+        assert!(note.ends_with(", and 20 more."), "{note}");
+        // The order within each group is the order of the manifest.
+        assert!(note.find("late_scope").unwrap() < note.find("late0.rs").unwrap(), "{note}");
     }
 
     #[test]
