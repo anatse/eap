@@ -51,7 +51,11 @@ use intelligence::{Embedder as _, VectorIndex as _};
     }
 
     async fn embed(fixture: &Fixture, text: &str) -> Vec<f32> {
-        fixture.embedder.embed(&[text.to_owned()]).await.unwrap().remove(0)
+        embed_with(&fixture.embedder, text).await
+    }
+
+    async fn embed_with(embedder: &BagOfWordsEmbedder, text: &str) -> Vec<f32> {
+        embedder.embed(&[text.to_owned()]).await.unwrap().remove(0)
     }
 
     /// Documents of every kind in `repo_id`, one per `(tag, extra)`: the embedded text is the query plus `extra` (the more
@@ -59,7 +63,11 @@ use intelligence::{Embedder as _, VectorIndex as _};
     /// title. The spec and architecture projections are replaced whole by their stores, so they get all their documents
     /// in one call.
     async fn seed(fixture: &Fixture, org_id: common::OrgId, repo_id: RepoId, docs: &[(&str, &str)], folder: &str) {
-        let state = &fixture.state;
+        seed_into(&fixture.state, &fixture.embedder, org_id, repo_id, docs, folder).await;
+    }
+
+    /// `seed` over a state and the stand-in embedder it was built with, for the tests that have no `Fixture` of their own.
+    pub(super) async fn seed_into(state: &AppState, embedder: &BagOfWordsEmbedder, org_id: common::OrgId, repo_id: RepoId, docs: &[(&str, &str)], folder: &str) {
         let pool = &state.db_pool;
         let index = state.vector_index.as_ref();
         let model = state.embedder.model_id().to_owned();
@@ -68,7 +76,7 @@ use intelligence::{Embedder as _, VectorIndex as _};
         let mut elements = String::from("elements:\n");
         for (n, (tag, extra)) in docs.iter().enumerate() {
             let words = format!("{QUERY} {extra}");
-            let vector = embed(fixture, &words).await;
+            let vector = embed_with(embedder, &words).await;
             let doc_sha = format!("{:040x}", Uuid::new_v4().as_u128());
             index.upsert_commit_embedding(repo_id, &doc_sha, &model, &vector).await.unwrap();
             index.upsert_file_embedding(repo_id, &format!("{folder}/{tag}.md"), &doc_sha, &doc_sha, &model, &vector).await.unwrap();
@@ -112,7 +120,7 @@ use intelligence::{Embedder as _, VectorIndex as _};
                 .unwrap();
         assert_eq!(requirements.len(), docs.len(), "every document has its requirement");
         for (id, capability_key, requirement_key, name, text) in requirements {
-            let vector = embed(fixture, &text).await;
+            let vector = embed_with(embedder, &text).await;
             index.upsert_spec_requirement_embedding(id, repo_id, &capability_key, &requirement_key, &name, &text, &sha, &model, &vector).await.unwrap();
         }
 
@@ -122,7 +130,7 @@ use intelligence::{Embedder as _, VectorIndex as _};
         assert_eq!(rows.len(), docs.len(), "every document has its element");
         for (id, stable_id, name, kind) in rows {
             let extra = docs.iter().find(|(tag, _)| name == format!("Element{tag}")).map(|(_, extra)| *extra).unwrap();
-            let vector = embed(fixture, &format!("{QUERY} {extra}")).await;
+            let vector = embed_with(embedder, &format!("{QUERY} {extra}")).await;
             index.upsert_architecture_element_embedding(id, repo_id, stable_id.as_deref(), &name, &kind, &sha, &model, &vector).await.unwrap();
         }
     }
