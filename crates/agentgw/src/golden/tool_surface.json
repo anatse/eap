@@ -1493,7 +1493,7 @@
         },
         "hits_per_kind": {
           "default": null,
-          "description": "Search hits taken from each index (default 5); 0 turns the search lane off.",
+          "description": "Search hits taken from each index (default 20); 0 turns the search lane off.",
           "format": "int64",
           "type": [
             "integer",
@@ -13568,6 +13568,7 @@
             "expected_base_sha"
           ],
           "type": "object"
+        }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {

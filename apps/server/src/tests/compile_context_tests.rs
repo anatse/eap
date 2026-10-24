@@ -256,6 +256,25 @@ use sha2::{Digest as _, Sha256};
 
     /// A change the platform has no pinned text for (no approved proposal commit, no snapshot) gives the pack no change
     /// files; the manifest says so in `unavailable` instead of being silent about it (REQ-CFB-003).
+    /// context-fabric 3.6 (REQ-CFB-001, CF-D10): a call that names no `hits_per_kind` takes up to 20 hits from an index.
+    #[tokio::test]
+    async fn a_call_without_hits_per_kind_takes_up_to_twenty_hits_from_an_index() {
+        let fixture = adopted().await;
+        let Adopted { state, app, repo_id, task_id, agent, .. } = &fixture;
+        let (repo_id, task_id) = (*repo_id, *task_id);
+        let index = state.vector_index.as_ref();
+        let model = state.embedder.model_id().to_owned();
+        let vector = state.embedder.embed(&["calibrate the sprocket gearbox".to_owned()]).await.unwrap().remove(0);
+        for n in 0..25 {
+            let blob = format!("{:040x}", Uuid::new_v4().as_u128());
+            let chunk = intelligence::CodeChunkRow { start_line: 1, end_line: 5, preview: format!("fn sprocket_{n}() {{}}"), is_test: false, embedding: vector.clone() };
+            index.replace_code_chunks(repo_id, &format!("src/window{n}.rs"), &blob, &blob, &model, &[chunk]).await.unwrap();
+        }
+        let answer = mcp_as(app, agent, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 200_000})).await["result"]["structuredContent"].clone();
+        let windows = answer["manifest"]["items"].as_array().unwrap_or_else(|| panic!("no manifest: {answer}")).iter().filter(|item| item["source"]["locator"].as_str().is_some_and(|locator| locator.starts_with("src/window"))).count();
+        assert_eq!(windows, 20, "the default is 20 hits per index, not the 5 of before: {}", answer["manifest"]);
+    }
+
     #[tokio::test]
     async fn a_change_without_a_pinned_text_is_named_in_the_unavailable_of_the_manifest() {
         let fixture = adopted().await;

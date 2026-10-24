@@ -354,7 +354,7 @@ pub struct CompileContextPackParams {
     pub agent_task_id: Uuid,
     /// The most the items may add up to, as an estimate of tokens (default 6000).
     #[serde(default)] pub budget_tokens: Option<u64>,
-    /// Search hits taken from each index (default 5); 0 turns the search lane off.
+    /// Search hits taken from each index (default 20); 0 turns the search lane off.
     #[serde(default)] pub hits_per_kind: Option<i64>,
 }
 
