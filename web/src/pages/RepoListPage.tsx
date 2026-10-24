@@ -3,6 +3,7 @@ import { AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, CheckCircle2, Download, F
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate } from "react-router";
 import { createRepo, importRepo, listOrgs, listRepos, type ImportedRepo, type OrgSummary, type RepoSummary } from "@/api";
+import { timeAgo } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -16,19 +17,6 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 
 type SortKey = "path" | "org" | "updated_at";
 type SortDir = "asc" | "desc";
-
-// Compact relative time for the "recently updated" panel ("2 hours ago");
-// anything older than a week falls back to a plain date -- the same real
-// `updated_at` value the table shows, just in its scan-friendly form.
-function timeAgo(date: Date, locale: string): string {
-  const diff = date.getTime() - Date.now();
-  const abs = Math.abs(diff);
-  const rtf = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
-  if (abs < 3_600_000) return rtf.format(Math.round(diff / 60_000), "minute");
-  if (abs < 86_400_000) return rtf.format(Math.round(diff / 3_600_000), "hour");
-  if (abs < 7 * 86_400_000) return rtf.format(Math.round(diff / 86_400_000), "day");
-  return date.toLocaleDateString(locale);
-}
 
 // Keep this list aligned with the server's small file-extension classifier.
 // The API remains the source of truth; these labels only make the filter

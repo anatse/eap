@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, MessageSquare, Plus, Trash2 } from "lucide-react";
+import { AlertCircle, Bot, MessageSquare, Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams } from "react-router";
 import { type ConversationSessionInfo, createConversationSession, deleteConversationSession, listConversationSessions } from "@/api";
+import { timeAgo } from "@/lib/format";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -102,11 +103,23 @@ export function RepoConversationsPage() {
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
-        <Button variant="outline" size="sm" disabled={creating} onClick={() => setDialogOpen(true)}>
+        <Button size="sm" disabled={creating} onClick={() => setDialogOpen(true)}>
           <Plus className="size-3.5" />
           {t("repo_conversations_page.new_conversation")}
         </Button>
       </div>
+
+      {/* UX pass (AEP 2.0): the page previously opened straight onto a bare
+          list with no answer to "what is this for?" -- a title that names
+          the object, a live count, and one line distinguishing the two
+          modes sit above the list now. */}
+      <div className="mb-6 flex items-baseline gap-2.5">
+        <h1 className="font-heading text-xl font-semibold">{t("repo_nav.conversations")}</h1>
+        {sessions && (
+          <span className="rounded-full border bg-secondary px-2 py-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">{sessions.length}</span>
+        )}
+      </div>
+      <p className="mb-6 -mt-4 text-sm text-muted-foreground">{t("repo_conversations_page.page_hint")}</p>
 
       {error && (
         <Alert variant="destructive" className="mb-4">
@@ -128,29 +141,74 @@ export function RepoConversationsPage() {
         <Card className="p-0">
           <ul className="divide-y">
             {sessions.map((session) => (
-              <li key={session.id} className="flex items-center hover:bg-muted/50">
+              <li key={session.id} className="group flex items-center hover:bg-muted/50">
                 <Link
                   to={`/repos/${repoId}/conversations/${session.id}`}
                   state={{ repoPath: repoName }}
                   className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3"
                 >
-                  <MessageSquare className="size-4 shrink-0 text-muted-foreground" />
+                  {/* Mode at a glance: the two conversation kinds serve
+                      different goals (ask vs. propose), so they get
+                      different tints instead of two identical gray
+                      badges a reader had to parse by reading. */}
+                  <span
+                    className={`flex size-8 shrink-0 items-center justify-center rounded-md ${
+                      session.mode === "intent" ? "bg-violet-500/10 text-violet-500 dark:text-violet-400" : "bg-blue-500/10 text-blue-500 dark:text-blue-400"
+                    }`}
+                  >
+                    {session.mode === "intent" ? <Bot className="size-4" /> : <MessageSquare className="size-4" />}
+                  </span>
                   <div className="min-w-0 flex-1">
                     <span className="flex items-center gap-2">
                       <span className="truncate font-medium">{session.title || t("repo_conversations_page.untitled")}</span>
-                      <Badge variant="outline" className="shrink-0">{t(`repo_conversations_page.mode_${session.mode}`)}</Badge>
+                      <Badge
+                        variant="outline"
+                        className={`shrink-0 ${
+                          session.mode === "intent"
+                            ? "border-violet-500/40 text-violet-500 dark:text-violet-400"
+                            : "border-blue-500/40 text-blue-500 dark:text-blue-400"
+                        }`}
+                      >
+                        {t(`repo_conversations_page.mode_${session.mode}`)}
+                      </Badge>
                     </span>
-                    <p className="text-xs text-muted-foreground">
-                      {t("repo_conversations_page.updated_at", { date: new Date(session.updated_at).toLocaleString(i18n.language) })}
+                    <p className="font-mono text-xs text-muted-foreground">
+                      {t("repo_conversations_page.updated_at", { date: timeAgo(new Date(session.updated_at), i18n.language) })}
                     </p>
                   </div>
                 </Link>
-                <Button variant="ghost" size="icon" className="mr-2 size-8 shrink-0 text-muted-foreground" aria-label={t("repo_conversations_page.delete")} title={t("repo_conversations_page.delete")} onClick={() => setDeleting(session)}>
+                {/* Destructive affordance stays reachable but out of the
+                    scan path: hover/focus-revealed instead of a permanent
+                    red-adjacent target on every row. */}
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="mr-2 size-8 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
+                  aria-label={t("repo_conversations_page.delete")}
+                  title={t("repo_conversations_page.delete")}
+                  onClick={() => setDeleting(session)}
+                >
                   <Trash2 className="size-4" />
                 </Button>
               </li>
             ))}
-            {sessions.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_conversations_page.no_conversations")}</li>}
+            {sessions.length === 0 && (
+              <li className="flex flex-col items-center gap-3 px-4 py-12 text-center">
+                <span className="flex size-11 items-center justify-center rounded-xl bg-violet-500/10 text-violet-500 dark:text-violet-400">
+                  <Bot className="size-5" />
+                </span>
+                <div>
+                  <p className="font-medium">{t("repo_conversations_page.no_conversations")}</p>
+                  <p className="mt-1 max-w-sm text-sm text-muted-foreground">
+                    {t("repo_conversations_page.empty_hint")}
+                  </p>
+                </div>
+                <Button size="sm" onClick={() => setDialogOpen(true)}>
+                  <Plus className="size-3.5" />
+                  {t("repo_conversations_page.new_conversation")}
+                </Button>
+              </li>
+            )}
           </ul>
         </Card>
       )}

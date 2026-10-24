@@ -98,7 +98,9 @@
     "branch_protection": "Branch protection",
     "default_reviewers": "Default reviewers",
     "settings": "Settings",
-    "fork": "Fork"
+    "fork": "Fork",
+    "run_agent": "Run agent",
+    "more": "More"
   },
   "product_processes": {
     "title": "Product lifecycles",
@@ -210,7 +212,9 @@
     "cancel": "Cancel",
     "delete": "Delete",
     "delete_title": "Delete the conversation «{{name}}»?",
-    "delete_hint": "The conversation and its messages are deleted for good, and the requests it made that have not started are cancelled. A conversation an agent is working on cannot be deleted, nor one whose version a person approved."
+    "delete_hint": "The conversation and its messages are deleted for good, and the requests it made that have not started are cancelled. A conversation an agent is working on cannot be deleted, nor one whose version a person approved.",
+    "page_hint": "Talk to a platform agent: \"Explore\" asks about the repository, \"Intent\" describes a change an agent turns into a proposal.",
+    "empty_hint": "Start a conversation: ask about the repository or describe a change you have in mind — an agent will prepare a proposal."
   },
   "repo_conversation_page": {
     "loading": "Loading...",
@@ -305,7 +309,8 @@
     "source": "Source",
     "blame": "Blame",
     "resize_tree": "Resize repository files pane",
-    "submodule": "submodule"
+    "submodule": "submodule",
+    "clone": "Clone"
   },
   "repo_branches_page": {
     "new_branch": "New branch",
@@ -1052,7 +1057,9 @@
         "title": "Agent transitioned a run",
         "description": "The agent advanced a run's lifecycle status."
       }
-    }
+    },
+    "title": "Agent runs",
+    "running_now": "running"
   },
   "agent_grants_page": {
     "title": "Agent grants",
