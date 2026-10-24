@@ -8645,6 +8645,169 @@
     }
   },
   {
+    "description": "List agent profiles, runtime roles and assignments for an organization the caller administers; no credentials or secret values are returned",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "organization_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "organization_id"
+      ],
+      "type": "object"
+    },
+    "name": "list_agent_profiles",
+    "outputSchema": {
+      "$defs": {
+        "AgentProfileAssignmentSummary": {
+          "properties": {
+            "effect": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "scope_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scope_kind": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "enabled"
+          ],
+          "type": "object"
+        },
+        "AgentProfileRuntimeSummary": {
+          "properties": {
+            "deployment": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "profile_version": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "role": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "enabled"
+          ],
+          "type": "object"
+        },
+        "AgentProfileSummary": {
+          "properties": {
+            "assignments": {
+              "items": {
+                "$ref": "#/$defs/AgentProfileAssignmentSummary"
+              },
+              "type": "array"
+            },
+            "capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "declared_ready": {
+              "type": "boolean"
+            },
+            "display_name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "image": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "isolation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "purpose": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "runtimes": {
+              "items": {
+                "$ref": "#/$defs/AgentProfileRuntimeSummary"
+              },
+              "type": "array"
+            },
+            "version": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "version",
+            "declared_ready",
+            "capabilities",
+            "runtimes",
+            "assignments"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "organization_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "profiles": {
+          "items": {
+            "$ref": "#/$defs/AgentProfileSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "organization_id",
+        "profiles"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "List durable agent executions for a repository, newest first",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

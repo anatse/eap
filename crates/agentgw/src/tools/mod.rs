@@ -1,6 +1,7 @@
 //! The bodies of the MCP tools, one file per group of tools.
 
 mod agent_run;
+mod agent_profile;
 mod change_write;
 mod code;
 mod conversation;

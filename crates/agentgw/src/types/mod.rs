@@ -2,6 +2,7 @@
 //! Re-exported at the crate root, so every path keeps working.
 
 mod agent_run;
+mod agent_profile;
 mod change_write;
 mod code;
 mod conversation;
@@ -17,6 +18,7 @@ mod task;
 mod workspace;
 
 pub use agent_run::*;
+pub use agent_profile::*;
 pub use change_write::*;
 pub use code::*;
 pub use conversation::*;
