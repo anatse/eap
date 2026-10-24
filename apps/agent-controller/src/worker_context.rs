@@ -121,7 +121,7 @@ pub fn render_task_context(pack: &Value, task_prompt: &str) -> Option<RenderedCo
     // Slack for the list of scope files left out for size, which is written after the scope and before the change.
     let reserved = if change_wanted == 0 { 0 } else { change_wanted.min(CHANGE_RESERVE_CHARS) + 600 };
     for file in manifest["authoritative"]["edit_scope"].as_array().into_iter().flatten() {
-        let path = file["path"].as_str().unwrap_or("a file outside the path scope of the token");
+        let path = file["path"].as_str().or(file["symbol"].as_str()).unwrap_or("a file outside the path scope of the token");
         let Some(content) = file["content"].as_str().filter(|_| file["found"] == true) else {
             unreadable.push(format!("{path} ({})", file["reason"].as_str().unwrap_or("unreadable")));
             continue;
@@ -457,6 +457,16 @@ mod tests {
         let prompt = render_task_context(&p, "t").unwrap().prompt;
         assert!(prompt.contains("a file outside the path scope of the token (path_scope)"), "{prompt}");
         assert!(!prompt.contains(", (path_scope)") && !prompt.contains(": (path_scope)"), "an empty name: {prompt}");
+    }
+
+    /// A name found in many files arrives as the name the task gave it, not as a path (CF-D9).
+    #[test]
+    fn a_crowded_name_is_named_by_the_name_not_as_a_hidden_file() {
+        let mut p = with_scope(pack());
+        p["manifest"]["authoritative"]["edit_scope"].as_array_mut().unwrap().push(json!({ "symbol": "crowded_name", "found": false, "via": "search:crowded_name", "source_sha": "def456", "reason": "ambiguous_symbol" }));
+        let prompt = render_task_context(&p, "t").unwrap().prompt;
+        assert!(prompt.contains("crowded_name (ambiguous_symbol)"), "{prompt}");
+        assert!(!prompt.contains("outside the path scope"), "{prompt}");
     }
 
     /// A large file arrives as a window around the code the task names; the model must be told

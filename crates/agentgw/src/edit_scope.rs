@@ -61,6 +61,24 @@ pub fn symbol_names(task_text: &str) -> Vec<String> {
     names
 }
 
+/// A name the text search finds in more files than this points to none of them: it is a word, not a place (CF-D9).
+pub const MAX_TEXT_SEARCH_FILES: usize = 5;
+
+/// Whether a backticked name has the shape of an identifier: `_`, `::` or a capital after the first letter. A plain word
+/// (`digest`, `truncated`) is in task prose far more often than it names code, so it is not searched as text (CF-D9).
+pub fn looks_like_identifier(name: &str) -> bool {
+    name.contains('_') || name.contains("::") || name.chars().skip(1).any(char::is_uppercase)
+}
+
+/// Whether a name is found in more than [`MAX_TEXT_SEARCH_FILES`] of the files `visible` lets the caller see. Files outside the
+/// caller's path scope are not counted, so the answer does not tell how many of them there are.
+pub fn is_crowded(hits: &[LineHit], visible: impl Fn(&str) -> bool) -> bool {
+    let mut paths: Vec<&str> = hits.iter().map(|hit| hit.path.as_str()).filter(|path| visible(path)).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths.len() > MAX_TEXT_SEARCH_FILES
+}
+
 /// Lines kept above and below an anchor (a symbol's definition line).
 pub const WINDOW_LINES_BEFORE: usize = 10;
 pub const WINDOW_LINES_AFTER: usize = 120;
@@ -409,5 +427,28 @@ mod tests {
         let files = (0..20).map(|n| format!("file:f{n}.rs")).collect::<Vec<_>>().join(", ");
         let spec = format!("### Requirement: R\n<!-- id: REQ-Z-001 -->\nMUST.\nИсточник: {files}\n");
         assert_eq!(source_file_paths("REQ-Z-001", &[&spec]).len(), MAX_SCOPE_PATHS);
+    }
+
+    #[test]
+    fn only_a_name_with_the_shape_of_an_identifier_is_searched_as_text() {
+        for name in ["full_tokens", "SelectionInput", "worker_context", "a::b", "fooBar"] {
+            assert!(looks_like_identifier(name), "{name}");
+        }
+        for name in ["digest", "truncated", "Makefile", "search", "Digest"] {
+            assert!(!looks_like_identifier(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_in_more_than_five_visible_files_is_crowded() {
+        let hits = |n: usize| (0..n).map(|i| hit(&format!("src/f{i}.rs"), 1, "")).collect::<Vec<_>>();
+        assert!(!is_crowded(&hits(5), |_| true));
+        assert!(is_crowded(&hits(6), |_| true));
+        // Several lines of one file are one file.
+        let mut many_lines = hits(5);
+        many_lines.extend(hits(5));
+        assert!(!is_crowded(&many_lines, |_| true));
+        // Files the caller cannot see are not counted: the answer must not tell how many there are.
+        assert!(!is_crowded(&hits(9), |path| path.ends_with("f0.rs") || path.ends_with("f1.rs")));
     }
 }

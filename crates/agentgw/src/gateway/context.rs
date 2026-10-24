@@ -316,6 +316,8 @@ impl AgentGateway {
         // Where each path came from: the requirements' own `Источник:` first, then the files
         // that define the symbols the task names (exact name only -- the index matches by
         // substring, and a neighbour of the name is not the thing the task means).
+        let visible = |path: &str| claims.agent_scope.path_globs.as_ref().is_none_or(|globs| globs.iter().any(|glob| path_glob_matches(path, glob)));
+        let mut crowded: Vec<String> = Vec::new();
         let mut wanted: Vec<(String, String, Vec<usize>)> = edit_scope::source_file_paths(task_text, &spec_texts).into_iter().map(|path| (path, "source".to_owned(), Vec::new())).collect();
         for name in edit_scope::symbol_names(task_text) {
             let found = self.code_intel.find_occurrences(repo_id, &name, true).await
@@ -335,7 +337,7 @@ impl AgentGateway {
             }
             // The code index is built on demand and may be empty or stale; a symbol it does not
             // know is looked for as text in the commit's own files instead (REQ-ACI-009).
-            if taken == 0 {
+            if taken == 0 && edit_scope::looks_like_identifier(&name) {
                 let limits = git::GrepLimits {
                     exclude_prefixes: [".git", "target", "vendor", "node_modules", "dist"].map(str::to_owned).to_vec(),
                     max_hits: 2_000,
@@ -348,6 +350,11 @@ impl AgentGateway {
                     .filter(|hit| edit_scope::repository_relative(&hit.path))
                     .map(|hit| edit_scope::LineHit { path: hit.path, line: hit.line, text: hit.text })
                     .collect();
+                // A name found in many files is a word, not a place; it is said as such and leads to no file (CF-D9).
+                if edit_scope::is_crowded(&hits, visible) {
+                    crowded.push(name);
+                    continue;
+                }
                 let pinned: Vec<String> = wanted.iter().map(|(path, _, _)| path.clone()).collect();
                 for located in edit_scope::locate(&name, &hits, &pinned) {
                     match wanted.iter_mut().find(|(path, _, _)| *path == located.path) {
@@ -360,7 +367,7 @@ impl AgentGateway {
         wanted.truncate(edit_scope::MAX_SCOPE_PATHS);
         let mut scope = Vec::new();
         for (path, via, anchors) in wanted {
-            let in_scope = claims.agent_scope.path_globs.as_ref().is_none_or(|globs| globs.iter().any(|glob| path_glob_matches(&path, glob)));
+            let in_scope = visible(&path);
             let blob = if in_scope {
                 self.git_backend.read_blob_at_path(repo_id, commit.clone(), &path).await.map_err(|e| McpError::internal_error(format!("failed to read {path}: {e}"), None))?
             } else { None };
@@ -374,6 +381,10 @@ impl AgentGateway {
                 None if !in_scope => serde_json::json!({ "via": via, "found": false, "source_sha": source_sha, "reason": "path_scope" }),
                 None => serde_json::json!({ "path": path, "via": via, "found": false, "source_sha": source_sha, "reason": "not_found" }),
             });
+        }
+        // The name of a crowded symbol carries no path: it is the task's own word, and nothing the caller may not see.
+        for name in crowded {
+            scope.push(serde_json::json!({ "symbol": name, "via": format!("search:{name}"), "found": false, "source_sha": source_sha, "reason": "ambiguous_symbol" }));
         }
         Ok(scope)
     }

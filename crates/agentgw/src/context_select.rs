@@ -188,7 +188,15 @@ pub fn select(input: &SelectionInput) -> Selection {
     for file in scope {
         // The path of a file the token may not see is itself out of reach (REQ-CFB-004): the entry says that something is hidden, one for all.
         let hidden = file.content.is_none() && file.unavailable_reason.as_deref() == Some("path_scope");
-        let key = if hidden { "scope_file:(outside the path scope of the token)".to_owned() } else { format!("scope_file:{}", file.path) };
+        // A name the text search found in many files leads to no file and is listed by the name the task gave it (CF-D9).
+        let crowded = file.content.is_none() && file.unavailable_reason.as_deref() == Some("ambiguous_symbol");
+        let key = if hidden {
+            "scope_file:(outside the path scope of the token)".to_owned()
+        } else if crowded {
+            format!("symbol:{}", file.via.strip_prefix("search:").unwrap_or(&file.via))
+        } else {
+            format!("scope_file:{}", file.path)
+        };
         if items.iter().any(|item| item.key == key) || unavailable.iter().any(|gone: &Unavailable| gone.key == key) {
             continue;
         }
@@ -401,6 +409,18 @@ mod tests {
         let cut = selection.items.iter().find(|item| item.key == "scope_file:crates/ru.rs").unwrap();
         assert_eq!(cut.content.chars().count(), SCOPE_FILE_CAP_CHARS);
         assert_eq!(cut.full_tokens, Some(1_251));
+    }
+
+    /// A name the text search found in many files has no path: it is listed once, by the name the task gave it (CF-D9).
+    #[test]
+    fn a_crowded_name_is_listed_by_its_name_and_is_not_a_file() {
+        let crowded = |name: &str| ScopeFileInput { unavailable_reason: Some("ambiguous_symbol".to_owned()), ..scope("", &format!("search:{name}"), None) };
+        let mut selection_input = input();
+        selection_input.edit_scope.extend([crowded("crowded_name"), crowded("crowded_name"), crowded("other_name")]);
+        let selection = select(&selection_input);
+        let listed: Vec<&Unavailable> = selection.unavailable.iter().filter(|gone| gone.reason == "ambiguous_symbol").collect();
+        assert_eq!(listed.iter().map(|gone| gone.key.as_str()).collect::<Vec<_>>(), ["symbol:crowded_name", "symbol:other_name"], "{:?}", selection.unavailable);
+        assert!(!selection.items.iter().any(|item| item.key == "scope_file:"), "a name was taken for a file");
     }
 
     /// A change the platform cannot read gives no change files; the pack says so instead of being silent about it.
