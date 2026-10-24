@@ -174,6 +174,7 @@ pub mod task_history;
 pub mod edit_scope;
 pub mod context_select;
 pub mod validation_services;
+pub mod context_compile;
 pub mod context_manifest;
 pub mod context_search_lane;
 mod jenkins_runner;
@@ -1969,7 +1970,7 @@ fn names_every_tool(list: &[String]) -> bool {
 /// What the worker does with a *write* tool is not here: it publishes its work with `propose_file_change` and
 /// `open_merge_request`, and a profile that does not name them is read-only on purpose; the profile must name what a
 /// worker is to write with. A test lists these two as the deliberate exception.
-pub const CODING_WORKER_OWN_TOOLS: &[&str] = &["create_context_pack", "create_checkpoint", "get_best_checkpoint", "prove_task_evidence", "transition_agent_run", "record_agent_run_usage"];
+pub const CODING_WORKER_OWN_TOOLS: &[&str] = &["create_context_pack", "compile_context_pack", "create_checkpoint", "get_best_checkpoint", "prove_task_evidence", "transition_agent_run", "record_agent_run_usage"];
 
 /// Bookkeeping the proposal and explore workers perform on their own so a profile cannot disable cold recovery, the
 /// report of the attempt's end or the report of its usage.
@@ -2245,7 +2246,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "find_task_references", "list_mr_reviews",
     "submit_review", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
     "claim_task", "release_task", "complete_task",
-    "list_agent_runs", "get_agent_run", "transition_agent_run", "record_agent_run_usage", "create_context_pack", "get_context_pack", "create_checkpoint", "get_checkpoint", "get_best_checkpoint", "list_checkpoints",
+    "list_agent_runs", "get_agent_run", "transition_agent_run", "record_agent_run_usage", "create_context_pack", "compile_context_pack", "get_context_pack", "create_checkpoint", "get_checkpoint", "get_best_checkpoint", "list_checkpoints",
 ];
 
 const REVIEW_FOLLOW_UP_TOOLS: &[&str] = &[
@@ -3231,6 +3232,16 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ContextPackOutput>, McpError> {
         self.create_context_pack_impl(params, parts).await
+    }
+
+    /// The platform chooses the items of the pack of one task of an adopted change and answers with the manifest and their text.
+    #[tool(name = "compile_context_pack", description = "Compile the Context Pack of a task of an adopted change: the platform selects the items by the task's links and by search under a token budget, and returns the manifest (reason, source, digest, token estimate and lane of every item, and what did not fit) with the text of each item")]
+    async fn compile_context_pack(
+        &self,
+        Parameters(params): Parameters<CompileContextPackParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<CompiledContextOutput>, McpError> {
+        self.compile_context_pack_impl(params, parts).await
     }
 
     /// Reads an immutable pack by id after checking the repository boundary.

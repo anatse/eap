@@ -1018,6 +1018,70 @@ pub async fn get_agent_run_context_pack(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CompiledContextQuery {
+    budget_tokens: Option<u64>,
+    hits_per_kind: Option<i64>,
+}
+
+/// context-fabric 3.1: the compiled pack of a task, the same answer the `compile_context_pack` MCP tool gives.
+/// The gateway is built from the state's own fields as the `/mcp` route builds it, because the compilation lives on it.
+pub async fn get_compiled_context(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, task_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<CompiledContextQuery>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Read).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let gateway = agentgw::AgentGateway::new(
+        state.db_pool.clone(),
+        state.authorizer.clone(),
+        state.metadata.clone(),
+        state.spec.clone(),
+        std::sync::Arc::new(agentgw::ImpactAnalysis::new(state.authorizer.clone(), state.metadata.clone(), state.architecture.clone(), state.git_backend.clone())),
+        state.git_backend.clone(),
+        state.search_index.clone(),
+        state.merge_requests.clone(),
+        state.branch_protection.clone(),
+        state.mr_reviews.clone(),
+        state.commit_comments.clone(),
+        state.code_intel.clone(),
+        state.rationale_graph.clone(),
+        state.embedder.clone(),
+        state.vector_index.clone(),
+        state.organizations.clone(),
+        state.role_bindings.clone(),
+        state.system_repositories.clone(),
+        state.git_clone_base_url.clone(),
+        state.kata_runtime_class.clone(),
+        state.task_references.clone(),
+        state.task_tracker.clone(),
+        state.keycloak.clone(),
+        state.validation_image_allowlist.clone(),
+        state.check_runs.clone(),
+        state.agent_tasks.clone(),
+        state.agent_runs.clone(),
+        state.context_packs.clone(),
+        state.checkpoints.clone(),
+        state.blob_store.clone(),
+        std::sync::Arc::new(crate::mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
+        state.mcp_gateway_enabled.clone(),
+    );
+    match gateway.compile_context_for_task(&claims, repo_id, task_id, query.budget_tokens, query.hits_per_kind).await {
+        Ok(compiled) => Json(compiled).into_response(),
+        // -32600 invalid request and -32602 invalid params: the caller's input, not a fault of the platform.
+        Err(error) if error.code.0 == -32600 || error.code.0 == -32602 => (StatusCode::BAD_REQUEST, error.message.to_string()).into_response(),
+        Err(error) => {
+            tracing::error!(error = %error.message, "compiled context request failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+        }
+    }
+}
+
 pub async fn get_agent_run_feedback(
     State(state): State<AppState>,
     headers: HeaderMap,

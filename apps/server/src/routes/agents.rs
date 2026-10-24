@@ -79,6 +79,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/repos/{id}/agent-runs/policy-evaluations/pending", get(agent_runs::list_pending_agent_run_policy_evaluations))
         .route("/repos/{id}/agent-runs/{run_id}", get(agent_runs::get_agent_run))
         .route("/repos/{id}/agent-runs/{run_id}/context-pack", get(agent_runs::get_agent_run_context_pack))
+        .route("/repos/{id}/agent-tasks/{task_id}/compiled-context", get(agent_runs::get_compiled_context))
         .route("/repos/{id}/agent-runs/{run_id}/checkpoints", get(agent_checkpoints::list_checkpoints).post(agent_checkpoints::create_checkpoint))
         .route("/repos/{id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}", get(agent_checkpoints::get_checkpoint))
         .route("/repos/{id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/resume", post(agent_checkpoints::resume_checkpoint))
