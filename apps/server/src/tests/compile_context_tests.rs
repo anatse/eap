@@ -253,3 +253,23 @@ use sha2::{Digest as _, Sha256};
         assert!(off["manifest"]["items"].as_array().unwrap().iter().all(|item| item["lane"] == "deterministic"), "{off}");
         assert_eq!(off["manifest"]["items"].as_array().unwrap().len(), lane_of("deterministic").len());
     }
+
+    /// A change the platform has no pinned text for (no approved proposal commit, no snapshot) gives the pack no change
+    /// files; the manifest says so in `unavailable` instead of being silent about it (REQ-CFB-003).
+    #[tokio::test]
+    async fn a_change_without_a_pinned_text_is_named_in_the_unavailable_of_the_manifest() {
+        let fixture = adopted().await;
+        let Adopted { state, app, repo_id, spec_change_id, task_id, agent, .. } = &fixture;
+        let with_text = mcp_as(app, agent, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000})).await["result"]["structuredContent"]["manifest"].clone();
+        assert!(with_text["items"].as_array().unwrap().iter().any(|item| item["kind"] == "change_file"), "the fixture's change has text: {with_text}");
+        assert!(!with_text["unavailable"].as_array().unwrap().iter().any(|gone| gone["key"] == "change_files"), "{with_text}");
+
+        sqlx::query("DELETE FROM spec_execution_plan WHERE spec_change_id = $1").bind(spec_change_id).execute(&state.db_pool).await.unwrap();
+        sqlx::query("DELETE FROM spec_change_snapshot WHERE spec_change_id = $1").bind(spec_change_id).execute(&state.db_pool).await.unwrap();
+        let answer = mcp_as(app, agent, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000})).await;
+        let manifest = &answer["result"]["structuredContent"]["manifest"];
+        assert!(manifest.is_object(), "the pack is still compiled for the task: {answer}");
+        assert!(!manifest["items"].as_array().unwrap().iter().any(|item| item["kind"] == "change_file"), "{manifest}");
+        let gone = manifest["unavailable"].as_array().unwrap().iter().find(|gone| gone["key"] == "change_files").unwrap_or_else(|| panic!("the missing change text is not named: {manifest}"));
+        assert!(gone["reason"].as_str().is_some_and(|reason| reason.contains("neither an approved proposal commit nor a snapshot")), "{gone}");
+    }

@@ -305,7 +305,8 @@ impl AgentGateway {
     /// task cites (in the approved change text `change_material` already read);
     /// the content is read at the pack's own source commit. A named file that is
     /// absent or outside the caller's path scope is reported with `found: false`,
-    /// never dropped, so the reader can see the scope was not silently smaller.
+    /// never dropped, so the reader can see the scope was not silently smaller; the
+    /// entry of a file outside the path scope carries no path.
     pub(crate) async fn edit_scope(&self, repo_id: RepoId, source_sha: &str, task_text: &str, change: &serde_json::Value, claims: &Claims) -> Result<Vec<serde_json::Value>, McpError> {
         const MAX_FILE_BYTES: usize = 64 * 1024;
         let spec_texts: Vec<&str> = change.get("files").and_then(serde_json::Value::as_array).into_iter().flatten()
@@ -369,7 +370,9 @@ impl AgentGateway {
                     let excerpt = edit_scope::excerpt(&String::from_utf8_lossy(&bytes), &anchors, MAX_FILE_BYTES);
                     serde_json::json!({ "path": path, "via": via, "found": true, "source_sha": source_sha, "truncated": excerpt.truncated, "line_ranges": excerpt.line_ranges, "total_lines": excerpt.total_lines, "content": excerpt.content })
                 }
-                None => serde_json::json!({ "path": path, "via": via, "found": false, "source_sha": source_sha, "reason": if in_scope { "not_found" } else { "path_scope" } }),
+                // The path of a file the token may not see is itself out of reach (REQ-CFB-004): the entry says that something is hidden and no more.
+                None if !in_scope => serde_json::json!({ "via": via, "found": false, "source_sha": source_sha, "reason": "path_scope" }),
+                None => serde_json::json!({ "path": path, "via": via, "found": false, "source_sha": source_sha, "reason": "not_found" }),
             });
         }
         Ok(scope)

@@ -121,7 +121,7 @@ pub fn render_task_context(pack: &Value, task_prompt: &str) -> Option<RenderedCo
     // Slack for the list of scope files left out for size, which is written after the scope and before the change.
     let reserved = if change_wanted == 0 { 0 } else { change_wanted.min(CHANGE_RESERVE_CHARS) + 600 };
     for file in manifest["authoritative"]["edit_scope"].as_array().into_iter().flatten() {
-        let path = file["path"].as_str().unwrap_or_default();
+        let path = file["path"].as_str().unwrap_or("a file outside the path scope of the token");
         let Some(content) = file["content"].as_str().filter(|_| file["found"] == true) else {
             unreadable.push(format!("{path} ({})", file["reason"].as_str().unwrap_or("unreadable")));
             continue;
@@ -447,6 +447,16 @@ mod tests {
         assert!(prompt.contains("named by the task but not readable: missing/nowhere.rs (not_found)"), "{prompt}");
         assert!(prompt.find("fn scope_marker").unwrap() < prompt.find("APPROVED-PROPOSAL").unwrap(), "scope must precede the change text");
         assert_eq!(rendered.scope_files_shown, 1);
+    }
+
+    /// A file outside the path scope of the token arrives without its path (REQ-CFB-004); the model is told that something is hidden.
+    #[test]
+    fn a_file_outside_the_path_scope_is_named_without_a_path_not_as_an_empty_name() {
+        let mut p = with_scope(pack());
+        p["manifest"]["authoritative"]["edit_scope"].as_array_mut().unwrap().push(json!({ "found": false, "via": "source", "source_sha": "def456", "reason": "path_scope" }));
+        let prompt = render_task_context(&p, "t").unwrap().prompt;
+        assert!(prompt.contains("a file outside the path scope of the token (path_scope)"), "{prompt}");
+        assert!(!prompt.contains(", (path_scope)") && !prompt.contains(": (path_scope)"), "an empty name: {prompt}");
     }
 
     /// A large file arrives as a window around the code the task names; the model must be told
