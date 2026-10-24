@@ -275,6 +275,42 @@ use sha2::{Digest as _, Sha256};
         assert_eq!(windows, 20, "the default is 20 hits per index, not the 5 of before: {}", answer["manifest"]);
     }
 
+    /// context-fabric 3.7 (REQ-CFB-001, CF-D12): a name found in many files leads to the files that define it, and only to them.
+    #[tokio::test]
+    async fn a_crowded_name_leads_to_the_files_that_define_it_and_to_no_other() {
+        let fixture = adopted().await;
+        let Adopted { state, app, repo_id, spec_change_id, task_id, agent, .. } = &fixture;
+        let dir = fixture._work.path().to_str().unwrap().to_owned();
+        let write = |path: &str, text: &str| {
+            let full = fixture._work.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        for n in 1..=2 {
+            write(&format!("crates/dfn/d{n}.rs"), "pub fn defined_crowd() {} // DEFINING-FILE\n");
+        }
+        for n in 1..=6 {
+            write(&format!("crates/use/u{n}.rs"), "let a = defined_crowd(); // USING-FILE\n");
+        }
+        run_git(&["add", "."], &dir).await;
+        run_git(&["commit", "-m", "a name defined in two files and used in six"], &dir).await;
+        run_git(&["push", state.storage.repo_dir(*repo_id).to_str().unwrap(), "main"], &dir).await;
+        let sha = String::from_utf8(tokio::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&dir).output().await.unwrap().stdout).unwrap().trim().to_owned();
+        sqlx::query("UPDATE spec_change_snapshot SET base_sha = $1 WHERE spec_change_id = $2").bind(&sha).bind(spec_change_id).execute(&state.db_pool).await.unwrap();
+        sqlx::query("UPDATE agent_task SET description = 'Change `defined_crowd`.' WHERE id = $1").bind(task_id).execute(&state.db_pool).await.unwrap();
+
+        let answer = mcp_as(app, agent, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 200_000})).await;
+        let manifest = &answer["result"]["structuredContent"]["manifest"];
+        assert!(manifest.is_object(), "{answer}");
+        let keys = |list: &str| -> Vec<String> { manifest[list].as_array().unwrap().iter().map(|entry| entry["key"].as_str().unwrap().to_owned()).collect() };
+        let (items, left_out, unavailable) = (keys("items"), keys("left_out"), keys("unavailable"));
+        for path in ["crates/dfn/d1.rs", "crates/dfn/d2.rs"] {
+            assert!(items.iter().any(|key| *key == format!("scope_file:{path}")), "{path} defines the name and must be in the scope: {items:?}");
+        }
+        assert!(!items.iter().chain(&left_out).any(|key| key.starts_with("scope_file:crates/use/")), "a file that only uses the name led into the scope: {items:?} {left_out:?}");
+        assert!(!unavailable.iter().any(|key| key == "symbol:defined_crowd"), "a name that led to files is not said to be ambiguous: {unavailable:?}");
+    }
+
     #[tokio::test]
     async fn a_change_without_a_pinned_text_is_named_in_the_unavailable_of_the_manifest() {
         let fixture = adopted().await;
