@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, GitBranch } from "lucide-react";
+import { AlertCircle } from "lucide-react";
 import { Route, Routes } from "react-router";
 import { handleCallback, isAuthenticated, isCallback, login, logout } from "./auth";
-import { AppHeader } from "@/components/AppHeader";
+import { AppShell } from "@/components/AppShell";
 import { UserDirectoryProvider } from "@/components/UserDirectoryProvider";
 import { RepoListPage } from "@/pages/RepoListPage";
 import { RepoBrowsePage } from "@/pages/RepoBrowsePage";
@@ -78,13 +78,14 @@ function App() {
 
   if (!authed) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-muted/30 p-4">
+      <main className="flex min-h-screen flex-col items-center justify-center gap-6 bg-background p-4">
+        <div className="flex items-center gap-3">
+          <span className="flex size-6 items-center justify-center rounded-md bg-primary" />
+          <span className="font-mono text-lg font-semibold">AEP</span>
+        </div>
         <Card className="w-full max-w-sm">
           <CardHeader className="items-center text-center">
-            <div className="mb-2 flex size-12 items-center justify-center rounded-xl bg-primary text-primary-foreground">
-              <GitBranch className="size-6" />
-            </div>
-            <CardTitle className="text-xl">Agentic Engineering Platform (AEP)</CardTitle>
+            <CardTitle className="font-heading text-xl">Agentic Engineering Platform</CardTitle>
             <CardDescription>Sign in with your platform account to continue.</CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
@@ -119,8 +120,7 @@ function App() {
 
   return (
     <UserDirectoryProvider>
-      <main className="min-h-screen bg-muted/30">
-        <AppHeader onSignOut={handleSignOut} />
+      <AppShell onSignOut={handleSignOut}>
         <Routes>
           <Route path="/" element={<RepoListPage />} />
           <Route path="/repos/:repoId/tree/*" element={<RepoBrowsePage mode="tree" />} />
@@ -159,7 +159,7 @@ function App() {
           <Route path="/docs" element={<ManualPage />} />
           <Route path="/docs/:slug" element={<ManualPage />} />
         </Routes>
-      </main>
+      </AppShell>
     </UserDirectoryProvider>
   );
 }

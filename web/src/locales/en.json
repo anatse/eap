@@ -12,7 +12,14 @@
     "signed_in_as": "Signed in as {{subject}}",
     "agent_guide": "MCP tools",
     "docs": "Documentation",
-    "mcp_setup": "Connect MCP"
+    "mcp_setup": "Connect MCP",
+    "nav_platform": "Platform",
+    "nav_agents": "Agents",
+    "nav_system": "System",
+    "brand_long": "Agentic Engineering Platform",
+    "command_search": "Search code, tasks and agent runs",
+    "stat_strip_updated": "updated in the last 7 days",
+    "show_more_of": "Showing {{shown}} of {{total}}"
   },
   "repo_list_page": {
     "title": "Repositories",
@@ -116,7 +123,10 @@
     "slug": "Slug",
     "schema_version": "Schema version",
     "execution_mode": "Execution mode",
-    "execution_modes": { "observation": "Observation only", "controller_driven": "Controller-driven" },
+    "execution_modes": {
+      "observation": "Observation only",
+      "controller_driven": "Controller-driven"
+    },
     "source_sha": "Source commit",
     "content_sha": "Document hash",
     "entry_stage": "Entry stage",
@@ -135,7 +145,10 @@
     "transitions": "Transitions",
     "condition": "Condition",
     "human_decision": "Human decision",
-    "tracks": { "discovery": "Discovery", "delivery": "Delivery" },
+    "tracks": {
+      "discovery": "Discovery",
+      "delivery": "Delivery"
+    },
     "adapters": {
       "discussion_intent": "Discussion and intent",
       "approved_specification": "Approved specification",
@@ -155,8 +168,15 @@
       "human_acceptance": "Human acceptance",
       "archived": "Archived"
     },
-    "backends": { "kubernetes_job": "Kubernetes Job", "jenkins": "Jenkins", "external": "External system" },
-    "transition_kinds": { "forward": "Forward", "rework": "Rework" },
+    "backends": {
+      "kubernetes_job": "Kubernetes Job",
+      "jenkins": "Jenkins",
+      "external": "External system"
+    },
+    "transition_kinds": {
+      "forward": "Forward",
+      "rework": "Rework"
+    },
     "conditions": {
       "always": "Always",
       "specification_approved": "Specification approved",
@@ -167,7 +187,10 @@
       "archived": "Archived",
       "rework_requested": "Rework requested"
     },
-    "decisions": { "specification_rework": "Specification rework", "review_rework": "Review rework" }
+    "decisions": {
+      "specification_rework": "Specification rework",
+      "review_rework": "Review rework"
+    }
   },
   "repo_conversations_page": {
     "new_conversation": "New conversation",
@@ -1793,7 +1816,17 @@
     "delete": "Delete",
     "delete_confirm": "Delete the {{kind}} \"{{slug}}\"? It leaves the lists; its versions and history stay.",
     "delete_refused": "\"{{slug}}\" cannot be deleted: {{reason}}",
-    "kinds": { "provider": "provider", "deployment": "deployment", "runtime": "runtime", "profile": "profile", "assignment": "assignment", "skillset": "skill set", "process": "process", "image": "image", "registry": "registry" },
+    "kinds": {
+      "provider": "provider",
+      "deployment": "deployment",
+      "runtime": "runtime",
+      "profile": "profile",
+      "assignment": "assignment",
+      "skillset": "skill set",
+      "process": "process",
+      "image": "image",
+      "registry": "registry"
+    },
     "scope_subtree": "Organization subtree: {{name}}",
     "effect": "Effect",
     "new_assignment": "New availability rule",
@@ -1953,29 +1986,27 @@
     "diagnostic_unknown": "Unknown",
     "yes": "Yes",
     "no": "No",
-    "diagnostics_title": "Managed start diagnostics",
-    "diagnostics_none": "No diagnostic events were recorded.",
-    "diagnostics_unavailable": "Diagnostic data is incomplete or invalid.",
-    "diagnostics_not_loaded": "More history may contain diagnostics. Load more to check.",
-    "diagnostic_manual": "This run was started manually, outside managed-agent control.",
-    "diagnostic_code": "Reason",
-    "diagnostic_stage": "Stage",
-    "diagnostic_progress": "Last progress",
-    "diagnostic_next_action": "Next action",
-    "diagnostic_retry_at": "Retry at",
-    "diagnostic_retryable": "Can retry",
-    "diagnostic_unknown": "Unknown",
-    "yes": "Yes",
-    "no": "No",
     "show_journal_one": "Detailed journal ({{count}} entry)",
     "show_journal_other": "Detailed journal ({{count}} entries)",
     "hide_journal": "Hide the journal",
     "journal_off": "No detailed journal was written for this run: the setting was off when it started.",
     "journal_gone": "No detailed journal is kept for this run: it wrote none, or the journals were deleted.",
     "kinds": {
-      "created": "created", "waiting": "waiting", "dispatched": "dispatched", "claimed": "claimed", "released": "released",
-      "run_started": "run started", "run_finished": "run finished", "retry_scheduled": "retry scheduled", "escalated": "escalated",
-      "cancelled": "cancelled", "reopened": "reopened", "completed": "completed", "blocked": "blocked", "mr_linked": "merge request linked", "diagnostic": "diagnostic"
+      "created": "created",
+      "waiting": "waiting",
+      "dispatched": "dispatched",
+      "claimed": "claimed",
+      "released": "released",
+      "run_started": "run started",
+      "run_finished": "run finished",
+      "retry_scheduled": "retry scheduled",
+      "escalated": "escalated",
+      "cancelled": "cancelled",
+      "reopened": "reopened",
+      "completed": "completed",
+      "blocked": "blocked",
+      "mr_linked": "merge request linked",
+      "diagnostic": "diagnostic"
     }
   },
   "run_journal": {

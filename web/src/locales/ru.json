@@ -12,7 +12,14 @@
     "signed_in_as": "Вы вошли как {{subject}}",
     "agent_guide": "Инструменты MCP",
     "docs": "Документация",
-    "mcp_setup": "Подключение MCP"
+    "mcp_setup": "Подключение MCP",
+    "nav_platform": "Платформа",
+    "nav_agents": "Агенты",
+    "nav_system": "Система",
+    "brand_long": "Agentic Engineering Platform",
+    "command_search": "Поиск по коду, задачам и запускам агентов",
+    "stat_strip_updated": "обновлялись за 7 дней",
+    "show_more_of": "Показано {{shown}} из {{total}}"
   },
   "repo_list_page": {
     "title": "Репозитории",
@@ -116,7 +123,10 @@
     "slug": "Идентификатор",
     "schema_version": "Версия схемы",
     "execution_mode": "Режим исполнения",
-    "execution_modes": { "observation": "Только наблюдение", "controller_driven": "Управляется контроллером" },
+    "execution_modes": {
+      "observation": "Только наблюдение",
+      "controller_driven": "Управляется контроллером"
+    },
     "source_sha": "Коммит источника",
     "content_sha": "Хеш документа",
     "entry_stage": "Начальный этап",
@@ -135,7 +145,10 @@
     "transitions": "Переходы",
     "condition": "Условие",
     "human_decision": "Решение человека",
-    "tracks": { "discovery": "Discovery", "delivery": "Delivery" },
+    "tracks": {
+      "discovery": "Discovery",
+      "delivery": "Delivery"
+    },
     "adapters": {
       "discussion_intent": "Обсуждение и intent",
       "approved_specification": "Согласованная спецификация",
@@ -155,8 +168,15 @@
       "human_acceptance": "Приёмка человеком",
       "archived": "Архивировано"
     },
-    "backends": { "kubernetes_job": "Kubernetes Job", "jenkins": "Jenkins", "external": "Внешняя система" },
-    "transition_kinds": { "forward": "Вперёд", "rework": "Возврат" },
+    "backends": {
+      "kubernetes_job": "Kubernetes Job",
+      "jenkins": "Jenkins",
+      "external": "Внешняя система"
+    },
+    "transition_kinds": {
+      "forward": "Вперёд",
+      "rework": "Возврат"
+    },
     "conditions": {
       "always": "Всегда",
       "specification_approved": "Спецификация согласована",
@@ -167,7 +187,10 @@
       "archived": "Архивировано",
       "rework_requested": "Запрошена доработка"
     },
-    "decisions": { "specification_rework": "Доработка спецификации", "review_rework": "Доработка после ревью" }
+    "decisions": {
+      "specification_rework": "Доработка спецификации",
+      "review_rework": "Доработка после ревью"
+    }
   },
   "repo_conversations_page": {
     "new_conversation": "Новый диалог",
@@ -1815,7 +1838,17 @@
     "delete": "Удалить",
     "delete_confirm": "Удалить {{kind}} «{{slug}}»? Она исчезнет из списков, версии и история останутся.",
     "delete_refused": "Нельзя удалить «{{slug}}»: {{reason}}",
-    "kinds": { "provider": "провайдера", "deployment": "deployment", "runtime": "Runtime", "profile": "профиль", "assignment": "назначение", "skillset": "набор навыков", "process": "процесс", "image": "образ", "registry": "registry" },
+    "kinds": {
+      "provider": "провайдера",
+      "deployment": "deployment",
+      "runtime": "Runtime",
+      "profile": "профиль",
+      "assignment": "назначение",
+      "skillset": "набор навыков",
+      "process": "процесс",
+      "image": "образ",
+      "registry": "registry"
+    },
     "scope_subtree": "Поддерево организации: {{name}}",
     "effect": "Действие",
     "new_assignment": "Новое правило доступности",
@@ -1975,20 +2008,6 @@
     "diagnostic_unknown": "Неизвестно",
     "yes": "Да",
     "no": "Нет",
-    "diagnostics_title": "Диагностика managed-запуска",
-    "diagnostics_none": "Записей диагностики нет.",
-    "diagnostics_unavailable": "Данные диагностики неполны или некорректны.",
-    "diagnostics_not_loaded": "Диагностика может быть на следующих страницах. Загрузите историю дальше.",
-    "diagnostic_manual": "Запуск создан вручную, вне управления managed-агентом.",
-    "diagnostic_code": "Причина",
-    "diagnostic_stage": "Этап",
-    "diagnostic_progress": "Последний прогресс",
-    "diagnostic_next_action": "Следующее действие",
-    "diagnostic_retry_at": "Повторить после",
-    "diagnostic_retryable": "Можно повторить",
-    "diagnostic_unknown": "Неизвестно",
-    "yes": "Да",
-    "no": "Нет",
     "show_journal_one": "Детальный журнал ({{count}} запись)",
     "show_journal_few": "Детальный журнал ({{count}} записи)",
     "show_journal_many": "Детальный журнал ({{count}} записей)",
@@ -1997,9 +2016,21 @@
     "journal_off": "Детальный журнал этого запуска не писался: в момент старта настройка была выключена.",
     "journal_gone": "Детального журнала этого запуска нет: он ничего не записал или журналы удалены.",
     "kinds": {
-      "created": "создана", "waiting": "ожидание", "dispatched": "выбран профиль", "claimed": "взята", "released": "возвращена",
-      "run_started": "запуск начат", "run_finished": "запуск завершён", "retry_scheduled": "назначен повтор", "escalated": "эскалация",
-      "cancelled": "отменена", "reopened": "возвращена в очередь", "completed": "завершена", "blocked": "заблокирована", "mr_linked": "связан merge request", "diagnostic": "диагностика"
+      "created": "создана",
+      "waiting": "ожидание",
+      "dispatched": "выбран профиль",
+      "claimed": "взята",
+      "released": "возвращена",
+      "run_started": "запуск начат",
+      "run_finished": "запуск завершён",
+      "retry_scheduled": "назначен повтор",
+      "escalated": "эскалация",
+      "cancelled": "отменена",
+      "reopened": "возвращена в очередь",
+      "completed": "завершена",
+      "blocked": "заблокирована",
+      "mr_linked": "связан merge request",
+      "diagnostic": "диагностика"
     }
   },
   "run_journal": {

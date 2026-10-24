@@ -10,6 +10,11 @@ import { config } from "./config";
 export interface RepoSummary {
   id: string;
   path: string;
+  /// Real visibility level (`RepoResponse::visibility`'s own "private" /
+  /// "internal" values) -- surfaced so the repository list can badge each
+  /// row the way the rest of the platform talks about exposure, without a
+  /// second fetch per repository.
+  visibility?: string;
   org_id?: string;
   /// Real last-activity time (`RepoResponse::updated_at`'s own doc) —
   /// the newest real ref update for a repo something has pushed to,

@@ -3,6 +3,7 @@ import { AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, CheckCircle2, Download, F
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate } from "react-router";
 import { createRepo, importRepo, listOrgs, listRepos, type ImportedRepo, type OrgSummary, type RepoSummary } from "@/api";
+import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -218,12 +219,13 @@ export function RepoListPage() {
   return (
     <div className="mx-auto max-w-6xl px-4 py-8">
       <div className="mb-4 flex items-center justify-between gap-2">
-        <h1 className="font-heading text-lg font-medium">{t("repo_list_page.title")}</h1>
+        <div className="flex items-center gap-2.5">
+          <h1 className="font-heading text-xl font-semibold">{t("repo_list_page.title")}</h1>
+          {repos && (
+            <span className="rounded-full border bg-secondary px-2 py-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">{repos.length}</span>
+          )}
+        </div>
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
-            <Plus className="size-3.5" />
-            {t("repo_list_page.new_repository")}
-          </Button>
           <Button variant="outline" size="sm" onClick={() => setImportOpen(true)}>
             <Download className="size-3.5" />
             {t("repo_list_page.import_repository")}
@@ -231,6 +233,10 @@ export function RepoListPage() {
           <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
             <RefreshCw className={loading ? "animate-spin" : ""} />
             {t("repo_list_page.refresh")}
+          </Button>
+          <Button size="sm" onClick={() => setCreateOpen(true)}>
+            <Plus className="size-3.5" />
+            {t("repo_list_page.new_repository")}
           </Button>
         </div>
       </div>
@@ -253,18 +259,19 @@ export function RepoListPage() {
 
       {repos && (
         <>
-          {/* The design's metric strip: three cards over the same real
-           * fetch the table renders from. */}
-          <div className="mb-6 grid gap-3 sm:grid-cols-3">
+          {/* The design's stat strip: one hairline-bordered band over the
+           * same real fetch the table renders from, values in mono -- the
+           * canvas redesign replaced the old three-card grid. */}
+          <div className="mb-6 flex border-y">
             {([
               [t("repo_list_page.metric_repositories"), metrics.total],
               [t("repo_list_page.metric_organizations"), metrics.orgs],
               [t("repo_list_page.metric_updated_this_week"), metrics.updatedThisWeek],
-            ] as const).map(([label, value]) => (
-              <Card key={label} className="gap-1 px-4 py-3">
-                <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</p>
-                <p className="font-heading text-2xl font-semibold">{value}</p>
-              </Card>
+            ] as const).map(([label, value], i) => (
+              <div key={label} className={cn("flex flex-1 items-baseline gap-3 px-4 py-3.5", i > 0 && "border-l")}>
+                <p className="font-heading text-2xl font-semibold tabular-nums">{value}</p>
+                <p className="text-xs text-muted-foreground">{label}</p>
+              </div>
             ))}
           </div>
 
@@ -333,14 +340,15 @@ export function RepoListPage() {
                           onClick={(e) => e.stopPropagation()}
                         >
                           <FolderGit2 className="size-4 shrink-0 text-muted-foreground" />
-                          <span className="truncate font-mono text-sm">{repo.path}</span>
+                          <span className="truncate font-mono text-[13px]">{repo.path}</span>
+                          {repo.visibility === "private" && <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px] text-muted-foreground">private</Badge>}
                         </Link>
                       </TableCell>
                       <TableCell>
-                        {org ? <Badge variant="outline">{org}</Badge> : <span className="text-xs text-muted-foreground">{t("repo_list_page.no_organization")}</span>}
+                        {org ? <Badge variant="outline" className="font-mono text-[11px] font-normal text-muted-foreground">{org}</Badge> : <span className="text-xs text-muted-foreground">{t("repo_list_page.no_organization")}</span>}
                       </TableCell>
-                      <TableCell className="text-sm text-muted-foreground" title={new Date(repo.updated_at).toISOString()}>
-                        {new Date(repo.updated_at).toLocaleString()}
+                      <TableCell className="text-xs text-muted-foreground tabular-nums" title={new Date(repo.updated_at).toISOString()}>
+                        {timeAgo(new Date(repo.updated_at), i18n.language)}
                       </TableCell>
                     </TableRow>
                   );
