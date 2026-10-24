@@ -13405,10 +13405,19 @@
             "expected_base_sha"
           ],
           "type": "object"
-        }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "amendment_target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalRevisionTargetParam"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "client_event_id": {
           "description": "Stable idempotency key reused by the caller when retrying this request.",
           "type": "string"
