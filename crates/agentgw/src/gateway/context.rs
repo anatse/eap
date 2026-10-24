@@ -350,11 +350,17 @@ impl AgentGateway {
                     .filter(|hit| edit_scope::repository_relative(&hit.path))
                     .map(|hit| edit_scope::LineHit { path: hit.path, line: hit.line, text: hit.text })
                     .collect();
-                // A name found in many files is a word, not a place; it is said as such and leads to no file (CF-D9).
-                if edit_scope::is_crowded(&hits, visible) {
-                    crowded.push(name);
-                    continue;
-                }
+                // A name found in many files is a place only where it is defined; with no definition it is a word, it is said as such and leads to no file (CF-D9, CF-D12).
+                let hits = if edit_scope::is_crowded(&hits, visible) {
+                    let defining = edit_scope::defining_hits(&name, &hits, visible);
+                    if defining.is_empty() {
+                        crowded.push(name);
+                        continue;
+                    }
+                    defining
+                } else {
+                    hits
+                };
                 let pinned: Vec<String> = wanted.iter().map(|(path, _, _)| path.clone()).collect();
                 for located in edit_scope::locate(&name, &hits, &pinned) {
                     match wanted.iter_mut().find(|(path, _, _)| *path == located.path) {

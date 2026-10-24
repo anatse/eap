@@ -79,6 +79,12 @@ pub fn is_crowded(hits: &[LineHit], visible: impl Fn(&str) -> bool) -> bool {
     paths.len() > MAX_TEXT_SEARCH_FILES
 }
 
+/// The lines of `hits` that define `name`, in files the caller may see. A name found in many files still leads to the
+/// files that define it (CF-D12); a name nobody defines leads to none.
+pub fn defining_hits(name: &str, hits: &[LineHit], visible: impl Fn(&str) -> bool) -> Vec<LineHit> {
+    hits.iter().filter(|hit| visible(&hit.path) && line_score(name, &hit.text) == 3).cloned().collect()
+}
+
 /// Lines kept above and below an anchor (a symbol's definition line).
 pub const WINDOW_LINES_BEFORE: usize = 10;
 pub const WINDOW_LINES_AFTER: usize = 120;
@@ -437,6 +443,21 @@ mod tests {
         for name in ["digest", "truncated", "Makefile", "search", "Digest"] {
             assert!(!looks_like_identifier(name), "{name}");
         }
+    }
+
+    #[test]
+    fn only_the_lines_that_define_the_name_in_visible_files_are_kept() {
+        let hits = [
+            hit("src/a.rs", 1, "pub fn merge_parent() {}"),
+            hit("src/b.rs", 4, "struct merge_parent;"),
+            hit("src/c.rs", 2, "let x = merge_parent();"),
+            hit("src/d.rs", 3, "let merge_parent = 1;"),
+            hit("src/e.rs", 5, "fn merge_parent_sha() {}"),
+            hit("hidden/f.rs", 1, "fn merge_parent() {}"),
+        ];
+        let kept = defining_hits("merge_parent", &hits, |path| !path.starts_with("hidden/"));
+        assert_eq!(kept.iter().map(|hit| hit.path.as_str()).collect::<Vec<_>>(), ["src/a.rs", "src/b.rs"]);
+        assert!(defining_hits("merge_parent", &hits[2..5], |_| true).is_empty(), "a use, a binding and a longer name define nothing");
     }
 
     #[test]
