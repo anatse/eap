@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { entityRow, openEntity } from "./modelsPage";
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 const API_BASE = "https://127.0.0.1:8080";
@@ -141,8 +142,8 @@ test("deployment editor saves and rereads gateway mode alongside token budget se
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
   });
 
-  await page.goto(`/orgs/${orgId}/models`);
-  await expect(page.getByText("budgeted-model", { exact: true })).toBeVisible();
+  await page.goto(`/orgs/${orgId}/models?view=models`);
+  await expect(entityRow(page, "budgeted-model")).toBeVisible();
   await expect(page.getByText("Mode: shadow")).toBeVisible();
   await expect(page.getByTestId("deployment-budget-status")).toContainText("unknown usage");
   await expect(page.getByTestId("deployment-budget-status")).toContainText("Used: unknown tokens");
@@ -263,8 +264,9 @@ test("a check the budget refused is shown as not sent and is not a verdict on th
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
   });
 
-  await page.goto(`/orgs/${orgId}/models`);
-  const row = page.locator("li", { hasText: "busy-model" }).first();
+  await page.goto(`/orgs/${orgId}/models?view=models`);
+  // Checks and admissions are in the panel of the selected deployment.
+  const row = await openEntity(page, "busy-model");
   await row.getByRole("button", { name: /Допустить к propose|Admit to propose/ }).click();
   const admission = page.getByRole("dialog");
   await expect(admission.getByText(/Запрос модели не отправлен|Model request not sent/).first()).toBeVisible();
@@ -309,8 +311,8 @@ test("provider slug is validated before a key is stored and the provider list us
   const org = orgs.find((entry) => entry.name === orgName);
   if (!org) throw new Error("the organization created through the UI was not returned by the API");
 
-  await page.goto("/orgs/" + org.id + "/models");
-  await page.getByRole("button", { name: "Add" }).first().click();
+  await page.goto("/orgs/" + org.id + "/models?view=models");
+  await page.getByTestId("add-provider").click();
   await expect(page.getByRole("heading", { name: "New provider" })).toBeVisible();
 
   await page.getByLabel("Identifier").fill("openrouter.ai");
@@ -325,7 +327,7 @@ test("provider slug is validated before a key is stored and the provider list us
   await expect(page.getByRole("button", { name: "Save" })).toBeEnabled();
   await page.getByRole("button", { name: "Save" }).click();
 
-  const providerRow = page.locator("li", { hasText: "OpenRouter" });
+  const providerRow = entityRow(page, "OpenRouter");
   await expect(providerRow).toBeVisible();
   await expect(providerRow.getByText("openrouter", { exact: true })).toBeVisible();
 });

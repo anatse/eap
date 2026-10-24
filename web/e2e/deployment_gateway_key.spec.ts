@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Route } from "@playwright/test";
+import { openEntity } from "./modelsPage";
 
 // The Models page says, per deployment, whether the Model Gateway admits its calls (model-gateway REQ-MGW-007). The gateway reads keys from the
 // platform's store only, so a deployment whose key is held elsewhere must not read "ready": it names where the key is and what to do. The API is
@@ -53,23 +54,24 @@ async function mock(page: Page) {
 
 test("a deployment the gateway turns away is not shown as ready, and the page says where its key is", async ({ page }) => {
   await mock(page);
-  await page.goto(`/orgs/${orgId}/models`);
+  await page.goto(`/orgs/${orgId}/models?view=models`);
   await expect(page.getByText("held-model").first()).toBeVisible();
 
-  const row = (model: string) => page.locator("li", { hasText: model });
-  await expect(row("held-model").getByTestId("gateway-key-ready")).toContainText("model-key");
-  await expect(row("held-model").getByTestId("gateway-key-blocked")).toHaveCount(0);
+  // The gateway's verdict is in the panel of the selected deployment.
+  const row = async (model: string) => openEntity(page, model);
+  await expect((await row("held-model")).getByTestId("gateway-key-ready")).toContainText("model-key");
+  await expect((await row("held-model")).getByTestId("gateway-key-blocked")).toHaveCount(0);
 
-  const blocked = row("outside-model").getByTestId("gateway-key-blocked");
+  const blocked = (await row("outside-model")).getByTestId("gateway-key-blocked");
   await expect(blocked).toHaveAttribute("data-status", "outside_platform");
   await expect(blocked).toContainText("kubernetes");
   await expect(blocked).toContainText("agent-worker-model-credentials");
-  await expect(row("outside-model").getByTestId("gateway-key-ready")).toHaveCount(0);
+  await expect((await row("outside-model")).getByTestId("gateway-key-ready")).toHaveCount(0);
 
-  await expect(row("absent-model").getByTestId("gateway-key-blocked")).toHaveAttribute("data-status", "missing");
-  await expect(row("absent-model").getByTestId("gateway-key-blocked")).toContainText("gone-key");
+  await expect((await row("absent-model")).getByTestId("gateway-key-blocked")).toHaveAttribute("data-status", "missing");
+  await expect((await row("absent-model")).getByTestId("gateway-key-blocked")).toContainText("gone-key");
 
-  await expect(row("keyless-model").getByTestId("gateway-key-ready")).toBeVisible();
-  await expect(row("unreadable-model").getByTestId("gateway-key-unavailable")).toBeVisible();
-  await expect(row("unreadable-model").getByTestId("gateway-key-ready")).toHaveCount(0);
+  await expect((await row("keyless-model")).getByTestId("gateway-key-ready")).toBeVisible();
+  await expect((await row("unreadable-model")).getByTestId("gateway-key-unavailable")).toBeVisible();
+  await expect((await row("unreadable-model")).getByTestId("gateway-key-ready")).toHaveCount(0);
 });

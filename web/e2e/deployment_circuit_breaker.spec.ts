@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Route } from "@playwright/test";
+import { openEntity } from "./modelsPage";
 
 // plw 4.48 (REQ-PLW-017): the circuit breaker of a model deployment is two numbers, failures in a row (1..100) and a cooldown (1..3600 s),
 // both or neither. The form sends them as `provider_circuit_breaker`, leaves the object out when both are empty, refuses one without the
@@ -42,9 +43,9 @@ async function mock(page: Page) {
 }
 
 const openNewDeployment = async (page: Page) => {
-  await page.goto(`/orgs/${orgId}/models`);
+  await page.goto(`/orgs/${orgId}/models?view=models`);
   await expect(page.getByText("slow-model").first()).toBeVisible();
-  await page.locator("section", { hasText: "Model deployments" }).getByRole("button", { name: "Add" }).click();
+  await page.getByTestId("add-deployment").click();
   const dialog = page.getByRole("dialog");
   await dialog.getByPlaceholder("qwen-explorer").fill("fast");
   await dialog.getByPlaceholder("qwen2.5-coder:7b-instruct").fill("fast-model");
@@ -79,9 +80,9 @@ test("the breaker is sent with the deployment, left out when empty, and needs bo
 
 test("editing a deployment shows its breaker and keeps it", async ({ page }) => {
   const writes = await mock(page);
-  await page.goto(`/orgs/${orgId}/models`);
+  await page.goto(`/orgs/${orgId}/models?view=models`);
   await expect(page.getByText("slow-model").first()).toBeVisible();
-  await page.locator("li", { hasText: "slow-model" }).getByRole("button", { name: "Edit" }).click();
+  await (await openEntity(page, "slow-model")).getByRole("button", { name: "Edit" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByLabel("Circuit breaker: transient failures in a row to open it")).toHaveValue("3");
   await expect(dialog.getByLabel("Circuit breaker: cooldown, seconds")).toHaveValue("300");

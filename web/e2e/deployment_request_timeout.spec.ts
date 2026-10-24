@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Route } from "@playwright/test";
+import { openEntity } from "./modelsPage";
 
 // The silence limit of a model request (the time a worker waits for the provider to send anything before it gives the request up) is a
 // setting of the model deployment: the form takes it as whole seconds from 10 to 3600, sends it with the deployment, leaves it out when
@@ -42,9 +43,9 @@ async function mock(page: Page) {
 }
 
 const openNewDeployment = async (page: Page) => {
-  await page.goto(`/orgs/${orgId}/models`);
+  await page.goto(`/orgs/${orgId}/models?view=models`);
   await expect(page.getByText("slow-model").first()).toBeVisible();
-  await page.locator("section", { hasText: "Model deployments" }).getByRole("button", { name: "Add" }).click();
+  await page.getByTestId("add-deployment").click();
   const dialog = page.getByRole("dialog");
   await dialog.getByPlaceholder("qwen-explorer").fill("fast");
   await dialog.getByPlaceholder("qwen2.5-coder:7b-instruct").fill("fast-model");
@@ -75,9 +76,9 @@ test("the silence limit is sent with the deployment, left out when empty, and re
 
 test("editing a deployment shows its silence limit and keeps it", async ({ page }) => {
   const writes = await mock(page);
-  await page.goto(`/orgs/${orgId}/models`);
+  await page.goto(`/orgs/${orgId}/models?view=models`);
   await expect(page.getByText("slow-model").first()).toBeVisible();
-  await page.locator("li", { hasText: "slow-model" }).getByRole("button", { name: "Edit" }).click();
+  await (await openEntity(page, "slow-model")).getByRole("button", { name: "Edit" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByLabel("Silence limit of a model request, seconds")).toHaveValue("900");
   await dialog.getByRole("button", { name: "Save" }).click();
