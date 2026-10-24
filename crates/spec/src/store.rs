@@ -309,6 +309,8 @@ pub struct StoredExecutionPlan {
     pub created_at: DateTime<Utc>,
 }
 
+type StoredExecutionPlanVersionRow = (Uuid, Uuid, String, String, String, DateTime<Utc>, i32);
+
 /// The standing per-repository `operations` change
 /// (`SpecStore::ensure_operations_change`, REQ-AGENT-SDD-036). It has no
 /// `spec_change_id` and no `system_id`/`slug`, so it never appears in a
