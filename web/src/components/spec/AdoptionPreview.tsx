@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
+import { ChevronRight } from "lucide-react";
 import {
   type AdoptionPreviewEdge,
   type AdoptionPreviewExistingTask,
@@ -255,11 +256,14 @@ function Plan({ plan, repoId }: { plan: { added: AdoptionPreviewPlannedTask[]; e
       )}
       {plan.edges.length > 0 && (
         /* The dependency edges were one long mono line "1.2 → 1.1; 1.3
-           → 1.2; ..." -- unreadable noise at 25 rows. A collapsible
-           block, open by default (the e2e asserts on the visible text)
-           so the reader can fold it away once oriented. */
-        <details data-testid="preview-edges" open className="text-[11px] text-muted-foreground">
-          <summary className="cursor-pointer select-none hover:text-foreground">
+           → 1.2; ..." -- unreadable noise at 25 rows. Folded by default
+           with a chevron that says which way a click goes: open by
+           default with no marker, a click on "Dependencies (N)" folded
+           the list and read as broken (user report). The e2e reads
+           `textContent`, which a folded block still has. */
+        <details data-testid="preview-edges" className="group text-[11px] text-muted-foreground">
+          <summary className="flex w-fit cursor-pointer list-none items-center gap-1 select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+            <ChevronRight className="size-3.5 shrink-0 transition-transform group-open:rotate-90" />
             {t("repo_spec_page.adoption_preview.edges_count", { count: plan.edges.length })}
           </summary>
           <div className="mt-1 leading-relaxed">
