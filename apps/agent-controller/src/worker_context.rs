@@ -724,3 +724,28 @@ mod tests {
         assert!(events.iter().any(|e| e.to_string().to_lowercase().contains("skipped")), "{events:?}");
     }
 }
+
+/// context-fabric 4.1: the offline measurement renders packs rebuilt from compiled answers with the worker's own `render_task_context`
+/// and writes what it shows. Not a regression test: it needs the packs of `CF41_PACKS` and is run by hand
+/// (`CF41_PACKS=<dir> CF41_OUT=<file> cargo test -p agent-controller --lib offline_measurement -- --ignored`).
+#[cfg(test)]
+mod offline_measurement {
+    use super::*;
+
+    #[test]
+    #[ignore = "reads the packs of CF41_PACKS and writes CF41_OUT"]
+    fn renders_the_rebuilt_packs_with_the_worker_s_own_render() {
+        let dir = std::env::var("CF41_PACKS").expect("CF41_PACKS names the directory of the packs");
+        let mut rendered = serde_json::Map::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let pack: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let out = render_task_context(&pack, "TASK-PROMPT").map(|context| {
+                let shown: Vec<String> = context.prompt.lines().filter_map(|line| line.strip_prefix("File ")).filter_map(|line| line.split(" at commit ").next()).map(str::to_owned).collect();
+                json!({ "chars": context.prompt.chars().count(), "scope_files_shown": context.scope_files_shown, "shown_paths": shown, "scope_paths": context.scope_paths, "files_left_out": context.files_left_out })
+            });
+            rendered.insert(path.file_stem().unwrap().to_string_lossy().into_owned(), out.unwrap_or(Value::Null));
+        }
+        std::fs::write(std::env::var("CF41_OUT").expect("CF41_OUT names the output file"), serde_json::to_vec_pretty(&Value::Object(rendered)).unwrap()).unwrap();
+    }
+}
