@@ -283,7 +283,7 @@ function FileDiffCard({ file, commentsFor, annotationsFor, allowComments, active
           <Badge variant="outline">{KIND_LABEL[file.kind]}</Badge>
         )}
         {file.truncated && (
-          <Badge variant="outline" className="gap-1 border-amber-300 text-amber-700">
+          <Badge variant="outline" className="gap-1 border-amber-500/40 text-amber-500 dark:text-amber-400">
             <AlertTriangle className="size-3" />
             truncated
           </Badge>
@@ -483,7 +483,11 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
           newNum++;
           newIdx++;
         }
-        const rowClass = line.kind === "added" ? "bg-green-50" : line.kind === "removed" ? "bg-red-50" : "";
+        // Dark-theme-aware diff tints: the old light-palette pastels
+        // (`bg-green-50`/`bg-red-50`) put pale washes under light text on
+        // the graphite theme -- unreadable. Theme tokens keep both the
+        // dark default and a future light toggle legible.
+        const rowClass = line.kind === "added" ? "bg-primary/10" : line.kind === "removed" ? "bg-destructive/10" : "";
         const marker = line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " ";
         const threadComments = commentSide !== null && commentLine !== null ? commentsFor(filePath, commentSide, commentLine) : [];
         // Annotations (failed-check findings) are keyed the same way
@@ -521,7 +525,7 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
               <td className="w-10 shrink-0 select-none px-2 text-right text-muted-foreground">{rowOldNum ?? ""}</td>
               <td className="w-10 shrink-0 select-none px-2 text-right text-muted-foreground">{rowNewNum ?? ""}</td>
               <td className="whitespace-pre px-2">
-                <span className="mr-1 select-none text-muted-foreground">{marker}</span>
+                <span className={`mr-1 select-none ${line.kind === "added" ? "text-primary" : line.kind === "removed" ? "text-destructive" : "text-muted-foreground"}`}>{marker}</span>
                 {html !== undefined ? <span dangerouslySetInnerHTML={{ __html: html }} /> : <span>{line.content}</span>}
               </td>
             </tr>
@@ -529,11 +533,11 @@ function HunkRows({ hunk, highlighted, filePath, commentsFor, annotationsFor, al
               <tr>
                 <td colSpan={4} className="border-t bg-background px-4 py-2">
                   {lineAnnotations.map((a, i) => (
-                    <div key={i} className="mb-2 flex items-start gap-2 rounded-md border border-red-200 bg-red-50 p-2 text-xs">
-                      <XCircle className="mt-0.5 size-3.5 shrink-0 text-red-600" />
+                    <div key={i} className="mb-2 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs">
+                      <XCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
                       <div className="min-w-0">
-                        <p className="font-mono font-medium text-red-700">{a.context}</p>
-                        <p className="whitespace-pre-wrap text-red-900">{a.message}</p>
+                        <p className="font-mono font-medium text-destructive">{a.context}</p>
+                        <p className="whitespace-pre-wrap text-foreground/90">{a.message}</p>
                       </div>
                     </div>
                   ))}
