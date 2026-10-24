@@ -3874,6 +3874,16 @@ mod tests {
     async fn insert_artifact(pool: &sqlx::PgPool, repo_id: RepoId, repository_change_id: Uuid, agent_task_id: Uuid, suffix: &str) -> (String, Uuid) {
         let sha = format!("commit-{suffix}");
         let mr_id = Uuid::new_v4();
+        assert_ne!(amendment.id, first.id);
+        assert_eq!(store.get_execution_plan(spec_change_id).await.unwrap().unwrap(), amendment);
+        assert_eq!(store.ensure_execution_plan(spec_change_id, mr_id, "intent-a", "spec-a", "proposal-a").await.unwrap(), first, "replaying an older approval must not append or promote it");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM spec_execution_plan WHERE spec_change_id = $1").bind(spec_change_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 2);
+    }
+
+    async fn insert_artifact(pool: &sqlx::PgPool, repo_id: RepoId, repository_change_id: Uuid, agent_task_id: Uuid, suffix: &str) -> (String, Uuid) {
+        let sha = format!("commit-{suffix}");
+        let mr_id = Uuid::new_v4();
         sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) VALUES ($1, $2, 'master', $2, $3, 'Lifecycle test', 'agent-test')")
             .bind(mr_id)
             .bind(repo_id.as_uuid())
@@ -3895,9 +3905,6 @@ mod tests {
     }
 
     async fn insert_success_check(pool: &sqlx::PgPool, repo_id: RepoId, sha: &str, conclusion: &str) {
-        sqlx::query("INSERT INTO mr_status_check (repo_id, sha, context, status, conclusion) VALUES ($1, $2, $3, 'completed', $4)")
-            .bind(repo_id.as_uuid())
-            .bind(sha)
             .bind(format!("lifecycle/{sha}"))
             .bind(conclusion)
             .execute(pool)
