@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, Cpu, Pencil, Plus } from "lucide-react";
+import { AlertCircle, Cpu } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useParams } from "react-router";
+import { Link, useParams, useSearchParams } from "react-router";
 import {
   type CatalogEntity,
   type CatalogKind,
   type CatalogSecretRef,
-  type DeploymentTokenBudget,
   type GatewayKeyStatus,
   createCatalogEntity,
   deleteCatalogEntity,
@@ -32,14 +31,16 @@ import {
   type ProposeAdmission,
 } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { ImagePicker, OrgImagesSections } from "@/components/OrgImages";
-import { GatewayObservations } from "@/components/GatewayObservations";
+import { type BudgetState } from "@/components/models/badges";
+import { ROLES, type DeploymentChecks, buildGraph, lineage, roleStatus, unlinked } from "@/components/models/catalogGraph";
+import { CatalogSchema, RoleCards } from "@/components/models/CatalogSchema";
+import { AccessMatrix, type DeploymentStatus, EntityPanel, type ModelsView, type PanelActions, ProvidersList, ProfilesList, UnlinkedCard } from "@/components/models/ModelsPanels";
+import { cn } from "@/lib/utils";
 import { Textarea } from "@/components/ui/textarea";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -125,7 +126,6 @@ function EntitySelect({ all, value, onChange, label, emptyHint, leading, disable
 const list = (body: Record<string, unknown>, key: string): string[] => (Array.isArray(body[key]) ? (body[key] as unknown[]).filter((x): x is string => typeof x === "string") : []);
 
 type DialogState = { kind: CatalogKind; entity?: CatalogEntity } | null;
-type BudgetState = { budget: DeploymentTokenBudget | null; checkedAt: string | null; error: string | null };
 
 export function OrgModelsPage() {
   const { t } = useTranslation();
@@ -220,7 +220,6 @@ export function OrgModelsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [orgId]);
 
-  const of = (kind: CatalogKind) => (entities ?? []).filter((e) => e.kind === kind);
 
   async function toggle(entity: CatalogEntity) {
     setError(null);
@@ -277,8 +276,83 @@ export function OrgModelsPage() {
     }
   }
 
+  const graph = useMemo(() => buildGraph(entities ?? []), [entities]);
+  const checks: DeploymentChecks = useMemo(() => ({
+    ready: (d) => {
+      const v = verifications[d.id];
+      return !!v && (v.ok || !!v.accepted_by);
+    },
+    admitted: (d, role) => (role === "coding" ? codingAdmissions : admissions)[d.id]?.admitted === true,
+  }), [verifications, admissions, codingAdmissions]);
+  const roles = useMemo(() => ROLES.map((role) => roleStatus(graph, role, checks)), [graph, checks]);
+
+  const [params, setParams] = useSearchParams();
+  const view: ModelsView = (["schema", "models", "workers", "access"] as const).find((v) => v === params.get("view")) ?? "schema";
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // A selection the current view does not list falls back to that view's natural first choice.
+  const fallback = useMemo(() => {
+    if (view === "models") return graph.of("deployment")[0] ?? graph.of("provider")[0] ?? null;
+    if (view === "workers") return roles.find((r) => r.state === "ok")?.profile ?? graph.of("profile")[0] ?? null;
+    if (view === "schema") return roles.find((r) => r.state === "ok")?.runtime ?? graph.of("runtime")[0] ?? null;
+    return null;
+  }, [view, graph, roles]);
+  const fitsView = (e: CatalogEntity) =>
+    view === "schema" || (view === "models" ? ["provider", "deployment", "skillset"].includes(e.kind) : view === "workers" ? e.kind === "profile" : false);
+  const chosen = selectedId ? graph.byId.get(selectedId) : undefined;
+  const selected = chosen && fitsView(chosen) ? chosen : fallback;
+  const lit = useMemo(() => (selected ? lineage(graph, selected) : new Set<string>()), [graph, selected]);
+  const openView = (next: ModelsView, e?: CatalogEntity) => {
+    if (e) setSelectedId(e.id);
+    setParams(next === "schema" ? {} : { view: next });
+  };
+  // Following a link to something this view does not list moves to the view that lists it.
+  const select = (e: CatalogEntity) => {
+    setSelectedId(e.id);
+    if (fitsView(e)) return;
+    const home: ModelsView = ["provider", "deployment", "skillset"].includes(e.kind) ? "models" : e.kind === "profile" ? "workers" : "schema";
+    openView(home);
+  };
+
+  const deploymentStatus = (e: CatalogEntity): DeploymentStatus => {
+    const skills = e.body.skills as { set?: string; notes?: string } | null | undefined;
+    return {
+      verification: verifications[e.id] ?? null,
+      propose: admissions[e.id] ?? null,
+      coding: codingAdmissions[e.id] ?? null,
+      gatewayKey: gatewayKeys[e.id],
+      budget: deploymentBudgets[e.id],
+      settings: [
+        t("org_models.gateway_mode_value", { mode: text(e.body, "gateway_mode") || "shadow" }),
+        t("org_models.output_cap_value", { name: text(e.body, "output_cap_parameter") || "max_tokens" }),
+        skills ? t("org_models.skills_on") : t("org_models.skills_off"),
+        skills?.set ? t("org_models.uses_set", { set: skills.set }) : skills?.notes ? t("org_models.notes_on") : null,
+        e.body.history ? t("org_models.history_on") : t("org_models.history_off"),
+      ].filter(Boolean).join(" · "),
+    };
+  };
+  const actions: PanelActions = {
+    select,
+    open: openView,
+    edit: (e) => setDialog({ kind: e.kind, entity: e }),
+    toggle: (e) => void toggle(e),
+    remove: (e) => void removeEntity(e),
+    verify: (e) => void runVerify(e),
+    admit: (e, role) => void runAdmit(e, role),
+    verifying,
+    admitting,
+  };
+  const secretOf = (e: CatalogEntity) => secretLabel(e.body, secrets, t);
+  const scopeName = (e: CatalogEntity) => {
+    const scope = e.body.scope as { kind?: string; id?: string } | undefined;
+    const repo = scope?.kind === "repository" ? repos.find((r) => r.id === scope.id) : undefined;
+    const subtree = scope?.kind === "subtree" ? [org, ...orgDescendants].find((entry) => entry?.id === scope.id) : undefined;
+    return scope?.kind === "organization" ? t("org_models.scope_org") : subtree ? t("org_models.scope_subtree", { name: subtree.name }) : repo?.path ?? `${scope?.id ?? ""}`;
+  };
+  const panel = (className?: string) => <EntityPanel entity={selected ?? null} graph={graph} checks={checks} deployment={deploymentStatus} actions={actions} secretLabel={secretOf} className={className} />;
+  const counts: Partial<Record<ModelsView, number>> = { models: graph.of("deployment").length, workers: graph.of("profile").length };
+
   return (
-    <div className="mx-auto max-w-4xl px-4 py-8">
+    <div className="mx-auto max-w-7xl px-4 py-8">
       <Breadcrumb className="mb-4">
         <BreadcrumbList>
           <BreadcrumbItem>
@@ -299,7 +373,7 @@ export function OrgModelsPage() {
         </BreadcrumbList>
       </Breadcrumb>
 
-      <div className="mb-2 flex items-center gap-3">
+      <div className="mb-4 flex items-center gap-3">
         <div className="flex size-10 items-center justify-center rounded-lg bg-primary text-primary-foreground">
           <Cpu className="size-5" />
         </div>
@@ -307,8 +381,26 @@ export function OrgModelsPage() {
           <h1 className="font-heading text-lg font-medium">{t("org_models.title")}</h1>
           <p className="text-xs text-muted-foreground">{t("org_models.subtitle")}</p>
         </div>
-        <Link className="ml-auto text-sm underline" to={`/orgs/${orgId}/mcp-connections`}>{t("org_mcp.title")}</Link>
       </div>
+
+      <nav className="mb-5 flex flex-wrap items-center gap-3" aria-label={t("org_models.graph.views")}>
+        <div className="flex gap-0.5 rounded-lg border bg-card p-0.5">
+          {(["schema", "models", "workers", "access"] as const).map((v) => (
+            <button
+              key={v}
+              type="button"
+              onClick={() => openView(v)}
+              aria-current={view === v ? "page" : undefined}
+              data-testid={`models-view-${v}`}
+              className={cn("flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm transition-colors", view === v ? "bg-muted font-medium text-foreground" : "text-muted-foreground hover:text-foreground")}
+            >
+              {t(`org_models.graph.view_${v}`)}
+              {counts[v] !== undefined && <span className="text-xs text-muted-foreground">{counts[v]}</span>}
+            </button>
+          ))}
+          <Link to={`/orgs/${orgId}/mcp-connections`} className="rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground">{t("org_mcp.title")}</Link>
+        </div>
+      </nav>
 
       {error && (
         <Alert variant="destructive" className="my-4">
@@ -319,82 +411,55 @@ export function OrgModelsPage() {
       )}
       {!entities && !error && <Skeleton className="my-4 h-24 w-full" />}
 
-      {entities && (
-        <div className="mt-4 flex flex-col gap-6">
-          <Section title={t("org_models.providers")} onAdd={() => setDialog({ kind: "provider" })}>
-            {of("provider").map((e) => (
-              <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "provider", entity: e })} onToggle={() => void toggle(e)}
-                detail={<><span className="font-mono">{text(e.body, "base_url")}</span>{isExternalUrl(text(e.body, "base_url")) && <Badge variant="destructive" className="ml-2">{t("org_models.external")}</Badge>}</>}
-                extra={secretLabel(e.body, secrets, t)} />
-            ))}
-          </Section>
-          <Section title={t("org_models.deployments")} onAdd={() => setDialog({ kind: "deployment" })} disabled={of("provider").length === 0} hint={of("provider").length === 0 ? t("org_models.need_provider") : undefined}>
-            {of("deployment").map((e) => (
-              <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "deployment", entity: e })} onToggle={() => void toggle(e)}
-                detail={<><span className="font-mono">{text(e.body, "model_id")}</span><span className="ml-2 text-muted-foreground">{text(e.body, "provider")} · {text(e.body, "compatibility_profile")}</span></>}
-                extra={[t("org_models.gateway_mode_value", { mode: text(e.body, "gateway_mode") || "shadow" }), t("org_models.output_cap_value", { name: text(e.body, "output_cap_parameter") || "max_tokens" }), e.body.skills ? t("org_models.skills_on") : t("org_models.skills_off"), (e.body.skills as { set?: string } | null)?.set ? t("org_models.uses_set", { set: (e.body.skills as { set: string }).set }) : (e.body.skills as { notes?: string } | null)?.notes ? t("org_models.notes_on") : null, e.body.history ? t("org_models.history_on") : t("org_models.history_off")].filter(Boolean).join(" · ")}
-                budget={<><GatewayKeyBadge status={gatewayKeys[e.id]} /><DeploymentBudgetStatus state={deploymentBudgets[e.id]} /><GatewayObservations key={e.id} deploymentId={e.id} /></>}
-                verification={<><VerificationBadge verification={verifications[e.id] ?? null} /><AdmissionBadge role="propose" admission={admissions[e.id] ?? null} /><AdmissionBadge role="coding" admission={codingAdmissions[e.id] ?? null} /></>}
-                onVerify={() => void runVerify(e)} verifying={verifying === e.id}
-                onAdmit={() => void runAdmit(e, "propose")} admitting={admitting?.id === e.id && admitting.role === "propose"} admitted={admissions[e.id]?.admitted === true}
-                onAdmitCoding={() => void runAdmit(e, "coding")} admittingCoding={admitting?.id === e.id && admitting.role === "coding"} admittedCoding={codingAdmissions[e.id]?.admitted === true} />
-            ))}
-          </Section>
-          <Section title={t("org_models.skillsets")} onAdd={() => setDialog({ kind: "skillset" })}>
-            {of("skillset").map((e) => {
-              const tools = (e.body.tools as string[] | null | undefined) ?? [];
-              const users = of("deployment").filter((d) => (d.body.skills as { set?: string } | null)?.set === e.slug).length;
-              return (
-                <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "skillset", entity: e })}
-                  detail={<><span>{text(e.body, "display_name")}</span><span className="ml-2 text-muted-foreground">{t("org_models.set_summary", { tools: tools.length, users })}</span></>}
-                  extra={text(e.body, "notes") ? t("org_models.notes_on") : undefined} />
-              );
-            })}
-          </Section>
-          <Section title={t("org_models.runtimes")} onAdd={() => setDialog({ kind: "runtime" })} disabled={of("deployment").length === 0 || of("profile").length === 0} hint={of("profile").length === 0 ? t("org_models.need_profile") : of("deployment").length === 0 ? t("org_models.need_deployment") : undefined}>
-            {of("runtime").map((e) => (
-              <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "runtime", entity: e })} onToggle={() => void toggle(e)}
-                detail={<><Badge variant="outline">{text(e.body, "role")}</Badge><span className="ml-2 text-muted-foreground">{text(e.body, "profile_id")} → {text(e.body, "deployment")}</span></>} />
-            ))}
-          </Section>
-          <Section title={t("org_models.availability")} onAdd={() => setAssignOpen(true)} disabled={of("profile").length === 0} hint={of("profile").length === 0 ? t("org_models.need_profile") : undefined}>
-            {of("assignment").map((e) => {
-              const scope = e.body.scope as { kind?: string; id?: string } | undefined;
-              const repo = scope?.kind === "repository" ? repos.find((r) => r.id === scope.id) : undefined;
-              const subtree = scope?.kind === "subtree" ? [org, ...orgDescendants].find((entry) => entry?.id === scope.id) : undefined;
-              const where = scope?.kind === "organization" ? t("org_models.scope_org") : subtree ? t("org_models.scope_subtree", { name: subtree.name }) : repo?.path ?? `${scope?.id ?? ""}`;
-              const allow = text(e.body, "effect") === "allow";
-              return (
-                <li key={e.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-sm">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <Badge variant={allow ? "default" : "destructive"}>{allow ? t("org_models.allow") : t("org_models.deny")}</Badge>
-                      <span className="font-mono">{text(e.body, "profile_id")}</span>
-                      <span className="text-muted-foreground">→ {where}</span>
-                      {!flag(e.body, "enabled") && <Badge variant="secondary">{t("org_models.disabled")}</Badge>}
-                    </div>
-                    <div className="text-xs text-muted-foreground">{t("org_models.changed_by", { who: e.changed_by })}</div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Button size="sm" variant="ghost" onClick={() => void toggle(e)}>{flag(e.body, "enabled") ? t("org_models.disable") : t("org_models.enable")}</Button>
-                    <Button size="sm" variant="ghost" onClick={() => void removeEntity(e)}>{t("org_models.delete")}</Button>
-                  </div>
-                </li>
-              );
-            })}
-          </Section>
-          {of("assignment").some((a) => flag(a.body, "enabled")) && (
-            <p className="-mt-3 text-xs text-muted-foreground">{t("org_models.closed_by_default")}</p>
-          )}
-          <OrgImagesSections orgId={orgId} entities={entities} onChanged={() => void load()} onDelete={(e) => void removeEntity(e)} onToggle={(e) => void toggle(e)} />
-          <Section title={t("org_models.profiles")} onAdd={() => setDialog({ kind: "profile" })}>
-              {of("profile").map((e) => (
-                <Row key={e.id} entity={e} onDelete={() => void removeEntity(e)} onEdit={() => setDialog({ kind: "profile", entity: e })}
-                  detail={<><span>{text(e.body, "display_name") || e.slug}</span><span className="ml-2 text-muted-foreground">{text(e.body, "purpose")}</span></>}
-                  extra={`${e.slug} · v${e.version} · ${flag(e.body, "ready") ? t("org_models.profile_ready_short") : t("org_models.profile_not_ready")} · ${text(e.body, "image") || text(e.body, "image_digest")}`} />
-              ))}
-          </Section>
+      {entities && view === "schema" && (
+        <div className="flex flex-col gap-4">
+          <RoleCards
+            statuses={roles}
+            onPick={(s) => {
+              const target = s.runtime ?? graph.of("runtime").find((r) => r.body.role === s.role);
+              if (target) setSelectedId(target.id);
+              else setDialog({ kind: "runtime" });
+            }}
+          />
+          <section className="overflow-x-auto rounded-xl border bg-card p-4">
+            <div className="mb-3 flex flex-wrap items-center gap-4">
+              <h2 className="text-sm font-semibold">{t("org_models.graph.schema_title")}</h2>
+              <span className="ml-auto flex items-center gap-4 text-[11px] text-muted-foreground">
+                <span className="flex items-center gap-1.5"><span className="h-0.5 w-4 bg-emerald-500" />{t("org_models.graph.legend_selected")}</span>
+                <span className="flex items-center gap-1.5"><span className="h-0.5 w-4 bg-muted-foreground/60" />{t("org_models.graph.legend_on")}</span>
+                <span className="flex items-center gap-1.5"><span className="h-0 w-4 border-t border-dashed border-muted-foreground/40" />{t("org_models.graph.legend_off")}</span>
+              </span>
+            </div>
+            <div className="min-w-[900px]">
+              <CatalogSchema graph={graph} checks={checks} selectedId={selected?.id ?? null} lit={lit} onSelect={(e) => setSelectedId(e.id)} onAdd={(kind) => setDialog({ kind })} />
+            </div>
+          </section>
+          <div className="grid gap-4 lg:grid-cols-[1fr_22rem] lg:items-start">
+            {panel()}
+            <UnlinkedCard entities={unlinked(graph)} onSelect={(e) => setSelectedId(e.id)} />
+          </div>
         </div>
+      )}
+
+      {entities && view === "models" && (
+        <div className="grid gap-5 lg:grid-cols-[1fr_26rem] lg:items-start">
+          <ProvidersList graph={graph} checks={checks} selectedId={selected?.id ?? null} onSelect={(e) => setSelectedId(e.id)} onAdd={(kind) => setDialog({ kind })} secretLabel={secretOf} />
+          {panel("lg:sticky lg:top-4")}
+        </div>
+      )}
+
+      {entities && view === "workers" && (
+        <div className="grid gap-5 lg:grid-cols-[1fr_26rem] lg:items-start">
+          <div className="flex min-w-0 flex-col gap-6">
+            <ProfilesList graph={graph} selectedId={selected?.id ?? null} onSelect={(e) => setSelectedId(e.id)} onAdd={() => setDialog({ kind: "profile" })} />
+            <OrgImagesSections orgId={orgId} entities={entities} usage={(image) => graph.profilesUsing(image).length} onChanged={() => void load()} onDelete={(e) => void removeEntity(e)} onToggle={(e) => void toggle(e)} />
+          </div>
+          {panel("lg:sticky lg:top-4")}
+        </div>
+      )}
+
+      {entities && view === "access" && (
+        <AccessMatrix graph={graph} org={org} repos={repos} onAdd={() => setAssignOpen(true)} onToggle={(e) => void toggle(e)} onDelete={(e) => void removeEntity(e)} scopeName={scopeName} />
       )}
 
       {assignOpen && entities && (
@@ -449,166 +514,10 @@ function secretLabel(body: Record<string, unknown>, secrets: CatalogSecretRef[],
   return t("org_models.key_external", { store: ref.store, name: ref.name });
 }
 
-function Section({ title, onAdd, disabled, hint, children }: { title: string; onAdd?: () => void; disabled?: boolean; hint?: string; children: React.ReactNode }) {
-  const { t } = useTranslation();
-  const rows = Array.isArray(children) ? children.filter(Boolean) : children;
-  const empty = Array.isArray(rows) ? rows.length === 0 : !rows;
-  return (
-    <section>
-      <div className="mb-2 flex items-center justify-between">
-        <h2 className="text-sm font-medium">{title}</h2>
-        {onAdd && (
-          <div className="flex items-center gap-2">
-            {hint && <span className="text-xs text-muted-foreground">{hint}</span>}
-            <Button size="sm" variant="outline" onClick={onAdd} disabled={disabled}>
-              <Plus className="size-3.5" />
-              {t("org_models.add")}
-            </Button>
-          </div>
-        )}
-      </div>
-      <Card className="p-0">
-        {empty ? <p className="px-4 py-3 text-sm text-muted-foreground">{t("org_models.none_yet")}</p> : <ul className="divide-y">{children}</ul>}
-      </Card>
-    </section>
-  );
-}
-
-function Row({ entity, detail, extra, budget, onEdit, onToggle, onDelete, verification, onVerify, verifying, onAdmit, admitting, admitted, onAdmitCoding, admittingCoding, admittedCoding }: { entity: CatalogEntity; detail: React.ReactNode; extra?: string; budget?: React.ReactNode; onEdit: () => void; onToggle?: () => void; onDelete?: () => void; verification?: React.ReactNode; onVerify?: () => void; verifying?: boolean; onAdmit?: () => void; admitting?: boolean; admitted?: boolean; onAdmitCoding?: () => void; admittingCoding?: boolean; admittedCoding?: boolean }) {
-  const { t } = useTranslation();
-  const enabled = entity.kind === "profile" ? flag(entity.body, "ready") : flag(entity.body, "enabled");
-  return (
-    <li className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-sm">
-      <div className="min-w-0">
-        <div className="flex items-center gap-2">
-          <span className="font-medium">{text(entity.body, "display_name") || entity.slug}</span>
-          {text(entity.body, "display_name") && <span className="font-mono text-xs text-muted-foreground">{entity.slug}</span>}
-          {onToggle && <Badge variant={enabled ? "default" : "secondary"}>{enabled ? t("org_models.enabled") : t("org_models.disabled")}</Badge>}
-          <span className="text-xs text-muted-foreground">v{entity.version}</span>
-        </div>
-        <div className="truncate text-xs">{detail}</div>
-        {extra && <div className="text-xs text-muted-foreground">{extra}</div>}
-        {budget}
-        {verification && <div className="mt-0.5">{verification}</div>}
-        <div className="text-xs text-muted-foreground">{t("org_models.changed_by", { who: entity.changed_by })}</div>
-      </div>
-      <div className="flex items-center gap-2">
-        {onVerify && (
-          <Button size="sm" variant="outline" onClick={onVerify} disabled={verifying}>
-            {verifying ? t("org_models.verifying") : t("org_models.verify")}
-          </Button>
-        )}
-        {onAdmit && (
-          <Button size="sm" variant="outline" onClick={onAdmit} disabled={admitting} title={t("org_models.admit_propose_hint")}>
-            {admitting ? t("org_models.admitting") : admitted ? t("org_models.readmit_propose") : t("org_models.admit_propose")}
-          </Button>
-        )}
-        {onAdmitCoding && (
-          <Button size="sm" variant="outline" onClick={onAdmitCoding} disabled={admittingCoding} title={t("org_models.admit_coding_hint")}>
-            {admittingCoding ? t("org_models.admitting") : admittedCoding ? t("org_models.readmit_coding") : t("org_models.admit_coding")}
-          </Button>
-        )}
-        {onToggle && <Button size="sm" variant="ghost" onClick={onToggle}>{enabled ? t("org_models.disable") : t("org_models.enable")}</Button>}
-        {onDelete && <Button size="sm" variant="ghost" onClick={onDelete}>{t("org_models.delete")}</Button>}
-        <Button size="sm" variant="outline" onClick={onEdit}><Pencil className="size-3.5" />{t("org_models.edit")}</Button>
-      </div>
-    </li>
-  );
-}
-
-/// Says whether the Model Gateway admits this deployment's calls. A deployment whose key is held outside the platform is not "ready": the gateway
-/// reads keys from the platform's store only, and the page names where the key is and what to do.
-function GatewayKeyBadge({ status }: { status: GatewayKeyStatus | null | undefined }) {
-  const { t } = useTranslation();
-  if (status === undefined) return null;
-  if (status === null) return <div className="mt-1 text-xs text-muted-foreground" data-testid="gateway-key-unavailable">{t("org_models.gateway_key_unavailable")}</div>;
-  if (!status.blocks_calls) {
-    return <div className="mt-1 text-xs text-muted-foreground" data-testid="gateway-key-ready">{status.key === "none" ? t("org_models.gateway_key_ready_none") : t("org_models.gateway_key_ready_platform", { name: status.name ?? "" })}</div>;
-  }
-  const reason = status.status === "outside_platform"
-    ? t("org_models.gateway_key_outside", { store: status.store ?? "", name: status.name ?? "" })
-    : status.status === "missing"
-      ? t("org_models.gateway_key_missing", { name: status.name ?? "" })
-      : t("org_models.gateway_key_provider");
-  return <div className="mt-1 text-xs text-destructive" role="alert" data-testid="gateway-key-blocked" data-status={status.status}>{reason}</div>;
-}
-
-function DeploymentBudgetStatus({ state }: { state: BudgetState | undefined }) {
-  const { t } = useTranslation();
-  if (!state) return <div className="mt-1 text-xs text-muted-foreground" data-testid="deployment-budget-loading">{t("org_models.budget_loading")}</div>;
-  if (state.error || !state.budget) return <div className="mt-1 text-xs text-destructive" role="status" data-testid="deployment-budget-error">{t("org_models.budget_unavailable", { reason: state.error ?? "" })}</div>;
-
-  const budget = state.budget;
-  const unknown = budget.status === "unknown" || budget.unknown_events > 0 || (budget.status !== "disabled" && budget.used_tokens === null);
-  const displayedStatus = budget.status === "incompatible" ? "incompatible" : unknown && budget.status !== "disabled" ? "unknown" : budget.status;
-  const checkedAt = state.checkedAt ? new Date(state.checkedAt).toLocaleString() : "";
-  const formatTime = (value: string | null) => value ? new Date(value).toLocaleString() : t("org_models.budget_not_scheduled");
-  return (
-    <div className="mt-1 flex max-w-3xl flex-col gap-1 rounded-md border bg-muted/30 px-2.5 py-2 text-xs" role="status" data-testid="deployment-budget-status">
-      <div className="flex flex-wrap gap-x-3 gap-y-1">
-        <span className="font-medium">{t("org_models.budget_title")}: {t(`org_models.budget_status_${displayedStatus}`)}</span>
-        {budget.token_limit !== null && <span>{t("org_models.budget_limit_window", { limit: budget.token_limit, seconds: budget.token_window_seconds ?? 0 })}</span>}
-        {budget.status !== "disabled" && <>
-          <span>{t("org_models.budget_used", { value: unknown ? t("org_models.budget_unknown") : budget.used_tokens ?? 0 })}</span>
-          <span>{t("org_models.budget_remaining", { value: unknown ? t("org_models.budget_unknown") : budget.remaining_tokens ?? 0 })}</span>
-        </>}
-      </div>
-      {budget.unknown_events > 0 && <div>{t("org_models.budget_unknown_reason", { count: budget.unknown_events })}</div>}
-      {budget.status === "exhausted" && <div>{t("org_models.budget_exhausted_reason")}</div>}
-      {budget.status === "incompatible" && <div role="alert" className="text-destructive">{t("org_models.budget_incompatible_reason", { max_output: budget.max_output_tokens ?? 0, limit: budget.token_limit ?? 0 })}</div>}
-      {budget.status !== "disabled" && <div>{t("org_models.budget_retry", { time: formatTime(budget.retry_at) })} · {t("org_models.budget_next_expiry", { time: formatTime(budget.next_expiry_at) })}</div>}
-      {!budget.history_complete && <div>{t("org_models.budget_history", { time: formatTime(budget.history_started_at) })}</div>}
-      {(budget.usage_receipts?.length ?? 0) > 0 && <div className="mt-1 border-t pt-1" data-testid="provider-usage-receipts">
-        <div className="font-medium">{t("org_models.usage_receipts")}</div>
-        <div className="flex flex-col gap-1">
-          {budget.usage_receipts?.slice(-5).reverse().map(receipt => {
-            const normalized = receipt.provider_usage?.normalized;
-            const cost = receipt.provider_usage?.cost;
-            const known = (value: number | null | undefined) => value ?? t("org_models.usage_receipt_unknown");
-            const providerCost = cost?.provider_reported;
-            const costText = cost?.amount_micros != null && cost.currency && cost.price_source && cost.price_version
-              ? t("org_models.usage_receipt_cost", { amount: (cost.amount_micros / 1_000_000).toFixed(6), currency: cost.currency, source: cost.price_source, version: cost.price_version })
-              : providerCost?.amount != null && providerCost.unit && providerCost.source
-                ? t("org_models.usage_receipt_provider_cost", { amount: providerCost.amount, unit: providerCost.unit, source: providerCost.source })
-                : t("org_models.usage_receipt_cost", { amount: t("org_models.usage_receipt_unknown"), currency: "", source: t("org_models.usage_receipt_unknown"), version: t("org_models.usage_receipt_unknown") });
-            return <div key={receipt.id} className="text-muted-foreground" data-testid="provider-usage-receipt">
-              <span>{receipt.origin} · {receipt.request_state} · {receipt.request_key}</span>
-              <span className="block">{t("org_models.usage_receipt_cache", { read: known(normalized?.cache_read_input_tokens), uncached: known(normalized?.uncached_input_tokens), write: known(normalized?.cache_write_input_tokens), output: known(normalized?.output_tokens) })}</span>
-              <span className="block">{costText}</span>
-            </div>;
-          })}
-        </div>
-      </div>}
-      {budget.approximate_mode && <div className="text-amber-700 dark:text-amber-400">{t("org_models.budget_approximate")}</div>}
-      {checkedAt && <div className="text-muted-foreground">{t("org_models.budget_checked_at", { time: checkedAt })}</div>}
-    </div>
-  );
-}
-
 /// The server's refusal to enable a deployment nobody has verified.
 function isVerificationRefusal(e: unknown): boolean {
   const message = String(e);
   return message.includes("HTTP 400") && message.includes("passed verification");
-}
-
-function VerificationBadge({ verification }: { verification: Verification | null }) {
-  const { t } = useTranslation();
-  if (!verification) return <Badge variant="secondary">{t("org_models.not_verified")}</Badge>;
-  if (verification.accepted_by) {
-    return <Badge variant="outline" title={verification.accepted_reason ?? ""}>{t("org_models.accepted_by", { who: verification.accepted_by })}</Badge>;
-  }
-  return verification.ok ? <Badge>{t("org_models.verified")}</Badge> : <Badge variant="destructive">{t("org_models.verification_failed")}</Badge>;
-}
-
-/// Every check with its reason. A passing verdict must show the tool call passed,
-/// not just that the server answered.
-function AdmissionBadge({ role, admission }: { role: AdmissionRole; admission: ProposeAdmission | null }) {
-  const { t } = useTranslation();
-  if (!admission) return <Badge variant="secondary" className="ml-1">{t(`org_models.${role}_not_admitted_yet`)}</Badge>;
-  const count = t("org_models.propose_checks", { passed: admission.passed, required: admission.required });
-  if (admission.status === "not_sent") return <Badge variant="outline" className="ml-1 border-amber-500 text-amber-700 dark:text-amber-400" title={t("org_models.admission_not_sent_detail", { admitted: admission.admitted ? t(`org_models.${role}_admitted`) : t(`org_models.${role}_not_admitted_yet`) })}>{t(`org_models.${role}_not_sent`)}</Badge>;
-  if (admission.status === "temporarily_unavailable") return <Badge variant="outline" className="ml-1 border-amber-500 text-amber-700 dark:text-amber-400" title={t("org_models.admission_temporary_detail", { admitted: admission.admitted ? t(`org_models.${role}_admitted`) : t(`org_models.${role}_not_admitted_yet`) })}>{t(`org_models.${role}_temporarily_unavailable`)}</Badge>;
-  return admission.admitted ? <Badge className="ml-1" title={count}>{t(`org_models.${role}_admitted`)} · {count}</Badge> : <Badge variant="destructive" className="ml-1" title={count}>{t(`org_models.${role}_refused`)} · {count}</Badge>;
 }
 
 function AdmissionResultDialog({ slug, role, admission, onClose }: { slug: string; role: AdmissionRole; admission: ProposeAdmission; onClose: () => void }) {

@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Route } from "@playwright/test";
+import { openEntity } from "./modelsPage";
 
 // REQ-MAR-006: the input marks of a coding request are saved only as a pair, the lower under the upper. Both empty means the default marks
 // (`input_budget: null`); one filled in, or a lower mark that is not under the upper one, is a form error, never a half pair completed with a
@@ -45,9 +46,9 @@ async function mock(page: Page) {
 }
 
 const openNewDeployment = async (page: Page) => {
-  await page.goto(`/orgs/${orgId}/models`);
+  await page.goto(`/orgs/${orgId}/models?view=models`);
   await expect(page.getByText("masked-model").first()).toBeVisible();
-  await page.locator("section", { hasText: "Model deployments" }).getByRole("button", { name: "Add" }).click();
+  await page.getByTestId("add-deployment").click();
   const dialog = page.getByRole("dialog");
   await dialog.getByPlaceholder("qwen-explorer").fill("fresh");
   await dialog.getByPlaceholder("qwen2.5-coder:7b-instruct").fill("fresh-model");
@@ -86,8 +87,8 @@ test("one input mark, or a lower mark not under the upper one, cannot be saved a
 
 test("clearing one input mark of a saved pair does not save it with the other filled by a default", async ({ page }) => {
   const writes = await mock(page);
-  await page.goto(`/orgs/${orgId}/models`);
-  await page.locator("li", { hasText: "masked-model" }).getByRole("button", { name: "Edit" }).click();
+  await page.goto(`/orgs/${orgId}/models?view=models`);
+  await (await openEntity(page, "masked-model")).getByRole("button", { name: "Edit" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByLabel(/^Input upper mark/)).toHaveValue("200000");
   await expect(dialog.getByLabel(/^Input lower mark/)).toHaveValue("150000");

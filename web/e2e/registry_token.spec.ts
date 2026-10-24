@@ -48,7 +48,7 @@ async function setup(page: Page, options: { refuse?: string } = {}) {
   };
   await page.route("**/api/**", fulfillApi);
   await page.route("https://127.0.0.1:8080/**", fulfillApi);
-  await page.goto(`/orgs/${orgId}/models`);
+  await page.goto(`/orgs/${orgId}/models?view=workers`);
   return writes;
 }
 

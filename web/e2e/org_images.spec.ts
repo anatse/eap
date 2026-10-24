@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Route } from "@playwright/test";
+import { openEntity } from "./modelsPage";
 
 // agent-images-and-run-journal 1.7 (REQ-ARI-003/005/006/007): the organization's registries and images, the search of a registry by its own
 // filters with registration by choice (the digest is resolved by the server), a reference typed with its digest, the "Check" button with a
@@ -64,7 +65,7 @@ async function setup(page: Page, options: { verifyFails?: boolean } = {}) {
   };
   await page.route("**/api/**", fulfillApi);
   await page.route("https://127.0.0.1:8080/**", fulfillApi);
-  await page.goto(`/orgs/${orgId}/models`);
+  await page.goto(`/orgs/${orgId}/models?view=workers`);
   return posts;
 }
 
@@ -107,7 +108,7 @@ test("an image is added by a reference with its digest, and a refused check show
 
 test("a profile takes its image from the list, filtered by tag and role, and has no field for a reference", async ({ page }) => {
   const posts = await setup(page);
-  await page.getByRole("button", { name: "Add" }).last().click();
+  await page.getByTestId("add-profile").click();
   const picker = page.getByTestId("image-picker");
   await expect(picker.getByTestId("image-option-rust-coding")).toBeVisible();
   await expect(picker.getByTestId("image-option-node-coding")).toBeVisible();
@@ -140,7 +141,7 @@ test("a profile takes its image from the list, filtered by tag and role, and has
 
 test("an old profile with only a reference says it does not run and is saved only with an image chosen", async ({ page }) => {
   const writes = await setup(page);
-  await page.locator("li", { hasText: "old-worker" }).getByRole("button", { name: "Edit" }).click();
+  await (await openEntity(page, "old-worker")).getByRole("button", { name: "Edit" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByTestId("profile-legacy-image")).toContainText("does not run");
   await expect(dialog.getByTestId("profile-legacy-image")).toContainText("old/worker@sha256:abc");

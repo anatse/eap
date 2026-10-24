@@ -133,6 +133,8 @@ function Shell({ onSignOut, children }: { onSignOut: () => void; children: React
   // AppHeader documented: fetched once on mount, a fetch failure just
   // leaves the footer profile blank, never breaks the shell.
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
+  // An account without a display name still gets a name and initials, never a crash of the whole shell.
+  const userName = currentUser ? currentUser.display_name || currentUser.username || currentUser.subject || "?" : "";
   const [collapsed, toggleCollapsed] = useSidebarCollapsed();
 
   useEffect(() => {
@@ -172,19 +174,19 @@ function Shell({ onSignOut, children }: { onSignOut: () => void; children: React
           {currentUser && collapsed && (
             <span
               className="flex size-7 shrink-0 items-center justify-center rounded-full border bg-secondary font-mono text-[10px] text-muted-foreground"
-              title={t("app_header.signed_in_as", { subject: currentUser.display_name })}
+              title={t("app_header.signed_in_as", { subject: userName })}
             >
-              {currentUser.display_name.slice(0, 2).toUpperCase()}
+              {userName.slice(0, 2).toUpperCase()}
             </span>
           )}
           {currentUser && !collapsed && (
-            <div className="flex items-center gap-2.5 px-1.5 py-1" title={t("app_header.signed_in_as", { subject: currentUser.display_name })}>
+            <div className="flex items-center gap-2.5 px-1.5 py-1" title={t("app_header.signed_in_as", { subject: userName })}>
               <span className="flex size-7 shrink-0 items-center justify-center rounded-full border bg-secondary font-mono text-[10px] text-muted-foreground">
-                {currentUser.display_name.slice(0, 2).toUpperCase()}
+                {userName.slice(0, 2).toUpperCase()}
               </span>
               <span className="flex min-w-0 flex-col">
-                <span className="truncate text-xs font-medium text-foreground">{currentUser.display_name}</span>
-                {currentUser.username && currentUser.username !== currentUser.display_name && (
+                <span className="truncate text-xs font-medium text-foreground">{userName}</span>
+                {currentUser.username && currentUser.username !== userName && (
                   <span className="truncate font-mono text-[10px] text-muted-foreground/70">{currentUser.username}</span>
                 )}
               </span>

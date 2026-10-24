@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Route } from "@playwright/test";
+import { openEntity } from "./modelsPage";
 
 // The name under which the Model Gateway sends the response limit is a setting of the model deployment (model-gateway REQ-MGW-006): the form
 // offers three names, shows `max_tokens` for a deployment saved before the setting existed, sends the chosen name with the deployment, and
@@ -45,9 +46,9 @@ async function mock(page: Page) {
 }
 
 const openNewDeployment = async (page: Page) => {
-  await page.goto(`/orgs/${orgId}/models`);
+  await page.goto(`/orgs/${orgId}/models?view=models`);
   await expect(page.getByText("renamed-model").first()).toBeVisible();
-  await page.locator("section", { hasText: "Model deployments" }).getByRole("button", { name: "Add" }).click();
+  await page.getByTestId("add-deployment").click();
   const dialog = page.getByRole("dialog");
   await dialog.getByPlaceholder("qwen-explorer").fill("fresh");
   await dialog.getByPlaceholder("qwen2.5-coder:7b-instruct").fill("fresh-model");
@@ -72,11 +73,11 @@ test("a new deployment sends max_tokens by default and the chosen name otherwise
 
 test("the list shows the name and editing keeps the saved one, or shows max_tokens for a deployment saved before the setting", async ({ page }) => {
   const writes = await mock(page);
-  await page.goto(`/orgs/${orgId}/models`);
-  await expect(page.locator("li", { hasText: "renamed-model" })).toContainText("Response limit: max_completion_tokens");
-  await expect(page.locator("li", { hasText: "legacy-model" })).toContainText("Response limit: max_tokens");
+  await page.goto(`/orgs/${orgId}/models?view=models`);
+  await expect((await openEntity(page, "renamed-model")).getByTestId("deployment-settings")).toContainText("Response limit: max_completion_tokens");
+  await expect((await openEntity(page, "legacy-model")).getByTestId("deployment-settings")).toContainText("Response limit: max_tokens");
 
-  await page.locator("li", { hasText: "renamed-model" }).getByRole("button", { name: "Edit" }).click();
+  await (await openEntity(page, "renamed-model")).getByRole("button", { name: "Edit" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByLabel("Response limit name")).toHaveValue("max_completion_tokens");
   await dialog.getByRole("button", { name: "Save" }).click();
@@ -85,6 +86,6 @@ test("the list shows the name and editing keeps the saved one, or shows max_toke
   expect(writes[0].body.body.output_cap_parameter).toBe("max_completion_tokens");
 
   await page.reload();
-  await page.locator("li", { hasText: "legacy-model" }).getByRole("button", { name: "Edit" }).click();
+  await (await openEntity(page, "legacy-model")).getByRole("button", { name: "Edit" }).click();
   await expect(page.getByRole("dialog").getByLabel("Response limit name")).toHaveValue("max_tokens");
 });
