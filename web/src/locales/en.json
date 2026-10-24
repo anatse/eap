@@ -233,6 +233,8 @@
     },
     "agent_proposal": {
       "ask": "Ask the agent again",
+      "revise": "Request revision",
+      "revise_target": "Revise MR {{mr}} at {{sha}}",
       "asking": "Sending…",
       "hint": "The agent reads this conversation and writes an OpenSpec proposal (a draft merge request, or a question in the conversation)",
       "requested": "Request sent, task {{task}}",
@@ -241,6 +243,7 @@
       "input_needed_hint": "Answer with a message below and press \"Ask the agent to write the proposal\" again.",
       "event_proposal_started": "The agent started writing a proposal · run {{run}}",
       "event_proposal_created": "Proposal written · run {{run}}",
+      "event_proposal_updated": "Proposal updated in the same MR · run {{run}}",
       "event_proposal_invalid": "The proposal did not pass the platform's check · run {{run}}",
       "event_proposal_input_needed": "The agent asked questions (above) · run {{run}}",
       "open_merge_request": "open the merge request",

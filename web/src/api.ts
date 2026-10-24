@@ -4150,11 +4150,17 @@ export async function getProposeAdmission(id: string): Promise<ProposeAdmission 
 export interface ProposalRequestResult {
   task_id: string;
   created: boolean;
+  request_mode: "initial" | "revision";
+}
+
+export interface ProposalRevisionTarget {
+  merge_request_id: string;
+  expected_base_sha: string;
 }
 
 /// `POST .../proposal-request`: ask an agent to write the OpenSpec proposal for this
 /// conversation. Asking again with the same id returns the same task.
-export async function requestProposal(repoId: string, sessionId: string, clientEventId: string, instruction: string): Promise<ProposalRequestResult> {
-  const res = await expectOk(await apiMutate(`/repos/${repoId}/conversations/${sessionId}/proposal-request`, "POST", { client_event_id: clientEventId, instruction }), "POST proposal request");
+export async function requestProposal(repoId: string, sessionId: string, clientEventId: string, instruction: string, revisionTarget?: ProposalRevisionTarget): Promise<ProposalRequestResult> {
+  const res = await expectOk(await apiMutate(`/repos/${repoId}/conversations/${sessionId}/proposal-request`, "POST", { client_event_id: clientEventId, instruction, revision_target: revisionTarget }), "POST proposal request");
   return (await res.json()) as ProposalRequestResult;
 }
