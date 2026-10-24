@@ -1,6 +1,6 @@
 # 6.4 — первичные live-probes на тестовых профилях
 
-Дата: 2026-10-24. Все результаты ниже получены через автоматическую диспетчеризацию задач на immutable source SHA `7f08df52b9dfaef2276585824724bc450fa7daab`. Тестовые профили выбрали `deepseek-v4-flash`, deployment version 8. Shared runtime после merge MCP-каталога не перезапускался; каталог назначений профилей через новый MCP ещё недоступен. Это начальный сбор данных, не завершённая приёмка 6.4.
+Дата: 2026-10-24. На момент проб master указывал на immutable SHA `7f08df52b9dfaef2276585824724bc450fa7daab`. Explore действительно читал файлы на этом SHA. Другие строки матрицы фиксируют только результат dispatch/Job и не утверждают, что worker прочитал исходники. Тестовые профили выбрали `deepseek-v4-flash`, deployment version 8. MCP-инструмент `list_agent_profiles` в текущем tool registry недоступен; фактическое состояние shared runtime не подтверждено. Это начальный сбор данных, не завершённая приёмка 6.4.
 
 ## Матрица и результаты
 
@@ -19,7 +19,7 @@
 
 ## Следующие шаги для завершения
 
-1. После перезапуска shared runtime проверить org-scoped profile catalog и выяснить, почему profile@64 отсутствует в coding dispatch candidates.
+1. Когда `list_agent_profiles` станет доступен в текущем MCP runtime, проверить org-scoped catalog/assignments и выяснить, почему profile@64 отсутствует в coding dispatch candidates.
 2. Разобрать фактическую причину `worker_start_failed` для Propose; повторить только после устранения причины.
 3. Собрать заранее закреплённые paired cohorts на тех же task prompts, model/profile/deployment/tool versions; включить failed requests/retries и held-out задания в знаменатель/стоимость по D5.
 4. Дополнить этот файл receipt-level totals, quality/grounding/retention, latency и выводами по controls. Сейчас числового target экономии нет.
