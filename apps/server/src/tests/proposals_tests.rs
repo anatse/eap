@@ -43,7 +43,7 @@ use super::*;
     /// agent, as the controller's run would. `request_proposal_input` parks exactly that task.
     async fn with_a_run_carrying_the_proposal_request(fixture: ProposalFixture) -> ProposalFixture {
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
-        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, fixture.session_id, "ask-1", &fixture.subject, "Write the proposal", operations.id).await.unwrap();
+        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, fixture.session_id, "ask-1", &fixture.subject, "Write the proposal", operations.id, None).await.unwrap();
         let sid = mcp_initialize(&fixture.app).await;
         let claimed = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "claim_task", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "task_id": task.id })).await;
         assert!(claimed["result"]["structuredContent"].is_object(), "{claimed}");
@@ -751,7 +751,7 @@ use super::*;
     async fn asking_for_a_proposal_creates_one_linked_propose_task_once_and_needs_no_prior_approval() {
         let unapproved = proposal_fixture(false).await;
         let operations = unapproved.state.spec.ensure_operations_change(unapproved.repo_id).await.unwrap();
-        let (_, _, created) = metadata::conversation::request_proposal(&unapproved.pool, unapproved.state.conversations.as_ref(), unapproved.state.agent_tasks.as_ref(), unapproved.repo_id, unapproved.session_id, "ask-1", &unapproved.subject, "Write the proposal", operations.id).await.expect("a session nobody approved can be asked");
+        let (_, _, created) = metadata::conversation::request_proposal(&unapproved.pool, unapproved.state.conversations.as_ref(), unapproved.state.agent_tasks.as_ref(), unapproved.repo_id, unapproved.session_id, "ask-1", &unapproved.subject, "Write the proposal", operations.id, None).await.expect("a session nobody approved can be asked");
         assert!(created);
 
         let fixture = proposal_fixture(true).await;
@@ -759,7 +759,7 @@ use super::*;
         let ask = |instruction: &'static str| {
             let f = &fixture;
             let operations = operations.id;
-            async move { metadata::conversation::request_proposal(&f.pool, f.state.conversations.as_ref(), f.state.agent_tasks.as_ref(), f.repo_id, f.session_id, "ask-1", &f.subject, instruction, operations).await }
+            async move { metadata::conversation::request_proposal(&f.pool, f.state.conversations.as_ref(), f.state.agent_tasks.as_ref(), f.repo_id, f.session_id, "ask-1", &f.subject, instruction, operations, None).await }
         };
         let (task, link, created) = ask("Write the proposal").await.unwrap();
         assert!(created);
@@ -801,7 +801,7 @@ use super::*;
         assert!(stranger.to_string().contains("not found"), "another person's private conversation is not told to exist: {stranger}");
 
         // The person asks; the platform makes one task and links it.
-        let (task, _link, created) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal", operations.id).await.unwrap();
+        let (task, _link, created) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal", operations.id, None).await.unwrap();
         assert!(created);
         let sid = mcp_initialize(&fixture.app).await;
         let created_run = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": task.id, "repository_change_id": operations.id })).await;
@@ -884,7 +884,7 @@ use super::*;
     async fn the_grant_of_a_proposal_run_cannot_write_git_and_can_take_ids_from_the_platform_by_repository() {
         let fixture = proposal_fixture(true).await;
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
-        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, fixture.session_id, "ask-1", &fixture.subject, "Write the proposal", operations.id).await.unwrap();
+        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, fixture.session_id, "ask-1", &fixture.subject, "Write the proposal", operations.id, None).await.unwrap();
         let profile_slug = format!("grant-test-{}", Uuid::new_v4().simple());
         let profile_entity_id = Uuid::new_v4();
         let profile_org_id: Uuid = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1")
@@ -978,7 +978,7 @@ use super::*;
         fixture.state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: owner.to_string(), payload: serde_json::json!({ "text": "Show the model under an answer" }) }).await.unwrap();
         fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
-        let (task, _, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal for the model display", operations.id).await.unwrap();
+        let (task, _, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal for the model display", operations.id, None).await.unwrap();
         let sid = mcp_initialize(&fixture.app).await;
         let made = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": task.id, "repository_change_id": operations.id })).await;
         let run = made["result"]["structuredContent"].clone();
@@ -1071,6 +1071,73 @@ use super::*;
         assert_eq!(over_rest["task_id"], over_mcp["task_id"], "one request, one task, whichever way it was asked");
         let (tasks,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_proposal_request WHERE session_id = $1").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
         assert_eq!(tasks, 1);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_proposal_revision_is_pinned_to_its_open_mr_and_expected_base() {
+        let fixture = proposal_fixture(true).await;
+        the_run_reads_seed_txt(&fixture).await;
+        let first = output(&submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await);
+        assert_eq!(first["outcome"], "created", "{first}");
+        let mr_id = Uuid::parse_str(first["merge_request_id"].as_str().unwrap()).unwrap();
+        let base_sha = first["commit"].as_str().unwrap().to_owned();
+        let human = authenticated_as(&fixture.pool, &fixture.subject).await;
+        let endpoint = format!("/repos/{}/conversations/{}/proposal-request", fixture.repo_id, fixture.session_id);
+
+        let (stale_status, stale) = post_json_as(&fixture.app, Some(&human), &endpoint, serde_json::json!({
+            "client_event_id": "revision-stale", "instruction": "Fix the proposal", "revision_target": {"merge_request_id": mr_id, "expected_base_sha": "f".repeat(40)}
+        })).await;
+        assert_eq!(stale_status, StatusCode::CONFLICT, "a request pinned to an older source revision must be refused: {stale}");
+
+        let foreign = fixture.state.conversations.create_session(metadata::NewConversationSession {
+            repo_id: fixture.repo_id, subject: fixture.subject.clone(), title: None, mode: metadata::ConversationMode::Intent,
+            intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()),
+        }).await.unwrap();
+        let foreign_endpoint = format!("/repos/{}/conversations/{}/proposal-request", fixture.repo_id, foreign.id);
+        let (foreign_status, foreign_body) = post_json_as(&fixture.app, Some(&human), &foreign_endpoint, serde_json::json!({
+            "client_event_id": "revision-foreign", "instruction": "Revise another session", "revision_target": {"merge_request_id": mr_id, "expected_base_sha": base_sha}
+        })).await;
+        assert_eq!(foreign_status, StatusCode::CONFLICT, "a proposal MR from another conversation cannot be selected: {foreign_body}");
+
+        let request_body = serde_json::json!({
+            "client_event_id": "revision-1", "instruction": "Show the provider under the answer",
+            "revision_target": {"merge_request_id": mr_id, "expected_base_sha": base_sha}
+        });
+        let (request_status, requested) = post_json_as(&fixture.app, Some(&human), &endpoint, request_body.clone()).await;
+        assert_eq!(request_status, StatusCode::CREATED, "the explicit revision request creates its own task: {requested}");
+        assert_eq!(requested["request_mode"], "revision");
+        let sid = mcp_initialize(&fixture.app).await;
+        let over_mcp = output(&mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "request_proposal", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id, "client_event_id": "revision-1",
+            "instruction": "Show the provider under the answer", "revision_target": {"merge_request_id": mr_id, "expected_base_sha": base_sha}
+        })).await);
+        assert_eq!(over_mcp["task_id"], requested["task_id"], "REST and MCP retries resolve the same request identity");
+        assert_eq!(over_mcp["created"], false);
+
+        let task_id = requested["task_id"].as_str().unwrap();
+        let claimed = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "claim_task", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "task_id": task_id })).await;
+        assert!(claimed["result"]["structuredContent"].is_object(), "{claimed}");
+        let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
+        let made = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": task_id, "repository_change_id": operations.id
+        })).await;
+        let run = &made["result"]["structuredContent"];
+        let run_id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
+        let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap());
+        let context = output(&call_with_grant(&fixture, &grant, "get_proposal_context", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "agent_run_id": run_id })).await);
+        assert_eq!(context["proposal_slug"], "show-model");
+        assert_eq!(context["revision_target"]["merge_request_id"], mr_id.to_string());
+        assert_eq!(context["revision_target"]["expected_base_sha"], base_sha);
+        read_seed_txt_for_run(&fixture, run_id, &grant).await;
+
+        let mut revised = a_real_proposal(&fixture.ids);
+        revised["design"] = serde_json::json!("# Дизайн\nИзменение по явному запросу пользователя.\n");
+        let updated = output(&submit_for_run(&fixture, run_id, &grant, "proposal-revision", revised.clone()).await);
+        assert_eq!(updated["outcome"], "updated", "{updated}");
+        assert_eq!(updated["merge_request_id"], mr_id.to_string(), "the selected MR is updated in place");
+        let retry = output(&submit_for_run(&fixture, run_id, &grant, "proposal-revision", revised).await);
+        assert_eq!(retry["commit"], updated["commit"], "a retry after losing the reply recovers the same publication");
+        assert_eq!(proposal_merge_requests(&fixture).await, 1);
     }
 
     /// A proposal run that ends without a proposal says so in the conversation it wrote for; a run that

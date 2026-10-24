@@ -2110,6 +2110,14 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "agent_identity_id": {
+          "description": "Stable verified executor identity; different from subject, grant and Run.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "agent_task_id": {
           "format": "uuid",
           "type": [
@@ -3972,6 +3980,14 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "agent_identity_id": {
+          "description": "Stable verified executor identity; different from subject, grant and Run.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "agent_task_id": {
           "format": "uuid",
           "type": [
@@ -6534,6 +6550,22 @@
             "body"
           ],
           "type": "object"
+        },
+        "ProposalRevisionTargetContext": {
+          "properties": {
+            "expected_base_sha": {
+              "type": "string"
+            },
+            "merge_request_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "merge_request_id",
+            "expected_base_sha"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -6572,6 +6604,17 @@
         },
         "resume_checkpoint": {
           "description": "The newest proposal loop checkpoint in this run's own recovery chain."
+        },
+        "revision_target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalRevisionTargetContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The exact open proposal this human request asks to revise. Empty for a first proposal or a review follow-up."
         },
         "session_id": {
           "format": "uuid",
@@ -8625,6 +8668,14 @@
         "AgentRunOutput": {
           "description": "Durable execution state exposed through MCP. The grant secret is returned\nonly by `create_agent_run`; all subsequent reads deliberately omit it.",
           "properties": {
+            "agent_identity_id": {
+              "description": "Stable verified executor identity; different from subject, grant and Run.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "agent_task_id": {
               "format": "uuid",
               "type": [
@@ -10498,6 +10549,13 @@
             },
             "actor_subject": {
               "type": "string"
+            },
+            "agent_identity_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "agent_run_id": {
               "format": "uuid",
@@ -13326,6 +13384,24 @@
   {
     "description": "Ask an agent to write the OpenSpec proposal for a conversation whose exact intent/spec version a person approved; creates one idempotently linked propose task (agent-authored-proposal)",
     "inputSchema": {
+      "$defs": {
+        "ProposalRevisionTargetParam": {
+          "properties": {
+            "expected_base_sha": {
+              "type": "string"
+            },
+            "merge_request_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "merge_request_id",
+            "expected_base_sha"
+          ],
+          "type": "object"
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "client_event_id": {
@@ -13338,6 +13414,17 @@
         "repo_id": {
           "format": "uuid",
           "type": "string"
+        },
+        "revision_target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalRevisionTargetParam"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Explicit open proposal revision selected by the person. The expected SHA is checked both when\nthe request is recorded and when the worker publishes the revision."
         },
         "session_id": {
           "format": "uuid",
@@ -13359,6 +13446,9 @@
         "created": {
           "type": "boolean"
         },
+        "request_mode": {
+          "type": "string"
+        },
         "task_id": {
           "format": "uuid",
           "type": "string"
@@ -13366,7 +13456,8 @@
       },
       "required": [
         "task_id",
-        "created"
+        "created",
+        "request_mode"
       ],
       "type": "object"
     }
@@ -15318,6 +15409,14 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "agent_identity_id": {
+          "description": "Stable verified executor identity; different from subject, grant and Run.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "agent_task_id": {
           "format": "uuid",
           "type": [

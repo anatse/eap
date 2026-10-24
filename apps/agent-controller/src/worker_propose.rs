@@ -128,11 +128,21 @@ fn propose_user_prompt(context: &Value) -> String {
     }
     if let Some(slug) = context["proposal_slug"].as_str() {
         let session = context["session_id"].as_str().unwrap_or("");
-        prompt.push_str(&format!(
-            "\nThis is a revision for a review of the existing proposal. Submit with slug \"{slug}\" exactly: the name is fixed, a rename asked for in the review changes the content, not the slug. \
-             Read the current files with get_file_content (ref \"agent/proposal/{session}/{slug}\", paths under openspec/changes/{slug}/), then resubmit the whole proposal with the changes. Answer every open review issue below in submit_proposal.review_replies, \
-             a list of {{\"comment_id\": <id>, \"reply\": <what the revision changed for this issue, or why it did not>}}.\nOpen review issues:\n"
-        ));
+        let selected_target = &context["revision_target"];
+        if selected_target.is_object() {
+            prompt.push_str(&format!(
+                "\nThe person explicitly requested a revision of the existing open proposal MR {} at expected base {}. Keep slug \"{slug}\" exactly. Read the current files with get_file_content (ref \"agent/proposal/{session}/{slug}\", paths under openspec/changes/{slug}/), then submit the whole updated proposal. The platform checks that the selected MR still has this base before it writes.",
+                selected_target["merge_request_id"].as_str().unwrap_or("?"),
+                selected_target["expected_base_sha"].as_str().unwrap_or("?"),
+            ));
+        } else {
+            prompt.push_str(&format!(
+                "\nThis run revises the existing proposal for its review. Submit with slug \"{slug}\" exactly: the name is fixed, a rename asked for in the review changes the content, not the slug. Read the current files with get_file_content (ref \"agent/proposal/{session}/{slug}\", paths under openspec/changes/{slug}/), then resubmit the whole proposal with the changes."
+            ));
+        }
+        if context["open_review_remarks"].as_array().is_some_and(|remarks| !remarks.is_empty()) {
+            prompt.push_str(" Answer every open review issue below in submit_proposal.review_replies, a list of {\"comment_id\": <id>, \"reply\": <what the revision changed for this issue, or why it did not>}.\nOpen review issues:\n");
+        }
         for remark in context["open_review_remarks"].as_array().into_iter().flatten() {
             prompt.push_str(&format!("comment_id {}: {}\n", remark["comment_id"].as_str().unwrap_or("?"), remark["body"].as_str().unwrap_or("")));
         }
@@ -549,6 +559,10 @@ mod tests {
                     match name.as_str() {
                         "get_proposal_context" => {
                             let mut context = context();
+                            if let Some((_, target)) = test_lock(&seen).iter().find(|(name, _)| name == "test_revision_context") {
+                                context["proposal_slug"] = json!("show-model");
+                                context["revision_target"] = target.clone();
+                            }
                             if let Some(checkpoint) = test_lock(&resume_checkpoint).clone() {
                                 context["resume_checkpoint"] = checkpoint;
                             }
@@ -970,9 +984,13 @@ mod tests {
     #[tokio::test]
     async fn a_revision_that_the_platform_answers_updated_ends_the_run_as_completed() {
         let (mcp, calls) = platform(vec![json!({"outcome": "updated", "attempt": 1, "problems": [], "merge_request_id": "mr-7"})]).await;
-        let (model, _) = scripted_model(vec![Err(("mcp__submit_proposal", a_submission()))], Some((10, 2))).await;
+        let expected_base = "a".repeat(40);
+        test_lock(&calls).push(("test_revision_context".into(), json!({"merge_request_id": "mr-7", "expected_base_sha": expected_base})));
+        let (model, requests) = scripted_model(vec![Err(("mcp__submit_proposal", a_submission()))], Some((10, 2))).await;
         let (result, events) = run(config(model, mcp)).await;
         result.unwrap();
+        let sent = test_lock(&requests)[0].to_string();
+        assert!(sent.contains("mr-7") && sent.contains(&"a".repeat(40)), "the actual model POST names the selected target and expected base: {sent}");
         assert_eq!(arguments_of(&calls, "submit_proposal").len(), 1, "the model is not asked for more after the revision landed");
         let end = terminal(&calls).expect("the worker reports the outcome");
         assert_eq!((end["status"].as_str(), end["outcome"].as_str()), (Some("completed"), Some("proposal_updated")), "{end}");

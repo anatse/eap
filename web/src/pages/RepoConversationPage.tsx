@@ -7,6 +7,7 @@ import {
   type ConversationEventInfo,
   type AgentTaskInfo,
   type ConversationSessionInfo,
+  type ProposalRevisionTarget,
   ConversationStreamFatalError,
   type QuestionInfo,
   askExplorer,
@@ -82,6 +83,7 @@ export function RepoConversationPage() {
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [agentProposal, setAgentProposal] = useState<{ pending: boolean; taskId: string | null }>({ pending: false, taskId: null });
+  const [revisionMode, setRevisionMode] = useState(false);
   // What is happening to the request an agent was asked to write a proposal for: the task's own status,
   // read while it is not finished, and how long it has waited. "Request sent" alone left a person guessing
   // whether it had reached anyone.
@@ -152,7 +154,7 @@ export function RepoConversationPage() {
   // An agent's proposal puts a new version on the session; the approval buttons belong to that
   // version, so the session is read again when the proposal's event arrives.
   useEffect(() => {
-    const proposed = (events ?? []).filter((e) => e.kind === "provenance" && (e.payload as { action?: string }).action === "proposal_created").pop();
+    const proposed = (events ?? []).filter((e) => e.kind === "provenance" && ["proposal_created", "proposal_updated"].includes((e.payload as { action?: string }).action ?? "")).pop();
     const intentSha = (proposed?.payload as { intent_sha?: string } | undefined)?.intent_sha;
     if (!intentSha || session?.intent_sha === intentSha) return;
     getConversationSession(repoId, sessionId).then(setSession).catch(() => undefined);
@@ -273,11 +275,19 @@ export function RepoConversationPage() {
   // next request, not asked for again (two runs over one conversation would only race).
   const agentBusy = agentProposal.taskId !== null && !(requestStatus && (requestStatus.status === "done" || requestStatus.status === "cancelled" || requestStatus.status === "blocked"));
   const [notice, setNotice] = useState<string | null>(null);
+  const latestProposal = [...(events ?? [])].reverse().find((event) => {
+    const payload = event.payload as { action?: string; merge_request_id?: string; commit?: string };
+    return event.kind === "provenance" && (payload.action === "proposal_created" || payload.action === "proposal_updated") && typeof payload.merge_request_id === "string" && typeof payload.commit === "string";
+  });
+  const latestProposalPayload = latestProposal?.payload as { merge_request_id?: string; commit?: string } | undefined;
+  const revisionTarget: ProposalRevisionTarget | undefined = revisionMode && latestProposalPayload?.merge_request_id && latestProposalPayload.commit
+    ? { merge_request_id: latestProposalPayload.merge_request_id, expected_base_sha: latestProposalPayload.commit }
+    : undefined;
 
   // In an intent conversation an answer is a turn of the dialogue with the agent: what is typed goes into the
   // conversation and the agent is asked in the same action. One request per action; the ids make a repeated
   // delivery of the same click harmless.
-  async function askAgentForProposal() {
+  async function askAgentForProposal(target?: ProposalRevisionTarget) {
     if (!session || mySubject === null || session.subject !== mySubject || conversationSubmitInFlight.current) return;
     conversationSubmitInFlight.current = true;
     setAgentProposal((current) => ({ ...current, pending: true }));
@@ -295,7 +305,7 @@ export function RepoConversationPage() {
         setAgentProposal((current) => ({ ...current, pending: false }));
         return;
       }
-      const result = await requestProposal(repoId, sessionId, crypto.randomUUID(), typed || t("repo_conversation_page.agent_proposal.instruction"));
+      const result = await requestProposal(repoId, sessionId, crypto.randomUUID(), typed || t("repo_conversation_page.agent_proposal.instruction"), target);
       setAgentProposal({ pending: false, taskId: result.task_id });
     } catch (e) {
       setAgentProposal((current) => ({ ...current, pending: false }));
@@ -428,6 +438,12 @@ export function RepoConversationPage() {
           condition is that it is the caller's own. */}
       {isIntent && isOwner && (
         <div className="mt-2 flex items-center justify-end gap-2">
+          {latestProposalPayload?.merge_request_id && latestProposalPayload.commit && (
+            <label className="mr-auto flex items-center gap-2 text-xs text-muted-foreground" data-testid="proposal-revision-target">
+              <input type="checkbox" checked={revisionMode} disabled={agentProposal.pending || agentBusy} onChange={(event) => setRevisionMode(event.target.checked)} />
+              {t("repo_conversation_page.agent_proposal.revise_target", { mr: latestProposalPayload.merge_request_id.slice(0, 8), sha: shortSha(latestProposalPayload.commit) })}
+            </label>
+          )}
           {agentProposal.taskId && (
             <span className="text-xs text-muted-foreground" role="status" data-testid="agent-proposal-requested">
               {t("repo_conversation_page.agent_proposal.requested", { task: agentProposal.taskId.slice(0, 8) })}
@@ -435,8 +451,8 @@ export function RepoConversationPage() {
             </span>
           )}
           {notice && <span className="text-xs text-amber-700 dark:text-amber-500" role="status">{notice}</span>}
-          <Button variant="secondary" size="sm" disabled={agentProposal.pending || agentBusy} onClick={() => void askAgentForProposal()} title={t("repo_conversation_page.agent_proposal.hint")}>
-            {agentProposal.pending ? t("repo_conversation_page.agent_proposal.asking") : t("repo_conversation_page.agent_proposal.ask")}
+          <Button variant="secondary" size="sm" disabled={agentProposal.pending || agentBusy} onClick={() => void askAgentForProposal(revisionTarget)} title={t("repo_conversation_page.agent_proposal.hint")}>
+            {agentProposal.pending ? t("repo_conversation_page.agent_proposal.asking") : revisionTarget ? t("repo_conversation_page.agent_proposal.revise") : t("repo_conversation_page.agent_proposal.ask")}
           </Button>
         </div>
       )}
