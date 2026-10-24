@@ -11,7 +11,7 @@ pub const DEFAULT_COMPILE_BUDGET_TOKENS: u64 = 6_000;
 /// The most a caller may ask for.
 pub const MAX_COMPILE_BUDGET_TOKENS: u64 = 200_000;
 /// Hits per index when the caller names no limit.
-pub const DEFAULT_HITS_PER_KIND: i64 = 5;
+pub const DEFAULT_HITS_PER_KIND: i64 = 20;
 const MAX_HITS_PER_KIND: i64 = 20;
 const MAX_HIT_FILE_BYTES: usize = 64 * 1024;
 
