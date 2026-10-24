@@ -105,3 +105,14 @@ test("an existing runtime whose deployment has been deleted says so", async ({ p
   await expect(select).toHaveValue("dep-gone");
   expect((await options(select)).join("|")).toContain("dep-gone (deleted)");
 });
+
+test("a profile editor exposes readiness instead of an unsupported enabled switch", async ({ page }) => {
+  await mock(page, [profile("prof-ready", true)]);
+  await page.goto(`/orgs/${orgId}/models`);
+  const panel = await openEntity(page, "prof-ready", true);
+  await panel.getByRole("button", { name: "Edit" }).click();
+
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("checkbox", { name: "Ready for dispatch" })).toBeChecked();
+  await expect(dialog.getByRole("checkbox", { name: "Enabled" })).toHaveCount(0);
+});
