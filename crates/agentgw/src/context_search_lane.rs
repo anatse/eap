@@ -49,6 +49,7 @@ pub fn search_lane(answer: &KnowledgeAnswer, query: &str, contents: &HashMap<Str
                 source: ItemSource { repository_id: shape.repository_id, version: shape.version, locator: shape.locator },
                 digest: digest(&content),
                 content,
+                full_tokens: None,
                 key: shape.key,
             },
         });
@@ -160,6 +161,7 @@ mod tests {
             source: ItemSource { repository_id: repo().as_uuid(), version: Some("a".repeat(40)), locator: path.to_owned() },
             digest: digest(&content),
             content,
+            full_tokens: None,
         }
     }
 

@@ -216,6 +216,10 @@ pub fn render_compiled_context(pack: &Value, compiled: &Value, task_prompt: &str
                             .filter_map(|range| Some(format!("{}-{}", range[0].as_u64()?, range[1].as_u64()?))).collect();
                         if ranges.is_empty() { " (cut by the platform)".to_owned() } else { format!(" (lines {} of {}; the rest of the file is not shown)", ranges.join(", "), file["total_lines"].as_u64().unwrap_or(0)) }
                     })
+                    .or_else(|| {
+                        let full = item["full_tokens"].as_u64().filter(|_| item["truncated"] == true)?;
+                        Some(format!(" (cut: first {} of {full} estimated tokens; the rest of the file is not shown)", item["tokens"].as_u64().unwrap_or(0)))
+                    })
                     .unwrap_or_default();
                 blocks.push(format!("File {locator} at commit {version}{cut}:\n{}", quote(content)));
                 scope_shown += 1;
@@ -684,6 +688,20 @@ mod tests {
         assert!(rendered.prompt.ends_with("Task:\nimplement 2.1"));
         assert!(rendered.prompt.contains("> fn found_by_search() {}") && rendered.prompt.contains("found by similarity and not by a link"), "{}", rendered.prompt);
         assert_eq!((rendered.scope_files_shown, rendered.files_shown), (1, 1));
+    }
+
+    /// CF-D8: the platform shows a big file by its beginning and marks the item; the model is told that the rest is not shown.
+    #[test]
+    fn a_scope_file_the_platform_cut_is_named_as_cut_with_its_full_size() {
+        let mut answer = compiled();
+        let scope = &mut answer["manifest"]["items"][1];
+        scope["truncated"] = json!(true);
+        scope["full_tokens"] = json!(4000);
+        scope["tokens"] = json!(1250);
+        let rendered = render_compiled_context(&pack(), &answer, "t").unwrap();
+        assert!(rendered.prompt.contains("File crates/x/src/lib.rs at commit def456 (cut: first 1250 of 4000 estimated tokens; the rest of the file is not shown):"), "{}", rendered.prompt);
+        let whole = render_compiled_context(&pack(), &compiled(), "t").unwrap();
+        assert!(!whole.prompt.contains("cut:"), "a whole file is not called cut: {}", whole.prompt);
     }
 
     /// An item whose text the answer does not carry is not shown, and nothing else is put in its place.

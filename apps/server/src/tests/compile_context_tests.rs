@@ -4,6 +4,10 @@ use sha2::{Digest as _, Sha256};
 
     const GEARBOX_TEXT: &str = "GEARBOX-FILE-TEXT calibrate the sprocket\n";
     const SCOPE_FILE: &str = "// COMPILE-SCOPE-FILE\npub fn compiled() {}\n";
+    /// About 19 000 characters, 4755 estimated tokens: more than a pack shows of one file (CF-D8).
+    fn big_scope_file() -> String {
+        format!("// COMPILE-BIG-FILE\n{}", "pub fn filler() {}\n".repeat(1000))
+    }
 
     /// An adopted change with one task, in a real repository and a real database, and the callers around it.
     pub(super) struct Adopted {
@@ -51,8 +55,9 @@ use sha2::{Digest as _, Sha256};
         let scope_file = SCOPE_FILE;
         write("openspec/changes/cmp-change/proposal.md", "# Proposal\nCOMPILE-PROPOSAL-TEXT\n");
         write("openspec/changes/cmp-change/design.md", "# Design\nCOMPILE-DESIGN-TEXT\n");
-        write("openspec/changes/cmp-change/specs/cap-a/spec.md", "## ADDED Requirements\n\n### Requirement: Compile\n<!-- id: REQ-CMP-001 -->\nThe platform MUST compile it.\nИсточник: file:crates/scope/src/lib.rs\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n");
+        write("openspec/changes/cmp-change/specs/cap-a/spec.md", "## ADDED Requirements\n\n### Requirement: Compile\n<!-- id: REQ-CMP-001 -->\nThe platform MUST compile it.\nИсточник: file:crates/scope/src/lib.rs\nИсточник: file:crates/scope/src/big.rs\n\n#### Scenario: s\n- **WHEN** a\n- **THEN** b\n");
         write("crates/scope/src/lib.rs", scope_file);
+        write("crates/scope/src/big.rs", &big_scope_file());
         write("docs/gearbox.md", GEARBOX_TEXT);
         write("openspec/changes/cmp-change/tasks.md", "- [ ] 1.1 Compile step (REQ-CMP-001; proof: COMPILE-PROOF; trap: COMPILE-TRAP)\n");
         run_git(&["add", "."], dir).await;
@@ -149,6 +154,15 @@ use sha2::{Digest as _, Sha256};
         }
         let total: u64 = items.iter().map(|item| item["tokens"].as_u64().unwrap()).sum();
         assert!(total <= 20_000 && manifest["budget"]["used"] == total, "the estimate of the pack is inside the budget: {manifest}");
+
+        // CF-D8: a file bigger than the cap is shown by its beginning, and the manifest says so; the digest and the tokens are of the shown text.
+        let big = by_locator("crates/scope/src/big.rs");
+        let shown = over_mcp["result"]["structuredContent"]["contents"]["scope_file:crates/scope/src/big.rs"].as_str().unwrap();
+        assert_eq!(shown.chars().count(), 5_000, "the text returned is the cap");
+        assert!(big_scope_file().starts_with(shown));
+        assert_eq!((big["truncated"].clone(), big["full_tokens"].clone(), big["tokens"].clone()), (serde_json::json!(true), serde_json::json!((big_scope_file().chars().count() as u64).div_ceil(4)), serde_json::json!(1_250)), "{big}");
+        assert_eq!(big["digest"], hex(shown), "the digest is of the text shown");
+        assert!(scope.get("truncated").is_none() && scope.get("full_tokens").is_none(), "a file shown whole is not marked: {scope}");
 
         // A budget that cannot hold everything keeps the sum inside it and names what did not fit.
         let tight = call(agent.clone(), "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 8})).await;
