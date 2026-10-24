@@ -106,3 +106,27 @@ use super::*;
         assert!(unavailable.iter().any(|gone| gone["reason"] == "path_scope" && gone["key"].as_str().is_some_and(|key| key.starts_with("scope_file:"))), "the hidden file leaves no trace at all: {unavailable:?}");
         assert!(!answer["contents"].to_string().contains("COMPILE-SCOPE-FILE") && !answer["contents"].to_string().contains("other/"), "text of a path outside the scope was returned: {}", answer["contents"]);
     }
+
+    /// The pack of a run reads the same edit scope as the compile door and must not name what the door does not: a file the
+    /// task names outside the path scope of the token is in `authoritative.edit_scope` as an entry that says only that
+    /// something is hidden, with no path (REQ-CFB-004, decision of 2026-10-24).
+    #[tokio::test]
+    async fn the_pack_of_a_run_does_not_name_a_file_outside_the_path_scope_of_the_token() {
+        let fixture = adopted().await;
+        let Adopted { state, app, repo_id, subject, task_id, .. } = &fixture;
+        let (repo_id, task_id) = (*repo_id, *task_id);
+        let scope = auth::pat::AgentScope { repo_ids: None, path_globs: Some(vec!["docs/**".to_owned()]), tool_allowlist: None, agent_run_id: None };
+        let scoped = format!("Bearer {}", auth::pat::create_agent_scoped(&state.db_pool, subject, "scoped run agent", None, scope).await.unwrap().token);
+        let repository_change_id: Uuid = sqlx::query_scalar("SELECT repository_change_id FROM agent_task WHERE id = $1").bind(task_id).fetch_one(&state.db_pool).await.unwrap();
+        let claimed = mcp_as(app, &scoped, "claim_task", serde_json::json!({"repo_id": repo_id.as_uuid(), "task_id": task_id})).await;
+        assert!(claimed["result"]["structuredContent"].is_object(), "{claimed}");
+        let created = mcp_as(app, &scoped, "create_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "leak-test", "repository_change_id": repository_change_id, "agent_task_id": task_id})).await;
+        let run = created["result"]["structuredContent"].clone();
+        let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("run must be created: {created}")));
+        let pack = mcp_as(app, &grant, "create_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "run_id": run["id"]})).await;
+        let manifest = pack["result"]["structuredContent"]["manifest"].clone();
+        let edit_scope = manifest["authoritative"]["edit_scope"].as_array().unwrap_or_else(|| panic!("no edit_scope: {pack}"));
+        assert!(edit_scope.iter().any(|file| file["found"] == false && file["reason"] == "path_scope"), "the hidden file leaves no trace at all: {edit_scope:?}");
+        assert!(!serde_json::Value::Array(edit_scope.clone()).to_string().contains("crates/scope"), "the path of a file outside the token's scope is in the pack: {edit_scope:?}");
+        assert!(!serde_json::Value::Array(edit_scope.clone()).to_string().contains("COMPILE-SCOPE-FILE"), "text of a file outside the token's scope is in the pack: {edit_scope:?}");
+    }

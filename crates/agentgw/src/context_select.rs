@@ -66,6 +66,8 @@ pub struct SelectionInput {
     pub edit_scope: Vec<ScopeFileInput>,
     pub dependencies: Vec<DependencyInput>,
     pub change_files: Vec<ChangeFileInput>,
+    /// Why the platform has no text of the change for the task (no approved proposal commit, no snapshot, no access); `None` when it has.
+    pub change_unavailable: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -254,6 +256,10 @@ pub fn select(input: &SelectionInput) -> Selection {
         }
     }
 
+    if let Some(reason) = &input.change_unavailable {
+        unavailable.push(Unavailable { key: "change_files".to_owned(), reason: reason.clone() });
+    }
+
     unavailable.sort_by(|a, b| a.key.cmp(&b.key));
     Selection { items, unavailable }
 }
@@ -294,6 +300,7 @@ mod tests {
                 change_file("openspec/changes/x/design.md", Some("design")),
                 change_file("openspec/changes/x/proposal.md", Some("proposal")),
             ],
+            change_unavailable: None,
         }
     }
 
@@ -394,6 +401,15 @@ mod tests {
         let cut = selection.items.iter().find(|item| item.key == "scope_file:crates/ru.rs").unwrap();
         assert_eq!(cut.content.chars().count(), SCOPE_FILE_CAP_CHARS);
         assert_eq!(cut.full_tokens, Some(1_251));
+    }
+
+    /// A change the platform cannot read gives no change files; the pack says so instead of being silent about it.
+    #[test]
+    fn a_change_without_text_is_named_in_the_unavailable_not_left_out_silently() {
+        let selection_input = SelectionInput { change_files: Vec::new(), change_unavailable: Some("the change has neither an approved proposal commit nor a snapshot".to_owned()), ..input() };
+        let selection = select(&selection_input);
+        assert!(selection.unavailable.iter().any(|gone| gone.key == "change_files" && gone.reason.contains("neither an approved proposal commit nor a snapshot")), "{:?}", selection.unavailable);
+        assert!(!select(&input()).unavailable.iter().any(|gone| gone.key == "change_files"), "a change with text is not reported as missing");
     }
 
     #[test]

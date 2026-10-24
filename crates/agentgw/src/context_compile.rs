@@ -79,7 +79,8 @@ pub fn selection_input(body: &Value, task_id: Uuid) -> Option<SelectionInput> {
     } else {
         Vec::new()
     };
-    Some(SelectionInput { task: task_input, edit_scope, dependencies, change_files })
+    let change_unavailable = (change["available"] != true).then(|| change["reason"].as_str().unwrap_or("the change text is not available").to_owned());
+    Some(SelectionInput { task: task_input, edit_scope, dependencies, change_files, change_unavailable })
 }
 
 /// The search query of a task: its title and its description, cut at a fixed length.
@@ -149,6 +150,8 @@ mod tests {
         let mut unavailable = body();
         unavailable["authoritative"]["change"] = json!({ "available": false, "reason": "the change was not found", "files": [{ "path": "openspec/changes/c/proposal.md", "content": "# P" }] });
         assert!(selection_input(&unavailable, id(11)).unwrap().change_files.is_empty());
+        assert_eq!(selection_input(&unavailable, id(11)).unwrap().change_unavailable.as_deref(), Some("the change was not found"), "the reason the platform gave is carried on");
+        assert_eq!(selection_input(&body(), id(11)).unwrap().change_unavailable, None);
         assert!(selection_input(&body(), id(99)).is_none());
         assert!(selection_input(&json!({ "schema_version": 1 }), id(11)).is_none());
     }
