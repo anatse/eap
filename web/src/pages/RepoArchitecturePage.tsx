@@ -1,12 +1,10 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, AlertTriangle, ArrowLeft, ArrowRight, Blocks, Cloud, Info, Layers, Lock, Network, Package, Pencil } from "lucide-react";
+import { AlertCircle, AlertTriangle, ChevronRight, Info, Layers, Lock, Network, Pencil } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams } from "react-router";
 import {
-  type ArchitectureElementInfo,
   type ArchitectureEnvironmentInfo,
   type ArchitectureInfo,
-  type ArchitectureRelationInfo,
   type ArchitectureSourceInfo,
   getArchitecture,
   getBlob,
@@ -16,6 +14,7 @@ import {
 } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { ArchitectureDiagram } from "@/components/ArchitectureDiagram";
+import { ArchitectureMap } from "@/components/ArchitectureMap";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
@@ -248,15 +247,10 @@ function EditArchitectureDialog({ repoId, sourceSha, path, open, onOpenChange }:
 
 function ArchitectureModel({ arch, onEditSource }: { arch: ArchitectureInfo; onEditSource: (path: string) => void }) {
   const { t } = useTranslation();
-  const nodeByElement = new Map(arch.diagram.nodes.map((n) => [n.element_name, n]));
-  const relationsByElement = new Map<string, ArchitectureRelationInfo[]>();
-  for (const relation of arch.relations) {
-    for (const key of [relation.from, relation.to]) {
-      const list = relationsByElement.get(key) ?? [];
-      list.push(relation);
-      relationsByElement.set(key, list);
-    }
-  }
+  // The full graph is kept for whoever wants every edge at once, folded
+  // by default and drawn only once opened: mermaid measures text while
+  // laying out, and inside a closed <details> every measure is zero.
+  const [graphOpen, setGraphOpen] = useState(false);
 
   return (
     <div className="flex flex-col gap-4">
@@ -276,114 +270,24 @@ function ArchitectureModel({ arch, onEditSource }: { arch: ArchitectureInfo; onE
           {arch.parse_error ? t("repo_architecture_page.no_model_ever_parsed") : t("repo_architecture_page.no_elements_declared")}
         </Card>
       ) : (
-        <Card className="overflow-x-auto p-4">
-          <ArchitectureDiagram mermaidSource={arch.diagram.mermaid_source} nodes={arch.diagram.nodes} />
-        </Card>
+        <>
+          <ArchitectureMap elements={arch.elements} relations={arch.relations} nodes={arch.diagram.nodes} />
+          <details className="group rounded-xl border" onToggle={(e) => setGraphOpen((e.currentTarget as HTMLDetailsElement).open)}>
+            <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3 text-sm text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+              <ChevronRight className="size-4 transition-transform group-open:rotate-90" />
+              {t("repo_architecture_page.full_graph")}
+            </summary>
+            {graphOpen && (
+              <div className="overflow-x-auto border-t p-4">
+                <ArchitectureDiagram mermaidSource={arch.diagram.mermaid_source} nodes={arch.diagram.nodes} />
+              </div>
+            )}
+          </details>
+        </>
       )}
-
-      <div className="flex flex-col gap-3">
-        {arch.elements.map((element) => (
-          <ElementCard
-            key={element.name}
-            element={element}
-            anchorId={nodeByElement.get(element.name)?.id ? `arch-node-${nodeByElement.get(element.name)!.id}` : undefined}
-            relations={relationsByElement.get(element.name) ?? []}
-          />
-        ))}
-      </div>
 
       {arch.environments.length > 0 && <EnvironmentsSection environments={arch.environments} onEdit={onEditSource} />}
     </div>
-  );
-}
-
-/// A quiet icon per element kind -- the card's shape tells the kind
-/// before its label does (fewer words on the page, same information).
-const KIND_STYLE: Record<ArchitectureElementInfo["kind"], { icon: typeof Network; tint: string }> = {
-  system: { icon: Network, tint: "text-sky-600 dark:text-sky-300 bg-sky-500/10" },
-  container: { icon: Package, tint: "text-amber-600 dark:text-amber-300 bg-amber-500/10" },
-  component: { icon: Blocks, tint: "text-violet-600 dark:text-violet-300 bg-violet-500/10" },
-  external_system: { icon: Cloud, tint: "text-emerald-600 dark:text-emerald-300 bg-emerald-500/10" },
-};
-
-function ElementCard({ element, anchorId, relations }: { element: ArchitectureElementInfo; anchorId?: string; relations: ArchitectureRelationInfo[] }) {
-  const { t } = useTranslation();
-  // The design's "fewer letters" pass on relation rows: the card IS the
-  // element, so a row never repeats its name -- an outgoing relation is
-  // "→ target", an incoming one is "source →". Protocol and port merge
-  // into one chip ("https :8080" -> "https:8080"). Nothing is dropped.
-  return (
-    <Card id={anchorId} className="scroll-mt-4 p-4">
-      <div className="flex flex-wrap items-center gap-2.5">
-        {(() => {
-          const { icon: KindIcon, tint } = KIND_STYLE[element.kind];
-          return (
-            <span className={`flex size-8 shrink-0 items-center justify-center rounded-lg ${tint}`}>
-              <KindIcon className="size-4" />
-            </span>
-          );
-        })()}
-        <span className="font-heading text-base font-medium">{element.name}</span>
-        <Badge variant="outline" className="text-[10px] uppercase tracking-wide text-muted-foreground">
-          {element.kind.replace("_", " ")}
-        </Badge>
-        {element.parent && <span className="text-xs text-muted-foreground">{t("repo_architecture_page.in")} {element.parent}</span>}
-      </div>
-
-      {element.bindings.length > 0 && (
-        <ul className="mt-3 flex flex-col gap-1">
-          {element.bindings.map((binding, i) => (
-            <li key={i} className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              {binding.visible ? (
-                <>
-                  <span className="font-mono">{binding.repo}</span>
-                  {binding.path_glob && <span className="font-mono">{binding.path_glob}</span>}
-                </>
-              ) : (
-                <>
-                  <Lock className="size-3" />
-                  <span>{t("repo_architecture_page.unreadable_repo")}</span>
-                </>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-
-      {relations.length > 0 && (
-        <ul className="mt-3 flex flex-col gap-0.5 border-t pt-2">
-          {relations.map((relation, i) => {
-            const outgoing = relation.from === element.name;
-            const counterpart = outgoing ? relation.to : relation.from;
-            return (
-              <li key={i} className="-mx-2 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md px-2 py-1 text-xs hover:bg-accent/40">
-                {outgoing ? (
-                  <ArrowRight className="size-3 shrink-0 text-muted-foreground" />
-                ) : (
-                  <ArrowLeft className="size-3 shrink-0 text-muted-foreground" />
-                )}
-                <span className="font-medium">{counterpart}</span>
-                {relation.kind && <span className="font-mono text-[10px] text-muted-foreground">{relation.kind}</span>}
-                {(relation.protocol || relation.port) && (
-                  <Badge variant="secondary" className="font-mono text-[10px]">
-                    {relation.protocol ?? ""}
-                    {relation.port ? `${relation.protocol ? ":" : ""}${relation.port}` : ""}
-                  </Badge>
-                )}
-                {relation.data && <span className="text-[10px] italic text-muted-foreground">{relation.data}</span>}
-              </li>
-            );
-          })}
-        </ul>
-      )}
-
-      {element.bindings.length === 0 && relations.length === 0 && (
-        <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
-          <Info className="size-3" />
-          {t("repo_architecture_page.no_bindings_or_relations")}
-        </p>
-      )}
-    </Card>
   );
 }
 
