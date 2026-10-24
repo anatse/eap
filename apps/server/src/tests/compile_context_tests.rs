@@ -6,21 +6,24 @@ use sha2::{Digest as _, Sha256};
     const SCOPE_FILE: &str = "// COMPILE-SCOPE-FILE\npub fn compiled() {}\n";
 
     /// An adopted change with one task, in a real repository and a real database, and the callers around it.
-    struct Adopted {
-        state: AppState,
-        app: axum::Router,
-        repo_id: RepoId,
-        task_id: Uuid,
-        approved_sha: String,
-        agent: String,
-        human: String,
-        outsider: String,
-        outsider_agent: String,
+    pub(super) struct Adopted {
+        pub(super) state: AppState,
+        pub(super) app: axum::Router,
+        pub(super) repo_id: RepoId,
+        pub(super) org_id: common::OrgId,
+        pub(super) spec_change_id: Uuid,
+        pub(super) task_id: Uuid,
+        pub(super) approved_sha: String,
+        pub(super) subject: String,
+        pub(super) agent: String,
+        pub(super) human: String,
+        pub(super) outsider: String,
+        pub(super) outsider_agent: String,
         _repo_root: tempfile::TempDir,
         _work: tempfile::TempDir,
     }
 
-    async fn adopted() -> Adopted {
+    pub(super) async fn adopted() -> Adopted {
         let repo_root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -82,10 +85,10 @@ use sha2::{Digest as _, Sha256};
         let adopted = mcp_as(&app, &agent, "adopt_spec_change", serde_json::json!({"system_id": system_id, "slug": "cmp-change", "repo_id": repo_id.as_uuid()})).await;
         assert!(adopted["result"]["structuredContent"]["repository_change_id"].is_string(), "adoption failed: {adopted}");
         let task_id: Uuid = sqlx::query_scalar("SELECT t.id FROM agent_task t JOIN spec_change_task s ON s.id = t.spec_change_task_id WHERE t.repo_id = $1 AND s.number = '1.1' AND s.spec_change_id = $2").bind(repo_id.as_uuid()).bind(spec_change_id).fetch_one(&pool).await.unwrap();
-        Adopted { state, app, repo_id, task_id, approved_sha, agent, human, outsider, outsider_agent, _repo_root: repo_root, _work: work }
+        Adopted { state, app, repo_id, org_id, spec_change_id, task_id, approved_sha, subject, agent, human, outsider, outsider_agent, _repo_root: repo_root, _work: work }
     }
 
-    async fn mcp_as(app: &axum::Router, bearer: &str, tool: &str, args: serde_json::Value) -> serde_json::Value {
+    pub(super) async fn mcp_as(app: &axum::Router, bearer: &str, tool: &str, args: serde_json::Value) -> serde_json::Value {
         let session = mcp_initialize(app).await;
         mcp_call_tool(app, &session, Some(bearer), tool, args).await
     }
