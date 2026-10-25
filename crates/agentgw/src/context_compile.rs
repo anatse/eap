@@ -29,6 +29,7 @@ pub fn selection_input(body: &Value, task_id: Uuid) -> Option<SelectionInput> {
         source_sha,
         title: task["title"].as_str().unwrap_or_default().to_owned(),
         description: task["description"].as_str().unwrap_or_default().to_owned(),
+        has_change: !task["spec_change_task"].is_null(),
     };
     let dependencies = task["dependencies"]
         .as_array()
@@ -108,7 +109,7 @@ mod tests {
                     "repository": { "id": id(1), "source_sha": "abc" },
                     "tasks": [
                         { "id": id(10), "title": "Other", "description": "not this one", "dependencies": [] },
-                        { "id": id(11), "title": "Mine", "description": "do it", "dependencies": [
+                        { "id": id(11), "title": "Mine", "description": "do it", "spec_change_task": { "text": "do it" }, "dependencies": [
                             { "task_id": id(12), "title": "Before", "status": "done", "merge_commit": "def" },
                             { "task_id": "not-a-uuid", "title": "Broken" },
                         ] },
@@ -163,5 +164,13 @@ mod tests {
         let mut long = input.task.clone();
         long.description = "w".repeat(5_000);
         assert_eq!(query_text(&long).chars().count(), 1_000, "the limit is a number of the contract, not whatever the constant is");
+    }
+
+    #[test]
+    fn a_task_has_a_change_behind_it_when_the_pack_holds_its_spec_change_task() {
+        assert!(selection_input(&body(), id(11)).unwrap().task.has_change);
+        let mut ad_hoc = body();
+        ad_hoc["authoritative"]["repositories"][0]["tasks"][1].as_object_mut().unwrap().remove("spec_change_task");
+        assert!(!selection_input(&ad_hoc, id(11)).unwrap().task.has_change);
     }
 }
