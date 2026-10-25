@@ -23,3 +23,17 @@
 2. Разобрать фактическую причину `worker_start_failed` для Propose; повторить только после устранения причины.
 3. Собрать заранее закреплённые paired cohorts на тех же task prompts, model/profile/deployment/tool versions; включить failed requests/retries и held-out задания в знаменатель/стоимость по D5.
 4. Дополнить этот файл receipt-level totals, quality/grounding/retention, latency и выводами по controls. Сейчас числового target экономии нет.
+
+## Актуализация после включения coding runtime (2026-10-25)
+
+Текущий master для этой актуализации: `ec189d35bad332c117a19c9ecdd73f7602278cd6`. Новая coding-проба была отправлена на исходнике `002b2c4a62258318507a9c235dcd955051d7f899`, указанном в самой задаче. После настройки runtime MCP `list_agent_profiles` подтвердил профиль `openai-compatible-coding-worker@64` с `declared_ready=true` и runtime `role=coding`, `deployment=deepseek-v4-flash`, `profile_version=64`, `enabled=true`. Dispatch использовал профиль v64 и deployment v8.
+
+| Роль / профиль | Задача и Run | Итог | Requests / tokens | Cache | Reported cost |
+|---|---|---|---|---|---|
+| Coding — `openai-compatible-coding-worker@64` | Task `e21442c7-efa4-462c-aafc-870813efe89d`; Run `166c5690-1498-4ffc-9751-e0ab3b44243a` | Runtime и Job стартовали; worker ответил верно по исходнику SHA `002b2c4a62258318507a9c235dcd955051d7f899`: фильтр `CatalogKind::Runtime` (строки 13–14), связь по `body["profile_id"] == profile.slug` (строка 15), `enabled` с fallback `false` (строка 22). Run завершился `needs_clarification`, task заблокирован: платформа требует автоматизируемое test evidence, которого read-only probe не объявляет. Результат не принят. | 4 requests; 22,452 input; 482 output; wall time 29.54 s | 15,360 cache-read; 7,092 uncached input; 0 cache-write | 0.38 provider `credit`; currency, price source/version неизвестны. 0 accepted results, поэтому cost per accepted result не вычисляется |
+
+Все четыре provider requests завершились с известными usage receipts; финальный outcome задачи при этом остался failed. Ручное сравнение ответа с тем же исходником подтверждает grounding только для этого probe; оно не заменяет требуемую автоматическую приёмку. Запланированная в первом отчёте read-only coding-проба `ee3c2a7a-c4e1-42da-9ca3-2a955a335f72` отменена после этого отказа, чтобы не повторять тот же неподходящий тип задачи.
+
+Для Propose позже состоялась вторая попытка: Run `c895e97c-25a7-4d95-92cc-edf39296b962`, как и первый Run `0e9c6d0f-4247-4b93-8764-3d7df58ade50`, завершился `worker_start_failed` до model request; receipts отсутствуют. Причина по имеющейся диагностике всё ещё не установлена.
+
+Эта актуализация устраняет только неопределённость dispatch для coding и фиксирует один не принятый probe. Полная 6.4 остаётся незавершённой: нет принятого coding результата, paired controls, advisor и held-out cohorts, длинных/неуспешных strata и проверок cache/masking/compaction на закреплённых вариантах. Числовую экономию по этим данным заявлять нельзя.
