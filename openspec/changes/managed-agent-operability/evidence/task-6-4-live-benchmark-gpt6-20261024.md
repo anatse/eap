@@ -19,10 +19,11 @@
 
 ## Следующие шаги для завершения
 
-1. Когда `list_agent_profiles` станет доступен в текущем MCP runtime, проверить org-scoped catalog/assignments и выяснить, почему profile@64 отсутствует в coding dispatch candidates.
-2. Разобрать фактическую причину `worker_start_failed` для Propose; повторить только после устранения причины.
-3. Собрать заранее закреплённые paired cohorts на тех же task prompts, model/profile/deployment/tool versions; включить failed requests/retries и held-out задания в знаменатель/стоимость по D5.
-4. Дополнить этот файл receipt-level totals, quality/grounding/retention, latency и выводами по controls. Сейчас числового target экономии нет.
+1. Разрешить противоречие coding runtime: текущий org-scoped `list_agent_profiles` показывает coding profile v64 как ready, но `runtime.enabled=false`; предоставленный пользователем экран показывает включённый runtime v25. До подтверждения одного источника истины не считать ни один снимок заменой другому.
+2. Разобрать исходные `worker_start_failed` в Propose по диагностике настоящего Job, затем запускать только корректную proposal request — прежние read-only задачи не содержали proposal request.
+3. Собрать заранее закреплённые paired cohorts на одинаковых задачах и версиях model/profile/tool; сравнить controls tools/masking/compaction/cache, включая successful/failed/long/held-out и advisor. Учитывать все failed attempts/retries.
+4. Для каждого cohort сохранить completion, grounding, retention, calls/rounds, latency, полный receipt-level usage и provider-reported cost либо unknown. При нуле accepted не вычислять стоимость на принятый результат.
+5. Task 6.4 остаётся незавершённой до полной paired-матрицы и принятого результата по необходимым ролям/strata; числовой target экономии пока не устанавливать.
 
 ## Актуализация после включения coding runtime (2026-10-25)
 
@@ -37,3 +38,39 @@
 Для Propose позже состоялась вторая попытка: Run `c895e97c-25a7-4d95-92cc-edf39296b962`, как и первый Run `0e9c6d0f-4247-4b93-8764-3d7df58ade50`, завершился `worker_start_failed` до model request; receipts отсутствуют. Причина по имеющейся диагностике всё ещё не установлена.
 
 Эта актуализация устраняет только неопределённость dispatch для coding и фиксирует один не принятый probe. Полная 6.4 остаётся незавершённой: нет принятого coding результата, paired controls, advisor и held-out cohorts, длинных/неуспешных strata и проверок cache/masking/compaction на закреплённых вариантах. Числовую экономию по этим данным заявлять нельзя.
+
+## Дополнительная Explore-проба (2026-10-25)
+
+Task `0726ea9e-63a4-48ee-82d2-c28adbd882ee`, Run `84e18b1d-5b36-461b-8b6f-5829c75437c2`; исходный код закреплён на SHA `cafc4029d8e0e272cbb71e05f6c2067aa9da8841`. Запуск: `deepseek-v4-flash`, профиль `openai-compatible-explore-worker@59`, deployment version 8. Run завершился `explore_answered` за 48,6 с: 21 tool call, 79 источников.
+
+Это не принятый результат. Вопрос требовал проследить общий diagnostic projection через REST, MCP и UI. Финальный ответ Run сам оставил wiring REST/MCP и UI непроверенными. Последующая ручная сверка на том же SHA подтвердила общий `task_history::read_page` в REST (`apps/server/src/agent_tasks.rs:1079`) и MCP (`crates/agentgw/src/tools/agent_run.rs:526`); UI вызывает `getTaskHistory` в `web/src/components/TaskHistory.tsx:70` и показывает `next_action` в строке 53. Эта сверка проверяет код, но не исправляет неполноту ответа модели.
+
+В 12/12 model requests есть успешные usage receipts: 80 859 input, 4 678 output, 69 248 cache-read input, 11 611 uncached input, 0 cache-write. Сумма provider-reported cost — 1,20 `credit`; валюта, тариф и версия цены не сообщены. Run дал 0 принятых результатов, поэтому стоимость на один принятый результат не определена; этот расход нельзя исключать из когорты как цену только удачных ответов.
+
+Проба одиночная и не парная: она не измеряет влияние defaults, quality delta, advisor, длинные/неуспешные strata или варианты masking/compaction/cache. Она не даёт оценки production savings и не завершает task 6.4.
+
+## Held-out Explore probe: длинный trace запроса (2026-10-25)
+
+Task `9d81c2c6-4e65-4ee4-a57b-5e70652677cf`, Run `78f43dba-f694-44f7-9d06-1594646d783c`; закреплённый исходник `0ec983e6924970552a904775c0bca7c311f427a1`, профиль `openai-compatible-explore-worker@59`, модель `deepseek-v4-flash`, deployment version 8. Run завершился `explore_no_answer` после 12 раундов и 24 tool calls за 45,2 с; task history не содержит опубликованного ответа.
+
+Сохранённый журнал включает неполный текст модели: общий projection и UI описаны, но автор ответа прямо оставил REST handler body и прямую MCP history tool call не подтверждёнными. Поэтому результат не принят по критерию задачи, несмотря на то что часть источников была прочитана.
+
+12/12 запросов имеют receipts: 100 938 input, 3 834 output, 88 192 cache-read input, 12 746 uncached input, 0 cache-write. Provider сообщил 1,19 `credit`; валюта/тариф/версия цены неизвестны. Принятых результатов — 0, стоимость на принятый результат не определена. Этот расход остаётся в failed cohort.
+
+Это одиночный held-out probe без парного baseline; он не измеряет причинный эффект defaults, quality delta или production savings и не закрывает обязательные роли и strata task 6.4.
+
+
+## Дополнительные поисковые пробы D5 (2026-10-25)
+
+Обе пробы закрепили source SHA `43a95857e1c4855ebeb0cd8daac6852a20daad26`, использовали `deepseek-v4-flash`, Explore profile `openai-compatible-explore-worker@59` и deployment v8. Это две попытки найти и ответить на один D5-вопрос; вторая уточнила search query после первой ошибки, поэтому это диагностическая последовательность retrieval, а не paired quality control.
+
+| Попытка | Task / Run | Итог и ручной score | Requests / tool calls / latency | Usage и provider cost |
+|---|---|---|---|---|
+| Общий query | Task `e51e578b-93c1-4159-895d-3995a265dd41` (отменена после пробы); Run `27f4a070-3169-458a-9044-cea20040921d` | Outcome `explore_answered`, но ответ опирался на другие OpenSpec changes и не отвечал по целевому D5; 0 accepted. | 12 requests; 19 tool calls; 42.5 s | 86,182 input; 2,562 output; 76,416 cache-read; 9,766 uncached; 0 cache-write; 0.86 provider `credit` |
+| Уточнённый query | Task `79dbb9c2-8d0d-4d2d-b9ab-35bf9070ec57` (отменена после пробы); Run `3eca2052-a082-45ad-bd67-ccbf6982a4b4` | Outcome `explore_answered`; поиск не вернул целевой `design.md`, ответ корректно отделил недоступное от подтверждённого, но не дал требуемую формулу; 0 accepted. | 4 requests; 6 tool calls; 18.8 s | 13,550 input; 1,914 output; 10,240 cache-read; 3,310 uncached; 0 cache-write; 0.40 provider `credit` |
+
+В сумме в этих двух попытках 16/16 provider requests имеют known receipts: 99,732 input, 4,476 output, 86,656 cache-read, 13,076 uncached, 0 cache-write и 1.26 provider `credit`. Accepted results — 0, поэтому cost per accepted result не определена. Это сумма расходов данной retrieval-последовательности; не денежная сумма. У provider usage отсутствуют currency, tariff/price source и price version.
+
+Ручная независимая проверка на том же SHA через MCP подтвердила, что нужные ответы есть в `openspec/changes/managed-agent-operability/design.md`: строка 85 определяет стоимость когорты на accepted results и требует учитывать failed attempts/retries; строка 97 сохраняет provider `credit` как единицы provider. Эти строки не засчитываются как ответ managed Explore worker. В первом Run семантический поиск ранжировал шум из `demo/evidence/**` и материалы других changes выше целевого design; повтор с query, уточнённым по названию change/D5, всё равно не вернул design. Это наблюдение о двух конкретных retrieval-пробах, не оценка recall всего индекса.
+
+Поскольку между попытками менялись формулировка retrieval-инструкции, а не инструментальная/cache/masking конфигурация, они не образуют требуемое paired comparison. Ни успешность вызовов провайдера, ни `explore_answered` сами по себе не означают принятый ответ. Пробы не доказывают runtime quality на production, эффект defaults или денежную экономию.
