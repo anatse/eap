@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { AlertCircle, FlaskConical, Plus, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { createOrg, listOrgs, listRepos, type OrgSummary } from "@/api";
+import { Link } from "react-router";
 import { OrgTree } from "@/components/OrgTree";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -30,6 +31,8 @@ export function OrgsPage() {
   const [showTests, setShowTests] = useState(false);
   // What was created here is shown whatever its name: a new organization never disappears into the folded ones.
   const [created, setCreated] = useState<Set<string>>(new Set());
+  // Organizations below the roots: the tree opens one root at a time, so the search reads them from the flat list.
+  const [nested, setNested] = useState<OrgSummary[]>([]);
   const [repoCounts, setRepoCounts] = useState<Map<string, number> | undefined>(undefined);
 
   async function load() {
@@ -47,6 +50,9 @@ export function OrgsPage() {
 
   useEffect(() => {
     void load();
+    listOrgs({ flat: true })
+      .then((all) => setNested(all.filter((o) => o.parent_id)))
+      .catch(() => setNested([]));
     listRepos()
       .then((repos) => {
         const counts = new Map<string, number>();
@@ -64,6 +70,16 @@ export function OrgsPage() {
       (kind === "all" || (kind === "SYSTEM" ? o.kind === "SYSTEM" : o.kind !== "SYSTEM")) &&
       (!needle || o.name.toLowerCase().includes(needle) || o.slug.toLowerCase().includes(needle)),
   );
+  const hiddenRootSlugs = new Set(showTests ? [] : tests.map((o) => o.slug));
+  const rootSlug = (o: OrgSummary) => o.path.split("/").filter(Boolean)[0] ?? "";
+  const nestedMatches = needle
+    ? nested.filter(
+        (o) =>
+          !hiddenRootSlugs.has(rootSlug(o)) &&
+          (kind === "all" || (kind === "SYSTEM" ? o.kind === "SYSTEM" : o.kind !== "SYSTEM")) &&
+          (o.name.toLowerCase().includes(needle) || o.slug.toLowerCase().includes(needle)),
+      )
+    : [];
   const families = Object.entries(
     tests.reduce<Record<string, number>>((acc, o) => {
       const family = o.name.replace(/\s*\d{10,}$/, "");
@@ -140,7 +156,19 @@ export function OrgsPage() {
             {visible.map((root) => (
               <OrgTree key={root.id} root={root} version={version} onRootsChanged={reloadEverything} repoCounts={repoCounts} />
             ))}
-            {visible.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{roots.length === 0 ? t("orgs_page.no_organizations_yet") : t("orgs_page.nothing_found")}</li>}
+            {nestedMatches.map((o) => (
+              <li key={o.id} className="grid grid-cols-[minmax(0,1fr)_7rem_6rem_14rem_2.5rem] items-center gap-3 px-3 py-2.5 pl-[52px]" data-testid={`org-row-${o.slug}`}>
+                <div className="flex min-w-0 flex-col">
+                  <Link to={`/orgs/${o.id}`} className="truncate text-sm font-medium hover:underline">
+                    {o.name}
+                  </Link>
+                  <span className="truncate font-mono text-[11px] text-muted-foreground">{t("orgs_page.found_in", { path: o.path })}</span>
+                </div>
+                <span className="text-xs text-muted-foreground">{t(`project_panel.kind_${o.kind}`)}</span>
+                <span className={cn("text-sm", repoCounts?.get(o.id) ? "" : "text-muted-foreground")}>{repoCounts ? (repoCounts.get(o.id) ?? 0) : "—"}</span>
+              </li>
+            ))}
+            {visible.length === 0 && nestedMatches.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{roots.length === 0 ? t("orgs_page.no_organizations_yet") : t("orgs_page.nothing_found")}</li>}
           </ul>
           {!showTests && tests.length > 0 && (
             <div className="flex flex-wrap items-center gap-3 border-t bg-muted/20 px-4 py-3 text-xs text-muted-foreground" data-testid="orgs-hidden-tests">

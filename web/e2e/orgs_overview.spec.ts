@@ -14,6 +14,8 @@ const tests = [1, 2, 3].map((n) => ({
   path: `acme-${1792834772780 + n}`,
   kind: "ORGANIZATION",
 }));
+const team = { id: "00000000-0000-4000-8000-0000000000c1", parent_id: acme.id, name: "Platform Team", slug: "platform", path: "acme/platform", kind: "ORGANIZATION" };
+const squad = { id: "00000000-0000-4000-8000-0000000000c2", parent_id: team.id, name: "Runtime Squad", slug: "runtime", path: "acme/platform/runtime", kind: "ORGANIZATION" };
 const orgs = [acme, ...tests];
 
 async function setup(page: Page) {
@@ -26,7 +28,11 @@ async function setup(page: Page) {
     const url = new URL(route.request().url());
     url.pathname = url.pathname.replace(/^\/api(?=\/)/, "");
     if (url.pathname === "/orgs") {
-      await route.fulfill({ json: orgs });
+      await route.fulfill({ json: url.searchParams.get("flat") ? [...orgs, team, squad] : orgs });
+    } else if (url.pathname === `/orgs/${acme.id}/descendants`) {
+      await route.fulfill({ json: [team, squad] });
+    } else if (url.pathname === `/orgs/${team.id}`) {
+      await route.fulfill({ json: team });
     } else if (url.pathname === `/orgs/${acme.id}`) {
       await route.fulfill({ json: acme });
     } else if (url.pathname === `/orgs/${acme.id}/role-bindings`) {
@@ -71,4 +77,22 @@ test("the members tab lists each person once, with a chip per binding", async ({
   await expect(people.getByText("owner", { exact: true })).toBeVisible();
   await expect(people.getByText("reader", { exact: true })).toBeVisible();
   await expect(page.getByTestId("bindings-token-accounts").getByTestId("binding-subject")).toHaveCount(1);
+});
+
+test("sub-organizations: the search finds them at any depth, the page lists them, the breadcrumb shows the chain", async ({ page }) => {
+  await setup(page);
+  await page.goto("/orgs");
+  await page.getByPlaceholder("Find by name or slug").fill("squad");
+  const row = page.getByTestId("org-row-runtime");
+  await expect(row).toBeVisible();
+  await expect(row).toContainText("acme/platform/runtime");
+
+  await page.goto(`/orgs/${acme.id}`);
+  const card = page.getByTestId("org-sub-orgs");
+  await expect(card.getByRole("link", { name: "Platform Team" })).toBeVisible();
+  await expect(card).toContainText("1 more below");
+  await expect(card.getByText("Runtime Squad")).toHaveCount(0);
+
+  await page.goto(`/orgs/${team.id}`);
+  await expect(page.getByRole("navigation", { name: "breadcrumb" }).getByRole("link", { name: "Acme", exact: true })).toBeVisible();
 });

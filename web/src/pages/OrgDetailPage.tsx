@@ -1,11 +1,13 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useState } from "react";
 import { AlertCircle, ArrowRight, Bot, Building2, FileText, FolderKanban, Pencil, Plus, ShieldCheck, Users } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import {
   getOrg,
+  getOrgDescendants,
   getRunJournalSettings,
   listOrgBranchProtectionDefaults,
+  listOrgs,
   listRepos,
   listRoleBindings,
   listTaskReferencePatterns,
@@ -46,6 +48,9 @@ export function OrgDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [repoCount, setRepoCount] = useState<number | null>(null);
   const [bindings, setBindings] = useState<RoleBindingInfo[] | null>(null);
+  // Organizations are a tree: what is below this one, and the chain above it.
+  const [subs, setSubs] = useState<OrgSummary[] | null>(null);
+  const [ancestors, setAncestors] = useState<OrgSummary[]>([]);
   // Backlog item 1: repo creation already existed from the repo-list
   // header (`CreateRepoDialog`, `RepoListPage.tsx`) but not from the
   // organization's own page -- reused here (not duplicated) with this
@@ -61,6 +66,21 @@ export function OrgDetailPage() {
     listRoleBindings(orgId).then(setBindings).catch(() => setBindings(null));
   }, [orgId, tab]);
 
+  useEffect(() => {
+    setSubs(null);
+    setAncestors([]);
+    getOrgDescendants(orgId).then(setSubs).catch(() => setSubs(null));
+    // The chain above is read from the flat list; an organization the caller cannot see ends it.
+    Promise.all([getOrg(orgId), listOrgs({ flat: true })])
+      .then(([self, all]) => {
+        const byId = new Map(all.map((o) => [o.id, o]));
+        const chain: OrgSummary[] = [];
+        for (let up = self.parent_id ? byId.get(self.parent_id) : undefined; up && chain.length < 32; up = up.parent_id ? byId.get(up.parent_id) : undefined) chain.unshift(up);
+        setAncestors(chain);
+      })
+      .catch(() => setAncestors([]));
+  }, [orgId]);
+
   const members = bindings ? new Set(bindings.map((b) => b.subject)).size : null;
   const KindIcon = org?.kind === "SYSTEM" ? FolderKanban : Building2;
 
@@ -73,6 +93,16 @@ export function OrgDetailPage() {
               <Link to="/orgs">{t("app_header.organizations")}</Link>
             </BreadcrumbLink>
           </BreadcrumbItem>
+          {ancestors.map((a) => (
+            <Fragment key={a.id}>
+              <BreadcrumbSeparator />
+              <BreadcrumbItem>
+                <BreadcrumbLink asChild>
+                  <Link to={`/orgs/${a.id}`}>{a.name}</Link>
+                </BreadcrumbLink>
+              </BreadcrumbItem>
+            </Fragment>
+          ))}
           <BreadcrumbSeparator />
           <BreadcrumbItem>
             <BreadcrumbPage>{org?.name ?? `${orgId.slice(0, 8)}…`}</BreadcrumbPage>
@@ -102,6 +132,7 @@ export function OrgDetailPage() {
             </div>
             <p className="text-xs text-muted-foreground">
               <span className="font-mono">{org.path}</span>
+              {subs !== null && subs.length > 0 && ` · ${t("org_detail.sub_orgs_count", { count: subs.length })}`}
               {repoCount !== null && ` · ${t("org_detail.repos_count", { count: repoCount })}`}
               {members !== null && ` · ${t("org_detail.members_count", { count: members })}`}
             </p>
@@ -157,6 +188,7 @@ export function OrgDetailPage() {
             </Card>
           </div>
           <div className="flex flex-col gap-4">
+            {subs !== null && subs.length > 0 && <SubOrgsCard org={org} subs={subs} />}
             <AgentsCard orgId={org.id} />
             <MembersCard bindings={bindings} onOpen={() => setParams({ tab: "members" })} />
             <RulesCard orgId={org.id} onOpen={(x) => setParams({ tab: x })} />
@@ -246,6 +278,27 @@ function AboutCard({ org, onUpdated }: { org: OrgSummary; onUpdated: (org: OrgSu
         </>
       )}
     </section>
+  );
+}
+
+/// The organizations directly below this one, each with how many are below it in turn.
+function SubOrgsCard({ org, subs }: { org: OrgSummary; subs: OrgSummary[] }) {
+  const { t } = useTranslation();
+  const below = (id: string): number => subs.filter((o) => o.parent_id === id).reduce((n, o) => n + 1 + below(o.id), 0);
+  const direct = subs.filter((o) => o.parent_id === org.id);
+  return (
+    <SideCard icon={Building2} title={t("org_detail.sub_orgs")} testid="org-sub-orgs">
+      <ul className="flex flex-col gap-1.5">
+        {direct.map((o) => (
+          <li key={o.id} className="flex items-center gap-2 text-sm">
+            <Link to={`/orgs/${o.id}`} className="min-w-0 truncate hover:underline">
+              {o.name}
+            </Link>
+            {below(o.id) > 0 && <span className="ml-auto shrink-0 text-xs text-muted-foreground">{t("org_detail.sub_orgs_deeper", { count: below(o.id) })}</span>}
+          </li>
+        ))}
+      </ul>
+    </SideCard>
   );
 }
 

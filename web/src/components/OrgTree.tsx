@@ -169,7 +169,7 @@ export function OrgTree({
             {children.map((child) => renderNode(child, depth + 1))}
             {children.length === 0 && !isLoadingThis && (
               <li className="px-3 py-2 text-xs text-muted-foreground" style={{ paddingLeft: `${(depth + 1) * 20 + 12}px` }}>
-                No sub-organizations.
+                {t("orgs_page.no_sub_orgs")}
               </li>
             )}
           </ul>
