@@ -214,6 +214,8 @@ COPY --from=managed-agents-builder /build/target/release/agent-worker /usr/local
 # Its crates need pkg-config and libssl-dev (openssl-sys) and g++ (libstdc++ at link time); without them
 # the check never compiles and every evidence test is `unproven`, so no chain reaches the plan stage
 # (live stand 2026-10-01, task 8.7). Probed in a throwaway container: these three, and no cmake, are enough.
+# `make` is the fourth: the build script of rdkafka-sys runs `make libs`, and g++ does not bring it
+# (live stand 2026-10-25, task 3.10: `cargo test -p agent-controller` failed there).
 #
 # Node.js/npm/Playwright: target repositories now also include web stacks (Strapi, Next.js) whose
 # evidence test runs through `npm`, and whose e2e tests need a real browser. NodeSource's setup script
@@ -223,7 +225,7 @@ COPY --from=managed-agents-builder /build/target/release/agent-worker /usr/local
 # for the embedding model. `PLAYWRIGHT_BROWSERS_PATH` is set to a world-readable path before install so
 # the browsers land somewhere the non-root `worker` user (created after, below) can still read and run.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates pkg-config libssl-dev g++ curl \
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates make pkg-config libssl-dev g++ curl \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && corepack enable \
