@@ -127,9 +127,12 @@ const list = (body: Record<string, unknown>, key: string): string[] => (Array.is
 
 type DialogState = { kind: CatalogKind; entity?: CatalogEntity } | null;
 
-export function OrgModelsPage() {
+/// `embeddedOrgId`: the page is a tab of the organization's own page, which supplies the breadcrumb, the header and the tab bar.
+export function OrgModelsPage({ embeddedOrgId }: { embeddedOrgId?: string } = {}) {
   const { t } = useTranslation();
-  const { orgId = "" } = useParams<{ orgId: string }>();
+  const routeParams = useParams<{ orgId: string }>();
+  const orgId = embeddedOrgId ?? routeParams.orgId ?? "";
+  const embedded = embeddedOrgId !== undefined;
   const [org, setOrg] = useState<OrgSummary | null>(null);
   const [entities, setEntities] = useState<CatalogEntity[] | null>(null);
   const [secrets, setSecrets] = useState<CatalogSecretRef[]>([]);
@@ -303,7 +306,8 @@ export function OrgModelsPage() {
   const lit = useMemo(() => (selected ? lineage(graph, selected) : new Set<string>()), [graph, selected]);
   const openView = (next: ModelsView, e?: CatalogEntity) => {
     if (e) setSelectedId(e.id);
-    setParams(next === "schema" ? {} : { view: next });
+    const base: Record<string, string> = embedded ? { tab: "models" } : {};
+    setParams(next === "schema" ? base : { ...base, view: next });
   };
   // Following a link to something this view does not list moves to the view that lists it.
   const select = (e: CatalogEntity) => {
@@ -352,7 +356,9 @@ export function OrgModelsPage() {
   const counts: Partial<Record<ModelsView, number>> = { models: graph.of("deployment").length, workers: graph.of("profile").length };
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-8">
+    <div className={embedded ? undefined : "mx-auto max-w-7xl px-4 py-8"}>
+      {!embedded && (
+      <>
       <Breadcrumb className="mb-4">
         <BreadcrumbList>
           <BreadcrumbItem>
@@ -382,6 +388,8 @@ export function OrgModelsPage() {
           <p className="text-xs text-muted-foreground">{t("org_models.subtitle")}</p>
         </div>
       </div>
+      </>
+      )}
 
       <nav className="mb-5 flex flex-wrap items-center gap-3" aria-label={t("org_models.graph.views")}>
         <div className="flex gap-0.5 rounded-lg border bg-card p-0.5">
@@ -400,6 +408,7 @@ export function OrgModelsPage() {
           ))}
           <Link to={`/orgs/${orgId}/mcp-connections`} className="rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground">{t("org_mcp.title")}</Link>
         </div>
+        {embedded && <p className="ml-auto text-xs text-muted-foreground">{t("org_models.subtitle")}</p>}
       </nav>
 
       {error && (

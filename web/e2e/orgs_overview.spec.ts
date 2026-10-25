@@ -96,3 +96,18 @@ test("sub-organizations: the search finds them at any depth, the page lists them
   await page.goto(`/orgs/${team.id}`);
   await expect(page.getByRole("navigation", { name: "breadcrumb" }).getByRole("link", { name: "Acme", exact: true })).toBeVisible();
 });
+
+test("the models are a tab of the organization page, and the old /models address leads there", async ({ page }) => {
+  await setup(page);
+  await page.goto(`/orgs/${acme.id}/models?view=access`);
+  await expect(page).toHaveURL(new RegExp(`/orgs/${acme.id}\\?.*tab=models`));
+  await expect(page).toHaveURL(/view=access/);
+  await expect(page.getByTestId("org-tab-models")).toHaveAttribute("aria-current", "page");
+  await expect(page.getByTestId("models-view-access")).toHaveAttribute("aria-current", "page");
+
+  await page.getByTestId("models-view-models").click();
+  await expect(page).toHaveURL(/tab=models/);
+  await expect(page).toHaveURL(/view=models/);
+  await page.getByTestId("org-tab-overview").click();
+  await expect(page).not.toHaveURL(/tab=/);
+});
