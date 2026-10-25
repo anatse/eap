@@ -37,3 +37,13 @@
 Для Propose позже состоялась вторая попытка: Run `c895e97c-25a7-4d95-92cc-edf39296b962`, как и первый Run `0e9c6d0f-4247-4b93-8764-3d7df58ade50`, завершился `worker_start_failed` до model request; receipts отсутствуют. Причина по имеющейся диагностике всё ещё не установлена.
 
 Эта актуализация устраняет только неопределённость dispatch для coding и фиксирует один не принятый probe. Полная 6.4 остаётся незавершённой: нет принятого coding результата, paired controls, advisor и held-out cohorts, длинных/неуспешных strata и проверок cache/masking/compaction на закреплённых вариантах. Числовую экономию по этим данным заявлять нельзя.
+
+## Дополнительная Explore-проба (2026-10-25)
+
+Task `0726ea9e-63a4-48ee-82d2-c28adbd882ee`, Run `84e18b1d-5b36-461b-8b6f-5829c75437c2`; исходный код закреплён на SHA `cafc4029d8e0e272cbb71e05f6c2067aa9da8841`. Запуск: `deepseek-v4-flash`, профиль `openai-compatible-explore-worker@59`, deployment version 8. Run завершился `explore_answered` за 48,6 с: 21 tool call, 79 источников.
+
+Это не принятый результат. Вопрос требовал проследить общий diagnostic projection через REST, MCP и UI. Финальный ответ Run сам оставил wiring REST/MCP и UI непроверенными. Последующая ручная сверка на том же SHA подтвердила общий `task_history::read_page` в REST (`apps/server/src/agent_tasks.rs:1079)) и MCP (`crates/agentgw/src/tools/agent_run.rs:526)); UI вызывает `getTaskHistory` в `web/src/components/TaskHistory.tsx:70` и показывает `next_action` в строке 53. Эта сверка проверяет код, но не исправляет неполноту ответа модели.
+
+В 12/12 model requests есть успешные usage receipts: 80 859 input, 4 678 output, 69 248 cache-read input, 11 611 uncached input, 0 cache-write. Сумма provider-reported cost — 1,20 `credit`; валюта, тариф и версия цены не сообщены. Run дал 0 принятых результатов, поэтому стоимость на один принятый результат не определена; этот расход нельзя исключать из когорты как цену только удачных ответов.
+
+Проба одиночная и не парная: она не измеряет влияние defaults, quality delta, advisor, длинные/неуспешные strata или варианты masking/compaction/cache. Она не даёт оценки production savings и не завершает task 6.4.
