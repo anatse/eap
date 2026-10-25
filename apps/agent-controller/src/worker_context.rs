@@ -57,6 +57,9 @@ fn clip(value: &str, max_chars: usize) -> String {
 }
 
 fn quote(text: &str) -> String {
+    if text.is_empty() {
+        return "> (empty)".to_string();
+    }
     text.lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n")
 }
 
@@ -365,6 +368,14 @@ mod tests {
                     { "title": "First step", "status": "done", "merge_request_status": "merged", "merge_commit": "deadbeef" } ] },
             ]}],
         }}})
+    }
+
+    /// REQ-ACI-009: a block whose body is empty still says something under its heading, so the model
+    /// learns the place is empty instead of seeing a heading with nothing after it.
+    #[test]
+    fn an_empty_text_is_quoted_as_a_marked_empty_line_and_a_filled_one_keeps_its_lines() {
+        assert_eq!(quote(""), "> (empty)");
+        assert_eq!(quote("a\nb"), "> a\n> b");
     }
 
     fn pack_after(previous: Value) -> Value {
