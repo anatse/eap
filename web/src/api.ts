@@ -1662,6 +1662,8 @@ export interface UserInfo {
   username: string;
   email?: string;
   display_name?: string;
+  /** Client-side only: Keycloak does not know this subject, its name is the one its access token was given. */
+  known_from_token?: boolean;
 }
 
 /// Backlog item 8: `GET /users` grew real server-side paging -- the

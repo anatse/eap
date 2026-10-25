@@ -45,6 +45,8 @@ export function OrgBranchProtectionDefaultsPanel({ orgId }: { orgId: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [orgId]);
 
+  const [adding, setAdding] = useState(false);
+
   async function submit() {
     setSubmitting(true);
     setError(null);
@@ -63,6 +65,7 @@ export function OrgBranchProtectionDefaultsPanel({ orgId }: { orgId: string }) {
       });
       setPattern("");
       setRequiredCheckContexts("");
+      setAdding(false);
       await load();
     } catch (e) {
       setError(String(e));
@@ -128,6 +131,13 @@ export function OrgBranchProtectionDefaultsPanel({ orgId }: { orgId: string }) {
         </ul>
       )}
 
+      {/* The form opens on request, as on the task-link patterns. */}
+      {!adding ? (
+        <Button size="sm" variant="outline" onClick={() => setAdding(true)}>
+          <ShieldPlus className="size-3.5" />
+          {t("org_branch_protection_defaults_panel.new_default")}
+        </Button>
+      ) : (
       <div className="flex flex-wrap items-center gap-2">
         <Input placeholder={t("org_branch_protection_defaults_panel.pattern_placeholder")} value={pattern} onChange={(e) => setPattern(e.target.value)} className="w-48" />
         <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -168,7 +178,9 @@ export function OrgBranchProtectionDefaultsPanel({ orgId }: { orgId: string }) {
           <ShieldPlus className="size-3.5" />
           {t("org_branch_protection_defaults_panel.add_default")}
         </Button>
+        <Button size="sm" variant="ghost" onClick={() => setAdding(false)}>{t("common.cancel")}</Button>
       </div>
+      )}
     </div>
   );
 }

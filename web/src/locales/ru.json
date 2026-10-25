@@ -75,7 +75,8 @@
     "repositories": "Репозитории",
     "something_went_wrong": "Что-то пошло не так",
     "not_found": "Не найдено",
-    "loading": "Загрузка…"
+    "loading": "Загрузка…",
+    "cancel": "Отмена"
   },
   "markdown": {
     "copy_code": "Скопировать код",
@@ -569,7 +570,37 @@
       "slug_placeholder": "Код",
       "creating": "Создание…",
       "create": "Создать"
-    }
+    },
+    "summary_one": "{{count}} рабочая",
+    "summary_few": "{{count}} рабочих",
+    "summary_many": "{{count}} рабочих",
+    "summary_other": "{{count}} рабочих",
+    "tests_hidden_one": "ещё {{count}} создана автотестами и скрыта",
+    "tests_hidden_few": "ещё {{count}} созданы автотестами и скрыты",
+    "tests_hidden_many": "ещё {{count}} создано автотестами и скрыто",
+    "tests_hidden_other": "ещё {{count}} создано автотестами и скрыто",
+    "tests_shown_one": "{{count}} создана автотестами",
+    "tests_shown_few": "{{count}} созданы автотестами",
+    "tests_shown_many": "{{count}} создано автотестами",
+    "tests_shown_other": "{{count}} создано автотестами",
+    "search_placeholder": "Найти по имени или слагу",
+    "kind_all": "Все",
+    "kind_SYSTEM": "Системы",
+    "kind_ORGANIZATION": "Организации",
+    "show_tests": "Показать созданные автотестами · {{count}}",
+    "tests_rule": "Созданными автотестами считаются организации, имя которых оканчивается меткой времени, например «Acme 1792834772784».",
+    "col_name": "Название",
+    "col_kind": "Тип",
+    "col_repos": "Репозитории",
+    "col_agents": "Агенты",
+    "no_sub_orgs": "Нет вложенных организаций.",
+    "found_in": "в {{path}}",
+    "nothing_found": "Ничего не найдено.",
+    "agents_not_set_up": "не настроены",
+    "hidden_summary": "Скрыто созданных автотестами: {{count}} — {{families}}{{more}}",
+    "more_families": " и ещё {{count}} семейств",
+    "repos_in_tests": "в них репозиториев: {{count}}",
+    "show": "Показать"
   },
   "org_actions": {
     "add_sub_org": "Добавить подорганизацию",
@@ -601,7 +632,8 @@
       "confirm_label": "Введите {{slug}}, чтобы подтвердить.",
       "deleting": "Удаление…",
       "delete": "Удалить"
-    }
+    },
+    "menu": "Действия с {{name}}"
   },
   "mr_detail_page": {
     "load_more_replies": "Показать ещё ответы",
@@ -1445,7 +1477,15 @@
     "use_as_raw_subject_prefix": "Использовать",
     "use_as_raw_subject_suffix": "как есть",
     "role_maintainer": "мейнтейнер",
-    "add": "Добавить"
+    "add": "Добавить",
+    "people_one": "Люди · {{count}}",
+    "people_few": "Люди · {{count}}",
+    "people_many": "Люди · {{count}}",
+    "people_other": "Люди · {{count}}",
+    "token_accounts_one": "Известны только по токену доступа (агенты, автоматизация) · {{count}}",
+    "token_accounts_few": "Известны только по токену доступа (агенты, автоматизация) · {{count}}",
+    "token_accounts_many": "Известны только по токену доступа (агенты, автоматизация) · {{count}}",
+    "token_accounts_other": "Известны только по токену доступа (агенты, автоматизация) · {{count}}"
   },
   "mr_reviewers_panel": {
     "title": "Ревьюверы",
@@ -1487,7 +1527,8 @@
     "block_direct_push": "Блокировать прямой пуш",
     "block_force_push": "Блокировать force push",
     "approvals_required": "Требуется подтверждений",
-    "add_default": "Добавить правило"
+    "add_default": "Добавить правило",
+    "new_default": "Новое правило"
   },
   "task_reference_patterns_panel": {
     "title": "Шаблоны ссылок на задачи",
@@ -1498,7 +1539,8 @@
     "tracker_name_placeholder": "Название трекера (например, jira)",
     "pattern_placeholder": "Шаблон (regex, например [A-Z]+-[0-9]+)",
     "url_template_placeholder": "Шаблон URL, необязательно (https://.../browse/{ref})",
-    "add_pattern": "Добавить шаблон"
+    "add_pattern": "Добавить шаблон",
+    "new_pattern": "Новый шаблон"
   },
   "branch_protection_panel": {
     "restricted_to_pushers_one": "ограничено {{count}} отправителем",
@@ -2236,5 +2278,62 @@
     "no_code": "В коде совпадений нет.",
     "all_code": "Все результаты по коду: «{{q}}»",
     "all_commits": "Искать «{{q}}» в коммитах"
+  },
+  "org_detail": {
+    "sections": "Разделы организации",
+    "tab_overview": "Обзор",
+    "tab_members": "Участники",
+    "tab_rules": "Правила",
+    "tab_journal": "Журнал агентов",
+    "tab_models": "Модели и агенты",
+    "repos_count_one": "{{count}} репозиторий",
+    "repos_count_few": "{{count}} репозитория",
+    "repos_count_many": "{{count}} репозиториев",
+    "repos_count_other": "{{count}} репозитория",
+    "members_count_one": "{{count}} участник",
+    "members_count_few": "{{count}} участника",
+    "members_count_many": "{{count}} участников",
+    "members_count_other": "{{count}} участника",
+    "sub_orgs": "Подорганизации",
+    "sub_orgs_count_one": "{{count}} подорганизация",
+    "sub_orgs_count_few": "{{count}} подорганизации",
+    "sub_orgs_count_many": "{{count}} подорганизаций",
+    "sub_orgs_count_other": "{{count}} подорганизации",
+    "sub_orgs_deeper_one": "ещё {{count}} ниже",
+    "sub_orgs_deeper_few": "ещё {{count}} ниже",
+    "sub_orgs_deeper_many": "ещё {{count}} ниже",
+    "sub_orgs_deeper_other": "ещё {{count}} ниже",
+    "about": "О проекте",
+    "edit": "Изменить",
+    "no_description": "Описания пока нет. Расскажите, как связаны репозитории и сервисы: его читают и люди, и ИИ-агенты перед работой.",
+    "write_description": "Написать описание",
+    "agents": "Агенты",
+    "to_models": "Модели и агенты",
+    "agents_unavailable": "Не удалось прочитать модели организации.",
+    "agents_not_set_up": "Модели и runtime'ы не настроены.",
+    "members": "Участники",
+    "manage": "Управлять",
+    "members_unavailable": "Список участников видят администраторы организации.",
+    "more_members_one": "и ещё {{count}}",
+    "more_members_few": "и ещё {{count}}",
+    "more_members_many": "и ещё {{count}}",
+    "more_members_other": "и ещё {{count}}",
+    "repeated_bindings": "У {{name}} записей прав: {{count}} — они показаны одной строкой во вкладке «Участники».",
+    "rules": "Правила",
+    "configure": "Настроить",
+    "branch_protection": "Защита веток по умолчанию",
+    "task_links": "Ссылки на задачи",
+    "journal": "Детальный журнал агентов",
+    "not_set": "не настроены",
+    "rules_count_one": "{{count}} правило",
+    "rules_count_few": "{{count}} правила",
+    "rules_count_many": "{{count}} правил",
+    "rules_count_other": "{{count}} правила",
+    "patterns_count_one": "{{count}} шаблон",
+    "patterns_count_few": "{{count}} шаблона",
+    "patterns_count_many": "{{count}} шаблонов",
+    "patterns_count_other": "{{count}} шаблона",
+    "journal_on": "пишется, {{days}} дн.",
+    "journal_off": "выключен"
   }
 }

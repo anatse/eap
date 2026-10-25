@@ -75,7 +75,8 @@
     "repositories": "Repositories",
     "something_went_wrong": "Something went wrong",
     "not_found": "Not found",
-    "loading": "Loading…"
+    "loading": "Loading…",
+    "cancel": "Cancel"
   },
   "markdown": {
     "copy_code": "Copy code",
@@ -569,7 +570,31 @@
       "slug_placeholder": "Slug",
       "creating": "Creating…",
       "create": "Create"
-    }
+    },
+    "summary_one": "{{count}} in use",
+    "summary_other": "{{count}} in use",
+    "tests_hidden_one": "{{count}} more created by automated tests, hidden",
+    "tests_hidden_other": "{{count}} more created by automated tests, hidden",
+    "tests_shown_one": "{{count}} created by automated tests",
+    "tests_shown_other": "{{count}} created by automated tests",
+    "search_placeholder": "Find by name or slug",
+    "kind_all": "All",
+    "kind_SYSTEM": "Systems",
+    "kind_ORGANIZATION": "Organizations",
+    "show_tests": "Show those created by tests · {{count}}",
+    "tests_rule": "An organization counts as created by automated tests when its name ends in a timestamp, such as “Acme 1792834772784”.",
+    "col_name": "Name",
+    "col_kind": "Kind",
+    "col_repos": "Repositories",
+    "col_agents": "Agents",
+    "no_sub_orgs": "No sub-organizations.",
+    "found_in": "in {{path}}",
+    "nothing_found": "Nothing found.",
+    "agents_not_set_up": "not set up",
+    "hidden_summary": "Hidden, created by automated tests: {{count}} — {{families}}{{more}}",
+    "more_families": " and {{count}} more families",
+    "repos_in_tests": "{{count}} repositories in them",
+    "show": "Show"
   },
   "org_actions": {
     "add_sub_org": "Add sub-organization",
@@ -601,7 +626,8 @@
       "confirm_label": "Type {{slug}} to confirm.",
       "deleting": "Deleting…",
       "delete": "Delete"
-    }
+    },
+    "menu": "Actions on {{name}}"
   },
   "mr_detail_page": {
     "load_more_replies": "Load more replies",
@@ -1431,7 +1457,11 @@
     "use_as_raw_subject_prefix": "Use",
     "use_as_raw_subject_suffix": "as a raw subject",
     "role_maintainer": "maintainer",
-    "add": "Add"
+    "add": "Add",
+    "people_one": "People · {{count}}",
+    "people_other": "People · {{count}}",
+    "token_accounts_one": "Known only by an access token (agents, automation) · {{count}}",
+    "token_accounts_other": "Known only by an access token (agents, automation) · {{count}}"
   },
   "mr_reviewers_panel": {
     "title": "Reviewers",
@@ -1471,7 +1501,8 @@
     "block_direct_push": "Block direct push",
     "block_force_push": "Block force push",
     "approvals_required": "Approvals required",
-    "add_default": "Add default"
+    "add_default": "Add default",
+    "new_default": "New rule"
   },
   "task_reference_patterns_panel": {
     "title": "Task reference patterns",
@@ -1482,7 +1513,8 @@
     "tracker_name_placeholder": "Tracker name (e.g. jira)",
     "pattern_placeholder": "Pattern (regex, e.g. [A-Z]+-[0-9]+)",
     "url_template_placeholder": "URL template, optional (https://.../browse/{ref})",
-    "add_pattern": "Add pattern"
+    "add_pattern": "Add pattern",
+    "new_pattern": "New pattern"
   },
   "branch_protection_panel": {
     "restricted_to_pushers_one": "restricted to {{count}} pusher",
@@ -2192,5 +2224,48 @@
     "no_code": "No matches in code.",
     "all_code": "All code results for “{{q}}”",
     "all_commits": "Search commits for “{{q}}”"
+  },
+  "org_detail": {
+    "sections": "Organization sections",
+    "tab_overview": "Overview",
+    "tab_members": "Members",
+    "tab_rules": "Rules",
+    "tab_journal": "Agent journal",
+    "tab_models": "Models and agents",
+    "repos_count_one": "{{count}} repository",
+    "repos_count_other": "{{count}} repositories",
+    "members_count_one": "{{count}} member",
+    "members_count_other": "{{count}} members",
+    "sub_orgs": "Sub-organizations",
+    "sub_orgs_count_one": "{{count}} sub-organization",
+    "sub_orgs_count_other": "{{count}} sub-organizations",
+    "sub_orgs_deeper_one": "{{count}} more below",
+    "sub_orgs_deeper_other": "{{count}} more below",
+    "about": "About",
+    "edit": "Edit",
+    "no_description": "No description yet. Say how the repositories and services fit together: people and AI agents both read it before they work.",
+    "write_description": "Write a description",
+    "agents": "Agents",
+    "to_models": "Models and agents",
+    "agents_unavailable": "The organization's models could not be read.",
+    "agents_not_set_up": "No models or runtimes set up.",
+    "members": "Members",
+    "manage": "Manage",
+    "members_unavailable": "The member list is visible to the organization's administrators.",
+    "more_members_one": "and {{count}} more",
+    "more_members_other": "and {{count}} more",
+    "repeated_bindings": "{{name}} has {{count}} role bindings — the Members tab shows them as one row.",
+    "rules": "Rules",
+    "configure": "Configure",
+    "branch_protection": "Default branch protection",
+    "task_links": "Task links",
+    "journal": "Detailed agent journal",
+    "not_set": "not set",
+    "rules_count_one": "{{count}} rule",
+    "rules_count_other": "{{count}} rules",
+    "patterns_count_one": "{{count}} pattern",
+    "patterns_count_other": "{{count}} patterns",
+    "journal_on": "on, {{days}} days",
+    "journal_off": "off"
   }
 }

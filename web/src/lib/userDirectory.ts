@@ -35,3 +35,9 @@ export function resolveDisplayName(usersBySub: Map<string, UserInfo>, subject: s
   const user = usersBySub.get(subject);
   return user?.display_name ?? user?.username ?? subject;
 }
+
+/// A subject Keycloak does not know, named only by the access token it minted: an agent, an automation or a removed account --
+/// in any case not a person who can sign in, so member lists show it apart from the people.
+export function isKnownOnlyByToken(usersBySub: Map<string, UserInfo>, subject: string): boolean {
+  return usersBySub.get(subject)?.known_from_token === true;
+}
