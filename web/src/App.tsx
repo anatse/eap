@@ -9,7 +9,7 @@ import { RepoBrowsePage } from "@/pages/RepoBrowsePage";
 import { CommitDiffPage } from "@/pages/CommitDiffPage";
 import { CommitHistoryPage } from "@/pages/CommitHistoryPage";
 import { OrgsPage } from "@/pages/OrgsPage";
-import { OrgModelsPage } from "@/pages/OrgModelsPage";
+import { OrgModelsRedirect } from "@/pages/OrgModelsRedirect";
 import { OrgMcpConnectionsPage } from "@/pages/OrgMcpConnectionsPage";
 import { OrgDetailPage } from "@/pages/OrgDetailPage";
 import { MergeRequestListPage } from "@/pages/MergeRequestListPage";
@@ -148,7 +148,7 @@ function App() {
           <Route path="/repos/:repoId/approvals" element={<RepoApprovalsPage />} />
           <Route path="/orgs" element={<OrgsPage />} />
           <Route path="/orgs/:orgId" element={<OrgDetailPage />} />
-          <Route path="/orgs/:orgId/models" element={<OrgModelsPage />} />
+          <Route path="/orgs/:orgId/models" element={<OrgModelsRedirect />} />
           <Route path="/orgs/:orgId/mcp-connections" element={<OrgMcpConnectionsPage />} />
           <Route path="/search" element={<SearchPage />} />
           <Route path="/cluster" element={<ClusterPage />} />

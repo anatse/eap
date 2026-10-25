@@ -19,6 +19,7 @@ import { useRoleStatuses } from "@/components/models/useRoleStatuses";
 import { OrgBranchProtectionDefaultsPanel } from "@/components/OrgBranchProtectionDefaultsPanel";
 import { OrgReposPanel } from "@/components/OrgReposPanel";
 import { OrgRunJournalPanel } from "@/components/OrgRunJournalPanel";
+import { OrgModelsPage } from "@/pages/OrgModelsPage";
 import { ProjectPanel } from "@/components/ProjectPanel";
 import { RoleBindingsPanel } from "@/components/RoleBindingsPanel";
 import { SystemRepositoriesPanel } from "@/components/SystemRepositoriesPanel";
@@ -35,7 +36,7 @@ import { CreateRepoDialog } from "@/pages/RepoListPage";
 /// The organization's page in tabs. User report: it used to be one long card -- the node type and an empty monospace description
 /// first, then three rows for one person, two rule forms open with no rules in them, and the repositories last. The overview now
 /// answers "what is this, what is in it, who is in it, do its agents work"; the settings moved to their own tabs.
-const TABS = ["overview", "members", "rules", "journal"] as const;
+const TABS = ["overview", "members", "models", "rules", "journal"] as const;
 type Tab = (typeof TABS)[number];
 
 export function OrgDetailPage() {
@@ -63,13 +64,13 @@ export function OrgDetailPage() {
       .catch((e: unknown) => setError(String(e)));
     listRepos(orgId).then((r) => setRepoCount(r.length)).catch(() => setRepoCount(null));
     // Listing bindings needs `admin`; without it the counts are simply not shown.
-    listRoleBindings(orgId).then(setBindings).catch(() => setBindings(null));
+    listRoleBindings(orgId).then((b) => setBindings(Array.isArray(b) ? b : null)).catch(() => setBindings(null));
   }, [orgId, tab]);
 
   useEffect(() => {
     setSubs(null);
     setAncestors([]);
-    getOrgDescendants(orgId).then(setSubs).catch(() => setSubs(null));
+    getOrgDescendants(orgId).then((d) => setSubs(Array.isArray(d) ? d : null)).catch(() => setSubs(null));
     // The chain above is read from the flat list; an organization the caller cannot see ends it.
     Promise.all([getOrg(orgId), listOrgs({ flat: true })])
       .then(([self, all]) => {
@@ -85,7 +86,7 @@ export function OrgDetailPage() {
   const KindIcon = org?.kind === "SYSTEM" ? FolderKanban : Building2;
 
   return (
-    <div className="mx-auto max-w-6xl px-4 py-8">
+    <div className={cn("mx-auto px-4 py-8", tab === "models" ? "max-w-7xl" : "max-w-6xl")}>
       <Breadcrumb className="mb-4">
         <BreadcrumbList>
           <BreadcrumbItem>
@@ -159,9 +160,6 @@ export function OrgDetailPage() {
               {x === "members" && members !== null && <span className="rounded-md bg-muted px-1.5 text-[11px] text-muted-foreground">{members}</span>}
             </button>
           ))}
-          <Link to={`/orgs/${org.id}/models`} className="-mb-px flex items-center gap-1.5 border-b-2 border-transparent pb-2.5 text-sm text-muted-foreground hover:text-foreground">
-            {t("org_detail.tab_models")}
-          </Link>
         </nav>
       )}
 
@@ -201,6 +199,8 @@ export function OrgDetailPage() {
           <RoleBindingsPanel orgId={org.id} />
         </Card>
       )}
+
+      {org && tab === "models" && <OrgModelsPage embeddedOrgId={org.id} />}
 
       {org && tab === "rules" && (
         <div className="flex max-w-3xl flex-col gap-4">
@@ -306,7 +306,7 @@ function AgentsCard({ orgId }: { orgId: string }) {
   const { t } = useTranslation();
   const { roles, empty, error } = useRoleStatuses(orgId);
   return (
-    <SideCard icon={Bot} title={t("org_detail.agents")} link={t("org_detail.to_models")} to={`/orgs/${orgId}/models`} testid="org-agents">
+    <SideCard icon={Bot} title={t("org_detail.agents")} link={t("org_detail.to_models")} to={`/orgs/${orgId}?tab=models`} testid="org-agents">
       {error && <p className="text-xs text-muted-foreground">{t("org_detail.agents_unavailable")}</p>}
       {!error && !roles && <Skeleton className="h-16 w-full" />}
       {roles && empty && <p className="text-xs text-muted-foreground">{t("org_detail.agents_not_set_up")}</p>}
