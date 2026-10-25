@@ -35,6 +35,8 @@ export function TaskReferencePatternsPanel({ orgId }: { orgId: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [orgId]);
 
+  const [adding, setAdding] = useState(false);
+
   async function submit() {
     setSubmitting(true);
     setError(null);
@@ -43,6 +45,7 @@ export function TaskReferencePatternsPanel({ orgId }: { orgId: string }) {
       setTrackerName("");
       setPattern("");
       setUrlTemplate("");
+      setAdding(false);
       await load();
     } catch (e) {
       setError(String(e));
@@ -103,6 +106,13 @@ export function TaskReferencePatternsPanel({ orgId }: { orgId: string }) {
         </ul>
       )}
 
+      {/* The form opens on request: an open form on a page with no patterns read as if something had to be filled in. */}
+      {!adding ? (
+        <Button size="sm" variant="outline" onClick={() => setAdding(true)}>
+          <Plus className="size-3.5" />
+          {t("task_reference_patterns_panel.new_pattern")}
+        </Button>
+      ) : (
       <div className="flex flex-wrap items-center gap-2">
         <Input placeholder={t("task_reference_patterns_panel.tracker_name_placeholder")} value={trackerName} onChange={(e) => setTrackerName(e.target.value)} className="w-40" />
         <Input placeholder={t("task_reference_patterns_panel.pattern_placeholder")} value={pattern} onChange={(e) => setPattern(e.target.value)} className="flex-1 font-mono text-xs" />
@@ -116,7 +126,9 @@ export function TaskReferencePatternsPanel({ orgId }: { orgId: string }) {
           <Plus className="size-3.5" />
           {t("task_reference_patterns_panel.add_pattern")}
         </Button>
+        <Button size="sm" variant="ghost" onClick={() => setAdding(false)}>{t("common.cancel")}</Button>
       </div>
+      )}
     </div>
   );
 }
