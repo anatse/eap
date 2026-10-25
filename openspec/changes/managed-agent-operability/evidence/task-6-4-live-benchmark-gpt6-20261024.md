@@ -47,3 +47,13 @@ Task `0726ea9e-63a4-48ee-82d2-c28adbd882ee`, Run `84e18b1d-5b36-461b-8b6f-5829c7
 В 12/12 model requests есть успешные usage receipts: 80 859 input, 4 678 output, 69 248 cache-read input, 11 611 uncached input, 0 cache-write. Сумма provider-reported cost — 1,20 `credit`; валюта, тариф и версия цены не сообщены. Run дал 0 принятых результатов, поэтому стоимость на один принятый результат не определена; этот расход нельзя исключать из когорты как цену только удачных ответов.
 
 Проба одиночная и не парная: она не измеряет влияние defaults, quality delta, advisor, длинные/неуспешные strata или варианты masking/compaction/cache. Она не даёт оценки production savings и не завершает task 6.4.
+
+## Held-out Explore probe: длинный trace запроса (2026-10-25)
+
+Task `9d81c2c6-4e65-4ee4-a57b-5e70652677cf`, Run `78f43dba-f694-44f7-9d06-1594646d783c`; закреплённый исходник `0ec983e6924970552a904775c0bca7c311f427a1`, профиль `openai-compatible-explore-worker@59`, модель `deepseek-v4-flash`, deployment version 8. Run завершился `explore_no_answer` после 12 раундов и 24 tool calls за 45,2 с; task history не содержит опубликованного ответа.
+
+Сохранённый журнал включает неполный текст модели: общий projection и UI описаны, но автор ответа прямо оставил REST handler body и прямую MCP history tool call не подтверждёнными. Поэтому результат не принят по критерию задачи, несмотря на то что часть источников была прочитана.
+
+12/12 запросов имеют receipts: 100 938 input, 3 834 output, 88 192 cache-read input, 12 746 uncached input, 0 cache-write. Provider сообщил 1,19 `credit`; валюта/тариф/версия цены неизвестны. Принятых результатов — 0, стоимость на принятый результат не определена. Этот расход остаётся в failed cohort.
+
+Это одиночный held-out probe без парного baseline; он не измеряет причинный эффект defaults, quality delta или production savings и не закрывает обязательные роли и strata task 6.4.
