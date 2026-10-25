@@ -1,0 +1,116 @@
+error: failed to run custom build command for `rdkafka-sys v4.10.0+2.12.1`
+
+Caused by:
+  process didn't exit successfully: `/workspace/target/debug/build/rdkafka-sys-99ad7ab773f8016a/build-script-build` (exit status: 101)
+  --- stdout
+  Cloning librdkafka
+  Configuring librdkafka
+  checking for OS or distribution... ok (debian)
+  checking for C compiler from CC env... failed
+  checking for gcc (by command)... ok
+  checking for C++ compiler from CXX env... failed
+  checking for C++ compiler (g++)... ok
+  checking executable ld... ok
+  checking executable nm... ok
+  checking executable objdump... ok
+  checking executable strip... ok
+  checking executable libtool... failed (disable)
+  checking executable ranlib... ok
+  checking for pkgconfig (by command)... ok
+  checking for install (by command)... ok
+  checking for GNU ar... ok
+  checking for PIC (by compile)... ok
+  checking for GNU-compatible linker options... ok
+  checking for GNU linker-script ld flag... ok
+  checking for __atomic_32 (by compile)... ok
+  checking for __atomic_64 (by compile)... ok
+  checking for socket (by compile)... ok
+  parsing version '0x020c01ff'... ok (2.12.1)
+  checking for librt (by pkg-config)... failed
+  checking for librt (by compile)... ok
+  checking for libpthread (by pkg-config)... failed
+  checking for libpthread (by compile)... ok
+  checking for c11threads (by pkg-config)... failed
+  checking for c11threads (by compile)... ok
+  checking for libdl (by pkg-config)... failed
+  checking for libdl (by compile)... ok
+  checking for zlib (by pkg-config)... failed
+  checking for zlib (by compile)... ok
+  checking for libm (by pkg-config)... failed
+  checking for libm (by compile)... ok
+  checking for syslog (by compile)... ok
+  checking for rapidjson (by compile)... failed (disable)
+  checking for crc32chw (by compile)... ok
+  checking for regex (by compile)... ok
+  checking for rand_r (by compile)... ok
+  checking for strndup (by compile)... ok
+  checking for strlcpy (by compile)... ok
+  checking for strerror_r (by compile)... ok
+  checking for strcasestr (by compile)... ok
+  checking for pthread_setname_gnu (by compile)... ok
+  checking for nm (by env NM)... ok (cached)
+  checking for python3 (by command)... ok
+  checking for getrusage (by compile)... ok
+  Generated Makefile.config
+  Generated config.h
+
+  Configuration summary:
+    prefix                   /usr/local
+    MKL_DISTRO               debian
+    SOLIB_EXT                .so
+    ARCH                     x86_64
+    CPU                      generic
+    GEN_PKG_CONFIG           y
+    MKL_APP_NAME             librdkafka
+    MKL_APP_DESC_ONELINE     The Apache Kafka C/C++ library
+    CC                       gcc
+    CXX                      g++
+    LD                       ld
+    NM                       nm
+    OBJDUMP                  objdump
+    STRIP                    strip
+    RANLIB                   ranlib
+    CFLAGS                   -I/workspace/target/debug/build/libz-sys-9503515353f8f03d/out/include
+    LDFLAGS                  -L/workspace/target/debug/build/libz-sys-9503515353f8f03d/out/lib
+    CPPFLAGS                 -g -O2 -fPIC -Wall -Wsign-compare -Wfloat-equal -Wpointer-arith -Wcast-align
+    PKG_CONFIG               pkg-config
+    INSTALL                  /usr/bin/install
+    HAS_GNU_AR               y
+    LIB_LDFLAGS              -shared -Wl,-soname,$(LIBFILENAME)
+    LDFLAG_LINKERSCRIPT      -Wl,--version-script=
+    RDKAFKA_VERSION_STR      2.12.1
+    MKL_APP_VERSION          2.12.1
+    LIBS                     -lm -lz -ldl -lpthread -lrt -lpthread -lrt
+    MKL_PKGCONFIG_LIBS_PRIVATE -lm -lz -ldl -lpthread -lrt -lpthread -lrt
+    CXXFLAGS                 -Wno-non-virtual-dtor
+    SYMDUMPER                $(NM) -D
+    MKL_DYNAMIC_LIBS         -lm -lz -ldl -lpthread -lrt -lpthread -lrt
+    exec_prefix              /usr/local
+    bindir                   /usr/local/bin
+    sbindir                  /usr/local/sbin
+    libexecdir               /usr/local/libexec
+    datadir                  /usr/local/share
+    sysconfdir               /usr/local/etc
+    sharedstatedir           /usr/local/com
+    localstatedir            /usr/local/var
+    runstatedir              /usr/local/var/run
+    libdir                   /usr/local/lib
+    includedir               /usr/local/include
+    infodir                  /usr/local/info
+    mandir                   /usr/local/man
+    BUILT_WITH               GCC GXX PKGCONFIG INSTALL GNULD LDS C11THREADS LIBDL PLUGINS ZLIB HDRHISTOGRAM SYSLOG SNAPPY SOCKEM CRC32C_HW
+  Generated config.cache
+
+  Now type 'make' to build
+  Compiling librdkafka
+
+  --- stderr
+  Building and linking librdkafka statically
+  Running command: "cp -a librdkafka/. /workspace/target/debug/build/rdkafka-sys-115a26a8cdaf026d/out" in dir: .
+  Running command: "/workspace/target/debug/build/rdkafka-sys-115a26a8cdaf026d/out/configure --disable-ssl --disable-gssapi --disable-curl --disable-zstd --disable-lz4-ext" in dir: /workspace/target/debug/build/rdkafka-sys-115a26a8cdaf026d/out
+  Running command: "make libs" in dir: /workspace/target/debug/build/rdkafka-sys-115a26a8cdaf026d/out
+
+  thread 'main' (5537) panicked at /workspace/vendor/rdkafka-sys/build.rs:38:19:
+  Command failed with error: No such file or directory (os error 2)
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
