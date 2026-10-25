@@ -458,6 +458,53 @@ use sha2::{Digest as _, Sha256};
         assert!(manifest["unavailable"].as_array().unwrap().iter().any(|gone| gone["reason"] == "path_scope" && gone["key"].as_str().is_some_and(|key| key.starts_with("scope_file:"))), "the hidden file leaves no trace at all: {manifest}");
     }
 
+    /// context-fabric 4.6 (REQ-CFB-003): a path the text of a task without a change names in backticks leads to that file, as
+    /// the cited requirement of an adopted task does. The text names no identifier, so before this the pack held no file of
+    /// the scope at all (`scope_files: 0` in the live run of 2026-10-25). A named path that is not in the commit is said, with
+    /// its path, and is not dropped.
+    ///
+    /// It was red on a master that took files from the identifiers of the text only.
+    #[tokio::test]
+    async fn a_path_named_in_backticks_by_a_task_without_a_change_is_in_the_scope_of_its_pack() {
+        let fixture = adopted().await;
+        let Adopted { app, repo_id, agent, .. } = &fixture;
+        let repo_id = *repo_id;
+        let text = "pub fn tidy() {} // NAMED-PATH-FILE\n";
+        let tip = commit_files(&fixture, &[("crates/adhoc/src/named.rs", text)]).await;
+        let task_id = ad_hoc_task(&fixture, "Tidy the helper", "The helper in `crates/adhoc/src/named.rs` is wrong; `crates/adhoc/src/missing.rs` was meant to hold the test.").await;
+        let answer = mcp_as(app, agent, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000, "hits_per_kind": 0})).await["result"]["structuredContent"].clone();
+        let manifest = &answer["manifest"];
+        let item = manifest["items"].as_array().unwrap_or_else(|| panic!("no manifest: {answer}")).iter().find(|item| item["key"] == "scope_file:crates/adhoc/src/named.rs").unwrap_or_else(|| panic!("the file the text names by its path is not in the pack: {manifest}"));
+        assert_eq!(item["source"]["version"], tip, "{item}");
+        assert!(item["reason"].as_str().is_some_and(|reason| reason.contains("named_path")), "{item}");
+        assert_eq!(answer["contents"]["scope_file:crates/adhoc/src/named.rs"], text);
+        let gone = manifest["unavailable"].as_array().unwrap().iter().find(|gone| gone["key"] == "scope_file:crates/adhoc/src/missing.rs").unwrap_or_else(|| panic!("the named file that is not there is not said: {manifest}"));
+        assert_eq!(gone["reason"], "not_found", "{gone}");
+    }
+
+    /// context-fabric 4.6 (REQ-CFB-004): a path the text names that the token may not see is not read and not named: the
+    /// entry that says something is hidden carries no path, and the file inside the scope stays, so the test is not vacuous.
+    #[tokio::test]
+    async fn a_path_named_in_backticks_outside_the_token_scope_is_hidden_and_not_read() {
+        let fixture = adopted().await;
+        let Adopted { state, app, repo_id, subject, .. } = &fixture;
+        let repo_id = *repo_id;
+        commit_files(&fixture, &[
+            ("docs/named_inside.md", "NAMED-INSIDE-TEXT\n"),
+            ("crates/adhoc/src/named_hidden.rs", "pub fn hidden() {} // NAMED-HIDDEN-TEXT\n"),
+        ]).await;
+        let task_id = ad_hoc_task(&fixture, "Probe the named scope", "Edit `docs/named_inside.md` and `crates/adhoc/src/named_hidden.rs`.").await;
+        let scope = auth::pat::AgentScope { repo_ids: None, path_globs: Some(vec!["docs/**".to_owned()]), tool_allowlist: None, agent_run_id: None };
+        let scoped = format!("Bearer {}", auth::pat::create_agent_scoped(&state.db_pool, subject, "scoped named-path agent", None, scope).await.unwrap().token);
+        let answer = mcp_as(app, &scoped, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000, "hits_per_kind": 0})).await["result"]["structuredContent"].clone();
+        let manifest = &answer["manifest"];
+        assert!(manifest["items"].as_array().unwrap_or_else(|| panic!("no manifest: {answer}")).iter().any(|item| item["key"] == "scope_file:docs/named_inside.md"), "the file inside the scope is the one that stays: {manifest}");
+        assert!(!answer["contents"].to_string().contains("NAMED-HIDDEN-TEXT"), "text of a path outside the token's scope was read: {}", answer["contents"]);
+        let unavailable = manifest["unavailable"].as_array().unwrap();
+        assert!(unavailable.iter().any(|gone| gone["reason"] == "path_scope" && gone["key"].as_str().is_some_and(|key| key.starts_with("scope_file:"))), "the hidden file leaves no trace at all: {unavailable:?}");
+        assert!(!serde_json::Value::Array(unavailable.clone()).to_string().contains("named_hidden"), "the path of a file outside the token's scope is in `unavailable`: {unavailable:?}");
+    }
+
     /// context-fabric 3.9: a task of an adopted change is compiled as before. A newer commit on the default branch does not
     /// move its files off the approved commit, and the change text is still in the pack.
     #[tokio::test]

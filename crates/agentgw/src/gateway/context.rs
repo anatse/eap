@@ -313,12 +313,18 @@ impl AgentGateway {
             .filter(|file| file.get("path").and_then(serde_json::Value::as_str).is_some_and(|path| path.contains("/specs/")))
             .filter_map(|file| file.get("content").and_then(serde_json::Value::as_str)).collect();
         let Ok(commit) = common::Oid::new(source_sha.to_owned()) else { return Ok(Vec::new()) };
-        // Where each path came from: the requirements' own `Источник:` first, then the files
+        // Where each path came from: the requirements' own `Источник:` first, then the paths the text names, then the files
         // that define the symbols the task names (exact name only -- the index matches by
         // substring, and a neighbour of the name is not the thing the task means).
         let visible = |path: &str| claims.agent_scope.path_globs.as_ref().is_none_or(|globs| globs.iter().any(|glob| path_glob_matches(path, glob)));
         let mut crowded: Vec<String> = Vec::new();
         let mut wanted: Vec<(String, String, Vec<usize>)> = edit_scope::source_file_paths(task_text, &spec_texts).into_iter().map(|path| (path, "source".to_owned(), Vec::new())).collect();
+        // A path the text names in backticks is a file the task is about, as much as the one a requirement cites (context-fabric 4.6).
+        for path in edit_scope::named_file_paths(task_text) {
+            if !wanted.iter().any(|(known, _, _)| *known == path) {
+                wanted.push((path, "named_path".to_owned(), Vec::new()));
+            }
+        }
         for name in edit_scope::symbol_names(task_text) {
             let found = self.code_intel.find_occurrences(repo_id, &name, true).await
                 .map_err(|e| McpError::internal_error(format!("failed to query the code index: {e}"), None))?;
