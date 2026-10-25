@@ -1165,7 +1165,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
             </>
           )}
 
-          {kind === "skillset" ? null : kind === "deployment" && !editing ? (
+          {kind === "skillset" || kind === "profile" ? null : kind === "deployment" && !editing ? (
             <p className="text-xs text-muted-foreground">{t("org_models.starts_disabled")}</p>
           ) : (
             <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />{t("org_models.enabled")}</label>
