@@ -21,7 +21,7 @@
 #   settings  the environment the component is deployed with (APP_*, AGENT_*, MODEL_GATEWAY_*, KUBE_*), hashed, never stored.
 # The server is also started when its pid file names no live process.
 #
-# Settings come from a file of your own, sourced if present ($REDEPLOY_CONF, default $APP_RUNTIME_DIR/redeploy.conf; see
+# Settings come from a file of your own, sourced if found ($REDEPLOY_CONF, else redeploy.conf in $APP_RUNTIME_DIR, in the parent of the checkout or in the checkout; the directory of the file is the runtime directory when APP_RUNTIME_DIR is unset; see
 # scripts/redeploy.conf.example). It may define redeploy_env(), called with the component name before that component is hashed and
 # deployed, to export what the deploy scripts need. Read it as the place where your restart scripts' `export` lines go.
 #
@@ -33,18 +33,45 @@ set -eu
 ROOT_DIR=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT_DIR"
 
-RUNTIME_DIR=${APP_RUNTIME_DIR:-$ROOT_DIR}
+# The settings file: $REDEPLOY_CONF, then redeploy.conf in $APP_RUNTIME_DIR, in the parent of the checkout, in the checkout.
+CONF=""
+if [ -n "${REDEPLOY_CONF:-}" ]; then
+    [ -f "$REDEPLOY_CONF" ] || {
+        echo "REDEPLOY_CONF names no file: $REDEPLOY_CONF" >&2
+        exit 2
+    }
+    CONF=$REDEPLOY_CONF
+else
+    for candidate in "${APP_RUNTIME_DIR:+$APP_RUNTIME_DIR/redeploy.conf}" "$ROOT_DIR/../redeploy.conf" "$ROOT_DIR/redeploy.conf"; do
+        if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+            CONF=$candidate
+            break
+        fi
+    done
+fi
+if [ -n "$CONF" ]; then
+    CONF=$(CDPATH= cd -- "$(dirname "$CONF")" && pwd)/$(basename "$CONF")
+fi
+
+# The runtime directory holds the state, the logs and server.pid: $APP_RUNTIME_DIR, else the directory of the settings file.
+RUNTIME_DIR=${APP_RUNTIME_DIR:-}
+if [ -z "$RUNTIME_DIR" ] && [ -n "$CONF" ]; then
+    RUNTIME_DIR=$(dirname "$CONF")
+    export APP_RUNTIME_DIR=$RUNTIME_DIR
+fi
+RUNTIME_DIR=${RUNTIME_DIR:-$ROOT_DIR}
 STATE_DIR=${REDEPLOY_STATE_DIR:-$RUNTIME_DIR/redeploy-state}
 LOG_DIR=${REDEPLOY_LOG_DIR:-$RUNTIME_DIR/redeploy-logs}
 RUN_LOG=${REDEPLOY_RUN_LOG:-$RUNTIME_DIR/redeploy.log}
-CONF=${REDEPLOY_CONF:-$RUNTIME_DIR/redeploy.conf}
 BRANCH=${REDEPLOY_BRANCH:-master}
 HEARTBEAT=${REDEPLOY_HEARTBEAT:-15}
 
 redeploy_env() { :; }
-if [ -f "$CONF" ]; then
+if [ -n "$CONF" ]; then
     # shellcheck disable=SC1090
     . "$CONF"
+else
+    echo "no settings file found (looked in \$REDEPLOY_CONF, \$APP_RUNTIME_DIR, $ROOT_DIR/.. and $ROOT_DIR): the deploy scripts get the environment as it is" >&2
 fi
 
 COMMON="apps crates Cargo.toml Cargo.lock .cargo vendor Dockerfile"
@@ -92,8 +119,13 @@ settings_hash() {
 
 recorded() { cat "$STATE_DIR/$1" 2>/dev/null || true; }
 
+# The server writes its pid file into the runtime directory the settings give it, which may differ from ours.
 server_alive() {
-    [ -f "$RUNTIME_DIR/server.pid" ] && kill -0 "$(cat "$RUNTIME_DIR/server.pid")" 2>/dev/null
+    server_dir=$(
+        redeploy_env server >/dev/null 2>&1 || true
+        printf '%s' "${APP_RUNTIME_DIR:-$RUNTIME_DIR}"
+    )
+    [ -f "$server_dir/server.pid" ] && kill -0 "$(cat "$server_dir/server.pid")" 2>/dev/null
 }
 
 # The signature of a component now: the hash of its code and the hash of its settings.
@@ -150,8 +182,13 @@ run_step() {
 deploy() {
     case "$1" in
         server)
-            run_step server "stop" sh ./run-platform.sh down
-            run_step server "build and start" sh ./run-platform.sh up
+            run_step server "stop" sh ./run-platform.sh down || return 1
+            run_step server "build and start" sh ./run-platform.sh up || return 1
+            # `up` also succeeds when an older server answers on the port while the new one died; the pid file tells.
+            if ! server_alive; then
+                say "server: FAILED: no live process in the pid file after the start (does another server hold the port? see server.log in the runtime directory)"
+                return 1
+            fi
             ;;
         agents) run_step agents "build, load, roll out controller and worker" sh scripts/run-agent-controller-k8s.sh up ;;
         gateway) run_step gateway "build, load, roll out" sh scripts/run-model-gateway-k8s.sh up ;;

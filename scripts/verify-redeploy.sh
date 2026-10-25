@@ -20,8 +20,13 @@ cat >"$REPO/run-platform.sh" <<EOF
 #!/bin/sh
 echo "server \$1" >>"$CALLS"
 case "\$1" in
-  down) if [ -f "$APP_RUNTIME_DIR/server.pid" ]; then kill "\$(cat "$APP_RUNTIME_DIR/server.pid")" 2>/dev/null || true; rm -f "$APP_RUNTIME_DIR/server.pid"; fi ;;
-  up) sleep 300 >/dev/null 2>&1 & echo \$! >"$APP_RUNTIME_DIR/server.pid" ;;
+  down) if [ -f "\$APP_RUNTIME_DIR/server.pid" ]; then kill "\$(cat "\$APP_RUNTIME_DIR/server.pid")" 2>/dev/null || true; rm -f "\$APP_RUNTIME_DIR/server.pid"; fi ;;
+  up)
+    if [ -f "$WORK/server-dies" ]; then
+      sh -c 'exit 0' & echo \$! >"\$APP_RUNTIME_DIR/server.pid"; wait
+    else
+      sleep 300 >/dev/null 2>&1 & echo \$! >"\$APP_RUNTIME_DIR/server.pid"
+    fi ;;
 esac
 EOF
 cat >"$REPO/scripts/run-agent-controller-k8s.sh" <<EOF
@@ -129,6 +134,52 @@ expect "--force deploys the named component although it is current" "agents two"
 
 run up
 expect "the state after --force is still current" ""
+
+# A server that dies right after `up` (a port held by the old one) is a failure, and nothing is recorded for it.
+touch "$WORK/server-dies"
+echo 'fn d() {}' >>"$REPO/apps/a.rs"
+run up
+expect "a server that is not alive after up fails the run" "server down,server up"
+if grep -q 'server   FAILED' "$WORK/last.out" && grep -q 'agents   not run' "$WORK/last.out"; then
+    echo "ok   the summary says the server failed and the rest was not run"
+else
+    echo "FAIL the summary says the server failed and the rest was not run"; sed 's/^/     | /' "$WORK/last.out"; fail=1
+fi
+rm -f "$WORK/server-dies"
+run up
+expect "the failed server is retried, with the components after it" "server down,server up,agents two,gateway"
+
+# The settings file beside the checkout is found when APP_RUNTIME_DIR is not set, and its directory becomes the runtime directory.
+OUTER=$WORK/outer
+mkdir -p "$OUTER"
+cp -r "$REPO" "$OUTER/repo"
+cat >"$OUTER/redeploy.conf" <<CONF
+redeploy_env() {
+    export APP_RUNTIME_DIR="$OUTER"
+    export APP_FOO=from-parent
+}
+CONF
+if [ -f "$APP_RUNTIME_DIR/server.pid" ]; then kill "$(cat "$APP_RUNTIME_DIR/server.pid")" 2>/dev/null || true; fi
+: >"$CALLS"
+(cd "$OUTER/repo" && env -u APP_RUNTIME_DIR -u REDEPLOY_CONF sh scripts/redeploy.sh up --no-pull) >"$WORK/last.out" 2>&1 || true
+expect "the settings file in the parent of the checkout is used" "server down,server up,agents from-parent,gateway"
+if [ -f "$OUTER/redeploy-state/agents" ] && [ ! -e "$OUTER/repo/redeploy-state" ]; then
+    echo "ok   the state is kept beside the settings file, not in the checkout"
+else
+    echo "FAIL the state is kept beside the settings file, not in the checkout"; ls "$OUTER" "$OUTER/repo" | sed 's/^/     | /'; fail=1
+fi
+if [ -f "$OUTER/server.pid" ]; then kill "$(cat "$OUTER/server.pid")" 2>/dev/null || true; fi
+
+# Without any settings file the run says so.
+NONE=$WORK/none
+mkdir -p "$NONE"
+cp -r "$REPO" "$NONE/repo"
+(cd "$NONE/repo" && env -u APP_RUNTIME_DIR -u REDEPLOY_CONF sh scripts/redeploy.sh status) >"$WORK/last.out" 2>&1 || true
+if grep -q 'no settings file' "$WORK/last.out"; then
+    echo "ok   a run without a settings file says so"
+else
+    echo "FAIL a run without a settings file says so"; sed 's/^/     | /' "$WORK/last.out"; fail=1
+fi
 
 if [ "$fail" -eq 0 ]; then
     echo "all checks passed"
