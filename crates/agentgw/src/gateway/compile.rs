@@ -42,24 +42,27 @@ impl AgentGateway {
         if task.repo_id != repo_id {
             return Err(McpError::invalid_request("task was not found in this repository", None));
         }
-        let Some(repository_change_id) = task.repository_change_id else {
-            return Err(McpError::invalid_request("the task has no adopted change to compile a pack from", None));
+        // A task of an adopted change is compiled from the change; any other task (an ad-hoc one under the operations
+        // change, or none) from its own title and description (CF-D13).
+        let adopted: Option<(Uuid, Uuid)> = match task.repository_change_id {
+            Some(repository_change_id) => sqlx::query_as("SELECT change.system_id, change.id FROM repository_change rc JOIN spec_change change ON change.id = rc.spec_change_id WHERE rc.id = $1 AND rc.repo_id = $2")
+                .bind(repository_change_id).bind(repo_id.as_uuid()).fetch_optional(&self.db_pool).await
+                .map_err(|e| McpError::internal_error(format!("failed to resolve the task's change: {e}"), None))?,
+            None => None,
         };
-        let (system_id, spec_change_id): (Uuid, Uuid) = sqlx::query_as("SELECT change.system_id, change.id FROM repository_change rc JOIN spec_change change ON change.id = rc.spec_change_id WHERE rc.id = $1 AND rc.repo_id = $2")
-            .bind(repository_change_id).bind(repo_id.as_uuid()).fetch_optional(&self.db_pool).await
-            .map_err(|e| McpError::internal_error(format!("failed to resolve the task's change: {e}"), None))?
-            .ok_or_else(|| McpError::invalid_request("the task has no adopted change to compile a pack from", None))?;
-
         // What the platform reads for the task, once: no run is bound to a compilation, so the nil run has no earlier attempt.
-        let material = self.build_multi_context_pack(repo_id, Uuid::nil(), system_id, spec_change_id, None, Some(task_id), claims, &[]).await?;
-        let input = selection_input(&material.manifest, task_id).ok_or_else(|| McpError::invalid_request("the task is not a readable participant in the authoritative change snapshot", None))?;
+        let material = match adopted {
+            Some((system_id, spec_change_id)) => self.build_multi_context_pack(repo_id, Uuid::nil(), system_id, spec_change_id, None, Some(task_id), claims, &[]).await?.manifest,
+            None => self.ad_hoc_material(claims, repo_id, &task).await?,
+        };
+        let input = selection_input(&material, task_id).ok_or_else(|| McpError::invalid_request("the task is not a readable participant in the authoritative change snapshot", None))?;
         let linked = select(&input);
 
         let mut lane_unavailable: Vec<Unavailable> = Vec::new();
         let mut hit_contents = HashMap::new();
         let mut answer = crate::knowledge_store::KnowledgeAnswer { hits: Vec::new() };
         if limit > 0 {
-            let repo_ids: Vec<RepoId> = material.manifest.pointer("/scope/repositories").and_then(serde_json::Value::as_array).into_iter().flatten()
+            let repo_ids: Vec<RepoId> = material.pointer("/scope/repositories").and_then(serde_json::Value::as_array).into_iter().flatten()
                 .filter_map(|id| id.as_str().and_then(|id| Uuid::parse_str(id).ok())).map(RepoId::new).collect();
             let store = IndexKnowledgeStore::new(self.embedder.clone(), self.vector_index.clone(), self.authorizer.clone());
             let query = KnowledgeQuery { text: query_text(&input.task), repo_ids, kinds: ALL_KINDS.to_vec(), limit, include_tests: false };
@@ -80,13 +83,45 @@ impl AgentGateway {
 
         let body = serde_json::json!({
             "task_id": task_id,
-            "repository": material.manifest["repository"],
-            "scope": material.manifest["scope"],
+            "repository": material["repository"],
+            "scope": material["scope"],
         });
         let manifest = crate::context_manifest::apply(body, &fitted, &unavailable, self.embedder.model_id())
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let contents = fitted.included.iter().map(|placed| (placed.item.key.clone(), placed.item.content.clone())).collect();
         Ok(CompiledContextOutput { task_id, manifest, contents })
+    }
+
+    /// The material of a task that has no adopted change, in the shape `selection_input` reads from the material of an
+    /// adopted one (CF-D13): the task's own title and description, its dependencies, the files its text names read at the
+    /// tip of the default branch (the tip is recorded as their version), and a change that is said to be missing.
+    async fn ad_hoc_material(&self, claims: &Claims, repo_id: RepoId, task: &metadata::AgentTask) -> Result<serde_json::Value, McpError> {
+        self.authorizer.enforce(claims, Resource::Repository(repo_id), Action::Read).await
+            .map_err(|_| McpError::invalid_request("task was not found in this repository", None))?;
+        let source_ref = self.git_backend.resolve_head(repo_id).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve context source ref: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("this repository has no commits yet (HEAD is unborn)", None))?;
+        let source_sha = self.resolve_ref(repo_id, &source_ref).await?.as_str().to_owned();
+        type Dep = (Uuid, String, String, Option<String>);
+        let dependencies: Vec<Dep> = sqlx::query_as("SELECT dep.id, dep.title, dep.status, mr.merge_commit_oid FROM agent_task_dependency link JOIN agent_task dep ON dep.id = link.blocking_task_id LEFT JOIN merge_request mr ON mr.id = dep.merge_request_id WHERE link.blocked_task_id = $1 ORDER BY dep.created_at ASC, dep.id ASC")
+            .bind(task.id).fetch_all(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to read task dependencies: {e}"), None))?;
+        let edit_scope = self.edit_scope(repo_id, &source_sha, &format!("{}\n{}", task.title, task.description), &serde_json::json!({}), claims).await?;
+        Ok(serde_json::json!({
+            "repository": { "id": repo_id.as_uuid(), "source_ref": source_ref, "source_sha": source_sha },
+            "scope": { "kind": "task", "repositories": [repo_id.as_uuid()], "paths": claims.agent_scope.path_globs, "tools": claims.agent_scope.tool_allowlist },
+            "authoritative": {
+                "repositories": [{
+                    "repository": { "id": repo_id.as_uuid(), "source_ref": source_ref, "source_sha": source_sha },
+                    "tasks": [{
+                        "id": task.id, "title": task.title, "description": task.description, "status": task.status.as_str(),
+                        "dependencies": dependencies.into_iter().map(|d| serde_json::json!({ "task_id": d.0, "title": d.1, "status": d.2, "merge_commit": d.3 })).collect::<Vec<_>>(),
+                    }],
+                }],
+                "change": { "available": false, "reason": "the task has no adopted change" },
+                "edit_scope": edit_scope,
+            },
+        }))
     }
 
     /// The text of a hit that has none of its own: a file is read at the tip of the repository's default branch, a commit
