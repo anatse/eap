@@ -126,3 +126,13 @@ Worker запрашивает пакет с бюджетом 6000 токенов
 - Предел 5000 знаков действует на файлы, названные задачей (`scope_file`). Файлы change'а и попадания поиска входят целиком или попадают в `left_out`. Окна по строкам, как в пакете запуска, здесь нет: показано начало файла.
 - Оценка `знаки / 4` грубая. Кириллица считается по знакам, а не по байтам, но настоящий токенайзер модели может дать другое число.
 - Попадание `commit` — это сообщение коммита. Коммит, которого нет в репозитории, попадает в `unavailable`.
+
+## Задача без принятого change'а (CF-D13, задача 3.9)
+
+Ad-hoc задача (под ops change или вообще без change'а) компилируется из своих названия и описания теми же `compile_context_pack` и `GET /repos/{id}/agent-tasks/{task_id}/compiled-context`; манифест версии 3 тот же.
+
+- Файлы области правок берутся по именам в обратных кавычках на tip default-ветки; SHA tip записан в `source.version` элемента (у задачи принятого change'а там утверждённый коммит).
+- Поиск по тем же индексам, зависимости из `agent_task_dependency`.
+- Файлов change'а нет: в `unavailable` стоит запись `change_files` с причиной `the task has no adopted change`. Файлы чужого change'а их не заменяют.
+- Права те же: `Action::Read` на репозиторий и ограничение путей токена (файл вне пути в пакет и в манифест не попадает, запись `scope_file:(outside the path scope of the token)` пути не называет).
+- Проверено серверными тестами `compile_context_tests` (`a_task_without_an_adopted_change_is_compiled_from_its_title_and_description`, `a_token_scoped_to_some_paths_gets_nothing_from_outside_them_for_a_task_without_a_change`); на стенде не вызывалось, это задача 4.6.
