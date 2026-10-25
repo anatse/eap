@@ -57,7 +57,7 @@ fn clip(value: &str, max_chars: usize) -> String {
 }
 
 fn quote(text: &str) -> String {
-    if text.is_empty() {
+    if text.trim().is_empty() {
         return "> (empty)".to_string();
     }
     text.lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n")
@@ -376,6 +376,15 @@ mod tests {
     fn an_empty_text_is_quoted_as_a_marked_empty_line_and_a_filled_one_keeps_its_lines() {
         assert_eq!(quote(""), "> (empty)");
         assert_eq!(quote("a\nb"), "> a\n> b");
+    }
+
+    /// REQ-ACI-009: a body of spaces and newlines only has nothing to read either, so it is named as
+    /// empty instead of leaving an apparently blank quotation under the heading; text with content
+    /// keeps its own lines and indentation.
+    #[test]
+    fn a_text_of_only_spaces_and_newlines_is_quoted_as_the_marked_empty_line() {
+        assert_eq!(quote("  \n\n "), "> (empty)");
+        assert_eq!(quote("  a\nb"), ">   a\n> b");
     }
 
     fn pack_after(previous: Value) -> Value {
