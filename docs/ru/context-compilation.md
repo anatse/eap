@@ -136,3 +136,4 @@ Ad-hoc задача (под ops change или вообще без change'а) к�
 - Файлов change'а нет: в `unavailable` стоит запись `change_files` с причиной `the task has no adopted change`. Файлы чужого change'а их не заменяют.
 - Права те же: `Action::Read` на репозиторий и ограничение путей токена (файл вне пути в пакет и в манифест не попадает, запись `scope_file:(outside the path scope of the token)` пути не называет).
 - Проверено серверными тестами `compile_context_tests` (`a_task_without_an_adopted_change_is_compiled_from_its_title_and_description`, `a_token_scoped_to_some_paths_gets_nothing_from_outside_them_for_a_task_without_a_change`); на стенде не вызывалось, это задача 4.6.
+- Причина элемента `task` в манифесте у такой задачи: `the task this run is for, and it has no change behind it`; worker по ней показывает блок как `Your task:`, без «as approved». У задачи принятого change'а причина и заголовок прежние (задача 3.10).

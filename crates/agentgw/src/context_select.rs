@@ -26,6 +26,8 @@ pub struct TaskInput {
     pub source_sha: String,
     pub title: String,
     pub description: String,
+    /// The task belongs to an adopted change; `false` for an ad-hoc task, which nobody approved.
+    pub has_change: bool,
 }
 
 /// A file the task names, as `edit_scope` reports it. `content` is `None` when
@@ -176,7 +178,7 @@ pub fn select(input: &SelectionInput) -> Selection {
     items.push(SelectedItem {
         kind: ItemKind::Task,
         key: format!("task:{}", task.id),
-        reason: "the task this run is for".to_owned(),
+        reason: if task.has_change { "the task this run is for" } else { "the task this run is for, and it has no change behind it" }.to_owned(),
         source: ItemSource { repository_id: task.repository_id, version: Some(task.source_sha.clone()), locator: format!("task:{}", task.id) },
         digest: digest(&task_text),
         content: task_text,
@@ -294,7 +296,7 @@ mod tests {
 
     fn input() -> SelectionInput {
         SelectionInput {
-            task: TaskInput { id: id(100), repository_id: id(1), source_sha: "a".repeat(40), title: "Compile".to_owned(), description: "the layer".to_owned() },
+            task: TaskInput { id: id(100), repository_id: id(1), source_sha: "a".repeat(40), title: "Compile".to_owned(), description: "the layer".to_owned(), has_change: true },
             edit_scope: vec![
                 scope("crates/z.rs", "search:Z", Some("z")),
                 scope("crates/b.rs", "symbol:B", Some("b")),
@@ -314,6 +316,16 @@ mod tests {
 
     fn keys(selection: &Selection) -> Vec<&str> {
         selection.items.iter().map(|item| item.key.as_str()).collect()
+    }
+
+    /// REQ-CFB-002: the reviewer reads in the manifest that nobody approved an ad-hoc task; the task of a change keeps its reason.
+    #[test]
+    fn the_reason_of_the_task_item_says_when_no_change_stands_behind_the_task() {
+        let reason = |input: &SelectionInput| select(input).items.iter().find(|item| item.kind == ItemKind::Task).unwrap().reason.clone();
+        assert_eq!(reason(&input()), "the task this run is for");
+        let mut ad_hoc = input();
+        ad_hoc.task.has_change = false;
+        assert_eq!(reason(&ad_hoc), "the task this run is for, and it has no change behind it");
     }
 
     #[test]

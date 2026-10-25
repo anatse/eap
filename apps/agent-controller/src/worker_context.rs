@@ -24,6 +24,9 @@ const CHANGE_RESERVE_CHARS: usize = 6_000;
 /// of itself instead of the first one using the rest of the budget.
 const SCOPE_FILE_CAP_CHARS: usize = 5_000;
 
+/// What the platform's reason for the `task` item says when the task has no change behind it (`context_select::select`).
+const NO_CHANGE_MARK: &str = "has no change behind it";
+
 /// The most keys the "not shown" note names; the rest is a count, so a long list of candidates cannot bloat the prompt.
 const MAX_NOT_SHOWN_KEYS: usize = 30;
 
@@ -223,7 +226,11 @@ pub fn render_compiled_context(pack: &Value, compiled: &Value, task_prompt: &str
         let locator = item["source"]["locator"].as_str().unwrap_or(key);
         let version = item["source"]["version"].as_str().unwrap_or("unknown");
         match item["kind"].as_str().unwrap_or_default() {
-            "task" => blocks.push(format!("Your task as approved (with its proof and trap):\n{}", quote(content))),
+            "task" => {
+                // The platform says in the reason that nobody approved this task (REQ-CFB-002).
+                let heading = if item["reason"].as_str().is_some_and(|reason| reason.contains(NO_CHANGE_MARK)) { "Your task:" } else { "Your task as approved (with its proof and trap):" };
+                blocks.push(format!("{heading}\n{}", quote(content)));
+            }
             "dependency" => {
                 dependencies += 1;
                 waited_for.push(content.to_owned());
@@ -729,6 +736,23 @@ mod tests {
         assert!(rendered.prompt.ends_with("Task:\nimplement 2.1"));
         assert!(rendered.prompt.contains("> fn found_by_search() {}") && rendered.prompt.contains("found by similarity and not by a link"), "{}", rendered.prompt);
         assert_eq!((rendered.scope_files_shown, rendered.files_shown), (1, 1));
+    }
+
+    /// REQ-CFB-002: a task with no change behind it was not approved by anyone, and the prompt must not say it was.
+    #[test]
+    fn a_task_without_a_change_is_shown_as_your_task_and_not_as_approved() {
+        let mut answer = compiled();
+        answer["manifest"]["items"][0]["reason"] = json!("the task this run is for, and it has no change behind it");
+        let rendered = render_compiled_context(&pack(), &answer, "t").unwrap();
+        assert!(rendered.prompt.contains("Your task:\n> COMPILED-TASK"), "{}", rendered.prompt);
+        assert!(!rendered.prompt.contains("as approved"), "{}", rendered.prompt);
+    }
+
+    /// The heading of a task of an adopted change stays as it was.
+    #[test]
+    fn a_task_of_an_adopted_change_keeps_its_approved_heading() {
+        let rendered = render_compiled_context(&pack(), &compiled(), "t").unwrap();
+        assert!(rendered.prompt.contains("Your task as approved (with its proof and trap):\n> COMPILED-TASK"), "{}", rendered.prompt);
     }
 
     /// CF-D8: the platform shows a big file by its beginning and marks the item; the model is told that the rest is not shown.
