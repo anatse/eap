@@ -3248,7 +3248,7 @@ impl AgentGateway {
     }
 
     /// The platform chooses the items of the pack of one task of an adopted change and answers with the manifest and their text.
-    #[tool(name = "compile_context_pack", description = "Compile the Context Pack of a task of an adopted change: the platform selects the items by the task's links and by search under a token budget, and returns the manifest (reason, source, digest, token estimate and lane of every item, and what did not fit) with the text of each item")]
+    #[tool(name = "compile_context_pack", description = "Compile the Context Pack of a task, of an adopted change or any other (then from its title and description, files read at the tip of the default branch): the platform selects the items by the task's links and by search under a token budget, and returns the manifest (reason, source, digest, token estimate and lane of every item, and what did not fit) with the text of each item")]
     async fn compile_context_pack(
         &self,
         Parameters(params): Parameters<CompileContextPackParams>,

@@ -372,3 +372,105 @@ use sha2::{Digest as _, Sha256};
         assert_eq!(said["reason"], "ambiguous_symbol", "{said}");
         assert!(!unavailable.iter().any(|key| key.contains("digest")), "a plain word is dropped without a trace: {unavailable:?}");
     }
+
+    /// Commits `files` on top of the fixture's repository and returns the new tip.
+    async fn commit_files(fixture: &Adopted, files: &[(&str, &str)]) -> String {
+        let dir = fixture._work.path().to_str().unwrap().to_owned();
+        for (path, text) in files {
+            let full = fixture._work.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
+        run_git(&["add", "."], &dir).await;
+        run_git(&["commit", "-m", "files the ad-hoc task names"], &dir).await;
+        run_git(&["push", fixture.state.storage.repo_dir(fixture.repo_id).to_str().unwrap(), "main"], &dir).await;
+        String::from_utf8(tokio::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&dir).output().await.unwrap().stdout).unwrap().trim().to_owned()
+    }
+
+    /// A task under the operations change of the fixture's repository: it has no adopted change.
+    async fn ad_hoc_task(fixture: &Adopted, title: &str, description: &str) -> Uuid {
+        let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
+        let created = mcp_as(&fixture.app, &fixture.agent, "create_task", serde_json::json!({"repo_id": fixture.repo_id.as_uuid(), "title": title, "description": description, "repository_change_id": operations.id})).await;
+        let id = created["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("the ad-hoc task was not created: {created}"));
+        Uuid::parse_str(id).unwrap()
+    }
+
+    /// context-fabric 3.9 (REQ-CFB-001, REQ-CFB-002, CF-D13): a task that has no adopted change is compiled from its own
+    /// title and description. The file its text names in backticks is in the pack, read at the tip of the default branch
+    /// with the tip as its version; the change it does not have is named in `unavailable`, and nothing of another
+    /// change of the repository is taken in its place. The same pack over MCP and over REST.
+    ///
+    /// It was red on a master that answered `the task has no adopted change to compile a pack from`.
+    #[tokio::test]
+    async fn a_task_without_an_adopted_change_is_compiled_from_its_title_and_description() {
+        let fixture = adopted().await;
+        let Adopted { app, repo_id, human, agent, approved_sha, .. } = &fixture;
+        let repo_id = *repo_id;
+        let text = "pub fn adhoc_probe_name() {} // ADHOC-SCOPE-FILE\n";
+        let tip = commit_files(&fixture, &[("crates/adhoc/src/lib.rs", text)]).await;
+        assert_ne!(&tip, approved_sha, "the fixture's tip moved past the approved commit of the other change");
+        let task_id = ad_hoc_task(&fixture, "Probe the adhoc path", "Change `adhoc_probe_name`.").await;
+
+        let over_mcp = mcp_as(app, agent, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000})).await;
+        let answer = over_mcp["result"]["structuredContent"].clone();
+        let manifest = &answer["manifest"];
+        assert!(manifest.is_object(), "the platform compiled no pack for the task: {over_mcp}");
+        let uri = format!("/repos/{}/agent-tasks/{task_id}/compiled-context?budget_tokens=20000", repo_id.as_uuid());
+        let (status, over_rest) = get_json_as(app, Some(human), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{over_rest}");
+        let keys = |manifest: &serde_json::Value| manifest["items"].as_array().unwrap().iter().map(|item| item["key"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(keys(&over_rest["manifest"]), keys(manifest), "REST and MCP compile the same pack");
+
+        assert_eq!(manifest["schema_version"], 3, "the manifest is the one of the adopted tasks");
+        let items = manifest["items"].as_array().unwrap();
+        let scope = items.iter().find(|item| item["key"] == "scope_file:crates/adhoc/src/lib.rs").unwrap_or_else(|| panic!("the file the text names is not in the pack: {manifest}"));
+        assert_eq!(scope["source"]["version"], tip, "the file is read at the tip and says so: {scope}");
+        assert_eq!(scope["digest"], Sha256::digest(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+        assert_eq!(answer["contents"]["scope_file:crates/adhoc/src/lib.rs"], text);
+        assert!(items.iter().any(|item| item["source"]["locator"] == format!("task:{task_id}")), "the task itself is in the pack: {manifest}");
+        assert!(!items.iter().any(|item| item["kind"] == "change_file" || item["source"]["locator"].as_str().is_some_and(|locator| locator.starts_with("openspec/changes/"))), "a file of another change took the place of the missing one: {manifest}");
+        let gone = manifest["unavailable"].as_array().unwrap().iter().find(|gone| gone["key"] == "change_files").unwrap_or_else(|| panic!("the missing change is not named: {manifest}"));
+        assert!(gone["reason"].as_str().is_some_and(|reason| reason.contains("no adopted change")), "{gone}");
+    }
+
+    /// context-fabric 3.9 (REQ-CFB-004): the path scope of the token holds for a task without a change as for an adopted
+    /// one. The file the text names outside the scope is in no list of the manifest and in no text, and the entry that says
+    /// something is hidden carries no path; the file inside the scope is in the pack, so the test is not vacuous.
+    #[tokio::test]
+    async fn a_token_scoped_to_some_paths_gets_nothing_from_outside_them_for_a_task_without_a_change() {
+        let fixture = adopted().await;
+        let Adopted { state, app, repo_id, subject, .. } = &fixture;
+        let repo_id = *repo_id;
+        commit_files(&fixture, &[
+            ("docs/adhoc_inside.md", "adhoc_inside_name ADHOC-INSIDE-TEXT\n"),
+            ("crates/adhoc/src/hidden.rs", "pub fn adhoc_hidden_name() {} // ADHOC-HIDDEN-TEXT\n"),
+        ]).await;
+        let task_id = ad_hoc_task(&fixture, "Probe the scope", "Change `adhoc_inside_name` and `adhoc_hidden_name`.").await;
+        let scope = auth::pat::AgentScope { repo_ids: None, path_globs: Some(vec!["docs/**".to_owned()]), tool_allowlist: None, agent_run_id: None };
+        let scoped = format!("Bearer {}", auth::pat::create_agent_scoped(&state.db_pool, subject, "scoped ad-hoc agent", None, scope).await.unwrap().token);
+        let answer = mcp_as(app, &scoped, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000, "hits_per_kind": 0})).await["result"]["structuredContent"].clone();
+        let manifest = &answer["manifest"];
+        assert!(manifest.is_object(), "{answer}");
+        assert!(manifest["items"].as_array().unwrap().iter().any(|item| item["key"] == "scope_file:docs/adhoc_inside.md"), "the file inside the scope is the one that stays: {manifest}");
+        for leaked in ["crates/adhoc", "hidden.rs", "ADHOC-HIDDEN-TEXT"] {
+            assert!(!manifest.to_string().contains(leaked) && !answer["contents"].to_string().contains(leaked), "`{leaked}` of a path outside the token's scope is in the answer: {answer}");
+        }
+        assert!(manifest["unavailable"].as_array().unwrap().iter().any(|gone| gone["reason"] == "path_scope" && gone["key"].as_str().is_some_and(|key| key.starts_with("scope_file:"))), "the hidden file leaves no trace at all: {manifest}");
+    }
+
+    /// context-fabric 3.9: a task of an adopted change is compiled as before. A newer commit on the default branch does not
+    /// move its files off the approved commit, and the change text is still in the pack.
+    #[tokio::test]
+    async fn a_task_of_an_adopted_change_keeps_reading_the_approved_commit_after_the_tip_moves() {
+        let fixture = adopted().await;
+        let Adopted { app, repo_id, task_id, agent, approved_sha, .. } = &fixture;
+        let (repo_id, task_id) = (*repo_id, *task_id);
+        let tip = commit_files(&fixture, &[("crates/scope/src/lib.rs", "// MOVED-ON\npub fn compiled() {}\n")]).await;
+        assert_ne!(&tip, approved_sha);
+        let answer = mcp_as(app, agent, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000})).await["result"]["structuredContent"].clone();
+        let items = answer["manifest"]["items"].as_array().unwrap_or_else(|| panic!("no manifest: {answer}")).clone();
+        let scope = items.iter().find(|item| item["key"] == "scope_file:crates/scope/src/lib.rs").unwrap();
+        assert_eq!(scope["source"]["version"], *approved_sha, "{scope}");
+        assert_eq!(answer["contents"]["scope_file:crates/scope/src/lib.rs"], SCOPE_FILE);
+        assert!(items.iter().any(|item| item["kind"] == "change_file"), "the change text of an adopted task stays: {}", answer["manifest"]);
+    }
