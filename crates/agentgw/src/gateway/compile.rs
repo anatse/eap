@@ -42,24 +42,27 @@ impl AgentGateway {
         if task.repo_id != repo_id {
             return Err(McpError::invalid_request("task was not found in this repository", None));
         }
-        let Some(repository_change_id) = task.repository_change_id else {
-            return Err(McpError::invalid_request("the task has no adopted change to compile a pack from", None));
+        // A task of an adopted change is compiled from the change; any other task (an ad-hoc one under the operations
+        // change, or none) from its own title and description (CF-D13).
+        let adopted: Option<(Uuid, Uuid)> = match task.repository_change_id {
+            Some(repository_change_id) => sqlx::query_as("SELECT change.system_id, change.id FROM repository_change rc JOIN spec_change change ON change.id = rc.spec_change_id WHERE rc.id = $1 AND rc.repo_id = $2")
+                .bind(repository_change_id).bind(repo_id.as_uuid()).fetch_optional(&self.db_pool).await
+                .map_err(|e| McpError::internal_error(format!("failed to resolve the task's change: {e}"), None))?,
+            None => None,
         };
-        let (system_id, spec_change_id): (Uuid, Uuid) = sqlx::query_as("SELECT change.system_id, change.id FROM repository_change rc JOIN spec_change change ON change.id = rc.spec_change_id WHERE rc.id = $1 AND rc.repo_id = $2")
-            .bind(repository_change_id).bind(repo_id.as_uuid()).fetch_optional(&self.db_pool).await
-            .map_err(|e| McpError::internal_error(format!("failed to resolve the task's change: {e}"), None))?
-            .ok_or_else(|| McpError::invalid_request("the task has no adopted change to compile a pack from", None))?;
-
         // What the platform reads for the task, once: no run is bound to a compilation, so the nil run has no earlier attempt.
-        let material = self.build_multi_context_pack(repo_id, Uuid::nil(), system_id, spec_change_id, None, Some(task_id), claims, &[]).await?;
-        let input = selection_input(&material.manifest, task_id).ok_or_else(|| McpError::invalid_request("the task is not a readable participant in the authoritative change snapshot", None))?;
+        let material = match adopted {
+            Some((system_id, spec_change_id)) => self.build_multi_context_pack(repo_id, Uuid::nil(), system_id, spec_change_id, None, Some(task_id), claims, &[]).await?.manifest,
+            None => self.ad_hoc_material(claims, repo_id, &task).await?,
+        };
+        let input = selection_input(&material, task_id).ok_or_else(|| McpError::invalid_request("the task is not a readable participant in the authoritative change snapshot", None))?;
         let linked = select(&input);
 
         let mut lane_unavailable: Vec<Unavailable> = Vec::new();
         let mut hit_contents = HashMap::new();
         let mut answer = crate::knowledge_store::KnowledgeAnswer { hits: Vec::new() };
         if limit > 0 {
-            let repo_ids: Vec<RepoId> = material.manifest.pointer("/scope/repositories").and_then(serde_json::Value::as_array).into_iter().flatten()
+            let repo_ids: Vec<RepoId> = material.pointer("/scope/repositories").and_then(serde_json::Value::as_array).into_iter().flatten()
                 .filter_map(|id| id.as_str().and_then(|id| Uuid::parse_str(id).ok())).map(RepoId::new).collect();
             let store = IndexKnowledgeStore::new(self.embedder.clone(), self.vector_index.clone(), self.authorizer.clone());
             let query = KnowledgeQuery { text: query_text(&input.task), repo_ids, kinds: ALL_KINDS.to_vec(), limit, include_tests: false };
