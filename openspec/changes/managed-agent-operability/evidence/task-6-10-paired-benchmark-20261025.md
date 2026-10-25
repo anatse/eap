@@ -39,8 +39,37 @@ Rubric, зафиксированный до запуска: accepted=1 толь�
 
 ## Результаты
 
-Новые model requests ещё не отправлены. Обязательная полная матрица не выполнена; task 6.10 и итоговая 8.1 не завершаются по merge этого документа.
+На момент первоначальной регистрации model requests ещё не были отправлены. Результаты последующего исполнения приведены ниже; обязательная полная матрица не выполнена.
 
 ## Уточнение до запуска B
 
 Actual request A показал обязательную системную инструкцию Explore: search first и читать только пути, возвращённые search. Поэтому B «сразу прочитать путь» несовместим с действующим worker contract. B не отправляется в таком виде. До его первого запроса вариант уточнён: сначала semantic_search_files с точным query openspec/changes/managed-agent-operability/design.md D5, затем при наличии целевого hit прочитать строки 73–98 на закреплённом SHA; если hit отсутствует, сообщить об этом без угадывания пути. Rubric неизменён. Это сравнение подсказок retrieval, не доказательство эффекта exact-search tools или defaults. A уже стартовал; результаты A при уточнении не использовались для изменения rubric. Контролируемая пара исходного протокола не состоялась.
+
+## Наблюдения после исполнения
+
+Фактический dispatch обеих попыток: Explore profile v59, deployment `924e1634-31a1-4631-9d52-36cabf8fbdd9` v8, deepseek-v4-flash. Runtime pin v48 из каталога не равен выбранному dispatch profile v59; в расчёте используется фактический Run. Для обеих Pods Kubernetes подтвердил image/imageID `localhost:5000/agents/managed-agent-worker@sha256:93352343f0b4103baf269c0bfcdd753ed0db38a9ae2e3ce4f3dde1d67c1984bb`. System instruction и полный tools JSON первых POST совпали побайтно; они сохранены в companion JSON. Соответствие исходников worker этому digest не установлено, поэтому текущее чтение кода checkout не выдаётся за проверку сборки image.
+
+| Вариант | Task / Run | Requests / calls | Input / output | Cache read / miss / write | Latency | Reported credit | Accepted |
+|---|---|---|---|---|---|---|---|
+| A | c5f9bc5d-f7c5-9b8c-6dde-f96bb5ff1c20 / 30c37916-f8ec-417d-8769-48633062aa19 | 12 / 16 | 93294 / 2228 | 81664 / 11630 / 0 | 98.767 s | 0.89 | 0 |
+| B, уточнённый | 77a75aad-f089-b8a3-954d-0dc4328cc850 / 4c7e8591-c1df-45ae-8781-684cc524ee24 | 3 / 3 | 6026 / 855 | 4864 / 1162 / 0 | 9.452 s | 0.18 | 0 |
+
+Latency — finished_at минус started_at, не время от пользовательского запроса. B был поставлен в очередь до завершения A и получил lease_unavailable; фактический B начался в 15:36:21.475576Z, после окончания A в 15:35:50.547039Z. Его queue delay не является provider latency. Ни повторного Job, ни retry model requests вручную не запускалось.
+
+Оба Run имеют completed/explore_answered и опубликованные ответы, но это не принятие по rubric:
+- A утверждает, что формула не записана единым выражением; не называет требуемое деление и путает zero accepted с неизвестной ценой. Критерии 1 и 3 провалены; критерий 2 лишь частичен. Credit описан корректно. Кроме того, design.md не был найден поиском: модель угадала sibling path в round 6, вопреки system instruction.
+- A journal содержит raw server result design.md:75–115, но actual POST round 12 содержит bounded model observation только до строки 80, truncated=true, next_cursor=81. Затем worker потребовал финальный ответ из-за предела раундов. Формула в строке 85 не попала в этот model observation. Поэтому raw успешное чтение не доказывает, что модель увидела весь файл; заявление финального ответа о чтении 1–115 не принимается.
+- B не нашёл target design.md в двух semantic queries и честно отказался угадывать путь. Это корректный отказ в рамках инструкции, но ответа на выполнимую задачу нет: accepted=0, completion опубликованного ответа=1, grounding целевого D5=0. B также ошибочно назвал semantic search закреплённым на SHA: API поиска не принимал ref. Pinned SHA был подтверждён только для scope.yaml.
+- Retention длинного контекста и автоматические acceptance checks не измерялись. Проверка ответов — ручное сопоставление с заранее зарегистрированным rubric и design.md на точном SHA. Success Check Run вручную не создавался.
+
+Всего: 15 уникальных request keys и 15 known receipts, 99320 input, 3083 output, 86528 cache-read, 12792 miss, 0 cache-write, 1.07 provider credit. Все затраты не принятых попыток включены. Currency, price_source, price_version, amount_micros — null. Денежная стоимость unknown; accepted=0, стоимость принятого результата не вычисляется.
+
+Первые запросы уже имеют cache hits (A 1280, B 1280); cold baseline не доказан. Изменённые user prompts и развивающаяся history не дают изолированного changed-prefix эксперимента. Наличие cache counters в receipts не доказывает отсутствие потерь upstream proxy: независимого upstream capture нет. Маскирование в actual requests обеих попыток равно 0. Сжатие и summary не испытывались.
+
+Companion [task-6-10-explore-receipts-20261025.json](task-6-10-explore-receipts-20261025.json) сохраняет receipts с original/normalized/cost, request keys/measurements, tool schemas, system instruction, model responses, фактические последние tool messages и метаданные чтений. Это выборка для воспроизведения расчёта, не полный dump каждого POST; полные журналы доступны через get_agent_run_journal по Run IDs.
+
+## Проверка и остаток
+
+Исходный протокол зарегистрирован commit `05893edc6e3e9f66e21bf546d440d1a447fd9193`; отклонение B записано `443bc9893bd73a1a5e79ea3969e82ae12add7fab` до его запроса. Исходники benchmark закреплены на c68680c; MR создан поверх свежего master `77038ccbdc3b5b810a2e300743b208252d35f778`. Изменены только два evidence-файла. Production-код не менялся; fmt/tests/clippy для документации не запускались. JSON сверяется по уникальным request keys, суммам receipts и соответствию числа запросов actual journal.
+
+Эти две попытки не принимаются за контролируемый benchmark defaults: исходный control недоступен, B уточнён после начала A, нет изоляции mutable search index/cache, одна задача и ноль принятых результатов. Новые аналогичные D5 retrieval probes не следует повторять вместо оставшейся матрицы. Для следующего этапа нужны исполнимые изолированные controls tools/masking/compaction/cache с закреплёнными версиями и конкретные задания/held-out rubric до запуска. Coding требует включения пользователем; advisor — настоящего coding stage consultation. Propose остаётся независимой незавершённой частью: новую модельную попытку без валидной proposal request не запускали. 6.10 не завершена; merge этого evidence MR сам по себе её не завершит.
