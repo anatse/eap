@@ -39,6 +39,8 @@ mod advisor;
 mod repo_settings;
 #[path = "worker_gate.rs"]
 mod gate;
+#[path = "worker_command.rs"]
+mod command_wait;
 // The worker binary runs `Worker::run` as it always did; the contract suite (task 1.4) and the controller are the first to start a session.
 #[allow(dead_code)]
 #[path = "worker_runtime.rs"]
@@ -862,6 +864,8 @@ pub enum HarnessEvent {
     ToolStarted { name: String, call_id: String, #[serde(skip_serializing_if = "Option::is_none")] detail: Option<String> },
     ToolFinished { name: String, call_id: String, ok: bool, error: Option<String> },
     CheckStarted { command: Vec<String> },
+    /// A command has run for a while and is waited for: what moved last (`output`, `cpu`) and how long nothing did. Stays in the Job log.
+    CommandWaiting { command: Vec<String>, waited_seconds: u64, last_progress: String, quiet_seconds: u64 },
     CheckFinished { command: Vec<String>, exit_code: i32, output: String },
     CheckpointPublished { id: String, reason: String },
     /// REQ-ACI-014: the attempt began from the best checkpoint of its chain, not from the base tree.
@@ -3086,21 +3090,26 @@ impl Worker {
         {
             bail!("command {program} is not allowed by the worker profile");
         }
-        let child = Command::new(program)
-            .args(&command[1..])
-            .current_dir(&self.config.workspace)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("start sandbox command {program}"))?;
-        let output = timeout(
+        let mut process = Command::new(program);
+        process.args(&command[1..]).current_dir(&self.config.workspace);
+        // `max_command_seconds` is how long a command may make no progress, not how long it may run: see `worker_command.rs`.
+        let output = command_wait::run_waiting_for_progress(
+            process,
+            program,
             Duration::from_secs(self.config.max_command_seconds),
-            child.wait_with_output(),
+            command_wait::COMMAND_HARD_CAP,
+            command_wait::COMMAND_POLL,
+            command_wait::COMMAND_NOTE_EVERY,
+            |waiting| {
+                self.emit(HarnessEvent::CommandWaiting {
+                    command: command.to_vec(),
+                    waited_seconds: waiting.waited_seconds,
+                    last_progress: waiting.last_progress.into(),
+                    quiet_seconds: waiting.quiet_seconds,
+                })
+            },
         )
-        .await
-        .with_context(|| format!("command {program} exceeded its policy deadline"))??;
+        .await?;
         let output_text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -4784,6 +4793,30 @@ mod tests {
         assert_eq!(exit_code, 1);
         assert!(output.contains("BUILD_ERROR"), "{output}");
         assert!(!output.contains("SHOULD_NOT_RUN"), "{output}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// A check that works for longer than `max_command_seconds` but keeps writing is not a stuck check: the limit is how long a command may
+    /// make no progress. A cold `cargo test` of a package with a C dependency is the case this was found on.
+    #[tokio::test]
+    async fn a_check_that_keeps_writing_outlives_the_command_limit_and_a_silent_one_does_not() {
+        let workspace = unique_workspace("command-progress");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut worker = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into()]);
+        worker.config.allowed_commands = vec!["sh".into()];
+        worker.config.max_command_seconds = 2;
+
+        let started = std::time::Instant::now();
+        let busy = worker
+            .run_sandbox_command(&["sh".into(), "-c".into(), "for i in 1 2 3 4 5 6 7 8; do echo step$i; sleep 0.6; done".into()])
+            .await
+            .expect("a command that writes is waited for");
+        assert!(started.elapsed() > std::time::Duration::from_secs(4), "it ran past the limit of 2 seconds");
+        assert_eq!(busy["exit_code"], 0);
+        assert!(busy["output"].as_str().unwrap().contains("step8"));
+
+        let silent = worker.run_sandbox_command(&["sh".into(), "-c".into(), "sleep 30".into()]).await.expect_err("a silent command is killed");
+        assert!(silent.to_string().contains("exceeded its policy deadline"), "{silent}");
         fs::remove_dir_all(workspace).unwrap();
     }
 
