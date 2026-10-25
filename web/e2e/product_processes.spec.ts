@@ -63,13 +63,30 @@ test("published product process shows versioned tracks, stage contracts, and tra
   await expect(page.getByText(attemptedSha)).toBeVisible();
   await expect(page.getByText(sourceSha).first()).toBeVisible();
   await expect(page.getByText(/unknown profile/)).toBeVisible();
+  // Versions are short by default (the full hash is one click away); the whole path is on one screen.
+  await expect(page.getByText("8f".repeat(32))).toBeHidden();
+  await page.getByText("Version from Git").click();
   await expect(page.getByText("8f".repeat(32))).toBeVisible();
   await expect(page.getByRole("heading", { name: "Discovery" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Delivery" })).toBeVisible();
-  await expect(page.getByText("problem → coding")).toBeVisible();
-  await expect(page.getByText("Role", { exact: true }).first()).toBeVisible();
+  await page.getByText("All transitions · 1").click();
+  await expect(page.getByTestId("all-transitions").getByText("problem → coding")).toBeVisible();
 
-  const related = page.getByRole("link", { name: "Open related objects" }).first();
+  // The entry stage is chosen at first; another stage's contract replaces it, and fields with nothing to say are not shown.
+  const panel = page.getByTestId("stage-panel");
+  await expect(panel).toContainText("problem_statement");
+  await expect(panel.getByText("Role", { exact: true })).toBeVisible();
+  await expect(panel.getByText("Before skills")).toHaveCount(0);
+  await page.getByTestId("stage-coding").click();
+  await expect(page.getByTestId("stage-coding")).toHaveAttribute("aria-pressed", "true");
+  await expect(panel).toContainText("task_dag");
+  await expect(panel).toContainText("merge_request");
+  await expect(panel).not.toContainText("problem_statement");
+  await expect(panel).toContainText("No transitions out of this stage.");
+  await page.getByTestId("stage-problem").click();
+  await expect(panel).toContainText("coding · Specification approved");
+
+  const related = page.getByRole("link", { name: "Open related objects" });
   await related.focus();
   await expect(related).toBeFocused();
   await expect(related).toHaveAttribute("href", `/repos/${repoId}/conversations`);
