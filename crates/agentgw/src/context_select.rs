@@ -150,7 +150,7 @@ pub(crate) fn digest(content: &str) -> String {
 /// `source` before the symbols the task names, those before text search: the
 /// order `edit_scope` itself collects them in.
 fn via_rank(via: &str) -> u8 {
-    if via == "source" {
+    if via == "source" || via == "named_path" {
         0
     } else if via.starts_with("symbol:") {
         1
@@ -326,6 +326,21 @@ mod tests {
         let mut ad_hoc = input();
         ad_hoc.task.has_change = false;
         assert_eq!(reason(&ad_hoc), "the task this run is for, and it has no change behind it");
+    }
+
+    /// context-fabric 4.6: a path the task names is as strong an origin as a cited requirement, and comes before the files found by a symbol or by a search.
+    #[test]
+    fn a_path_named_by_the_task_comes_before_the_files_found_by_a_name() {
+        let mut selection_input = input();
+        selection_input.edit_scope = vec![
+            scope("crates/a.rs", "search:alpha", Some("a")),
+            scope("crates/b.rs", "symbol:beta", Some("b")),
+            scope("crates/z.rs", "named_path", Some("z")),
+            scope("crates/y.rs", "source", Some("y")),
+        ];
+        let selection = select(&selection_input);
+        let order: Vec<&str> = keys(&selection).into_iter().filter(|key| key.starts_with("scope_file:")).collect();
+        assert_eq!(order, ["scope_file:crates/y.rs", "scope_file:crates/z.rs", "scope_file:crates/b.rs", "scope_file:crates/a.rs"]);
     }
 
     #[test]

@@ -37,6 +37,31 @@ pub fn source_file_paths(task_text: &str, spec_texts: &[&str]) -> Vec<String> {
     paths
 }
 
+/// Repository paths the task's text puts in backticks -- the files it names. A token qualifies when it is a
+/// repository-relative path of at least two parts whose last part has a file extension (`crates/a/src/lib.rs`); a bare
+/// file name, a command, a phrase or an identifier does not, because it does not point to one place. A task without a
+/// change has no requirement with `Источник:` lines, so this is the only way its text can name a file by path.
+pub fn named_file_paths(task_text: &str) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for (index, token) in task_text.split('`').enumerate() {
+        // Odd segments are the ones between a pair of backticks.
+        if index % 2 == 0 {
+            continue;
+        }
+        let token = token.trim();
+        let Some((_, last)) = token.rsplit_once('/') else { continue };
+        let has_extension = last.rsplit_once('.').is_some_and(|(stem, extension)| {
+            !stem.is_empty() && (1..=10).contains(&extension.len()) && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+        let plain = token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'));
+        if has_extension && plain && repository_relative(token) && !token.split('/').any(|part| part == ".") && !paths.iter().any(|known| known == token) {
+            paths.push(token.to_owned());
+        }
+    }
+    paths.truncate(MAX_SCOPE_PATHS);
+    paths
+}
+
 /// Most symbols looked up in the code index for one attempt.
 pub const MAX_SCOPE_SYMBOLS: usize = 8;
 
@@ -261,6 +286,21 @@ pub fn repository_relative(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// context-fabric 4.6: a path in backticks names a file; a command, a phrase, a bare name or an identifier does not.
+    #[test]
+    fn a_path_with_an_extension_in_backticks_is_a_named_file_and_other_tokens_are_not() {
+        let text = "Change `apps/agent-controller/src/worker_context.rs` and `crates/agentgw/src/edit_scope.rs`, again `crates/agentgw/src/edit_scope.rs`.\n\
+Not files: `cargo test -p agentgw`, `lib.rs`, `quote`, `crates/agentgw`, `/etc/passwd.conf`, `../up/file.rs`, `./here/file.rs`, `a b/c.rs`, `https://example.org/x.html`, `4d3d8484`, `src//x.rs`, `docs/x.`";
+        assert_eq!(named_file_paths(text), ["apps/agent-controller/src/worker_context.rs", "crates/agentgw/src/edit_scope.rs"]);
+        assert!(named_file_paths("no backticks: crates/a/b.rs").is_empty());
+    }
+
+    #[test]
+    fn the_named_files_of_a_text_are_limited_like_the_rest_of_the_scope() {
+        let text: String = (0..MAX_SCOPE_PATHS + 4).map(|n| format!("`crates/c{n}/lib.rs` ")).collect();
+        assert_eq!(named_file_paths(&text).len(), MAX_SCOPE_PATHS);
+    }
 
     const SPEC: &str = "## ADDED Requirements\n\n\
 ### Requirement: Место правки\n<!-- id: REQ-X-009 -->\nПлатформа MUST найти место.\n\
