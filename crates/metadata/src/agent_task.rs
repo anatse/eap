@@ -321,7 +321,14 @@ pub trait AgentTaskRepository: Send + Sync {
 
     /// `in_progress -> done`, setting `completed_at`. Same `claimant`
     /// restriction as [`Self::release`].
-    async fn complete(&self, id: Uuid, claimant: &str) -> Result<AgentTask>;
+    async fn complete(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
+        self.complete_with_merge_request(id, claimant, None).await
+    }
+
+    /// [`Self::complete`] that also names the merge request which delivered the task, in the one UPDATE. `None` keeps the
+    /// merge request the task already has (a follow-up task is born with one); it never clears it. The caller checks that the
+    /// merge request belongs to the task's repository.
+    async fn complete_with_merge_request(&self, id: Uuid, claimant: &str, merge_request_id: Option<Uuid>) -> Result<AgentTask>;
 
     /// `{open, in_progress, blocked} -> cancelled`. No claimant restriction --
     /// see this module's own doc. A blocked task is cancellable so that a
@@ -1002,11 +1009,12 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         }
     }
 
-    async fn complete(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
-        let query = format!("UPDATE agent_task SET status = 'done', completed_at = now(), updated_at = now() \
+    async fn complete_with_merge_request(&self, id: Uuid, claimant: &str, merge_request_id: Option<Uuid>) -> Result<AgentTask> {
+        let query = format!("UPDATE agent_task SET status = 'done', completed_at = now(), updated_at = now(), \
+             merge_request_id = COALESCE($3, merge_request_id) \
              WHERE id = $1 AND status = 'in_progress' AND claimed_by = $2 \
              RETURNING {TASK_COLUMNS}");
-        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).bind(claimant).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).bind(claimant).bind(merge_request_id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
             Some(row) => row_to_task(row),
             None => Err(claim_conflict_reason(&self.pool, id, claimant, "be completed").await),

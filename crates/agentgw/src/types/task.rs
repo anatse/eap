@@ -137,6 +137,16 @@ pub struct TaskIdParams {
     pub task_id: Uuid,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CompleteTaskParams {
+    pub repo_id: Uuid,
+    pub task_id: Uuid,
+    /// The merge request of this repository that delivered the task. Stored on the task; omitted, the task keeps the merge
+    /// request it already has.
+    #[serde(default)]
+    pub merge_request_id: Option<Uuid>,
+}
+
 /// `agent-task-orchestration` task 1.3 (REQ-AEP-004). `blocking_task_id`
 /// may live in a different repository -- design.md, Развилка 3 decided
 /// the dependency graph is cross-repository from the start, unlike

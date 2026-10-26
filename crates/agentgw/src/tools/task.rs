@@ -124,13 +124,17 @@ impl AgentGateway {
         Ok(Json(task.into()))
     }
 
-    pub(crate) async fn complete_task_impl(&self, params: TaskIdParams, parts: http::request::Parts) -> Result<Json<AgentTaskOutput>, McpError> {
+    pub(crate) async fn complete_task_impl(&self, params: CompleteTaskParams, parts: http::request::Parts) -> Result<Json<AgentTaskOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "complete_task", path: None, resource_ref: "" }).await?;
         let existing = self.owned_task(repo_id, params.task_id).await?;
+        // Before the task closes: a merge request that is not this repository's must not leave the task done without its link.
+        if let Some(mr_id) = params.merge_request_id {
+            self.owned_mr(repo_id, mr_id).await?;
+        }
 
-        let task_result = self.agent_tasks.complete(params.task_id, &claims.subject).await;
+        let task_result = self.agent_tasks.complete_with_merge_request(params.task_id, &claims.subject, params.merge_request_id).await;
         if let Err(error) = spec::SpecStore::new(self.db_pool.clone()).complete_product_process_phase_task(params.task_id).await {
             tracing::error!(%error, task_id = %params.task_id, "failed to advance completed product-process phase via MCP");
             return Err(McpError::internal_error(format!("failed to reconcile completed product-process phase: {error}"), None));
