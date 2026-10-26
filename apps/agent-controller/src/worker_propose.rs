@@ -292,6 +292,9 @@ impl Worker {
                     let error = with_provider_class(error, self.repo_wait_limit_seconds);
                     if let Some(failure) = attempt_failure_of(&error).filter(|failure| matches!(failure.class, "provider_unavailable" | "request_too_large")) {
                         self.report_terminal_with("failed", &failure.text, "failed", Some((failure.class, failure.data.clone()))).await.ok();
+                    } else if error.chain().any(|cause| cause.is::<UsageRecordFailed>()) {
+                        // The model answered; the platform could not record the usage. Not the provider's failure.
+                        self.report_propose_terminal("failed", "the model answered, but the platform could not record the usage of its response", "usage_record_failed").await.ok();
                     } else {
                         self.report_propose_terminal("failed", "the model endpoint failed before a proposal was written", "model_endpoint_failed").await.ok();
                     }
@@ -559,6 +562,9 @@ mod tests {
                         seen.push((name.clone(), arguments.clone()));
                         seen.iter().filter(|(n, _)| n == "submit_proposal").count()
                     };
+                    if name == "record_agent_run_usage" && test_lock(&seen).iter().any(|(n, _)| n == "test_usage_report_fails") {
+                        return ("application/json", vec![("Mcp-Session-Id", "test-session".to_owned())], "the platform could not write the usage".to_owned());
+                    }
                     if name == "record_agent_run_usage" && lose_first_usage_ack && test_lock(&seen).iter().filter(|(n, _)| n == "record_agent_run_usage").count() == 1 {
                         return ("application/json", vec![("Mcp-Session-Id", "test-session".to_owned())], "not a JSON-RPC acknowledgement after usage was durably recorded".to_owned());
                     }
@@ -1170,6 +1176,25 @@ mod tests {
         assert_eq!(reports.first(), reports.get(1));
         assert_eq!(test_lock(&requests).len(), 1);
         Ok(())
+    }
+
+    /// Ops task `d481e3a3`: the model answered and the platform could not write what the answer used. The run ends with a reason that names the
+    /// platform's failure, never the model endpoint's, and its failure class is not the provider's.
+    #[tokio::test]
+    async fn a_failed_usage_report_is_not_reported_as_a_failed_model_endpoint() {
+        let (mcp, calls) = platform(vec![]).await;
+        test_lock(&calls).push(("test_usage_report_fails".into(), json!(true)));
+        let (model, requests) = scripted_model_with_usage(vec![Err(("mcp__submit_proposal", a_submission()))], vec![Some((7, 3))], None).await;
+        let (result, _) = run(config(model, mcp)).await;
+        let error = result.expect_err("a run whose usage cannot be recorded does not go on");
+        assert!(format!("{error:#}").contains("persist model response usage"), "{error:#}");
+        assert_eq!(test_lock(&requests).len(), 1, "the paid request was made once");
+        let report = terminal(&calls).expect("the worker must report why it stopped");
+        assert_eq!(report["status"], "failed", "{report}");
+        assert_eq!(report["outcome"], "usage_record_failed", "{report}");
+        let summary = report["summary"].as_str().unwrap_or_default();
+        assert!(summary.contains("usage") && !summary.contains("endpoint failed"), "{report}");
+        assert!(report.get("failure").is_none(), "the provider's failure class is not put on a platform failure: {report}");
     }
 
     #[tokio::test]
