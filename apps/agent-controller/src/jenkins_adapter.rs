@@ -235,6 +235,9 @@ impl JenkinsAgentExecutionAdapter {
             "AGENT_WORKER_COMMAND_TIMEOUT_SECONDS".into(),
             worker_config.command_timeout_seconds.clone(),
         );
+        if let Some(hard_cap) = &worker_config.command_hard_cap_seconds {
+            params.insert("AGENT_WORKER_COMMAND_HARD_CAP_SECONDS".into(), hard_cap.clone());
+        }
         params.insert("AGENT_WORKER_TLS_INSECURE".into(), worker_config.tls_insecure.clone());
         if let Some(skills) = &worker_config.skills {
             params.insert("AGENT_WORKER_SKILLS".into(), skills.clone());
