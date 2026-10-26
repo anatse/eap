@@ -1281,6 +1281,19 @@ impl std::fmt::Display for ModelDeadlineExceeded {
 
 impl std::error::Error for ModelDeadlineExceeded {}
 
+/// The model answered, and the platform could not record what the answer used. The failure is the platform's, so a run that ends with it
+/// must not be reported as a failed model endpoint.
+#[derive(Debug)]
+pub(super) struct UsageRecordFailed(String);
+
+impl std::fmt::Display for UsageRecordFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "the platform could not record the model response's usage: {}", self.0)
+    }
+}
+
+impl std::error::Error for UsageRecordFailed {}
+
 /// Admission refused a model request because the deployment budget is exhausted.
 /// The controller uses the retry time to keep the durable intent waiting.
 #[derive(Debug)]
@@ -2906,7 +2919,10 @@ impl Worker {
                     reported_cost_micros: None,
                     source: None,
                 };
-                gate.settle(&gate_call, ModelCallOutcome::Completed { usage, receipt: Some(provider_usage_receipt(turn.usage.as_ref())) }).await.map_err(gate_error)?;
+                gate.settle(&gate_call, ModelCallOutcome::Completed { usage, receipt: Some(provider_usage_receipt(turn.usage.as_ref())) })
+                    .await
+                    .map_err(gate_error)
+                    .map_err(|error| anyhow::Error::new(UsageRecordFailed(format!("{error:#}"))))?;
                 self.add_known_usage(turn.usage.as_ref());
                 turn.request_key = request_key;
                 Ok(turn)
