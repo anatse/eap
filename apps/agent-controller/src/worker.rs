@@ -3016,7 +3016,7 @@ impl Worker {
                     .map(|part| part.as_str().map(ToOwned::to_owned))
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(|| anyhow!("command arguments must be strings"))?;
-                self.run_sandbox_command(&command).await
+                self.run_sandbox_command_cut(&command, |output| truncate_command_output(output, MAX_TOOL_OUTPUT)).await
             }
             _ => bail!("unknown worker tool {name}"),
         }
@@ -3081,6 +3081,12 @@ impl Worker {
     }
 
     async fn run_sandbox_command(&self, command: &[String]) -> Result<Value> {
+        self.run_sandbox_command_cut(command, truncate).await
+    }
+
+    /// [`Self::run_sandbox_command`] with the cut of the output chosen by the caller: the commands the worker runs for its own use keep the
+    /// first bytes (`truncate`), the command the model asked for keeps both ends (REQ-HTE-005).
+    async fn run_sandbox_command_cut(&self, command: &[String], cut: impl Fn(&str) -> String) -> Result<Value> {
         let program = command.first().ok_or_else(|| anyhow!("command is empty"))?;
         if !self
             .config
@@ -3117,7 +3123,7 @@ impl Worker {
         );
         Ok(json!({
             "exit_code": output.status.code().unwrap_or(-1),
-            "output": truncate(&output_text)
+            "output": cut(&output_text)
         }))
     }
 
@@ -3403,6 +3409,34 @@ fn truncate(value: &str) -> String {
         cut -= 1;
     }
     format!("{}\n...[truncated {} bytes]...", &value[..cut], value.len() - cut)
+}
+
+/// REQ-HTE-005: the output of a command the model asked for, cut once, when it is written to the history. The end of a build or test log is
+/// where its error and its summary stand, so what stays is the first and the last half of `limit` bytes, each on a character boundary, with
+/// the number of bytes cut between them and a header that gives the size and the line count of the whole output. The header and the mark come
+/// on top of `limit`. Applied to the new result only: a result already in the history is never rewritten, so the prefix of the next request
+/// does not change (the provider's prefix cache keeps hitting).
+fn truncate_command_output(value: &str, limit: usize) -> String {
+    if value.len() <= limit {
+        return value.to_owned();
+    }
+    let mut head = limit / 2;
+    while !value.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = value.len() - (limit - limit / 2);
+    while !value.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!(
+        "[output cut: {} bytes and {} lines in all; the first {head} bytes and the last {} bytes follow]\n{}\n...[{} bytes cut]...\n{}",
+        value.len(),
+        value.lines().count(),
+        value.len() - tail,
+        &value[..head],
+        tail - head,
+        &value[tail..]
+    )
 }
 
 /// A file shown whole up to this many bytes; a longer one is shown from its top, in whole lines, and the model
@@ -5548,6 +5582,27 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    /// REQ-HTE-005 (task 4.5): a command whose output is longer than the limit reaches the model with its beginning and its end. The end
+    /// of a build or test log is where the error and the summary stand; cutting only the end of the log lost exactly that.
+    #[tokio::test]
+    async fn a_long_command_output_reaches_the_model_with_its_last_lines_and_a_header() {
+        let workspace = unique_workspace("long-command-output");
+        fs::create_dir_all(&workspace).unwrap();
+        let worker = worker_with_check_stages(workspace.clone(), Vec::new(), Vec::new());
+        let script = "i=0; while [ $i -lt 5000 ]; do echo \"line $i of the build log with some filler text\"; i=$((i+1)); done; echo 'thread panicked at LAST-MARKER'";
+
+        let result = worker.local_tool("workspace__run_command", json!({"command": ["sh", "-c", script]})).await.unwrap();
+
+        let output = result["output"].as_str().unwrap();
+        assert_eq!(result["exit_code"], 0);
+        assert!(output.contains("LAST-MARKER"), "the end of the output must reach the model: {}", &output[output.len().saturating_sub(200)..]);
+        assert!(output.contains("line 0 of the build log"), "the beginning stays too");
+        assert!(output.contains("bytes cut") && output.contains("5001 lines"), "the header says the output is cut and how long it was: {}", &output[..output.len().min(300)]);
+        assert!(output.len() <= super::MAX_TOOL_OUTPUT + 512, "the cut output fits the limit with its header: {}", output.len());
+        assert!(!output.contains("line 2500 of the build log"), "the middle is what goes");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     /// A cut at a fixed byte count lands inside a multi-byte character for some text, and slicing there panics:
     /// a file in Russian or with `€` in it would end the whole attempt.
     #[test]
@@ -5556,6 +5611,26 @@ mod tests {
         let cut = super::truncate(&text);
         assert!(cut.starts_with("€€€") && cut.contains("[truncated"), "{}", &cut[cut.len().saturating_sub(60)..]);
         assert!(cut.chars().filter(|c| *c == '€').count() * 3 <= super::MAX_TOOL_OUTPUT);
+    }
+
+    /// REQ-HTE-005: the cut from the middle keeps both ends, each on a character boundary whatever the limit, and names the size it cut from.
+    #[test]
+    fn a_command_output_is_cut_from_the_middle_on_character_boundaries() {
+        let text = format!("{}MIDDLE{}", "€".repeat(30_000), "ж".repeat(30_000)); // 90 000 + 6 + 60 000 bytes, no limit a multiple of 2 and 3 at once
+        for limit in [65_536, 65_535, 1_001] {
+            let cut = super::truncate_command_output(&text, limit);
+            assert!(cut.starts_with("[output cut: 150006 bytes and 1 lines in all"), "{limit}: {}", &cut[..80]);
+            assert!(cut.contains("€€€") && cut.ends_with("жжж") && !cut.contains("MIDDLE"), "{limit}: both ends stay and the middle goes");
+            assert!(cut.len() <= limit + 256, "{limit}: {}", cut.len());
+        }
+    }
+
+    /// REQ-HTE-005: an output within the limit is the output, with no header and no mark.
+    #[test]
+    fn a_command_output_within_the_limit_is_returned_unchanged() {
+        let text = "x".repeat(65_536);
+        assert_eq!(super::truncate_command_output(&text, 65_536), text);
+        assert_eq!(super::truncate_command_output("", 65_536), "");
     }
 
     /// The log of a live run says what each call looked at: without it a run of 20 searches and 44 reads could
