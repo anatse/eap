@@ -168,6 +168,21 @@ pub async fn record<'e>(executor: impl PgExecutor<'e>, new: &NewEvidence) -> Res
     Ok(row.into())
 }
 
+/// The change and the task that an agent commit belongs to, if the platform recorded one (EVG-D8): the latest provenance row of the commit
+/// that carries a link. A commit nobody recorded, such as one pushed by a person, has none, and its evidence is still written without them.
+pub async fn links_of_commit<'e>(executor: impl PgExecutor<'e>, repo_id: RepoId, sha: &str) -> Result<(Option<Uuid>, Option<Uuid>)> {
+    let links: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT repository_change_id, agent_task_id FROM agent_provenance \
+         WHERE repo_id = $1 AND commit_sha = $2 AND repository_change_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(sha)
+    .fetch_optional(executor)
+    .await
+    .map_err(|error| Error::Other(format!("evidence persistence failed: {error}")))?;
+    Ok(links.unwrap_or((None, None)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
