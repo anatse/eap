@@ -41,7 +41,7 @@ async function setup(page: Page) {
 
 test("the journal is switched on with a term, and deleting journals needs a second click", async ({ page }) => {
   const calls = await setup(page);
-  await page.goto(`/orgs/${orgId}`);
+  await page.goto(`/orgs/${orgId}?tab=journal`);
   const panel = page.getByTestId("org-run-journal");
 
   await expect(panel.getByRole("checkbox")).not.toBeChecked();

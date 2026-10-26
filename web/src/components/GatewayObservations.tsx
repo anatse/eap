@@ -17,7 +17,9 @@ export function GatewayObservations({ deploymentId }: { deploymentId: string }) 
     setReport(null);
     setFailed(false);
     const request = run ? getRunGatewayObservations(run.repoId, run.runId) : getDeploymentGatewayObservations(deploymentId);
-    void request.then((value) => { if (!cancelled) setReport(value); }, () => { if (!cancelled) setFailed(true); });
+    // A body without the report's shape is a failed read too: it must not take the whole page down, nor read as zero observations.
+    const wellFormed = (value: GatewayObservationReport | null | undefined) => !!value && typeof value.counts === "object" && value.counts !== null && Array.isArray(value.recent_issues);
+    void request.then((value) => { if (!cancelled) { if (wellFormed(value)) setReport(value); else setFailed(true); } }, () => { if (!cancelled) setFailed(true); });
     return () => { cancelled = true; };
   }, [deploymentId, run, revision]);
 

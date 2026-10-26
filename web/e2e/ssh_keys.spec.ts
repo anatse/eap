@@ -64,15 +64,19 @@ test("SSH clone URL, key registration, real SSH clone, and immediate revocation"
     // which only a client-side navigation carries (found by hand: a raw
     // `page.goto` to the same URL leaves both undefined, and the dialog
     // shows the "<clone URL>" placeholder forever).
+    await page.getByPlaceholder(/Find a repository/).fill(fixture.repoPath);
     await page.getByRole("link", { name: fixture.repoPath }).click();
     await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
-    await page.getByRole("button", { name: "Code", exact: true }).click();
+    await page.getByRole("button", { name: "Clone", exact: true }).click();
     // NF-12 follow-up: the fixture repo is now org-scoped, so its real
     // clone address is org-qualified (`resolveRepoAddress`'s own split,
     // matching `orgs.spec.ts`'s identical assertion), not the bare path
     // this used to be when the fixture was org-less.
-    const httpsUrl = `${API_BASE}/${orgSlug}/${fixture.repoPath}.git`;
-    await expect(page.getByText(httpsUrl, { exact: true })).toBeVisible();
+    // The HTTPS base is whatever API address the web app is configured
+    // with (`API_BASE` directly, or the dev server's `/api` proxy), so the
+    // check pins the org-qualified path, not one particular host.
+    const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    await expect(page.getByText(new RegExp(`^https://\\S+/${escaped(orgSlug)}/${escaped(fixture.repoPath)}\\.git$`))).toBeVisible();
     await page.getByRole("button", { name: "SSH", exact: true }).click();
     const sshUrl = `ssh://git@127.0.0.1:2233/${orgSlug}/${fixture.repoPath}.git`;
     await expect(page.getByText(sshUrl, { exact: true })).toBeVisible();

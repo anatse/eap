@@ -235,6 +235,9 @@ impl JenkinsAgentExecutionAdapter {
             "AGENT_WORKER_COMMAND_TIMEOUT_SECONDS".into(),
             worker_config.command_timeout_seconds.clone(),
         );
+        if let Some(hard_cap) = &worker_config.command_hard_cap_seconds {
+            params.insert("AGENT_WORKER_COMMAND_HARD_CAP_SECONDS".into(), hard_cap.clone());
+        }
         params.insert("AGENT_WORKER_TLS_INSECURE".into(), worker_config.tls_insecure.clone());
         if let Some(skills) = &worker_config.skills {
             params.insert("AGENT_WORKER_SKILLS".into(), skills.clone());
@@ -247,6 +250,9 @@ impl JenkinsAgentExecutionAdapter {
         }
         if let Some(input_budget) = &worker_config.input_budget {
             params.insert("AGENT_WORKER_INPUT_BUDGET".into(), input_budget.clone());
+        }
+        if let Some(command_output) = &worker_config.command_output {
+            params.insert("AGENT_WORKER_COMMAND_OUTPUT".into(), command_output.clone());
         }
         if let Some(image) = &worker_config.validation_image {
             params.insert("AGENT_WORKER_VALIDATION_IMAGE".into(), image.clone());

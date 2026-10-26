@@ -86,7 +86,7 @@ export function ProjectPanel({ org, onUpdated }: { org: OrgSummary; onUpdated: (
         value={doc}
         onChange={(e) => setDoc(e.target.value)}
         placeholder={t("project_panel.doc_placeholder")}
-        className="min-h-32 font-mono text-sm"
+        className="min-h-32 text-sm"
       />
 
       <div className="mt-2 flex justify-end">

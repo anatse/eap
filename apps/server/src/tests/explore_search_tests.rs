@@ -137,8 +137,8 @@ use super::*;
     /// A stand-in for the model that has no network and no bundle: a bag of words hashed into 384 dimensions,
     /// so two texts that share words are near. It says nothing about what the real model does; it lets the
     /// indexer, the store and the tool be proved end to end on a real repository and a real database.
-    struct BagOfWordsEmbedder {
-        calls: std::sync::atomic::AtomicUsize,
+    pub(super) struct BagOfWordsEmbedder {
+        pub(super) calls: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -1500,4 +1500,52 @@ use super::*;
         let (code, refused) = get_json_as(&app, Some(&bob), &questions_uri).await;
         assert_eq!(code, StatusCode::FORBIDDEN, "{refused}");
         assert!(!refused.to_string().contains("Where is it?"), "the refusal must not carry a question: {refused}");
+    }
+
+    /// A path-scoped grant sees only its own paths through `semantic_search_files`, as it does through
+    /// `semantic_search_code`: the nearest file lies outside the scope and must not come back.
+    #[tokio::test]
+    async fn semantic_search_files_returns_only_the_paths_of_a_path_scoped_grant() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        state.embedder = Arc::new(BagOfWordsEmbedder { calls: std::sync::atomic::AtomicUsize::new(0) });
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Scope Org", common::OrgSlug::new(format!("scope_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = create_repo_in_org(&state, org_id, &format!("scope-{}", Uuid::new_v4().simple())).await;
+        bind_and_invalidate(&state, org_id, "scoped-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+
+        let model = state.embedder.model_id().to_owned();
+        let query = "calibrate the sprocket gearbox";
+        for (path, words) in [("src/other/near.md", query.to_owned()), ("src/mine/far.md", format!("{query} alpha beta gamma"))] {
+            let vector = state.embedder.embed(&[format!("query: {words}")]).await.unwrap().remove(0);
+            let sha = format!("{:040x}", Uuid::new_v4().as_u128());
+            state.vector_index.upsert_file_embedding(repo_id, path, &sha, &sha, &model, &vector).await.unwrap();
+        }
+
+        let scoped = auth::pat::create_agent_scoped(
+            &pool,
+            "scoped-agent",
+            "scoped agent",
+            None,
+            auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: Some(vec!["src/mine/**".to_owned()]), tool_allowlist: None, agent_run_id: None },
+        )
+        .await
+        .unwrap();
+        let open = auth::pat::create_agent(&pool, "scoped-agent", "open agent", None).await.unwrap();
+        let app = build_app(state.clone());
+        let session = mcp_initialize(&app).await;
+        let paths_for = |token: String| {
+            let app = app.clone();
+            let session = session.clone();
+            async move {
+                let called = mcp_call_tool(&app, &session, Some(&format!("Bearer {token}")), "semantic_search_files", serde_json::json!({ "repo_id": repo_id.as_uuid(), "query": query, "limit": 5 })).await;
+                let hits = called["result"]["structuredContent"]["hits"].as_array().unwrap_or_else(|| panic!("semantic_search_files failed: {called}")).clone();
+                hits.iter().map(|hit| hit["path"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(paths_for(open.token).await, vec!["src/other/near.md", "src/mine/far.md"], "without a scope both files come back, the nearest first");
+        assert_eq!(paths_for(scoped.token).await, vec!["src/mine/far.md"], "a path-scoped grant gets only the file inside its scope");
     }

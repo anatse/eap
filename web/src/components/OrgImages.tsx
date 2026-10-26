@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Plus, Search } from "lucide-react";
+import { Database, Plus, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   createCatalogEntity,
@@ -452,7 +452,7 @@ function StackTagsEditor({ orgId }: { orgId: string }) {
 
 // ---- the sections ----------------------------------------------------------------------------------------------------------------------
 
-export function OrgImagesSections({ orgId, entities, onChanged, onDelete, onToggle }: { orgId: string; entities: CatalogEntity[]; onChanged: () => void; onDelete: (entity: CatalogEntity) => void; onToggle: (entity: CatalogEntity) => void }) {
+export function OrgImagesSections({ orgId, entities, usage, onChanged, onDelete, onToggle }: { orgId: string; entities: CatalogEntity[]; usage?: (image: CatalogEntity) => number; onChanged: () => void; onDelete: (entity: CatalogEntity) => void; onToggle: (entity: CatalogEntity) => void }) {
   const { t } = useTranslation();
   const registries = entities.filter((e) => e.kind === "registry" && e.body.deleted !== true);
   const images = entities.filter((e) => e.kind === "image" && e.body.deleted !== true);
@@ -476,79 +476,86 @@ export function OrgImagesSections({ orgId, entities, onChanged, onDelete, onTogg
     }
   }
 
+  // Images grouped under the registry they come from; an image whose registry is gone gets a group of its own.
+  const groups: { registry: CatalogEntity | null; images: CatalogEntity[] }[] = [
+    ...registries.map((registry) => ({ registry, images: images.filter((i) => text(i.body, "registry") === registry.slug) })),
+    { registry: null, images: images.filter((i) => !registries.some((r) => r.slug === text(i.body, "registry"))) },
+  ].filter((g) => g.registry || g.images.length > 0);
+  const quiet = "h-7 px-2 text-xs";
+
   return (
     <>
-      <section data-testid="registries-section">
-        <div className="mb-2 flex items-center justify-between">
-          <h2 className="text-sm font-medium">{t("org_images.registries")}</h2>
-          <Button size="sm" variant="outline" onClick={() => setRegistryDialog({})} data-testid="registry-add"><Plus className="size-3.5" />{t("org_models.add")}</Button>
+      <section className="flex flex-col gap-3" data-testid="images-section">
+        <div className="flex flex-wrap items-center gap-2" data-testid="registries-section">
+          <h2 className="text-sm font-semibold">{t("org_images.images")}</h2>
+          <span className="text-xs text-muted-foreground">{t("org_images.by_registry")}</span>
+          <div className="ml-auto flex gap-2">
+            <Button size="sm" variant="outline" onClick={() => setRegistryDialog({})} data-testid="registry-add"><Plus className="size-3.5" />{t("org_images.registry")}</Button>
+            <Button size="sm" variant="outline" onClick={() => setRegister({})} disabled={registries.length === 0} title={registries.length === 0 ? t("org_images.need_registry") : undefined} data-testid="image-add-by-reference"><Plus className="size-3.5" />{t("org_images.by_reference")}</Button>
+          </div>
         </div>
-        <Card className="p-0">
-          {registries.length === 0 ? <p className="px-4 py-3 text-sm text-muted-foreground">{t("org_models.none_yet")}</p> : (
-            <ul className="divide-y">
-              {registries.map((registry) => (
-                <li key={registry.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-sm" data-testid={`registry-${registry.slug}`}>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-medium">{text(registry.body, "display_name") || registry.slug}</span>
-                      <span className="font-mono text-xs text-muted-foreground">{registry.slug}</span>
-                      <Badge variant={registry.body.enabled === true ? "default" : "secondary"}>{registry.body.enabled === true ? t("org_models.enabled") : t("org_models.disabled")}</Badge>
-                    </div>
-                    <div className="truncate font-mono text-xs">{text(registry.body, "url")}</div>
-                    <div className="text-xs text-muted-foreground">
-                      {t("org_images.filters_line", {
-                        repositories: ((registry.body.discovery as { repositories?: string[] } | undefined)?.repositories ?? []).join(", ") || t("org_images.all"),
-                        tags: (registry.body.discovery as { tag_pattern?: string } | undefined)?.tag_pattern || t("org_images.all"),
-                      })}
-                    </div>
+        {checkError && <p className="text-sm text-destructive" data-testid="image-check-error">{t("org_images.check_failed", { slug: checkError.slug, reason: checkError.reason })}</p>}
+        {groups.length === 0 && <p className="rounded-xl border border-dashed px-4 py-6 text-center text-sm text-muted-foreground">{t("org_models.none_yet")}</p>}
+        {groups.map(({ registry, images: inside }) => (
+          <Card key={registry?.id ?? "none"} className="gap-0 overflow-hidden p-0">
+            {registry ? (
+              <div className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm" data-testid={`registry-${registry.slug}`}>
+                <Database className="size-4 shrink-0 text-muted-foreground" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium">{text(registry.body, "display_name") || registry.slug}</span>
+                    <span className="font-mono text-xs text-muted-foreground">{text(registry.body, "url")}</span>
+                    {registry.body.enabled !== true && <Badge variant="secondary">{t("org_models.disabled")}</Badge>}
                   </div>
-                  <div className="flex items-center gap-2">
-                    <Button size="sm" variant="outline" onClick={() => setSearching(registry)} disabled={registry.body.enabled !== true} data-testid={`registry-search-${registry.slug}`}><Search className="size-3.5" />{t("org_images.search")}</Button>
-                    <Button size="sm" variant="outline" onClick={() => onToggle(registry)}>{registry.body.enabled === true ? t("org_images.disable") : t("org_images.enable")}</Button>
-                    <Button size="sm" variant="outline" onClick={() => setRegistryDialog({ entity: registry })}>{t("org_models.edit")}</Button>
-                    <Button size="sm" variant="outline" onClick={() => onDelete(registry)}>{t("org_models.delete")}</Button>
+                  <div className="text-xs text-muted-foreground">
+                    {t("org_images.filters_line", {
+                      repositories: ((registry.body.discovery as { repositories?: string[] } | undefined)?.repositories ?? []).join(", ") || t("org_images.all"),
+                      tags: (registry.body.discovery as { tag_pattern?: string } | undefined)?.tag_pattern || t("org_images.all"),
+                    })}
                   </div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Card>
-      </section>
-
-      <section data-testid="images-section">
-        <div className="mb-2 flex items-center justify-between">
-          <h2 className="text-sm font-medium">{t("org_images.images")}</h2>
-          <Button size="sm" variant="outline" onClick={() => setRegister({})} disabled={registries.length === 0} title={registries.length === 0 ? t("org_images.need_registry") : undefined} data-testid="image-add-by-reference"><Plus className="size-3.5" />{t("org_images.by_reference")}</Button>
-        </div>
-        {checkError && <p className="mb-2 text-sm text-destructive" data-testid="image-check-error">{t("org_images.check_failed", { slug: checkError.slug, reason: checkError.reason })}</p>}
-        <Card className="p-0">
-          {images.length === 0 ? <p className="px-4 py-3 text-sm text-muted-foreground">{t("org_models.none_yet")}</p> : (
-            <ul className="divide-y">
-              {images.map((image) => (
-                <li key={image.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-sm" data-testid={`image-${image.slug}`}>
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium">{text(image.body, "display_name") || image.slug}</span>
-                      <span className="font-mono text-xs text-muted-foreground">{image.slug}</span>
-                      {strings(image.body, "roles").map((role) => <Badge key={role} variant="outline">{role}</Badge>)}
-                      {strings(image.body, "stack_tags").map((tag) => <Badge key={tag} variant="secondary">{tag}</Badge>)}
-                    </div>
-                    <div className="truncate font-mono text-xs" title={text(image.body, "reference")}>{shortReference(text(image.body, "reference"))}</div>
-                    <div className="text-xs text-muted-foreground">
-                      {text(image.body, "registry")} · {text(image.body, "source_tag") && `${text(image.body, "source_tag")} · `}
-                      {text(image.body, "verified_at") ? t("org_images.verified_at", { when: new Date(text(image.body, "verified_at")).toLocaleString() }) : t("org_images.not_verified")}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Button size="sm" variant="outline" onClick={() => void check(image)} disabled={checking === image.id} data-testid={`image-check-${image.slug}`}>{checking === image.id ? t("org_models.verifying") : t("org_images.check")}</Button>
-                    <Button size="sm" variant="outline" onClick={() => setEditing(image)}>{t("org_models.edit")}</Button>
-                    <Button size="sm" variant="outline" onClick={() => onDelete(image)}>{t("org_models.delete")}</Button>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Card>
+                </div>
+                <div className="flex items-center gap-1">
+                  <Button size="sm" variant="ghost" className={quiet} onClick={() => setSearching(registry)} disabled={registry.body.enabled !== true} data-testid={`registry-search-${registry.slug}`}><Search className="size-3.5" />{t("org_images.search")}</Button>
+                  <Button size="sm" variant="ghost" className={quiet} onClick={() => onToggle(registry)}>{registry.body.enabled === true ? t("org_images.disable") : t("org_images.enable")}</Button>
+                  <Button size="sm" variant="ghost" className={quiet} onClick={() => setRegistryDialog({ entity: registry })}>{t("org_models.edit")}</Button>
+                  <Button size="sm" variant="ghost" className={quiet} onClick={() => onDelete(registry)}>{t("org_models.delete")}</Button>
+                </div>
+              </div>
+            ) : (
+              <p className="px-4 py-3 text-sm text-muted-foreground">{t("org_images.no_registry_group")}</p>
+            )}
+            {inside.length > 0 && (
+              <ul className="divide-y border-t">
+                {inside.map((image) => {
+                  const used = usage ? usage(image) : null;
+                  const tags = strings(image.body, "stack_tags");
+                  return (
+                    <li key={image.id} className="flex flex-wrap items-center gap-3 py-2 pr-4 pl-11 text-sm" data-testid={`image-${image.slug}`}>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-[13px]">{text(image.body, "display_name") || image.slug}</span>
+                          {text(image.body, "display_name") && <span className="font-mono text-xs text-muted-foreground">{image.slug}</span>}
+                          {strings(image.body, "roles").map((role) => <Badge key={role} variant="outline" className="h-4 px-1.5 font-mono text-[10px]">{role}</Badge>)}
+                          {used !== null && <span className={used ? "text-xs text-muted-foreground" : "text-xs text-amber-600 dark:text-amber-400"}>{used ? t("org_images.used_by", { count: used }) : t("org_images.unused")}</span>}
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-muted-foreground" title={text(image.body, "reference")}>
+                          {shortReference(text(image.body, "reference"))}
+                          {tags.length > 0 && <span className="font-sans"> · {tags.slice(0, 4).join(", ")}{tags.length > 4 ? ` +${tags.length - 4}` : ""}</span>}
+                          <span className="font-sans"> · {text(image.body, "verified_at") ? t("org_images.verified_at", { when: new Date(text(image.body, "verified_at")).toLocaleString() }) : t("org_images.not_verified")}</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <Button size="sm" variant="ghost" className={quiet} onClick={() => void check(image)} disabled={checking === image.id} data-testid={`image-check-${image.slug}`}>{checking === image.id ? t("org_models.verifying") : t("org_images.check")}</Button>
+                        <Button size="sm" variant="ghost" className={quiet} onClick={() => setEditing(image)}>{t("org_models.edit")}</Button>
+                        <Button size="sm" variant="ghost" className={quiet} onClick={() => onDelete(image)}>{t("org_models.delete")}</Button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </Card>
+        ))}
         <StackTagsEditor orgId={orgId} />
       </section>
 

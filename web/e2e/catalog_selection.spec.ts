@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import { openEntity } from "./modelsPage";
 
 // model-catalog-cleanup 2.1 (REQ-MCC-001): the selection lists of the Models page offer only available entities (enabled, ready, not
 // deleted); a value an existing entity already holds stays visible, read-only, when it has stopped being available; when nothing is
@@ -48,7 +49,7 @@ test("a new runtime and a new deployment are offered only what is enabled and re
   await page.goto(`/orgs/${orgId}/models`);
   await expect(page.getByText("dep-on").first()).toBeVisible();
 
-  await page.locator("section", { hasText: "Runtimes" }).getByRole("button", { name: "Add" }).click();
+  await page.getByTestId("schema-add-runtime").click();
   const dialog = page.getByRole("dialog");
   const deployments = dialog.locator("select").filter({ has: page.locator("option", { hasText: "dep-on" }) });
   const profiles = dialog.locator("select").filter({ has: page.locator("option", { hasText: "prof-ready" }) });
@@ -63,9 +64,9 @@ test("a new runtime and a new deployment are offered only what is enabled and re
 
 test("a new deployment is offered only the enabled providers", async ({ page }) => {
   await mock(page, [provider("prov-on", true), provider("prov-off", false)]);
-  await page.goto(`/orgs/${orgId}/models`);
+  await page.goto(`/orgs/${orgId}/models?view=models`);
   await expect(page.getByText("prov-on").first()).toBeVisible();
-  await page.locator("section", { hasText: "Model deployments" }).getByRole("button", { name: "Add" }).click();
+  await page.getByTestId("add-deployment").click();
   const select = page.getByRole("dialog").locator("select").filter({ has: page.locator("option", { hasText: "prov-on" }) });
   const offered = (await options(select)).join("|");
   expect(offered).toContain("prov-on");
@@ -76,7 +77,7 @@ test("with nothing enabled to choose, a hint says what to do", async ({ page }) 
   await mock(page, [provider("prov-on", true), deployment("dep-off", false), profile("prof-draft", false)]);
   await page.goto(`/orgs/${orgId}/models`);
   await expect(page.getByText("dep-off").first()).toBeVisible();
-  await page.locator("section", { hasText: "Runtimes" }).getByRole("button", { name: "Add" }).click();
+  await page.getByTestId("schema-add-runtime").click();
   const hints = page.getByRole("dialog").getByTestId("entity-select-empty");
   await expect(hints).toHaveCount(2);
   await expect(hints.first()).toContainText(/No ready profile|No enabled deployment/);
@@ -85,8 +86,7 @@ test("with nothing enabled to choose, a hint says what to do", async ({ page }) 
 test("an existing runtime keeps showing the deployment that has since been switched off", async ({ page }) => {
   await mock(page, [provider("prov-on", true), deployment("dep-on", true), deployment("dep-off", false), profile("prof-ready", true), runtime("rt", "prof-ready", "dep-off")]);
   await page.goto(`/orgs/${orgId}/models`);
-  const row = page.locator("li").filter({ has: page.getByText("rt", { exact: true }) });
-  await row.getByRole("button", { name: "Edit" }).click();
+  await (await openEntity(page, "rt", true)).getByRole("button", { name: "Edit" }).click();
   const select = page.getByRole("dialog").locator("select").filter({ has: page.locator("option", { hasText: "dep-on" }) });
   // The current value stays, marked, and cannot be chosen again; the enabled one can be.
   await expect(select).toHaveValue("dep-off");
@@ -100,8 +100,19 @@ test("an existing runtime whose deployment has been deleted says so", async ({ p
   // The default list leaves the deleted deployment out altogether: the runtime still names it.
   await mock(page, [provider("prov-on", true), deployment("dep-on", true), profile("prof-ready", true), runtime("rt", "prof-ready", "dep-gone")]);
   await page.goto(`/orgs/${orgId}/models`);
-  await page.locator("li").filter({ has: page.getByText("rt", { exact: true }) }).getByRole("button", { name: "Edit" }).click();
+  await (await openEntity(page, "rt", true)).getByRole("button", { name: "Edit" }).click();
   const select = page.getByRole("dialog").locator("select").filter({ has: page.locator("option", { hasText: "dep-on" }) });
   await expect(select).toHaveValue("dep-gone");
   expect((await options(select)).join("|")).toContain("dep-gone (deleted)");
+});
+
+test("a profile editor exposes readiness instead of an unsupported enabled switch", async ({ page }) => {
+  await mock(page, [profile("prof-ready", true)]);
+  await page.goto(`/orgs/${orgId}/models`);
+  const panel = await openEntity(page, "prof-ready", true);
+  await panel.getByRole("button", { name: "Edit" }).click();
+
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("checkbox", { name: "Ready for dispatch" })).toBeChecked();
+  await expect(dialog.getByRole("checkbox", { name: "Enabled" })).toHaveCount(0);
 });

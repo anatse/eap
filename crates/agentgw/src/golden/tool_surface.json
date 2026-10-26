@@ -1472,6 +1472,74 @@
     }
   },
   {
+    "description": "Compile the Context Pack of a task, of an adopted change or any other (then from its title and description, files read at the tip of the default branch): the platform selects the items by the task's links and by search under a token budget, and returns the manifest (reason, source, digest, token estimate and lane of every item, and what did not fit) with the text of each item",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "agent_task_id": {
+          "description": "A task of an adopted change.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "budget_tokens": {
+          "default": null,
+          "description": "The most the items may add up to, as an estimate of tokens (default 6000).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "hits_per_kind": {
+          "default": null,
+          "description": "Search hits taken from each index (default 20); 0 turns the search lane off.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "repo_id": {
+          "description": "The repository of the task.",
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id",
+        "agent_task_id"
+      ],
+      "type": "object"
+    },
+    "name": "compile_context_pack",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "contents": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The text of each item of `manifest.items`, by its `key`. The manifest itself holds digests only.",
+          "type": "object"
+        },
+        "manifest": {
+          "description": "Schema version 3: every item with its reason, source, digest, tokens and lane; what did not fit; what could not be read."
+        },
+        "task_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "manifest",
+        "contents"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Mark a claimed task done",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2042,6 +2110,14 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "agent_identity_id": {
+          "description": "Stable verified executor identity; different from subject, grant and Run.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "agent_task_id": {
           "format": "uuid",
           "type": [
@@ -3904,6 +3980,14 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "agent_identity_id": {
+          "description": "Stable verified executor identity; different from subject, grant and Run.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "agent_task_id": {
           "format": "uuid",
           "type": [
@@ -6466,10 +6550,30 @@
             "body"
           ],
           "type": "object"
+        },
+        "ProposalRevisionTargetContext": {
+          "properties": {
+            "expected_base_sha": {
+              "type": "string"
+            },
+            "merge_request_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "merge_request_id",
+            "expected_base_sha"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "amendment_target": {
+          "description": "True when the selected target is merged and the request creates a separate amendment MR.",
+          "type": "boolean"
+        },
         "instruction": {
           "description": "What the person asked the agent to write.",
           "type": "string"
@@ -6505,6 +6609,17 @@
         "resume_checkpoint": {
           "description": "The newest proposal loop checkpoint in this run's own recovery chain."
         },
+        "revision_target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalRevisionTargetContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The exact open proposal this human request asks to revise. Empty for a first proposal or a review follow-up."
+        },
         "session_id": {
           "format": "uuid",
           "type": "string"
@@ -6525,7 +6640,8 @@
         "task_id",
         "instruction",
         "messages",
-        "open_review_remarks"
+        "open_review_remarks",
+        "amendment_target"
       ],
       "type": "object"
     }
@@ -8529,6 +8645,169 @@
     }
   },
   {
+    "description": "List agent profiles, runtime roles and assignments for an organization the caller administers; no credentials or secret values are returned",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "organization_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "organization_id"
+      ],
+      "type": "object"
+    },
+    "name": "list_agent_profiles",
+    "outputSchema": {
+      "$defs": {
+        "AgentProfileAssignmentSummary": {
+          "properties": {
+            "effect": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "scope_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scope_kind": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "enabled"
+          ],
+          "type": "object"
+        },
+        "AgentProfileRuntimeSummary": {
+          "properties": {
+            "deployment": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "profile_version": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "role": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "enabled"
+          ],
+          "type": "object"
+        },
+        "AgentProfileSummary": {
+          "properties": {
+            "assignments": {
+              "items": {
+                "$ref": "#/$defs/AgentProfileAssignmentSummary"
+              },
+              "type": "array"
+            },
+            "capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "declared_ready": {
+              "type": "boolean"
+            },
+            "display_name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "image": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "isolation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "purpose": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "runtimes": {
+              "items": {
+                "$ref": "#/$defs/AgentProfileRuntimeSummary"
+              },
+              "type": "array"
+            },
+            "version": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "version",
+            "declared_ready",
+            "capabilities",
+            "runtimes",
+            "assignments"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "organization_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "profiles": {
+          "items": {
+            "$ref": "#/$defs/AgentProfileSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "organization_id",
+        "profiles"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "List durable agent executions for a repository, newest first",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -8557,6 +8836,14 @@
         "AgentRunOutput": {
           "description": "Durable execution state exposed through MCP. The grant secret is returned\nonly by `create_agent_run`; all subsequent reads deliberately omit it.",
           "properties": {
+            "agent_identity_id": {
+              "description": "Stable verified executor identity; different from subject, grant and Run.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "agent_task_id": {
               "format": "uuid",
               "type": [
@@ -10430,6 +10717,13 @@
             },
             "actor_subject": {
               "type": "string"
+            },
+            "agent_identity_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "agent_run_id": {
               "format": "uuid",
@@ -13258,8 +13552,36 @@
   {
     "description": "Ask an agent to write the OpenSpec proposal for a conversation whose exact intent/spec version a person approved; creates one idempotently linked propose task (agent-authored-proposal)",
     "inputSchema": {
+      "$defs": {
+        "ProposalRevisionTargetParam": {
+          "properties": {
+            "expected_base_sha": {
+              "type": "string"
+            },
+            "merge_request_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "merge_request_id",
+            "expected_base_sha"
+          ],
+          "type": "object"
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "amendment_target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalRevisionTargetParam"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "client_event_id": {
           "description": "Stable idempotency key reused by the caller when retrying this request.",
           "type": "string"
@@ -13270,6 +13592,17 @@
         "repo_id": {
           "format": "uuid",
           "type": "string"
+        },
+        "revision_target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalRevisionTargetParam"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Explicit open proposal revision selected by the person. The expected SHA is checked both when\nthe request is recorded and when the worker publishes the revision."
         },
         "session_id": {
           "format": "uuid",
@@ -13291,6 +13624,9 @@
         "created": {
           "type": "boolean"
         },
+        "request_mode": {
+          "type": "string"
+        },
         "task_id": {
           "format": "uuid",
           "type": "string"
@@ -13298,7 +13634,8 @@
       },
       "required": [
         "task_id",
-        "created"
+        "created",
+        "request_mode"
       ],
       "type": "object"
     }
@@ -15250,6 +15587,14 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "agent_identity_id": {
+          "description": "Stable verified executor identity; different from subject, grant and Run.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "agent_task_id": {
           "format": "uuid",
           "type": [

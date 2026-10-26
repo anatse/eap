@@ -339,6 +339,8 @@ struct ManagedWorkerConfig {
     check_command: String,
     allowed_commands: String,
     command_timeout_seconds: String,
+    /// `APP_WORKER_COMMAND_HARD_CAP_SECONDS`: the longest a command may run, however busy it is. None: the worker's own default (an hour).
+    command_hard_cap_seconds: Option<String>,
     tls_insecure: String,
     worker_mode: String,
     /// Serialized profile selected from the immutable ModelDeployment entry.
@@ -355,6 +357,9 @@ struct ManagedWorkerConfig {
     /// The deployment's `input_budget` profile as JSON (`managed-agent-operability`, REQ-MAR-006). None: the
     /// worker receives no variable and uses the default marks.
     input_budget: Option<String>,
+    /// The deployment's `command_output` profile as JSON (`harness-token-economy`, REQ-HTE-005). None: the worker receives no variable and
+    /// uses the default limit.
+    command_output: Option<String>,
     /// ACI28 path B: the image the platform runs a task's declared checks in
     /// (`APP_WORKER_VALIDATION_IMAGE`). None: the worker receives no variable.
     validation_image: Option<String>,
@@ -600,6 +605,13 @@ impl ManagedWorkerConfig {
             anyhow::anyhow!("APP_WORKER_COMMAND_TIMEOUT_SECONDS must be an integer")
         })?;
 
+        let command_hard_cap_seconds = env("APP_WORKER_COMMAND_HARD_CAP_SECONDS");
+        if let Some(raw) = &command_hard_cap_seconds {
+            raw.parse::<u64>().ok().filter(|seconds| *seconds > 0).ok_or_else(|| {
+                anyhow::anyhow!("APP_WORKER_COMMAND_HARD_CAP_SECONDS must be a whole number of seconds above zero")
+            })?;
+        }
+
         let tool_call_mode = match deployment {
             Some(deployment) => tool_call_mode_for(&deployment.compatibility_profile)?.to_owned(),
             None => env("APP_WORKER_MODEL_TOOL_CALL_MODE").unwrap_or_else(|| "standard".into()),
@@ -623,11 +635,12 @@ impl ManagedWorkerConfig {
             check_command: env("APP_WORKER_CHECK_COMMAND").unwrap_or_default(),
             allowed_commands: env("APP_WORKER_ALLOWED_COMMANDS").unwrap_or_else(|| "cargo,git".into()),
             command_timeout_seconds,
+            command_hard_cap_seconds,
             tls_insecure: env("APP_WORKER_TLS_INSECURE").unwrap_or_else(|| "false".into()),
             worker_mode: "coding".into(),
             skills: None,
             stage_skillsets: None,
-            history_max_chars: None, masking: None, input_budget: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None,
             validation_image: env("APP_WORKER_VALIDATION_IMAGE").filter(|image| !image.trim().is_empty()),
             evidence_test_command: env("APP_WORKER_EVIDENCE_TEST_COMMAND").filter(|command| !command.trim().is_empty()),
             process: None,
@@ -641,6 +654,7 @@ impl ManagedWorkerConfig {
             config.history_max_chars = deployment.history.as_ref().map(|h| h.max_chars);
             config.masking = deployment.masking.as_ref().map(serde_json::to_string).transpose()?;
             config.input_budget = deployment.input_budget.as_ref().map(serde_json::to_string).transpose()?;
+            config.command_output = deployment.command_output.as_ref().map(serde_json::to_string).transpose()?;
             config.deployment_trace = Some(format!("{}@{}", deployment.id, deployment.version));
             config
                 .model_url
@@ -1262,7 +1276,9 @@ impl KubernetesJobClient {
             };
             let task = status.agent_task_id.as_deref().or(task_label.as_deref());
             let target = task.zip(operation_key.as_deref()).map(|(task, operation)| DiagnosticTarget { repo: &repo_id, task, operation, run: Some(&run_id) });
-            if let Some(target) = target {
+            // A diagnostic names what is still to happen to a run: once the run has ended there is nothing left to say, and the platform
+            // refuses such a write, so the sweep would warn about it on every pass for the lifetime of the Job.
+            if let Some(target) = target.filter(|_| !is_terminal_agent_run(status.status.as_str())) {
                 match phase {
                     agent_controller_core::JobPhase::Pending => target.report(client, StartDiagnosticCode::WorkerStartPending).await,
                     agent_controller_core::JobPhase::Failed => target.report(client, StartDiagnosticCode::WorkerStartFailed).await,
@@ -1833,6 +1849,7 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_HISTORY_MAX_CHARS", "value": worker_config.history_max_chars.map(|n| n.to_string())},
             {"name": "AGENT_WORKER_MASKING", "value": worker_config.masking},
             {"name": "AGENT_WORKER_INPUT_BUDGET", "value": worker_config.input_budget},
+            {"name": "AGENT_WORKER_COMMAND_OUTPUT", "value": worker_config.command_output},
             {"name": "AGENT_WORKER_VALIDATION_IMAGE", "value": worker_config.validation_image},
             {"name": "AGENT_WORKER_EVIDENCE_TEST_COMMAND", "value": worker_config.evidence_test_command},
             {"name": "AGENT_WORKER_PROCESS", "value": worker_config.process},
@@ -1853,6 +1870,7 @@ fn job_manifest_for_run(
                 "name": "AGENT_WORKER_COMMAND_TIMEOUT_SECONDS",
                 "value": worker_config.command_timeout_seconds
             },
+            {"name": "AGENT_WORKER_COMMAND_HARD_CAP_SECONDS", "value": worker_config.command_hard_cap_seconds},
             {"name": "AGENT_WORKER_TLS_INSECURE", "value": worker_config.tls_insecure}
         ]);
     if let Some(mode) = &worker_config.gateway_mode {
@@ -1904,6 +1922,18 @@ fn job_manifest_for_run(
             .as_array_mut()
             .expect("managed Job environment is an array");
         env.retain(|entry| entry["name"] != "AGENT_WORKER_INPUT_BUDGET");
+    }
+    if worker_config.command_hard_cap_seconds.is_none() {
+        let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .expect("managed Job environment is an array");
+        env.retain(|entry| entry["name"] != "AGENT_WORKER_COMMAND_HARD_CAP_SECONDS");
+    }
+    if worker_config.command_output.is_none() {
+        let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .expect("managed Job environment is an array");
+        env.retain(|entry| entry["name"] != "AGENT_WORKER_COMMAND_OUTPUT");
     }
     // An unset optional variable is left out, so the worker's own default applies.
     body.data["spec"]["template"]["spec"]["containers"][0]["env"]
@@ -4732,7 +4762,7 @@ mod tests {
                 version: Some(1),
             },
             skills: None,
-            history: None, masking: None, input_budget: None, unready_reason: None,
+            history: None, masking: None, input_budget: None, command_output: None, unready_reason: None,
             capabilities: vec![],
             ready: true,
             max_concurrency: 1,
@@ -4824,7 +4854,7 @@ mod tests {
                 id: "model".into(), version: 1, provider: "openai-compatible".into(), model_id: "model".into(),
                 base_url: "https://model.internal/v1".into(), compatibility_profile: "openai-chat-completions-v1".into(),
                 credential_ref: agent_controller_core::SecretRef { store: "kubernetes".into(), name: "model-credentials".into(), version: Some(1) },
-                capabilities: vec!["streaming".into(), "tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1, skills: None, history: None, masking: None, input_budget: None,
+                capabilities: vec!["streaming".into(), "tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1, skills: None, history: None, masking: None, input_budget: None, command_output: None,
              request_timeout_seconds: None, }],
             runtimes: vec![runtime("weak", 1), runtime("strong", 2)],
             assignments: Vec::new(),
@@ -4945,6 +4975,38 @@ mod tests {
             "APP_WORKER_MODEL_ID" => Some("stale-model".into()),
             "APP_WORKER_MODEL_SECRET_NAME" => Some("stale-secret".into()),
             _ => None,
+        }
+    }
+
+    /// Ops task `8f086792`: the hard cap of a command is the controller's setting (`APP_WORKER_COMMAND_HARD_CAP_SECONDS`), sent to the Job only when
+    /// it is set, and a value that is not a whole number above zero stops the controller instead of the worker at its start.
+    #[test]
+    fn a_job_gets_the_command_hard_cap_of_the_controller_and_none_without_one() {
+        let spec = agent_controller_core::ManagedJobSpec {
+            name: "managed-job-hard-cap".into(),
+            operation_key: "managed:repo:hard-cap".into(),
+            image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(),
+            runtime_class: None,
+            cpu_limit: "100m".into(),
+            memory_limit: "256Mi".into(),
+            deadline_seconds: 60,
+        };
+        let env_with = |hard_cap: Option<&'static str>| {
+            move |name: &str| if name == "APP_WORKER_COMMAND_HARD_CAP_SECONDS" { hard_cap.map(str::to_owned) } else { stale_env(name) }
+        };
+        let job_env = |hard_cap: Option<&'static str>| {
+            let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment_for_test("ollama-json-content-v1"), &env_with(hard_cap)).unwrap();
+            let manifest = serde_json::to_value(job_manifest_for_run(&spec, "s", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
+            manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap().clone()
+        };
+        assert!(!job_env(None).iter().any(|e| e["name"] == "AGENT_WORKER_COMMAND_HARD_CAP_SECONDS"), "no setting, no variable");
+        let env = job_env(Some("7200"));
+        let value = env.iter().find(|e| e["name"] == "AGENT_WORKER_COMMAND_HARD_CAP_SECONDS").expect("the setting must reach the Job")["value"].as_str().unwrap().to_owned();
+        assert_eq!(value, "7200");
+        for bad in ["0", "-5", "an hour", "1.5"] {
+            let error = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment_for_test("ollama-json-content-v1"), &env_with(Some(bad))).unwrap_err();
+            assert!(error.to_string().contains("APP_WORKER_COMMAND_HARD_CAP_SECONDS"), "{bad}: {error}");
         }
     }
 
@@ -5324,13 +5386,13 @@ mod tests {
             task_prompt: recovery.task_prompt.clone(),
             check_command: "cargo test".into(),
             allowed_commands: "cargo,git".into(),
-            command_timeout_seconds: "300".into(),
+            command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             tls_insecure: "false".into(),
             model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256,
             worker_mode: "coding".into(),
             skills: None,
             stage_skillsets: None,
-            history_max_chars: None, masking: None, input_budget: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None,
             process: None, advisor: None,
             validation_image: None,
             evidence_test_command: None,
@@ -5383,10 +5445,10 @@ mod tests {
             platform_url: "https://platform.internal:8080".into(), repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
             base_ref: "master".into(), model_url: "https://model.internal/v1".into(), model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(), model_secret_key: "api_key".into(), task_prompt: "Implement the task".into(),
-            check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(),
+            check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256, worker_mode: "coding".into(), skills: None,
             stage_skillsets: None,
-            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None, gateway_url: None, gateway_mode: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None, gateway_url: None, gateway_mode: None,
         }
     }
 
@@ -5764,7 +5826,7 @@ mod tests {
             task_prompt: "Implement the task".into(),
             check_command: "cargo test".into(),
             allowed_commands: "cargo,git".into(),
-            command_timeout_seconds: "300".into(),
+            command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             tls_insecure: "false".into(),
             model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256,
             worker_mode: "coding".into(),
@@ -5773,7 +5835,7 @@ mod tests {
                 "entity_id": "skillset-1", "skillset": "stage-brief", "version": 2,
                 "content_hash": "sha256", "content": {"notes": "pinned notes"}
             }]).to_string()),
-            history_max_chars: None, masking: None, input_budget: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None,
             process: None, advisor: None,
             validation_image: None,
             evidence_test_command: None,
@@ -5866,13 +5928,13 @@ mod tests {
             task_prompt: "Explain the task".into(),
             check_command: "cargo test".into(),
             allowed_commands: "cargo,git".into(),
-            command_timeout_seconds: "300".into(),
+            command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             tls_insecure: "false".into(),
             model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256,
             worker_mode: "explore".into(),
             skills: Some(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#.into()),
             stage_skillsets: None,
-            history_max_chars: None, masking: None, input_budget: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None,
             process: None, advisor: None,
             validation_image: Some("registry.internal/validation:1".into()),
             evidence_test_command: Some("cargo test -p {package} {name} -- --exact".into()),
@@ -6017,6 +6079,35 @@ mod tests {
         let parsed: agent_controller_core::InputBudgetProfile = serde_json::from_str(&value).unwrap();
         assert_eq!(parsed, agent_controller_core::InputBudgetProfile { high_chars: 200_000, low_chars: 150_000 });
         assert!(!env.iter().any(|e| e["name"] == "AGENT_WORKER_MASKING"), "the marks are not the masking window");
+    }
+
+    /// REQ-HTE-005 (task 4.5): the command output limit on the deployment card reaches the Job as `AGENT_WORKER_COMMAND_OUTPUT`, and a deployment
+    /// without one sends no variable, so the worker's default limit applies.
+    #[test]
+    fn a_job_gets_the_command_output_limit_of_its_deployment_and_none_without_one() {
+        let spec = agent_controller_core::ManagedJobSpec {
+            name: "managed-job-command-output".into(),
+            operation_key: "managed:repo:command-output".into(),
+            image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(),
+            runtime_class: None,
+            cpu_limit: "100m".into(),
+            memory_limit: "256Mi".into(),
+            deadline_seconds: 60,
+        };
+        let env = |deployment: &agent_controller_core::ModelDeployment| {
+            let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), deployment, &stale_env).unwrap();
+            let manifest = serde_json::to_value(job_manifest_for_run(&spec, "s", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
+            manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap().clone()
+        };
+        let mut deployment = deployment_for_test("ollama-json-content-v1");
+        assert!(!env(&deployment).iter().any(|e| e["name"] == "AGENT_WORKER_COMMAND_OUTPUT"), "no limit, no variable");
+        deployment.command_output = Some(agent_controller_core::CommandOutputProfile { max_bytes: 20_000 });
+        let env = env(&deployment);
+        let value = env.iter().find(|e| e["name"] == "AGENT_WORKER_COMMAND_OUTPUT").expect("the limit must reach the Job")["value"].as_str().unwrap().to_owned();
+        let parsed: agent_controller_core::CommandOutputProfile = serde_json::from_str(&value).unwrap();
+        assert_eq!(parsed, agent_controller_core::CommandOutputProfile { max_bytes: 20_000 });
+        assert!(!env.iter().any(|e| e["name"] == "AGENT_WORKER_INPUT_BUDGET"), "the limit is not the input marks");
     }
 
     /// REQ-ACI-018: the Job carries the process its profile names -- the catalog's document, not the
@@ -6324,7 +6415,7 @@ mod tests {
                 ready: true,
                 max_concurrency: 1,
                 skills: None,
-                history: None, masking: None, input_budget: None, unready_reason: None,
+                history: None, masking: None, input_budget: None, command_output: None, unready_reason: None,
              request_timeout_seconds: None, }],
             runtimes: vec![agent_controller_core::ProfileRuntime {
                 profile_id: "rust".into(),
@@ -6790,6 +6881,48 @@ mod tests {
             assert!(recorded.iter().any(|fact| fact["code"] == expected && fact["run_id"] == "run-1" && fact["operation_key"] == "managed:r:t"), "{recorded:?}");
             platform_server.abort(); kube_server.abort();
         }
+    }
+
+    /// A managed Job whose Agent Run has already ended is not restarted by a diagnostic: an ended run has nothing left to be told,
+    /// the platform answers such a write with 400, and the sweep runs every few seconds, so the warning would never stop. A Job whose
+    /// run has not ended still reports its failed start.
+    #[tokio::test]
+    async fn an_ended_run_takes_no_start_diagnostic_from_a_failed_job_but_an_unfinished_one_does() {
+        use axum::{body::Bytes, http::{Method, Uri}};
+        async fn platform(State(facts): State<Arc<Mutex<Vec<serde_json::Value>>>>, method: Method, uri: Uri, body: Bytes) -> axum::Json<serde_json::Value> {
+            if uri.path().ends_with("/start-diagnostics") {
+                facts.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+            }
+            if method == Method::GET { axum::Json(serde_json::json!({"status": "failed", "agent_task_id": "t"})) }
+            else { axum::Json(serde_json::json!({})) }
+        }
+        async fn kubernetes(State(status): State<serde_json::Value>, uri: Uri) -> axum::Json<serde_json::Value> {
+            if uri.path().ends_with("/jobs") {
+                axum::Json(serde_json::json!({"kind": "JobList", "apiVersion": "batch/v1", "metadata": {}, "items": [{
+                    "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "worker", "namespace": "ns",
+                        "labels": {"platform.example/managed-run": "run-1", "platform.example/managed-repo": "r", "platform.example/managed-task": "t"},
+                        "annotations": {"platform.example/operation-key": "managed:r:t"}}, "status": status
+                }]}))
+            } else { axum::Json(serde_json::json!({"kind": "SecretList", "apiVersion": "v1", "metadata": {}, "items": []})) }
+        }
+        let facts = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(platform).with_state(facts.clone());
+        let platform_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().fallback(kubernetes).with_state(serde_json::json!({"failed": 1}));
+        let kube_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = kube::Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap();
+        let api = |group: &str, kind: &str| Api::<DynamicObject>::namespaced_with(client.clone(), "ns", &ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(group, "v1", kind)));
+        let cluster = KubernetesJobClient { jobs: api("batch", "Job"), secrets: api("", "Secret"), namespace: "ns".into() };
+        // The run is read as `failed` above: the sweep must report nothing of the start to it.
+        cluster.managed_jobs(&PlatformTaskClient::new(&base, "pat").unwrap()).await.unwrap();
+        platform_server.abort(); kube_server.abort();
+        let recorded = facts.lock().unwrap();
+        assert!(recorded.is_empty(), "an ended run takes no start diagnostic: {recorded:?}");
     }
 
     /// REQ-STS-003: an open task without an intent goes through the same selection as the event that opened it. With no profile

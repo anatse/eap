@@ -1,4 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { Maximize2, Minus, Plus } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import mermaid from "mermaid";
 import { ensureInitialized } from "../lib/mermaidInit";
 
@@ -34,10 +36,28 @@ export interface ArchitectureDiagramNode {
 /// automatically — a real, named gap, not an oversight: see
 /// `tasks/phase-8-context.md`'s 2026-08-25 entry).
 export function ArchitectureDiagram({ mermaidSource, nodes }: { mermaidSource: string; nodes: ArchitectureDiagramNode[] }) {
+  const { t } = useTranslation();
   const rawId = useId();
   const id = `arch-diagram-${rawId.replace(/[^a-zA-Z0-9]/g, "")}`;
   const containerRef = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
+  // The diagram is a graph meant for reading, not a fixed postage stamp:
+  // it starts filling the card's width, and zoom scales from there.
+  // Applies straight to the rendered svg's width (height follows
+  // automatically), so mermaid's own max-width inline style needs
+  // overriding after every render.
+  const [zoom, setZoom] = useState(1);
+  // Bumped after mermaid's async render replaces the svg, so the sizing
+  // effect below re-runs over the fresh markup too.
+  const [rendered, setRendered] = useState(0);
+
+  useEffect(() => {
+    const svg = containerRef.current?.querySelector("svg");
+    if (!svg) return;
+    svg.style.maxWidth = "none";
+    svg.style.width = `${zoom * 100}%`;
+    svg.style.height = "auto";
+  }, [zoom, mermaidSource, nodes, error, rendered]);
 
   useEffect(() => {
     ensureInitialized();
@@ -73,6 +93,7 @@ export function ArchitectureDiagram({ mermaidSource, nodes }: { mermaidSource: s
           target.parentNode.insertBefore(anchor, target);
           anchor.appendChild(target);
         }
+        setRendered((v) => v + 1);
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
       }
@@ -90,5 +111,39 @@ export function ArchitectureDiagram({ mermaidSource, nodes }: { mermaidSource: s
       </pre>
     );
   }
-  return <div ref={containerRef} className="my-2 overflow-x-auto [&_svg]:mx-auto" />;
+  return (
+    <div className="my-2">
+      <div className="mb-1 flex items-center justify-end gap-1">
+        <span className="mr-auto text-xs text-muted-foreground">{Math.round(zoom * 100)}%</span>
+        <button
+          type="button"
+          onClick={() => setZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))}
+          aria-label={t("repo_architecture_page.zoom_in", { defaultValue: "Увеличить" })}
+          title={t("repo_architecture_page.zoom_in", { defaultValue: "Увеличить" })}
+          className="inline-flex size-7 items-center justify-center rounded-md border text-muted-foreground hover:bg-accent/40 hover:text-foreground"
+        >
+          <Plus className="size-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}
+          aria-label={t("repo_architecture_page.zoom_out", { defaultValue: "Уменьшить" })}
+          title={t("repo_architecture_page.zoom_out", { defaultValue: "Уменьшить" })}
+          className="inline-flex size-7 items-center justify-center rounded-md border text-muted-foreground hover:bg-accent/40 hover:text-foreground"
+        >
+          <Minus className="size-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setZoom(1)}
+          aria-label={t("repo_architecture_page.zoom_reset", { defaultValue: "Сбросить масштаб" })}
+          title={t("repo_architecture_page.zoom_reset", { defaultValue: "Сбросить масштаб" })}
+          className="inline-flex size-7 items-center justify-center rounded-md border text-muted-foreground hover:bg-accent/40 hover:text-foreground"
+        >
+          <Maximize2 className="size-3.5" />
+        </button>
+      </div>
+      <div ref={containerRef} className="overflow-x-auto" />
+    </div>
+  );
 }

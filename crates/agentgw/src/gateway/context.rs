@@ -267,7 +267,7 @@ impl AgentGateway {
         let internal = |what: &str, e: &dyn std::fmt::Display| McpError::internal_error(format!("failed to read {what}: {e}"), None);
         // The commit the human approved (the proposal branch tip recorded in the execution
         // plan); a change without a plan falls back to its repository snapshot.
-        let row: Option<(String, Uuid, Option<String>, Option<String>)> = sqlx::query_as("SELECT change.slug, change.repo_id, plan.approved_proposal_commit_sha, snapshot.base_sha FROM spec_change change LEFT JOIN spec_execution_plan plan ON plan.spec_change_id = change.id LEFT JOIN spec_change_snapshot snapshot ON snapshot.spec_change_id = change.id AND snapshot.repo_id = change.repo_id WHERE change.id = $1 AND change.system_id = $2")
+        let row: Option<(String, Uuid, Option<String>, Option<String>)> = sqlx::query_as("SELECT change.slug, change.repo_id, plan.approved_proposal_commit_sha, snapshot.base_sha FROM spec_change change LEFT JOIN LATERAL (SELECT approved_proposal_commit_sha FROM spec_execution_plan WHERE spec_change_id = change.id ORDER BY version DESC LIMIT 1) plan ON TRUE LEFT JOIN spec_change_snapshot snapshot ON snapshot.spec_change_id = change.id AND snapshot.repo_id = change.repo_id WHERE change.id = $1 AND change.system_id = $2")
             .bind(spec_change_id).bind(system_id).fetch_optional(&self.db_pool).await.map_err(|e| internal("the change pin", &e))?;
         let Some((slug, repo_uuid, approved, snapshot)) = row else { return Ok(serde_json::json!({ "available": false, "reason": "the change was not found" })) };
         let (base_sha, pinned_by) = match (approved, snapshot) {
@@ -305,17 +305,26 @@ impl AgentGateway {
     /// task cites (in the approved change text `change_material` already read);
     /// the content is read at the pack's own source commit. A named file that is
     /// absent or outside the caller's path scope is reported with `found: false`,
-    /// never dropped, so the reader can see the scope was not silently smaller.
+    /// never dropped, so the reader can see the scope was not silently smaller; the
+    /// entry of a file outside the path scope carries no path.
     pub(crate) async fn edit_scope(&self, repo_id: RepoId, source_sha: &str, task_text: &str, change: &serde_json::Value, claims: &Claims) -> Result<Vec<serde_json::Value>, McpError> {
         const MAX_FILE_BYTES: usize = 64 * 1024;
         let spec_texts: Vec<&str> = change.get("files").and_then(serde_json::Value::as_array).into_iter().flatten()
             .filter(|file| file.get("path").and_then(serde_json::Value::as_str).is_some_and(|path| path.contains("/specs/")))
             .filter_map(|file| file.get("content").and_then(serde_json::Value::as_str)).collect();
         let Ok(commit) = common::Oid::new(source_sha.to_owned()) else { return Ok(Vec::new()) };
-        // Where each path came from: the requirements' own `Источник:` first, then the files
+        // Where each path came from: the requirements' own `Источник:` first, then the paths the text names, then the files
         // that define the symbols the task names (exact name only -- the index matches by
         // substring, and a neighbour of the name is not the thing the task means).
+        let visible = |path: &str| claims.agent_scope.path_globs.as_ref().is_none_or(|globs| globs.iter().any(|glob| path_glob_matches(path, glob)));
+        let mut crowded: Vec<String> = Vec::new();
         let mut wanted: Vec<(String, String, Vec<usize>)> = edit_scope::source_file_paths(task_text, &spec_texts).into_iter().map(|path| (path, "source".to_owned(), Vec::new())).collect();
+        // A path the text names in backticks is a file the task is about, as much as the one a requirement cites (context-fabric 4.6).
+        for path in edit_scope::named_file_paths(task_text) {
+            if !wanted.iter().any(|(known, _, _)| *known == path) {
+                wanted.push((path, "named_path".to_owned(), Vec::new()));
+            }
+        }
         for name in edit_scope::symbol_names(task_text) {
             let found = self.code_intel.find_occurrences(repo_id, &name, true).await
                 .map_err(|e| McpError::internal_error(format!("failed to query the code index: {e}"), None))?;
@@ -334,7 +343,7 @@ impl AgentGateway {
             }
             // The code index is built on demand and may be empty or stale; a symbol it does not
             // know is looked for as text in the commit's own files instead (REQ-ACI-009).
-            if taken == 0 {
+            if taken == 0 && edit_scope::looks_like_identifier(&name) {
                 let limits = git::GrepLimits {
                     exclude_prefixes: [".git", "target", "vendor", "node_modules", "dist"].map(str::to_owned).to_vec(),
                     max_hits: 2_000,
@@ -347,6 +356,17 @@ impl AgentGateway {
                     .filter(|hit| edit_scope::repository_relative(&hit.path))
                     .map(|hit| edit_scope::LineHit { path: hit.path, line: hit.line, text: hit.text })
                     .collect();
+                // A name found in many files is a place only where it is defined; with no definition it is a word, it is said as such and leads to no file (CF-D9, CF-D12).
+                let hits = if edit_scope::is_crowded(&hits, visible) {
+                    let defining = edit_scope::defining_hits(&name, &hits, visible);
+                    if defining.is_empty() {
+                        crowded.push(name);
+                        continue;
+                    }
+                    defining
+                } else {
+                    hits
+                };
                 let pinned: Vec<String> = wanted.iter().map(|(path, _, _)| path.clone()).collect();
                 for located in edit_scope::locate(&name, &hits, &pinned) {
                     match wanted.iter_mut().find(|(path, _, _)| *path == located.path) {
@@ -359,7 +379,7 @@ impl AgentGateway {
         wanted.truncate(edit_scope::MAX_SCOPE_PATHS);
         let mut scope = Vec::new();
         for (path, via, anchors) in wanted {
-            let in_scope = claims.agent_scope.path_globs.as_ref().is_none_or(|globs| globs.iter().any(|glob| path_glob_matches(&path, glob)));
+            let in_scope = visible(&path);
             let blob = if in_scope {
                 self.git_backend.read_blob_at_path(repo_id, commit.clone(), &path).await.map_err(|e| McpError::internal_error(format!("failed to read {path}: {e}"), None))?
             } else { None };
@@ -369,8 +389,14 @@ impl AgentGateway {
                     let excerpt = edit_scope::excerpt(&String::from_utf8_lossy(&bytes), &anchors, MAX_FILE_BYTES);
                     serde_json::json!({ "path": path, "via": via, "found": true, "source_sha": source_sha, "truncated": excerpt.truncated, "line_ranges": excerpt.line_ranges, "total_lines": excerpt.total_lines, "content": excerpt.content })
                 }
-                None => serde_json::json!({ "path": path, "via": via, "found": false, "source_sha": source_sha, "reason": if in_scope { "not_found" } else { "path_scope" } }),
+                // The path of a file the token may not see is itself out of reach (REQ-CFB-004): the entry says that something is hidden and no more.
+                None if !in_scope => serde_json::json!({ "via": via, "found": false, "source_sha": source_sha, "reason": "path_scope" }),
+                None => serde_json::json!({ "path": path, "via": via, "found": false, "source_sha": source_sha, "reason": "not_found" }),
             });
+        }
+        // The name of a crowded symbol carries no path: it is the task's own word, and nothing the caller may not see.
+        for name in crowded {
+            scope.push(serde_json::json!({ "symbol": name, "via": format!("search:{name}"), "found": false, "source_sha": source_sha, "reason": "ambiguous_symbol" }));
         }
         Ok(scope)
     }

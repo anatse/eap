@@ -8,7 +8,7 @@ export function TaskStatusBadge({ status }: { status: TaskStatus }) {
   const { t } = useTranslation();
   if (status === "done") {
     return (
-      <Badge variant="secondary" className="gap-1 text-[10px] text-emerald-700">
+      <Badge variant="secondary" className="gap-1 text-[10px] text-emerald-700 dark:text-emerald-300">
         <CheckCircle2 className="size-3" aria-hidden="true" />
         {t("repo_spec_page.task.status_done")}
       </Badge>
@@ -16,7 +16,7 @@ export function TaskStatusBadge({ status }: { status: TaskStatus }) {
   }
   if (status === "in_progress") {
     return (
-      <Badge variant="outline" className="gap-1 text-[10px] text-amber-700">
+      <Badge variant="outline" className="gap-1 text-[10px] text-amber-700 dark:text-amber-300">
         <LoaderCircle className="size-3" aria-hidden="true" />
         {t("repo_spec_page.tasks_in_progress")}
       </Badge>
@@ -44,20 +44,20 @@ export function RequirementStatusBadge({ status }: { status: "accepted" | "in_ch
   const { t } = useTranslation();
   if (status === "provisional") {
     return (
-      <Badge variant="secondary" className="border-amber-500/40 bg-amber-500/15 text-[10px] text-amber-700">
+      <Badge variant="secondary" className="border-amber-500/40 bg-amber-500/15 text-[10px] text-amber-700 dark:text-amber-300">
         {t("repo_spec_page.requirement.status_provisional")}
       </Badge>
     );
   }
   if (status === "in_change") {
     return (
-      <Badge variant="outline" className="text-[10px] text-sky-700">
+      <Badge variant="outline" className="text-[10px] text-sky-700 dark:text-sky-300">
         {t("repo_spec_page.requirement.status_in_change")}
       </Badge>
     );
   }
   return (
-    <Badge variant="secondary" className="text-[10px] text-emerald-700">
+    <Badge variant="secondary" className="text-[10px] text-emerald-700 dark:text-emerald-300">
       {t("repo_spec_page.requirement.status_accepted")}
     </Badge>
   );

@@ -39,20 +39,25 @@ test("a real MCP-recorded agent action is visible on the Agent Activity page", a
   const fixture = await seedAgentActivityFixture(accessToken!, org.id);
 
   await page.goto("/");
+  await page.getByPlaceholder(/Find a repository/).fill(fixture.repoPath);
   await page.getByRole("link", { name: fixture.repoPath }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/tree$`));
 
   await page.getByRole("link", { name: "Agent activity" }).click();
   await expect(page).toHaveURL(new RegExp(`/repos/${fixture.repoId}/agent-activity$`));
 
-  const row = page.locator("li", { hasText: "propose_file_change" });
-  await expect(row).toBeVisible();
-  // "human", not "agent" -- the fixture mints its PAT through the real
+  // The list names the action for a person ("Agent proposed a code
+  // change"); the raw action name and the branch live in the selected
+  // entry's "Technical details".
+  await expect(page.getByRole("button", { name: /Agent proposed a code change/ })).toBeVisible();
+  // "Human", not "agent" -- the fixture mints its PAT through the real
   // self-service `POST /pats` route (the only one the public REST API
   // exposes), which always mints a human-kind token
   // (`auth::pat::create_agent` has no REST surface at all today). A
   // real, honest reflection of what this fixture can actually produce,
   // not an assumption.
-  await expect(row.getByText("human", { exact: true })).toBeVisible();
-  await expect(row.getByText(fixture.branch, { exact: true })).toBeVisible();
+  await expect(page.getByText(/Human\s*via MCP/).first()).toBeVisible();
+  await page.getByText("Technical details").click();
+  await expect(page.locator("dd", { hasText: "propose_file_change" })).toBeVisible();
+  await expect(page.locator("dd", { hasText: fixture.branch })).toBeVisible();
 });

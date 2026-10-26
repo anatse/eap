@@ -489,6 +489,7 @@ mod tests {
             ("history", json!({"max_chars": 100, "future_field": 1})),
             ("masking", json!({"window_rounds": 2, "min_chars": 700, "future_field": 1})),
             ("input_budget", json!({"high_chars": 200_000, "low_chars": 150_000, "future_field": 1})),
+            ("command_output", json!({"max_bytes": 20_000, "future_field": 1})),
         ];
         for (name, bad) in profiles {
             let mut entities = with_a_set("Set words.", 1);
@@ -523,6 +524,22 @@ mod tests {
         }
         let catalog = build_test_catalog(&entities, &HashSet::new());
         assert_eq!(catalog.deployments[0].input_budget, Some(agent_controller_core::InputBudgetProfile { high_chars: 200_000, low_chars: 150_000 }));
+        assert!(DispatchCatalog::from_json(&serde_json::to_vec(&catalog).unwrap()).is_ok());
+    }
+
+    /// REQ-HTE-005 (task 4.5): the command output limit on the deployment card is what the controller's catalog holds; without it the field is
+    /// absent from the feed, so a controller older than the field still reads it.
+    #[test]
+    fn the_command_output_limit_of_a_deployment_reaches_the_controller_catalog() {
+        let mut entities = with_a_set("Set words.", 1);
+        let before = build_test_catalog(&entities, &HashSet::new());
+        assert_eq!(before.deployments[0].command_output, None, "no field: the default limit");
+        assert!(!serde_json::to_string(&before).unwrap().contains("command_output"), "no limit adds no key to the feed");
+        for e in entities.iter_mut().filter(|e| e.kind == CatalogKind::Deployment) {
+            e.body["command_output"] = json!({"max_bytes": 20_000});
+        }
+        let catalog = build_test_catalog(&entities, &HashSet::new());
+        assert_eq!(catalog.deployments[0].command_output, Some(agent_controller_core::CommandOutputProfile { max_bytes: 20_000 }));
         assert!(DispatchCatalog::from_json(&serde_json::to_vec(&catalog).unwrap()).is_ok());
     }
 

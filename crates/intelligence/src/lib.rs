@@ -1134,20 +1134,27 @@ impl PgVectorIndex {
     /// The windows of code nearest to the query by cosine distance, at most `per_file` of any one file (a
     /// long file whose windows are all near must not fill the answer), nearest first.
     pub async fn search_code_chunks(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64, per_file: i64, include_tests: bool) -> Result<Vec<SemanticCodeHit>> {
+        self.search_code_chunks_in(&[repo_id], model_id, query_embedding, limit, per_file, include_tests).await
+    }
+
+    /// The same search over several repositories in one query: the caller passes only the repositories it may read,
+    /// and the repository filter and the `LIMIT` are in the same SQL, so a repository outside the list never competes for a place.
+    pub async fn search_code_chunks_in(&self, repo_ids: &[RepoId], model_id: &str, query_embedding: &[f32], limit: i64, per_file: i64, include_tests: bool) -> Result<Vec<SemanticCodeHit>> {
         let vector = pgvector::Vector::from(query_embedding.to_vec());
         // The HNSW index is approximate and the repository filter is applied after it: with the default search
         // width (40) the true nearest window of a repository can be missed, which a search over thousands of
         // similar windows of code does see. A wider search for this query only.
         let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start a code chunk search: {e}")))?;
         sqlx::query("SET LOCAL hnsw.ef_search = 400").execute(&mut *tx).await.map_err(|e| Error::Other(format!("failed to widen the vector search: {e}")))?;
-        let rows: Vec<(String, String, i32, i32, String, bool, f64)> = sqlx::query_as(
-            "SELECT path, blob_oid, start_line, end_line, preview, is_test, distance FROM (
-                 SELECT path, blob_oid, start_line, end_line, preview, is_test, (embedding <=> $3) AS distance,
-                        ROW_NUMBER() OVER (PARTITION BY path ORDER BY embedding <=> $3) AS rank_in_file
-                   FROM (SELECT * FROM code_chunk_embedding WHERE repo_id = $1 AND model_id = $2 AND ($7 OR NOT is_test) ORDER BY embedding <=> $3 LIMIT $4) nearest
+        type CodeHitRow = (Uuid, String, String, i32, i32, String, bool, f64);
+        let rows: Vec<CodeHitRow> = sqlx::query_as(
+            "SELECT repo_id, path, blob_oid, start_line, end_line, preview, is_test, distance FROM (
+                 SELECT repo_id, path, blob_oid, start_line, end_line, preview, is_test, (embedding <=> $3) AS distance,
+                        ROW_NUMBER() OVER (PARTITION BY repo_id, path ORDER BY embedding <=> $3) AS rank_in_file
+                   FROM (SELECT * FROM code_chunk_embedding WHERE repo_id = ANY($1) AND model_id = $2 AND ($7 OR NOT is_test) ORDER BY embedding <=> $3 LIMIT $4) nearest
              ) ranked WHERE rank_in_file <= $5 ORDER BY distance LIMIT $6",
         )
-        .bind(repo_id.as_uuid())
+        .bind(repo_ids.iter().map(|id| id.as_uuid()).collect::<Vec<_>>())
         .bind(model_id)
         .bind(vector)
         .bind((limit * 6).max(30))
@@ -1158,32 +1165,39 @@ impl PgVectorIndex {
         .await
         .map_err(|e| Error::Other(format!("failed to search code chunks: {e}")))?;
         tx.commit().await.map_err(|e| Error::Other(format!("failed to finish a code chunk search: {e}")))?;
-        Ok(rows.into_iter().map(|(path, blob_oid, start_line, end_line, preview, is_test, distance)| SemanticCodeHit { repo_id, path, blob_oid, start_line, end_line, preview, is_test, distance }).collect())
+        Ok(rows.into_iter().map(|(repo_id, path, blob_oid, start_line, end_line, preview, is_test, distance)| SemanticCodeHit { repo_id: RepoId::new(repo_id), path, blob_oid, start_line, end_line, preview, is_test, distance }).collect())
     }
 
     /// Finds current-file embeddings by cosine distance. ACL filtering is
     /// intentionally left to the MCP/API caller, exactly as for commit
     /// semantic search; this store has no authorization context.
-    pub async fn search_files(
+    /// Finds current-file embeddings of one repository; see `search_files_in`.
+    pub async fn search_files(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticFileHit>> {
+        self.search_files_in(&[repo_id], model_id, query_embedding, limit).await
+    }
+
+    /// The same search over several repositories in one query: the caller passes only the repositories it may read,
+    /// and the repository filter and the `LIMIT` are in the same SQL, so a repository outside the list never competes for a place.
+    pub async fn search_files_in(
         &self,
-        repo_id: RepoId,
+        repo_ids: &[RepoId],
         model_id: &str,
         query_embedding: &[f32],
         limit: i64,
     ) -> Result<Vec<SemanticFileHit>> {
         let vector = pgvector::Vector::from(query_embedding.to_vec());
-        let rows: Vec<(String, String, f64)> = sqlx::query_as(
-            "SELECT path, blob_oid, (embedding <=> $3) AS distance FROM file_embedding \
-             WHERE repo_id = $1 AND model_id = $2 ORDER BY embedding <=> $3 LIMIT $4",
+        let rows: Vec<(Uuid, String, String, f64)> = sqlx::query_as(
+            "SELECT repo_id, path, blob_oid, (embedding <=> $3) AS distance FROM file_embedding \
+             WHERE repo_id = ANY($1) AND model_id = $2 ORDER BY embedding <=> $3 LIMIT $4",
         )
-        .bind(repo_id.as_uuid())
+        .bind(repo_ids.iter().map(|id| id.as_uuid()).collect::<Vec<_>>())
         .bind(model_id)
         .bind(vector)
         .bind(limit)
         .fetch_all(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to search file embeddings: {e}")))?;
-        Ok(rows.into_iter().map(|(path, blob_oid, distance)| SemanticFileHit { repo_id, path, blob_oid, distance }).collect())
+        Ok(rows.into_iter().map(|(repo_id, path, blob_oid, distance)| SemanticFileHit { repo_id: RepoId::new(repo_id), path, blob_oid, distance }).collect())
     }
 
     /// Upserts the latest searchable representation of an MR. The model is
@@ -1222,20 +1236,27 @@ pub async fn upsert_merge_request_embedding(
 
     /// Semantic nearest-neighbor search over MR title and description,
     /// scoped to one repository. Authorization belongs to the caller.
-    pub async fn search_merge_requests(
+    /// Finds Merge Request embeddings of one repository; see `search_merge_requests_in`.
+    pub async fn search_merge_requests(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticMergeRequestHit>> {
+        self.search_merge_requests_in(&[repo_id], model_id, query_embedding, limit).await
+    }
+
+    /// The same search over several repositories in one query: the caller passes only the repositories it may read,
+    /// and the repository filter and the `LIMIT` are in the same SQL, so a repository outside the list never competes for a place.
+    pub async fn search_merge_requests_in(
         &self,
-        repo_id: RepoId,
+        repo_ids: &[RepoId],
         model_id: &str,
         query_embedding: &[f32],
         limit: i64,
     ) -> Result<Vec<SemanticMergeRequestHit>> {
         let vector = pgvector::Vector::from(query_embedding.to_vec());
-        let rows: Vec<(Uuid, String, String, Option<String>, f64)> = sqlx::query_as(
-            "SELECT mr_id, title, description, source_sha, (embedding <=> $3) AS distance \
-             FROM merge_request_embedding WHERE repo_id = $1 AND model_id = $2 \
+        let rows: Vec<(Uuid, Uuid, String, String, Option<String>, f64)> = sqlx::query_as(
+            "SELECT repo_id, mr_id, title, description, source_sha, (embedding <=> $3) AS distance \
+             FROM merge_request_embedding WHERE repo_id = ANY($1) AND model_id = $2 \
              ORDER BY embedding <=> $3 LIMIT $4",
         )
-        .bind(repo_id.as_uuid())
+        .bind(repo_ids.iter().map(|id| id.as_uuid()).collect::<Vec<_>>())
         .bind(model_id)
         .bind(vector)
         .bind(limit)
@@ -1244,8 +1265,8 @@ pub async fn upsert_merge_request_embedding(
         .map_err(|e| Error::Other(format!("failed to search Merge Request embeddings: {e}")))?;
         Ok(rows
             .into_iter()
-            .map(|(mr_id, title, description, source_sha, distance)| SemanticMergeRequestHit {
-                repo_id,
+            .map(|(repo_id, mr_id, title, description, source_sha, distance)| SemanticMergeRequestHit {
+                repo_id: RepoId::new(repo_id),
                 mr_id,
                 title,
                 description,
@@ -1295,21 +1316,29 @@ pub async fn upsert_spec_requirement_embedding(
 
     /// Finds OpenSpec requirements by meaning in one repository. ACL
     /// filtering is intentionally performed by the MCP caller.
-    pub async fn search_spec_requirements(
+    /// Finds OpenSpec requirement embeddings of one repository; see `search_spec_requirements_in`.
+    pub async fn search_spec_requirements(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticSpecRequirementHit>> {
+        self.search_spec_requirements_in(&[repo_id], model_id, query_embedding, limit).await
+    }
+
+    /// The same search over several repositories in one query: the caller passes only the repositories it may read,
+    /// and the repository filter and the `LIMIT` are in the same SQL, so a repository outside the list never competes for a place.
+    pub async fn search_spec_requirements_in(
         &self,
-        repo_id: RepoId,
+        repo_ids: &[RepoId],
         model_id: &str,
         query_embedding: &[f32],
         limit: i64,
     ) -> Result<Vec<SemanticSpecRequirementHit>> {
         let vector = pgvector::Vector::from(query_embedding.to_vec());
-        let rows: Vec<(Uuid, String, String, String, String, String, f64)> = sqlx::query_as(
-            "SELECT requirement_id, capability_key, requirement_key, name, text, source_sha, \
+        type SpecRow = (Uuid, Uuid, String, String, String, String, String, f64);
+        let rows: Vec<SpecRow> = sqlx::query_as(
+            "SELECT repo_id, requirement_id, capability_key, requirement_key, name, text, source_sha, \
                     (embedding <=> $3) AS distance \
-             FROM spec_requirement_embedding WHERE repo_id = $1 AND model_id = $2 \
+             FROM spec_requirement_embedding WHERE repo_id = ANY($1) AND model_id = $2 \
              ORDER BY embedding <=> $3 LIMIT $4",
         )
-        .bind(repo_id.as_uuid())
+        .bind(repo_ids.iter().map(|id| id.as_uuid()).collect::<Vec<_>>())
         .bind(model_id)
         .bind(vector)
         .bind(limit)
@@ -1318,8 +1347,8 @@ pub async fn upsert_spec_requirement_embedding(
         .map_err(|e| Error::Other(format!("failed to search OpenSpec requirement embeddings: {e}")))?;
         Ok(rows
             .into_iter()
-            .map(|(requirement_id, capability_key, requirement_key, name, text, source_sha, distance)| SemanticSpecRequirementHit {
-                repo_id,
+            .map(|(repo_id, requirement_id, capability_key, requirement_key, name, text, source_sha, distance)| SemanticSpecRequirementHit {
+                repo_id: RepoId::new(repo_id),
                 requirement_id,
                 capability_key,
                 requirement_key,
@@ -1368,20 +1397,28 @@ pub async fn upsert_architecture_element_embedding(
     }
 
     /// Finds architecture model elements by meaning in one repository.
-    pub async fn search_architecture_elements(
+    /// Finds architecture element embeddings of one repository; see `search_architecture_elements_in`.
+    pub async fn search_architecture_elements(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticArchitectureElementHit>> {
+        self.search_architecture_elements_in(&[repo_id], model_id, query_embedding, limit).await
+    }
+
+    /// The same search over several repositories in one query: the caller passes only the repositories it may read,
+    /// and the repository filter and the `LIMIT` are in the same SQL, so a repository outside the list never competes for a place.
+    pub async fn search_architecture_elements_in(
         &self,
-        repo_id: RepoId,
+        repo_ids: &[RepoId],
         model_id: &str,
         query_embedding: &[f32],
         limit: i64,
     ) -> Result<Vec<SemanticArchitectureElementHit>> {
         let vector = pgvector::Vector::from(query_embedding.to_vec());
-        let rows: Vec<(Uuid, Option<String>, String, String, String, f64)> = sqlx::query_as(
-            "SELECT element_id, stable_id, name, kind, source_sha, (embedding <=> $3) AS distance \
-             FROM architecture_element_embedding WHERE repo_id = $1 AND model_id = $2 \
+        type ArchitectureRow = (Uuid, Uuid, Option<String>, String, String, String, f64);
+        let rows: Vec<ArchitectureRow> = sqlx::query_as(
+            "SELECT repo_id, element_id, stable_id, name, kind, source_sha, (embedding <=> $3) AS distance \
+             FROM architecture_element_embedding WHERE repo_id = ANY($1) AND model_id = $2 \
              ORDER BY embedding <=> $3 LIMIT $4",
         )
-        .bind(repo_id.as_uuid())
+        .bind(repo_ids.iter().map(|id| id.as_uuid()).collect::<Vec<_>>())
         .bind(model_id)
         .bind(vector)
         .bind(limit)
@@ -1390,8 +1427,8 @@ pub async fn upsert_architecture_element_embedding(
         .map_err(|e| Error::Other(format!("failed to search architecture element embeddings: {e}")))?;
         Ok(rows
             .into_iter()
-            .map(|(element_id, stable_id, name, kind, source_sha, distance)| SemanticArchitectureElementHit {
-                repo_id,
+            .map(|(repo_id, element_id, stable_id, name, kind, source_sha, distance)| SemanticArchitectureElementHit {
+                repo_id: RepoId::new(repo_id),
                 element_id,
                 stable_id,
                 name,
@@ -1443,21 +1480,28 @@ pub async fn upsert_decision_record_embedding(
     }
 
     /// Finds ADR-like decisions by meaning in one repository.
-    pub async fn search_decision_records(
+    /// Finds decision record embeddings of one repository; see `search_decision_records_in`.
+    pub async fn search_decision_records(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticDecisionRecordHit>> {
+        self.search_decision_records_in(&[repo_id], model_id, query_embedding, limit).await
+    }
+
+    /// The same search over several repositories in one query: the caller passes only the repositories it may read,
+    /// and the repository filter and the `LIMIT` are in the same SQL, so a repository outside the list never competes for a place.
+    pub async fn search_decision_records_in(
         &self,
-        repo_id: RepoId,
+        repo_ids: &[RepoId],
         model_id: &str,
         query_embedding: &[f32],
         limit: i64,
     ) -> Result<Vec<SemanticDecisionRecordHit>> {
         let vector = pgvector::Vector::from(query_embedding.to_vec());
-        type DecisionRow = (Uuid, String, String, Option<String>, Option<Uuid>, String, chrono::DateTime<chrono::Utc>, f64);
+        type DecisionRow = (Uuid, Uuid, String, String, Option<String>, Option<Uuid>, String, chrono::DateTime<chrono::Utc>, f64);
         let rows: Vec<DecisionRow> = sqlx::query_as(
-            "SELECT decision_id, title, body, commit_sha, mr_id, author_kind, created_at, (embedding <=> $3) AS distance \
-             FROM decision_record_embedding WHERE repo_id = $1 AND model_id = $2 \
+            "SELECT repo_id, decision_id, title, body, commit_sha, mr_id, author_kind, created_at, (embedding <=> $3) AS distance \
+             FROM decision_record_embedding WHERE repo_id = ANY($1) AND model_id = $2 \
              ORDER BY embedding <=> $3 LIMIT $4",
         )
-        .bind(repo_id.as_uuid())
+        .bind(repo_ids.iter().map(|id| id.as_uuid()).collect::<Vec<_>>())
         .bind(model_id)
         .bind(vector)
         .bind(limit)
@@ -1466,8 +1510,8 @@ pub async fn upsert_decision_record_embedding(
         .map_err(|e| Error::Other(format!("failed to search decision record embeddings: {e}")))?;
         Ok(rows
             .into_iter()
-            .map(|(decision_id, title, body, commit_sha, mr_id, author_kind, created_at, distance)| SemanticDecisionRecordHit {
-                repo_id,
+            .map(|(repo_id, decision_id, title, body, commit_sha, mr_id, author_kind, created_at, distance)| SemanticDecisionRecordHit {
+                repo_id: RepoId::new(repo_id),
                 decision_id,
                 title,
                 body,
@@ -1500,24 +1544,32 @@ impl VectorIndex for PgVectorIndex {
     }
 
     async fn search_commits(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticHit>> {
+        self.search_commits_in(&[repo_id], model_id, query_embedding, limit).await
+    }
+}
+
+impl PgVectorIndex {
+    /// The same search over several repositories in one query: the caller passes only the repositories it may read,
+    /// and the repository filter and the `LIMIT` are in the same SQL, so a repository outside the list never competes for a place.
+    pub async fn search_commits_in(&self, repo_ids: &[RepoId], model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticHit>> {
         let vector = pgvector::Vector::from(query_embedding.to_vec());
         // NF-3: `model_id = $2` is a post-filter over the HNSW ANN scan
         // (pgvector's HNSW indexes `embedding` alone, not `(embedding,
         // model_id)`) -- correct and cheap at today's corpus size; see
         // the migration's own comment (`0031-commit-embedding-model-id.sql`)
         // for why this is deliberate, not an oversight.
-        let rows: Vec<(String, f64)> = sqlx::query_as(
-            "SELECT sha, (embedding <=> $3) AS distance FROM commit_embedding \
-             WHERE repo_id = $1 AND model_id = $2 ORDER BY embedding <=> $3 LIMIT $4",
+        let rows: Vec<(Uuid, String, f64)> = sqlx::query_as(
+            "SELECT repo_id, sha, (embedding <=> $3) AS distance FROM commit_embedding \
+             WHERE repo_id = ANY($1) AND model_id = $2 ORDER BY embedding <=> $3 LIMIT $4",
         )
-        .bind(repo_id.as_uuid())
+        .bind(repo_ids.iter().map(|id| id.as_uuid()).collect::<Vec<_>>())
         .bind(model_id)
         .bind(vector)
         .bind(limit)
         .fetch_all(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to search commit embeddings: {e}")))?;
-        Ok(rows.into_iter().map(|(sha, distance)| SemanticHit { repo_id, sha, distance }).collect())
+        Ok(rows.into_iter().map(|(repo_id, sha, distance)| SemanticHit { repo_id: RepoId::new(repo_id), sha, distance }).collect())
     }
 }
 

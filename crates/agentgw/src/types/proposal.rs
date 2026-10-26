@@ -164,6 +164,16 @@ pub struct GetProposalContextOutput {
     /// `submit_proposal.review_replies`, and the slug to keep for the revision.
     pub open_review_remarks: Vec<ProposalReviewRemark>,
     pub proposal_slug: Option<String>,
+    /// The exact open proposal this human request asks to revise. Empty for a first proposal or a review follow-up.
+    pub revision_target: Option<ProposalRevisionTargetContext>,
+    /// True when the selected target is merged and the request creates a separate amendment MR.
+    pub amendment_target: bool,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ProposalRevisionTargetContext {
+    pub merge_request_id: Uuid,
+    pub expected_base_sha: String,
 }
 
 /// A person asks an agent to write the proposal for an approved conversation.
@@ -174,10 +184,23 @@ pub struct RequestProposalParams {
     /// Stable idempotency key reused by the caller when retrying this request.
     pub client_event_id: String,
     pub instruction: String,
+    /// Explicit open proposal revision selected by the person. The expected SHA is checked both when
+    /// the request is recorded and when the worker publishes the revision.
+    #[serde(default)]
+    pub revision_target: Option<ProposalRevisionTargetParam>,
+    #[serde(default)]
+    pub amendment_target: Option<ProposalRevisionTargetParam>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ProposalRevisionTargetParam {
+    pub merge_request_id: Uuid,
+    pub expected_base_sha: String,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct RequestProposalOutput {
     pub task_id: Uuid,
     pub created: bool,
+    pub request_mode: String,
 }

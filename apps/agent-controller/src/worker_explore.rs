@@ -1228,10 +1228,11 @@ pub(super) mod tests {
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: Vec::new(),
             max_command_seconds: 60,
+            command_hard_cap_seconds: 3600,
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
         }
     }
 

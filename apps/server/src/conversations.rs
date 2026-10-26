@@ -331,12 +331,23 @@ pub struct ProposalRequestBody {
     pub client_event_id: String,
     /// What the agent is asked to write; the conversation itself is the input.
     pub instruction: String,
+    #[serde(default)]
+    pub revision_target: Option<ProposalRevisionTargetBody>,
+    #[serde(default)]
+    pub amendment_target: Option<ProposalRevisionTargetBody>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProposalRevisionTargetBody {
+    pub merge_request_id: Uuid,
+    pub expected_base_sha: String,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ProposalRequestResponse {
     pub task_id: Uuid,
     pub created: bool,
+    pub request_mode: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -453,7 +464,18 @@ pub async fn request_proposal(
         return Err((StatusCode::FORBIDDEN, "conversation session belongs to another subject").into_response());
     }
     let operations = state.spec.ensure_operations_change(RepoId::new(repo_id)).await.map_err(error_response)?;
-    let (task, _link, created) = metadata::conversation::request_proposal(
+    let (selected_target, request_mode) = match (request.revision_target.as_ref(), request.amendment_target.as_ref()) {
+        (Some(target), None) => (Some(target), "revision"),
+        (None, Some(target)) => (Some(target), "amendment"),
+        (None, None) => (None, "initial"),
+        (Some(_), Some(_)) => return Err((StatusCode::BAD_REQUEST, "choose either revision_target or amendment_target").into_response()),
+    };
+    let revision_target = selected_target.map(|target| metadata::conversation::ProposalRevisionTarget {
+        merge_request_id: target.merge_request_id,
+        expected_base_sha: target.expected_base_sha.clone(),
+        request_mode: request_mode.to_string(),
+    });
+    let (task, link, created) = metadata::conversation::request_proposal(
         &state.db_pool,
         state.conversations.as_ref(),
         state.agent_tasks.as_ref(),
@@ -463,11 +485,12 @@ pub async fn request_proposal(
         &claims.subject,
         &request.instruction,
         operations.id,
+        revision_target.as_ref(),
     )
     .await
     .map_err(error_response)?;
     let status = if created { StatusCode::CREATED } else { StatusCode::OK };
-    Ok((status, Json(ProposalRequestResponse { task_id: task.id, created })))
+    Ok((status, Json(ProposalRequestResponse { task_id: task.id, created, request_mode: link.request_mode })))
 }
 
 #[derive(Debug, Serialize)]

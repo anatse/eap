@@ -208,14 +208,24 @@ pub struct ProposalRequest {
     pub client_event_id: String,
     pub requested_by: String,
     pub instruction: String,
+    pub request_mode: String,
+    pub target_merge_request_id: Option<Uuid>,
+    pub expected_base_sha: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
-type ProposalRequestRow = (Uuid, Uuid, Uuid, String, String, String, DateTime<Utc>);
-const PROPOSAL_REQUEST_COLUMNS: &str = "id, session_id, agent_task_id, client_event_id, requested_by, instruction, created_at";
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalRevisionTarget {
+    pub merge_request_id: Uuid,
+    pub expected_base_sha: String,
+    pub request_mode: String,
+}
+
+type ProposalRequestRow = (Uuid, Uuid, Uuid, String, String, String, String, Option<Uuid>, Option<String>, DateTime<Utc>);
+const PROPOSAL_REQUEST_COLUMNS: &str = "id, session_id, agent_task_id, client_event_id, requested_by, instruction, request_mode, target_merge_request_id, expected_base_sha, created_at";
 
 fn proposal_request(row: ProposalRequestRow) -> ProposalRequest {
-    ProposalRequest { id: row.0, session_id: row.1, agent_task_id: row.2, client_event_id: row.3, requested_by: row.4, instruction: row.5, created_at: row.6 }
+    ProposalRequest { id: row.0, session_id: row.1, agent_task_id: row.2, client_event_id: row.3, requested_by: row.4, instruction: row.5, request_mode: row.6, target_merge_request_id: row.7, expected_base_sha: row.8, created_at: row.9 }
 }
 
 /// Idempotently records a request for a proposal and its queue task (tag `propose`), and
@@ -235,6 +245,7 @@ pub async fn request_proposal(
     actor_subject: &str,
     instruction: &str,
     repository_change_id: Uuid,
+    revision_target: Option<&ProposalRevisionTarget>,
 ) -> Result<(AgentTask, ProposalRequest, bool)> {
     let instruction = instruction.trim();
     if instruction.is_empty() || client_event_id.trim().is_empty() {
@@ -247,6 +258,44 @@ pub async fn request_proposal(
     if session.mode != ConversationMode::Intent {
         return Err(Error::Conflict("a proposal is written from an intent conversation; this conversation explores the repository".to_string()));
     }
+    let request_mode = if let Some(target) = revision_target {
+        if target.expected_base_sha.len() != 40 || !target.expected_base_sha.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) {
+            return Err(Error::InvalidInput("expected_base_sha must be a lowercase 40-character commit SHA".to_string()));
+        }
+        let target_proposal: Option<(String, String)> = sqlx::query_as(
+            "SELECT mr.status, event.payload->>'commit'
+               FROM merge_request mr
+               JOIN conversation_event event ON event.payload->>'merge_request_id' = mr.id::text
+              WHERE mr.id = $1 AND mr.status IN ('open', 'merged')
+                AND mr.source_repo_id = $2 AND mr.target_repo_id = $2
+                AND mr.source_branch LIKE 'agent/proposal/' || $3::text || '/%'
+                AND event.session_id = $3 AND event.kind = 'provenance'
+                AND event.payload->>'action' IN ('proposal_created', 'proposal_updated')
+                AND event.payload->>'session_id' = $3::text
+                AND event.payload->>'branch' = mr.source_branch
+              ORDER BY event.sequence DESC LIMIT 1",
+        )
+        .bind(target.merge_request_id)
+        .bind(repo_id.as_uuid())
+        .bind(session_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to verify the proposal revision target: {error}")))?;
+        let Some((status, current_base)) = target_proposal else {
+            return Err(Error::Conflict("the selected merge request is not a proposal belonging to this conversation".to_string()));
+        };
+        if current_base != target.expected_base_sha {
+            return Err(Error::Conflict("the selected proposal base is stale; reopen the current merge request and request a new revision".to_string()));
+        }
+        match (status.as_str(), target.request_mode.as_str()) {
+            ("open", "revision") => "revision",
+            ("merged", "amendment") => "amendment",
+            ("open" | "merged", _) => return Err(Error::Conflict("the selected proposal state does not match the requested revision or amendment mode".to_string())),
+            _ => return Err(Error::Conflict("the selected proposal is no longer open or merged".to_string())),
+        }
+    } else {
+        "initial"
+    };
     // No approval is asked for here: the person approves what the agent wrote, the exact version, before
     // anything is adopted (`agent-authored-proposal`).
     let task_id: Uuid = sqlx::query_scalar("SELECT md5('enterprise-git-platform:proposal-task:v1:' || $1::text || ':' || $2)::uuid")
@@ -255,7 +304,7 @@ pub async fn request_proposal(
         .fetch_one(pool)
         .await
         .map_err(|e| Error::Other(format!("failed to derive the proposal task id: {e}")))?;
-    let title = format!("Propose: {}", instruction.chars().take(80).collect::<String>());
+    let title = format!("{}: {}", match request_mode { "revision" => "Revise", "amendment" => "Amend", _ => "Propose" }, instruction.chars().take(80).collect::<String>());
     let tags = vec!["propose".to_string()];
     let task = match tasks.get(task_id).await {
         Ok(task) => task,
@@ -270,7 +319,7 @@ pub async fn request_proposal(
     }
     let mut tx = pool.begin().await.map_err(|e| Error::Other(format!("failed to start the proposal request transaction: {e}")))?;
     let inserted: Option<ProposalRequestRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO conversation_proposal_request (session_id, agent_task_id, client_event_id, requested_by, instruction) VALUES ($1, $2, $3, $4, $5) \
+        "INSERT INTO conversation_proposal_request (session_id, agent_task_id, client_event_id, requested_by, instruction, request_mode, target_merge_request_id, expected_base_sha) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (session_id, client_event_id) DO NOTHING RETURNING {PROPOSAL_REQUEST_COLUMNS}"
     )))
     .bind(session_id)
@@ -278,6 +327,9 @@ pub async fn request_proposal(
     .bind(client_event_id)
     .bind(actor_subject)
     .bind(instruction)
+    .bind(request_mode)
+    .bind(revision_target.map(|target| target.merge_request_id))
+    .bind(revision_target.map(|target| target.expected_base_sha.as_str()))
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| Error::Other(format!("failed to record the proposal request: {e}")))?;
@@ -307,7 +359,13 @@ pub async fn request_proposal(
         .map_err(|e| Error::Other(format!("failed to read the existing proposal request: {e}")))?;
     tx.commit().await.map_err(|e| Error::Other(format!("failed to end the proposal request read: {e}")))?;
     let existing = proposal_request(existing);
-    if existing.instruction != instruction || existing.requested_by != actor_subject || existing.agent_task_id != task_id {
+    if existing.instruction != instruction
+        || existing.requested_by != actor_subject
+        || existing.agent_task_id != task_id
+        || existing.request_mode != request_mode
+        || existing.target_merge_request_id != revision_target.map(|target| target.merge_request_id)
+        || existing.expected_base_sha.as_deref() != revision_target.map(|target| target.expected_base_sha.as_str())
+    {
         return Err(Error::Conflict("client_event_id was already used for a different proposal request".to_string()));
     }
     Ok((task, existing, false))

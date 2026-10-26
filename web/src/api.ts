@@ -1662,6 +1662,8 @@ export interface UserInfo {
   username: string;
   email?: string;
   display_name?: string;
+  /** Client-side only: Keycloak does not know this subject, its name is the one its access token was given. */
+  known_from_token?: boolean;
 }
 
 /// Backlog item 8: `GET /users` grew real server-side paging -- the
@@ -4155,11 +4157,24 @@ export async function getProposeAdmission(id: string): Promise<ProposeAdmission 
 export interface ProposalRequestResult {
   task_id: string;
   created: boolean;
+  request_mode: "initial" | "revision" | "amendment";
+}
+
+export interface ProposalRevisionTarget {
+  merge_request_id: string;
+  expected_base_sha: string;
+  request_mode: "revision" | "amendment";
 }
 
 /// `POST .../proposal-request`: ask an agent to write the OpenSpec proposal for this
 /// conversation. Asking again with the same id returns the same task.
-export async function requestProposal(repoId: string, sessionId: string, clientEventId: string, instruction: string): Promise<ProposalRequestResult> {
-  const res = await expectOk(await apiMutate(`/repos/${repoId}/conversations/${sessionId}/proposal-request`, "POST", { client_event_id: clientEventId, instruction }), "POST proposal request");
+export async function requestProposal(repoId: string, sessionId: string, clientEventId: string, instruction: string, revisionTarget?: ProposalRevisionTarget): Promise<ProposalRequestResult> {
+  const target = revisionTarget ? { merge_request_id: revisionTarget.merge_request_id, expected_base_sha: revisionTarget.expected_base_sha } : undefined;
+  const res = await expectOk(await apiMutate(`/repos/${repoId}/conversations/${sessionId}/proposal-request`, "POST", {
+    client_event_id: clientEventId,
+    instruction,
+    revision_target: revisionTarget?.request_mode === "revision" ? target : undefined,
+    amendment_target: revisionTarget?.request_mode === "amendment" ? target : undefined,
+  }), "POST proposal request");
   return (await res.json()) as ProposalRequestResult;
 }

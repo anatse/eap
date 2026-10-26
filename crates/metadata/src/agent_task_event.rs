@@ -185,6 +185,30 @@ mod tests {
     use common::RepoId;
     use serde_json::json;
 
+    /// Every kind a migration has ever added to the vocabulary of a task's history is still accepted at the head of the schema.
+    /// Migration 0222 once recreated the constraint without `definition_changed` (added by 0216), so a database holding such
+    /// rows could not migrate past it.
+    #[tokio::test]
+    async fn the_history_vocabulary_at_the_head_of_the_schema_holds_every_kind_a_migration_added() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, '/tmp/unused')").bind(repo.as_uuid()).bind(format!("vocabulary-{repo}")).execute(&pool).await.unwrap();
+        let task = PostgresAgentTaskRepository::new(pool.clone())
+            .create(Uuid::new_v4(), repo, "vocabulary", "", AgentTaskPriority::Normal, "alice", None, None, &[])
+            .await
+            .unwrap();
+        // Rolled back: the database is shared with the test that re-creates the constraint of 0210, which a committed row of a later kind would refuse.
+        let mut tx = pool.begin().await.unwrap();
+        for kind in ["diagnostic", "definition_changed", "recovery_requested", "recovery_confirmed"] {
+            sqlx::query("SELECT agent_task_event_add($1, $2, NULL, NULL, '{}'::jsonb)")
+                .bind(task.id)
+                .bind(kind)
+                .execute(&mut *tx)
+                .await
+                .unwrap_or_else(|e| panic!("the kind {kind} is refused at the head of the schema: {e}"));
+        }
+    }
+
     #[tokio::test]
     async fn start_diagnostics_preserve_operation_identity_progress_and_rollback_evidence() {
         use agent_controller_core::start_diagnostics::{StartDiagnosticCode as Code, StartDiagnosticRequest};

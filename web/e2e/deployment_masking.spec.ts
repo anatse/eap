@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Route } from "@playwright/test";
+import { openEntity } from "./modelsPage";
 
 // REQ-HTE-001: the masking window of a model deployment is saved only with both fields filled in. Both empty means no masking (`masking: null`);
 // one field filled in is a form error, never a half window completed with 4 and 1000. The API is intercepted; the feed, the Job and the request
@@ -44,9 +45,9 @@ async function mock(page: Page) {
 }
 
 const openNewDeployment = async (page: Page) => {
-  await page.goto(`/orgs/${orgId}/models`);
+  await page.goto(`/orgs/${orgId}/models?view=models`);
   await expect(page.getByText("masked-model").first()).toBeVisible();
-  await page.locator("section", { hasText: "Model deployments" }).getByRole("button", { name: "Add" }).click();
+  await page.getByTestId("add-deployment").click();
   const dialog = page.getByRole("dialog");
   await dialog.getByPlaceholder("qwen-explorer").fill("fresh");
   await dialog.getByPlaceholder("qwen2.5-coder:7b-instruct").fill("fresh-model");
@@ -85,8 +86,8 @@ test("a deployment with one masking field filled in cannot be saved and no defau
 
 test("clearing one field of a saved masking window does not save it with the other filled by a default", async ({ page }) => {
   const writes = await mock(page);
-  await page.goto(`/orgs/${orgId}/models`);
-  await page.locator("li", { hasText: "masked-model" }).getByRole("button", { name: "Edit" }).click();
+  await page.goto(`/orgs/${orgId}/models?view=models`);
+  await (await openEntity(page, "masked-model")).getByRole("button", { name: "Edit" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByLabel(/^Masking window/)).toHaveValue("6");
   await expect(dialog.getByLabel(/^Masking threshold/)).toHaveValue("2000");

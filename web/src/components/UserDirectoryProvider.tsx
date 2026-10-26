@@ -44,7 +44,7 @@ export function UserDirectoryProvider({ children }: { children: ReactNode }) {
         listPatIdentities()
           .then((identities) => {
             for (const { subject, name } of identities) {
-              if (!bySub.has(subject)) bySub.set(subject, { sub: subject, username: name, display_name: name });
+              if (!bySub.has(subject)) bySub.set(subject, { sub: subject, username: name, display_name: name, known_from_token: true });
             }
             setUsersBySub(new Map(bySub));
           })

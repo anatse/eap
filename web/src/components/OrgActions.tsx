@@ -1,11 +1,13 @@
 import { useState } from "react";
-import { FolderPlus, Move, PenLine, Trash2 } from "lucide-react";
+import { Ellipsis, FolderPlus, Move, PenLine, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { createOrg, deleteOrg, moveOrg, renameOrg, type OrgSummary } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { cn } from "@/lib/utils";
 
 /// The four org-tree mutations UI-3b's own DoD names, plus backlog item
 /// 3's delete -- add a sub-org, rename (name and/or slug) this org, move
@@ -15,24 +17,46 @@ import { Input } from "@/components/ui/input";
 /// end (`org_actions.*`) -- this used to be the only fully-untranslated
 /// component in the org flow, and its rename dialog used to edit only
 /// the slug even though it was labeled "Rename."
+///
+/// The list shows them behind one "…" menu: four icons on every row, a red
+/// bin always in sight, read as noise on a list of dozens of organizations.
+/// The dialogs live outside the menu, so closing the menu does not close them.
 export function OrgActions({ org, onChanged }: { org: OrgSummary; onChanged: () => Promise<void> }) {
   const { t } = useTranslation();
   const [openDialog, setOpenDialog] = useState<"create" | "rename" | "move" | "delete" | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const items = [
+    { key: "create", icon: FolderPlus, label: t("org_actions.add_sub_org") },
+    { key: "rename", icon: PenLine, label: t("org_actions.rename") },
+    { key: "move", icon: Move, label: t("org_actions.move") },
+    { key: "delete", icon: Trash2, label: t("org_actions.delete") },
+  ] as const;
 
   return (
     <>
-      <Button variant="ghost" size="sm" title={t("org_actions.add_sub_org")} onClick={() => setOpenDialog("create")}>
-        <FolderPlus className="size-3.5" />
-      </Button>
-      <Button variant="ghost" size="sm" title={t("org_actions.rename")} onClick={() => setOpenDialog("rename")}>
-        <PenLine className="size-3.5" />
-      </Button>
-      <Button variant="ghost" size="sm" title={t("org_actions.move")} onClick={() => setOpenDialog("move")}>
-        <Move className="size-3.5" />
-      </Button>
-      <Button variant="ghost" size="sm" title={t("org_actions.delete")} className="text-destructive hover:text-destructive" onClick={() => setOpenDialog("delete")}>
-        <Trash2 className="size-3.5" />
-      </Button>
+      <Popover open={menuOpen} onOpenChange={setMenuOpen}>
+        <PopoverTrigger asChild>
+          <Button variant="ghost" size="sm" aria-label={t("org_actions.menu", { name: org.name })} data-testid={`org-menu-${org.slug}`}>
+            <Ellipsis className="size-4" />
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent align="end" className="w-72 gap-0 p-1">
+          {items.map(({ key, icon: Icon, label }) => (
+            <button
+              key={key}
+              type="button"
+              className={cn("flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted", key === "delete" && "text-destructive")}
+              onClick={() => {
+                setMenuOpen(false);
+                setOpenDialog(key);
+              }}
+            >
+              <Icon className="size-3.5" />
+              {label}
+            </button>
+          ))}
+        </PopoverContent>
+      </Popover>
 
       <CreateSubOrgDialog
         parent={org}

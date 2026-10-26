@@ -62,8 +62,21 @@ pub async fn ensure(pool: &sqlx::PgPool, agent_tasks: &dyn AgentTaskRepository, 
         return Ok(None);
     }
     if check.conclusion == Some(CheckConclusion::Success) {
-        // A green result ends the run of failures of its context: the stop and the count start again.
-        sqlx::query("DELETE FROM agent_rework_stop WHERE repo_id = $1 AND context = $2").bind(repo_id.as_uuid()).bind(&check.context).execute(pool).await.map_err(|error| Error::Other(format!("failed to clear a rework stop: {error}")))?;
+        // A green result ends the run of failures of its context: the stop and the count start again, and the rework tasks of the
+        // context nobody has taken up are done with it -- the failure they were made for is not the state of the repository any more.
+        // A task an agent works on (`in_progress`) is left to its claimant, who completes or releases it.
+        let mut tx = pool.begin().await.map_err(|error| Error::Other(format!("failed to begin the green result transaction: {error}")))?;
+        sqlx::query("DELETE FROM agent_rework_stop WHERE repo_id = $1 AND context = $2").bind(repo_id.as_uuid()).bind(&check.context).execute(&mut *tx).await.map_err(|error| Error::Other(format!("failed to clear a rework stop: {error}")))?;
+        let reason = format!("\n\nЗакрыта автоматически (superseded by green check): проверка {} прошла на commit {sha}, check {}.", check.context, check.id);
+        let superseded: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE agent_task t SET status = 'done', completed_at = now(), updated_at = now(), description = t.description || $3 \
+               FROM agent_rework_task r WHERE r.task_id = t.id AND r.repo_id = $1 AND r.context = $2 AND t.status = 'open' \
+           RETURNING t.id",
+        ).bind(repo_id.as_uuid()).bind(&check.context).bind(&reason).fetch_all(&mut *tx).await.map_err(|error| Error::Other(format!("failed to close the superseded rework tasks: {error}")))?;
+        if !superseded.is_empty() {
+            metadata::cancel_pending_retries(&mut tx, &superseded).await.map_err(|error| Error::Other(format!("failed to cancel the retries of the superseded rework tasks: {error}")))?;
+        }
+        tx.commit().await.map_err(|error| Error::Other(format!("failed to commit the green result: {error}")))?;
         return Ok(None);
     }
     if check.conclusion != Some(CheckConclusion::Failure) {

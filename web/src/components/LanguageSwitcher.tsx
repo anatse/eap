@@ -6,7 +6,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 const LABELS: Record<SupportedLanguage, string> = { en: "English", ru: "Русский" };
 
 /// Backlog item 10: the one control that drives `i18n.ts`'s own
-/// persisted language choice -- mounted once in `AppHeader`, visible on
+/// persisted language choice -- mounted once in `AppShell`, visible on
 /// every page.
 export function LanguageSwitcher() {
   const { t, i18n } = useTranslation();

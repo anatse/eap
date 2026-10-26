@@ -33,12 +33,13 @@ pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> 
          JOIN conversation_event ce ON ce.payload->>'merge_request_id' = mr.id::text \
          JOIN conversation_session cs ON cs.id = ce.session_id \
          JOIN spec_change sc ON sc.repo_id = cs.repo_id \
-              AND sc.slug = substring(ce.payload->>'branch' from '^agent/proposal/[^/]+/(.+)$') \
+              AND sc.slug = COALESCE(ce.payload->>'change_slug', substring(ce.payload->>'branch' from '^agent/proposal/[^/]+/([^/]+)')) \
          WHERE mr.id = $1 AND ce.kind = 'provenance' \
-           AND ce.payload->>'action' = 'proposal_created' \
+           AND ce.payload->>'action' IN ('proposal_created', 'proposal_updated') \
            AND ce.payload->>'session_id' = cs.id::text \
            AND mr.source_repo_id = cs.repo_id AND mr.target_repo_id = cs.repo_id \
-           AND mr.source_branch = ce.payload->>'branch'",
+           AND mr.source_branch = ce.payload->>'branch' \
+           AND ce.id = (SELECT latest.id FROM conversation_event latest WHERE latest.session_id = cs.id AND latest.kind = 'provenance' AND latest.payload->>'merge_request_id' = mr.id::text AND latest.payload->>'action' IN ('proposal_created', 'proposal_updated') ORDER BY latest.sequence DESC LIMIT 1)",
     )
     .bind(mr_id)
     .fetch_optional(&state.db_pool)

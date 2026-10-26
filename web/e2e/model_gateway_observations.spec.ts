@@ -45,7 +45,7 @@ for (const language of ["ru", "en"] as const) {
       await route.fulfill({ json: body });
     });
     // The browser loads the real Models page and production component; only HTTP responses are fixtures.
-    await page.goto(`/orgs/${orgId}/models`);
+    await page.goto(`/orgs/${orgId}/models?view=models`);
     const block = page.getByTestId("gateway-observations");
     await expect(block.getByRole("heading", { name: language === "ru" ? "Сверка shadow" : "Shadow reconciliation" })).toBeVisible();
     for (const [status, count] of Object.entries(counts)) {

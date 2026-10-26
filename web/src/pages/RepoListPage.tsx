@@ -263,7 +263,9 @@ export function RepoListPage() {
             ))}
           </div>
 
-          {recentlyUpdated.length > 0 && (
+          {/* Hidden while the person filters: they are looking for one
+              repository, and the panel would only push the matches down. */}
+          {recentlyUpdated.length > 0 && !filter.trim() && (
             <Card className="mb-6 gap-2 p-4">
               <h2 className="font-heading text-sm font-medium">{t("repo_list_page.recent_title")}</h2>
               <div className="flex flex-col divide-y divide-border/60">
@@ -321,16 +323,20 @@ export function RepoListPage() {
                   return (
                     <TableRow key={repo.id} className="cursor-pointer" onClick={() => navigate(`/repos/${repo.id}/tree`, { state: { repoPath: repo.path, orgId: repo.org_id } })}>
                       <TableCell>
-                        <Link
-                          to={`/repos/${repo.id}/tree`}
-                          state={{ repoPath: repo.path, orgId: repo.org_id }}
-                          className="flex items-center gap-2 hover:underline"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <FolderGit2 className="size-4 shrink-0 text-muted-foreground" />
-                          <span className="truncate font-mono text-[13px]">{repo.path}</span>
+                        {/* The badge sits beside the link, not in it: the link's
+                            name stays the repository path alone. */}
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Link
+                            to={`/repos/${repo.id}/tree`}
+                            state={{ repoPath: repo.path, orgId: repo.org_id }}
+                            className="flex min-w-0 items-center gap-2 hover:underline"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <FolderGit2 className="size-4 shrink-0 text-muted-foreground" />
+                            <span className="truncate font-mono text-[13px]">{repo.path}</span>
+                          </Link>
                           {repo.visibility === "private" && <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px] text-muted-foreground">private</Badge>}
-                        </Link>
+                        </div>
                       </TableCell>
                       <TableCell>
                         {org ? <Badge variant="outline" className="font-mono text-[11px] font-normal text-muted-foreground">{org}</Badge> : <span className="text-xs text-muted-foreground">{t("repo_list_page.no_organization")}</span>}

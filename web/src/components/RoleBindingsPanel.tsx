@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, ChevronsUpDown, Trash2, UserPlus } from "lucide-react";
+import { AlertCircle, Bot, ChevronsUpDown, UserPlus, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { createRoleBinding, deleteRoleBinding, listRoleBindings, listUsers, type RoleBindingInfo, type UserInfo } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -8,7 +8,7 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
+import { isKnownOnlyByToken, resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
 const ROLES = ["reader", "developer", "maintainer", "owner"];
 
@@ -196,23 +196,51 @@ export function RoleBindingsPanel({ orgId }: { orgId: string }) {
         </div>
       )}
 
-      {bindings && (
-        <ul className="mb-3 divide-y rounded-lg border">
-          {bindings.map((b) => (
-            <li key={b.id} className="flex items-center gap-3 px-3 py-2 text-sm">
-              <div className="min-w-0 flex-1">
-                <div className="truncate">{resolveDisplayName(usersBySub, b.subject)}</div>
-                <div className="truncate font-mono text-xs text-muted-foreground">{b.subject}</div>
-              </div>
-              <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{roleLabel(t, b.role)}</span>
-              <span className="text-xs text-muted-foreground">{effectLabel(t, b.effect)}</span>
-              <Button variant="ghost" size="sm" title={t("role_bindings_panel.remove_binding")} onClick={() => void remove(b.id)}>
-                <Trash2 className="size-3.5" />
-              </Button>
-            </li>
-          ))}
-          {bindings.length === 0 && <li className="px-3 py-4 text-center text-sm text-muted-foreground">{t("role_bindings_panel.no_bindings")}</li>}
-        </ul>
+      {bindings && bindings.length === 0 && <p className="mb-3 rounded-lg border px-3 py-4 text-center text-sm text-muted-foreground">{t("role_bindings_panel.no_bindings")}</p>}
+      {bindings && bindings.length > 0 && (
+        // One row per subject, its bindings as chips: a person with three bindings is one person, not three rows; and the
+        // subjects only an access token names (agents, automation, removed accounts) are listed apart from the people.
+        <div className="mb-3 flex flex-col gap-3">
+          {[false, true].map((tokenOnly) => {
+            const subjects = [...new Set(bindings.map((b) => b.subject))].filter((s) => isKnownOnlyByToken(usersBySub, s) === tokenOnly);
+            if (subjects.length === 0) return null;
+            return (
+              <section key={String(tokenOnly)}>
+                <h3 className="mb-1.5 text-xs text-muted-foreground">
+                  {tokenOnly ? t("role_bindings_panel.token_accounts", { count: subjects.length }) : t("role_bindings_panel.people", { count: subjects.length })}
+                </h3>
+                <ul className="divide-y rounded-lg border" data-testid={tokenOnly ? "bindings-token-accounts" : "bindings-people"}>
+                  {subjects.map((subject) => {
+                    const mine = bindings.filter((b) => b.subject === subject);
+                    const name = resolveDisplayName(usersBySub, subject);
+                    return (
+                      <li key={subject} className="flex flex-wrap items-center gap-3 px-3 py-2 text-sm" data-testid="binding-subject">
+                        <span className={tokenOnly ? "flex size-7 shrink-0 items-center justify-center rounded-md bg-violet-500/10 text-violet-600 dark:text-violet-300" : "flex size-7 shrink-0 items-center justify-center rounded-full border bg-secondary font-mono text-[10px] text-muted-foreground"}>
+                          {tokenOnly ? <Bot className="size-3.5" /> : name.slice(0, 2).toUpperCase()}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate">{name}</div>
+                          <div className="truncate font-mono text-[11px] text-muted-foreground" title={subject}>{subject}</div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {mine.map((b) => (
+                            <span key={b.id} className={b.effect === "deny" ? "flex items-center gap-1 rounded-md border border-destructive/40 py-0.5 pr-0.5 pl-2 text-xs text-destructive" : "flex items-center gap-1 rounded-md bg-muted py-0.5 pr-0.5 pl-2 text-xs"}>
+                              {roleLabel(t, b.role)}
+                              {b.effect !== "allow" && <span className="text-muted-foreground">· {effectLabel(t, b.effect)}</span>}
+                              <button type="button" className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground" title={t("role_bindings_panel.remove_binding")} aria-label={`${t("role_bindings_panel.remove_binding")}: ${roleLabel(t, b.role)}`} onClick={() => void remove(b.id)}>
+                                <X className="size-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            );
+          })}
+        </div>
       )}
 
       <div className="flex items-center gap-2">

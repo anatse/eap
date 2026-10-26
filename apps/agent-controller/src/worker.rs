@@ -39,6 +39,8 @@ mod advisor;
 mod repo_settings;
 #[path = "worker_gate.rs"]
 mod gate;
+#[path = "worker_command.rs"]
+mod command_wait;
 // The worker binary runs `Worker::run` as it always did; the contract suite (task 1.4) and the controller are the first to start a session.
 #[allow(dead_code)]
 #[path = "worker_runtime.rs"]
@@ -664,6 +666,8 @@ pub struct WorkerConfig {
     pub validation_image: Option<String>,
     pub allowed_commands: Vec<String>,
     pub max_command_seconds: u64,
+    /// The longest a command may run however busy it is (`AGENT_WORKER_COMMAND_HARD_CAP_SECONDS`); the idle limit above is the other bound.
+    pub command_hard_cap_seconds: u64,
     pub tls_insecure: bool,
     /// The model deployment's skills profile (`AGENT_WORKER_SKILLS`); `None`
     /// means the deployment declares none.
@@ -677,6 +681,8 @@ pub struct WorkerConfig {
     pub masking: Option<agent_controller_core::MaskingProfile>,
     /// The deployment's marks for the input of a coding request (`AGENT_WORKER_INPUT_BUDGET`). None: the default marks.
     pub input_budget: Option<agent_controller_core::InputBudgetProfile>,
+    /// The deployment's cut of the output of a command the model asks for (`AGENT_WORKER_COMMAND_OUTPUT`, REQ-HTE-005). None: the default limit.
+    pub command_output: Option<agent_controller_core::CommandOutputProfile>,
     /// REQ-ACI-018: the process definition a coding run walks (`AGENT_WORKER_PROCESS`, JSON, put there by
     /// the controller from the profile's `process_ref`); `None` means the built-in default.
     pub process: Option<agent_controller_core::ProcessDefinition>,
@@ -776,12 +782,14 @@ impl WorkerConfig {
                 .unwrap_or_else(|_| "300".into())
                 .parse()
                 .context("AGENT_WORKER_COMMAND_TIMEOUT_SECONDS must be an integer")?,
+            command_hard_cap_seconds: parse_command_hard_cap(&env::var("AGENT_WORKER_COMMAND_HARD_CAP_SECONDS").unwrap_or_default())?,
             tls_insecure: env::var("AGENT_WORKER_TLS_INSECURE").is_ok_and(|value| value == "true"),
             skills: skills::parse_skills_profile(&env::var("AGENT_WORKER_SKILLS").unwrap_or_default())?,
             stage_skillsets: skills::parse_stage_skillsets(&env::var("AGENT_WORKER_STAGE_SKILLSETS").unwrap_or_default())?,
             history_max_chars: history::parse_history_budget(&env::var("AGENT_WORKER_HISTORY_MAX_CHARS").unwrap_or_default())?,
             masking: parse_masking_profile(&env::var("AGENT_WORKER_MASKING").unwrap_or_default())?,
             input_budget: parse_input_budget_profile(&env::var("AGENT_WORKER_INPUT_BUDGET").unwrap_or_default())?,
+            command_output: parse_command_output_profile(&env::var("AGENT_WORKER_COMMAND_OUTPUT").unwrap_or_default())?,
             process: parse_process(&env::var("AGENT_WORKER_PROCESS").unwrap_or_default())?,
             advisor: advisor::advisor_from_env()?,
         })
@@ -829,6 +837,55 @@ fn parse_input_budget_profile(raw: &str) -> Result<Option<agent_controller_core:
     Ok(Some(profile))
 }
 
+/// The modification time every vendored file gets: 2001-01-01 00:00:00 UTC, older than any image the worker runs in.
+const VENDORED_SOURCES_AGE_SECONDS: u64 = 978_307_200;
+
+/// Sets the modification time of every file and directory below `vendor` (symlinks are left alone) to [`VENDORED_SOURCES_AGE_SECONDS`].
+/// Only the time changes, never the content. A missing `vendor` directory is not an error: the repository vendors nothing.
+fn age_vendored_sources(vendor: &Path) -> Result<()> {
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(VENDORED_SOURCES_AGE_SECONDS);
+    let mut pending = match std::fs::symlink_metadata(vendor) {
+        Ok(meta) if meta.is_dir() => vec![vendor.to_path_buf()],
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect the vendor directory"),
+    };
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                std::fs::File::options().write(true).open(entry.path()).and_then(|file| file.set_modified(time)).with_context(|| format!("age {}", entry.path().display()))?;
+            }
+        }
+        std::fs::File::open(&dir).and_then(|file| file.set_modified(time)).with_context(|| format!("age {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// `AGENT_WORKER_COMMAND_HARD_CAP_SECONDS`: the longest a command may run; empty means the hour it was when it was a constant.
+fn parse_command_hard_cap(raw: &str) -> Result<u64> {
+    if raw.trim().is_empty() {
+        return Ok(command_wait::COMMAND_HARD_CAP_DEFAULT_SECONDS);
+    }
+    match raw.trim().parse::<u64>() {
+        Ok(seconds) if seconds > 0 => Ok(seconds),
+        _ => bail!("AGENT_WORKER_COMMAND_HARD_CAP_SECONDS must be a whole number of seconds above zero"),
+    }
+}
+
+/// `AGENT_WORKER_COMMAND_OUTPUT`: the deployment's cut of a command output as JSON; empty means the default limit.
+fn parse_command_output_profile(raw: &str) -> Result<Option<agent_controller_core::CommandOutputProfile>> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let profile: agent_controller_core::CommandOutputProfile = serde_json::from_str(raw).context("AGENT_WORKER_COMMAND_OUTPUT is not a valid command output limit")?;
+    profile.validate().map_err(|reason| anyhow!("AGENT_WORKER_COMMAND_OUTPUT: {reason}"))?;
+    Ok(Some(profile))
+}
+
 fn parse_model_tool_call_mode(value: &str) -> Result<ModelToolCallMode> {
     match value.trim() {
         "standard" => Ok(ModelToolCallMode::Standard),
@@ -862,6 +919,8 @@ pub enum HarnessEvent {
     ToolStarted { name: String, call_id: String, #[serde(skip_serializing_if = "Option::is_none")] detail: Option<String> },
     ToolFinished { name: String, call_id: String, ok: bool, error: Option<String> },
     CheckStarted { command: Vec<String> },
+    /// A command has run for a while and is waited for: what moved last (`output`, `cpu`) and how long nothing did. Stays in the Job log.
+    CommandWaiting { command: Vec<String>, waited_seconds: u64, last_progress: String, quiet_seconds: u64 },
     CheckFinished { command: Vec<String>, exit_code: i32, output: String },
     CheckpointPublished { id: String, reason: String },
     /// REQ-ACI-014: the attempt began from the best checkpoint of its chain, not from the base tree.
@@ -2950,6 +3009,12 @@ impl Worker {
         if !output.status.success() {
             bail!("git clone failed: {}", truncate(&String::from_utf8_lossy(&output.stderr)));
         }
+        // The worker image builds the dependencies of the repository ahead of the check (ops task 457de7ab). Cargo rebuilds a vendored
+        // crate whose files are newer than that build, and a fresh clone makes every file new, so the clone is aged to before the image.
+        if env::var("AGENT_WORKER_AGE_VENDORED_SOURCES").is_ok_and(|value| value == "true") {
+            let vendor = self.config.workspace.join("vendor");
+            tokio::task::spawn_blocking(move || age_vendored_sources(&vendor)).await.context("age the vendored sources")??;
+        }
         Ok(())
     }
 
@@ -3012,7 +3077,8 @@ impl Worker {
                     .map(|part| part.as_str().map(ToOwned::to_owned))
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(|| anyhow!("command arguments must be strings"))?;
-                self.run_sandbox_command(&command).await
+                let limit = self.config.command_output.unwrap_or_default().max_bytes;
+                self.run_sandbox_command_cut(&command, |output| truncate_command_output(output, limit)).await
             }
             _ => bail!("unknown worker tool {name}"),
         }
@@ -3077,6 +3143,12 @@ impl Worker {
     }
 
     async fn run_sandbox_command(&self, command: &[String]) -> Result<Value> {
+        self.run_sandbox_command_cut(command, truncate).await
+    }
+
+    /// [`Self::run_sandbox_command`] with the cut of the output chosen by the caller: the commands the worker runs for its own use keep the
+    /// first bytes (`truncate`), the command the model asked for keeps both ends (REQ-HTE-005).
+    async fn run_sandbox_command_cut(&self, command: &[String], cut: impl Fn(&str) -> String) -> Result<Value> {
         let program = command.first().ok_or_else(|| anyhow!("command is empty"))?;
         if !self
             .config
@@ -3086,21 +3158,26 @@ impl Worker {
         {
             bail!("command {program} is not allowed by the worker profile");
         }
-        let child = Command::new(program)
-            .args(&command[1..])
-            .current_dir(&self.config.workspace)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("start sandbox command {program}"))?;
-        let output = timeout(
+        let mut process = Command::new(program);
+        process.args(&command[1..]).current_dir(&self.config.workspace);
+        // `max_command_seconds` is how long a command may make no progress, not how long it may run: see `worker_command.rs`.
+        let output = command_wait::run_waiting_for_progress(
+            process,
+            program,
             Duration::from_secs(self.config.max_command_seconds),
-            child.wait_with_output(),
+            Duration::from_secs(self.config.command_hard_cap_seconds),
+            command_wait::COMMAND_POLL,
+            command_wait::COMMAND_NOTE_EVERY,
+            |waiting| {
+                self.emit(HarnessEvent::CommandWaiting {
+                    command: command.to_vec(),
+                    waited_seconds: waiting.waited_seconds,
+                    last_progress: waiting.last_progress.into(),
+                    quiet_seconds: waiting.quiet_seconds,
+                })
+            },
         )
-        .await
-        .with_context(|| format!("command {program} exceeded its policy deadline"))??;
+        .await?;
         let output_text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -3108,7 +3185,7 @@ impl Worker {
         );
         Ok(json!({
             "exit_code": output.status.code().unwrap_or(-1),
-            "output": truncate(&output_text)
+            "output": cut(&output_text)
         }))
     }
 
@@ -3396,6 +3473,34 @@ fn truncate(value: &str) -> String {
     format!("{}\n...[truncated {} bytes]...", &value[..cut], value.len() - cut)
 }
 
+/// REQ-HTE-005: the output of a command the model asked for, cut once, when it is written to the history. The end of a build or test log is
+/// where its error and its summary stand, so what stays is the first and the last half of `limit` bytes, each on a character boundary, with
+/// the number of bytes cut between them and a header that gives the size and the line count of the whole output. The header and the mark come
+/// on top of `limit`. Applied to the new result only: a result already in the history is never rewritten, so the prefix of the next request
+/// does not change (the provider's prefix cache keeps hitting).
+fn truncate_command_output(value: &str, limit: usize) -> String {
+    if value.len() <= limit {
+        return value.to_owned();
+    }
+    let mut head = limit / 2;
+    while !value.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = value.len() - (limit - limit / 2);
+    while !value.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!(
+        "[output cut: {} bytes and {} lines in all; the first {head} bytes and the last {} bytes follow]\n{}\n...[{} bytes cut]...\n{}",
+        value.len(),
+        value.lines().count(),
+        value.len() - tail,
+        &value[..head],
+        tail - head,
+        &value[tail..]
+    )
+}
+
 /// A file shown whole up to this many bytes; a longer one is shown from its top, in whole lines, and the model
 /// asks for the lines it needs. A 13 000-line file used to fill the history with its first 64 KiB on every read
 /// and its later lines were out of reach (live stand 2026-10-02).
@@ -3568,7 +3673,7 @@ impl<'a> CodingStages<'a> {
 const RUNNABLE_STAGE_SKILLS: &[&str] = &["write_test", "plan", "edit"];
 
 /// What the `plan` stage asks of the model (REQ-ACI-010): a structured list of places, nothing else.
-const PLAN_STAGE_INSTRUCTION: &str = "Before any edit, write the plan of this task. Reply with ONLY a JSON array; each element is an object with exactly three string fields: \"file\" (a path that exists in the repository, relative to it), \"symbol\" (a function, type or constant that already exists in that file, where the change is made or next to which code is added) and \"change\" (one sentence: what to change there). Use only files from the context above or files a search found earlier in this attempt. Do not split the task, do not change its wording, do not add other fields. At most 8 places.";
+const PLAN_STAGE_INSTRUCTION: &str = "Before any edit, write the plan of this task. Reply with ONLY a JSON array; each element is an object with exactly three string fields: \"file\" (a path that exists in the repository, relative to it), \"symbol\" (a function, type or constant that already exists in that file, where the change is made or next to which code is added) and \"change\" (one sentence: what to change there). Use only files from the context above or files a search found earlier in this attempt. Do not call any tool in this reply: tools are listed only so that this request matches the earlier ones, and a call is not made. Do not split the task, do not change its wording, do not add other fields. At most 8 places.";
 
 /// What the `write_test` stage asks of the model (ACI28 path A): the task's evidence test, and its name.
 const WRITE_TEST_STAGE_INSTRUCTION: &str = "Before any change to product code, write the automated test that proves this task: it must fail on the current code and pass once the task is done. Add it with workspace__edit_file next to the code it tests, and change nothing else. When the test is written, reply with ONLY a JSON object {\"test\": {\"package\": \"<package that contains the test>\", \"name\": \"<test function name>\"}}. If what proves this task cannot be an automated test, reply with ONLY {\"test\": null, \"reason\": \"<why>\"} Not finding the code to test is not such a reason: search for it first.";
@@ -3700,16 +3805,22 @@ impl CodingStages<'_> {
         }
     }
 
-    /// REQ-ACI-008/010: ask the model for a plan without tools, let the platform check it against
-    /// the area it found, and only then let the edit stage run. An unverifiable plan ends the
-    /// attempt with the class `plan_invalid` in its error, never an edit on a guess.
+    /// REQ-ACI-008/010: ask the model for a plan, let the platform check it against the area it found,
+    /// and only then let the edit stage run. An unverifiable plan ends the attempt with the class
+    /// `plan_invalid` in its error, never an edit on a guess.
+    ///
+    /// REQ-HTE-004: the request carries the tools of the stage, as the edit requests around it do. The provider keys
+    /// its prefix cache on the tool list, and a plan request with an empty one missed the cache of the whole history
+    /// it repeats. The instruction asks for no tool call instead; a call written in the reply is not made, because
+    /// only the text of the reply is read, so a reply without a plan is `plan_invalid`.
     async fn plan_stage(&mut self) -> Result<StageFlow> {
         use agent_controller_core::plan::{check_plan, parse_plan, PlanProblem};
         let mut asked = self.messages.clone();
         asked.push(json!({ "role": "user", "content": PLAN_STAGE_INSTRUCTION }));
         self.record_stage_round();
         self.checkpoint_before_model_request("before coding plan model request").await?;
-        let turn = match self.worker.managed_model_turn("coding-plan", &asked, &[], None).await {
+        let offered_tools = self.offered_tools();
+        let turn = match self.worker.managed_model_turn("coding-plan", &asked, &offered_tools, None).await {
             Ok(turn) => turn,
             Err(error) => {
                 self.reconcile_failed_model_round(&error).await?;
@@ -4107,7 +4218,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
         }
         self.consult_for_stage(&skill).await;
         if skill != "plan" {
-            // The plan stage offers no tools; the stages that do are told how to look for code.
+            // The plan stage may not call a tool (REQ-HTE-004), so only the stages that do are told how to look for code.
             let hint = self.finding_hint();
             self.messages.push(json!({ "role": "user", "content": hint }));
         }
@@ -4603,10 +4714,11 @@ mod tests {
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
+            command_hard_cap_seconds: 3600,
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
         };
         assert!(!config.model_url.contains("openai.com"));
         assert!(!config.model_url.contains("api.openai.com"));
@@ -4670,10 +4782,11 @@ mod tests {
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
+            command_hard_cap_seconds: 3600,
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
         };
         Worker::new(config).unwrap()
     }
@@ -4753,10 +4866,11 @@ mod tests {
             evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["sh".into()],
             max_command_seconds: 300,
+            command_hard_cap_seconds: 3600,
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
         };
         Worker::new(config).unwrap()
     }
@@ -4785,6 +4899,88 @@ mod tests {
         assert!(output.contains("BUILD_ERROR"), "{output}");
         assert!(!output.contains("SHOULD_NOT_RUN"), "{output}");
         fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// A check that works for longer than `max_command_seconds` but keeps writing is not a stuck check: the limit is how long a command may
+    /// make no progress. A cold `cargo test` of a package with a C dependency is the case this was found on.
+    #[tokio::test]
+    async fn a_check_that_keeps_writing_outlives_the_command_limit_and_a_silent_one_does_not() {
+        let workspace = unique_workspace("command-progress");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut worker = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into()]);
+        worker.config.allowed_commands = vec!["sh".into()];
+        worker.config.max_command_seconds = 2;
+
+        let started = std::time::Instant::now();
+        let busy = worker
+            .run_sandbox_command(&["sh".into(), "-c".into(), "for i in 1 2 3 4 5 6 7 8; do echo step$i; sleep 0.6; done".into()])
+            .await
+            .expect("a command that writes is waited for");
+        assert!(started.elapsed() > std::time::Duration::from_secs(4), "it ran past the limit of 2 seconds");
+        assert_eq!(busy["exit_code"], 0);
+        assert!(busy["output"].as_str().unwrap().contains("step8"));
+
+        let silent = worker.run_sandbox_command(&["sh".into(), "-c".into(), "sleep 30".into()]).await.expect_err("a silent command is killed");
+        assert!(silent.to_string().contains("exceeded its policy deadline"), "{silent}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// Ops task `457de7ab`: the vendored sources of a fresh clone are aged so the dependencies the image built are not built again. Files, nested
+    /// directories and the directory itself get the old time; content, a symlink and what it points at outside `vendor` are not touched, and a
+    /// repository without `vendor` is fine.
+    #[test]
+    fn the_vendored_sources_of_a_clone_are_aged_and_nothing_else_is() {
+        let root = unique_workspace("age-vendor");
+        let vendor = root.join("vendor");
+        std::fs::create_dir_all(vendor.join("serde/src")).unwrap();
+        std::fs::write(vendor.join("serde/src/lib.rs"), "pub fn serde() {}").unwrap();
+        std::fs::write(vendor.join("serde/Cargo.toml"), "[package]").unwrap();
+        std::fs::write(root.join("outside.txt"), "outside").unwrap();
+        std::os::unix::fs::symlink(root.join("outside.txt"), vendor.join("link")).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(978_307_200);
+        let modified = |path: &std::path::Path| std::fs::metadata(path).unwrap().modified().unwrap();
+        let outside_before = modified(&root.join("outside.txt"));
+
+        super::age_vendored_sources(&vendor).unwrap();
+
+        for path in [vendor.clone(), vendor.join("serde"), vendor.join("serde/src"), vendor.join("serde/src/lib.rs"), vendor.join("serde/Cargo.toml")] {
+            assert_eq!(modified(&path), old, "{} is aged", path.display());
+        }
+        assert_eq!(std::fs::read_to_string(vendor.join("serde/src/lib.rs")).unwrap(), "pub fn serde() {}", "the content is not touched");
+        assert_eq!(modified(&root.join("outside.txt")), outside_before, "what a symlink points at is not aged");
+        super::age_vendored_sources(&root.join("no-vendor-here")).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Ops task `8f086792`: the hard cap is the worker's setting, not a constant. A command that keeps writing is stopped at the cap of the config,
+    /// where the constant would let it run for an hour.
+    #[tokio::test]
+    async fn a_busy_command_is_stopped_at_the_hard_cap_of_the_worker_config() {
+        let workspace = unique_workspace("command-hard-cap");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut worker = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into()]);
+        worker.config.allowed_commands = vec!["sh".into()];
+        worker.config.max_command_seconds = 60;
+        worker.config.command_hard_cap_seconds = 2;
+
+        let started = std::time::Instant::now();
+        let error = worker
+            .run_sandbox_command(&["sh".into(), "-c".into(), "while true; do echo busy; sleep 0.1; done".into()])
+            .await
+            .expect_err("a loop is stopped at the cap");
+        assert!(error.to_string().contains("the longest a command may run"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "stopped at 2 seconds, not at the hour of the old constant");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn the_command_hard_cap_is_read_from_the_job_environment_and_a_malformed_one_is_refused() {
+        assert_eq!(super::parse_command_hard_cap("").unwrap(), 3600, "no variable: the hour it was");
+        assert_eq!(super::parse_command_hard_cap("7200").unwrap(), 7200);
+        for bad in ["0", "-1", "an hour", "1.5"] {
+            let error = super::parse_command_hard_cap(bad).unwrap_err().to_string();
+            assert!(error.contains("AGENT_WORKER_COMMAND_HARD_CAP_SECONDS"), "{bad}: {error}");
+        }
     }
 
     /// REQ-ACI-013: every earlier stage passing runs the final, full check.
@@ -5509,6 +5705,27 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    /// REQ-HTE-005 (task 4.5): a command whose output is longer than the limit reaches the model with its beginning and its end. The end
+    /// of a build or test log is where the error and the summary stand; cutting only the end of the log lost exactly that.
+    #[tokio::test]
+    async fn a_long_command_output_reaches_the_model_with_its_last_lines_and_a_header() {
+        let workspace = unique_workspace("long-command-output");
+        fs::create_dir_all(&workspace).unwrap();
+        let worker = worker_with_check_stages(workspace.clone(), Vec::new(), Vec::new());
+        let script = "i=0; while [ $i -lt 5000 ]; do echo \"line $i of the build log with some filler text\"; i=$((i+1)); done; echo 'thread panicked at LAST-MARKER'";
+
+        let result = worker.local_tool("workspace__run_command", json!({"command": ["sh", "-c", script]})).await.unwrap();
+
+        let output = result["output"].as_str().unwrap();
+        assert_eq!(result["exit_code"], 0);
+        assert!(output.contains("LAST-MARKER"), "the end of the output must reach the model: {}", &output[output.len().saturating_sub(200)..]);
+        assert!(output.contains("line 0 of the build log"), "the beginning stays too");
+        assert!(output.contains("bytes cut") && output.contains("5001 lines"), "the header says the output is cut and how long it was: {}", &output[..output.len().min(300)]);
+        assert!(output.len() <= super::MAX_TOOL_OUTPUT + 512, "the cut output fits the limit with its header: {}", output.len());
+        assert!(!output.contains("line 2500 of the build log"), "the middle is what goes");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     /// A cut at a fixed byte count lands inside a multi-byte character for some text, and slicing there panics:
     /// a file in Russian or with `€` in it would end the whole attempt.
     #[test]
@@ -5517,6 +5734,26 @@ mod tests {
         let cut = super::truncate(&text);
         assert!(cut.starts_with("€€€") && cut.contains("[truncated"), "{}", &cut[cut.len().saturating_sub(60)..]);
         assert!(cut.chars().filter(|c| *c == '€').count() * 3 <= super::MAX_TOOL_OUTPUT);
+    }
+
+    /// REQ-HTE-005: the cut from the middle keeps both ends, each on a character boundary whatever the limit, and names the size it cut from.
+    #[test]
+    fn a_command_output_is_cut_from_the_middle_on_character_boundaries() {
+        let text = format!("{}MIDDLE{}", "€".repeat(30_000), "ж".repeat(30_000)); // 90 000 + 6 + 60 000 bytes, no limit a multiple of 2 and 3 at once
+        for limit in [65_536, 65_535, 1_001] {
+            let cut = super::truncate_command_output(&text, limit);
+            assert!(cut.starts_with("[output cut: 150006 bytes and 1 lines in all"), "{limit}: {}", &cut[..80]);
+            assert!(cut.contains("€€€") && cut.ends_with("жжж") && !cut.contains("MIDDLE"), "{limit}: both ends stay and the middle goes");
+            assert!(cut.len() <= limit + 256, "{limit}: {}", cut.len());
+        }
+    }
+
+    /// REQ-HTE-005: an output within the limit is the output, with no header and no mark.
+    #[test]
+    fn a_command_output_within_the_limit_is_returned_unchanged() {
+        let text = "x".repeat(65_536);
+        assert_eq!(super::truncate_command_output(&text, 65_536), text);
+        assert_eq!(super::truncate_command_output("", 65_536), "");
     }
 
     /// The log of a live run says what each call looked at: without it a run of 20 searches and 44 reads could
@@ -5695,6 +5932,58 @@ mod tests {
         assert!(handed.contains("make it return 1") && handed.contains("src/a.rs"), "the edit stage must see the verified plan: {handed}");
         let seen = events.lock().unwrap().clone();
         assert!(seen.iter().any(|e| e["event"] == "plan_accepted" && e["places"] == 1), "{seen:?}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-HTE-004 (task 4.4): the plan request carries the same `tools` and `tool_choice` as the edit request that follows it. The provider keys its
+    /// prefix cache on both, so a plan request sent with an empty tool list missed the cache of the whole history it repeats.
+    #[tokio::test]
+    async fn the_plan_request_carries_the_tools_and_tool_choice_of_the_edit_request() {
+        use agent_controller_core::stages::run_stages;
+        let workspace = unique_workspace("plan-same-tools");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/a.rs"), "fn real() {}\n").unwrap();
+        let plan = r#"{"places":[{"file":"src/a.rs","symbol":"real","change":"make it return 1"}]}"#;
+        let (url, _hits, requests) = mock_model_recording(vec![plan.to_owned(), "nothing more to do".to_owned()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.scope_paths = vec!["src/a.rs".into()];
+        let tools = vec![
+            json!({"type": "function", "function": {"name": "workspace__edit_file", "parameters": {}}}),
+            json!({"type": "function", "function": {"name": "workspace__read_file", "parameters": {}}}),
+        ];
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], tools.clone());
+
+        run_stages(&plan_and_edit(), &mut host).await.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "one request for the plan, one for the edit stage");
+        assert_eq!(requests[0]["tools"], json!(tools), "the plan request offers the tools of the run: {}", requests[0]);
+        assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+        assert_eq!(requests[0].get("tool_choice"), requests[1].get("tool_choice"));
+        let asked = requests[0]["messages"].as_array().and_then(|messages| messages.last()).map(|message| message["content"].to_string()).unwrap_or_default();
+        assert!(asked.contains("Do not call any tool"), "the plan is asked for by the message, not by an empty tool list: {asked}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-HTE-004 (task 4.4): a call the model writes in the reply to the plan request is not made, and a reply without a plan ends the attempt
+    /// with `plan_invalid`, as when the request offered no tools.
+    #[tokio::test]
+    async fn a_call_written_in_the_reply_to_the_plan_request_is_not_made() {
+        use agent_controller_core::stages::run_stages;
+        let workspace = unique_workspace("plan-call-not-made");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/a.rs"), "fn real() {}\n").unwrap();
+        let (url, hits) = mock_model(vec![read_file_call("p1", "src/a.rs"), "the edit stage must not ask for this".to_owned()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.scope_paths = vec!["src/a.rs".into()];
+        let tools = vec![json!({"type": "function", "function": {"name": "workspace__read_file", "parameters": {}}})];
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], tools);
+
+        let error = run_stages(&plan_and_edit(), &mut host).await.unwrap_err();
+
+        assert!(format!("{error:?}").contains("plan_invalid"), "{error:?}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "only the plan was asked for");
+        assert!(host.messages.iter().all(|message| message["role"] != "tool"), "the call was made: {:?}", host.messages);
         fs::remove_dir_all(workspace).unwrap();
     }
 
@@ -7190,6 +7479,37 @@ mod tests {
         assert!(super::parse_input_budget_profile(r#"{"high_chars":100,"low_chars":50,"extra":1}"#).is_err());
     }
 
+    /// REQ-HTE-005 (task 4.5): the limit is read from the Job environment, a malformed one stops the worker, and the default is the 64 KB it was.
+    #[test]
+    fn the_command_output_limit_is_read_from_the_job_environment_and_a_malformed_one_is_refused() {
+        assert_eq!(super::parse_command_output_profile("").unwrap(), None, "no variable: the default limit");
+        assert_eq!(
+            super::parse_command_output_profile(r#"{"max_bytes":20000}"#).unwrap(),
+            Some(agent_controller_core::CommandOutputProfile { max_bytes: 20_000 })
+        );
+        assert!(super::parse_command_output_profile(r#"{"max_bytes":0}"#).is_err());
+        assert!(super::parse_command_output_profile("{}").is_err());
+        assert!(super::parse_command_output_profile(r#"{"max_bytes":100,"extra":1}"#).is_err());
+        assert_eq!(agent_controller_core::CommandOutputProfile::default().max_bytes, super::MAX_TOOL_OUTPUT, "the default is the old constant");
+    }
+
+    /// REQ-HTE-005 (task 4.5): the limit of the deployment is the limit of the cut, not the constant.
+    #[tokio::test]
+    async fn the_command_output_limit_of_the_deployment_is_the_limit_of_the_cut() {
+        let workspace = unique_workspace("command-output-limit");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut worker = worker_with_check_stages(workspace.clone(), Vec::new(), Vec::new());
+        worker.config.command_output = Some(agent_controller_core::CommandOutputProfile { max_bytes: 4_000 });
+        let script = "i=0; while [ $i -lt 5000 ]; do echo \"line $i of the build log with some filler text\"; i=$((i+1)); done; echo 'thread panicked at LAST-MARKER'";
+
+        let result = worker.local_tool("workspace__run_command", json!({"command": ["sh", "-c", script]})).await.unwrap();
+
+        let output = result["output"].as_str().unwrap();
+        assert!(output.contains("LAST-MARKER") && output.contains("line 0 of the build log") && output.contains("5001 lines"), "{}", &output[..output.len().min(300)]);
+        assert!(output.len() <= 4_000 + 512, "the deployment's limit is the cut, not 64 KB: {}", output.len());
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     #[test]
     fn the_masking_window_is_read_from_the_job_environment_and_a_malformed_one_is_refused() {
         assert_eq!(super::parse_masking_profile("").unwrap(), None, "no variable: the default window");
@@ -7756,10 +8076,11 @@ mod tests {
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
+            command_hard_cap_seconds: 3600,
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[], None).await.unwrap();
@@ -7790,7 +8111,7 @@ mod tests {
             platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
             max_model_rounds: 32, max_tool_calls: 256,
-            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
+            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, command_hard_cap_seconds: 3600, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
         };
         let turn = OpenAiCompatibleAdapter::new(&config).unwrap().stream_chat(&[], &[], None).await.unwrap();
         assert_eq!(turn.tool_calls.len(), 1);
@@ -7837,10 +8158,11 @@ mod tests {
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
+            command_hard_cap_seconds: 3600,
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[], None).await.unwrap();

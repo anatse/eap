@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, Bot, MessageSquare, Plus, Trash2 } from "lucide-react";
+import { AlertCircle, Bot, MessageSquare, Pin, Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams } from "react-router";
 import { type ConversationSessionInfo, createConversationSession, deleteConversationSession, listConversationSessions } from "@/api";
 import { timeAgo } from "@/lib/format";
+import { useConversationDock } from "@/components/ConversationDock";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -24,6 +25,7 @@ export function RepoConversationsPage() {
   const { repoId = "" } = useParams<{ repoId: string }>();
   const repoName = useRepoDisplayName(repoId);
   const navigate = useNavigate();
+  const dock = useConversationDock();
 
   const [sessions, setSessions] = useState<ConversationSessionInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -177,6 +179,23 @@ export function RepoConversationsPage() {
                     </p>
                   </div>
                 </Link>
+                {/* Pinning keeps the conversation open on the right edge while
+                    the person works elsewhere; a pinned row shows it always. */}
+                {dock && (() => {
+                  const pinned = dock.isPinned(repoId, session.id);
+                  return (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className={`size-8 shrink-0 transition-opacity ${pinned ? "text-primary" : "text-muted-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100"}`}
+                      aria-label={t(pinned ? "repo_conversation_page.dock.unpin" : "repo_conversation_page.dock.pin")}
+                      title={t(pinned ? "repo_conversation_page.dock.unpin_hint" : "repo_conversation_page.dock.pin_hint")}
+                      onClick={() => (pinned ? dock.unpin() : dock.pin({ repoId, sessionId: session.id }))}
+                    >
+                      <Pin className={`size-4 ${pinned ? "fill-current" : ""}`} />
+                    </Button>
+                  );
+                })()}
                 {/* Destructive affordance stays reachable but out of the
                     scan path: hover/focus-revealed instead of a permanent
                     red-adjacent target on every row. */}

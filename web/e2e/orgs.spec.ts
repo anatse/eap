@@ -46,15 +46,18 @@ test("org tree, role bindings, and branch protection rules all reflect real repo
   await expect(page.getByRole("heading", { name: orgName })).toBeVisible();
 
   // --- Role bindings: the real auto-Owner grant, plus a real add/delete ---
+  // The page is in tabs; members have their own. One row per person, each binding a chip on it (an `allow` is not spelled out).
+  await page.getByTestId("org-tab-members").click();
   const ownerRow = page.locator("li", { hasText: "owner" });
   await expect(ownerRow).toBeVisible();
-  await expect(ownerRow.getByText("allow", { exact: true })).toBeVisible();
+  await expect(ownerRow.getByText("owner", { exact: true })).toBeVisible();
 
   // UI-17: a real Keycloak user, picked through the real search picker
   // (NF-26's own `GET /users`) -- `demo` already holds the auto-granted
   // `owner`/`allow` binding above, so a second `reader`/`allow` binding
-  // for the same subject is a real, distinct row (the unique constraint
-  // is `(org_id, subject, role)`), not a duplicate.
+  // for the same subject is a real, distinct binding (the unique constraint
+  // is `(org_id, subject, role)`), not a duplicate -- shown as a second
+  // chip on the same person's row.
   await page.getByRole("button", { name: "Select a user…" }).click();
   await page.getByPlaceholder("Search users by name or email…").fill("demo");
   await page.getByLabel("Suggestions").getByText("Demo User").click();
@@ -64,12 +67,15 @@ test("org tree, role bindings, and branch protection rules all reflect real repo
   await expect(readerRow).toBeVisible();
   await expect(readerRow.getByText("Demo User")).toBeVisible();
 
-  await readerRow.getByTitle("Remove binding").click();
+  await readerRow.getByRole("button", { name: "Remove binding: reader" }).click();
   await expect(page.locator("li", { hasText: "reader" })).toHaveCount(0);
 
   // --- UI-8c: task reference patterns, a real add/delete round trip,
   // url_template included so it's real, not just the bare pattern. ---
+  await page.getByTestId("org-tab-rules").click();
   await expect(page.getByText("No task reference patterns configured.")).toBeVisible();
+  // The form opens on request.
+  await page.getByRole("button", { name: "New pattern" }).click();
   await page.getByPlaceholder("Tracker name (e.g. jira)").fill("jira");
   await page.getByPlaceholder("Pattern (regex, e.g. [A-Z]+-[0-9]+)").fill("[A-Z]+-[0-9]+");
   await page.getByPlaceholder("URL template, optional (https://.../browse/{ref})").fill("https://acme.atlassian.net/browse/{ref}");
@@ -84,7 +90,8 @@ test("org tree, role bindings, and branch protection rules all reflect real repo
   // --- Quick setup: this seeded repo was never pushed to, so it's a
   // real, naturally-empty repository -- GitHub's own "Quick setup" page
   // is what should render, with a real, correctly org-qualified clone
-  // URL, not a generic "not found" error.
+  // URL, not a generic "not found" error. The repositories are on the overview tab.
+  await page.getByTestId("org-tab-overview").click();
   await expect(page.getByText(repoPath)).toBeVisible();
   await page.getByTitle("Browse files").click();
   await expect(page).toHaveURL(/\/tree$/);

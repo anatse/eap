@@ -6,6 +6,7 @@
     fn allows_mark_ready_but_never_exposes_a_merge_tool() {
         let registered = AgentGateway::registered_tool_names();
         assert!(registered.iter().any(|tool| tool.name == "mark_ready"));
+        assert!(registered.iter().any(|tool| tool.name == "list_agent_profiles"));
         assert!(!registered.iter().any(|tool| tool.name == "merge" || tool.name.starts_with("merge_")));
 
         let child = pilot_agent_run_scope(RepoId::generate(), &AgentScope::default());
