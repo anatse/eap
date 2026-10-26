@@ -24,8 +24,8 @@ use tokio::{
     time::{sleep, Duration},
 };
 
-/// The longest a command may run, however busy it is.
-pub(super) const COMMAND_HARD_CAP: Duration = Duration::from_secs(60 * 60);
+/// The longest a command may run, however busy it is, when the deployment of the worker does not say otherwise.
+pub(super) const COMMAND_HARD_CAP_DEFAULT_SECONDS: u64 = 60 * 60;
 /// How often the command is looked at.
 pub(super) const COMMAND_POLL: Duration = Duration::from_secs(1);
 /// How often a running command says what it is waiting for.

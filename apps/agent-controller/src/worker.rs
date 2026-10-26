@@ -666,6 +666,8 @@ pub struct WorkerConfig {
     pub validation_image: Option<String>,
     pub allowed_commands: Vec<String>,
     pub max_command_seconds: u64,
+    /// The longest a command may run however busy it is (`AGENT_WORKER_COMMAND_HARD_CAP_SECONDS`); the idle limit above is the other bound.
+    pub command_hard_cap_seconds: u64,
     pub tls_insecure: bool,
     /// The model deployment's skills profile (`AGENT_WORKER_SKILLS`); `None`
     /// means the deployment declares none.
@@ -780,6 +782,7 @@ impl WorkerConfig {
                 .unwrap_or_else(|_| "300".into())
                 .parse()
                 .context("AGENT_WORKER_COMMAND_TIMEOUT_SECONDS must be an integer")?,
+            command_hard_cap_seconds: parse_command_hard_cap(&env::var("AGENT_WORKER_COMMAND_HARD_CAP_SECONDS").unwrap_or_default())?,
             tls_insecure: env::var("AGENT_WORKER_TLS_INSECURE").is_ok_and(|value| value == "true"),
             skills: skills::parse_skills_profile(&env::var("AGENT_WORKER_SKILLS").unwrap_or_default())?,
             stage_skillsets: skills::parse_stage_skillsets(&env::var("AGENT_WORKER_STAGE_SKILLSETS").unwrap_or_default())?,
@@ -832,6 +835,17 @@ fn parse_input_budget_profile(raw: &str) -> Result<Option<agent_controller_core:
     let profile: agent_controller_core::InputBudgetProfile = serde_json::from_str(raw).context("AGENT_WORKER_INPUT_BUDGET is not a valid input budget")?;
     profile.validate().map_err(|reason| anyhow!("AGENT_WORKER_INPUT_BUDGET: {reason}"))?;
     Ok(Some(profile))
+}
+
+/// `AGENT_WORKER_COMMAND_HARD_CAP_SECONDS`: the longest a command may run; empty means the hour it was when it was a constant.
+fn parse_command_hard_cap(raw: &str) -> Result<u64> {
+    if raw.trim().is_empty() {
+        return Ok(command_wait::COMMAND_HARD_CAP_DEFAULT_SECONDS);
+    }
+    match raw.trim().parse::<u64>() {
+        Ok(seconds) if seconds > 0 => Ok(seconds),
+        _ => bail!("AGENT_WORKER_COMMAND_HARD_CAP_SECONDS must be a whole number of seconds above zero"),
+    }
 }
 
 /// `AGENT_WORKER_COMMAND_OUTPUT`: the deployment's cut of a command output as JSON; empty means the default limit.
@@ -3117,7 +3131,7 @@ impl Worker {
             process,
             program,
             Duration::from_secs(self.config.max_command_seconds),
-            command_wait::COMMAND_HARD_CAP,
+            Duration::from_secs(self.config.command_hard_cap_seconds),
             command_wait::COMMAND_POLL,
             command_wait::COMMAND_NOTE_EVERY,
             |waiting| {
@@ -4666,6 +4680,7 @@ mod tests {
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
+            command_hard_cap_seconds: 3600,
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
@@ -4733,6 +4748,7 @@ mod tests {
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
+            command_hard_cap_seconds: 3600,
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
@@ -4816,6 +4832,7 @@ mod tests {
             evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["sh".into()],
             max_command_seconds: 300,
+            command_hard_cap_seconds: 3600,
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
@@ -4872,6 +4889,37 @@ mod tests {
         let silent = worker.run_sandbox_command(&["sh".into(), "-c".into(), "sleep 30".into()]).await.expect_err("a silent command is killed");
         assert!(silent.to_string().contains("exceeded its policy deadline"), "{silent}");
         fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// Ops task `8f086792`: the hard cap is the worker's setting, not a constant. A command that keeps writing is stopped at the cap of the config,
+    /// where the constant would let it run for an hour.
+    #[tokio::test]
+    async fn a_busy_command_is_stopped_at_the_hard_cap_of_the_worker_config() {
+        let workspace = unique_workspace("command-hard-cap");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut worker = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into()]);
+        worker.config.allowed_commands = vec!["sh".into()];
+        worker.config.max_command_seconds = 60;
+        worker.config.command_hard_cap_seconds = 2;
+
+        let started = std::time::Instant::now();
+        let error = worker
+            .run_sandbox_command(&["sh".into(), "-c".into(), "while true; do echo busy; sleep 0.1; done".into()])
+            .await
+            .expect_err("a loop is stopped at the cap");
+        assert!(error.to_string().contains("the longest a command may run"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "stopped at 2 seconds, not at the hour of the old constant");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn the_command_hard_cap_is_read_from_the_job_environment_and_a_malformed_one_is_refused() {
+        assert_eq!(super::parse_command_hard_cap("").unwrap(), 3600, "no variable: the hour it was");
+        assert_eq!(super::parse_command_hard_cap("7200").unwrap(), 7200);
+        for bad in ["0", "-1", "an hour", "1.5"] {
+            let error = super::parse_command_hard_cap(bad).unwrap_err().to_string();
+            assert!(error.contains("AGENT_WORKER_COMMAND_HARD_CAP_SECONDS"), "{bad}: {error}");
+        }
     }
 
     /// REQ-ACI-013: every earlier stage passing runs the final, full check.
@@ -7967,6 +8015,7 @@ mod tests {
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
+            command_hard_cap_seconds: 3600,
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
@@ -8001,7 +8050,7 @@ mod tests {
             platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
             max_model_rounds: 32, max_tool_calls: 256,
-            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
+            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, command_hard_cap_seconds: 3600, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
         };
         let turn = OpenAiCompatibleAdapter::new(&config).unwrap().stream_chat(&[], &[], None).await.unwrap();
         assert_eq!(turn.tool_calls.len(), 1);
@@ -8048,6 +8097,7 @@ mod tests {
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
+            command_hard_cap_seconds: 3600,
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),

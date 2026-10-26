@@ -339,6 +339,8 @@ struct ManagedWorkerConfig {
     check_command: String,
     allowed_commands: String,
     command_timeout_seconds: String,
+    /// `APP_WORKER_COMMAND_HARD_CAP_SECONDS`: the longest a command may run, however busy it is. None: the worker's own default (an hour).
+    command_hard_cap_seconds: Option<String>,
     tls_insecure: String,
     worker_mode: String,
     /// Serialized profile selected from the immutable ModelDeployment entry.
@@ -603,6 +605,13 @@ impl ManagedWorkerConfig {
             anyhow::anyhow!("APP_WORKER_COMMAND_TIMEOUT_SECONDS must be an integer")
         })?;
 
+        let command_hard_cap_seconds = env("APP_WORKER_COMMAND_HARD_CAP_SECONDS");
+        if let Some(raw) = &command_hard_cap_seconds {
+            raw.parse::<u64>().ok().filter(|seconds| *seconds > 0).ok_or_else(|| {
+                anyhow::anyhow!("APP_WORKER_COMMAND_HARD_CAP_SECONDS must be a whole number of seconds above zero")
+            })?;
+        }
+
         let tool_call_mode = match deployment {
             Some(deployment) => tool_call_mode_for(&deployment.compatibility_profile)?.to_owned(),
             None => env("APP_WORKER_MODEL_TOOL_CALL_MODE").unwrap_or_else(|| "standard".into()),
@@ -626,6 +635,7 @@ impl ManagedWorkerConfig {
             check_command: env("APP_WORKER_CHECK_COMMAND").unwrap_or_default(),
             allowed_commands: env("APP_WORKER_ALLOWED_COMMANDS").unwrap_or_else(|| "cargo,git".into()),
             command_timeout_seconds,
+            command_hard_cap_seconds,
             tls_insecure: env("APP_WORKER_TLS_INSECURE").unwrap_or_else(|| "false".into()),
             worker_mode: "coding".into(),
             skills: None,
@@ -1860,6 +1870,7 @@ fn job_manifest_for_run(
                 "name": "AGENT_WORKER_COMMAND_TIMEOUT_SECONDS",
                 "value": worker_config.command_timeout_seconds
             },
+            {"name": "AGENT_WORKER_COMMAND_HARD_CAP_SECONDS", "value": worker_config.command_hard_cap_seconds},
             {"name": "AGENT_WORKER_TLS_INSECURE", "value": worker_config.tls_insecure}
         ]);
     if let Some(mode) = &worker_config.gateway_mode {
@@ -1911,6 +1922,12 @@ fn job_manifest_for_run(
             .as_array_mut()
             .expect("managed Job environment is an array");
         env.retain(|entry| entry["name"] != "AGENT_WORKER_INPUT_BUDGET");
+    }
+    if worker_config.command_hard_cap_seconds.is_none() {
+        let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .expect("managed Job environment is an array");
+        env.retain(|entry| entry["name"] != "AGENT_WORKER_COMMAND_HARD_CAP_SECONDS");
     }
     if worker_config.command_output.is_none() {
         let env = body.data["spec"]["template"]["spec"]["containers"][0]["env"]
@@ -4961,6 +4978,38 @@ mod tests {
         }
     }
 
+    /// Ops task `8f086792`: the hard cap of a command is the controller's setting (`APP_WORKER_COMMAND_HARD_CAP_SECONDS`), sent to the Job only when
+    /// it is set, and a value that is not a whole number above zero stops the controller instead of the worker at its start.
+    #[test]
+    fn a_job_gets_the_command_hard_cap_of_the_controller_and_none_without_one() {
+        let spec = agent_controller_core::ManagedJobSpec {
+            name: "managed-job-hard-cap".into(),
+            operation_key: "managed:repo:hard-cap".into(),
+            image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(),
+            runtime_class: None,
+            cpu_limit: "100m".into(),
+            memory_limit: "256Mi".into(),
+            deadline_seconds: 60,
+        };
+        let env_with = |hard_cap: Option<&'static str>| {
+            move |name: &str| if name == "APP_WORKER_COMMAND_HARD_CAP_SECONDS" { hard_cap.map(str::to_owned) } else { stale_env(name) }
+        };
+        let job_env = |hard_cap: Option<&'static str>| {
+            let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment_for_test("ollama-json-content-v1"), &env_with(hard_cap)).unwrap();
+            let manifest = serde_json::to_value(job_manifest_for_run(&spec, "s", "repo-1", "run-1", "task-1", "change-1", &config)).unwrap();
+            manifest["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap().clone()
+        };
+        assert!(!job_env(None).iter().any(|e| e["name"] == "AGENT_WORKER_COMMAND_HARD_CAP_SECONDS"), "no setting, no variable");
+        let env = job_env(Some("7200"));
+        let value = env.iter().find(|e| e["name"] == "AGENT_WORKER_COMMAND_HARD_CAP_SECONDS").expect("the setting must reach the Job")["value"].as_str().unwrap().to_owned();
+        assert_eq!(value, "7200");
+        for bad in ["0", "-5", "an hour", "1.5"] {
+            let error = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment_for_test("ollama-json-content-v1"), &env_with(Some(bad))).unwrap_err();
+            assert!(error.to_string().contains("APP_WORKER_COMMAND_HARD_CAP_SECONDS"), "{bad}: {error}");
+        }
+    }
+
     #[test]
     fn a_job_takes_the_tool_call_mode_from_the_deployment_not_from_the_controllers_environment() {
         for (profile, want) in [("ollama-json-content-v1", "ollama-json-content"), ("openai-chat-completions-v1", "standard")] {
@@ -5337,7 +5386,7 @@ mod tests {
             task_prompt: recovery.task_prompt.clone(),
             check_command: "cargo test".into(),
             allowed_commands: "cargo,git".into(),
-            command_timeout_seconds: "300".into(),
+            command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             tls_insecure: "false".into(),
             model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256,
             worker_mode: "coding".into(),
@@ -5396,7 +5445,7 @@ mod tests {
             platform_url: "https://platform.internal:8080".into(), repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
             base_ref: "master".into(), model_url: "https://model.internal/v1".into(), model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(), model_secret_key: "api_key".into(), task_prompt: "Implement the task".into(),
-            check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(),
+            check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256, worker_mode: "coding".into(), skills: None,
             stage_skillsets: None,
             history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None, gateway_url: None, gateway_mode: None,
@@ -5777,7 +5826,7 @@ mod tests {
             task_prompt: "Implement the task".into(),
             check_command: "cargo test".into(),
             allowed_commands: "cargo,git".into(),
-            command_timeout_seconds: "300".into(),
+            command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             tls_insecure: "false".into(),
             model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256,
             worker_mode: "coding".into(),
@@ -5879,7 +5928,7 @@ mod tests {
             task_prompt: "Explain the task".into(),
             check_command: "cargo test".into(),
             allowed_commands: "cargo,git".into(),
-            command_timeout_seconds: "300".into(),
+            command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             tls_insecure: "false".into(),
             model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256,
             worker_mode: "explore".into(),
