@@ -115,6 +115,50 @@ async fn managed_recovery_is_human_only_idempotent_and_waits_for_controller_conf
         assert!(again["error"].is_object() || again["result"]["isError"] == serde_json::json!(true), "a cancelled task cannot be cancelled again: {again}");
     }
 
+    /// A task closed with the merge request that delivered it keeps that link, and the link of a task born with one is not
+    /// cleared by a completion that names none. (Found 2026-10-26: `complete_task` was called with a merge request id, which its
+    /// schema did not have, and the id was dropped without an error.)
+    #[tokio::test]
+    async fn a_task_closed_with_its_merge_request_keeps_the_link() {
+        let fixture = proposal_fixture(false).await;
+        let sid = mcp_initialize(&fixture.app).await;
+        let repo = fixture.repo_id.as_uuid();
+        let call = |tool: &'static str, args: serde_json::Value| { let (app, sid, bearer) = (fixture.app.clone(), sid.clone(), fixture.agent_bearer.clone()); async move { mcp_call_tool(&app, &sid, Some(&bearer), tool, args).await } };
+        let new_task = |title: &'static str, merge_request_id: Option<Uuid>| async move {
+            let created = call("create_task", serde_json::json!({"repo_id": repo, "title": title, "merge_request_id": merge_request_id})).await;
+            let task_id = output(&created)["id"].as_str().unwrap_or_else(|| panic!("{created}")).to_owned();
+            output(&call("claim_task", serde_json::json!({"repo_id": repo, "task_id": task_id})).await);
+            task_id
+        };
+        let merge_request = |branch: &'static str| { let pool = fixture.pool.clone(); async move {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1,$2,$2,'main',$3,'Delivered','alice','merged')")
+                .bind(id).bind(repo).bind(branch).execute(&pool).await.unwrap();
+            id
+        } };
+        let stored = |task_id: String| { let pool = fixture.pool.clone(); async move {
+            sqlx::query_as::<_, (String, Option<Uuid>)>("SELECT status, merge_request_id FROM agent_task WHERE id = $1").bind(task_id.parse::<Uuid>().unwrap()).fetch_one(&pool).await.unwrap()
+        } };
+
+        let delivered = merge_request("agent/delivered").await;
+        let task = new_task("delivered", None).await;
+        let done = call("complete_task", serde_json::json!({"repo_id": repo, "task_id": task, "merge_request_id": delivered})).await;
+        assert_eq!(output(&done)["merge_request_id"], delivered.to_string(), "the response carries the link: {done}");
+        assert_eq!(stored(task).await, ("done".to_owned(), Some(delivered)), "the task row carries the link");
+
+        // A merge request that does not exist in this repository is refused and the task stays open for work.
+        let task = new_task("wrong link", None).await;
+        let refused = call("complete_task", serde_json::json!({"repo_id": repo, "task_id": task, "merge_request_id": Uuid::new_v4()})).await;
+        assert!(refused["error"].is_object() || refused["result"]["isError"] == serde_json::json!(true), "{refused}");
+        assert_eq!(stored(task).await, ("in_progress".to_owned(), None), "a refused link does not close the task");
+
+        // No merge request named: the one the task was born with stays.
+        let follow_up = merge_request("agent/follow-up").await;
+        let task = new_task("follow-up", Some(follow_up)).await;
+        output(&call("complete_task", serde_json::json!({"repo_id": repo, "task_id": task})).await);
+        assert_eq!(stored(task).await, ("done".to_owned(), Some(follow_up)));
+    }
+
     /// `agent-coding-iteration` REQ-ACI-017 (ACI27): a chain that stops because the task is too large
     /// takes the task out of dispatch as `blocked` for decomposition, shows the request its run wrote
     /// on the change page with that run, and only a person -- not an agent token -- returns it to the

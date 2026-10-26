@@ -3578,8 +3578,8 @@ impl AgentGateway {
     /// it has no direct effect on git state; the actual code change (if
     /// any) still goes through the normal `open_merge_request`/human
     /// review path exactly as it would without a task queue at all.
-    #[tool(name = "complete_task", description = "Mark a claimed task done")]
-    async fn complete_task(&self, Parameters(params): Parameters<TaskIdParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
+    #[tool(name = "complete_task", description = "Mark a claimed task done; merge_request_id (optional) names the merge request of this repository that delivered it")]
+    async fn complete_task(&self, Parameters(params): Parameters<CompleteTaskParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<AgentTaskOutput>, McpError> {
         self.complete_task_impl(params, parts).await
     }
 

@@ -1540,10 +1540,19 @@
     }
   },
   {
-    "description": "Mark a claimed task done",
+    "description": "Mark a claimed task done; merge_request_id (optional) names the merge request of this repository that delivered it",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "merge_request_id": {
+          "default": null,
+          "description": "The merge request of this repository that delivered the task. Stored on the task; omitted, the task keeps the merge\nrequest it already has.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "repo_id": {
           "format": "uuid",
           "type": "string"
