@@ -19,6 +19,8 @@ use common::{Error, Oid, RepoId, Result};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::evidence;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
     Queued,
@@ -226,6 +228,30 @@ impl CheckRunRepository for PostgresCheckRunRepository {
                 .map_err(|e| Error::Other(e.to_string()))?;
         }
 
+        // evidence-graph REQ-EVG-002: a check that reaches `completed` is also a statement that stays. It is written in this transaction, so
+        // the row and its evidence stand or fall together; `queued` and `in_progress` say nothing yet. Every caller of the platform's check
+        // writing ends here (the REST route, the agent tools, the validators), so this is the one place that produces it. A second
+        // completion is a second row: the first verdict is not touched.
+        if status == CheckStatus::Completed {
+            let (repository_change_id, agent_task_id) = evidence::links_of_commit(&mut *tx, repo_id, sha.as_str()).await?;
+            evidence::record(
+                &mut *tx,
+                &evidence::NewEvidence {
+                    repo_id,
+                    subject_kind: evidence::SubjectKind::Commit,
+                    subject_ref: sha.as_str().to_string(),
+                    predicate_type: "check.completed".to_string(),
+                    predicate: serde_json::json!({ "context": context, "conclusion": conclusion.map(|c| c.as_str()) }),
+                    // The writing path does not say who posted the check, so the source is named by the table it enters through.
+                    produced_by_kind: evidence::ProducerKind::ExternalSystem,
+                    produced_by_id: "mr_status_check".to_string(),
+                    repository_change_id,
+                    agent_task_id,
+                },
+            )
+            .await?;
+        }
+
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
 
         // Read back from the database rather than echoing the `annotations`
@@ -295,6 +321,100 @@ mod tests {
 
     fn a_sha() -> Oid {
         Oid::new("a".repeat(40)).unwrap()
+    }
+
+    /// What the evidence index holds about a commit, oldest first: the type, the body, and the change it is linked to.
+    async fn evidence_of(pool: &PgPool, repo_id: RepoId, sha: &Oid) -> Vec<(String, serde_json::Value, Option<Uuid>)> {
+        sqlx::query_as("SELECT predicate_type, predicate, repository_change_id FROM evidence WHERE repo_id = $1 AND subject_ref = $2 ORDER BY produced_at, id")
+            .bind(repo_id.as_uuid())
+            .bind(sha.as_str())
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn report(repo: &PostgresCheckRunRepository, repo_id: RepoId, sha: &Oid, status: CheckStatus, conclusion: Option<CheckConclusion>) {
+        repo.upsert_check_run(repo_id, sha, "ci/test", status, conclusion, serde_json::json!({}), None, &[]).await.unwrap();
+    }
+
+    /// evidence-graph REQ-EVG-002: only a completed check says something; a second completion is a second row and leaves the first alone.
+    #[tokio::test]
+    async fn a_completed_check_leaves_evidence_and_an_unfinished_one_does_not() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let repo = PostgresCheckRunRepository::new(pool.clone());
+        let sha = a_sha();
+
+        report(&repo, repo_id, &sha, CheckStatus::Queued, None).await;
+        report(&repo, repo_id, &sha, CheckStatus::InProgress, None).await;
+        assert!(evidence_of(&pool, repo_id, &sha).await.is_empty(), "queued and in_progress produce nothing");
+
+        report(&repo, repo_id, &sha, CheckStatus::Completed, Some(CheckConclusion::Failure)).await;
+        let first = evidence_of(&pool, repo_id, &sha).await;
+        assert_eq!(first, vec![("check.completed".to_string(), serde_json::json!({ "context": "ci/test", "conclusion": "failure" }), None)]);
+
+        // The same check runs again and finishes with another verdict.
+        report(&repo, repo_id, &sha, CheckStatus::Queued, None).await;
+        report(&repo, repo_id, &sha, CheckStatus::Completed, Some(CheckConclusion::Success)).await;
+        let both = evidence_of(&pool, repo_id, &sha).await;
+        assert_eq!(both.len(), 2, "the second completion is a new row, and the rerun's `queued` added none");
+        assert_eq!(both[0], first[0], "the first verdict is as it was");
+        assert_eq!(both[1].1, serde_json::json!({ "context": "ci/test", "conclusion": "success" }));
+        // The source table works as before: one row, holding the latest state.
+        let rows = repo.list_check_runs(repo_id, &sha).await.unwrap();
+        assert_eq!((rows.len(), rows[0].conclusion), (1, Some(CheckConclusion::Success)));
+    }
+
+    /// The evidence is written on the connection of the check's own transaction. A pool of one connection cannot serve a second writer
+    /// while that transaction is open, so a write made outside the transaction fails here instead of passing by luck.
+    #[tokio::test]
+    async fn the_evidence_is_written_in_the_transaction_of_the_check() {
+        let shared = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&shared).await;
+        let single = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(3))
+            .connect_with((*shared.connect_options()).clone())
+            .await
+            .unwrap();
+        let repo = PostgresCheckRunRepository::new(single);
+        let sha = a_sha();
+        report(&repo, repo_id, &sha, CheckStatus::Completed, Some(CheckConclusion::Success)).await;
+        assert_eq!(evidence_of(&shared, repo_id, &sha).await.len(), 1);
+    }
+
+    /// EVG-D8: the evidence of a commit that the platform recorded for a change carries the change and the task; a commit nobody recorded
+    /// still gets its evidence, with no link.
+    #[tokio::test]
+    async fn the_evidence_of_a_recorded_commit_carries_its_change_and_task() {
+        use crate::agent_task::{AgentTaskRepository, PostgresAgentTaskRepository};
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let spec_repo = make_repo(&pool).await;
+        let (system_id, spec_change_id, repository_change_id, spec_task_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')").bind(system_id).bind(format!("evidence-system-{system_id}")).bind(format!("ev_{}", &system_id.simple().to_string()[..16])).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)").bind(spec_repo.as_uuid()).bind(system_id).bind("a".repeat(40)).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'evidence-links', $4)").bind(spec_change_id).bind(system_id).bind(spec_repo.as_uuid()).bind("a".repeat(40)).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Plan', '1.1', 'Do it (Sonnet; REQ-X-001)', false, 0)").bind(spec_task_id).bind(spec_change_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(repository_change_id).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let task = PostgresAgentTaskRepository::new(pool.clone()).adopt(spec_change_id, repository_change_id, repo_id, "evidence-links", "adopter", &[spec_task_id]).await.unwrap().remove(0);
+        let recorded = Oid::new("c".repeat(40)).unwrap();
+        sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, commit_sha) VALUES ($1, 'agent', 'agent', 'propose_file_change', 'branch', $2, $3, $4)")
+            .bind(repo_id.as_uuid())
+            .bind(repository_change_id)
+            .bind(task.id)
+            .bind(recorded.as_str())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let repo = PostgresCheckRunRepository::new(pool.clone());
+        let unrecorded = a_sha();
+        report(&repo, repo_id, &recorded, CheckStatus::Completed, Some(CheckConclusion::Success)).await;
+        report(&repo, repo_id, &unrecorded, CheckStatus::Completed, Some(CheckConclusion::Success)).await;
+
+        let linked: (Option<Uuid>, Option<Uuid>) = sqlx::query_as("SELECT repository_change_id, agent_task_id FROM evidence WHERE repo_id = $1 AND subject_ref = $2").bind(repo_id.as_uuid()).bind(recorded.as_str()).fetch_one(&pool).await.unwrap();
+        assert_eq!(linked, (Some(repository_change_id), Some(task.id)));
+        assert_eq!(evidence_of(&pool, repo_id, &unrecorded).await.iter().map(|row| row.2).collect::<Vec<_>>(), vec![None], "a commit nobody recorded keeps its evidence, unlinked");
     }
 
     #[tokio::test]

@@ -340,6 +340,36 @@ use super::*;
         assert!(status.is_success(), "an ordinary context is still reportable: {status} {body}");
     }
 
+    /// evidence-graph REQ-EVG-002, through the REST route a CI system uses: a completed report leaves one `check.completed` row in the
+    /// evidence index, an unfinished one leaves none, and the source table answers as before.
+    #[tokio::test]
+    async fn a_check_reported_through_the_rest_route_leaves_evidence_once_it_completes() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Evidence Org", common::OrgSlug::new(format!("evidence_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("evidence-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let alice = authenticated_as(&pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let app = build_app(state);
+        let sha = "a".repeat(40);
+        let uri = format!("/repos/{repo_id}/commits/{sha}/check-runs");
+        let held = || async { sqlx::query_as::<_, (String, serde_json::Value)>("SELECT predicate_type, predicate FROM evidence WHERE repo_id = $1 ORDER BY produced_at, id").bind(repo_id.as_uuid()).fetch_all(&pool).await.unwrap() };
+
+        let (status, body) = post_json_as(&app, Some(&alice), &uri, serde_json::json!({ "context": "ci/test", "status": "in_progress", "details_json": {} })).await;
+        assert!(status.is_success(), "{status} {body}");
+        assert!(held().await.is_empty(), "a check in progress is no evidence");
+        let (status, body) = post_json_as(&app, Some(&alice), &uri, serde_json::json!({ "context": "ci/test", "status": "completed", "conclusion": "failure", "details_json": {} })).await;
+        assert!(status.is_success(), "{status} {body}");
+        assert_eq!(held().await, vec![("check.completed".to_string(), serde_json::json!({ "context": "ci/test", "conclusion": "failure" }))]);
+        let (status, body) = post_json_as(&app, Some(&alice), &uri, serde_json::json!({ "context": "ci/test", "status": "completed", "conclusion": "success", "details_json": {} })).await;
+        assert!(status.is_success(), "{status} {body}");
+        assert_eq!(held().await.len(), 2, "the second verdict is a second row");
+    }
+
     /// REQ-AIP-006, task 4.4: a failed check becomes one rework task for an agent, with bounded evidence.
     /// Delivering the same failure again, even at the same moment, gives back that task; a failure on a new
     /// commit is a new attempt and a new task; a check that did not fail makes none. The route never retries
