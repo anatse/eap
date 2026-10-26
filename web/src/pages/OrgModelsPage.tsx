@@ -810,6 +810,9 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const inputBudget = body.input_budget as { high_chars?: number; low_chars?: number } | null | undefined;
   const [inputHigh, setInputHigh] = useState(inputBudget?.high_chars ? String(inputBudget.high_chars) : "");
   const [inputLow, setInputLow] = useState(inputBudget?.low_chars ? String(inputBudget.low_chars) : "");
+  // REQ-HTE-005: the cut of the output of a command the model asks for. Empty: the default limit.
+  const commandOutput = body.command_output as { max_bytes?: number } | null | undefined;
+  const [commandOutputBytes, setCommandOutputBytes] = useState(commandOutput?.max_bytes ? String(commandOutput.max_bytes) : "");
   const [capabilities, setCapabilities] = useState(list(body, "capabilities").join(",") || "tool_calling,streaming");
   const [concurrency, setConcurrency] = useState(String(num(body, "max_concurrency", 1)));
   // runtime
@@ -887,6 +890,11 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           setBusy(false);
           return;
         }
+        if (!validCommandOutput) {
+          setError(t("org_models.command_output_invalid"));
+          setBusy(false);
+          return;
+        }
         next = {
           provider: providerSlug,
           model_id: modelId,
@@ -895,6 +903,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           history: historyChars.trim() === "" ? null : { max_chars: Number(historyChars) },
           masking: buildMasking(maskWindow, maskMinChars),
           input_budget: buildInputBudget(inputHigh, inputLow),
+          command_output: buildCommandOutput(commandOutputBytes),
           capabilities: csv(capabilities),
           max_concurrency: Number(concurrency),
           token_limit: tokenBudgetEnabled ? Number(tokenLimit) : null,
@@ -934,6 +943,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const validMasking = maskWindow.trim() === "" === (maskMinChars.trim() === "");
   const validInputBudget = (inputHigh.trim() === "" && inputLow.trim() === "")
     || (Number.isInteger(Number(inputHigh)) && Number.isInteger(Number(inputLow)) && inputHigh.trim() !== "" && inputLow.trim() !== "" && Number(inputLow) > 0 && Number(inputHigh) > Number(inputLow));
+  const validCommandOutput = commandOutputBytes.trim() === "" || (Number.isSafeInteger(Number(commandOutputBytes)) && Number(commandOutputBytes) > 0);
   const validBreaker = breakerEmpty || (Number.isInteger(Number(breakerThreshold)) && breakerThreshold.trim() !== "" && Number(breakerThreshold) >= 1 && Number(breakerThreshold) <= 100
     && Number.isInteger(Number(breakerCooldown)) && breakerCooldown.trim() !== "" && Number(breakerCooldown) >= 1 && Number(breakerCooldown) <= 3600);
   const positiveWhole = (value: string) => value.trim() !== "" && Number.isSafeInteger(Number(value)) && Number(value) > 0;
@@ -944,7 +954,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const budgetConflict = tokenBudgetEnabled && validTokenBudget && Number(maxOutputTokens) > Number(tokenLimit);
   const validSlug = isValidCatalogSlug(slug);
   const slugInvalid = !editing && slug.length > 0 && !validSlug;
-  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && validProfileAgentIdentity && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && !budgetConflict && validMaxOutput && validRequestTimeout && validBreaker && validMasking && validPromptCache && validInputBudget)) && (!needsConfirm || confirmExternal);
+  const canSave = !busy && (editing || validSlug) && (kind !== "skillset" || displayName.trim() !== "") && (kind !== "profile" || (displayName.trim() !== "" && profilePurpose.trim() !== "" && validProfileLimits && validProfileAgentIdentity && profileImage !== "")) && (kind !== "deployment" || ((!tokenBudgetEnabled || validTokenBudget) && !budgetConflict && validMaxOutput && validRequestTimeout && validBreaker && validMasking && validPromptCache && validInputBudget && validCommandOutput)) && (!needsConfirm || confirmExternal);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -1146,6 +1156,10 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
                 <Input type="number" min={1} value={inputLow} placeholder={t("org_models.input_default", { value: 300000 })} onChange={(e) => setInputLow(e.target.value)} />
               </Field>
               {!validInputBudget && <p className="text-xs text-destructive" role="alert">{t("org_models.input_budget_invalid")}</p>}
+              <Field label={t("org_models.command_output")}>
+                <Input type="number" min={1} value={commandOutputBytes} placeholder={t("org_models.input_default", { value: 65536 })} onChange={(e) => setCommandOutputBytes(e.target.value)} />
+              </Field>
+              {!validCommandOutput && <p className="text-xs text-destructive" role="alert">{t("org_models.command_output_invalid")}</p>}
               <Field label={t("org_models.capabilities")}><Input value={capabilities} onChange={(e) => setCapabilities(e.target.value)} /></Field>
               <Field label={t("org_models.concurrency")}><Input type="number" value={concurrency} onChange={(e) => setConcurrency(e.target.value)} /></Field>
             </>
@@ -1234,6 +1248,13 @@ function buildMasking(windowRounds: string, minChars: string): { window_rounds: 
 function buildInputBudget(highChars: string, lowChars: string): { high_chars: number; low_chars: number } | null {
   if (highChars.trim() === "" || lowChars.trim() === "") return null;
   return { high_chars: Number(highChars), low_chars: Number(lowChars) };
+}
+
+/// The command output limit to save: nothing when the field is empty (the default limit applies), otherwise the number of bytes.
+/// The form refuses a value that is not a whole number above zero (`validCommandOutput`).
+function buildCommandOutput(maxBytes: string): { max_bytes: number } | null {
+  if (maxBytes.trim() === "") return null;
+  return { max_bytes: Number(maxBytes) };
 }
 
 /// The body of a skill set: a name, and notes and tools when filled in.
