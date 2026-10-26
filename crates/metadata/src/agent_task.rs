@@ -23,6 +23,8 @@ use common::{Error, RepoId, Result};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::evidence;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentTaskStatus {
     Open,
@@ -384,6 +386,17 @@ pub trait AgentTaskRepository: Send + Sync {
     async fn unblock_dependents(&self, blocking: Uuid) -> Result<Vec<AgentTask>>;
 }
 
+/// The run that the cancellation of a task ends before it started.
+#[derive(sqlx::FromRow)]
+struct CancelledRun {
+    id: Uuid,
+    repo_id: Uuid,
+    subject: String,
+    repository_change_id: Option<Uuid>,
+    agent_task_id: Option<Uuid>,
+    grant_id: Option<Uuid>,
+}
+
 /// REQ-ACI-029 / REQ-STS-005: cancels the retries the given tasks' chains still hold -- waiting, or reserved without a Job -- and the
 /// runs created under them, revoking those runs' grants. Runs inside the caller's transaction, so the controller's due
 /// list never sees a half-cancelled chain. Shared by [`AgentTaskRepository::cancel`] and the product-process
@@ -413,16 +426,24 @@ pub async fn cancel_pending_retries(conn: &mut sqlx::PgConnection, task_ids: &[U
     if child_runs.is_empty() {
         return Ok(());
     }
-    let grants: Vec<Option<Uuid>> = sqlx::query_scalar(
+    let cancelled: Vec<CancelledRun> = sqlx::query_as(
         "UPDATE agent_run SET status = 'cancelled', outcome = 'cancelled', finished_at = now(), updated_at = now()
           WHERE id = ANY($1) AND status = 'created'
-      RETURNING grant_id",
+      RETURNING id, repo_id, subject, repository_change_id, agent_task_id, grant_id",
     )
     .bind(&child_runs)
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| Error::Other(e.to_string()))?;
-    let grants: Vec<Uuid> = grants.into_iter().flatten().collect();
+    // evidence-graph REQ-EVG-003: a run cancelled here is terminal like any other, so it leaves its report too, in this transaction.
+    for run in &cancelled {
+        evidence::record_agent_reported(
+            &mut *conn,
+            &evidence::AgentReport { repo_id: RepoId::new(run.repo_id), run_id: run.id, subject: &run.subject, status: "cancelled", outcome: Some("cancelled"), repository_change_id: run.repository_change_id, agent_task_id: run.agent_task_id },
+        )
+        .await?;
+    }
+    let grants: Vec<Uuid> = cancelled.into_iter().filter_map(|run| run.grant_id).collect();
     sqlx::query("UPDATE personal_access_token SET revoked_at = now() WHERE id = ANY($1) AND revoked_at IS NULL")
         .bind(&grants)
         .execute(&mut *conn)
@@ -1289,6 +1310,42 @@ mod tests {
         let opened = tasks.unblock_dependents(first_id).await.unwrap();
         assert_eq!(opened.iter().map(|t| &t.title[24..27]).collect::<Vec<_>>(), vec!["1.2"], "2.1 still waits for 1.2");
         assert_eq!(by_number("2.1").await.1, "blocked");
+    }
+
+    /// evidence-graph REQ-EVG-003: the run that the cancellation of a task ends before it started is terminal like any other, so it leaves
+    /// its report too, once, in the transaction of the cancellation.
+    #[tokio::test]
+    async fn a_run_cancelled_with_its_task_leaves_its_report() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let task = tasks.create(Uuid::new_v4(), repo_id, "cancelled task", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let parent = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness, agent_task_id) VALUES ($1, $2, 'controller', 'agent', 'managed', $3)").bind(parent).bind(repo_id.as_uuid()).bind(task.id).execute(&pool).await.unwrap();
+        let intent_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO managed_job_intent (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, run_id, state) VALUES ($1, $2, 'k', 'o', 'p', 1, $3, 'job_created') RETURNING id",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(task.id)
+        .bind(parent)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let child = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness, agent_task_id) VALUES ($1, $2, 'controller', 'agent', 'managed', $3)").bind(child).bind(repo_id.as_uuid()).bind(task.id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO managed_job_retry (intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key, profile_id, profile_version, escalation_level, root_profile_id, root_profile_version, profile_attempt) VALUES ($1, $2, $3, 2, $4, $5, 'retry-op', 'p', 1, 0, 'p', 1, 1)")
+            .bind(intent_id).bind(repo_id.as_uuid()).bind(task.id).bind(parent).bind(child).execute(&pool).await.unwrap();
+        let reports = |run: Uuid| {
+            let pool = pool.clone();
+            async move { sqlx::query_as::<_, (String, serde_json::Value, String)>("SELECT subject_kind, predicate, produced_by_id FROM evidence WHERE subject_ref = $1 AND predicate_type = 'agent.reported'").bind(run.to_string()).fetch_all(&pool).await.unwrap() }
+        };
+        assert!(reports(child).await.is_empty());
+
+        tasks.cancel(task.id).await.unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM agent_run WHERE id = $1").bind(child).fetch_one(&pool).await.unwrap();
+        assert_eq!(status, "cancelled");
+        assert_eq!(reports(child).await, vec![("agent_run".to_string(), serde_json::json!({ "outcome": "cancelled", "status": "cancelled" }), "controller".to_string())]);
+        assert!(reports(parent).await.is_empty(), "a run past `created` is left alone, and so is its report");
     }
 
     /// REQ-TRB-002: `adopt` creates the lines it is told to create and no other line of the change; a later call that names

@@ -13,6 +13,8 @@ use common::{Error, RepoId, Result};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::evidence;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentRunStatus {
     Created,
@@ -484,6 +486,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
                 next.as_str()
             )));
         }
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
         let query = format!(
             "UPDATE agent_run SET status = $3, summary = COALESCE($4, summary), outcome = COALESCE($5, outcome), \
              input_tokens = COALESCE($7, input_tokens), output_tokens = COALESCE($8, output_tokens), \
@@ -503,12 +506,31 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             .bind(usage.output_tokens)
             .bind(usage.reported_cost_micros)
             .bind(&usage.usage_source)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
-        row_to_run(
+        let run = row_to_run(
             row.ok_or_else(|| Error::Conflict(format!("agent run {id} changed concurrently")))?,
-        )
+        )?;
+        // evidence-graph REQ-EVG-003: a run that reaches a terminal status leaves what it reported, in the transaction of the change. The
+        // status guard of the update lets one caller win a concurrent pair, and a terminal status has no way out, so it is written once.
+        if run.status.is_terminal() {
+            evidence::record_agent_reported(
+                &mut *tx,
+                &evidence::AgentReport {
+                    repo_id: run.repo_id,
+                    run_id: run.id,
+                    subject: &run.subject,
+                    status: run.status.as_str(),
+                    outcome: run.outcome.as_deref(),
+                    repository_change_id: run.repository_change_id,
+                    agent_task_id: run.agent_task_id,
+                },
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        Ok(run)
     }
 
     async fn record_failure(&self, run_id: Uuid, subject: &str, class: &str, data: &serde_json::Value) -> Result<AgentRunFailure> {
@@ -716,6 +738,76 @@ mod tests {
             .unwrap();
         repository.transition(id, subject, AgentRunStatus::Failed, Some("boom"), Some("failed"), &AgentRunUsageReport::default()).await.unwrap();
         id
+    }
+
+    async fn created_run(repository: &PostgresAgentRunRepository, repo_id: RepoId, subject: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        repository
+            .create(NewAgentRun {
+                id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+                subject: subject.to_owned(), token_kind: "agent".to_owned(), harness: "claude".to_owned(), provider: None, model_id: None,
+                profile_id: None, profile_version: None, deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
+                model_secret_store: None, model_secret_name: None, model_secret_version: None,
+            })
+            .await
+            .unwrap();
+        id
+    }
+
+    /// What the evidence index holds as the report of a run: the kind of its subject, the body and the principal that reported.
+    async fn reports_of(pool: &PgPool, run_id: Uuid) -> Vec<(String, serde_json::Value, String)> {
+        sqlx::query_as("SELECT subject_kind, predicate, produced_by_id FROM evidence WHERE subject_ref = $1 AND predicate_type = 'agent.reported' ORDER BY produced_at, id")
+            .bind(run_id.to_string())
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    /// evidence-graph REQ-EVG-003: each way a run ends, not only the completed one, leaves one report with its outcome; the states before
+    /// the end leave none, and a second terminal call is refused and leaves none.
+    #[tokio::test]
+    async fn every_terminal_status_leaves_one_report_and_a_repeat_leaves_none() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let repository = PostgresAgentRunRepository::new(pool.clone());
+        let usage = AgentRunUsageReport::default();
+        let waiting = [AgentRunStatus::Running, AgentRunStatus::WaitingHuman];
+        let cases: [(&[AgentRunStatus], AgentRunStatus, Option<&str>); 4] = [
+            (&waiting, AgentRunStatus::Completed, Some("completed")),
+            (&[], AgentRunStatus::Failed, Some("failed")),
+            (&[], AgentRunStatus::Cancelled, None),
+            (&[AgentRunStatus::Running], AgentRunStatus::TimedOut, Some("timed_out")),
+        ];
+        for (index, (before, terminal, outcome)) in cases.into_iter().enumerate() {
+            let subject = format!("reporter-{index}");
+            let run_id = created_run(&repository, repo_id, &subject).await;
+            for status in before {
+                repository.transition(run_id, &subject, *status, None, None, &usage).await.unwrap();
+            }
+            assert!(reports_of(&pool, run_id).await.is_empty(), "{terminal:?}: a run that has not ended has reported nothing");
+
+            repository.transition(run_id, &subject, terminal, None, outcome, &usage).await.unwrap();
+            assert_eq!(
+                reports_of(&pool, run_id).await,
+                vec![("agent_run".to_string(), serde_json::json!({ "outcome": outcome, "status": terminal.as_str() }), subject.clone())],
+                "{terminal:?}: one report, with the outcome and the status"
+            );
+            assert!(matches!(repository.transition(run_id, &subject, terminal, None, outcome, &usage).await, Err(Error::Conflict(_))), "{terminal:?}: a terminal run does not end twice");
+            assert_eq!(reports_of(&pool, run_id).await.len(), 1, "{terminal:?}: the refused call wrote nothing");
+        }
+    }
+
+    /// The report is written on the connection of the transition's transaction: on a pool of one connection a write made outside it
+    /// cannot get a connection and fails.
+    #[tokio::test]
+    async fn the_report_is_written_in_the_transaction_of_the_transition() {
+        let shared = test_support::ephemeral_db_pool().await;
+        let single = sqlx::postgres::PgPoolOptions::new().max_connections(1).acquire_timeout(std::time::Duration::from_secs(3)).connect_with((*shared.connect_options()).clone()).await.unwrap();
+        let repo_id = make_repo(&shared).await;
+        let repository = PostgresAgentRunRepository::new(single);
+        let run_id = created_run(&repository, repo_id, "tx-reporter").await;
+        repository.transition(run_id, "tx-reporter", AgentRunStatus::Failed, None, Some("failed"), &AgentRunUsageReport::default()).await.unwrap();
+        assert_eq!(reports_of(&shared, run_id).await.len(), 1);
     }
 
     /// agent-coding-iteration REQ-ACI-011: a failed attempt has exactly one class from the fixed list,

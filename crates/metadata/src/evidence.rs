@@ -183,6 +183,41 @@ pub async fn links_of_commit<'e>(executor: impl PgExecutor<'e>, repo_id: RepoId,
     Ok(links.unwrap_or((None, None)))
 }
 
+/// What a run said when it reached a terminal status (REQ-EVG-003).
+pub struct AgentReport<'a> {
+    pub repo_id: RepoId,
+    pub run_id: Uuid,
+    /// The principal that ran it: the one who reported.
+    pub subject: &'a str,
+    pub status: &'a str,
+    pub outcome: Option<&'a str>,
+    pub repository_change_id: Option<Uuid>,
+    pub agent_task_id: Option<Uuid>,
+}
+
+/// Records the report of a run that reached a terminal status: the subject is the run, not a commit, and the statement is what the
+/// agent said about itself, so it confirms no check, build or execution. The caller calls it once, in the transaction of the status
+/// change; a terminal run has no way back, so there is one for each run.
+pub async fn record_agent_reported<'e>(executor: impl PgExecutor<'e>, report: &AgentReport<'_>) -> Result<Evidence> {
+    record(
+        executor,
+        &NewEvidence {
+            repo_id: report.repo_id,
+            subject_kind: SubjectKind::AgentRun,
+            subject_ref: report.run_id.to_string(),
+            predicate_type: "agent.reported".to_string(),
+            // The outcome is optional on a run, so the status that ended it is kept beside it: a failed run that named no outcome still
+            // says that it failed.
+            predicate: serde_json::json!({ "outcome": report.outcome, "status": report.status }),
+            produced_by_kind: ProducerKind::ExternalSystem,
+            produced_by_id: report.subject.to_string(),
+            repository_change_id: report.repository_change_id,
+            agent_task_id: report.agent_task_id,
+        },
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
