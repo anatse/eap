@@ -837,6 +837,34 @@ fn parse_input_budget_profile(raw: &str) -> Result<Option<agent_controller_core:
     Ok(Some(profile))
 }
 
+/// The modification time every vendored file gets: 2001-01-01 00:00:00 UTC, older than any image the worker runs in.
+const VENDORED_SOURCES_AGE_SECONDS: u64 = 978_307_200;
+
+/// Sets the modification time of every file and directory below `vendor` (symlinks are left alone) to [`VENDORED_SOURCES_AGE_SECONDS`].
+/// Only the time changes, never the content. A missing `vendor` directory is not an error: the repository vendors nothing.
+fn age_vendored_sources(vendor: &Path) -> Result<()> {
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(VENDORED_SOURCES_AGE_SECONDS);
+    let mut pending = match std::fs::symlink_metadata(vendor) {
+        Ok(meta) if meta.is_dir() => vec![vendor.to_path_buf()],
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect the vendor directory"),
+    };
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                std::fs::File::options().write(true).open(entry.path()).and_then(|file| file.set_modified(time)).with_context(|| format!("age {}", entry.path().display()))?;
+            }
+        }
+        std::fs::File::open(&dir).and_then(|file| file.set_modified(time)).with_context(|| format!("age {}", dir.display()))?;
+    }
+    Ok(())
+}
+
 /// `AGENT_WORKER_COMMAND_HARD_CAP_SECONDS`: the longest a command may run; empty means the hour it was when it was a constant.
 fn parse_command_hard_cap(raw: &str) -> Result<u64> {
     if raw.trim().is_empty() {
@@ -2981,6 +3009,12 @@ impl Worker {
         if !output.status.success() {
             bail!("git clone failed: {}", truncate(&String::from_utf8_lossy(&output.stderr)));
         }
+        // The worker image builds the dependencies of the repository ahead of the check (ops task 457de7ab). Cargo rebuilds a vendored
+        // crate whose files are newer than that build, and a fresh clone makes every file new, so the clone is aged to before the image.
+        if env::var("AGENT_WORKER_AGE_VENDORED_SOURCES").is_ok_and(|value| value == "true") {
+            let vendor = self.config.workspace.join("vendor");
+            tokio::task::spawn_blocking(move || age_vendored_sources(&vendor)).await.context("age the vendored sources")??;
+        }
         Ok(())
     }
 
@@ -4889,6 +4923,33 @@ mod tests {
         let silent = worker.run_sandbox_command(&["sh".into(), "-c".into(), "sleep 30".into()]).await.expect_err("a silent command is killed");
         assert!(silent.to_string().contains("exceeded its policy deadline"), "{silent}");
         fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// Ops task `457de7ab`: the vendored sources of a fresh clone are aged so the dependencies the image built are not built again. Files, nested
+    /// directories and the directory itself get the old time; content, a symlink and what it points at outside `vendor` are not touched, and a
+    /// repository without `vendor` is fine.
+    #[test]
+    fn the_vendored_sources_of_a_clone_are_aged_and_nothing_else_is() {
+        let root = unique_workspace("age-vendor");
+        let vendor = root.join("vendor");
+        std::fs::create_dir_all(vendor.join("serde/src")).unwrap();
+        std::fs::write(vendor.join("serde/src/lib.rs"), "pub fn serde() {}").unwrap();
+        std::fs::write(vendor.join("serde/Cargo.toml"), "[package]").unwrap();
+        std::fs::write(root.join("outside.txt"), "outside").unwrap();
+        std::os::unix::fs::symlink(root.join("outside.txt"), vendor.join("link")).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(978_307_200);
+        let modified = |path: &std::path::Path| std::fs::metadata(path).unwrap().modified().unwrap();
+        let outside_before = modified(&root.join("outside.txt"));
+
+        super::age_vendored_sources(&vendor).unwrap();
+
+        for path in [vendor.clone(), vendor.join("serde"), vendor.join("serde/src"), vendor.join("serde/src/lib.rs"), vendor.join("serde/Cargo.toml")] {
+            assert_eq!(modified(&path), old, "{} is aged", path.display());
+        }
+        assert_eq!(std::fs::read_to_string(vendor.join("serde/src/lib.rs")).unwrap(), "pub fn serde() {}", "the content is not touched");
+        assert_eq!(modified(&root.join("outside.txt")), outside_before, "what a symlink points at is not aged");
+        super::age_vendored_sources(&root.join("no-vendor-here")).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Ops task `8f086792`: the hard cap is the worker's setting, not a constant. A command that keeps writing is stopped at the cap of the config,

@@ -208,8 +208,7 @@ ENV APP_GATEWAY_BIND_ADDR=0.0.0.0:8081
 EXPOSE 8081
 ENTRYPOINT ["/usr/local/bin/model-gateway"]
 
-FROM docker.io/library/rust:1.98.1-slim-trixie AS runtime-managed-agent-worker
-COPY --from=managed-agents-builder /build/target/release/agent-worker /usr/local/bin/agent-worker
+FROM docker.io/library/rust:1.98.1-slim-trixie AS worker-base
 # A coding attempt runs `cargo test` on this repository inside this image (the evidence test, REQ-ACI-015).
 # Its crates need pkg-config and libssl-dev (openssl-sys) and g++ (libstdc++ at link time); without them
 # the check never compiles and every evidence test is `unproven`, so no chain reaches the plan stage
@@ -234,6 +233,64 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 65532 --create-home --home-dir /home/worker worker \
     && chmod -R a+rX /opt/ms-playwright
+
+# A check in a pod must not start from a cold `target`: the first `cargo test -p agent-controller` of every pod used to compile
+# the whole dependency tree (rdkafka-sys, ring and aws-lc-sys among it) on a limited CPU (ops task 457de7ab). The dependencies are
+# built here, once per change of Cargo.toml, Cargo.lock or vendor/, from the manifests alone: every member gets an empty `lib.rs` and a
+# `main.rs`, so no source file of the repository is in this stage and a change of code does not rebuild the layer. Cargo compiles the
+# vendored crates (the same `cargo test -p agent-controller` the evidence runs, so the features match) and the empty members; the real
+# members are compiled on top of them when the check runs.
+#
+# Two things make the build reusable, both measured (experiments of 2026-10-26 on the repository, 235 crates, `cargo test -p
+# agent-controller --no-run`: a different checkout path rebuilt 235 of 235, the same path with fresh files 111, the same path with aged
+# vendored files 6, all workspace crates):
+#  * the path. The sources are vendored (`.cargo/config.toml` replaces crates.io with `vendor/`), and cargo keys a vendored crate by its
+#    path. The controller starts the worker with `AGENT_WORKER_WORKSPACE=/workspace` (an emptyDir), so the dependencies are built at that path;
+#  * the age of the files. A build script is rerun when a file of its crate is newer than the last run, and a fresh clone is all new
+#    files. The worker ages `vendor/` after the clone when `AGENT_WORKER_AGE_VENDORED_SOURCES` is `true` (set below).
+FROM worker-base AS worker-warm-target
+WORKDIR /workspace
+COPY .cargo/config.toml .cargo/config.toml
+COPY vendor vendor
+COPY Cargo.toml Cargo.lock ./
+COPY apps/server/Cargo.toml apps/server/Cargo.toml
+COPY apps/agent-controller/Cargo.toml apps/agent-controller/Cargo.toml
+COPY apps/model-gateway/Cargo.toml apps/model-gateway/Cargo.toml
+COPY apps/xtask/Cargo.toml apps/xtask/Cargo.toml
+COPY crates/adapter-contracts/Cargo.toml crates/adapter-contracts/Cargo.toml
+COPY crates/agentgw/Cargo.toml crates/agentgw/Cargo.toml
+COPY crates/architecture/Cargo.toml crates/architecture/Cargo.toml
+COPY crates/auth/Cargo.toml crates/auth/Cargo.toml
+COPY crates/agent-controller/Cargo.toml crates/agent-controller/Cargo.toml
+COPY crates/common/Cargo.toml crates/common/Cargo.toml
+COPY crates/git/Cargo.toml crates/git/Cargo.toml
+COPY crates/intelligence/Cargo.toml crates/intelligence/Cargo.toml
+COPY crates/metadata/Cargo.toml crates/metadata/Cargo.toml
+COPY crates/model-core/Cargo.toml crates/model-core/Cargo.toml
+COPY crates/rig-runtime/Cargo.toml crates/rig-runtime/Cargo.toml
+COPY crates/plugin/Cargo.toml crates/plugin/Cargo.toml
+COPY crates/search/Cargo.toml crates/search/Cargo.toml
+COPY crates/secrets/Cargo.toml crates/secrets/Cargo.toml
+COPY crates/spec/Cargo.toml crates/spec/Cargo.toml
+COPY crates/storage/Cargo.toml crates/storage/Cargo.toml
+COPY crates/test-support/Cargo.toml crates/test-support/Cargo.toml
+ENV CARGO_TARGET_DIR=/opt/cargo-target
+RUN for member in apps/*/ crates/*/; do \
+      mkdir -p "$member/src" && : > "$member/src/lib.rs" && echo 'fn main() {}' > "$member/src/main.rs"; \
+    done \
+    && mkdir -p apps/agent-controller/src/bin && echo 'fn main() {}' > apps/agent-controller/src/bin/agent-worker.rs \
+    && cargo test -p agent-controller --no-run \
+    && rm -rf "$CARGO_TARGET_DIR/debug/incremental" \
+    && chmod -R a+rwX "$CARGO_TARGET_DIR"
+
+FROM worker-base AS runtime-managed-agent-worker
+COPY --from=managed-agents-builder /build/target/release/agent-worker /usr/local/bin/agent-worker
+# The built dependencies of the stage above, writable by the worker user because cargo takes its locks and writes its fingerprints
+# there. `CARGO_TARGET_DIR` is for every cargo of the pod. They are found only by a repository cloned at the workspace path of the
+# worker (`/workspace`, set by the controller as AGENT_WORKER_WORKSPACE) whose `vendor/` the worker has aged.
+COPY --from=worker-warm-target --chown=65532:65532 /opt/cargo-target /opt/cargo-target
+ENV CARGO_TARGET_DIR=/opt/cargo-target \
+    AGENT_WORKER_AGE_VENDORED_SOURCES=true
 USER 65532:65532
 WORKDIR /tmp
 ENTRYPOINT ["/usr/local/bin/agent-worker"]
