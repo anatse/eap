@@ -6,6 +6,8 @@
 //!
 //! * progress is a byte on stdout or stderr, or CPU time spent by the command or any process below it (read from `/proc`);
 //! * the command is killed after `idle` without either, and after `cap` whatever it does, so a loop cannot hold a Job forever;
+//! * a kill takes the whole tree: the command runs in a process group of its own, the group gets the signal, and so does every process still below
+//!   the command that left the group (`setsid`), so a `cargo test` killed at the deadline does not leave its compiler or test binary running;
 //! * a command that runs for a minute says what it is waiting for, in a [`Waiting`] note, so a log shows a live build and not a silent Job.
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -46,8 +48,8 @@ pub(super) struct Finished {
     pub(super) stderr: Vec<u8>,
 }
 
-/// CPU ticks (user and system, own and of waited children) of `root` and every process below it, or `None` where `/proc` is not there.
-fn tree_cpu_ticks(root: u32) -> Option<u64> {
+/// Every process in `/proc` with its parent and its CPU ticks (user and system, own and of waited children), or `None` where `/proc` is not there.
+fn proc_table() -> Option<HashMap<u32, (u32, u64)>> {
     let mut parent_and_ticks: HashMap<u32, (u32, u64)> = HashMap::new();
     for entry in std::fs::read_dir("/proc").ok()?.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };
@@ -59,21 +61,45 @@ fn tree_cpu_ticks(root: u32) -> Option<u64> {
         let (Some(parent), Some(utime), Some(stime), Some(cutime), Some(cstime)) = (field(1), field(11), field(12), field(13), field(14)) else { continue };
         parent_and_ticks.insert(pid, (parent as u32, utime + stime + cutime + cstime));
     }
-    parent_and_ticks.get(&root)?;
+    Some(parent_and_ticks)
+}
+
+/// The processes of `table` that are `root` or below it. A process is below `root` when walking its parents reaches `root`; the walk is bounded
+/// against a cycle.
+fn tree_of(table: &HashMap<u32, (u32, u64)>, root: u32) -> Vec<u32> {
     let below = |mut pid: u32| {
-        // A process is below `root` when walking its parents reaches `root`; the walk is bounded against a cycle.
         for _ in 0..64 {
             if pid == root {
                 return true;
             }
-            match parent_and_ticks.get(&pid) {
+            match table.get(&pid) {
                 Some((parent, _)) if *parent != 0 => pid = *parent,
                 _ => return false,
             }
         }
         false
     };
-    Some(parent_and_ticks.iter().filter(|(pid, _)| below(**pid)).map(|(_, (_, ticks))| *ticks).sum())
+    table.keys().copied().filter(|pid| below(*pid)).collect()
+}
+
+/// CPU ticks (user and system, own and of waited children) of `root` and every process below it, or `None` where `/proc` is not there.
+fn tree_cpu_ticks(root: u32) -> Option<u64> {
+    let table = proc_table()?;
+    table.get(&root)?;
+    Some(tree_of(&table, root).iter().filter_map(|pid| table.get(pid)).map(|(_, ticks)| *ticks).sum())
+}
+
+/// Kills the command and everything it started. The command leads a process group of its own (`process_group(0)`), so the group id is its pid and
+/// one signal reaches the processes that stayed in it; the ones that left it (`setsid`) are found below the command in `/proc` before anything dies,
+/// and named in the same signal. The signal is sent by `sh`'s `kill`, which the sandbox has because the commands it runs go through the same image.
+async fn kill_tree(child: &mut tokio::process::Child) {
+    if let Some(root) = child.id() {
+        let below = proc_table().map(|table| tree_of(&table, root)).unwrap_or_default();
+        let mut targets = vec![format!("-{root}")];
+        targets.extend(below.into_iter().filter(|pid| *pid != root).map(|pid| pid.to_string()));
+        let _ = Command::new("sh").args(["-c", "kill -KILL \"$@\" 2>/dev/null", "sh", "--"]).args(&targets).stdin(Stdio::null()).status().await;
+    }
+    let _ = child.kill().await;
 }
 
 /// Reads a pipe to its end into `into`, and records when the last byte came.
@@ -109,6 +135,7 @@ pub(super) async fn run_waiting_for_progress(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
+        .process_group(0)
         .spawn()
         .with_context(|| format!("start sandbox command {program}"))?;
     let started = Instant::now();
@@ -141,11 +168,11 @@ pub(super) async fn run_waiting_for_progress(
         let waited = now.duration_since(started);
         let quiet = now.duration_since(last_progress);
         if waited >= cap {
-            let _ = child.kill().await;
+            kill_tree(&mut child).await;
             bail!("command {program} exceeded its policy deadline: it ran for {}s, the longest a command may run", waited.as_secs());
         }
         if quiet >= idle {
-            let _ = child.kill().await;
+            kill_tree(&mut child).await;
             bail!("command {program} exceeded its policy deadline: no output and no CPU time for {}s (it ran for {}s)", quiet.as_secs(), waited.as_secs());
         }
         if waited >= next_note {
@@ -235,6 +262,73 @@ mod tests {
         assert_eq!(finished.status.code(), Some(3));
         assert_eq!(String::from_utf8_lossy(&finished.stdout).trim(), "out");
         assert_eq!(String::from_utf8_lossy(&finished.stderr).trim(), "err");
+    }
+
+    /// Whether `pid` is a live process: gone from `/proc`, or a zombie nobody has reaped yet, is dead.
+    fn alive(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z')))
+    }
+
+    async fn pid_of_background_children(script: &str, idle_ms: u64, cap_ms: u64, label: &str) -> (Result<Finished>, Vec<u32>) {
+        let dir = std::env::temp_dir().join(format!("kill-tree-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = script.replace("DIR", dir.to_str().unwrap());
+        let (finished, _) = run(&script, idle_ms, cap_ms).await;
+        let mut pids = Vec::new();
+        for name in ["same-group", "own-session"] {
+            if let Some(pid) = std::fs::read_to_string(dir.join(name)).ok().and_then(|raw| raw.trim().parse::<u32>().ok()) {
+                pids.push(pid);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        (finished, pids)
+    }
+
+    /// Ops task `2372487a`: the command is killed, and so is what it started, in its group and out of it (`setsid`). With the old `child.kill()` the
+    /// `sleep`s outlive the shell that started them.
+    #[tokio::test]
+    async fn killing_a_stuck_command_kills_what_it_started() {
+        let script = "sleep 300 & echo $! > DIR/same-group; setsid sleep 300 & echo $! > DIR/own-session; wait";
+        let (finished, pids) = pid_of_background_children(script, 700, 60_000, "idle").await;
+        assert!(finished.err().expect("a stuck command is killed").to_string().contains("no output and no CPU time"));
+        assert_eq!(pids.len(), 2, "the script recorded the pids of both children: {pids:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        let alive_after: Vec<u32> = pids.iter().copied().filter(|pid| alive(*pid)).collect();
+        for pid in &alive_after {
+            let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+        }
+        assert!(alive_after.is_empty(), "children left alive after the kill: {alive_after:?}");
+    }
+
+    #[tokio::test]
+    async fn killing_a_command_at_the_hard_cap_kills_what_it_started() {
+        let script = "sleep 300 & echo $! > DIR/same-group; setsid sleep 300 & echo $! > DIR/own-session; while true; do echo busy; sleep 0.05; done";
+        let (finished, pids) = pid_of_background_children(script, 1_000, 1_500, "cap").await;
+        assert!(finished.err().expect("a loop is stopped").to_string().contains("the longest a command may run"));
+        assert_eq!(pids.len(), 2, "the script recorded the pids of both children: {pids:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        let alive_after: Vec<u32> = pids.iter().copied().filter(|pid| alive(*pid)).collect();
+        for pid in &alive_after {
+            let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+        }
+        assert!(alive_after.is_empty(), "children left alive after the kill: {alive_after:?}");
+    }
+
+    /// A command that ends by itself is not touched by the kill path: its exit and output are returned as before.
+    #[tokio::test]
+    async fn a_command_that_ends_by_itself_is_returned_and_not_killed() {
+        let (finished, _) = run("echo done", 1_000, 60_000).await;
+        let finished = finished.unwrap();
+        assert!(finished.status.success());
+        assert_eq!(String::from_utf8_lossy(&finished.stdout).trim(), "done");
+    }
+
+    #[test]
+    fn the_processes_below_a_command_are_found_by_their_parents() {
+        let table: HashMap<u32, (u32, u64)> = [(10, (1, 0)), (11, (10, 0)), (12, (11, 0)), (20, (1, 0)), (30, (12, 0))].into();
+        let mut below = tree_of(&table, 10);
+        below.sort_unstable();
+        assert_eq!(below, vec![10, 11, 12, 30]);
     }
 
     #[test]
