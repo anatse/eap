@@ -1169,7 +1169,23 @@
       }
     },
     "title": "Agent runs",
-    "running_now": "running"
+    "running_now": "running",
+    "run_context_title": "Run task and specification",
+    "open_run_context": "Task and specification",
+    "human_action_title": "Human action required",
+    "human_action_loading": "Checking for a pending approval…",
+    "human_action_no_policy": "No pending policy approval was found for this run.",
+    "run_context_loading": "Loading task and specification…",
+    "run_context_task_error": "Could not load the run's task.",
+    "run_context_task": "Task",
+    "run_context_no_task": "No task is linked to this run.",
+    "run_context_spec_error": "Could not load the specification.",
+    "run_context_spec_loading": "Loading specification…",
+    "run_context_spec_task": "Specification item",
+    "open_run_change": "Open change",
+    "run_context_spec": "Specification",
+    "open_repository_spec": "Open repository specification",
+    "open_task_list": "Open tasks"
   },
   "agent_grants_page": {
     "title": "Agent grants",

@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertCircle, Bot, CheckCircle2, ChevronDown, CircleDot, Clock, GitBranch, GitPullRequest, Lightbulb, Search, ShieldCheck, User, XCircle } from "lucide-react";
+import { AlertCircle, Bot, CheckCircle2, ChevronDown, CircleDot, Clock, ExternalLink, FileText, GitBranch, GitPullRequest, Lightbulb, LoaderCircle, Search, ShieldCheck, User, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
-import { approveAgentRunPolicy, getAgentRun, getCurrentUser, listAgentActivity, listAgentRunFeedback, listAgentRunPolicyEvaluations, listAgentRuns, type AgentActivityEntry, type AgentRunFeedbackEvent, type AgentRunInfo, type AgentRunPolicyEvaluation, type CurrentUser, type UserInfo } from "@/api";
+import { approveAgentRunPolicy, getAgentRun, getCurrentUser, getSpecChange, getTask, listAgentActivity, listAgentRunFeedback, listAgentRunPolicyEvaluations, listAgentRuns, type AgentActivityEntry, type AgentRunFeedbackEvent, type AgentRunInfo, type AgentRunPolicyEvaluation, type AgentTaskInfo, type CurrentUser, type SpecChangeInfo, type UserInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { RunJournal } from "@/components/RunJournal";
@@ -416,12 +417,28 @@ function RunListItem({
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="truncate font-medium">{actor}</span>
-          <Badge variant="outline" className="shrink-0 text-[10px]">{t(`agent_activity_page.statuses.${run.status}`)}</Badge>
+          <RunStatusBadge status={run.status} t={t} />
         </div>
         <p className="mt-0.5 truncate text-xs text-muted-foreground">{synthesizeRunSummary(run, entries, t)}</p>
       </div>
     </button>
   );
+}
+
+const RUN_STATUS_CLASS: Record<AgentRunInfo["status"], string> = {
+  created: "border-slate-400/40 bg-slate-400/10 text-slate-700 dark:text-slate-300",
+  running: "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+  waiting_feedback: "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300",
+  waiting_human: "border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-300",
+  waiting_external: "border-orange-500/40 bg-orange-500/10 text-orange-700 dark:text-orange-300",
+  completed: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  failed: "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300",
+  cancelled: "border-slate-400/40 bg-slate-400/10 text-slate-600 dark:text-slate-400",
+  timed_out: "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300",
+};
+
+function RunStatusBadge({ status, t }: { status: AgentRunInfo["status"]; t: (key: string, options?: Record<string, unknown>) => string }) {
+  return <Badge variant="outline" className={`shrink-0 text-[10px] ${RUN_STATUS_CLASS[status]}`}>{t(`agent_activity_page.statuses.${status}`)}</Badge>;
 }
 
 function EntryListItem({
@@ -443,7 +460,7 @@ function EntryListItem({
       type="button"
       onClick={onSelect}
       aria-current={selected}
-      className={`flex w-full items-start gap-2 px-3 py-3 text-left text-sm transition-colors hover:bg-muted/50 ${selected ? "bg-primary/5" : ""}`}
+      className={`flex w-full items-start gap-2 border-l-2 px-3 py-3 text-left text-sm transition-colors hover:bg-muted/50 ${selected ? "border-l-primary bg-primary/5" : "border-l-transparent"}`}
     >
       <ActionIcon action={entry.action} selected={selected} />
       <div className="min-w-0 flex-1">
@@ -486,6 +503,9 @@ function RunDetail({
   const [evidenceError, setEvidenceError] = useState(false);
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [diagnosticRun, setDiagnosticRun] = useState<AgentRunInfo | null>(null);
+  const [contextOpen, setContextOpen] = useState(false);
+  const [approvingPolicyId, setApprovingPolicyId] = useState<string | null>(null);
+  const [approvalError, setApprovalError] = useState<string | null>(null);
 
   async function loadEvidence() {
     try {
@@ -516,6 +536,24 @@ function RunDetail({
     await onRunsChanged();
   }
 
+  const blockingPolicy = run.status === "waiting_human"
+    ? [...(policyEvaluations ?? [])].sort((a, b) => a.created_at.localeCompare(b.created_at)).reverse().find((evaluation) => isGatedVerdict(evaluation.verdict))
+    : undefined;
+
+  async function approveBlockingPolicy() {
+    if (!blockingPolicy) return;
+    setApprovalError(null);
+    setApprovingPolicyId(blockingPolicy.id);
+    try {
+      await approveAgentRunPolicy(repoId, run.id, blockingPolicy.id);
+      await handleApproved();
+    } catch (e) {
+      setApprovalError(String(e));
+    } finally {
+      setApprovingPolicyId(null);
+    }
+  }
+
   useEffect(() => {
     getCurrentUser().then(setCurrentUser).catch(() => setCurrentUser(null));
   }, []);
@@ -528,9 +566,52 @@ function RunDetail({
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="font-medium">{actor}</h3>
         <TokenKindBadge kind={run.token_kind} />
-        <Badge variant="outline">{t(`agent_activity_page.statuses.${run.status}`)}</Badge>
+        <RunStatusBadge status={run.status} t={t} />
       </div>
       <p className="mt-1 text-sm text-muted-foreground">{synthesizeRunSummary(run, entries, t)}</p>
+      {(run.agent_task_id || run.spec_change_id || run.repository_change_id) && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-sky-500/25 bg-sky-500/5 p-3">
+          <div className="mr-auto flex items-center gap-2 text-sm font-medium">
+            <FileText className="size-4 text-sky-600 dark:text-sky-400" />
+            {t("agent_activity_page.run_context_title")}
+          </div>
+          {run.agent_task_id && <Badge variant="outline" className="border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300">TASK {run.agent_task_id.slice(0, 8)}</Badge>}
+          {run.spec_change_id && <Badge variant="outline" className="border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300">OpenSpec</Badge>}
+          <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setContextOpen(true)}>
+            {t("agent_activity_page.open_run_context")}
+            <ExternalLink className="size-3.5" />
+          </Button>
+        </div>
+      )}
+      {run.status === "waiting_human" && (
+        <div className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3" data-testid="pending-human-action">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 items-start gap-2">
+              <Clock className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div className="min-w-0">
+                <p className="font-medium text-amber-900 dark:text-amber-200">{t("agent_activity_page.human_action_title")}</p>
+                {blockingPolicy ? (
+                  <>
+                    <p className="mt-1 text-sm text-foreground">{blockingPolicy.reason}</p>
+                    {blockingPolicy.requested_paths.length > 0 && <p className="mt-1 break-all font-mono text-xs text-muted-foreground">{blockingPolicy.requested_paths.join(", ")}</p>}
+                  </>
+                ) : (
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    {policyEvaluations === null ? t("agent_activity_page.human_action_loading") : t("agent_activity_page.human_action_no_policy")}
+                  </p>
+                )}
+              </div>
+            </div>
+            {blockingPolicy && (
+              <Button size="sm" className="shrink-0 bg-amber-500 text-slate-950 hover:bg-amber-400" disabled={approvingPolicyId !== null} onClick={() => void approveBlockingPolicy()}>
+                {approvingPolicyId === blockingPolicy.id ? t("agent_activity_page.approving") : t("agent_activity_page.approve")}
+              </Button>
+            )}
+          </div>
+          {approvalError && <p className="mt-2 text-sm text-destructive">{approvalError}</p>}
+        </div>
+      )}
+      <RunContextDialog open={contextOpen} onOpenChange={setContextOpen} run={run} repoId={repoId} t={t} />
       {diagnosticRun?.diagnostics && (
         <div className="mt-2 rounded-md border p-2 text-xs" data-testid="agent-run-diagnostics">
           <div className="font-medium">{t("task_history.diagnostics_title")}</div>
@@ -608,7 +689,7 @@ function RunDetail({
         </div>
       )}
       <p className="mt-3 font-mono text-xs text-muted-foreground">{run.id}</p>
-      <AgentRunTimeline run={run} entries={entries} feedback={feedback} policyEvaluations={policyEvaluations} error={evidenceError} t={t} repoId={repoId} onApproved={handleApproved} />
+      <AgentRunTimeline run={run} entries={entries} feedback={feedback} policyEvaluations={policyEvaluations} error={evidenceError} t={t} repoId={repoId} />
     </Card>
   );
 }
@@ -624,7 +705,6 @@ function AgentRunTimeline({
   error,
   t,
   repoId,
-  onApproved,
 }: {
   run: AgentRunInfo;
   entries: AgentActivityEntry[];
@@ -633,7 +713,6 @@ function AgentRunTimeline({
   error: boolean;
   t: (key: string, options?: Record<string, unknown>) => string;
   repoId: string;
-  onApproved: () => Promise<void>;
 }) {
   const items: TimelineItem[] = [
     { kind: "run" as const, at: run.created_at },
@@ -645,15 +724,8 @@ function AgentRunTimeline({
     ...(run.finished_at ? [{ kind: "finish" as const, at: run.finished_at }] : []),
   ].sort((left, right) => left.at.localeCompare(right.at));
 
-  // A run only ever has one *currently* blocking gate: the most recent
-  // gated evaluation, and only while the run itself still reports
-  // `waiting_human`. Earlier gated evaluations in the same timeline were
-  // already resolved (the run couldn't have progressed past them
-  // otherwise) -- showing "Approve" on every one of them, including
-  // stale/already-decided ones, would be misleading, not just noisy.
-  const lastGatedPolicy = [...items].reverse().find((item) => item.kind === "policy" && isGatedVerdict(item.policy?.verdict));
-  const blockingItem = run.status === "waiting_human" ? lastGatedPolicy : undefined;
-
+  // The approval action lives in the run header so it stays visible and
+  // reachable without expanding or scrolling the timeline.
   return (
     <div className="mt-4 border-t pt-3" data-testid={`agent-run-timeline-${run.id}`}>
       <div className="flex items-center justify-between gap-2">
@@ -673,7 +745,7 @@ function AgentRunTimeline({
                 <span className="font-medium">{timelineTitle(t, item)}</span>
                 <time className="text-muted-foreground" dateTime={item.at}>{new Date(item.at).toLocaleString()}</time>
               </div>
-              <TimelineDetails item={item} t={t} repoId={repoId} runId={run.id} canApprove={item === blockingItem} onApproved={onApproved} />
+              <TimelineDetails item={item} t={t} repoId={repoId} />
             </li>
           ))}
         </ol>
@@ -698,32 +770,11 @@ function TimelineDetails({
   item,
   t,
   repoId,
-  runId,
-  canApprove,
-  onApproved,
 }: {
   item: TimelineItem;
   t: (key: string, options?: Record<string, unknown>) => string;
   repoId: string;
-  runId: string;
-  canApprove: boolean;
-  onApproved: () => Promise<void>;
 }) {
-  const [approving, setApproving] = useState(false);
-  const [approveError, setApproveError] = useState<string | null>(null);
-
-  async function approve(policyEvaluationId: string) {
-    setApproveError(null);
-    setApproving(true);
-    try {
-      await approveAgentRunPolicy(repoId, runId, policyEvaluationId);
-      await onApproved();
-    } catch (e) {
-      setApproveError(String(e));
-    } finally {
-      setApproving(false);
-    }
-  }
   if (item.kind === "action" && item.entry) {
     const entry = item.entry;
     return (
@@ -749,24 +800,120 @@ function TimelineDetails({
     );
   }
   if (item.kind === "policy" && item.policy) {
-    const evaluationId = item.policy.id;
     return (
       <div className="mt-1 space-y-1 text-muted-foreground">
         <p>{item.policy.action} · {item.policy.policy_version}</p>
         <p className="break-words">{item.policy.reason}</p>
         {item.policy.requested_paths.length > 0 && <p className="break-words font-mono">{item.policy.requested_paths.join(", ")}</p>}
-        {canApprove && (
-          <div className="pt-1">
-            <Button size="sm" disabled={approving} onClick={() => void approve(evaluationId)}>
-              {approving ? t("agent_activity_page.approving") : t("agent_activity_page.approve")}
-            </Button>
-            {approveError && <p className="mt-1 text-xs text-destructive">{approveError}</p>}
-          </div>
-        )}
       </div>
     );
   }
   return null;
+}
+
+function RunContextDialog({
+  open,
+  onOpenChange,
+  run,
+  repoId,
+  t,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  run: AgentRunInfo;
+  repoId: string;
+  t: (key: string, options?: Record<string, unknown>) => string;
+}) {
+  const [task, setTask] = useState<AgentTaskInfo | null>(null);
+  const [specChange, setSpecChange] = useState<SpecChangeInfo | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [taskError, setTaskError] = useState(false);
+  const [specError, setSpecError] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setTask(null);
+    setSpecChange(null);
+    setTaskError(false);
+    setSpecError(false);
+    if (!run.agent_task_id) {
+      setLoading(false);
+      return () => { cancelled = true; };
+    }
+    setLoading(true);
+    void (async () => {
+      try {
+        const loadedTask = await getTask(repoId, run.agent_task_id!);
+        if (cancelled) return;
+        setTask(loadedTask);
+        if (run.system_id && loadedTask.openspec?.change_slug) {
+          try {
+            const loadedSpec = await getSpecChange(run.system_id, loadedTask.openspec.change_slug);
+            if (!cancelled) setSpecChange(loadedSpec);
+          } catch {
+            if (!cancelled) setSpecError(true);
+          }
+        }
+      } catch {
+        if (!cancelled) setTaskError(true);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [open, repoId, run.agent_task_id, run.system_id]);
+
+  const specTask = specChange?.tasks.find((item) =>
+    (!task?.openspec?.number || item.number === task.openspec.number)
+    && (!task?.openspec?.section || item.section === task.openspec.section),
+  );
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
+        <DialogHeader>
+          <DialogTitle>{task?.title ?? t("agent_activity_page.run_context_title")}</DialogTitle>
+          <DialogDescription>{t("agent_activity_page.agent_run")}: <span className="font-mono">{run.id}</span></DialogDescription>
+        </DialogHeader>
+        {loading && <div className="flex items-center gap-2 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin" />{t("agent_activity_page.run_context_loading")}</div>}
+        {taskError && <p className="text-sm text-destructive">{t("agent_activity_page.run_context_task_error")}</p>}
+        {task && (
+          <section className="space-y-2 rounded-lg border border-sky-500/25 bg-sky-500/5 p-3" aria-labelledby="run-context-task">
+            <div className="flex flex-wrap items-center gap-2">
+              <h4 id="run-context-task" className="font-medium text-sky-800 dark:text-sky-200">{t("agent_activity_page.run_context_task")}</h4>
+              <Badge variant="outline" className="border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300">{task.status}</Badge>
+              <Badge variant="outline">{task.priority}</Badge>
+            </div>
+            <p className="whitespace-pre-wrap text-sm text-muted-foreground">{task.description || task.title}</p>
+            <p className="break-all font-mono text-xs text-muted-foreground">{task.id}</p>
+            {task.openspec && <p className="text-xs text-violet-700 dark:text-violet-300">OpenSpec · {task.openspec.change_slug}{task.openspec.section ? ` · ${task.openspec.section}` : ""}{task.openspec.number ? ` · ${task.openspec.number}` : ""}</p>}
+          </section>
+        )}
+        {!run.agent_task_id && <p className="text-sm text-muted-foreground">{t("agent_activity_page.run_context_no_task")}</p>}
+        {task?.openspec && (
+          <section className="space-y-2 rounded-lg border border-violet-500/25 bg-violet-500/5 p-3" aria-labelledby="run-context-spec">
+            <h4 id="run-context-spec" className="font-medium text-violet-800 dark:text-violet-200">{specChange?.title ?? task.openspec.change_slug}</h4>
+            {specError && <p className="text-sm text-destructive">{t("agent_activity_page.run_context_spec_error")}</p>}
+            {!specChange && !specError && <p className="text-sm text-muted-foreground">{t("agent_activity_page.run_context_spec_loading")}</p>}
+            {specTask && <div><p className="text-xs font-semibold uppercase tracking-wide text-violet-700 dark:text-violet-300">{t("agent_activity_page.run_context_spec_task")}</p><p className="mt-1 text-sm">{specTask.text}</p>{specTask.description && <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{specTask.description}</p>}</div>}
+            {specChange?.proposal && <p className="whitespace-pre-wrap text-sm text-muted-foreground">{specChange.proposal}</p>}
+            {run.repository_change_id && <Link className="inline-flex items-center gap-1 text-sm text-violet-700 hover:underline dark:text-violet-300" to={`/repos/${repoId}/changes/${run.repository_change_id}/view`} onClick={() => onOpenChange(false)}>{t("agent_activity_page.open_run_change")}<ExternalLink className="size-3.5" /></Link>}
+          </section>
+        )}
+        {!task?.openspec && run.spec_change_id && (
+          <section className="space-y-2 rounded-lg border border-violet-500/25 bg-violet-500/5 p-3">
+            <h4 className="font-medium text-violet-800 dark:text-violet-200">{t("agent_activity_page.run_context_spec")}</h4>
+            <p className="break-all font-mono text-xs text-muted-foreground">{run.spec_change_id}</p>
+            <Link className="inline-flex items-center gap-1 text-sm text-violet-700 hover:underline dark:text-violet-300" to={run.repository_change_id ? `/repos/${repoId}/changes/${run.repository_change_id}/view` : `/repos/${repoId}/spec`} onClick={() => onOpenChange(false)}>{run.repository_change_id ? t("agent_activity_page.open_run_change") : t("agent_activity_page.open_repository_spec")}<ExternalLink className="size-3.5" /></Link>
+          </section>
+        )}
+        <DialogFooter>
+          {run.agent_task_id && <Link className="inline-flex items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-sm hover:bg-accent" to={`/repos/${repoId}/tasks`} onClick={() => onOpenChange(false)}>{t("agent_activity_page.open_task_list")}<ExternalLink className="size-3.5" /></Link>}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
 }
 
 /// The single-entry detail view, moved to the right pane for an entry not

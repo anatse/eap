@@ -1189,7 +1189,23 @@
       }
     },
     "title": "Запуски агентов",
-    "running_now": "работают"
+    "running_now": "работают",
+    "run_context_title": "Задача и спецификация запуска",
+    "open_run_context": "Задача и спецификация",
+    "human_action_title": "Требуется действие человека",
+    "human_action_loading": "Проверяем ожидающее одобрение…",
+    "human_action_no_policy": "Для этого запуска не найдено ожидающее одобрение политики.",
+    "run_context_loading": "Загружаем задачу и спецификацию…",
+    "run_context_task_error": "Не удалось загрузить задачу запуска.",
+    "run_context_task": "Задача",
+    "run_context_no_task": "К этому запуску задача не привязана.",
+    "run_context_spec_error": "Не удалось загрузить спецификацию.",
+    "run_context_spec_loading": "Загружаем спецификацию…",
+    "run_context_spec_task": "Пункт спецификации",
+    "open_run_change": "Открыть изменение",
+    "run_context_spec": "Спецификация",
+    "open_repository_spec": "Открыть спецификацию репозитория",
+    "open_task_list": "Открыть задачи"
   },
   "agent_grants_page": {
     "title": "Доступы агентов",

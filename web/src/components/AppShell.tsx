@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
+  Bot,
   BookOpen,
   Building2,
   FolderGit2,
@@ -11,7 +12,6 @@ import {
   Search,
   Server,
   Shield,
-  Wrench,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { NavLink, useLocation } from "react-router";
@@ -46,17 +46,15 @@ const NAV_GROUPS: { labelKey: string; items: { to: string; labelKey: string; ico
     items: [
       { to: "/agent-grants", labelKey: "app_header.agent_grants", icon: KeyRound },
       { to: "/mcp-setup", labelKey: "app_header.mcp_setup", icon: Plug },
+      { to: "/agents", labelKey: "app_header.agent_guide", icon: Bot },
     ],
   },
   {
     labelKey: "app_header.nav_system",
     items: [
+      { to: "/search", labelKey: "app_header.search", icon: Search },
       { to: "/ssh-keys", labelKey: "app_header.ssh_keys", icon: Shield },
       { to: "/docs", labelKey: "app_header.docs", icon: BookOpen },
-      // The MCP tool reference is for the rare case an agent can't find a
-      // tool and a person has to point at it -- reference material, so it
-      // sits next to the docs, not among the everyday agent pages.
-      { to: "/agents", labelKey: "app_header.agent_guide", icon: Wrench },
     ],
   },
 ];
