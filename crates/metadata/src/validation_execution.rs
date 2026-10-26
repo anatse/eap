@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::evidence;
+
 /// Return the Kubernetes Job name assigned to one durable execution.
 pub fn validation_job_name(execution_id: Uuid) -> String {
     format!("agent-validate-{}", execution_id.simple())
@@ -380,11 +382,11 @@ impl PostgresValidationExecutionRepository {
             return Err(Error::InvalidInput("invalid validation terminal update".into()));
         }
         let mut tx = self.pool.begin().await.map_err(db_error)?;
-        let subject: Option<String> = sqlx::query_scalar(
+        let terminal: Option<(String, Uuid, String, String)> = sqlx::query_as(
             "UPDATE validation_execution SET status = $3, stage = 'terminal', diagnostics = $4, \
              finished_at = now(), lease_token = NULL, lease_expires_at = NULL, updated_at = now() \
              WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling') AND lease_expires_at > now() \
-             RETURNING subject",
+             RETURNING subject, repo_id, implementation_sha, manifest_sha256",
         )
         .bind(id)
         .bind(lease_token)
@@ -394,7 +396,26 @@ impl PostgresValidationExecutionRepository {
         .await
         .map_err(db_error)?;
 
-        if let Some(subject) = &subject {
+        if let Some((subject, repo_id, implementation_sha, manifest_sha256)) = &terminal {
+            // evidence-graph REQ-EVG-002: every way out of the running states ends here, so the statement is written once for each, in the
+            // transaction of the terminal update. A call that finds the execution already terminal updates no row and writes nothing.
+            let repo_id = RepoId::new(*repo_id);
+            let (repository_change_id, agent_task_id) = evidence::links_of_commit(&mut *tx, repo_id, implementation_sha).await?;
+            evidence::record(
+                &mut *tx,
+                &evidence::NewEvidence {
+                    repo_id,
+                    subject_kind: evidence::SubjectKind::Commit,
+                    subject_ref: implementation_sha.clone(),
+                    predicate_type: "validation.completed".to_string(),
+                    predicate: serde_json::json!({ "status": status, "manifest_sha256": manifest_sha256 }),
+                    produced_by_kind: evidence::ProducerKind::Execution,
+                    produced_by_id: id.to_string(),
+                    repository_change_id,
+                    agent_task_id,
+                },
+            )
+            .await?;
             let released = sqlx::query(
                 "UPDATE validation_execution_quota SET active_count = GREATEST(active_count - 1, 0), updated_at = now() WHERE principal_id = $1",
             )
@@ -407,7 +428,7 @@ impl PostgresValidationExecutionRepository {
             }
         }
         tx.commit().await.map_err(db_error)?;
-        Ok(subject.is_some())
+        Ok(terminal.is_some())
     }
 
     pub async fn get(&self, id: Uuid) -> Result<ValidationExecution> {
@@ -543,6 +564,73 @@ mod tests {
         let second_lease = repository.claim(execution.id, 30).await.unwrap().unwrap();
         assert_ne!(first_lease.lease_token, second_lease.lease_token);
         assert!(repository.finish(execution.id, second_lease.lease_token, "succeeded", "done").await.unwrap());
+    }
+
+    /// What the evidence index holds about one implementation commit, oldest first: the body and the id of the producing execution.
+    async fn validation_evidence(pool: &PgPool, repo_id: RepoId, sha: &str) -> Vec<(Value, String)> {
+        sqlx::query_as("SELECT predicate, produced_by_id FROM evidence WHERE repo_id = $1 AND subject_ref = $2 AND predicate_type = 'validation.completed' ORDER BY produced_at, id")
+            .bind(repo_id.as_uuid())
+            .bind(sha)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    /// evidence-graph REQ-EVG-002: each way out of the running states, not only the successful one, leaves one statement; a repeated
+    /// terminal call, one with a stale lease and a progress update leave none.
+    #[tokio::test]
+    async fn every_terminal_status_leaves_one_evidence_and_a_repeat_leaves_none() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repository = PostgresValidationExecutionRepository::new(pool.clone());
+        let repo_id = repo(&pool).await;
+        for (index, status) in ["succeeded", "failed", "cancelled", "timed_out"].into_iter().enumerate() {
+            let sha = format!("{:040x}", index + 1);
+            let mut new = input(repo_id, format!("evidence-{status}-{}", Uuid::new_v4()), "key", json!({"tasks":[{"id": status}]}));
+            new.implementation_sha = sha.clone();
+            let execution = repository.reserve(new, 1).await.unwrap().execution;
+            let lease = repository.claim(execution.id, 30).await.unwrap().unwrap();
+            assert!(repository.update_progress(execution.id, lease.lease_token, "running", "running", Some("check"), "", 30).await.unwrap());
+            assert!(validation_evidence(&pool, repo_id, &sha).await.is_empty(), "{status}: a running execution says nothing yet");
+
+            assert!(repository.finish(execution.id, lease.lease_token, status, "done").await.unwrap());
+            assert_eq!(
+                validation_evidence(&pool, repo_id, &sha).await,
+                vec![(json!({ "status": status, "manifest_sha256": execution.manifest_sha256 }), execution.id.to_string())],
+                "{status}: one statement, naming the execution that produced it"
+            );
+            assert!(!repository.finish(execution.id, lease.lease_token, status, "again").await.unwrap(), "{status}: a terminal execution is not finished twice");
+            assert_eq!(validation_evidence(&pool, repo_id, &sha).await.len(), 1, "{status}: the repeated call wrote nothing");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_terminal_call_with_an_expired_lease_leaves_no_evidence() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repository = PostgresValidationExecutionRepository::new(pool.clone());
+        let repo_id = repo(&pool).await;
+        let mut new = input(repo_id, format!("evidence-expired-{}", Uuid::new_v4()), "key", json!({"tasks":[]}));
+        new.implementation_sha = "e".repeat(40);
+        let execution = repository.reserve(new, 1).await.unwrap().execution;
+        let lease = repository.claim(execution.id, 1).await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert!(!repository.finish(execution.id, lease.lease_token, "succeeded", "late").await.unwrap());
+        assert!(validation_evidence(&pool, repo_id, &"e".repeat(40)).await.is_empty());
+    }
+
+    /// The statement is written on the connection of the terminal update's transaction: on a pool of one connection a write made outside
+    /// that transaction cannot get a connection and fails.
+    #[tokio::test]
+    async fn the_evidence_is_written_in_the_transaction_of_the_terminal_update() {
+        let shared = test_support::ephemeral_db_pool().await;
+        let single = sqlx::postgres::PgPoolOptions::new().max_connections(1).acquire_timeout(std::time::Duration::from_secs(3)).connect_with((*shared.connect_options()).clone()).await.unwrap();
+        let repository = PostgresValidationExecutionRepository::new(single);
+        let repo_id = repo(&shared).await;
+        let mut new = input(repo_id, format!("evidence-tx-{}", Uuid::new_v4()), "key", json!({"tasks":[]}));
+        new.implementation_sha = "d".repeat(40);
+        let execution = repository.reserve(new, 1).await.unwrap().execution;
+        let lease = repository.claim(execution.id, 30).await.unwrap().unwrap();
+        assert!(repository.finish(execution.id, lease.lease_token, "failed", "boom").await.unwrap());
+        assert_eq!(validation_evidence(&shared, repo_id, &"d".repeat(40)).await.len(), 1);
     }
 
     #[test]
