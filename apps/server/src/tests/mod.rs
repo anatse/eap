@@ -26,6 +26,7 @@ mod external_mcp_tests;
 mod explore_search_tests;
 mod knowledge_store_tests;
 mod compile_context_tests;
+mod evidence_graph_tests;
 mod compile_leak_tests;
 mod images_journal_tests;
 mod mcp_tools_tests;
