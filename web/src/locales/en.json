@@ -1834,6 +1834,8 @@
     "input_low": "Input lower mark: the request is brought down to this many characters in one step (empty = default)",
     "input_default": "default {{value}}",
     "input_budget_invalid": "The input marks need both numbers or neither, the lower under the upper: empty means the defaults.",
+    "command_output": "Command output limit, bytes: a longer output of a command is cut from the middle to this size, the head and the tail stay (empty = default)",
+    "command_output_invalid": "The command output limit must be a whole number above zero: empty means the default.",
     "notes_on": "model notes on",
     "skillsets": "Skill sets",
     "new_skillset": "New skill set",
