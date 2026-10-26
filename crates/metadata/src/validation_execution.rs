@@ -3,7 +3,6 @@
 use chrono::{DateTime, Utc};
 use common::{Error, RepoId, Result};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -469,7 +468,10 @@ async fn finish_existing(
     input: &NewValidationExecution,
     manifest_sha256: &str,
 ) -> Result<ValidationExecutionReservation> {
-    if existing.implementation_sha != input.implementation_sha || existing.manifest_sha256 != manifest_sha256 {
+    // Rows stored before the canonical hash hold the hash of the manifest in its insertion order; their stored manifest is compared by
+    // its canonical form, so the same manifest redelivered in another key order is not a conflict. Stored hashes are not rewritten.
+    let same_manifest = existing.manifest_sha256 == manifest_sha256 || evidence::canonical_json_sha256(&existing.manifest) == manifest_sha256;
+    if existing.implementation_sha != input.implementation_sha || !same_manifest {
         return Err(Error::Conflict("idempotency key is already bound to a different validation manifest".into()));
     }
     tx.commit().await.map_err(db_error)?;
@@ -499,10 +501,9 @@ fn validate_input(input: &NewValidationExecution, max_active: i32) -> Result<()>
     Ok(())
 }
 
+/// The hash a new execution stores: sha256 of the canonical JSON of the manifest, so it does not depend on the order of its keys.
 fn manifest_sha256(manifest: &Value) -> Result<String> {
-    let bytes = serde_json::to_vec(manifest).map_err(|error| Error::InvalidInput(format!("validation manifest cannot be serialized: {error}")))?;
-    let digest = Sha256::digest(bytes);
-    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(evidence::canonical_json_sha256(manifest))
 }
 
 fn db_error(error: sqlx::Error) -> Error {
@@ -513,6 +514,7 @@ fn db_error(error: sqlx::Error) -> Error {
 mod tests {
     use super::*;
     use serde_json::json;
+    use sha2::{Digest, Sha256};
     use std::sync::Arc;
 
     fn input(repo_id: RepoId, subject: String, key: &str, manifest: Value) -> NewValidationExecution {
@@ -640,6 +642,39 @@ mod tests {
         let changed = json!({"tasks":[{"id":"check","command":["false"]}]});
         assert_eq!(manifest_sha256(&first).unwrap(), manifest_sha256(&reordered).unwrap());
         assert_ne!(manifest_sha256(&first).unwrap(), manifest_sha256(&changed).unwrap());
+    }
+
+    /// The hash this table held before the canonical form: sha256 of the manifest as serialized, in the order of its keys.
+    fn legacy_manifest_sha256(manifest: &Value) -> String {
+        Sha256::digest(serde_json::to_vec(manifest).unwrap()).iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// A key redelivered for an execution stored with the old (insertion-order) hash is the same request when the manifest is the same,
+    /// in whatever order its keys arrive, and a conflict when the manifest differs. New rows store the canonical hash.
+    #[tokio::test]
+    async fn a_key_redelivered_for_an_execution_with_an_old_hash_finds_it_in_any_key_order() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repository = PostgresValidationExecutionRepository::new(pool.clone());
+        let repo_id = repo(&pool).await;
+        let stored = json!({"tasks":[{"id":"check","command":["true"]}]});
+        let reordered = json!({"tasks":[{"command":["true"],"id":"check"}]});
+        let different = json!({"tasks":[{"id":"check","command":["false"]}]});
+        let subject = format!("old-hash-{}", Uuid::new_v4());
+        let first = repository.reserve(input(repo_id, subject.clone(), "key", stored.clone()), 5).await.unwrap().execution;
+        assert_eq!(first.manifest_sha256, manifest_sha256(&reordered).unwrap(), "a new row stores the canonical hash, the same for every key order");
+        sqlx::query("UPDATE validation_execution SET manifest_sha256 = $2 WHERE id = $1")
+            .bind(first.id)
+            .bind(legacy_manifest_sha256(&stored))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for (label, manifest) in [("same order", &stored), ("another key order", &reordered)] {
+            let again = repository.reserve(input(repo_id, subject.clone(), "key", manifest.clone()), 5).await.unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert!(!again.created && again.execution.id == first.id, "{label}: the redelivery finds the stored execution");
+        }
+        let refused = repository.reserve(input(repo_id, subject, "key", different), 5).await;
+        assert!(matches!(refused, Err(Error::Conflict(_))), "a different manifest is still a conflict: {refused:?}");
     }
 
     #[test]

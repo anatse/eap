@@ -86,6 +86,14 @@ impl From<EvidenceRow> for Evidence {
     }
 }
 
+/// The sha256 of the canonical JSON of one value (keys sorted at every depth, no whitespace), as 64 lowercase hex characters. The same
+/// value has the same hash whatever the insertion order of its keys, which `serde_json::to_vec` does not give under `preserve_order`.
+pub fn canonical_json_sha256(value: &Value) -> String {
+    let mut canonical = String::new();
+    write_canonical(value, &mut canonical);
+    Sha256::digest(canonical.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// The digest of a statement, as 64 lowercase hex characters (EVG-D9).
 pub fn canonical_digest(subject_kind: SubjectKind, subject_ref: &str, predicate_type: &str, predicate: &Value, produced_by_kind: ProducerKind, produced_by_id: &str) -> String {
     let mut canonical = String::new();
