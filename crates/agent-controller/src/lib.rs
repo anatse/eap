@@ -581,11 +581,45 @@ impl Default for InputBudgetProfile {
     }
 }
 
+/// The cut of the output of a command the model asks for, per deployment (`harness-token-economy`, REQ-HTE-005, D10): a longer output is cut
+/// from the middle to this many bytes when it is written to the history. Absent: 64 KB, which was the limit when it was a constant.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandOutputProfile {
+    pub max_bytes: usize,
+}
+
+impl CommandOutputProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_bytes == 0 {
+            return Err("command_output.max_bytes must be greater than zero".into());
+        }
+        Ok(())
+    }
+}
+
+impl Default for CommandOutputProfile {
+    fn default() -> Self {
+        Self { max_bytes: 64 * 1024 }
+    }
+}
+
 fn deserialize_input_budget_profile<'de, D>(deserializer: D) -> Result<Option<InputBudgetProfile>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let profile = Option::<InputBudgetProfile>::deserialize(deserializer)?;
+    if let Some(profile) = &profile {
+        profile.validate().map_err(serde::de::Error::custom)?;
+    }
+    Ok(profile)
+}
+
+fn deserialize_command_output_profile<'de, D>(deserializer: D) -> Result<Option<CommandOutputProfile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let profile = Option::<CommandOutputProfile>::deserialize(deserializer)?;
     if let Some(profile) = &profile {
         profile.validate().map_err(serde::de::Error::custom)?;
     }
@@ -662,6 +696,9 @@ pub struct ModelDeployment {
     /// Left out of the serialized deployment when absent, so a feed without the field stays what an older controller reads.
     #[serde(default, deserialize_with = "deserialize_input_budget_profile", skip_serializing_if = "Option::is_none")]
     pub input_budget: Option<InputBudgetProfile>,
+    /// The cut of the output of a command the model asks for (REQ-HTE-005). Left out of the serialized deployment when absent, as `input_budget`.
+    #[serde(default, deserialize_with = "deserialize_command_output_profile", skip_serializing_if = "Option::is_none")]
+    pub command_output: Option<CommandOutputProfile>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     /// True only when enabled and the current provider/model configuration has
@@ -1750,7 +1787,7 @@ mod tests {
                     version: Some(3),
                 },
                 skills: None,
-            history: None, masking: None, input_budget: None, unready_reason: None,
+            history: None, masking: None, input_budget: None, command_output: None, unready_reason: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
@@ -1826,7 +1863,7 @@ mod tests {
                 id: "model".into(), version: 1, provider: "internal".into(), model_id: "m".into(), base_url: "https://models.internal/v1".into(),
                 compatibility_profile: "openai-chat-completions-v1".into(),
                 credential_ref: SecretRef { store: "vault".into(), name: "models/coding".into(), version: None },
-                skills: None, history: None, masking: None, input_budget: None, capabilities: Vec::new(), ready: true, unready_reason: None, max_concurrency: 8,
+                skills: None, history: None, masking: None, input_budget: None, command_output: None, capabilities: Vec::new(), ready: true, unready_reason: None, max_concurrency: 8,
              request_timeout_seconds: None, }],
             runtimes: vec![runtime("node-worker", 100), runtime("java-worker", 50), runtime("rust-worker", 10)],
             stack_dictionaries: [("org-1".to_owned(), ["rust", "node", "java", "kotlin"].map(String::from).to_vec())].into(),
@@ -1946,7 +1983,7 @@ mod tests {
                     version: None,
                 },
                 skills: None,
-            history: None, masking: None, input_budget: None, unready_reason: None,
+            history: None, masking: None, input_budget: None, command_output: None, unready_reason: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
@@ -2017,7 +2054,7 @@ mod tests {
             compatibility_profile: "openai-chat-completions-v1".into(),
             credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
             skills: None,
-            history: None, masking: None, input_budget: None,
+            history: None, masking: None, input_budget: None, command_output: None,
             capabilities: vec!["tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1,
          request_timeout_seconds: None, };
         let catalog = DispatchCatalog {
@@ -2054,7 +2091,7 @@ mod tests {
             id: id.into(), version: 1, provider: "openai-compatible".into(), model_id: format!("{id}-model"), base_url: "http://model.internal/v1".into(),
             compatibility_profile: "openai-chat-completions-v1".into(),
             credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
-            skills: None, history: None, masking: None, input_budget: None, capabilities: vec!["tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1,
+            skills: None, history: None, masking: None, input_budget: None, command_output: None, capabilities: vec!["tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1,
          request_timeout_seconds: None, };
         let runtime = |profile: &str, role, deployment: &str| ProfileRuntime { profile_id: profile.into(), profile_version: 1, organization_id: None, role, deployment_id: deployment.into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] };
         let catalog = DispatchCatalog {
@@ -2092,7 +2129,7 @@ mod tests {
                 version: Some(9),
             },
             skills: None,
-            history: None, masking: None, input_budget: None, unready_reason: None,
+            history: None, masking: None, input_budget: None, command_output: None, unready_reason: None,
             capabilities: vec!["tool_calling".into()],
             ready: true,
             max_concurrency: 2,
@@ -2175,6 +2212,25 @@ mod tests {
         assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100}"#)).is_err());
         assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100,"low_chars":50,"extra":1}"#)).is_err());
         assert_eq!(InputBudgetProfile::default(), InputBudgetProfile { high_chars: 400_000, low_chars: 300_000 });
+    }
+
+    #[test]
+    fn model_deployment_accepts_a_command_output_limit_and_refuses_a_malformed_one() {
+        let base = r#"{
+            "id":"model","version":1,"provider":"internal","model_id":"model",
+            "base_url":"http://model/v1","compatibility_profile":"openai-chat-completions-v1",
+            "credential_ref":{"store":"kubernetes","name":"model-credentials"},
+            "capabilities":[],"ready":true,"max_concurrency":1
+        }"#;
+        assert_eq!(serde_json::from_str::<ModelDeployment>(base).unwrap().command_output, None, "no field: the default limit applies");
+        let with = |limit: &str| base.replace("\"capabilities\":[]", &format!("\"command_output\":{limit},\"capabilities\":[]"));
+        let ok: ModelDeployment = serde_json::from_str(&with(r#"{"max_bytes":20000}"#)).unwrap();
+        assert_eq!(ok.command_output, Some(CommandOutputProfile { max_bytes: 20_000 }));
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"max_bytes":0}"#)).is_err(), "a limit of nothing keeps nothing");
+        assert!(serde_json::from_str::<ModelDeployment>(&with("{}")).is_err());
+        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"max_bytes":100,"extra":1}"#)).is_err());
+        assert_eq!(CommandOutputProfile::default(), CommandOutputProfile { max_bytes: 65_536 });
+        assert!(!serde_json::to_string(&serde_json::from_str::<ModelDeployment>(base).unwrap()).unwrap().contains("command_output"), "no limit adds no key to the feed");
     }
 
     #[test]

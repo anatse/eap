@@ -183,6 +183,8 @@ struct DeploymentBody {
     #[serde(default)]
     input_budget: Option<Value>,
     #[serde(default)]
+    command_output: Option<Value>,
+    #[serde(default)]
     capabilities: Vec<String>,
     max_concurrency: u32,
     enabled: bool,
@@ -808,6 +810,12 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
                 let field = |name: &str| budget.get(name).and_then(Value::as_u64).unwrap_or(0);
                 if field("low_chars") == 0 || field("high_chars") <= field("low_chars") || budget.as_object().is_none_or(|o| o.len() != 2) {
                     return Err(invalid("input_budget needs exactly low_chars > 0 and high_chars > low_chars"));
+                }
+            }
+            if let Some(limit) = &body.command_output {
+                let max_bytes = limit.get("max_bytes").and_then(Value::as_u64).unwrap_or(0);
+                if max_bytes == 0 || limit.as_object().is_none_or(|o| o.len() != 1) {
+                    return Err(invalid("command_output needs exactly max_bytes > 0"));
                 }
             }
             if !valid_slug(&body.provider) {
@@ -2020,6 +2028,9 @@ mod tests {
             ("input_budget with the low mark not under the high one", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "input_budget": {"high_chars": 100, "low_chars": 100}, "max_concurrency": 1, "enabled": true})),
             ("input_budget with one mark", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "input_budget": {"high_chars": 100}, "max_concurrency": 1, "enabled": true})),
             ("input_budget with a field it does not have", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "input_budget": {"high_chars": 100, "low_chars": 50, "max_chars": 9}, "max_concurrency": 1, "enabled": true})),
+            ("command_output with no limit", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "command_output": {"max_bytes": 0}, "max_concurrency": 1, "enabled": true})),
+            ("command_output with no field", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "command_output": {}, "max_concurrency": 1, "enabled": true})),
+            ("command_output with a field it does not have", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "command_output": {"max_bytes": 100, "max_chars": 9}, "max_concurrency": 1, "enabled": true})),
             ("masking with no window", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "masking": {"window_rounds": 0, "min_chars": 500}, "max_concurrency": 1, "enabled": true})),
             ("masking with no threshold", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "masking": {"window_rounds": 4}, "max_concurrency": 1, "enabled": true})),
             ("masking with a field it does not have", json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "masking": {"window_rounds": 4, "min_chars": 500, "max_chars": 9}, "max_concurrency": 1, "enabled": true})),

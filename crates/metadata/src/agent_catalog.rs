@@ -4,7 +4,7 @@
 
 use crate::{CatalogEntity, CatalogKind, ModelCatalogRepository, PostgresModelCatalogRepository};
 use agent_controller_core::{
-    AgentProfile, DispatchCatalog, DispatchError, DispatchRequest, DispatchSelection, IsolationClass, HistoryProfile, InputBudgetProfile, MaskingProfile, ModelDeployment,
+    AgentProfile, DispatchCatalog, DispatchError, DispatchRequest, DispatchSelection, IsolationClass, HistoryProfile, InputBudgetProfile, CommandOutputProfile, MaskingProfile, ModelDeployment,
     ProfileAssignment, ProfileAssignmentEffect, ProfileAssignmentScope, ProfileRole,
     ProfileRuntime, SecretRef, SkillProfile, TaskRequirements,
 };
@@ -293,6 +293,7 @@ pub fn build_catalog(
             let history = e.body.get("history").filter(|v| !v.is_null()).and_then(|v| profile_or_reason::<HistoryProfile>("history", v.clone(), &mut unreadable));
             let masking = e.body.get("masking").filter(|v| !v.is_null()).and_then(|v| profile_or_reason::<MaskingProfile>("masking", v.clone(), &mut unreadable));
             let input_budget = e.body.get("input_budget").filter(|v| !v.is_null()).and_then(|v| profile_or_reason::<InputBudgetProfile>("input_budget", v.clone(), &mut unreadable));
+            let command_output = e.body.get("command_output").filter(|v| !v.is_null()).and_then(|v| profile_or_reason::<CommandOutputProfile>("command_output", v.clone(), &mut unreadable));
             Some(ModelDeployment {
                 // Runs and budgets use the stable organization-scoped catalog identity.
                 id: e.id.to_string(),
@@ -308,6 +309,7 @@ pub fn build_catalog(
                 history,
                 masking,
                 input_budget,
+                command_output,
                 capabilities: strings(&e.body, "capabilities"),
                 // A deployment whose set is not in the feed must be seen not to run, not
                 // run quietly without the words it was given.
