@@ -10,11 +10,6 @@ contract_crates:
   - adapter-contracts
 
 exceptions:
-  ObservabilityAdapter:
-    owner_phase: "Ф2"
-    reason: >-
-      Only a test double implements it. Phase 2 decides whether to implement or delete
-      it, once Evidence `runtime.verified` names a consumer (architecture-v2, ADR-V2-004).
   Harness:
     owner_phase: "Ф3"
     reason: >-
