@@ -272,16 +272,13 @@ mod tests {
     }
 
     #[test]
-    fn the_real_table_owns_the_one_known_gap() {
+    fn the_real_table_holds_only_the_test_support_of_the_contract_suite() {
         let table = load_table(&real_table()).unwrap();
         assert_eq!(table.contract_crates, vec!["adapter-contracts".to_owned()]);
-        let e = &table.exceptions["ObservabilityAdapter"];
-        assert_eq!(e.owner_phase, "Ф2");
-        assert!(!e.reason.trim().is_empty());
-        // AgentRuntime and ModelCallGate have their implementation and left the list; the two traits of the contract suite are test support
-        // that the runtimes implement in their own tests.
+        // AgentRuntime and ModelCallGate have their implementation and left the list; `ObservabilityAdapter` had none and was deleted
+        // (evidence-graph REQ-EVG-005); the two traits of the contract suite are test support that the runtimes implement in their own tests.
         let names: Vec<&str> = table.exceptions.keys().map(String::as_str).collect();
-        assert_eq!(names, ["Harness", "ModelSeen", "ObservabilityAdapter"]);
+        assert_eq!(names, ["Harness", "ModelSeen"]);
         for support in ["Harness", "ModelSeen"] {
             assert_eq!(table.exceptions[support].owner_phase, "Ф3");
         }
