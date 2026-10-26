@@ -40,5 +40,8 @@ uuid = { version = "1", features = ["serde", "v4"] }
 # test-only, so this doesn't touch `agentgw`'s own deliberate "no axum"
 # production-dependency boundary (that crate's own doc, `Cargo.toml`).
 axum = "0.8"
+# evidence-graph 1.3: the canonical digest must not depend on the order of the keys of a body. The workspace build gets `preserve_order` through
+# `crates/spec`; this keeps the test of that property from passing vacuously when `metadata` is tested alone.
+serde_json = { version = "1", features = ["preserve_order"] }
 test-support = { workspace = true }
 tokio = { version = "1", features = ["rt", "macros", "net"] }
