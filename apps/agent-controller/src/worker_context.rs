@@ -49,8 +49,13 @@ fn not_shown_note(keys: &[String]) -> String {
 }
 
 fn clip(value: &str, max_chars: usize) -> String {
-    let mut clipped: String = value.chars().take(max_chars).collect();
-    if value.chars().count() > max_chars {
+    // The mark is part of the limit: a result is never longer than `max_chars`, so the text keeps
+    // `max_chars - 1` characters and the cut mark takes the last place.
+    if value.chars().count() <= max_chars {
+        return value.to_owned();
+    }
+    let mut clipped: String = value.chars().take(max_chars.saturating_sub(1)).collect();
+    if max_chars > 0 {
         clipped.push('…');
     }
     clipped
@@ -808,6 +813,19 @@ mod tests {
         let exact: Vec<String> = keys.iter().take(30).cloned().collect();
         assert!(!not_shown_note(&exact).contains("more"), "30 keys fit whole");
         assert_eq!(not_shown_note(&[]), "");
+    }
+
+    /// A text cut to a limit is at most that many characters, the cut mark included: a block that
+    /// counts its room against the limit must not be one character over (task 4.1).
+    #[test]
+    fn a_text_cut_to_a_limit_fits_the_limit_with_its_mark_and_a_text_that_fits_is_unchanged() {
+        let cut = clip("abcdefghij", 5);
+        assert_eq!(cut.chars().count(), 5, "{cut:?}");
+        assert!(cut.ends_with('…'), "{cut:?}");
+        assert_eq!(cut, "abcd…");
+        assert_eq!(clip("abcde", 5), "abcde");
+        assert_eq!(clip("abcdefghij", 0), "");
+        assert_eq!(clip("abcdefghij", 1), "…");
     }
 
     #[test]
