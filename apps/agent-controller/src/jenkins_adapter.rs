@@ -248,6 +248,9 @@ impl JenkinsAgentExecutionAdapter {
         if let Some(input_budget) = &worker_config.input_budget {
             params.insert("AGENT_WORKER_INPUT_BUDGET".into(), input_budget.clone());
         }
+        if let Some(command_output) = &worker_config.command_output {
+            params.insert("AGENT_WORKER_COMMAND_OUTPUT".into(), command_output.clone());
+        }
         if let Some(image) = &worker_config.validation_image {
             params.insert("AGENT_WORKER_VALIDATION_IMAGE".into(), image.clone());
         }

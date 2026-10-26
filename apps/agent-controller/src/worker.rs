@@ -679,6 +679,8 @@ pub struct WorkerConfig {
     pub masking: Option<agent_controller_core::MaskingProfile>,
     /// The deployment's marks for the input of a coding request (`AGENT_WORKER_INPUT_BUDGET`). None: the default marks.
     pub input_budget: Option<agent_controller_core::InputBudgetProfile>,
+    /// The deployment's cut of the output of a command the model asks for (`AGENT_WORKER_COMMAND_OUTPUT`, REQ-HTE-005). None: the default limit.
+    pub command_output: Option<agent_controller_core::CommandOutputProfile>,
     /// REQ-ACI-018: the process definition a coding run walks (`AGENT_WORKER_PROCESS`, JSON, put there by
     /// the controller from the profile's `process_ref`); `None` means the built-in default.
     pub process: Option<agent_controller_core::ProcessDefinition>,
@@ -784,6 +786,7 @@ impl WorkerConfig {
             history_max_chars: history::parse_history_budget(&env::var("AGENT_WORKER_HISTORY_MAX_CHARS").unwrap_or_default())?,
             masking: parse_masking_profile(&env::var("AGENT_WORKER_MASKING").unwrap_or_default())?,
             input_budget: parse_input_budget_profile(&env::var("AGENT_WORKER_INPUT_BUDGET").unwrap_or_default())?,
+            command_output: parse_command_output_profile(&env::var("AGENT_WORKER_COMMAND_OUTPUT").unwrap_or_default())?,
             process: parse_process(&env::var("AGENT_WORKER_PROCESS").unwrap_or_default())?,
             advisor: advisor::advisor_from_env()?,
         })
@@ -828,6 +831,16 @@ fn parse_input_budget_profile(raw: &str) -> Result<Option<agent_controller_core:
     }
     let profile: agent_controller_core::InputBudgetProfile = serde_json::from_str(raw).context("AGENT_WORKER_INPUT_BUDGET is not a valid input budget")?;
     profile.validate().map_err(|reason| anyhow!("AGENT_WORKER_INPUT_BUDGET: {reason}"))?;
+    Ok(Some(profile))
+}
+
+/// `AGENT_WORKER_COMMAND_OUTPUT`: the deployment's cut of a command output as JSON; empty means the default limit.
+fn parse_command_output_profile(raw: &str) -> Result<Option<agent_controller_core::CommandOutputProfile>> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let profile: agent_controller_core::CommandOutputProfile = serde_json::from_str(raw).context("AGENT_WORKER_COMMAND_OUTPUT is not a valid command output limit")?;
+    profile.validate().map_err(|reason| anyhow!("AGENT_WORKER_COMMAND_OUTPUT: {reason}"))?;
     Ok(Some(profile))
 }
 
@@ -3016,7 +3029,8 @@ impl Worker {
                     .map(|part| part.as_str().map(ToOwned::to_owned))
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(|| anyhow!("command arguments must be strings"))?;
-                self.run_sandbox_command_cut(&command, |output| truncate_command_output(output, MAX_TOOL_OUTPUT)).await
+                let limit = self.config.command_output.unwrap_or_default().max_bytes;
+                self.run_sandbox_command_cut(&command, |output| truncate_command_output(output, limit)).await
             }
             _ => bail!("unknown worker tool {name}"),
         }
@@ -4655,7 +4669,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
         };
         assert!(!config.model_url.contains("openai.com"));
         assert!(!config.model_url.contains("api.openai.com"));
@@ -4722,7 +4736,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
         };
         Worker::new(config).unwrap()
     }
@@ -4805,7 +4819,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
         };
         Worker::new(config).unwrap()
     }
@@ -7356,6 +7370,37 @@ mod tests {
         assert!(super::parse_input_budget_profile(r#"{"high_chars":100,"low_chars":50,"extra":1}"#).is_err());
     }
 
+    /// REQ-HTE-005 (task 4.5): the limit is read from the Job environment, a malformed one stops the worker, and the default is the 64 KB it was.
+    #[test]
+    fn the_command_output_limit_is_read_from_the_job_environment_and_a_malformed_one_is_refused() {
+        assert_eq!(super::parse_command_output_profile("").unwrap(), None, "no variable: the default limit");
+        assert_eq!(
+            super::parse_command_output_profile(r#"{"max_bytes":20000}"#).unwrap(),
+            Some(agent_controller_core::CommandOutputProfile { max_bytes: 20_000 })
+        );
+        assert!(super::parse_command_output_profile(r#"{"max_bytes":0}"#).is_err());
+        assert!(super::parse_command_output_profile("{}").is_err());
+        assert!(super::parse_command_output_profile(r#"{"max_bytes":100,"extra":1}"#).is_err());
+        assert_eq!(agent_controller_core::CommandOutputProfile::default().max_bytes, super::MAX_TOOL_OUTPUT, "the default is the old constant");
+    }
+
+    /// REQ-HTE-005 (task 4.5): the limit of the deployment is the limit of the cut, not the constant.
+    #[tokio::test]
+    async fn the_command_output_limit_of_the_deployment_is_the_limit_of_the_cut() {
+        let workspace = unique_workspace("command-output-limit");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut worker = worker_with_check_stages(workspace.clone(), Vec::new(), Vec::new());
+        worker.config.command_output = Some(agent_controller_core::CommandOutputProfile { max_bytes: 4_000 });
+        let script = "i=0; while [ $i -lt 5000 ]; do echo \"line $i of the build log with some filler text\"; i=$((i+1)); done; echo 'thread panicked at LAST-MARKER'";
+
+        let result = worker.local_tool("workspace__run_command", json!({"command": ["sh", "-c", script]})).await.unwrap();
+
+        let output = result["output"].as_str().unwrap();
+        assert!(output.contains("LAST-MARKER") && output.contains("line 0 of the build log") && output.contains("5001 lines"), "{}", &output[..output.len().min(300)]);
+        assert!(output.len() <= 4_000 + 512, "the deployment's limit is the cut, not 64 KB: {}", output.len());
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     #[test]
     fn the_masking_window_is_read_from_the_job_environment_and_a_malformed_one_is_refused() {
         assert_eq!(super::parse_masking_profile("").unwrap(), None, "no variable: the default window");
@@ -7925,7 +7970,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[], None).await.unwrap();
@@ -7956,7 +8001,7 @@ mod tests {
             platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
             max_model_rounds: 32, max_tool_calls: 256,
-            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
+            task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
         };
         let turn = OpenAiCompatibleAdapter::new(&config).unwrap().stream_chat(&[], &[], None).await.unwrap();
         assert_eq!(turn.tool_calls.len(), 1);
@@ -8006,7 +8051,7 @@ mod tests {
             tls_insecure: false,
             skills: None,
             stage_skillsets: Vec::new(),
-            history_max_chars: None, masking: None, input_budget: None, process: None, advisor: None,
+            history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
         };
         let adapter = OpenAiCompatibleAdapter::new(&config).unwrap();
         let turn = adapter.stream_chat(&[], &[], None).await.unwrap();

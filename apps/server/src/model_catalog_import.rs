@@ -178,10 +178,14 @@ pub fn plan(catalog: &DispatchCatalog) -> Result<Vec<Planned>, String> {
             Some(b) => serde_json::to_value(b).map_err(|e| e.to_string())?,
             None => Value::Null,
         };
+        let command_output = match &d.command_output {
+            Some(c) => serde_json::to_value(c).map_err(|e| e.to_string())?,
+            None => Value::Null,
+        };
         planned.push((
             CatalogKind::Deployment,
             d.id.clone(),
-            json!({"provider": provider, "model_id": d.model_id, "compatibility_profile": d.compatibility_profile, "skills": skills, "history": history, "masking": masking, "input_budget": input_budget, "capabilities": d.capabilities, "max_concurrency": d.max_concurrency, "enabled": d.ready}),
+            json!({"provider": provider, "model_id": d.model_id, "compatibility_profile": d.compatibility_profile, "skills": skills, "history": history, "masking": masking, "input_budget": input_budget, "command_output": command_output, "capabilities": d.capabilities, "max_concurrency": d.max_concurrency, "enabled": d.ready}),
         ));
     }
 
@@ -263,6 +267,18 @@ mod gateway_mode_import_tests {
         let (_, planned) = plan_import_payload(payload).expect("valid controller catalog with platform setting");
         let deployment = planned.iter().find(|(kind, slug, _)| *kind == CatalogKind::Deployment && slug == "qwen-local").expect("the deployment is planned");
         assert_eq!(deployment.2.get("gateway_mode"), Some(&json!("enforce")));
+    }
+
+    /// REQ-HTE-005 (task 4.5): the command output limit of a controller catalog is written to the deployment card by the import, and a catalog
+    /// without it writes a null, as for the other profiles.
+    #[test]
+    fn import_preserves_the_command_output_limit_of_a_deployment() {
+        let payload = |setting: &str| format!(r#"{{"profiles":[],"deployments":[{{"id":"qwen-local","version":1,"provider":"openai-compatible","model_id":"qwen","base_url":"http://ollama:11434/v1","compatibility_profile":"ollama-json-content-v1","credential_ref":{{"store":"kubernetes","name":"model-credentials"}},"skills":null,"history":null,"capabilities":[],"ready":true,"max_concurrency":1{setting}}}]}}"#);
+        for (setting, expected) in [(r#","command_output":{"max_bytes":20000}"#, json!({"max_bytes": 20000})), ("", Value::Null)] {
+            let (_, planned) = plan_import_payload(payload(setting).as_bytes()).expect("valid controller catalog");
+            let deployment = planned.iter().find(|(kind, slug, _)| *kind == CatalogKind::Deployment && slug == "qwen-local").expect("the deployment is planned");
+            assert_eq!(deployment.2.get("command_output"), Some(&expected), "{setting}");
+        }
     }
 
     /// REQ-MGW-006: the name of the response limit survives the import too, and an explicit null is kept for the validator to refuse, not
