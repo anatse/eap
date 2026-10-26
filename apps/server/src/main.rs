@@ -51,6 +51,7 @@ mod config_overrides;
 mod dlq;
 mod events;
 mod check_runs;
+mod evidence_api;
 mod cluster_membership;
 mod code_index;
 mod codeowners;
