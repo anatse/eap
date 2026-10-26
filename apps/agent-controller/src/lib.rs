@@ -1262,7 +1262,9 @@ impl KubernetesJobClient {
             };
             let task = status.agent_task_id.as_deref().or(task_label.as_deref());
             let target = task.zip(operation_key.as_deref()).map(|(task, operation)| DiagnosticTarget { repo: &repo_id, task, operation, run: Some(&run_id) });
-            if let Some(target) = target {
+            // A diagnostic names what is still to happen to a run: once the run has ended there is nothing left to say, and the platform
+            // refuses such a write, so the sweep would warn about it on every pass for the lifetime of the Job.
+            if let Some(target) = target.filter(|_| !is_terminal_agent_run(status.status.as_str())) {
                 match phase {
                     agent_controller_core::JobPhase::Pending => target.report(client, StartDiagnosticCode::WorkerStartPending).await,
                     agent_controller_core::JobPhase::Failed => target.report(client, StartDiagnosticCode::WorkerStartFailed).await,
@@ -6790,6 +6792,48 @@ mod tests {
             assert!(recorded.iter().any(|fact| fact["code"] == expected && fact["run_id"] == "run-1" && fact["operation_key"] == "managed:r:t"), "{recorded:?}");
             platform_server.abort(); kube_server.abort();
         }
+    }
+
+    /// A managed Job whose Agent Run has already ended is not restarted by a diagnostic: an ended run has nothing left to be told,
+    /// the platform answers such a write with 400, and the sweep runs every few seconds, so the warning would never stop. A Job whose
+    /// run has not ended still reports its failed start.
+    #[tokio::test]
+    async fn an_ended_run_takes_no_start_diagnostic_from_a_failed_job_but_an_unfinished_one_does() {
+        use axum::{body::Bytes, http::{Method, Uri}};
+        async fn platform(State(facts): State<Arc<Mutex<Vec<serde_json::Value>>>>, method: Method, uri: Uri, body: Bytes) -> axum::Json<serde_json::Value> {
+            if uri.path().ends_with("/start-diagnostics") {
+                facts.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+            }
+            if method == Method::GET { axum::Json(serde_json::json!({"status": "failed", "agent_task_id": "t"})) }
+            else { axum::Json(serde_json::json!({})) }
+        }
+        async fn kubernetes(State(status): State<serde_json::Value>, uri: Uri) -> axum::Json<serde_json::Value> {
+            if uri.path().ends_with("/jobs") {
+                axum::Json(serde_json::json!({"kind": "JobList", "apiVersion": "batch/v1", "metadata": {}, "items": [{
+                    "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "worker", "namespace": "ns",
+                        "labels": {"platform.example/managed-run": "run-1", "platform.example/managed-repo": "r", "platform.example/managed-task": "t"},
+                        "annotations": {"platform.example/operation-key": "managed:r:t"}}, "status": status
+                }]}))
+            } else { axum::Json(serde_json::json!({"kind": "SecretList", "apiVersion": "v1", "metadata": {}, "items": []})) }
+        }
+        let facts = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(platform).with_state(facts.clone());
+        let platform_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().fallback(kubernetes).with_state(serde_json::json!({"failed": 1}));
+        let kube_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = kube::Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap();
+        let api = |group: &str, kind: &str| Api::<DynamicObject>::namespaced_with(client.clone(), "ns", &ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(group, "v1", kind)));
+        let cluster = KubernetesJobClient { jobs: api("batch", "Job"), secrets: api("", "Secret"), namespace: "ns".into() };
+        // The run is read as `failed` above: the sweep must report nothing of the start to it.
+        cluster.managed_jobs(&PlatformTaskClient::new(&base, "pat").unwrap()).await.unwrap();
+        platform_server.abort(); kube_server.abort();
+        let recorded = facts.lock().unwrap();
+        assert!(recorded.is_empty(), "an ended run takes no start diagnostic: {recorded:?}");
     }
 
     /// REQ-STS-003: an open task without an intent goes through the same selection as the event that opened it. With no profile
