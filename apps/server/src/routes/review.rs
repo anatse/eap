@@ -67,6 +67,8 @@ pub(super) fn routes() -> Router<AppState> {
             "/repos/{id}/commits/{sha}/check-runs",
             get(check_runs::list_check_runs).post(check_runs::report_check_run).patch(check_runs::report_check_run),
         )
+        // evidence-graph 3.1: what the platform holds as evidence for a repository (`evidence_api.rs`).
+        .route("/repos/{id}/evidence", get(evidence_api::list_evidence))
         // P2-7: commit comments (`commit_comments.rs`) + task-reference
         // patterns and their per-commit matches (`task_references.rs`).
         .route(

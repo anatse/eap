@@ -218,6 +218,64 @@ pub async fn record_agent_reported<'e>(executor: impl PgExecutor<'e>, report: &A
     .await
 }
 
+/// What to read back. A missing filter does not narrow; the repository always does.
+#[derive(Debug, Clone, Default)]
+pub struct EvidenceFilter {
+    /// A commit: matches the statements whose subject is that commit, with or without a change behind them.
+    pub sha: Option<String>,
+    pub repository_change_id: Option<Uuid>,
+    pub predicate_type: Option<String>,
+    pub limit: i64,
+}
+
+/// The evidence of one repository, newest first. The repository is part of the query, so another repository's statements cannot appear.
+pub async fn list<'e>(executor: impl PgExecutor<'e>, repo_id: RepoId, filter: &EvidenceFilter) -> Result<Vec<Evidence>> {
+    let rows: Vec<EvidenceRow> = sqlx::query_as(
+        "SELECT id, digest, repo_id, subject_kind, subject_ref, predicate_type, predicate, produced_by_kind, produced_by_id, repository_change_id, agent_task_id, produced_at \
+         FROM evidence WHERE repo_id = $1 \
+           AND ($2::text IS NULL OR (subject_kind = 'commit' AND subject_ref = $2)) \
+           AND ($3::uuid IS NULL OR repository_change_id = $3) \
+           AND ($4::text IS NULL OR predicate_type = $4) \
+         ORDER BY produced_at DESC, id DESC LIMIT $5",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(&filter.sha)
+    .bind(filter.repository_change_id)
+    .bind(&filter.predicate_type)
+    .bind(filter.limit)
+    .fetch_all(executor)
+    .await
+    .map_err(|error| Error::Other(format!("evidence persistence failed: {error}")))?;
+    Ok(rows.into_iter().map(Evidence::from).collect())
+}
+
+/// A question that a statement answers yes to.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Satisfied {
+    /// The check `context` passed on the commit that is the subject.
+    CheckPassed { context: String },
+    /// The validation execution passed on the commit that is the subject.
+    ValidationPassed { implementation_sha: String },
+}
+
+/// The questions that one statement closes (EVG-D7, REQ-EVG-003). This is the only place that says which statements are proof and
+/// which are only a message: `agent.reported` closes nothing whatever its outcome says, and so does every statement whose type or
+/// subject is not one the platform produces for the question. One row answers for itself only: a later row for the same check may say
+/// the opposite, and which one is current is for the caller to read from the order of the rows.
+pub fn satisfies(evidence: &Evidence) -> Vec<Satisfied> {
+    if evidence.subject_kind != SubjectKind::Commit.as_str() {
+        return Vec::new();
+    }
+    match evidence.predicate_type.as_str() {
+        "check.completed" if evidence.predicate["conclusion"] == "success" => {
+            evidence.predicate["context"].as_str().map(|context| vec![Satisfied::CheckPassed { context: context.to_owned() }]).unwrap_or_default()
+        }
+        "validation.completed" if evidence.predicate["status"] == "succeeded" => vec![Satisfied::ValidationPassed { implementation_sha: evidence.subject_ref.clone() }],
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +355,78 @@ mod tests {
         .into();
         assert_eq!(stored.digest, digest_of(&stored.predicate));
         sqlx::query("DELETE FROM repository WHERE id = $1").bind(repo.as_uuid()).execute(&pool).await.unwrap();
+    }
+
+    fn stored(subject_kind: &str, predicate_type: &str, predicate: Value) -> Evidence {
+        Evidence {
+            id: Uuid::new_v4(),
+            digest: "0".repeat(64),
+            repo_id: Uuid::new_v4(),
+            subject_kind: subject_kind.to_string(),
+            subject_ref: "b".repeat(40),
+            predicate_type: predicate_type.to_string(),
+            predicate,
+            produced_by_kind: "external_system".to_string(),
+            produced_by_id: "x".to_string(),
+            repository_change_id: None,
+            agent_task_id: None,
+            produced_at: chrono::Utc::now(),
+        }
+    }
+
+    /// EVG-D7: a passed check and a succeeded execution close their question; nothing else does, and what an agent says never does.
+    #[test]
+    fn only_a_passed_check_and_a_succeeded_validation_close_a_question() {
+        let check = |conclusion: &str| stored("commit", "check.completed", serde_json::json!({ "context": "ci/test", "conclusion": conclusion }));
+        assert_eq!(satisfies(&check("success")), vec![Satisfied::CheckPassed { context: "ci/test".into() }]);
+        for conclusion in ["failure", "neutral", "cancelled", "timed_out", "action_required", "stale"] {
+            assert!(satisfies(&check(conclusion)).is_empty(), "{conclusion}");
+        }
+        let validation = |status: &str| stored("commit", "validation.completed", serde_json::json!({ "status": status, "manifest_sha256": "a".repeat(64) }));
+        assert_eq!(satisfies(&validation("succeeded")), vec![Satisfied::ValidationPassed { implementation_sha: "b".repeat(40) }]);
+        for status in ["failed", "cancelled", "timed_out"] {
+            assert!(satisfies(&validation(status)).is_empty(), "{status}");
+        }
+        // What the agent reported closes nothing, however it is worded.
+        for outcome in ["verified", "completed", "success", "tests pass"] {
+            let reported = stored("agent_run", "agent.reported", serde_json::json!({ "outcome": outcome, "status": "completed" }));
+            assert!(satisfies(&reported).is_empty(), "{outcome}");
+        }
+        // A statement of a type the platform produces, on a subject it does not produce it for, closes nothing either.
+        assert!(satisfies(&stored("agent_run", "check.completed", serde_json::json!({ "context": "ci/test", "conclusion": "success" }))).is_empty());
+        assert!(satisfies(&stored("commit", "agent.reported", serde_json::json!({ "outcome": "success", "conclusion": "success", "status": "succeeded" }))).is_empty());
+        assert!(satisfies(&stored("commit", "check.completed", serde_json::json!({ "conclusion": "success" }))).is_empty(), "a check without its context closes no named question");
+    }
+
+    #[tokio::test]
+    async fn reading_filters_by_commit_change_and_type_newest_first_and_stays_in_its_repository() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo, _) = seeded(&pool).await;
+        let (other_repo, _) = seeded(&pool).await;
+        let change = Uuid::new_v4();
+        let at = |sha: &str, predicate_type: &str, change: Option<Uuid>, repo_id: RepoId| NewEvidence {
+            subject_ref: sha.to_string(),
+            predicate_type: predicate_type.to_string(),
+            repository_change_id: change,
+            ..NewEvidence { repo_id, ..statement(serde_json::json!({ "context": "ci/test", "conclusion": "success" })) }
+        };
+        let (sha_a, sha_b) = ("a".repeat(40), "c".repeat(40));
+        for new in [at(&sha_a, "check.completed", None, repo), at(&sha_a, "validation.completed", Some(change), repo), at(&sha_b, "check.completed", Some(change), repo), at(&sha_a, "check.completed", None, other_repo)] {
+            record(&pool, &new).await.unwrap();
+        }
+        let list_with = |filter: EvidenceFilter| {
+            let pool = pool.clone();
+            async move { list(&pool, repo, &EvidenceFilter { limit: if filter.limit == 0 { 50 } else { filter.limit }, ..filter }).await.unwrap() }
+        };
+        let by_sha = list_with(EvidenceFilter { sha: Some(sha_a.clone()), ..Default::default() }).await;
+        assert_eq!(by_sha.iter().map(|e| e.predicate_type.as_str()).collect::<Vec<_>>(), ["validation.completed", "check.completed"], "newest first, and only this repository's rows");
+        assert!(by_sha.iter().all(|e| e.repo_id == repo.as_uuid() && e.subject_ref == sha_a));
+        assert!(by_sha.iter().any(|e| e.repository_change_id.is_none()), "a statement with no change behind it is found by its commit");
+        let by_change = list_with(EvidenceFilter { repository_change_id: Some(change), ..Default::default() }).await;
+        assert_eq!(by_change.len(), 2);
+        assert!(by_change.iter().all(|e| e.repository_change_id == Some(change)), "the change filter does not return the unlinked check");
+        assert_eq!(list_with(EvidenceFilter { predicate_type: Some("validation.completed".into()), ..Default::default() }).await.len(), 1);
+        assert_eq!(list_with(EvidenceFilter { limit: 2, ..Default::default() }).await.len(), 2, "the limit applies");
     }
 
     #[tokio::test]
