@@ -674,6 +674,10 @@ impl AgentGateway {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "request_proposal_input", path: None, resource_ref: "" }).await?;
+        // The run named in the parameters is what lets a caller into a conversation it does not own, and what a replay answers for: the grant
+        // must be bound to it before either is consulted. Only the binding is checked here -- a replay of the request of a run that has ended is
+        // still answered, so the full run check stays below, where a new request is written.
+        Self::validate_bound_run(claims.agent_scope.agent_run_id, params.agent_run_id)?;
         let session = self.visible_conversation(&claims, repo_id, params.session_id, Some(params.agent_run_id)).await?;
         if session.subject != claims.subject && !self.run_carries_proposal_request(params.agent_run_id, params.session_id).await? {
             return Err(McpError::invalid_request("conversation session belongs to another subject, and this run carries no proposal request for it", None));

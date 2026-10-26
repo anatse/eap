@@ -833,6 +833,60 @@ use super::*;
         assert_eq!(author, fixture.subject, "the merge request is the agent's, in the person's conversation");
     }
 
+    /// Ops task `aed6d958`: `request_proposal_input` takes the run it speaks for from its parameters, and that run is what lets a caller into a
+    /// conversation it does not own. A grant bound to another run is refused before anything is consulted -- also when the call replays the
+    /// client event id of the run that did ask, which used to answer with that run's event and touch its task.
+    #[tokio::test]
+    async fn a_grant_bound_to_another_run_cannot_speak_for_the_run_that_carries_the_proposal_request() {
+        let fixture = proposal_fixture(true).await;
+        let owner = "human-owner";
+        let session = fixture.state.conversations.create_session(metadata::NewConversationSession { repo_id: fixture.repo_id, subject: owner.to_string(), title: None, mode: metadata::ConversationMode::Intent, intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()) }).await.unwrap();
+        fixture.state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: owner.to_string(), payload: serde_json::json!({ "text": "Show the model" }) }).await.unwrap();
+        fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
+        let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
+        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal", operations.id, None).await.unwrap();
+        let sid = mcp_initialize(&fixture.app).await;
+        let claimed = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "claim_task", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "task_id": task.id })).await;
+        assert!(claimed["result"]["structuredContent"].is_object(), "{claimed}");
+        let created_run = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": task.id, "repository_change_id": operations.id })).await;
+        let run = created_run["result"]["structuredContent"].clone();
+        let linked_grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("the linked run must be created: {created_run}")));
+        let linked_run_id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
+        let failed = |answer: &serde_json::Value| answer["error"].is_object() || answer["result"]["isError"] == serde_json::json!(true);
+        let arguments = |client_event_id: &str| serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "session_id": session.id, "agent_run_id": linked_run_id, "client_event_id": client_event_id, "questions": ["What?"] });
+        let events = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM conversation_event WHERE session_id = $1").bind(session.id).fetch_one(&fixture.pool).await.unwrap() };
+        let ask_as_linked = |client_event_id: &str| {
+            let app = fixture.app.clone();
+            let grant = linked_grant.clone();
+            let arguments = arguments(client_event_id);
+            async move {
+                let sid = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &sid, Some(&grant), "request_proposal_input", arguments).await
+            }
+        };
+        let before = events().await;
+
+        // An unrelated run's grant naming the run that carries the request: refused, and the conversation is not changed.
+        let stranger = call_as_run(&fixture, "request_proposal_input", arguments("stranger-1")).await;
+        assert!(failed(&stranger) && stranger.to_string().contains("may only access its bound run"), "{stranger}");
+        assert_eq!(events().await, before, "nothing was written into the conversation");
+
+        // The run that carries the request asks.
+        let asked = output(&ask_as_linked("input-1").await).clone();
+        assert_eq!(asked["run_outcome"], "needs_input", "{asked}");
+        let after_asking = events().await;
+
+        // The unrelated run's grant replays that client event id: it is handed nothing of the run that asked.
+        let replay = call_as_run(&fixture, "request_proposal_input", arguments("input-1")).await;
+        assert!(failed(&replay) && replay.to_string().contains("may only access its bound run"), "{replay}");
+        assert!(!replay.to_string().contains(asked["event_id"].as_str().unwrap()), "the event of the run that asked is not handed out: {replay}");
+        assert_eq!(events().await, after_asking);
+
+        // The run that asked still gets its own answer again.
+        let again = output(&ask_as_linked("input-1").await).clone();
+        assert_eq!(again["event_id"], asked["event_id"], "{again}");
+    }
+
     /// public-dialogs 2.1 (REQ-DLG-018), the MCP side: a run (or a token) that is not the owner does not find a private conversation by id in the
     /// tools that take one, and is answered like an id that is nothing; the owner's own conversation and a public one are found.
     #[tokio::test]
