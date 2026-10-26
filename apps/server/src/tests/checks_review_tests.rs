@@ -1096,6 +1096,63 @@ use super::*;
         assert_eq!((code, limit["max_consecutive"].as_i64(), limit["is_default"].as_bool()), (StatusCode::OK, Some(3), Some(true)), "{limit}");
     }
 
+    /// Ops task `269cb889`, decided with the user (variant 1): a green result of a check context closes the rework tasks of that context
+    /// nobody has taken up, with the reason in the task and the event in its history. A task an agent works on, another context and another
+    /// repository are not touched, and the same green result again changes nothing.
+    #[tokio::test]
+    async fn a_green_check_closes_the_open_rework_tasks_of_its_context_only() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Rework Close Org", common::OrgSlug::new(format!("rwclose_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let mut repos = Vec::new();
+        for label in ["main", "other"] {
+            let repo_id = RepoId::generate();
+            state.git_backend.create_repo(repo_id).await.unwrap();
+            state.metadata.create_repository(repo_id, common::RepoPath::new(format!("rwclose-{label}-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+            repos.push(repo_id);
+        }
+        let (repo_id, other_repo) = (repos[0], repos[1]);
+        let sha = |c: char| common::Oid::new(c.to_string().repeat(40)).unwrap();
+        let record = |repo: RepoId, context: &'static str, at: common::Oid, conclusion: metadata::CheckConclusion| { let state = state.clone(); async move {
+            state.check_runs.upsert_check_run(repo, &at, context, metadata::CheckStatus::Completed, Some(conclusion), serde_json::json!({ "summary": "x" }), None, &[]).await.unwrap()
+        } };
+        let status_of = |repo: RepoId, context: &'static str| { let pool = pool.clone(); async move {
+            sqlx::query_as::<_, (Uuid, String, String)>("SELECT t.id, t.status, t.description FROM agent_rework_task r JOIN agent_task t ON t.id = r.task_id WHERE r.repo_id = $1 AND r.context = $2 ORDER BY r.created_at")
+                .bind(repo.as_uuid()).bind(context).fetch_all(&pool).await.unwrap()
+        } };
+
+        record(repo_id, "ci/test", sha('1'), metadata::CheckConclusion::Failure).await;
+        record(repo_id, "ci/test", sha('2'), metadata::CheckConclusion::Failure).await;
+        record(repo_id, "ci/lint", sha('2'), metadata::CheckConclusion::Failure).await;
+        record(other_repo, "ci/test", sha('2'), metadata::CheckConclusion::Failure).await;
+        let tests = status_of(repo_id, "ci/test").await;
+        assert_eq!(tests.iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), vec!["open", "open"]);
+        // An agent has taken up the second task of the context.
+        sqlx::query("UPDATE agent_task SET status = 'in_progress', claimed_by = 'agent', claimed_at = now() WHERE id = $1").bind(tests[1].0).execute(&pool).await.unwrap();
+
+        // Another context's green result and a green result of the same context in another repository close nothing here.
+        record(repo_id, "ci/other", sha('3'), metadata::CheckConclusion::Success).await;
+        record(other_repo, "ci/lint", sha('3'), metadata::CheckConclusion::Success).await;
+        assert_eq!(status_of(repo_id, "ci/test").await.iter().map(|t| t.1.clone()).collect::<Vec<_>>(), vec!["open", "in_progress"]);
+
+        record(repo_id, "ci/test", sha('3'), metadata::CheckConclusion::Success).await;
+        let tests = status_of(repo_id, "ci/test").await;
+        assert_eq!(tests.iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), vec!["done", "in_progress"], "the open task is closed, the one in work is left to its claimant");
+        assert!(tests[0].2.contains("superseded by green check") && tests[0].2.contains("ci/test"), "the reason is written in the task: {}", tests[0].2);
+        let completed: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task_event WHERE task_id = $1 AND kind = 'completed'").bind(tests[0].0).fetch_one(&pool).await.unwrap();
+        assert_eq!(completed, 1, "the history of the task says it was completed");
+        assert_eq!(status_of(repo_id, "ci/lint").await[0].1, "open", "another context keeps its task");
+        assert_eq!(status_of(other_repo, "ci/test").await[0].1, "open", "another repository keeps its task");
+
+        // The same green result delivered again changes nothing, and the reason is not written twice.
+        record(repo_id, "ci/test", sha('3'), metadata::CheckConclusion::Success).await;
+        let again = status_of(repo_id, "ci/test").await;
+        assert_eq!(again[0].2, tests[0].2);
+        assert_eq!(again[1].1, "in_progress");
+    }
+
     /// Opt-in, against a real Jenkins (mvp-ai-programming-path 4.3, live part). The fake Jenkins of the other tests says
     /// what the adapter expects; this asks a real one. Needs the job of `demo/jenkins/dev-deploy-live.xml`:
     /// `PLATFORM_REAL_JENKINS_URL=http://127.0.0.1:8090 PLATFORM_REAL_JENKINS_POD=<pod> cargo test -p server --bin server
