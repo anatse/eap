@@ -3577,7 +3577,7 @@ impl<'a> CodingStages<'a> {
 const RUNNABLE_STAGE_SKILLS: &[&str] = &["write_test", "plan", "edit"];
 
 /// What the `plan` stage asks of the model (REQ-ACI-010): a structured list of places, nothing else.
-const PLAN_STAGE_INSTRUCTION: &str = "Before any edit, write the plan of this task. Reply with ONLY a JSON array; each element is an object with exactly three string fields: \"file\" (a path that exists in the repository, relative to it), \"symbol\" (a function, type or constant that already exists in that file, where the change is made or next to which code is added) and \"change\" (one sentence: what to change there). Use only files from the context above or files a search found earlier in this attempt. Do not split the task, do not change its wording, do not add other fields. At most 8 places.";
+const PLAN_STAGE_INSTRUCTION: &str = "Before any edit, write the plan of this task. Reply with ONLY a JSON array; each element is an object with exactly three string fields: \"file\" (a path that exists in the repository, relative to it), \"symbol\" (a function, type or constant that already exists in that file, where the change is made or next to which code is added) and \"change\" (one sentence: what to change there). Use only files from the context above or files a search found earlier in this attempt. Do not call any tool in this reply: tools are listed only so that this request matches the earlier ones, and a call is not made. Do not split the task, do not change its wording, do not add other fields. At most 8 places.";
 
 /// What the `write_test` stage asks of the model (ACI28 path A): the task's evidence test, and its name.
 const WRITE_TEST_STAGE_INSTRUCTION: &str = "Before any change to product code, write the automated test that proves this task: it must fail on the current code and pass once the task is done. Add it with workspace__edit_file next to the code it tests, and change nothing else. When the test is written, reply with ONLY a JSON object {\"test\": {\"package\": \"<package that contains the test>\", \"name\": \"<test function name>\"}}. If what proves this task cannot be an automated test, reply with ONLY {\"test\": null, \"reason\": \"<why>\"} Not finding the code to test is not such a reason: search for it first.";
@@ -3709,16 +3709,22 @@ impl CodingStages<'_> {
         }
     }
 
-    /// REQ-ACI-008/010: ask the model for a plan without tools, let the platform check it against
-    /// the area it found, and only then let the edit stage run. An unverifiable plan ends the
-    /// attempt with the class `plan_invalid` in its error, never an edit on a guess.
+    /// REQ-ACI-008/010: ask the model for a plan, let the platform check it against the area it found,
+    /// and only then let the edit stage run. An unverifiable plan ends the attempt with the class
+    /// `plan_invalid` in its error, never an edit on a guess.
+    ///
+    /// REQ-HTE-004: the request carries the tools of the stage, as the edit requests around it do. The provider keys
+    /// its prefix cache on the tool list, and a plan request with an empty one missed the cache of the whole history
+    /// it repeats. The instruction asks for no tool call instead; a call written in the reply is not made, because
+    /// only the text of the reply is read, so a reply without a plan is `plan_invalid`.
     async fn plan_stage(&mut self) -> Result<StageFlow> {
         use agent_controller_core::plan::{check_plan, parse_plan, PlanProblem};
         let mut asked = self.messages.clone();
         asked.push(json!({ "role": "user", "content": PLAN_STAGE_INSTRUCTION }));
         self.record_stage_round();
         self.checkpoint_before_model_request("before coding plan model request").await?;
-        let turn = match self.worker.managed_model_turn("coding-plan", &asked, &[], None).await {
+        let offered_tools = self.offered_tools();
+        let turn = match self.worker.managed_model_turn("coding-plan", &asked, &offered_tools, None).await {
             Ok(turn) => turn,
             Err(error) => {
                 self.reconcile_failed_model_round(&error).await?;
@@ -4116,7 +4122,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
         }
         self.consult_for_stage(&skill).await;
         if skill != "plan" {
-            // The plan stage offers no tools; the stages that do are told how to look for code.
+            // The plan stage may not call a tool (REQ-HTE-004), so only the stages that do are told how to look for code.
             let hint = self.finding_hint();
             self.messages.push(json!({ "role": "user", "content": hint }));
         }
@@ -5728,6 +5734,58 @@ mod tests {
         assert!(handed.contains("make it return 1") && handed.contains("src/a.rs"), "the edit stage must see the verified plan: {handed}");
         let seen = events.lock().unwrap().clone();
         assert!(seen.iter().any(|e| e["event"] == "plan_accepted" && e["places"] == 1), "{seen:?}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-HTE-004 (task 4.4): the plan request carries the same `tools` and `tool_choice` as the edit request that follows it. The provider keys its
+    /// prefix cache on both, so a plan request sent with an empty tool list missed the cache of the whole history it repeats.
+    #[tokio::test]
+    async fn the_plan_request_carries_the_tools_and_tool_choice_of_the_edit_request() {
+        use agent_controller_core::stages::run_stages;
+        let workspace = unique_workspace("plan-same-tools");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/a.rs"), "fn real() {}\n").unwrap();
+        let plan = r#"{"places":[{"file":"src/a.rs","symbol":"real","change":"make it return 1"}]}"#;
+        let (url, _hits, requests) = mock_model_recording(vec![plan.to_owned(), "nothing more to do".to_owned()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.scope_paths = vec!["src/a.rs".into()];
+        let tools = vec![
+            json!({"type": "function", "function": {"name": "workspace__edit_file", "parameters": {}}}),
+            json!({"type": "function", "function": {"name": "workspace__read_file", "parameters": {}}}),
+        ];
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], tools.clone());
+
+        run_stages(&plan_and_edit(), &mut host).await.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "one request for the plan, one for the edit stage");
+        assert_eq!(requests[0]["tools"], json!(tools), "the plan request offers the tools of the run: {}", requests[0]);
+        assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+        assert_eq!(requests[0].get("tool_choice"), requests[1].get("tool_choice"));
+        let asked = requests[0]["messages"].as_array().and_then(|messages| messages.last()).map(|message| message["content"].to_string()).unwrap_or_default();
+        assert!(asked.contains("Do not call any tool"), "the plan is asked for by the message, not by an empty tool list: {asked}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-HTE-004 (task 4.4): a call the model writes in the reply to the plan request is not made, and a reply without a plan ends the attempt
+    /// with `plan_invalid`, as when the request offered no tools.
+    #[tokio::test]
+    async fn a_call_written_in_the_reply_to_the_plan_request_is_not_made() {
+        use agent_controller_core::stages::run_stages;
+        let workspace = unique_workspace("plan-call-not-made");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/a.rs"), "fn real() {}\n").unwrap();
+        let (url, hits) = mock_model(vec![read_file_call("p1", "src/a.rs"), "the edit stage must not ask for this".to_owned()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.scope_paths = vec!["src/a.rs".into()];
+        let tools = vec![json!({"type": "function", "function": {"name": "workspace__read_file", "parameters": {}}})];
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], tools);
+
+        let error = run_stages(&plan_and_edit(), &mut host).await.unwrap_err();
+
+        assert!(format!("{error:?}").contains("plan_invalid"), "{error:?}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "only the plan was asked for");
+        assert!(host.messages.iter().all(|message| message["role"] != "tool"), "the call was made: {:?}", host.messages);
         fs::remove_dir_all(workspace).unwrap();
     }
 
