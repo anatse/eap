@@ -36,6 +36,7 @@ pub mod agent_run_feedback;
 pub mod branch_protection;
 pub mod working_agreement;
 pub mod check_run;
+pub mod evidence;
 pub mod context_pack;
 pub mod checkpoint;
 pub mod commit_comment;
