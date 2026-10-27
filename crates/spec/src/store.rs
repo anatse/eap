@@ -717,6 +717,12 @@ async fn unmet_transition_requirements(
     if transition.requires.is_empty() {
         return Ok(Vec::new());
     }
+    let (commits, evidence) = change_commits_and_evidence(conn, repo_id, repository_change_id).await?;
+    Ok(crate::unmet_requirements(&transition.requires, &commits, &evidence))
+}
+
+/// The commits linked to a change through `agent_provenance` and every Evidence row about them, for the gate and for its explanation.
+async fn change_commits_and_evidence(conn: &mut sqlx::PgConnection, repo_id: Uuid, repository_change_id: Uuid) -> Result<(Vec<String>, Vec<metadata::evidence::Evidence>)> {
     let commits: Vec<String> = sqlx::query_scalar(
         "SELECT commit_sha FROM agent_provenance
           WHERE repo_id = $1 AND repository_change_id = $2 AND commit_sha IS NOT NULL
@@ -724,7 +730,39 @@ async fn unmet_transition_requirements(
     ).bind(repo_id).bind(repository_change_id).fetch_all(&mut *conn).await
         .map_err(|error| Error::Other(format!("failed to read the commits of the change for transition requirements: {error}")))?;
     let evidence = metadata::evidence::list_for_commits(&mut *conn, RepoId::new(repo_id), &commits).await?;
-    Ok(crate::unmet_requirements(&transition.requires, &commits, &evidence))
+    Ok((commits, evidence))
+}
+
+/// One requirement of a transition in the answer to "why is the transition allowed or not" (REQ-EGT-003).
+#[derive(Debug, Clone, Serialize)]
+pub struct RequirementExplanation {
+    pub requirement: crate::ProductProcessRequirement,
+    pub closed: bool,
+    /// The Evidence rows that close it, one per commit. Empty while it is open.
+    pub closed_by: Vec<EvidenceRowRef>,
+    /// Why it is open: one gap per commit where it is not closed. Empty while it is closed.
+    pub gaps: Vec<crate::RequirementGap>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EvidenceRowRef {
+    pub evidence_id: Uuid,
+    pub commit: String,
+    pub predicate_type: String,
+    pub produced_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransitionExplanation {
+    pub execution_id: Uuid,
+    pub transition_id: String,
+    pub from: String,
+    pub to: String,
+    pub enforcement: crate::TransitionEnforcement,
+    /// Every requirement is closed. For an observed stage this does not mean the platform will advance it.
+    pub requirements_met: bool,
+    pub commits: Vec<String>,
+    pub requirements: Vec<RequirementExplanation>,
 }
 
 /// The refusal of a transition whose `requires` are not closed: it names the transition and every unmet requirement with its gaps.
@@ -1201,6 +1239,42 @@ impl SpecStore {
     }
 
     /// Lists launches for exactly one repository change.
+    /// `evidence-gated-transitions` 2.2 (REQ-EGT-003): which `requires` of one transition of an execution the Evidence of its change
+    /// closes (with the row that closes each) and which it does not (with the gap), and whether the platform applies them as a
+    /// condition of advancing. Reads only; it decides nothing.
+    pub async fn explain_product_process_transition(&self, repo_id: RepoId, repository_change_id: Uuid, execution_id: Uuid, transition_id: &str) -> Result<TransitionExplanation> {
+        let execution = self.list_product_process_executions(repo_id, repository_change_id).await?
+            .into_iter().find(|execution| execution.id == execution_id)
+            .ok_or_else(|| Error::NotFound(format!("product-process execution {execution_id} not found")))?;
+        let process: ProductProcessDefinition = serde_json::from_value(execution.definition.clone())
+            .map_err(|error| Error::Other(format!("pinned product-process definition is invalid: {error}")))?;
+        let transition = process.transitions.iter().find(|transition| transition.id == transition_id)
+            .ok_or_else(|| Error::NotFound(format!("transition {transition_id} is not in the pinned definition of the execution")))?;
+        let mut conn = self.db_pool.acquire().await.map_err(|error| Error::Other(format!("failed to acquire a connection: {error}")))?;
+        let (commits, evidence) = change_commits_and_evidence(&mut conn, repo_id.as_uuid(), execution.repository_change_id).await?;
+        let requirements: Vec<RequirementExplanation> = crate::evaluate_requirements(&transition.requires, &commits, &evidence).into_iter().map(|status| match status.state {
+            crate::RequirementState::Met { evidence_ids } => RequirementExplanation {
+                requirement: status.requirement,
+                closed: true,
+                closed_by: evidence_ids.iter().filter_map(|id| evidence.iter().find(|row| row.id == *id)).map(|row| EvidenceRowRef {
+                    evidence_id: row.id, commit: row.subject_ref.clone(), predicate_type: row.predicate_type.clone(), produced_at: row.produced_at,
+                }).collect(),
+                gaps: Vec::new(),
+            },
+            crate::RequirementState::Unmet { gaps } => RequirementExplanation { requirement: status.requirement, closed: false, closed_by: Vec::new(), gaps },
+        }).collect();
+        Ok(TransitionExplanation {
+            execution_id,
+            transition_id: transition.id.clone(),
+            from: transition.from.clone(),
+            to: transition.to.clone(),
+            enforcement: crate::transition_enforcement(&process, transition),
+            requirements_met: requirements.iter().all(|requirement| requirement.closed),
+            commits,
+            requirements,
+        })
+    }
+
     pub async fn list_product_process_executions(&self, repo_id: RepoId, repository_change_id: Uuid) -> Result<Vec<StoredProductProcessExecution>> {
         let rows = sqlx::query_as::<_, ProductProcessExecutionRow>(
             "SELECT id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, status, revision, started_by, created_at, conversation_session_id, source_conversation_session_id, git_source_sha, git_change_slug, explore_task_id, resolved_profile_id, resolved_profile_version, resolved_skillsets

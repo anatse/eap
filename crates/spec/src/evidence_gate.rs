@@ -14,7 +14,7 @@ use metadata::evidence::{satisfies, Evidence, Satisfied, SubjectKind};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::ProductProcessRequirement;
+use crate::{ProductProcessAdapter, ProductProcessCondition, ProductProcessDefinition, ProductProcessRequirement, ProductProcessTrack, ProductProcessTransition, ProductProcessTransitionKind};
 
 /// One requirement of a transition and what the Evidence says about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -117,6 +117,35 @@ fn closes(requirement: &ProductProcessRequirement, row: &Evidence) -> bool {
         (ProductProcessRequirement::ValidationPassed {}, Satisfied::ValidationPassed { implementation_sha }) => *implementation_sha == row.subject_ref,
         _ => false,
     })
+}
+
+/// Whether the platform applies the `requires` of a transition as a condition of advancing (REQ-EGT-003).
+///
+/// `requires` is checked where code moves the stage forward itself: the Discovery stage of a Git launch and the human review. Every
+/// other stage, `checks` above all, is derived from observed state (EGT-D5 = A); for it `requires` only describes what the Evidence
+/// says now and decides nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum TransitionEnforcement {
+    Enforced,
+    Observed { note: String },
+}
+
+pub fn transition_enforcement(process: &ProductProcessDefinition, transition: &ProductProcessTransition) -> TransitionEnforcement {
+    let advanced_by_code = process.stages.iter().find(|stage| stage.id == transition.from).is_some_and(|stage| {
+        transition.kind == ProductProcessTransitionKind::Forward
+            && ((stage.track == ProductProcessTrack::Discovery && stage.adapter == ProductProcessAdapter::DiscussionIntent && transition.condition == ProductProcessCondition::Always)
+                || (stage.adapter == ProductProcessAdapter::Review && stage.id == "review" && transition.condition == ProductProcessCondition::ReviewResolved))
+    });
+    if advanced_by_code {
+        return TransitionEnforcement::Enforced;
+    }
+    TransitionEnforcement::Observed {
+        note: format!(
+            "stage {} is observed, not advanced by the platform: the requirements are not applied as a condition of advancing, and the answer only shows what the Evidence says now",
+            transition.from
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -273,5 +302,21 @@ mod tests {
         let green = check(A, "ci/unit", "success", 1);
         let status = evaluate_requirements(&needs_check("ci/unit"), &commits(&[A, A]), std::slice::from_ref(&green));
         assert_eq!(status[0].state, RequirementState::Met { evidence_ids: vec![green.id] });
+    }
+
+    fn checked_in() -> ProductProcessDefinition {
+        crate::parse_product_process("ai-product-lifecycle", include_str!("../../../openspec/processes/ai-product-lifecycle.yaml")).unwrap().definition
+    }
+
+    #[test]
+    fn only_the_stages_code_advances_are_enforced_and_checks_is_named_observed() {
+        let process = checked_in();
+        let by_id = |id: &str| process.transitions.iter().find(|transition| transition.id == id).unwrap_or_else(|| panic!("transition {id}"));
+        assert_eq!(transition_enforcement(&process, by_id("problem_to_hypothesis")), TransitionEnforcement::Enforced);
+        assert_eq!(transition_enforcement(&process, by_id("review_to_acceptance")), TransitionEnforcement::Enforced);
+        match transition_enforcement(&process, by_id("checks_to_dev_verification")) {
+            TransitionEnforcement::Observed { note } => assert!(note.contains("stage checks is observed"), "{note}"),
+            other => panic!("checks is observed, got {other:?}"),
+        }
     }
 }

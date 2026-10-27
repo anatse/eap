@@ -69,7 +69,7 @@ pub use parser::{
     check_unique_ids, parse, scenario_requires_verification, scenario_verifications, Capability, DuplicateId, Finding, FindingKind, ParseError, Requirement, RequirementId, Scenario,
     ScenarioVerification, MAX_FILE_BYTES, MAX_REQUIREMENTS, MAX_SCENARIOS_PER_REQUIREMENT,
 };
-pub use evidence_gate::{evaluate_requirements, unmet_requirements, RequirementGap, RequirementState, RequirementStatus};
+pub use evidence_gate::{evaluate_requirements, transition_enforcement, unmet_requirements, RequirementGap, RequirementState, RequirementStatus, TransitionEnforcement};
 pub use product_process::{parse_product_process, validate_product_process, ParsedProductProcess, ProductProcessAdapter, ProductProcessAgentBinding, ProductProcessCondition, ProductProcessDefinition, ProductProcessDiscoveryOutcome, ProductProcessDiscoveryResult, ProductProcessDiscoverySource, ProductProcessError, ProductProcessExecutionBackend, ProductProcessExecutionMode, ProductProcessGate, ProductProcessHumanDecision, ProductProcessJoin, ProductProcessRequirement, ProductProcessSkillsetBinding, ProductProcessStage, ProductProcessTrack, ProductProcessTransition, ProductProcessTransitionKind, MAX_PRODUCT_PROCESS_BYTES};
 pub use task_graph::{
     bind_scenario_tasks, declared_task_checks, parse_repository_task_graph, DeclaredCheckError, scenario_key, select_scenario_tasks, RepositoryTask,
@@ -82,6 +82,6 @@ pub use render::render;
 pub use store::{
     validate_allocation_count, validate_allocation_prefix, ChangeSnapshotInput, OperationsChange, ParsedChangeInput, RepositoryChangeProgress, RepositoryChangeStatus, SpecScope, SpecStore,
     ProductProcessArtifactEvidence, ProductProcessAttemptEvidence, ProductProcessCheckEvidence, ProductProcessCheckpointEvidence, ProductProcessDevEvidence, ProductProcessTaskEvidence,
-    StoredChange, StoredChangeSnapshot, StoredChangeSummary, StoredExecutionPlan, StoredProcessDefinition, StoredProductProcessDeliveryStage, StoredProductProcessExecution,
+    EvidenceRowRef, RequirementExplanation, TransitionExplanation, StoredChange, StoredChangeSnapshot, StoredChangeSummary, StoredExecutionPlan, StoredProcessDefinition, StoredProductProcessDeliveryStage, StoredProductProcessExecution,
     StoredProductProcessStageVisit, StoredRepositoryChange, StoredSpecs, DEFAULT_ALLOCATION_COUNT, MAX_ALLOCATION_COUNT, MAX_ALLOCATION_PREFIX_LEN,
 };
