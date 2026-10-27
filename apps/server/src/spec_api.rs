@@ -834,6 +834,24 @@ pub async fn list_product_process_executions(State(state): State<AppState>, head
     }
 }
 
+/// `evidence-gated-transitions` 2.2 (REQ-EGT-003): why a transition of an execution is allowed or not, per requirement.
+pub async fn explain_product_process_transition(
+    State(state): State<AppState>, headers: HeaderMap, Path((repo_uuid, change_id, execution_id, transition_id)): Path<(Uuid, Uuid, Uuid, String)>,
+) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
+        return authn::forbidden(error);
+    }
+    match state.spec.explain_product_process_transition(repo_id, change_id, execution_id, &transition_id).await {
+        Ok(explanation) => Json(explanation).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProductProcessExecutionCommandRequest {

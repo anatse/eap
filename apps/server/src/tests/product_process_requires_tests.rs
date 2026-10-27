@@ -30,6 +30,28 @@ use super::*;
         edited
     }
 
+    /// The transition out of the first stage requires passed `ci/unit` and `ci/lint`.
+    fn with_two_requires(process: &str) -> String {
+        let edited = process.replacen(
+            "  - id: problem_to_hypothesis\n    from: problem\n    to: hypothesis\n    kind: forward\n    condition: always\n",
+            "  - id: problem_to_hypothesis\n    from: problem\n    to: hypothesis\n    kind: forward\n    condition: always\n    requires:\n      - kind: check_passed\n        context: ci/unit\n      - kind: check_passed\n        context: ci/lint\n",
+            1,
+        );
+        assert_ne!(edited, process, "the requirements must apply to the real document");
+        edited
+    }
+
+    /// The `checks` stage is derived from observed state; its transition gets a requirement the platform cannot apply.
+    fn with_checks_requires(process: &str) -> String {
+        let edited = process.replacen(
+            "  - id: checks_to_dev_verification\n    from: checks\n    to: dev_verification\n    kind: forward\n    condition: checks_passed\n",
+            "  - id: checks_to_dev_verification\n    from: checks\n    to: dev_verification\n    kind: forward\n    condition: checks_passed\n    requires:\n      - kind: check_passed\n        context: ci/unit\n",
+            1,
+        );
+        assert_ne!(edited, process, "the requirement must apply to the real document");
+        edited
+    }
+
     struct Gate {
         _repo_root: tempfile::TempDir,
         state: AppState,
@@ -234,9 +256,19 @@ use super::*;
 
         /// Reports a completed check through the REST route a CI system uses.
         async fn post_check(&self, sha: &str, conclusion: &str) {
+            self.post_check_in("ci/unit", sha, conclusion).await;
+        }
+
+        async fn post_check_in(&self, context: &str, sha: &str, conclusion: &str) {
             let (status, body) = post_json_as(&self.app, Some(&self.auth), &format!("/repos/{}/commits/{sha}/check-runs", self.repo_id.as_uuid()),
-                serde_json::json!({ "context": "ci/unit", "status": "completed", "conclusion": conclusion, "details_json": {} })).await;
+                serde_json::json!({ "context": context, "status": "completed", "conclusion": conclusion, "details_json": {} })).await;
             assert!(status.is_success(), "{status} {body}");
+        }
+
+        /// The answer to "why is this transition allowed or not", as the caller `auth` gets it.
+        async fn explain_as(&self, auth: Option<&str>, transition: &str) -> (StatusCode, serde_json::Value) {
+            get_json_as(&self.app, auth, &format!("/repos/{}/changes/{}/product-process-executions/{}/transitions/{transition}/explanation",
+                self.repo_id.as_uuid(), self.change_id, self.execution_id)).await
         }
     }
 
@@ -411,4 +443,64 @@ use super::*;
         gate.post_check(&sha, "success").await;
         gate.complete(hook_task).await;
         assert_eq!(gate.stage().await, "acceptance", "the passed check opens the review transition on the next completion");
+    }
+
+    #[tokio::test]
+    async fn the_explanation_names_the_row_that_closes_a_requirement_and_the_gap_of_the_open_one() {
+        let gate = Gate::start(with_two_requires(&with_problem_after_phase(CHECKED_IN))).await;
+        let sha = gate.link_commit("agent/requires-gate/explain").await;
+        gate.post_check_in("ci/unit", &sha, "success").await;
+
+        let (status, answer) = gate.explain_as(Some(&gate.auth), "problem_to_hypothesis").await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!((answer["from"].as_str(), answer["to"].as_str(), answer["requirements_met"].as_bool()), (Some("problem"), Some("hypothesis"), Some(false)), "{answer}");
+        assert_eq!(answer["enforcement"]["mode"], "enforced", "Discovery is advanced by code, so the requirements apply: {answer}");
+        assert_eq!(answer["commits"], serde_json::json!([sha]));
+        let [unit, lint] = &answer["requirements"].as_array().unwrap()[..] else { panic!("two requirements in the order of the definition: {answer}") };
+        assert_eq!((unit["requirement"]["context"].as_str(), unit["closed"].as_bool()), (Some("ci/unit"), Some(true)), "{unit}");
+        let row: (Uuid, String) = sqlx::query_as("SELECT id, predicate_type FROM evidence WHERE repo_id = $1 AND subject_ref = $2 AND predicate->>'context' = 'ci/unit'")
+            .bind(gate.repo_id.as_uuid()).bind(&sha).fetch_one(&gate.state.db_pool).await.unwrap();
+        assert_eq!(unit["closed_by"][0]["evidence_id"], row.0.to_string(), "the closed requirement points at the row that closed it: {unit}");
+        assert_eq!((unit["closed_by"][0]["commit"].as_str(), unit["closed_by"][0]["predicate_type"].as_str()), (Some(sha.as_str()), Some(row.1.as_str())));
+        assert_eq!((lint["requirement"]["context"].as_str(), lint["closed"].as_bool()), (Some("ci/lint"), Some(false)), "{lint}");
+        assert_eq!(lint["gaps"][0]["gap"], "no_statement", "the open requirement says what is missing: {lint}");
+        assert_eq!(lint["gaps"][0]["commit"], sha.as_str());
+        assert!(lint["closed_by"].as_array().unwrap().is_empty());
+
+        // A red run of the open question is a different reason, and a later green one closes it.
+        gate.post_check_in("ci/lint", &sha, "failure").await;
+        let (_, red) = gate.explain_as(Some(&gate.auth), "problem_to_hypothesis").await;
+        assert_eq!(red["requirements"][1]["gaps"][0]["gap"], "not_passed", "{red}");
+        gate.post_check_in("ci/lint", &sha, "success").await;
+        let (_, green) = gate.explain_as(Some(&gate.auth), "problem_to_hypothesis").await;
+        assert_eq!(green["requirements_met"], true, "{green}");
+        assert!(green["requirements"].as_array().unwrap().iter().all(|requirement| requirement["closed"] == true && requirement["gaps"].as_array().unwrap().is_empty()), "{green}");
+        assert_eq!(gate.stage().await, "problem", "the explanation decides nothing: it only reads");
+    }
+
+    #[tokio::test]
+    async fn the_explanation_of_an_observed_stage_says_its_requirements_are_not_applied() {
+        let gate = Gate::start(with_checks_requires(CHECKED_IN)).await;
+        let sha = gate.link_commit("agent/requires-gate/observed").await;
+        gate.post_check_in("ci/unit", &sha, "success").await;
+
+        let (status, answer) = gate.explain_as(Some(&gate.auth), "checks_to_dev_verification").await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["requirements"][0]["closed"], true, "the Evidence is still read and reported: {answer}");
+        assert_eq!(answer["enforcement"]["mode"], "observed", "the stage is derived from observed state: {answer}");
+        let note = answer["enforcement"]["note"].as_str().unwrap();
+        assert!(note.contains("stage checks is observed") && note.contains("not applied as a condition of advancing"), "the answer says the requirement does not gate the stage: {note}");
+    }
+
+    #[tokio::test]
+    async fn the_explanation_needs_read_access_and_a_transition_of_the_pinned_definition() {
+        let gate = Gate::start(with_problem_requires(CHECKED_IN)).await;
+        let stranger = authenticated_as(&gate.state.db_pool, "no-acl-stranger").await;
+
+        let (anonymous, _) = gate.explain_as(None, "problem_to_hypothesis").await;
+        assert_eq!(anonymous, StatusCode::UNAUTHORIZED);
+        let (denied, body) = gate.explain_as(Some(&stranger), "problem_to_hypothesis").await;
+        assert_eq!(denied, StatusCode::FORBIDDEN, "a valid PAT without repository ACL must not read the explanation: {body}");
+        let (missing, body) = gate.explain_as(Some(&gate.auth), "no_such_transition").await;
+        assert_eq!(missing, StatusCode::NOT_FOUND, "{body}");
     }
