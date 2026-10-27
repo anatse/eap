@@ -1,0 +1,203 @@
+//! model-catalog-selfservice (REQ-MCS-002): exercise the agent boundary through
+//! the actual router and real PAT verification, not a second policy implementation.
+
+use super::*;
+
+fn catalog_provider(url: &str) -> serde_json::Value {
+    serde_json::json!({
+        "display_name": "Boundary provider",
+        "kind": "openai-compatible",
+        "base_url": url,
+        "secret_ref": {"store": "kubernetes", "name": "boundary-key", "version": 1},
+        "external": false,
+        "enabled": true
+    })
+}
+
+async fn boundary_fixture() -> (AppState, Router, common::OrgId, String, String, tempfile::TempDir) {
+    let repo_root = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+    let org_id = common::OrgId::generate();
+    state.organizations.create_organization(
+        org_id,
+        None,
+        "Catalog boundary",
+        common::OrgSlug::new(format!("catalog_boundary_{}", Uuid::new_v4().simple())).unwrap(),
+    ).await.unwrap();
+
+    let agent_subject = format!("catalog-agent-{}", Uuid::new_v4().simple());
+    let human_subject = format!("catalog-human-{}", Uuid::new_v4().simple());
+    bind_and_invalidate(&state, org_id, &agent_subject, metadata::Role::Owner, metadata::Effect::Allow).await;
+    bind_and_invalidate(&state, org_id, &human_subject, metadata::Role::Owner, metadata::Effect::Allow).await;
+    let pool = state.db_pool.clone();
+    let agent = auth::pat::create_agent(&pool, &agent_subject, "catalog boundary agent", None).await.unwrap();
+    let human = auth::pat::create(&pool, &human_subject, "catalog boundary human", None).await.unwrap();
+    let basic = |token: String| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+    let app = build_app(state.clone());
+    (state, app, org_id, basic(agent.token), basic(human.token), repo_root)
+}
+
+#[tokio::test]
+async fn agent_cannot_create_provider_and_human_can() {
+    let (_state, app, org_id, agent, human, _guard) = boundary_fixture().await;
+    let uri = format!("/orgs/{}/model-catalog", org_id.as_uuid());
+    let request = serde_json::json!({"kind":"provider","slug":"boundary-provider","body":catalog_provider("http://provider.test/v1")});
+
+    let (status, refusal) = post_json_as(&app, Some(&agent), &uri, request.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "agent refusal: {refusal}");
+    assert!(refusal.as_str().unwrap_or_default().contains("agent"), "refusal must name the boundary: {refusal}");
+
+    let (status, created) = post_json_as(&app, Some(&human), &uri, request).await;
+    assert_eq!(status, StatusCode::CREATED, "human remains able to create providers: {created}");
+}
+
+#[tokio::test]
+async fn agent_catalog_reads_hide_secret_references() {
+    let (state, app, org_id, agent, human, _guard) = boundary_fixture().await;
+    let provider = state.model_catalog.create(
+        org_id.as_uuid(),
+        metadata::CatalogKind::Provider,
+        "boundary-read-provider",
+        &catalog_provider("http://provider.test/v1"),
+        "catalog-human",
+    ).await.unwrap();
+    let deployment = state.model_catalog.create(
+        org_id.as_uuid(),
+        metadata::CatalogKind::Deployment,
+        "boundary-read-deployment",
+        &serde_json::json!({"provider":"boundary-read-provider","model_id":"test-model","compatibility_profile":"openai-chat-completions-v1","capabilities":[],"max_concurrency":1,"enabled":false}),
+        "catalog-human",
+    ).await.unwrap();
+    let connection = state.model_catalog.create(
+        org_id.as_uuid(),
+        metadata::CatalogKind::McpConnection,
+        "boundary-read-mcp",
+        &serde_json::json!({"display_name":"Boundary MCP","endpoint":"https://mcp.test","secret_ref":{"store":"platform","name":"boundary-key","version":1},"allowed_tools":[{"name":"read_note","effect":"read"}],"discovered_tools":[],"health":null}),
+        "catalog-human",
+    ).await.unwrap();
+    let uri = format!("/orgs/{}/model-catalog", org_id.as_uuid());
+
+    let (status, agent_rows) = get_json_as(&app, Some(&agent), &uri).await;
+    assert_eq!(status, StatusCode::OK, "agent can continue reading the catalog: {agent_rows}");
+    assert!(agent_rows.to_string().contains("Boundary provider"), "agent rows: {agent_rows}");
+    assert!(!agent_rows.to_string().contains("secret_ref"), "agent response must omit the secret source: {agent_rows}");
+    assert!(!agent_rows.to_string().contains("boundary-key"), "agent response must omit the secret name: {agent_rows}");
+
+    let human_uri = format!("/model-catalog/{}", provider.id);
+    let (status, human_entity) = get_json_as(&app, Some(&human), &human_uri).await;
+    assert_eq!(status, StatusCode::OK, "human read behavior is preserved: {human_entity}");
+    assert_eq!(human_entity["body"]["secret_ref"]["name"], "boundary-key");
+
+    let mcp_uri = format!("/mcp-connections/{}", connection.id);
+    let (status, agent_connection) = get_json_as(&app, Some(&agent), &mcp_uri).await;
+    assert_eq!(status, StatusCode::OK, "agent can read the non-secret MCP metadata: {agent_connection}");
+    assert!(!agent_connection.to_string().contains("secret_ref"), "MCP read must omit the secret source: {agent_connection}");
+
+    let gateway_uri = format!("/model-catalog/{}/gateway-key", deployment.id);
+    let (status, gateway_key) = get_json_as(&app, Some(&agent), &gateway_uri).await;
+    assert_eq!(status, StatusCode::OK, "the projection endpoint must be exercised: {gateway_key}");
+    assert_eq!(gateway_key["key"], "configured");
+    assert!(!gateway_key.to_string().contains("boundary-key"), "gateway status must not disclose secret source: {gateway_key}");
+}
+
+#[tokio::test]
+async fn agent_cannot_create_image_registry_or_mcp_connection() {
+    let (_state, app, org_id, agent, human, _guard) = boundary_fixture().await;
+    let uri = format!("/orgs/{}/model-catalog", org_id.as_uuid());
+    for kind in ["image", "registry", "mcp_connection"] {
+        let (status, refusal) = post_json_as(&app, Some(&agent), &uri, serde_json::json!({"kind":kind,"slug":format!("boundary-{kind}"),"body":{}})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "agent cannot create {kind}: {refusal}");
+        assert!(refusal.as_str().unwrap_or_default().contains("agents"), "named {kind} refusal: {refusal}");
+    }
+    let mcp_uri = format!("/orgs/{}/mcp-connections", org_id.as_uuid());
+    let mcp_body = serde_json::json!({"slug":"boundary-mcp","endpoint":"http://mcp.test","secret_ref":{"store":"platform","name":"mcp-key","version":1},"allowed_tools":[{"name":"read_note","effect":"read"}]});
+    let (status, refusal) = post_json_as(&app, Some(&agent), &mcp_uri, mcp_body.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the dedicated MCP connection route is human-only: {refusal}");
+    let (status, created) = post_json_as(&app, Some(&human), &mcp_uri, serde_json::json!({"slug":"boundary-mcp-human","endpoint":"http://mcp.test","allowed_tools":[{"name":"read_note","effect":"read"}]})).await;
+    assert_eq!(status, StatusCode::CREATED, "human connection creation is preserved: {created}");
+}
+
+#[tokio::test]
+async fn agent_cannot_edit_provider_registry_or_image() {
+    let (state, app, org_id, agent, _human, _guard) = boundary_fixture().await;
+    let provider = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Provider, "boundary-edit-provider", &catalog_provider("http://provider.test/v1"), "catalog-human").await.unwrap();
+    let registry = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Registry, "boundary-edit-registry", &serde_json::json!({"display_name":"Registry","url":"https://registry.test","discovery":{},"enabled":true}), "catalog-human").await.unwrap();
+    let image = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Image, "boundary-edit-image", &serde_json::json!({"display_name":"Image","registry":"boundary-edit-registry","reference":"registry.test/team/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","roles":["coding"]}), "catalog-human").await.unwrap();
+    for entity in [provider, registry, image] {
+        let uri = format!("/model-catalog/{}", entity.id);
+        let (status, refusal) = put_json_as(&app, Some(&agent), &uri, serde_json::json!({"expected_version":1,"body":entity.body})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "agent cannot edit {}: {refusal}", entity.kind.as_str());
+    }
+}
+
+#[tokio::test]
+async fn agent_cannot_list_or_change_platform_secrets() {
+    let (_state, app, org_id, agent, _human, _guard) = boundary_fixture().await;
+    let list_uri = format!("/orgs/{}/model-catalog-secrets", org_id.as_uuid());
+    let (status, response) = get_json_as(&app, Some(&agent), &list_uri).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "secret names are not agent-readable: {response}");
+    let put_uri = format!("/orgs/{}/model-catalog-secrets/agent-secret", org_id.as_uuid());
+    let (status, response) = put_json_as(&app, Some(&agent), &put_uri, serde_json::json!({"value":"a secret the agent must not write"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "agent secret writes are refused: {response}");
+    assert!(!response.to_string().contains("a secret the agent must not write"), "the request body must not echo in an error");
+}
+
+#[tokio::test]
+async fn agent_cannot_accept_unverified_risk() {
+    let (state, app, org_id, agent, human, _guard) = boundary_fixture().await;
+    state.model_catalog.create(
+        org_id.as_uuid(),
+        metadata::CatalogKind::Provider,
+        "boundary-risk-provider",
+        &catalog_provider("http://provider.test/v1"),
+        "catalog-human",
+    ).await.unwrap();
+    let deployment = serde_json::json!({
+        "provider":"boundary-risk-provider",
+        "model_id":"test-model",
+        "compatibility_profile":"openai-chat-completions-v1",
+        "capabilities":[],
+        "max_concurrency":1,
+        "enabled":true
+    });
+    let uri = format!("/orgs/{}/model-catalog", org_id.as_uuid());
+    let (status, refusal) = post_json_as(
+        &app,
+        Some(&agent),
+        &uri,
+        serde_json::json!({"kind":"deployment","slug":"boundary-risk-deployment","body":deployment,"accept_unverified":true,"reason":"agent attempt"}),
+    ).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "agent risk acceptance must be refused: {refusal}");
+    assert!(refusal.as_str().unwrap_or_default().contains("risk"), "refusal must name the restriction: {refusal}");
+
+    let (status, created) = post_json_as(
+        &app,
+        Some(&human),
+        &uri,
+        serde_json::json!({"kind":"deployment","slug":"boundary-risk-human","body":deployment,"accept_unverified":true,"reason":"human decision"}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "human risk acceptance behavior is preserved: {created}");
+}
+
+#[tokio::test]
+async fn agent_cannot_delete_any_catalog_entity() {
+    let (state, app, org_id, agent, human, _guard) = boundary_fixture().await;
+    state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Registry, "boundary-delete-registry", &serde_json::json!({"display_name":"Registry","url":"https://registry.test","discovery":{},"enabled":true}), "catalog-human").await.unwrap();
+    state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Image, "boundary-delete-image", &serde_json::json!({"display_name":"Image","registry":"boundary-delete-registry","reference":format!("registry.test/team/image@sha256:{}", "0".repeat(64)),"roles":["coding"],"stack_tags":[],"tags":[]}), "catalog-human").await.unwrap();
+    let entity = state.model_catalog.create(
+        org_id.as_uuid(),
+        metadata::CatalogKind::Profile,
+        "boundary-delete-profile",
+        &serde_json::json!({"display_name":"Boundary profile","purpose":"test","ready":true,"capabilities":[],"isolation":"standard","image":"boundary-delete-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60}),
+        "catalog-human",
+    ).await.unwrap();
+    let uri = format!("/model-catalog/{}", entity.id);
+
+    let (status, refusal) = delete_as(&app, Some(&agent), &uri).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "agent deletion refusal: {refusal}");
+    assert!(refusal.as_str().unwrap_or_default().contains("person"), "refusal must name the restriction: {refusal}");
+    let (status, deleted) = delete_as(&app, Some(&human), &uri).await;
+    assert_eq!(status, StatusCode::OK, "human can still delete: {deleted}");
+}

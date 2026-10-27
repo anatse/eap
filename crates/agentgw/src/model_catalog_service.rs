@@ -12,6 +12,37 @@ use common::Error;
 use metadata::{CatalogEntity, CatalogKind};
 use serde_json::Value;
 
+/// The verified credential kind at the presentation boundary. The write
+/// service receives it so a future MCP caller cannot silently skip MCS-002.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogActorKind {
+    Human,
+    Agent,
+}
+
+/// Named refusals shared by REST and future MCP write tools.
+pub fn agent_catalog_write_refusal(kind: CatalogKind, accept_unverified: bool) -> Option<&'static str> {
+    if accept_unverified {
+        return Some("agents cannot accept unverified model risk; verify the deployment or ask a person to accept the risk");
+    }
+    match kind {
+        CatalogKind::Provider => Some("agents cannot create or edit model providers; a person must manage provider credentials"),
+        CatalogKind::Image => Some("agents cannot create or edit model images; a person must manage image discovery and verification"),
+        CatalogKind::Registry => Some("agents cannot create or edit model registries; a person must manage registry access"),
+        CatalogKind::McpConnection => Some("agents cannot create or edit MCP connections; a person must manage external connections"),
+        _ => None,
+    }
+}
+
+/// Removes credential material and its opaque source before an entity is
+/// returned to an agent. Human REST projections keep their existing shape.
+pub fn project_catalog_entity_for_agent(entity: &mut CatalogEntity) {
+    let Some(body) = entity.body.as_object_mut() else { return };
+    for field in ["credential_ref", "secret_ref", "api_key", "apiKey", "password", "secret", "secret_value", "token"] {
+        body.remove(field);
+    }
+}
+
 /// Everything one creation of a catalog entity needs. `kind`, `slug` and
 /// `body` are the caller's words; making them stick (checks, the enable
 /// gate, the audit event) is the service's work.
@@ -25,6 +56,7 @@ pub struct CatalogCreateSpec {
     /// administrator's own responsibility. Recorded, with the reason.
     pub accept_unverified: bool,
     pub reason: Option<String>,
+    pub actor_kind: CatalogActorKind,
 }
 
 /// Everything appending one version needs. `expected_version` is the CAS
@@ -35,6 +67,7 @@ pub struct CatalogVersionSpec {
     pub body: Value,
     pub accept_unverified: bool,
     pub reason: Option<String>,
+    pub actor_kind: CatalogActorKind,
 }
 
 /// The server's one write path, presented to the catalog tools.

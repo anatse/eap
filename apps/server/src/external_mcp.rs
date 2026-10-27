@@ -139,12 +139,18 @@ pub async fn list(
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<Vec<Value>>, Response> {
     admin(&state, &headers, org_id, None).await?;
+    let agent = crate::agent_runs::token_kind(&state, &headers).await == "agent";
     let entities = state
         .model_catalog
         .list(Some(org_id), Some(CatalogKind::McpConnection))
         .await
         .map_err(error)?;
-    Ok(Json(entities.iter().map(body).collect()))
+    Ok(Json(entities.into_iter().map(|mut entity| {
+        if agent {
+            agentgw::model_catalog_service::project_catalog_entity_for_agent(&mut entity);
+        }
+        body(&entity)
+    }).collect()))
 }
 
 pub async fn create(
@@ -154,6 +160,7 @@ pub async fn create(
     Json(request): Json<CreateConnection>,
 ) -> Result<(StatusCode, Json<Value>), Response> {
     let claims = admin(&state, &headers, org_id, None).await?;
+    model_catalog::require_human_catalog_action(&state, &headers, org_id, &claims.subject, "only a person may create an MCP connection").await?;
     let endpoint = reqwest::Url::parse(&request.endpoint).map_err(|_| {
         error(Error::InvalidInput(
             "endpoint must be an absolute http(s) URL".into(),
@@ -201,11 +208,14 @@ pub async fn get(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, Response> {
-    let entity = state.model_catalog.get(id).await.map_err(error)?;
+    let mut entity = state.model_catalog.get(id).await.map_err(error)?;
     if entity.kind != CatalogKind::McpConnection {
         return Err(error(Error::NotFound(format!("MCP connection {id}"))));
     }
     admin(&state, &headers, entity.org_id, Some(&entity)).await?;
+    if crate::agent_runs::token_kind(&state, &headers).await == "agent" {
+        agentgw::model_catalog_service::project_catalog_entity_for_agent(&mut entity);
+    }
     Ok(Json(body(&entity)))
 }
 

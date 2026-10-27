@@ -261,10 +261,58 @@ pub(crate) async fn require_admin(state: &AppState, claims: auth::Claims, org_id
     Ok(claims)
 }
 
+// These helpers return ready HTTP responses to callers, like the shared auth boundary.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn require_human_catalog_action(
+    state: &AppState,
+    headers: &HeaderMap,
+    org_id: Uuid,
+    subject: &str,
+    reason: &'static str,
+) -> Result<(), Response> {
+    if crate::agent_runs::token_kind(state, headers).await == "agent" {
+        record(state, org_id, None, "denied", subject).await;
+        return Err((StatusCode::FORBIDDEN, reason).into_response());
+    }
+    Ok(())
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) async fn catalog_write_actor_kind(
+    state: &AppState,
+    headers: &HeaderMap,
+    org_id: Uuid,
+    subject: &str,
+    kind: CatalogKind,
+    accept_unverified: bool,
+) -> Result<crate::model_catalog_write::CatalogActorKind, Response> {
+    let actor_kind = if crate::agent_runs::token_kind(state, headers).await == "agent" {
+        crate::model_catalog_write::CatalogActorKind::Agent
+    } else {
+        crate::model_catalog_write::CatalogActorKind::Human
+    };
+    if actor_kind == crate::model_catalog_write::CatalogActorKind::Agent
+        && let Some(reason) = crate::model_catalog_write::agent_catalog_write_refusal(kind, accept_unverified)
+    {
+        record(state, org_id, None, "denied", subject).await;
+        return Err((StatusCode::FORBIDDEN, reason).into_response());
+    }
+    Ok(actor_kind)
+}
+
+fn entity_response_for_actor(entity: CatalogEntity, actor_kind: crate::model_catalog_write::CatalogActorKind) -> EntityResponse {
+    let mut entity = entity;
+    if actor_kind == crate::model_catalog_write::CatalogActorKind::Agent {
+        agentgw::model_catalog_service::project_catalog_entity_for_agent(&mut entity);
+    }
+    entity.into()
+}
+
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
 #[allow(clippy::result_large_err)]
 pub async fn list(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>, Query(query): Query<ListQuery>) -> Result<Json<Vec<EntityResponse>>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
+    let actor_kind = if crate::agent_runs::token_kind(&state, &headers).await == "agent" { crate::model_catalog_write::CatalogActorKind::Agent } else { crate::model_catalog_write::CatalogActorKind::Human };
     require_admin(&state, claims, org_id, None).await?;
     let kind = query.kind.as_deref().map(CatalogKind::parse).transpose().map_err(error_response)?;
     let entities = if query.include_deleted {
@@ -272,7 +320,7 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Path(org_id
     } else {
         state.model_catalog.list(Some(org_id), kind).await
     }.map_err(error_response)?;
-    Ok(Json(entities.into_iter().map(EntityResponse::from).collect()))
+    Ok(Json(entities.into_iter().map(|entity| entity_response_for_actor(entity, actor_kind)).collect()))
 }
 
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
@@ -281,6 +329,7 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Path(org_
     let claims = authn::authenticate(&state, &headers).await?;
     let claims = require_admin(&state, claims, org_id, None).await?;
     let kind = CatalogKind::parse(&request.kind).map_err(error_response)?;
+    let actor_kind = catalog_write_actor_kind(&state, &headers, org_id, &claims.subject, kind, request.accept_unverified).await?;
     if kind == CatalogKind::McpConnection {
         return Err(error_response(Error::InvalidInput("register MCP connections through /orgs/{id}/mcp-connections".into())));
     }
@@ -294,6 +343,7 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Path(org_
             body: request.body,
             accept_unverified: request.accept_unverified,
             reason: request.reason,
+            actor_kind,
         },
     )
     .await
@@ -306,8 +356,9 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Path(org_
 pub async fn get(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<EntityResponse>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let entity = state.model_catalog.get(id).await.map_err(error_response)?;
+    let actor_kind = if crate::agent_runs::token_kind(&state, &headers).await == "agent" { crate::model_catalog_write::CatalogActorKind::Agent } else { crate::model_catalog_write::CatalogActorKind::Human };
     require_admin(&state, claims, entity.org_id, Some(&entity)).await?;
-    Ok(Json(entity.into()))
+    Ok(Json(entity_response_for_actor(entity, actor_kind)))
 }
 
 /// `DELETE /model-catalog/{id}` -- `Admin` on the organization, human credentials (model-catalog-cleanup, REQ-MCC-002/003): the
@@ -318,9 +369,7 @@ pub async fn delete(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let claims = authn::authenticate(&state, &headers).await?;
     let current = state.model_catalog.get(id).await.map_err(error_response)?;
     let claims = require_admin(&state, claims, current.org_id, Some(&current)).await?;
-    if crate::agent_runs::token_kind(&state, &headers).await == "agent" {
-        return Err((StatusCode::FORBIDDEN, "only a person may delete a model catalog entity").into_response());
-    }
+    require_human_catalog_action(&state, &headers, current.org_id, &claims.subject, "only a person may delete a model catalog entity").await?;
     let entity = state.model_catalog.delete(id, current.version, &claims.subject).await.map_err(error_response)?;
     record(&state, entity.org_id, Some(&entity), "deleted", &claims.subject).await;
     Ok(Json(entity.into()))
@@ -397,6 +446,7 @@ pub async fn gateway_key(State(state): State<AppState>, headers: HeaderMap, Path
     }
     state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(entity.org_id)), Action::Read)
         .await.map_err(authn::forbidden)?;
+    let agent = crate::agent_runs::token_kind(&state, &headers).await == "agent";
 
     let slug = entity.body.get("provider").and_then(Value::as_str).unwrap_or_default();
     let providers = state.model_catalog.list(Some(entity.org_id), Some(CatalogKind::Provider)).await.map_err(error_response)?;
@@ -405,6 +455,7 @@ pub async fn gateway_key(State(state): State<AppState>, headers: HeaderMap, Path
         return Ok(Json(serde_json::json!({ "status": "provider_unavailable", "blocks_calls": true, "key": null, "store": null, "name": null, "version": null })));
     };
     let answer = |status: &str, key: &str, store: Option<&str>, name: Option<&str>, version: Option<i64>| {
+        let (key, store, name, version) = if agent && key != "none" { ("configured", None, None, None) } else { (key, store, name, version) };
         Json(serde_json::json!({ "status": status, "blocks_calls": status != "ready", "key": key, "store": store, "name": name, "version": version }))
     };
     Ok(match model_core::KeySource::of_provider(&provider.body) {
@@ -426,6 +477,7 @@ pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path
     let claims = authn::authenticate(&state, &headers).await?;
     let current = state.model_catalog.get(id).await.map_err(error_response)?;
     let claims = require_admin(&state, claims, current.org_id, Some(&current)).await?;
+    let actor_kind = catalog_write_actor_kind(&state, &headers, current.org_id, &claims.subject, current.kind, request.accept_unverified).await?;
     if current.kind == CatalogKind::McpConnection {
         return Err(error_response(Error::InvalidInput("edit MCP connections through the organization MCP connection API".into())));
     }
@@ -438,6 +490,7 @@ pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path
             body: request.body,
             accept_unverified: request.accept_unverified,
             reason: request.reason,
+            actor_kind,
         },
     )
     .await
@@ -452,8 +505,9 @@ pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path
 pub async fn list_images(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>) -> Result<Json<Vec<EntityResponse>>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(org_id)), Action::Read).await.map_err(authn::forbidden)?;
+    let actor_kind = if crate::agent_runs::token_kind(&state, &headers).await == "agent" { crate::model_catalog_write::CatalogActorKind::Agent } else { crate::model_catalog_write::CatalogActorKind::Human };
     let images = state.model_catalog.list(Some(org_id), Some(CatalogKind::Image)).await.map_err(error_response)?;
-    Ok(Json(images.into_iter().map(EntityResponse::from).collect()))
+    Ok(Json(images.into_iter().map(|entity| entity_response_for_actor(entity, actor_kind)).collect()))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -486,10 +540,11 @@ pub async fn put_stack_tags(State(state): State<AppState>, headers: HeaderMap, P
 #[allow(clippy::result_large_err)]
 pub async fn history(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Json<Vec<EntityResponse>>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
+    let actor_kind = if crate::agent_runs::token_kind(&state, &headers).await == "agent" { crate::model_catalog_write::CatalogActorKind::Agent } else { crate::model_catalog_write::CatalogActorKind::Human };
     let current = state.model_catalog.get(id).await.map_err(error_response)?;
     require_admin(&state, claims, current.org_id, Some(&current)).await?;
     let versions = state.model_catalog.history(id).await.map_err(error_response)?;
-    Ok(Json(versions.into_iter().map(EntityResponse::from).collect()))
+    Ok(Json(versions.into_iter().map(|entity| entity_response_for_actor(entity, actor_kind)).collect()))
 }
 
 
@@ -544,7 +599,8 @@ async fn record_secret(state: &AppState, org_id: Uuid, name: &str, version: Opti
 #[allow(clippy::result_large_err)]
 pub async fn list_secrets(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>) -> Result<Json<Vec<SecretRefResponse>>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
-    require_admin(&state, claims, org_id, None).await?;
+    let claims = require_admin(&state, claims, org_id, None).await?;
+    require_human_catalog_action(&state, &headers, org_id, &claims.subject, "only a person may list model catalog secrets").await?;
     let rows = sqlx::query_as::<_, SecretRefResponse>("SELECT name, version, updated_by, updated_at FROM catalog_secret WHERE org_id = $1 ORDER BY name")
         .bind(org_id)
         .fetch_all(&state.db_pool)
@@ -560,6 +616,7 @@ pub async fn list_secrets(State(state): State<AppState>, headers: HeaderMap, Pat
 pub async fn put_secret(State(state): State<AppState>, headers: HeaderMap, Path((org_id, name)): Path<(Uuid, String)>, Json(request): Json<PutSecretRequest>) -> Result<Json<SecretRefResponse>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let claims = require_admin(&state, claims, org_id, None).await?;
+    require_human_catalog_action(&state, &headers, org_id, &claims.subject, "only a person may write model catalog secrets").await?;
     if !valid_secret_name(&name) {
         return Err(error_response(Error::InvalidInput("secret name must be 1-63 characters of lowercase letters, digits and dashes".into())));
     }
@@ -617,6 +674,7 @@ pub async fn put_secret(State(state): State<AppState>, headers: HeaderMap, Path(
 pub async fn delete_secret(State(state): State<AppState>, headers: HeaderMap, Path((org_id, name)): Path<(Uuid, String)>) -> Result<StatusCode, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let claims = require_admin(&state, claims, org_id, None).await?;
+    require_human_catalog_action(&state, &headers, org_id, &claims.subject, "only a person may delete model catalog secrets").await?;
     let removed: Option<(Uuid, i32)> = sqlx::query_as("DELETE FROM catalog_secret WHERE org_id = $1 AND name = $2 RETURNING secret_id, version")
         .bind(org_id)
         .bind(&name)
@@ -811,6 +869,7 @@ pub async fn registry_pull_credential(State(state): State<AppState>, headers: He
     let current = profiles.iter().find(|p| p.slug == profile_slug).filter(|p| p.body.get("ready").and_then(Value::as_bool) == Some(true))
         .ok_or_else(|| error_response(Error::Conflict("the run's profile was revoked or is not ready".into())))?;
     let claims = require_admin(&state, claims, org_id, Some(current)).await?;
+    require_human_catalog_action(&state, &headers, org_id, &claims.subject, "only a person may receive registry pull credentials").await?;
     let pinned = state.model_catalog.get_version(current.id, profile_version).await.map_err(error_response)?;
     let image_slug = pinned.body.get("image").and_then(Value::as_str).filter(|slug| !slug.is_empty())
         .ok_or_else(|| error_response(Error::Conflict("the run's profile names no image of the catalog".into())))?;
@@ -881,6 +940,7 @@ pub async fn verify_image_route(State(state): State<AppState>, headers: HeaderMa
     let claims = authn::authenticate(&state, &headers).await?;
     let current = state.model_catalog.get(id).await.map_err(error_response)?;
     let claims = require_admin(&state, claims, current.org_id, Some(&current)).await?;
+    require_human_catalog_action(&state, &headers, current.org_id, &claims.subject, "only a person may verify model images").await?;
     if current.kind != CatalogKind::Image {
         return Err(error_response(Error::NotFound("image not found".into())));
     }
@@ -993,6 +1053,7 @@ pub struct RegisterImageRequest {
 pub async fn register_image(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>, Json(request): Json<RegisterImageRequest>) -> Result<(StatusCode, Json<EntityResponse>), Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let claims = require_admin(&state, claims, org_id, None).await?;
+    require_human_catalog_action(&state, &headers, org_id, &claims.subject, "only a person may register model images").await?;
     let registries = state.model_catalog.list(Some(org_id), Some(CatalogKind::Registry)).await.map_err(error_response)?;
     let registry = registries.iter().find(|entity| entity.slug == request.registry)
         .ok_or_else(|| error_response(Error::InvalidInput(format!("registry {} does not exist in this organization", request.registry))))?;
