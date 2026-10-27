@@ -14,7 +14,7 @@ use metadata::evidence::{satisfies, Evidence, Satisfied, SubjectKind};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{ProductProcessAdapter, ProductProcessCondition, ProductProcessDefinition, ProductProcessRequirement, ProductProcessTrack, ProductProcessTransition, ProductProcessTransitionKind};
+use crate::{ProductProcessAdapter, ProductProcessCondition, ProductProcessDefinition, ProductProcessExecutionMode, ProductProcessRequirement, ProductProcessTrack, ProductProcessTransition, ProductProcessTransitionKind};
 
 /// One requirement of a transition and what the Evidence says about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -132,6 +132,13 @@ pub enum TransitionEnforcement {
 }
 
 pub fn transition_enforcement(process: &ProductProcessDefinition, transition: &ProductProcessTransition) -> TransitionEnforcement {
+    // An execution of an observation-mode definition (schema version 1) is never advanced by code: the controller owns stages only
+    // when the definition opts in, so no stage of it applies `requires`.
+    if process.execution_mode != ProductProcessExecutionMode::ControllerDriven {
+        return TransitionEnforcement::Observed {
+            note: "the process runs in observation mode: the platform does not advance its stages, so the requirements are not applied as a condition of advancing, and the answer only shows what the Evidence says now".to_owned(),
+        };
+    }
     let advanced_by_code = process.stages.iter().find(|stage| stage.id == transition.from).is_some_and(|stage| {
         transition.kind == ProductProcessTransitionKind::Forward
             && ((stage.track == ProductProcessTrack::Discovery && stage.adapter == ProductProcessAdapter::DiscussionIntent && transition.condition == ProductProcessCondition::Always)
@@ -317,6 +324,19 @@ mod tests {
         match transition_enforcement(&process, by_id("checks_to_dev_verification")) {
             TransitionEnforcement::Observed { note } => assert!(note.contains("stage checks is observed"), "{note}"),
             other => panic!("checks is observed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_process_in_observation_mode_enforces_no_transition_not_even_discovery() {
+        let mut process = checked_in();
+        process.execution_mode = ProductProcessExecutionMode::Observation;
+        let by_id = |id: &str| process.transitions.iter().find(|transition| transition.id == id).unwrap_or_else(|| panic!("transition {id}"));
+        for id in ["problem_to_hypothesis", "review_to_acceptance", "checks_to_dev_verification"] {
+            match transition_enforcement(&process, by_id(id)) {
+                TransitionEnforcement::Observed { note } => assert!(note.contains("observation mode"), "{id}: {note}"),
+                other => panic!("{id} must be observed in observation mode, got {other:?}"),
+            }
         }
     }
 }
