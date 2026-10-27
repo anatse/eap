@@ -11,7 +11,7 @@
 # cache field even if the endpoint sends one; this script is how that is checked.
 #
 #   APP_WORKER_MODEL_URL=<base url> APP_WORKER_MODEL_ID=<model> APP_WORKER_MODEL_API_KEY=<key> \
-#     bash openspec/changes/harness-token-economy/evidence/cache_probe.sh > cache_probe.out
+#     bash openspec/changes/archive/2026-10-27-harness-token-economy/evidence/cache_probe.sh > cache_probe.out
 # MODE=delays and MODE=extend run the follow-up experiments (see below). APP_WORKER_TLS_INSECURE=true adds curl -k. The key is never printed.
 set -Eeuo pipefail
 : "${APP_WORKER_MODEL_URL:?}" "${APP_WORKER_MODEL_ID:?}" "${APP_WORKER_MODEL_API_KEY:?}"
