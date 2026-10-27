@@ -138,6 +138,61 @@ pub async fn start(State(state): State<AppState>, headers: HeaderMap, Path((id, 
     }
 }
 
+/// evidence-producers REQ-EVP-001: a Dev verification that reaches a terminal status is also a statement about the commit it
+/// verified, `desired_versions["code_sha"]`. It is written on the caller's transaction, so the session's new state and its
+/// statement stand or fall together. A session whose `code_sha` is not a commit says nothing.
+async fn record_verdict(tx: &mut sqlx::PgConnection, repo_id: RepoId, session_id: Uuid, desired_versions: &serde_json::Value, status: &str, versions_match: bool) -> Result<(), Error> {
+    let Some(sha) = desired_versions.get("code_sha").and_then(|value| value.as_str()).and_then(|value| common::Oid::new(value.to_string()).ok()) else { return Ok(()) };
+    let (repository_change_id, agent_task_id) = metadata::evidence::links_of_commit(&mut *tx, repo_id, sha.as_str()).await?;
+    metadata::evidence::record(&mut *tx, &metadata::evidence::NewEvidence {
+        repo_id,
+        subject_kind: metadata::evidence::SubjectKind::Commit,
+        subject_ref: sha.as_str().to_string(),
+        predicate_type: "dev_verification.completed".to_string(),
+        predicate: serde_json::json!({ "status": status, "versions_match": versions_match, "session_id": session_id }),
+        produced_by_kind: metadata::evidence::ProducerKind::Execution,
+        produced_by_id: session_id.to_string(),
+        repository_change_id,
+        agent_task_id,
+    }).await?;
+    Ok(())
+}
+
+fn is_terminal(status: &str) -> bool { matches!(status, "succeeded" | "failed" | "contaminated" | "unknown") }
+
+/// Stores what the status read found. The statement is written only when this read moves the session into a terminal
+/// status it was not in: reading a finished session again changes nothing, and two reads that race see the row locked.
+#[allow(clippy::too_many_arguments)]
+async fn update_session(pool: &sqlx::PgPool, repo_id: RepoId, session_id: Uuid, desired_versions: &serde_json::Value, actual: Option<&BTreeMap<String, String>>, status: &str, external_job_id: &str, evidence: &serde_json::Value, versions_match: bool) -> Result<(), Error> {
+    let database = |error: sqlx::Error| Error::Other(error.to_string());
+    let mut tx = pool.begin().await.map_err(database)?;
+    let previous: String = sqlx::query_scalar("SELECT status FROM dev_verification_session WHERE id = $1 FOR UPDATE").bind(session_id).fetch_one(&mut *tx).await.map_err(database)?;
+    sqlx::query("UPDATE dev_verification_session SET actual_versions = $2, status = $3, external_job_id = $4, evidence = $5, updated_at = now() WHERE id = $1")
+        .bind(session_id).bind(actual.map(|value| serde_json::json!(value))).bind(status).bind(external_job_id).bind(evidence).execute(&mut *tx).await.map_err(database)?;
+    if is_terminal(status) && previous != status {
+        record_verdict(&mut tx, repo_id, session_id, desired_versions, status, versions_match).await?;
+    }
+    tx.commit().await.map_err(database)
+}
+
+/// A start that could not run leaves a failed session, and that is a terminal status too. It is reached from two places
+/// (the failure inside `launch` and the one `launch_pending` records after it), so the statement is written by whichever
+/// moves the session into `failed` first.
+#[allow(clippy::too_many_arguments)]
+async fn fail_session(pool: &sqlx::PgPool, repo_id: RepoId, plan_id: Uuid, environment: &str, lease_id: Uuid, operation_id: &str, parameters: &BTreeMap<String, String>, error: &Error) -> Result<(), Error> {
+    let database = |error: sqlx::Error| Error::Other(error.to_string());
+    let desired = serde_json::to_value(desired_versions(parameters)).unwrap_or_default();
+    let mut tx = pool.begin().await.map_err(database)?;
+    let previous: Option<String> = sqlx::query_scalar("SELECT status FROM dev_verification_session WHERE repo_id = $1 AND operation_id = $2 FOR UPDATE").bind(repo_id.as_uuid()).bind(operation_id).fetch_optional(&mut *tx).await.map_err(database)?;
+    let session_id: Uuid = sqlx::query_scalar("INSERT INTO dev_verification_session (execution_plan_id, repo_id, environment, lease_id, operation_id, desired_parameters, desired_versions, status, evidence) VALUES ($1, $2, $3, $4, $5, $6, $7, 'failed', jsonb_build_object('error', $8::text)) ON CONFLICT (repo_id, operation_id) DO UPDATE SET status = 'failed', evidence = EXCLUDED.evidence, updated_at = now() RETURNING id")
+        .bind(plan_id).bind(repo_id.as_uuid()).bind(environment).bind(lease_id).bind(operation_id).bind(serde_json::to_value(parameters).unwrap_or_default()).bind(&desired).bind(error.to_string())
+        .fetch_one(&mut *tx).await.map_err(database)?;
+    if previous.as_deref() != Some("failed") {
+        record_verdict(&mut tx, repo_id, session_id, &desired, "failed", false).await?;
+    }
+    tx.commit().await.map_err(database)
+}
+
 /// Runs every stored start whose lease is active, once each: the row is taken before Jenkins is contacted, so
 /// two callers cannot both start it. A start that cannot proceed leaves a failed session and releases its
 /// lease, which promotes the next waiting one, and the loop goes on until nothing is runnable.
@@ -155,9 +210,9 @@ pub async fn launch_pending(state: &AppState) {
             if let Err(error) = launch(state, RepoId::new(repo_uuid), plan_id, &environment, parameters.clone(), task_id, lease_id).await {
                 tracing::error!(%error, %lease_id, "waiting Dev verification could not start");
                 let operation_id = format!("dev-verify-{plan_id}-{lease_id}");
-                let _ = sqlx::query("INSERT INTO dev_verification_session (execution_plan_id, repo_id, environment, lease_id, operation_id, desired_parameters, desired_versions, status, evidence) VALUES ($1, $2, $3, $4, $5, $6, $7, 'failed', jsonb_build_object('error', $8::text)) ON CONFLICT (repo_id, operation_id) DO UPDATE SET status = 'failed', evidence = EXCLUDED.evidence, updated_at = now()")
-                    .bind(plan_id).bind(repo_uuid).bind(&environment).bind(lease_id).bind(&operation_id).bind(serde_json::to_value(&parameters).unwrap_or_default()).bind(serde_json::to_value(desired_versions(&parameters)).unwrap_or_default()).bind(error.to_string())
-                    .execute(&state.db_pool).await;
+                if let Err(error) = fail_session(&state.db_pool, RepoId::new(repo_uuid), plan_id, &environment, lease_id, &operation_id, &parameters, &error).await {
+                    tracing::error!(%error, %lease_id, "failed to record the failed Dev verification start");
+                }
                 let _ = verification_lease::release(&state.db_pool, lease_id, "start failed").await;
             }
         }
@@ -188,8 +243,11 @@ async fn launch(state: &AppState, repo_id: RepoId, plan_id: Uuid, environment: &
         .bind(plan_id).bind(id).bind(environment).bind(lease_id).bind(&operation_id)
         .bind(serde_json::to_value(&parameters).expect("parameters serialize")).bind(serde_json::to_value(&desired).expect("versions serialize"))
         .execute(&state.db_pool).await.map_err(|error| Error::Other(format!("failed to persist Dev verification session: {error}")))?;
-    let fail = |error: Error, reason: &'static str| { let pool = state.db_pool.clone(); async move {
-        let _ = sqlx::query("UPDATE dev_verification_session SET status = 'failed', evidence = jsonb_build_object('error', $2::text), updated_at = now() WHERE lease_id = $1").bind(lease_id).bind(error.to_string()).execute(&pool).await;
+    let requested = parameters.clone();
+    let fail = |error: Error, reason: &'static str| { let (pool, parameters, operation_id, environment) = (state.db_pool.clone(), requested.clone(), operation_id.clone(), environment.to_string()); async move {
+        if let Err(record_error) = fail_session(&pool, repo_id, plan_id, &environment, lease_id, &operation_id, &parameters, &error).await {
+            tracing::error!(%record_error, %lease_id, "failed to record the failed Dev verification start");
+        }
         let _ = verification_lease::release(&pool, lease_id, reason).await;
         error
     } };
@@ -233,8 +291,10 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap, Path((id,
         (DeploymentState::Succeeded, DeploymentVerification::Unknown { .. }) | (DeploymentState::Unknown(_), _) => ("unknown", None),
     };
     let evidence = serde_json::json!({"status_url": observed.status_url, "logs_url": observed.logs_url, "message": observed.message, "verification": format!("{verification:?}")});
-    sqlx::query("UPDATE dev_verification_session SET actual_versions = $2, status = $3, external_job_id = $4, evidence = $5, updated_at = now() WHERE id = $1")
-        .bind(session_id).bind(actual.clone().map(|value| serde_json::json!(value))).bind(status).bind(&observed.reference.external_id).bind(&evidence).execute(&state.db_pool).await.ok();
+    let versions_match = matches!(verification, DeploymentVerification::Matched);
+    if let Err(error) = update_session(&state.db_pool, repo_id, session_id, &desired_versions, actual.as_ref(), status, &observed.reference.external_id, &evidence, versions_match).await {
+        tracing::error!(%error, %repo_id, %session_id, "failed to record the Dev verification state");
+    }
     if matches!(status, "succeeded" | "failed" | "contaminated" | "unknown") { let _ = verification_lease::release(&state.db_pool, lease_id, status).await; launch_pending(&state).await; }
     if let Ok(sha) = common::Oid::new(desired.get("code_sha").cloned().unwrap_or_default()) {
         let context = format!("dev-verification/{environment}");
