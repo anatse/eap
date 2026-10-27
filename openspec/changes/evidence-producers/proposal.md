@@ -13,14 +13,14 @@
 ## What changes
 
 - Capability `evidence-producers` (REQ-EVP-001…004): Dev-проверка и ревью пишут Evidence; `requires` понимает требования `dev_verified` и `review_approved`; старые определения и старые сессии работают как прежде.
-- Dev-проверка: запрос запуска может назвать `implementation_sha`; терминальный итог сессии пишет утверждение `dev_verification.completed` на этот коммит. Решение EVP-D1 принято пользователем 2026-10-27: субъект — коммит.
+- Dev-проверка: терминальный итог сессии пишет утверждение `dev_verification.completed` на коммит `code_sha` запрошенных версий (запрос запуска уже обязан его назвать). Решение EVP-D1 принято пользователем 2026-10-27: субъект — коммит.
 - Ревью: каждое решение ревьюера добавляет утверждение `review.submitted` на коммит, который был головой MR в момент решения. Решение EVP-D2 принято пользователем 2026-10-27.
-- Решения EVP-D3…EVP-D5 приняты пользователем 2026-10-27 по рекомендациям (вариант A): `dev_verified` закрыто при `succeeded` и совпадении версий; `review_approved` закрыто при одобрении человека без действующего запроса изменений; `implementation_sha` — необязательное поле запроса, без угадывания.
+- Решения EVP-D3…EVP-D5 приняты пользователем 2026-10-27 по рекомендациям (вариант A): `dev_verified` закрыто при `succeeded` и совпадении версий; `review_approved` закрыто при одобрении человека без действующего запроса изменений; коммит берётся из обязательного `code_sha` запроса (уточнено 2026-10-27: поля `implementation_sha` и миграции нет).
 - Не входит: замена `condition` на `requires`, снятие наблюдаемости со стадии `dev_verification`, `xtask lifecycle-test`, рекурсивный обход графа от `Released`, MCP-инструмент чтения Evidence, решение по `ObservabilityAdapter`, смена опубликованного `ai-product-lifecycle.yaml`.
 - Код не входит в этот документальный change.
 
 ## Impact
 
 - Capability: новая `evidence-producers` (REQ-EVP-001…004). `evidence-graph` и `evidence-gated-transitions` не меняются; перечень видов требований из REQ-EGT-001 расширяется REQ-EVP-003.
-- Код последующей реализации: миграция `db/changelogs` (nullable `dev_verification_session.implementation_sha`), `apps/server/src/dev_verification.rs`, `apps/server/src/merge_requests.rs` (`submit_review`), `crates/metadata/src/evidence.rs` (`satisfies`), `crates/spec/src/product_process.rs` и `crates/spec/src/evidence_gate.rs` (новые виды), тесты `apps/server/src/tests`.
+- Код последующей реализации: `apps/server/src/dev_verification.rs`, `apps/server/src/merge_requests.rs` (`submit_review`), `crates/metadata/src/evidence.rs` (`satisfies`), `crates/spec/src/product_process.rs` и `crates/spec/src/evidence_gate.rs` (новые виды), тесты `apps/server/src/tests`.
 - Зависимости от других change'ов нет: оба предыдущих среза Ф2 в архиве.
