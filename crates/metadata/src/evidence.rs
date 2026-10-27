@@ -150,15 +150,29 @@ fn write_canonical(value: &Value, out: &mut String) {
 
 /// Records one statement as a new row and returns it. A repeated statement is a new row, never a change of an earlier one. It takes an
 /// executor, so a producer can write it in the transaction of the thing it reports.
+///
+/// A statement about a commit also writes an [`crate::outbox::EVIDENCE_RECORDED_TOPIC`] event in the same statement, so the event exists
+/// exactly when the row does and every producer emits it without knowing about it (`evidence-gated-transitions`: a transition waiting
+/// for `requires` is decided again when its Evidence arrives). The wake-up `NOTIFY` is delivered only after commit.
 pub async fn record<'e>(executor: impl PgExecutor<'e>, new: &NewEvidence) -> Result<Evidence> {
     if !new.predicate.is_object() {
         return Err(Error::InvalidInput("an evidence predicate must be a JSON object".into()));
     }
     let digest = canonical_digest(new.subject_kind, &new.subject_ref, &new.predicate_type, &new.predicate, new.produced_by_kind, &new.produced_by_id);
     let row: EvidenceRow = sqlx::query_as(
-        "INSERT INTO evidence (digest, repo_id, subject_kind, subject_ref, predicate_type, predicate, produced_by_kind, produced_by_id, repository_change_id, agent_task_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-         RETURNING id, digest, repo_id, subject_kind, subject_ref, predicate_type, predicate, produced_by_kind, produced_by_id, repository_change_id, agent_task_id, produced_at",
+        "WITH recorded AS ( \
+            INSERT INTO evidence (digest, repo_id, subject_kind, subject_ref, predicate_type, predicate, produced_by_kind, produced_by_id, repository_change_id, agent_task_id) \
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+            RETURNING id, digest, repo_id, subject_kind, subject_ref, predicate_type, predicate, produced_by_kind, produced_by_id, repository_change_id, agent_task_id, produced_at \
+         ), announced AS ( \
+            INSERT INTO outbox (repo_id, topic, event_key, payload) \
+            SELECT repo_id, $11, subject_ref, jsonb_build_object('repo_id', repo_id::text, 'evidence_id', id::text, 'sha', subject_ref) \
+              FROM recorded WHERE subject_kind = 'commit' \
+            RETURNING repo_id \
+         ), woken AS (SELECT count(pg_notify($12, repo_id::text)) AS n FROM announced) \
+         SELECT recorded.id, recorded.digest, recorded.repo_id, recorded.subject_kind, recorded.subject_ref, recorded.predicate_type, recorded.predicate, \
+                recorded.produced_by_kind, recorded.produced_by_id, recorded.repository_change_id, recorded.agent_task_id, recorded.produced_at \
+           FROM recorded CROSS JOIN woken",
     )
     .bind(&digest)
     .bind(new.repo_id.as_uuid())
@@ -170,6 +184,8 @@ pub async fn record<'e>(executor: impl PgExecutor<'e>, new: &NewEvidence) -> Res
     .bind(&new.produced_by_id)
     .bind(new.repository_change_id)
     .bind(new.agent_task_id)
+    .bind(crate::outbox::EVIDENCE_RECORDED_TOPIC)
+    .bind(crate::outbox::OUTBOX_NOTIFY_CHANNEL)
     .fetch_one(executor)
     .await
     .map_err(|error| Error::Other(format!("evidence persistence failed: {error}")))?;

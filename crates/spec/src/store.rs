@@ -2156,6 +2156,52 @@ impl SpecStore {
         Ok(true)
     }
 
+    /// `evidence-gated-transitions`: decides again the transitions that wait for `requires` after a statement about `sha` was recorded.
+    /// The candidates are the active executions whose change links `sha` and whose current stage has a forward transition with
+    /// `requires`; each is decided by the same reconciliation a repeated `complete_task` runs, on the last finished phase task of the
+    /// current stage. A transition whose requirements are still open stays as it is. Returns how many executions advanced.
+    pub async fn reevaluate_product_process_transitions_for_commit(&self, repo_id: RepoId, sha: &str) -> Result<usize> {
+        let candidates: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT execution.id, execution.current_stage_id, execution.definition FROM product_process_execution execution
+              WHERE execution.repo_id = $1 AND execution.status = 'active'
+                AND EXISTS (SELECT 1 FROM agent_provenance provenance
+                             WHERE provenance.repo_id = execution.repo_id AND provenance.repository_change_id = execution.repository_change_id
+                               AND provenance.commit_sha = $2)",
+        ).bind(repo_id.as_uuid()).bind(sha).fetch_all(&self.db_pool).await
+            .map_err(|error| Error::Other(format!("failed to find executions waiting for evidence on a commit: {error}")))?;
+        let mut advanced = 0;
+        for (execution_id, stage_id, definition) in candidates {
+            let process: ProductProcessDefinition = serde_json::from_value(definition)
+                .map_err(|error| Error::Other(format!("pinned product-process definition is invalid: {error}")))?;
+            let waits = process.transitions.iter().any(|transition| transition.from == stage_id
+                && transition.kind == crate::ProductProcessTransitionKind::Forward && !transition.requires.is_empty());
+            if !waits {
+                continue;
+            }
+            let last_task: Option<Uuid> = sqlx::query_scalar(
+                "SELECT agent_task_id FROM product_process_phase_invocation
+                  WHERE execution_id = $1 AND stage_id = $2 AND agent_task_id IS NOT NULL
+                    AND status = 'succeeded' AND phase IN ('main', 'after')
+                  ORDER BY visit_number DESC, phase_order DESC, attempt_number DESC LIMIT 1",
+            ).bind(execution_id).bind(&stage_id).fetch_optional(&self.db_pool).await
+                .map_err(|error| Error::Other(format!("failed to find the finished phase of a waiting stage: {error}")))?;
+            let Some(task_id) = last_task else { continue };
+            match self.complete_product_process_phase_task(task_id).await {
+                Ok(_) => {}
+                // The transition still waits; the refusal names what for, and the next statement decides again.
+                Err(Error::Conflict(_)) => continue,
+                Err(error) => return Err(error),
+            }
+            let current: String = sqlx::query_scalar("SELECT current_stage_id FROM product_process_execution WHERE id = $1")
+                .bind(execution_id).fetch_one(&self.db_pool).await
+                .map_err(|error| Error::Other(format!("failed to read the decided product-process stage: {error}")))?;
+            if current != stage_id {
+                advanced += 1;
+            }
+        }
+        Ok(advanced)
+    }
+
     /// Reconciles the current product-process projection from one Git tree.
     pub async fn replace_process_definitions(&self, repo_id: RepoId, source_sha: &str, processes: &[ParsedProductProcess]) -> Result<()> {
         let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start process projection transaction: {e}")))?;

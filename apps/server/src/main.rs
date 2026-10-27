@@ -69,6 +69,7 @@ mod jenkins_adapter;
 mod deployment_secrets;
 mod agent_run_feedback;
 mod product_process_human_gate;
+mod product_process_evidence;
 mod agent_run_path_policy;
 mod agent_run_action_budget;
 mod rework_limit;

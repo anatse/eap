@@ -58,6 +58,9 @@ pub const MERGE_REQUEST_UPDATED_TOPIC: &str = "merge-request-updated";
 /// `NF-18`. Keyed by `mr_id`, same reasoning as the two topics above.
 pub const REVIEW_SUBMITTED_TOPIC: &str = "review-submitted";
 pub const PRODUCT_PROCESS_HUMAN_GATE_TOPIC: &str = "product-process-human-gate";
+/// `evidence-gated-transitions`: a dispatch topic like the one above, written by `metadata::evidence::record` for every statement
+/// about a commit; `product_process_evidence` decides again the transitions that wait for it.
+pub const EVIDENCE_RECORDED_TOPIC: &str = metadata::outbox::EVIDENCE_RECORDED_TOPIC;
 /// `agent-task-orchestration` task 3.2 (design.md, Развилка 8): a
 /// dedicated, narrow topic for exactly "this MR just became ready for
 /// review" — not a filter over `MERGE_REQUEST_UPDATED_TOPIC`'s own
