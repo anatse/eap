@@ -758,6 +758,46 @@ use super::*;
         assert_eq!(builds(), sent_before + 1, "a queued start does not contact Jenkins");
     }
 
+    /// evidence-producers REQ-EVP-001, task 1.1: a Dev verification that ends `succeeded` on the commit it was asked to verify
+    /// leaves a `dev_verification.completed` statement about that commit, written with the verdict. A verification that ends
+    /// otherwise (the stand runs another commit) leaves none, and reading the finished session again adds nothing.
+    #[tokio::test]
+    async fn a_succeeded_dev_verification_leaves_evidence_on_the_verified_commit() {
+        let DevVerifyFixture { fake, state, pool, repo_id, plan_id, alice, environment_id: _, desired_sha, other_sha, _repo_root, _env } = dev_verify_fixture().await;
+        let app = build_app(state.clone());
+        let start_uri = format!("/repos/{repo_id}/execution-plans/{plan_id}/dev-verifications");
+        let evidence_of = |predicate: &'static str| { let (pool, sha) = (pool.clone(), desired_sha.clone()); async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM evidence WHERE repo_id = $1 AND subject_kind = 'commit' AND subject_ref = $2 AND predicate_type = $3").bind(repo_id.as_uuid()).bind(sha).bind(predicate).fetch_one(&pool).await.unwrap()
+        } };
+        let run = |deployed: &str| { let (app, alice, uri, fake, deployed) = (app.clone(), alice.clone(), start_uri.clone(), fake.clone(), deployed.to_string()); let sha = desired_sha.clone(); async move {
+            *fake.deployed.lock().unwrap() = Some(deployed);
+            let (code, started) = post_json_as(&app, Some(&alice), &uri, serde_json::json!({ "environment": "dev", "parameters": { "code_sha": sha } })).await;
+            assert_eq!(code, StatusCode::ACCEPTED, "{started}");
+            let operation = started["operation_id"].as_str().unwrap().to_string();
+            let (code, observed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/execution-plans/{plan_id}/dev-verifications/{operation}")).await;
+            assert_eq!(code, StatusCode::OK, "{observed}");
+            (operation, observed)
+        } };
+
+        // The stand runs another commit: the verification is contaminated, and says nothing about the commit it was asked for.
+        let (_, observed) = run(&other_sha).await;
+        assert_eq!(observed["status"], "contaminated", "{observed}");
+        assert_eq!(evidence_of("dev_verification.completed").await, 0, "a contaminated stand verified nothing");
+
+        // The stand runs the desired commit: verified. The same check the verdict already turns green is also a statement that stays.
+        let (operation, observed) = run(&desired_sha).await;
+        assert_eq!(observed["status"], "succeeded", "{observed}");
+        assert_eq!(evidence_of("check.completed").await, 2, "control: the check path already records its verdicts (failure, then success)");
+        assert_eq!(evidence_of("dev_verification.completed").await, 1, "a verified stand leaves one statement about the commit");
+        let (predicate,): (serde_json::Value,) = sqlx::query_as("SELECT predicate FROM evidence WHERE repo_id = $1 AND subject_ref = $2 AND predicate_type = 'dev_verification.completed'").bind(repo_id.as_uuid()).bind(&desired_sha).fetch_one(&pool).await.unwrap();
+        assert_eq!(predicate["status"], "succeeded", "{predicate}");
+
+        // Reading the finished session again is not a second verification.
+        let (code, again) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/execution-plans/{plan_id}/dev-verifications/{operation}")).await;
+        assert_eq!((code, again["status"].as_str()), (StatusCode::OK, Some("succeeded")), "{again}");
+        assert_eq!(evidence_of("dev_verification.completed").await, 1, "a second read adds no row");
+    }
+
     /// REQ-AIP-006, task 4.3: a Dev verification that had to wait is not lost. It runs when its lease is
     /// promoted, whichever way the holder let go (a verdict, an explicit release, a deadline that passed),
     /// exactly once, with the whole duration it asked for; a start that cannot run leaves a failed session and
