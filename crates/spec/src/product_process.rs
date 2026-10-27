@@ -136,6 +136,17 @@ pub struct ProductProcessTransition {
     pub condition: ProductProcessCondition,
     #[serde(default)]
     pub human_decision: Option<ProductProcessHumanDecision>,
+    /// Evidence the transition waits for. Empty means the transition is decided by `condition` alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<ProductProcessRequirement>,
+}
+
+/// One kind of Evidence a transition can wait for. The set is closed: an unknown kind is rejected at publication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProductProcessRequirement {
+    CheckPassed { context: String },
+    ValidationPassed {},
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,12 +407,26 @@ pub fn validate_product_process(
                         transition.id
                     )));
                 }
+                for requirement in &transition.requires {
+                    if matches!(requirement, ProductProcessRequirement::CheckPassed { context } if context.trim().is_empty()) {
+                        return Err(ProductProcessError(format!(
+                            "transition {:?} has a check_passed requirement with an empty context",
+                            transition.id
+                        )));
+                    }
+                }
                 forward
                     .entry(transition.from.as_str())
                     .or_default()
                     .push(transition.to.as_str());
             }
             ProductProcessTransitionKind::Rework => {
+                if !transition.requires.is_empty() {
+                    return Err(ProductProcessError(format!(
+                        "rework transition {:?} cannot declare requires",
+                        transition.id
+                    )));
+                }
                 if transition.human_decision.is_none()
                     || transition.condition != ProductProcessCondition::ReworkRequested
                 {
@@ -654,5 +679,56 @@ mod tests {
                 .to_string()
                 .contains("unreachable")
         );
+    }
+
+    #[test]
+    fn requires_accepts_known_kinds_and_rejects_unknown_ones_at_publication() {
+        let with_requires = REAL_DOCUMENT.replacen(
+            "id: task_plan_to_coding\n    from: task_plan\n    to: coding\n    kind: forward\n    condition: always",
+            "id: task_plan_to_coding\n    from: task_plan\n    to: coding\n    kind: forward\n    condition: always\n    requires:\n      - kind: check_passed\n        context: ci/unit\n      - kind: validation_passed",
+            1,
+        );
+        assert_ne!(with_requires, REAL_DOCUMENT, "the variant must actually change the real document");
+        let parsed = parse_product_process("ai-product-lifecycle", &with_requires)
+            .expect("known requirement kinds are accepted");
+        let transition = parsed.definition.transitions.iter().find(|t| t.id == "task_plan_to_coding").unwrap();
+        assert_eq!(
+            transition.requires,
+            vec![
+                ProductProcessRequirement::CheckPassed { context: "ci/unit".to_owned() },
+                ProductProcessRequirement::ValidationPassed {},
+            ]
+        );
+
+        for (name, bad) in [
+            ("unknown kind", with_requires.replacen("kind: validation_passed", "kind: vibes_passed", 1)),
+            ("missing context", with_requires.replacen("kind: check_passed\n        context: ci/unit", "kind: check_passed", 1)),
+            ("extra field", with_requires.replacen("kind: validation_passed", "kind: validation_passed\n        context: ci/unit", 1)),
+            ("empty context", with_requires.replacen("context: ci/unit", "context: \"  \"", 1)),
+        ] {
+            assert!(parse_product_process("ai-product-lifecycle", &bad).is_err(), "{name} must be rejected at publication");
+        }
+    }
+
+    #[test]
+    fn requires_on_a_rework_transition_is_rejected() {
+        let rework = REAL_DOCUMENT.replacen(
+            "kind: rework",
+            "kind: rework\n    requires:\n      - kind: validation_passed",
+            1,
+        );
+        assert_ne!(rework, REAL_DOCUMENT);
+        assert!(parse_product_process("ai-product-lifecycle", &rework)
+            .unwrap_err()
+            .to_string()
+            .contains("cannot declare requires"));
+    }
+
+    #[test]
+    fn a_definition_without_requires_serializes_without_the_field() {
+        let parsed = parse_product_process("ai-product-lifecycle", REAL_DOCUMENT).unwrap();
+        assert!(parsed.definition.transitions.iter().all(|t| t.requires.is_empty()));
+        let json = serde_json::to_string(&parsed.definition).unwrap();
+        assert!(!json.contains("requires"), "pinned definitions of existing processes keep their bytes");
     }
 }
