@@ -25,3 +25,26 @@ pub struct ListModelCatalogOutput {
     pub organization_id: Uuid,
     pub entities: Vec<ModelCatalogEntityOutput>,
 }
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateModelCatalogEntityParams {
+    pub organization_id: Uuid,
+    pub kind: String,
+    pub slug: String,
+    pub body: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateModelCatalogEntityParams {
+    pub id: Uuid,
+    pub expected_version: i32,
+    pub body: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyModelDeploymentParams {
+    pub id: Uuid,
+}

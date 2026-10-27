@@ -83,4 +83,7 @@ pub trait ModelCatalogWriteService: Send + Sync {
     /// authorization check: the CAS base and the gate's `previous` are that
     /// one row, never a second fetch between check and write.
     async fn new_catalog_entity_version(&self, actor: &str, current: &CatalogEntity, spec: CatalogVersionSpec) -> Result<CatalogEntity, Error>;
+
+    /// Runs the same deployment probe and persistence path exposed by REST.
+    async fn verify_model_deployment(&self, actor: &str, entity: &CatalogEntity) -> Result<Value, Error>;
 }

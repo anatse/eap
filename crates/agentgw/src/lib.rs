@@ -2254,6 +2254,8 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "find_task_references", "list_mr_reviews",
     "submit_review", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
     "claim_task", "release_task", "complete_task",
+    // Admin-scoped catalog operations use the shared write and verification gates.
+    "create_model_catalog_entity", "update_model_catalog_entity", "verify_model_deployment",
     "list_agent_runs", "get_agent_run", "transition_agent_run", "record_agent_run_usage", "create_context_pack", "compile_context_pack", "get_context_pack", "create_checkpoint", "get_checkpoint", "get_best_checkpoint", "list_checkpoints",
 ];
 
@@ -2542,6 +2544,36 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ListModelCatalogOutput>, McpError> {
         self.list_model_catalog_impl(params, parts).await
+    }
+
+    /// Creates an organization catalog entity through the shared server write path.
+    #[tool(name = "create_model_catalog_entity", description = "Create an allowed model catalog entity for an organization; provider credentials, images, registries, MCP connections, and accept_unverified are unavailable to agents")]
+    async fn create_model_catalog_entity(
+        &self,
+        Parameters(params): Parameters<CreateModelCatalogEntityParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ModelCatalogEntityOutput>, McpError> {
+        self.create_model_catalog_entity_impl(params, parts).await
+    }
+
+    /// Appends a version through the shared server write path and verification gate.
+    #[tool(name = "update_model_catalog_entity", description = "Append a model catalog entity version using expected_version; deployment enabling requires a green verification and accept_unverified is unavailable")]
+    async fn update_model_catalog_entity(
+        &self,
+        Parameters(params): Parameters<UpdateModelCatalogEntityParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ModelCatalogEntityOutput>, McpError> {
+        self.update_model_catalog_entity_impl(params, parts).await
+    }
+
+    /// Verifies a deployment with the same probe used by the REST API.
+    #[tool(name = "verify_model_deployment", description = "Run the live verification probe for a model deployment")]
+    async fn verify_model_deployment(
+        &self,
+        Parameters(params): Parameters<VerifyModelDeploymentParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<serde_json::Value>, McpError> {
+        self.verify_model_deployment_impl(params, parts).await
     }
 
     /// Reserve one or more real, collision-free OpenSpec requirement ids

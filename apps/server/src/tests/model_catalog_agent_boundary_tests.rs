@@ -199,6 +199,68 @@ async fn mcp_list_model_catalog_projects_entities_and_hides_deleted_by_default()
 }
 
 #[tokio::test]
+async fn mcp_agent_creates_deployment_verifies_it_then_enables_it_without_risk_acceptance() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let model_app = {
+        let chat_calls = chat_calls.clone();
+        Router::new()
+            .route("/v1/models", axum::routing::get(|| async { axum::Json(serde_json::json!({"data": [{"id":"mcp-model"}]})) }))
+            .route("/v1/chat/completions", axum::routing::post(move || {
+                let chat_calls = chat_calls.clone();
+                async move {
+                    chat_calls.fetch_add(1, Ordering::SeqCst);
+                    let payload = serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "echo", "arguments": "{\"text\":\"ping\"}"}}]}}], "usage": {"prompt_tokens": 1, "completion_tokens": 2}});
+                    ([("content-type", "text/event-stream")], format!("data: {payload}\n\ndata: [DONE]\n\n"))
+                }
+            }))
+    };
+    let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model_url = format!("http://127.0.0.1:{}/v1", model_listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(model_listener, model_app).await.unwrap() });
+
+    let (state, app, org_id, agent, _human, _guard) = boundary_fixture().await;
+    let provider_slug = format!("mcp-write-provider-{}", Uuid::new_v4().simple());
+    state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Provider, &provider_slug,
+        &serde_json::json!({"display_name":"MCP write provider","kind":"openai-compatible","base_url":model_url,"secret_ref":{"store":"kubernetes","name":"mcp-write-key"},"external":false,"enabled":true}), "fixture-human").await.unwrap();
+    let session = mcp_initialize(&app).await;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(agent.strip_prefix("Basic ").unwrap()).unwrap();
+    let decoded = String::from_utf8(decoded).unwrap();
+    let (_, token) = decoded.split_once(':').unwrap();
+    let bearer = format!("Bearer {token}");
+    let created = mcp_call_tool(&app, &session, Some(&bearer), "create_model_catalog_entity", serde_json::json!({
+        "organization_id": org_id.as_uuid(), "kind":"deployment", "slug":"mcp-write-deployment",
+        "body":{"provider":provider_slug,"model_id":"mcp-model","compatibility_profile":"openai-chat-completions-v1","capabilities":["tool_calling"],"max_concurrency":1,"enabled":false}
+    })).await;
+    let entity = &created["result"]["structuredContent"];
+    assert!(entity["id"].is_string(), "agent-created deployment: {created}");
+    let id = entity["id"].as_str().unwrap();
+
+    let refused = mcp_call_tool(&app, &session, Some(&bearer), "update_model_catalog_entity", serde_json::json!({
+        "id":id,"expected_version":1,"body":{"provider":provider_slug,"model_id":"mcp-model","compatibility_profile":"openai-chat-completions-v1","capabilities":["tool_calling"],"max_concurrency":1,"enabled":true}
+    })).await;
+    assert!(refused["error"].is_object() || refused["result"]["isError"] == true, "enable before verification must be refused: {refused}");
+    let risk = mcp_call_tool(&app, &session, Some(&bearer), "update_model_catalog_entity", serde_json::json!({
+        "id":id,"expected_version":1,"body":{"provider":provider_slug,"model_id":"mcp-model","compatibility_profile":"openai-chat-completions-v1","capabilities":["tool_calling"],"max_concurrency":1,"enabled":true},"accept_unverified":true
+    })).await;
+    assert_eq!(risk["result"]["isError"], true, "accept_unverified must be rejected by the tool schema: {risk}");
+
+    let verified = mcp_call_tool(&app, &session, Some(&bearer), "verify_model_deployment", serde_json::json!({"id":id})).await;
+    assert_eq!(verified["result"]["structuredContent"]["ok"], true, "verification result: {verified}");
+    let enabled = mcp_call_tool(&app, &session, Some(&bearer), "update_model_catalog_entity", serde_json::json!({
+        "id":id,"expected_version":1,"body":{"provider":provider_slug,"model_id":"mcp-model","compatibility_profile":"openai-chat-completions-v1","capabilities":["tool_calling"],"max_concurrency":1,"enabled":true}
+    })).await;
+    assert_eq!(enabled["result"]["structuredContent"]["version"], 2, "verified deployment can be enabled: {enabled}");
+    assert!(chat_calls.load(Ordering::SeqCst) > 0, "verification must contact the fake provider");
+    let audit: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE topic = $1 AND repo_id = $2 AND payload->>'action' = 'versioned'")
+        .bind(events::MODEL_CATALOG_CHANGED_TOPIC).bind(org_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
+    assert_eq!(audit, 1, "agent version writes are audited through the shared service");
+    assert!(!enabled.to_string().contains("mcp-write-key"), "the agent response must not expose secret references");
+}
+
+#[tokio::test]
 async fn agent_cannot_create_image_registry_or_mcp_connection() {
     let (_state, app, org_id, agent, human, _guard) = boundary_fixture().await;
     let uri = format!("/orgs/{}/model-catalog", org_id.as_uuid());
