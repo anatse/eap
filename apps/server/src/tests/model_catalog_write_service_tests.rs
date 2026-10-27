@@ -43,6 +43,7 @@ async fn rest_and_the_write_service_leave_identical_effects() {
             body: provider("http://svc/v1"),
             accept_unverified: false,
             reason: None,
+            actor_kind: crate::model_catalog_write::CatalogActorKind::Human,
         },
     )
     .await
@@ -64,6 +65,7 @@ async fn rest_and_the_write_service_leave_identical_effects() {
             body: service_deployment_body.clone(),
             accept_unverified: false,
             reason: None,
+            actor_kind: crate::model_catalog_write::CatalogActorKind::Human,
         },
     )
     .await
@@ -123,6 +125,7 @@ async fn rest_and_the_write_service_leave_identical_effects() {
             body: provider("http://svc/v2"),
             accept_unverified: false,
             reason: None,
+            actor_kind: crate::model_catalog_write::CatalogActorKind::Human,
         },
     )
     .await
@@ -145,6 +148,7 @@ async fn rest_and_the_write_service_leave_identical_effects() {
             body: provider("http://svc/v3"),
             accept_unverified: false,
             reason: None,
+            actor_kind: crate::model_catalog_write::CatalogActorKind::Human,
         },
     )
     .await;
@@ -170,6 +174,7 @@ async fn rest_and_the_write_service_leave_identical_effects() {
             body: enabled(service_deployment_body),
             accept_unverified: false,
             reason: None,
+            actor_kind: crate::model_catalog_write::CatalogActorKind::Human,
         },
     )
     .await

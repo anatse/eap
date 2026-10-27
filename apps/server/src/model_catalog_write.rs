@@ -12,7 +12,7 @@
 use crate::state::AppState;
 /// The specs the trait shares with the tools; re-exported so every server-side
 /// caller names one path for them.
-pub use agentgw::model_catalog_service::{CatalogCreateSpec, CatalogVersionSpec};
+pub use agentgw::model_catalog_service::{CatalogActorKind, CatalogCreateSpec, CatalogVersionSpec, agent_catalog_write_refusal};
 use common::{Error, SecretId};
 use metadata::{CatalogEntity, CatalogKind};
 use serde_json::Value;
@@ -27,6 +27,11 @@ use uuid::Uuid;
 /// then the write, then the `created` audit event.
 pub(crate) async fn create_catalog_entity(state: &AppState, actor: &str, spec: CatalogCreateSpec) -> Result<CatalogEntity, Error> {
     let org_id = spec.org_id;
+    if spec.actor_kind == CatalogActorKind::Agent
+        && let Some(reason) = agent_catalog_write_refusal(spec.kind, spec.accept_unverified)
+    {
+        return Err(Error::InvalidInput(reason.into()));
+    }
     if spec.kind == CatalogKind::McpConnection {
         return Err(Error::InvalidInput("register MCP connections through /orgs/{id}/mcp-connections".into()));
     }
@@ -61,6 +66,11 @@ pub(crate) async fn create_catalog_entity(state: &AppState, actor: &str, spec: C
 /// audit event carries the actor.
 pub(crate) async fn new_catalog_entity_version(state: &AppState, actor: &str, current: &CatalogEntity, spec: CatalogVersionSpec) -> Result<CatalogEntity, Error> {
     let (id, org_id, kind) = (current.id, current.org_id, current.kind);
+    if spec.actor_kind == CatalogActorKind::Agent
+        && let Some(reason) = agent_catalog_write_refusal(kind, spec.accept_unverified)
+    {
+        return Err(Error::InvalidInput(reason.into()));
+    }
     if kind == CatalogKind::McpConnection {
         return Err(Error::InvalidInput("edit MCP connections through the organization MCP connection API".into()));
     }

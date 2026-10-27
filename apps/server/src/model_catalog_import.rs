@@ -210,6 +210,7 @@ pub fn plan(catalog: &DispatchCatalog) -> Result<Vec<Planned>, String> {
 pub async fn import(State(state): State<AppState>, headers: axum::http::HeaderMap, Path(org_id): Path<Uuid>, body: axum::body::Bytes) -> Result<Json<ImportSummary>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     let claims = require_admin(&state, claims, org_id, None).await?;
+    crate::model_catalog::require_human_catalog_action(&state, &headers, org_id, &claims.subject, "only a person may import the model catalog").await?;
     let (catalog, planned) = plan_import_payload(&body).map_err(|e| (StatusCode::BAD_REQUEST, e).into_response())?;
     let existing = state.model_catalog.list(None, None).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
     let mut summary = ImportSummary { skipped: skipped_profiles(&catalog), ..ImportSummary::default() };
