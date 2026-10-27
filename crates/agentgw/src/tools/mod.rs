@@ -2,6 +2,7 @@
 
 mod agent_run;
 mod agent_profile;
+mod model_catalog;
 mod change_write;
 mod code;
 mod conversation;
