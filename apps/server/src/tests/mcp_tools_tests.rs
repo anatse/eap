@@ -208,7 +208,7 @@ use super::*;
         // touches git.
         let merge_commit_oid = common::Oid::new("a".repeat(40)).unwrap();
         merge_requests.merge_into(mr_id, merge_commit_oid.clone()).await.unwrap();
-        mr_reviews.submit_review(uuid::Uuid::new_v4(), mr_id, "bob", metadata::ReviewState::Approved, metadata::ReviewAuthorKind::Human).await.unwrap();
+        mr_reviews.submit_review(uuid::Uuid::new_v4(), mr_id, "bob", metadata::ReviewState::Approved, metadata::ReviewAuthorKind::Human, None).await.unwrap();
         task_references.upsert_reference(uuid::Uuid::new_v4(), repo_id, &merge_commit_oid, "ACME-7", "acme").await.unwrap();
 
         // Two decision records: one attached directly to the commit sha,
