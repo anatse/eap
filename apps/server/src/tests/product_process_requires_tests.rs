@@ -461,6 +461,43 @@ use super::*;
         assert_eq!(gate.stage().await, "acceptance", "the passed check opens the review transition on the next completion");
     }
 
+    /// The transition out of review requires a Dev verification of the commit and a person's approval of the merge request head.
+    fn with_review_requires(process: &str) -> String {
+        let edited = process.replacen(
+            "    to: acceptance\n    kind: forward\n    condition: review_resolved\n",
+            "    to: acceptance\n    kind: forward\n    condition: review_resolved\n    requires:\n      - kind: dev_verified\n      - kind: review_approved\n",
+            1,
+        );
+        assert_ne!(edited, process, "the requirements must apply to the real document");
+        edited
+    }
+
+    /// The transition out of the observed `dev_verification` stage requires a Dev verification the platform cannot apply there.
+    fn with_dev_stage_requires(process: &str) -> String {
+        let edited = process.replacen(
+            "    to: review\n    kind: forward\n    condition: dev_verified\n",
+            "    to: review\n    kind: forward\n    condition: dev_verified\n    requires:\n      - kind: dev_verified\n",
+            1,
+        );
+        assert_ne!(edited, process, "the requirement must apply to the real document");
+        edited
+    }
+
+    /// What the Dev verification producer writes (`dev_verification.completed`, evidence-producers 1.2), written the way it writes it.
+    async fn record_dev_verification(gate: &Gate, sha: &str, status: &str, versions_match: bool) -> Uuid {
+        metadata::evidence::record(&gate.state.db_pool, &metadata::evidence::NewEvidence {
+            repo_id: gate.repo_id,
+            subject_kind: metadata::evidence::SubjectKind::Commit,
+            subject_ref: sha.to_owned(),
+            predicate_type: "dev_verification.completed".to_owned(),
+            predicate: serde_json::json!({ "status": status, "versions_match": versions_match, "session_id": Uuid::new_v4() }),
+            produced_by_kind: metadata::evidence::ProducerKind::Execution,
+            produced_by_id: Uuid::new_v4().to_string(),
+            repository_change_id: Some(gate.change_id),
+            agent_task_id: None,
+        }).await.unwrap().id
+    }
+
     #[tokio::test]
     async fn the_explanation_names_the_row_that_closes_a_requirement_and_the_gap_of_the_open_one() {
         let gate = Gate::start(with_two_requires(&with_problem_after_phase(CHECKED_IN))).await;
@@ -570,4 +607,110 @@ use super::*;
         let kinds = statements(second).await.iter().map(|row| row["author_kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert_eq!(kinds, ["human", "agent"], "the statement names who decided: a person over REST, an agent through its token");
         assert_eq!(states(&statements(first).await), ["approved", "changes_requested"], "the old head's statements are as they were");
+    }
+
+    /// evidence-producers REQ-EVP-003, task 2.2: on the transition after review, a person's approval alone does not advance the process
+    /// while a Dev verification is missing; the refusal names the requirement; after the verification the next completion advances it, and the
+    /// explanation points at the rows that closed each requirement.
+    #[tokio::test]
+    async fn an_approved_review_waits_for_the_dev_verification_and_the_explanation_names_both_rows() {
+        let process = with_review_requires(&with_problem_after_phase(CHECKED_IN))
+            .replacen(
+                "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n",
+                "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n    after_skills:\n      - skillset: requires-gate-notes\n        version: 1\n    agent:\n      profile_id: openai-compatible-explore-worker\n      profile_version: 1\n      backend: kubernetes_job\n",
+                1,
+            );
+        assert!(process.contains("profile_version: 1\n      backend: kubernetes_job"), "the review stage has an agent for its hooks");
+        let gate = Gate::start(process).await;
+        let sha = gate.link_commit("agent/requires-gate/review-kinds").await;
+        for (phase_name, task_id, task_change_id) in gate.phase_tasks.clone() {
+            gate.run_phase(&phase_name, task_id, task_change_id).await;
+        }
+        let repo = gate.repo_id.as_uuid();
+        let mr_id = Uuid::new_v4();
+        sqlx::query("UPDATE product_process_execution SET current_stage_id = 'review' WHERE id = $1").bind(gate.execution_id).execute(&gate.state.db_pool).await.unwrap();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1,$2,$2,'main','agent/requires-gate/review-kinds','Requires kinds review','alice','open')")
+            .bind(mr_id).bind(repo).execute(&gate.state.db_pool).await.unwrap();
+        sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1").bind(gate.phase_tasks[0].1).bind(mr_id).execute(&gate.state.db_pool).await.unwrap();
+
+        // A person approves over the real route: that writes review.submitted on the head, and nothing else yet.
+        let (review_status, review) = post_json_as(&gate.app, Some(&gate.auth), &format!("/repos/{repo}/merge-requests/{mr_id}/reviews"), serde_json::json!({"state":"approved"})).await;
+        assert_eq!(review_status, StatusCode::OK, "{review}");
+        let review_id = Uuid::parse_str(review["id"].as_str().unwrap()).unwrap();
+        assert!(gate.state.spec.queue_product_process_human_review_hooks(gate.execution_id, review_id, mr_id).await.unwrap(), "the approved review queues its hook");
+        let (hook_task, hook_change): (Uuid, Uuid) = sqlx::query_as(
+            "SELECT task.id, task.repository_change_id FROM product_process_phase_invocation phase JOIN agent_task task ON task.id = phase.agent_task_id
+              WHERE phase.execution_id = $1 AND phase.stage_id = 'review' AND phase.phase = 'after'",
+        ).bind(gate.execution_id).fetch_one(&gate.state.db_pool).await.unwrap();
+        gate.finish_run("review-after", hook_task, hook_change).await;
+
+        let (refused_status, refused) = gate.complete_rest(hook_task).await;
+        assert_eq!(refused_status, StatusCode::CONFLICT, "{refused}");
+        let text = refused.to_string();
+        assert!(text.contains(&format!("transition review_to_acceptance from review to acceptance waits for unmet requirements: dev_verified (no statement on {sha})")), "the refusal names the open requirement and only that one: {refused}");
+        assert!(!text.contains("review_approved"), "the person's approval already closes its requirement: {refused}");
+        assert_eq!(gate.stage().await, "review");
+
+        // The explanation of the waiting transition: review_approved closed by the approval row, dev_verified open with its gap.
+        let (status, waiting) = gate.explain_as(Some(&gate.auth), "review_to_acceptance").await;
+        assert_eq!(status, StatusCode::OK, "{waiting}");
+        assert_eq!((waiting["requirements_met"].as_bool(), waiting["enforcement"]["mode"].as_str()), (Some(false), Some("enforced")), "{waiting}");
+        let [dev_req, review_req] = &waiting["requirements"].as_array().unwrap()[..] else { panic!("two requirements in the order of the definition: {waiting}") };
+        assert_eq!((dev_req["requirement"]["kind"].as_str(), dev_req["closed"].as_bool(), dev_req["gaps"][0]["gap"].as_str()), (Some("dev_verified"), Some(false), Some("no_statement")), "{dev_req}");
+        let approval: Uuid = sqlx::query_scalar("SELECT id FROM evidence WHERE repo_id = $1 AND subject_ref = $2 AND predicate_type = 'review.submitted'").bind(repo).bind(&sha).fetch_one(&gate.state.db_pool).await.unwrap();
+        assert_eq!((review_req["requirement"]["kind"].as_str(), review_req["closed"].as_bool()), (Some("review_approved"), Some(true)), "{review_req}");
+        assert_eq!((review_req["closed_by"][0]["evidence_id"].as_str(), review_req["closed_by"][0]["predicate_type"].as_str()), (Some(approval.to_string().as_str()), Some("review.submitted")), "{review_req}");
+
+        // A verification that found another version does not close it: a different gap, the same refusal.
+        let contaminated = record_dev_verification(&gate, &sha, "contaminated", false).await;
+        let (_, red) = gate.explain_as(Some(&gate.auth), "review_to_acceptance").await;
+        assert_eq!((red["requirements"][0]["gaps"][0]["gap"].as_str(), red["requirements"][0]["gaps"][0]["evidence_id"].as_str()), (Some("not_passed"), Some(contaminated.to_string().as_str())), "{red}");
+
+        // A verified stand closes it; the explanation names both rows; the next completion advances.
+        let verified = record_dev_verification(&gate, &sha, "succeeded", true).await;
+        let (_, green) = gate.explain_as(Some(&gate.auth), "review_to_acceptance").await;
+        assert_eq!(green["requirements_met"], true, "{green}");
+        assert_eq!(green["requirements"][0]["closed_by"][0]["evidence_id"], verified.to_string(), "{green}");
+        assert_eq!(green["requirements"][1]["closed_by"][0]["evidence_id"], approval.to_string(), "{green}");
+        assert_eq!(gate.stage().await, "review", "the explanation decides nothing");
+        gate.complete(hook_task).await;
+        assert_eq!(gate.stage().await, "acceptance", "with the verification recorded, the next completion advances the process");
+    }
+
+    /// A request for changes after the approval takes `review_approved` away again, and the refusal says so.
+    #[tokio::test]
+    async fn a_request_for_changes_on_the_head_reopens_review_approved_in_the_explanation() {
+        let gate = Gate::start(with_review_requires(CHECKED_IN)).await;
+        let sha = gate.link_commit("agent/requires-gate/review-changes").await;
+        let repo = gate.repo_id.as_uuid();
+        let mr_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1,$2,$2,'main','agent/requires-gate/review-changes','Requires kinds changes','alice','open')")
+            .bind(mr_id).bind(repo).execute(&gate.state.db_pool).await.unwrap();
+        let uri = format!("/repos/{repo}/merge-requests/{mr_id}/reviews");
+        record_dev_verification(&gate, &sha, "succeeded", true).await;
+        let (status, _) = post_json_as(&gate.app, Some(&gate.auth), &uri, serde_json::json!({"state":"approved"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, met) = gate.explain_as(Some(&gate.auth), "review_to_acceptance").await;
+        assert_eq!(met["requirements_met"], true, "{met}");
+        let (status, _) = post_json_as(&gate.app, Some(&gate.auth), &uri, serde_json::json!({"state":"changes_requested"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, reopened) = gate.explain_as(Some(&gate.auth), "review_to_acceptance").await;
+        assert_eq!(reopened["requirements_met"], false, "{reopened}");
+        assert_eq!((reopened["requirements"][0]["closed"].as_bool(), reopened["requirements"][1]["closed"].as_bool()), (Some(true), Some(false)), "{reopened}");
+        assert_eq!(reopened["requirements"][1]["gaps"][0]["gap"], "not_passed", "{reopened}");
+    }
+
+    /// The `dev_verification` stage is derived from observed state, so a `dev_verified` requirement on its transition only reports.
+    #[tokio::test]
+    async fn the_explanation_of_the_observed_dev_stage_says_its_requirement_is_not_applied() {
+        let gate = Gate::start(with_dev_stage_requires(CHECKED_IN)).await;
+        let sha = gate.link_commit("agent/requires-gate/dev-observed").await;
+        record_dev_verification(&gate, &sha, "succeeded", true).await;
+
+        let (status, answer) = gate.explain_as(Some(&gate.auth), "dev_verification_to_review").await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["requirements"][0]["closed"], true, "the Evidence is still read and reported: {answer}");
+        assert_eq!(answer["enforcement"]["mode"], "observed", "{answer}");
+        let note = answer["enforcement"]["note"].as_str().unwrap();
+        assert!(note.contains("stage dev_verification is observed") && note.contains("not applied as a condition of advancing"), "the answer says the requirement does not gate the stage: {note}");
     }
