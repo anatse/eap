@@ -174,12 +174,14 @@ pub mod task_history;
 pub mod edit_scope;
 pub mod context_select;
 pub mod validation_services;
+pub mod model_catalog_service;
 pub mod context_compile;
 pub mod context_manifest;
 pub mod context_search_lane;
 mod jenkins_runner;
 pub mod tool_skills;
 pub mod knowledge_store;
+pub use model_catalog_service::ModelCatalogWriteService;
 mod types;
 pub use types::*;
 mod gateway;
@@ -745,6 +747,9 @@ pub struct AgentGateway {
     /// `None`: validation Jobs run on Kubernetes (see [`ValidationJobRunner`]).
     validation_job_runner: Option<ValidationJobRunner>,
     external_mcp_secret_resolver: Option<Arc<dyn ExternalMcpSecretResolver>>,
+    /// One server-owned write path for model catalog changes, shared by REST
+    /// and the MCP tools added in the next slice.
+    model_catalog_write_service: Option<Arc<dyn model_catalog_service::ModelCatalogWriteService>>,
     /// NF-6 (`tasks/new_features_plan.md`): where `validate_proposed_change`
     /// posts its outcome as a real `mr_status_check` row -- the exact
     /// same trait `apps/server::check_runs`'s own inbound REST route

@@ -17,7 +17,7 @@ pub(super) fn routes(state: &AppState) -> Router<AppState> {
         .route_service(
             "/mcp",
             agentgw::service({
-                let gateway = agentgw::AgentGateway::new(
+                let mut gateway = agentgw::AgentGateway::new(
                 state.db_pool.clone(),
                 state.authorizer.clone(),
                 state.metadata.clone(),
@@ -59,6 +59,7 @@ pub(super) fn routes(state: &AppState) -> Router<AppState> {
             .with_external_mcp_secret_resolver(Arc::new(crate::external_mcp::GatewaySecretResolver::new(
                 state.db_pool.clone(), state.secret_store.clone(),
             )));
+                gateway = gateway.with_model_catalog_write_service(Arc::new(crate::model_catalog_write::AppStateModelCatalogWrite::new(state.clone())));
                 gateway.start_validation_dispatcher();
                 gateway
             },

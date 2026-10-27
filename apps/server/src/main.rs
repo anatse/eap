@@ -39,6 +39,7 @@ mod browse;
 mod commit_comments;
 mod conversations;
 mod model_catalog;
+mod model_catalog_write;
 mod model_catalog_import;
 mod model_gateway_observations;
 mod model_verify;

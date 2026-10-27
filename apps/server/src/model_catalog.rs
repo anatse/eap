@@ -213,24 +213,11 @@ pub struct ListQuery {
     pub include_deleted: bool,
 }
 
-// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
-#[allow(clippy::result_large_err)]
-fn validate_profile_identity(kind: CatalogKind, body: &Value) -> Result<(), Response> {
-    if kind != CatalogKind::Profile {
-        return Ok(());
-    }
-    for field in ["display_name", "purpose"] {
-        if body.get(field).and_then(Value::as_str).is_none_or(|value| value.trim().is_empty()) {
-            return Err(error_response(Error::InvalidInput(format!("profile {field} must not be empty"))));
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn error_response(error: Error) -> Response {
     match error {
         Error::NotFound(message) => (StatusCode::NOT_FOUND, message).into_response(),
         Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+        Error::Unprocessable(message) => (StatusCode::UNPROCESSABLE_ENTITY, message).into_response(),
         Error::Conflict(message) => (StatusCode::CONFLICT, message).into_response(),
         Error::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden").into_response(),
         other => {
@@ -297,26 +284,20 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, Path(org_
     if kind == CatalogKind::McpConnection {
         return Err(error_response(Error::InvalidInput("register MCP connections through /orgs/{id}/mcp-connections".into())));
     }
-    validate_profile_identity(kind, &request.body)?;
-    require_platform_secret(&state, org_id, kind, &request.body).await?;
-    require_known_skill_tools(kind, &request.body)?;
-    require_known_process_stages(kind, &request.body)?;
-    check_assignment(&state, org_id, kind, &request.body).await?;
-    let verified_image;
-    let request_body = if kind == CatalogKind::Image {
-        verified_image = verified_image_body(&state, org_id, &request.body, None).await?;
-        &verified_image
-    } else {
-        &request.body
-    };
-    let gate = verification_gate(&state, org_id, kind, None, &request.body, request.accept_unverified).await?;
-    // An assignment has no name of its own worth typing: it is named by what it says.
-    let slug = if kind == CatalogKind::Assignment && request.slug.trim().is_empty() { assignment_slug(&request.body) } else { request.slug.clone() };
-    let entity = state.model_catalog.create(org_id, kind, &slug, request_body, &claims.subject).await.map_err(error_response)?;
-    if let Gate::Override(hash) = gate {
-        accept_unverified(&state, &entity, &hash, &claims.subject, request.reason.as_deref().unwrap_or("accepted by the administrator")).await;
-    }
-    record(&state, org_id, Some(&entity), "created", &claims.subject).await;
+    let entity = crate::model_catalog_write::create_catalog_entity(
+        &state,
+        &claims.subject,
+        crate::model_catalog_write::CatalogCreateSpec {
+            org_id,
+            kind,
+            slug: request.slug,
+            body: request.body,
+            accept_unverified: request.accept_unverified,
+            reason: request.reason,
+        },
+    )
+    .await
+    .map_err(error_response)?;
     Ok((StatusCode::CREATED, Json(entity.into())))
 }
 
@@ -448,34 +429,19 @@ pub async fn new_version(State(state): State<AppState>, headers: HeaderMap, Path
     if current.kind == CatalogKind::McpConnection {
         return Err(error_response(Error::InvalidInput("edit MCP connections through the organization MCP connection API".into())));
     }
-    validate_profile_identity(current.kind, &request.body)?;
-    require_platform_secret(&state, current.org_id, current.kind, &request.body).await?;
-    require_known_skill_tools(current.kind, &request.body)?;
-    require_known_process_stages(current.kind, &request.body)?;
-    check_assignment(&state, current.org_id, current.kind, &request.body).await?;
-    let verified_image;
-    let request_body = if current.kind == CatalogKind::Image {
-        verified_image = verified_image_body(&state, current.org_id, &request.body, Some(&current.body)).await?;
-        &verified_image
-    } else {
-        &request.body
-    };
-    let gate = verification_gate(&state, current.org_id, current.kind, Some(&current), &request.body, request.accept_unverified).await?;
-    let entity = state.model_catalog.new_version(id, request.expected_version, request_body, &claims.subject).await.map_err(error_response)?;
-    if current.kind == CatalogKind::Deployment {
-        // A catalog version can raise a quota or turn it off. Wake durable
-        // budget waits in the database itself; periodic reconciliation then
-        // covers a controller or event-bus outage.
-        if let Err(error) = sqlx::query("UPDATE managed_job_intent SET budget_retry_at = now(), updated_at = now() WHERE state = 'waiting_budget'")
-            .execute(&state.db_pool).await
-        {
-            tracing::error!(%error, deployment_id = %id, "failed to wake managed budget waits after deployment change");
-        }
-    }
-    if let Gate::Override(hash) = gate {
-        accept_unverified(&state, &entity, &hash, &claims.subject, request.reason.as_deref().unwrap_or("accepted by the administrator")).await;
-    }
-    record(&state, entity.org_id, Some(&entity), "versioned", &claims.subject).await;
+    let entity = crate::model_catalog_write::new_catalog_entity_version(
+        &state,
+        &claims.subject,
+        &current,
+        crate::model_catalog_write::CatalogVersionSpec {
+            expected_version: request.expected_version,
+            body: request.body,
+            accept_unverified: request.accept_unverified,
+            reason: request.reason,
+        },
+    )
+    .await
+    .map_err(error_response)?;
     Ok(Json(entity.into()))
 }
 
@@ -527,31 +493,6 @@ pub async fn history(State(state): State<AppState>, headers: HeaderMap, Path(id)
 }
 
 
-
-#[cfg(test)]
-// Test fixtures deliberately assert by panicking and index their known response shape.
-#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
-mod profile_identity_tests {
-    use super::*;
-
-    #[test]
-    fn a_profile_needs_a_display_name_and_purpose() {
-        let kind = CatalogKind::Profile;
-        let missing = serde_json::json!({});
-        assert_eq!(validate_profile_identity(kind, &missing).unwrap_err().status(), StatusCode::BAD_REQUEST);
-
-        let blank = serde_json::json!({"display_name": "  ", "purpose": "coding"});
-        assert_eq!(validate_profile_identity(kind, &blank).unwrap_err().status(), StatusCode::BAD_REQUEST);
-
-        let valid = serde_json::json!({"display_name": "Code worker", "purpose": "Implement repository tasks"});
-        assert!(validate_profile_identity(kind, &valid).is_ok());
-    }
-
-    #[test]
-    fn non_profile_catalog_entities_do_not_require_profile_metadata() {
-        assert!(validate_profile_identity(CatalogKind::Provider, &serde_json::json!({})).is_ok());
-    }
-}
 
 // ---- provider keys (REQ-MPA-003) -------------------------------------------
 //
@@ -763,20 +704,6 @@ pub(crate) fn process_stage_problem(body: &Value, registered_tools: &[String]) -
         }
     }
     None
-}
-
-/// Applies [`process_stage_problem`] to a `process-definition` about to be written.
-// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
-#[allow(clippy::result_large_err)]
-pub(crate) fn require_known_process_stages(kind: CatalogKind, body: &Value) -> Result<(), Response> {
-    if kind != CatalogKind::Process {
-        return Ok(());
-    }
-    let registered: Vec<String> = agentgw::AgentGateway::registered_tool_names().into_iter().map(|tool| tool.name).collect();
-    match process_stage_problem(body, &registered) {
-        Some(problem) => Err(error_response(Error::InvalidInput(problem))),
-        None => Ok(()),
-    }
 }
 
 /// A provider that points at a platform-held key must point at one that exists
@@ -1110,58 +1037,6 @@ async fn provider_body(state: &AppState, org_id: Uuid, deployment: &Value) -> Re
         .find(|p| p.slug == slug)
         .map(|p| p.body)
         .ok_or_else(|| error_response(Error::InvalidInput(format!("provider {slug} does not exist in this organization"))))
-}
-
-pub(crate) enum Gate {
-    /// Nothing to check: not an enabled deployment, or the check already stands.
-    Open,
-    /// The administrator chose to enable without a passing check.
-    Override(String),
-}
-
-/// A deployment may be enabled only when its current configuration has passed
-/// verification, or an administrator has recorded a decision to accept it.
-// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
-#[allow(clippy::result_large_err)]
-// JSON Value reads return Null for absent keys; writes use constructed or validated objects.
-#[allow(clippy::indexing_slicing)]
-pub(crate) async fn verification_gate(state: &AppState, org_id: Uuid, kind: CatalogKind, previous: Option<&CatalogEntity>, body: &Value, accept: bool) -> Result<Gate, Response> {
-    if kind != CatalogKind::Deployment || body["enabled"].as_bool() != Some(true) {
-        return Ok(Gate::Open);
-    }
-    let provider = provider_body(state, org_id, body).await?;
-    let hash = verification_hash(body, &provider);
-    // Already enabled and the verified configuration did not change.
-    if let Some(prev) = previous
-        && prev.body["enabled"].as_bool() == Some(true) {
-            let prev_provider = provider_body(state, org_id, &prev.body).await?;
-            if verification_hash(&prev.body, &prev_provider) == hash {
-                return Ok(Gate::Open);
-            }
-        }
-    if let Some(prev) = previous {
-        let standing: Option<(bool, Option<String>, bool)> = sqlx::query_as("SELECT ok, accepted_by, usage_confirmed FROM catalog_verification WHERE entity_id = $1 AND config_hash = $2")
-            .bind(prev.id)
-            .bind(&hash)
-            .fetch_optional(&state.db_pool)
-            .await
-            .map_err(|e| error_response(Error::Other(e.to_string())))?;
-        if let Some((ok, accepted_by, usage_confirmed)) = standing {
-            let requires_usage = body.get("token_limit").and_then(Value::as_i64).is_some();
-            if (ok || accepted_by.is_some()) && (!requires_usage || usage_confirmed) {
-                return Ok(Gate::Open);
-            }
-        }
-    }
-    if accept {
-        if body.get("token_limit").and_then(Value::as_i64).is_some() {
-            return Err(error_response(Error::InvalidInput("risk acceptance cannot enable a token quota until model verification confirms complete usage".into())));
-        }
-        return Ok(Gate::Override(hash));
-    }
-    Err(error_response(Error::InvalidInput(
-        "a deployment is enabled only after its configuration has passed verification: verify it (POST /model-catalog/{id}/verify), or accept the risk explicitly".into(),
-    )))
 }
 
 pub(crate) async fn accept_unverified(state: &AppState, entity: &CatalogEntity, hash: &str, actor: &str, reason: &str) {
@@ -1597,72 +1472,6 @@ pub(crate) fn hash_for(deployment: &Value, provider: &Value) -> String {
 
 // ---- who may use a profile (REQ-MPA-006) ------------------------------------
 
-fn assignment_slug(body: &Value) -> String {
-    let scope = &body["scope"];
-    let kind = scope["kind"].as_str().unwrap_or("scope");
-    let id = scope["id"].as_str().unwrap_or_default();
-    let raw = format!("{}-v{}-{}-{}-{}", body["profile_id"].as_str().unwrap_or("profile"), body["profile_version"], body["effect"].as_str().unwrap_or("allow"), kind, id.chars().take(8).collect::<String>());
-    let mut out = String::new();
-    for c in raw.to_lowercase().chars() {
-        if c.is_ascii_lowercase() || c.is_ascii_digit() {
-            out.push(c);
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    out.trim_matches('-').chars().take(63).collect::<String>().trim_end_matches('-').to_owned()
-}
-
-/// An assignment reaches only what its organization owns: itself, or one of its
-/// repositories; and it names the profile's current version, so it cannot
-/// silently point at a version that has been replaced.
-// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
-#[allow(clippy::result_large_err)]
-async fn check_assignment(state: &AppState, org_id: Uuid, kind: CatalogKind, body: &Value) -> Result<(), Response> {
-    if kind != CatalogKind::Assignment {
-        return Ok(());
-    }
-    let scope = &body["scope"];
-    let scope_id = scope["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).unwrap_or_default();
-    match scope["kind"].as_str() {
-        Some("organization") if scope_id != org_id => {
-            return Err(error_response(Error::InvalidInput("an assignment can name only its own organization".into())));
-        }
-        Some("subtree") => {
-            let belongs: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM organization scope JOIN organization owner ON owner.id = $1 WHERE scope.id = $2 AND scope.path <@ owner.path)",
-            )
-            .bind(org_id)
-            .bind(scope_id)
-            .fetch_one(&state.db_pool)
-            .await
-            .map_err(|e| error_response(Error::Other(e.to_string())))?;
-            if !belongs {
-                return Err(error_response(Error::InvalidInput("the subtree must be this organization or one of its descendants".into())));
-            }
-        }
-        Some("repository") => {
-            let owner: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1")
-                .bind(scope_id)
-                .fetch_optional(&state.db_pool)
-                .await
-                .map_err(|e| error_response(Error::Other(e.to_string())))?;
-            if owner.and_then(|o| o.0) != Some(org_id) {
-                return Err(error_response(Error::InvalidInput("the repository does not belong to this organization".into())));
-            }
-        }
-        _ => {}
-    }
-    let profile_id = body["profile_id"].as_str().unwrap_or_default();
-    let profiles = state.model_catalog.list(Some(org_id), Some(CatalogKind::Profile)).await.map_err(error_response)?;
-    let Some(profile) = profiles.iter().find(|p| p.slug == profile_id) else {
-        return Err(error_response(Error::InvalidInput(format!("profile {profile_id} does not exist in this organization"))));
-    };
-    if body["profile_version"].as_i64() != Some(i64::from(profile.version)) {
-        return Err(error_response(Error::InvalidInput(format!("profile {profile_id} is at version {}; an assignment names its current version", profile.version))));
-    }
-    Ok(())
-}
 
 // ---- no key of a deployment leaves the platform for a run (REQ-MGW-001) --------
 //

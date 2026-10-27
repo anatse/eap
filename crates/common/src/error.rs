@@ -14,6 +14,9 @@ pub enum Error {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    #[error("unprocessable entity: {0}")]
+    Unprocessable(String),
+
     /// The caller is authenticated but not *authorized* for this action on
     /// this resource (P1-5, `ARCHITECTURE.md` §4.4a). Deliberately distinct
     /// from [`Error::NotFound`] and [`Error::InvalidInput`]: `apps/server`
