@@ -50,5 +50,5 @@
 
 ## 5. Как перепроверить
 
-`python3 -I openspec/changes/harness-token-economy/evidence/journal_stats.py <journal.json>` разбирает журнал run'а; кэш-поля читаются из `model_response.body.usage`. Run'ы, на которых получены цифры выше, перечислены в
+`python3 -I openspec/changes/archive/2026-10-27-harness-token-economy/evidence/journal_stats.py <journal.json>` разбирает журнал run'а; кэш-поля читаются из `model_response.body.usage`. Run'ы, на которых получены цифры выше, перечислены в
 таблицах трёх файлов замера. Образ worker для повторения: `localhost:5000/agents/managed-agent-worker@sha256:93352343f0b4103baf269c0bfcdd753ed0db38a9ae2e3ce4f3dde1d67c1984bb` (master `91ca9f3e8`).

@@ -257,6 +257,6 @@ task_id=…`, поэтому общий префикс двух run'ов — 496
 ## Как перепроверить
 
 Сохранить каждую страницу `get_agent_run_journal` (limit 200, одна страница на run) в файл и выполнить
-`python3 -I openspec/changes/harness-token-economy/evidence/codex_counterfactuals.py <journal.json> …`. Скрипт печатает цены run'а, раунды с
+`python3 -I openspec/changes/archive/2026-10-27-harness-token-economy/evidence/codex_counterfactuals.py <journal.json> …`. Скрипт печатает цены run'а, раунды с
 долей кэша меньше 50% и причину (сменились ли `origin`, `tools`, `tool_choice`), контрфакты для плана и усечения и долю порога сжатия Codex.
 Исходники Codex — `https://raw.githubusercontent.com/openai/codex/970111f6cb62cc02fe36a82ea7d71b37a2889c97/codex-rs/<путь>`.
