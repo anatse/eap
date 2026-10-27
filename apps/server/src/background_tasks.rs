@@ -411,6 +411,8 @@ pub(crate) fn spawn_all(cfg: &AppConfig, state: &AppState) {
         state.agent_run_feedback.clone(),
     );
     product_process_human_gate::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone());
+    // evidence-gated-transitions: a recorded statement about a commit decides again the transitions that wait for it.
+    product_process_evidence::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone());
 
     // A Dev verification that had to wait runs when its lease is promoted; this also expires the leases of
     // holders that are gone, so a queue does not wait on a deadline nobody enforces.

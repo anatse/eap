@@ -13,6 +13,10 @@ pub const OUTBOX_NOTIFY_CHANNEL: &str = "platform_outbox";
 /// Topic of the push event. `apps/server/src/events.rs` re-exports it, so the producer and every consumer name one string.
 pub const REPOSITORY_UPDATED_TOPIC: &str = "repository-updated";
 
+/// `evidence-gated-transitions`: one statement about a commit was recorded. Payload `{repo_id, evidence_id, sha}`, keyed by the sha. Its
+/// consumer decides again the process transitions that wait for `requires` on that commit; [`crate::evidence::record`] writes it.
+pub const EVIDENCE_RECORDED_TOPIC: &str = "evidence-recorded";
+
 /// Writes one generic `outbox` row and wakes the relay. `executor` may be a transaction, so the row commits or rolls back with the
 /// caller's own insert. The insert and the notification are one statement: a rolled-back event cannot wake the relay for a row that
 /// never existed (`NOTIFY` is delivered only after commit).

@@ -303,6 +303,40 @@ use super::*;
         assert_eq!(gate.stage().await, "hypothesis", "the passed check on the change's only commit opens the transition");
     }
 
+    /// The event a recorded check writes decides the waiting transition again, without another completion: a red check leaves the
+    /// stage, a green one opens it. The event is the one the real producer wrote in the transaction of the check; only the Kafka hop
+    /// between the outbox and the consumer is skipped, and the payload handed to the consumer is the outbox row itself.
+    #[tokio::test]
+    async fn a_recorded_check_decides_the_waiting_transition_again_without_another_completion() {
+        let gate = Gate::start(with_problem_requires(&with_problem_after_phase(CHECKED_IN))).await;
+        let sha = gate.link_commit("agent/requires-gate/event").await;
+        for (phase_name, task_id, task_change_id) in gate.phase_tasks.clone() {
+            gate.run_phase(&phase_name, task_id, task_change_id).await;
+        }
+        assert_eq!(gate.stage().await, "problem", "the transition waits for ci/unit");
+
+        let deliver_last_event = || async {
+            let payload: serde_json::Value = sqlx::query_scalar(
+                "SELECT payload FROM outbox WHERE repo_id = $1 AND topic = $2 AND event_key = $3 ORDER BY created_at DESC, id DESC LIMIT 1",
+            ).bind(gate.repo_id.as_uuid()).bind(events::EVIDENCE_RECORDED_TOPIC).bind(&sha).fetch_one(&gate.state.db_pool).await
+                .expect("the recorded check wrote its evidence event");
+            assert_eq!(payload["sha"], sha.as_str(), "{payload}");
+            let outcome = crate::product_process_evidence::handle(&serde_json::to_vec(&payload).unwrap(), &gate.state.db_pool).await;
+            assert!(matches!(outcome, dlq::HandlerOutcome::Handled), "the consumer handles the event");
+        };
+
+        gate.post_check(&sha, "failure").await;
+        deliver_last_event().await;
+        assert_eq!(gate.stage().await, "problem", "a red check keeps the transition closed");
+
+        gate.post_check(&sha, "success").await;
+        deliver_last_event().await;
+        assert_eq!(gate.stage().await, "hypothesis", "the green check opens the transition through its event alone");
+
+        deliver_last_event().await;
+        assert_eq!(gate.stage().await, "hypothesis", "a redelivered event changes nothing");
+    }
+
     /// 2.1, the site without an after phase: the Explore result is kept, the stage waits, and the completion of the main phase is
     /// where the transition is refused and later decided again.
     #[tokio::test]
