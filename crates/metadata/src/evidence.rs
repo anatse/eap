@@ -257,6 +257,23 @@ pub async fn list<'e>(executor: impl PgExecutor<'e>, repo_id: RepoId, filter: &E
     Ok(rows.into_iter().map(Evidence::from).collect())
 }
 
+/// Every statement about any of `shas`, oldest first, whoever wrote it and whatever change it names: a check on a commit is about the
+/// commit. Unlike [`list`] there is no limit, because a reader that decides by the last statement per question (the transition gate of
+/// `evidence-gated-transitions`) must not lose a statement to a page boundary.
+pub async fn list_for_commits<'e>(executor: impl PgExecutor<'e>, repo_id: RepoId, shas: &[String]) -> Result<Vec<Evidence>> {
+    let rows: Vec<EvidenceRow> = sqlx::query_as(
+        "SELECT id, digest, repo_id, subject_kind, subject_ref, predicate_type, predicate, produced_by_kind, produced_by_id, repository_change_id, agent_task_id, produced_at \
+         FROM evidence WHERE repo_id = $1 AND subject_kind = 'commit' AND subject_ref = ANY($2) \
+         ORDER BY produced_at, id",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(shas)
+    .fetch_all(executor)
+    .await
+    .map_err(|error| Error::Other(format!("evidence persistence failed: {error}")))?;
+    Ok(rows.into_iter().map(Evidence::from).collect())
+}
+
 /// A question that a statement answers yes to.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

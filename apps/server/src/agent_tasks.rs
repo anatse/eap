@@ -664,18 +664,26 @@ pub async fn complete_task(State(state): State<AppState>, headers: HeaderMap, Pa
     };
     match state.agent_tasks.complete(task_id, &claims.subject).await {
         Ok(task) => {
-            if let Err(error) = spec::SpecStore::new(state.db_pool.clone()).complete_product_process_phase_task(task_id).await {
-                tracing::error!(%error, %task_id, "failed to advance completed product-process phase");
-            }
+            let advanced = spec::SpecStore::new(state.db_pool.clone()).complete_product_process_phase_task(task_id).await;
+            // The task is done either way, so its status change is announced before a refused transition is answered.
             publish_task_status_changed(&state, &task, existing.status.as_str()).await;
             announce_unblocked_dependents(&state, task.id).await;
-            Json(AgentTaskResponse::from(task)).into_response()
+            match advanced {
+                Ok(_) => Json(AgentTaskResponse::from(task)).into_response(),
+                // evidence-gated-transitions 2.1: a transition waiting for unmet `requires` is answered, not only logged, as over MCP.
+                Err(error) => {
+                    tracing::warn!(%error, %task_id, "completed product-process phase did not advance");
+                    error_response(error)
+                }
+            }
         }
         Err(e) => {
             // A retry also reconciles the durable phase checkpoint if the
-            // task completion committed before a prior phase-finalization error.
+            // task completion committed before a prior phase-finalization error,
+            // and decides again a transition that waited for its `requires`.
             if let Err(error) = spec::SpecStore::new(state.db_pool.clone()).complete_product_process_phase_task(task_id).await {
-                tracing::error!(%error, %task_id, "failed to reconcile completed product-process phase");
+                tracing::warn!(%error, %task_id, "failed to reconcile completed product-process phase");
+                return error_response(error);
             }
             error_response(e)
         },

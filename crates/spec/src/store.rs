@@ -704,6 +704,49 @@ async fn load_product_process_execution(
         .map_err(|error| Error::Other(format!("failed to read idempotent product-process execution: {error}")))
 }
 
+/// `evidence-gated-transitions` 2.1 (REQ-EGT-002): the `requires` of `transition` that the Evidence of the execution's change does not
+/// close. A transition without `requires` reads nothing. The commits are every commit the platform linked to the execution's change
+/// through `agent_provenance` (EGT-D6), the set the delivery observation reads; the change is the execution's own, never the change of
+/// the phase task, which for hook tasks is the repository's operations change and links other changes' work.
+async fn unmet_transition_requirements(
+    conn: &mut sqlx::PgConnection,
+    repo_id: Uuid,
+    repository_change_id: Uuid,
+    transition: &crate::ProductProcessTransition,
+) -> Result<Vec<crate::RequirementStatus>> {
+    if transition.requires.is_empty() {
+        return Ok(Vec::new());
+    }
+    let commits: Vec<String> = sqlx::query_scalar(
+        "SELECT commit_sha FROM agent_provenance
+          WHERE repo_id = $1 AND repository_change_id = $2 AND commit_sha IS NOT NULL
+          GROUP BY commit_sha ORDER BY min(created_at), commit_sha",
+    ).bind(repo_id).bind(repository_change_id).fetch_all(&mut *conn).await
+        .map_err(|error| Error::Other(format!("failed to read the commits of the change for transition requirements: {error}")))?;
+    let evidence = metadata::evidence::list_for_commits(&mut *conn, RepoId::new(repo_id), &commits).await?;
+    Ok(crate::unmet_requirements(&transition.requires, &commits, &evidence))
+}
+
+/// The refusal of a transition whose `requires` are not closed: it names the transition and every unmet requirement with its gaps.
+fn transition_requirements_refusal(transition: &crate::ProductProcessTransition, unmet: &[crate::RequirementStatus]) -> Error {
+    let unmet = unmet.iter().map(|status| {
+        let requirement = match &status.requirement {
+            crate::ProductProcessRequirement::CheckPassed { context } => format!("check_passed {context}"),
+            crate::ProductProcessRequirement::ValidationPassed {} => "validation_passed".to_owned(),
+        };
+        let gaps = match &status.state {
+            crate::RequirementState::Unmet { gaps } => gaps.iter().map(|gap| match gap {
+                crate::RequirementGap::NoCommits => "the change has no linked commit".to_owned(),
+                crate::RequirementGap::NoStatement { commit } => format!("no statement on {commit}"),
+                crate::RequirementGap::NotPassed { commit, evidence_id } => format!("not passed on {commit} (evidence {evidence_id})"),
+            }).collect::<Vec<_>>().join(", "),
+            crate::RequirementState::Met { .. } => String::new(),
+        };
+        format!("{requirement} ({gaps})")
+    }).collect::<Vec<_>>().join("; ");
+    Error::Conflict(format!("transition {} from {} to {} waits for unmet requirements: {unmet}", transition.id, transition.from, transition.to))
+}
+
 async fn load_product_process_execution_by_id(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, id: Uuid) -> Result<StoredProductProcessExecution> {
     sqlx::query_as::<_, ProductProcessExecutionRow>(PRODUCT_PROCESS_EXECUTION_BY_ID_QUERY)
         .bind(id)
@@ -1751,8 +1794,9 @@ impl SpecStore {
             "SELECT output FROM product_process_discovery_result WHERE execution_id = $1",
         ).bind(execution_id).fetch_all(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to check completed Discovery outputs: {error}")))?;
-        let next = process.transitions.iter()
-            .find(|transition| transition.from == stage_id && transition.kind == crate::ProductProcessTransitionKind::Forward && transition.condition == crate::ProductProcessCondition::Always)
+        let transition = process.transitions.iter()
+            .find(|transition| transition.from == stage_id && transition.kind == crate::ProductProcessTransitionKind::Forward && transition.condition == crate::ProductProcessCondition::Always);
+        let next = transition
             .and_then(|transition| process.stages.iter().find(|candidate| candidate.id == transition.to))
             .filter(|candidate| candidate.inputs.iter().all(|input| input == &output || available_outputs.contains(input)))
             .ok_or_else(|| Error::Conflict("no forward stage is ready from the verified Discovery output".into()))?;
@@ -1761,6 +1805,12 @@ impl SpecStore {
               WHERE execution_id = $1 AND stage_id = $2 AND visit_number = $3 AND phase = 'after')",
         ).bind(execution_id).bind(&stage_id).bind(visit_number).fetch_one(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to inspect Git Discovery after phases: {error}")))?;
+        // evidence-gated-transitions 2.1: the result is the Run's work and is kept either way; a transition whose `requires` are not
+        // closed only leaves the visit running, and the completion of this main phase decides the transition again.
+        let requirements_met = match transition {
+            Some(transition) if !has_after_phases => unmet_transition_requirements(&mut tx, execution_repo, execution_change, transition).await?.is_empty(),
+            _ => true,
+        };
 
         let sources_json = serde_json::to_value(sources).map_err(|error| Error::Other(format!("failed to encode Git Discovery sources: {error}")))?;
         let result_id = Uuid::new_v4();
@@ -1771,7 +1821,7 @@ impl SpecStore {
         ).bind(result_id).bind(execution_id).bind(&stage_id).bind(&output).bind(summary).bind(&source_sha)
             .bind(&sources_json).bind(recorded_by).bind(run_id).bind(visit_number).execute(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to persist Git Discovery Run result: {error}")))?;
-        if !has_after_phases {
+        if !has_after_phases && requirements_met {
             sqlx::query("SELECT record_product_process_stage_visit($1,$2,'succeeded','verified Explore Run result','explore_run',$3)")
                 .bind(execution_id).bind(&stage_id).bind(run_id.to_string()).execute(&mut *tx).await
                 .map_err(|error| Error::Other(format!("failed to complete Git Discovery visit: {error}")))?;
@@ -1970,9 +2020,22 @@ impl SpecStore {
             tx.commit().await.map_err(|error| Error::Other(format!("failed to finish unrelated task completion: {error}")))?;
             return Ok(false);
         };
-        if phase != "after" || phase_status != "succeeded" {
+        if !matches!(phase.as_str(), "main" | "after") || phase_status != "succeeded" {
             tx.commit().await.map_err(|error| Error::Other(format!("failed to finish product-process phase checkpoint: {error}")))?;
             return Ok(true);
+        }
+        if phase == "main" {
+            // evidence-gated-transitions 2.1: a main phase decides the transition only on a visit without after phases. Such a visit is
+            // still current after its Explore result only when the transition's `requires` were not closed at publication.
+            let has_after_phases: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM product_process_phase_invocation
+                  WHERE execution_id = $1 AND stage_id = $2 AND visit_number = $3 AND phase = 'after')",
+            ).bind(execution_id).bind(&stage_id).bind(visit_number).fetch_one(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to inspect after phases of a completed main phase: {error}")))?;
+            if has_after_phases {
+                tx.commit().await.map_err(|error| Error::Other(format!("failed to finish product-process phase checkpoint: {error}")))?;
+                return Ok(true);
+            }
         }
         let remaining_after: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM product_process_phase_invocation
@@ -1984,11 +2047,11 @@ impl SpecStore {
             tx.commit().await.map_err(|error| Error::Other(format!("failed to persist after-phase checkpoint: {error}")))?;
             return Ok(true);
         }
-        let execution: Option<(String, String, serde_json::Value)> = sqlx::query_as(
-            "SELECT status, current_stage_id, definition FROM product_process_execution WHERE id = $1 FOR UPDATE",
+        let execution: Option<(Uuid, Uuid, String, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT repo_id, repository_change_id, status, current_stage_id, definition FROM product_process_execution WHERE id = $1 FOR UPDATE",
         ).bind(execution_id).fetch_optional(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to lock product-process execution after hooks: {error}")))?;
-        let Some((status, current_stage_id, definition)) = execution else {
+        let Some((execution_repo, execution_change, status, current_stage_id, definition)) = execution else {
             return Err(Error::NotFound("product-process execution not found for completed phase".into()));
         };
         if status != "active" || current_stage_id != stage_id {
@@ -1997,7 +2060,7 @@ impl SpecStore {
         }
         let process: ProductProcessDefinition = serde_json::from_value(definition)
             .map_err(|error| Error::Other(format!("pinned product-process definition is invalid: {error}")))?;
-        if stage_id == "review" && process.stages.iter().any(|stage| stage.id == "review" && stage.adapter == ProductProcessAdapter::Review) {
+        if phase == "after" && stage_id == "review" && process.stages.iter().any(|stage| stage.id == "review" && stage.adapter == ProductProcessAdapter::Review) {
             let review_input: Option<serde_json::Value> = sqlx::query_scalar(
                 "SELECT input FROM product_process_phase_invocation
                   WHERE execution_id = $1 AND stage_id = 'review' AND visit_number = $2 AND phase = 'main'",
@@ -2017,12 +2080,19 @@ impl SpecStore {
             if !durable_decision {
                 return Err(Error::Conflict("review after phase requires a durable human approval".into()));
             }
-            let next = process.transitions.iter()
+            let transition = process.transitions.iter()
                 .find(|transition| transition.from == "review"
                     && transition.kind == crate::ProductProcessTransitionKind::Forward
-                    && transition.condition == crate::ProductProcessCondition::ReviewResolved)
+                    && transition.condition == crate::ProductProcessCondition::ReviewResolved);
+            let next = transition
                 .and_then(|transition| process.stages.iter().find(|candidate| candidate.id == transition.to))
                 .ok_or_else(|| Error::Conflict("no forward stage is ready after the human review hooks".into()))?;
+            if let Some(transition) = transition {
+                let unmet = unmet_transition_requirements(&mut tx, execution_repo, execution_change, transition).await?;
+                if !unmet.is_empty() {
+                    return Err(transition_requirements_refusal(transition, &unmet));
+                }
+            }
             sqlx::query("SELECT record_product_process_stage_visit($1,'review','succeeded','human review and after phases completed','product_process_phase',$2)")
                 .bind(execution_id).bind(task_id.to_string()).execute(&mut *tx).await
                 .map_err(|error| Error::Other(format!("failed to complete review after hooks: {error}")))?;
@@ -2046,17 +2116,29 @@ impl SpecStore {
         ).bind(execution_id).bind(&stage_id).bind(visit_number).fetch_optional(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to read Discovery result after hooks: {error}")))?;
         let Some(output) = result else {
+            if phase == "main" {
+                // A main phase that published nothing decides nothing, as before this change.
+                tx.commit().await.map_err(|error| Error::Other(format!("failed to finish product-process phase checkpoint: {error}")))?;
+                return Ok(true);
+            }
             return Err(Error::Conflict("after phase completed without a durable Discovery result".into()));
         };
         let available_outputs: Vec<String> = sqlx::query_scalar(
             "SELECT output FROM product_process_discovery_result WHERE execution_id = $1",
         ).bind(execution_id).fetch_all(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to inspect Discovery outputs after hooks: {error}")))?;
-        let next = process.transitions.iter()
-            .find(|transition| transition.from == stage_id && transition.kind == crate::ProductProcessTransitionKind::Forward && transition.condition == crate::ProductProcessCondition::Always)
+        let transition = process.transitions.iter()
+            .find(|transition| transition.from == stage_id && transition.kind == crate::ProductProcessTransitionKind::Forward && transition.condition == crate::ProductProcessCondition::Always);
+        let next = transition
             .and_then(|transition| process.stages.iter().find(|candidate| candidate.id == transition.to))
             .filter(|candidate| candidate.inputs.iter().all(|input| input == &output || available_outputs.contains(input)))
             .ok_or_else(|| Error::Conflict("no forward stage is ready from the verified Discovery output".into()))?;
+        if let Some(transition) = transition {
+            let unmet = unmet_transition_requirements(&mut tx, execution_repo, execution_change, transition).await?;
+            if !unmet.is_empty() {
+                return Err(transition_requirements_refusal(transition, &unmet));
+            }
+        }
         sqlx::query("SELECT record_product_process_stage_visit($1,$2,'succeeded','after phases completed','product_process_phase',$3)")
             .bind(execution_id).bind(&stage_id).bind(task_id.to_string()).execute(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to complete Discovery visit after hooks: {error}")))?;
