@@ -419,6 +419,12 @@ impl agentgw::ModelCatalogWriteService for AppStateModelCatalogWrite {
     async fn new_catalog_entity_version(&self, actor: &str, current: &CatalogEntity, spec: CatalogVersionSpec) -> Result<CatalogEntity, Error> {
         new_catalog_entity_version(&self.state, actor, current, spec).await
     }
+
+    async fn verify_model_deployment(&self, actor: &str, entity: &CatalogEntity) -> Result<Value, Error> {
+        let response = crate::model_catalog::verify_deployment_entity(&self.state, entity, actor).await
+            .map_err(|_| Error::Other("model deployment verification failed".into()))?;
+        serde_json::to_value(response).map_err(|error| Error::Other(error.to_string()))
+    }
 }
 
 #[cfg(test)]

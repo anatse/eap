@@ -1209,13 +1209,20 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let claims = authn::authenticate(&state, &headers).await?;
     let entity = state.model_catalog.get(id).await.map_err(error_response)?;
     let claims = require_admin(&state, claims, entity.org_id, Some(&entity)).await?;
+    verify_deployment_entity(&state, &entity, &claims.subject).await.map(Json)
+}
+
+/// The single probe and persistence path used by REST and the agent tool.
+#[allow(clippy::result_large_err)]
+#[allow(clippy::indexing_slicing)]
+pub(crate) async fn verify_deployment_entity(state: &AppState, entity: &CatalogEntity, actor: &str) -> Result<VerificationResponse, Response> {
     if entity.kind != CatalogKind::Deployment {
         return Err(error_response(Error::InvalidInput("only a deployment can be verified".into())));
     }
-    let provider = provider_body(&state, entity.org_id, &entity.body).await?;
+    let provider = provider_body(state, entity.org_id, &entity.body).await?;
     let hash = verification_hash(&entity.body, &provider);
 
-    let route = probe_route(&state, &entity, &provider, "model_verification").await?;
+    let route = probe_route(state, entity, &provider, "model_verification").await?;
     let note = route.note.clone();
 
     let max_output_tokens = deployment_response_limit(&entity.body);
@@ -1233,9 +1240,9 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
     // REQ-PLW-021: a request the budget refused never reached the model. It is not a result, so the standing verification of this
     // configuration stays as it is; the answer says the request was not sent and why.
     if let Some(refusal) = result.checks.iter().find(|check| !check.ok && crate::model_verify::NOT_SENT_CODES.contains(&check.name)) {
-        record(&state, entity.org_id, Some(&entity), "verification_not_sent", &claims.subject).await;
+        record(state, entity.org_id, Some(entity), "verification_not_sent", actor).await;
         let reason = refusal.detail.clone();
-        return Ok(Json(VerificationResponse { ok: false, request_sent: false, not_sent: Some(NotSent { code: refusal.name, reason }), checks, checked_at: chrono::Utc::now(), checked_by: claims.subject, accepted_by: None, accepted_reason: None, usage_confirmed: false, input_tokens: None, output_tokens: None, usage_warning: None, note }));
+        return Ok(VerificationResponse { ok: false, request_sent: false, not_sent: Some(NotSent { code: refusal.name, reason }), checks, checked_at: chrono::Utc::now(), checked_by: actor.to_owned(), accepted_by: None, accepted_reason: None, usage_confirmed: false, input_tokens: None, output_tokens: None, usage_warning: None, note });
     }
     let row = sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, Option<String>, Option<String>)>(
         "INSERT INTO catalog_verification (entity_id, config_hash, ok, checks, checked_by, usage_confirmed, input_tokens, output_tokens) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
@@ -1246,20 +1253,20 @@ pub async fn verify(State(state): State<AppState>, headers: HeaderMap, Path(id):
     .bind(&hash)
     .bind(result.ok)
     .bind(&checks)
-    .bind(&claims.subject)
+    .bind(actor)
     .bind(result.usage_confirmed)
     .bind(result.input_tokens)
     .bind(result.output_tokens)
     .fetch_one(&state.db_pool)
     .await
     .map_err(|e| error_response(Error::Other(e.to_string())))?;
-    record(&state, entity.org_id, Some(&entity), if result.ok { "verified" } else { "verification_failed" }, &claims.subject).await;
+    record(state, entity.org_id, Some(entity), if result.ok { "verified" } else { "verification_failed" }, actor).await;
     let usage_warning = if !result.usage_confirmed {
         Some("Проверка не подтвердила полный фактический input/output usage; такой deployment не сможет подтвердить расход этого запроса.".to_owned())
     } else if entity.body.get("token_limit").and_then(Value::as_i64).is_some() {
         Some("Режим квоты приблизительный: оценка input и поддержка output cap провайдером не подтверждены; размер перерасхода не гарантируется.".to_owned())
     } else { None };
-    Ok(Json(VerificationResponse { ok: result.ok, request_sent: true, not_sent: None, checks, checked_at: row.0, checked_by: claims.subject, accepted_by: row.1, accepted_reason: row.2, usage_confirmed: result.usage_confirmed, input_tokens: result.input_tokens, output_tokens: result.output_tokens, usage_warning, note }))
+    Ok(VerificationResponse { ok: result.ok, request_sent: true, not_sent: None, checks, checked_at: row.0, checked_by: actor.to_owned(), accepted_by: row.1, accepted_reason: row.2, usage_confirmed: result.usage_confirmed, input_tokens: result.input_tokens, output_tokens: result.output_tokens, usage_warning, note })
 }
 
 /// The provider's key when the platform holds it, or why the probe ran without
