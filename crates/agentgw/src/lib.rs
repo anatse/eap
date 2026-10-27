@@ -2230,6 +2230,7 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     "get_task_history",
     // Organization-admin catalog data is not available to run-scoped workers.
     "list_agent_profiles",
+    "list_model_catalog",
     "list_conversation_events",
     "list_product_process_definitions",
 ];
@@ -2530,6 +2531,17 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ListAgentProfilesOutput>, McpError> {
         self.list_agent_profiles_impl(params, parts).await
+    }
+
+    /// Lists every current model catalog kind for an organization administrator.
+    /// Agent responses use the shared secret projection; deleted rows are opt-in.
+    #[tool(name = "list_model_catalog", description = "List model catalog entities of every kind for an organization the caller administers; secret references are removed and deleted entities are hidden unless include_deleted is true")]
+    async fn list_model_catalog(
+        &self,
+        Parameters(params): Parameters<ListModelCatalogParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListModelCatalogOutput>, McpError> {
+        self.list_model_catalog_impl(params, parts).await
     }
 
     /// Reserve one or more real, collision-free OpenSpec requirement ids

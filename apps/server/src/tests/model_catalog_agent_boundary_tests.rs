@@ -103,6 +103,102 @@ async fn agent_catalog_reads_hide_secret_references() {
 }
 
 #[tokio::test]
+async fn mcp_list_model_catalog_projects_entities_and_hides_deleted_by_default() {
+    let (state, app, org_id, agent, _human, _guard) = boundary_fixture().await;
+    let pat = base64::engine::general_purpose::STANDARD
+        .decode(agent.strip_prefix("Basic ").unwrap())
+        .unwrap();
+    let pat = String::from_utf8(pat).unwrap();
+    let (_, pat) = pat.split_once(':').unwrap();
+    let agent_bearer = format!("Bearer {pat}");
+    let provider_slug = format!("mcp-read-provider-{}", Uuid::new_v4().simple());
+    let deployment_slug = format!("mcp-read-deployment-{}", Uuid::new_v4().simple());
+    let deleted_slug = format!("mcp-read-deleted-{}", Uuid::new_v4().simple());
+    let provider = state.model_catalog.create(
+        org_id.as_uuid(),
+        metadata::CatalogKind::Provider,
+        &provider_slug,
+        &serde_json::json!({
+            "display_name": "MCP read provider",
+            "kind": "openai-compatible",
+            "base_url": "http://provider.test/v1",
+            "secret_ref": {"store": "kubernetes", "name": "mcp-read-key", "version": 1},
+            "external": false,
+            "enabled": true
+        }),
+        "catalog-human",
+    ).await.unwrap();
+    sqlx::query(
+        "UPDATE catalog_entity_version SET body = body || jsonb_build_object('credential_ref', $1) WHERE entity_id = $2 AND version = 1",
+    )
+    .bind("vault://mcp-read-key")
+    .bind(provider.id)
+    .execute(&state.db_pool)
+    .await
+    .unwrap();
+    let deployment = state.model_catalog.create(
+        org_id.as_uuid(),
+        metadata::CatalogKind::Deployment,
+        &deployment_slug,
+        &serde_json::json!({
+            "provider": provider_slug,
+            "model_id": "test-model",
+            "compatibility_profile": "openai-chat-completions-v1",
+            "capabilities": [],
+            "max_concurrency": 1,
+            "enabled": false
+        }),
+        "catalog-human",
+    ).await.unwrap();
+    let deleted = state.model_catalog.create(
+        org_id.as_uuid(),
+        metadata::CatalogKind::Runtime,
+        &deleted_slug,
+        &serde_json::json!({
+            "profile_id": "read-test-profile",
+            "profile_version": 1,
+            "role": "explore",
+            "deployment": deployment_slug,
+            "priority": 100,
+            "max_concurrency": 1,
+            "enabled": false
+        }),
+        "catalog-human",
+    ).await.unwrap();
+    state.model_catalog.delete(deleted.id, 1, "catalog-human").await.unwrap();
+
+    let session = mcp_initialize(&app).await;
+    let response = mcp_call_tool(
+        &app,
+        &session,
+        Some(&agent_bearer),
+        "list_model_catalog",
+        serde_json::json!({"organization_id": org_id.as_uuid()}),
+    ).await;
+    let entities = &response["result"]["structuredContent"]["entities"];
+    assert!(entities.is_array(), "tool response: {response}");
+    let rows = entities.as_array().unwrap();
+    let provider_row = rows.iter().find(|row| row["id"] == provider.id.to_string()).expect("provider is readable");
+    let deployment_row = rows.iter().find(|row| row["id"] == deployment.id.to_string()).expect("deployment is readable");
+    assert_eq!(provider_row["body"]["display_name"], "MCP read provider");
+    assert_eq!(deployment_row["body"]["model_id"], "test-model");
+    assert!(!response.to_string().contains("credential_ref"), "secret source leaked: {response}");
+    assert!(!response.to_string().contains("secret_ref"), "secret source leaked: {response}");
+    assert!(!response.to_string().contains("mcp-read-key"), "secret name leaked: {response}");
+    assert!(!rows.iter().any(|row| row["slug"] == deleted_slug), "deleted entity should be hidden: {response}");
+
+    let including_deleted = mcp_call_tool(
+        &app,
+        &session,
+        Some(&agent_bearer),
+        "list_model_catalog",
+        serde_json::json!({"organization_id": org_id.as_uuid(), "include_deleted": true}),
+    ).await;
+    let rows = including_deleted["result"]["structuredContent"]["entities"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row["slug"] == deleted_slug), "explicit include_deleted should show it: {including_deleted}");
+}
+
+#[tokio::test]
 async fn agent_cannot_create_image_registry_or_mcp_connection() {
     let (_state, app, org_id, agent, human, _guard) = boundary_fixture().await;
     let uri = format!("/orgs/{}/model-catalog", org_id.as_uuid());

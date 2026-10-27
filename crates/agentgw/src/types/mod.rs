@@ -3,6 +3,7 @@
 
 mod agent_run;
 mod agent_profile;
+mod model_catalog;
 mod change_write;
 mod code;
 mod conversation;
@@ -19,6 +20,7 @@ mod workspace;
 
 pub use agent_run::*;
 pub use agent_profile::*;
+pub use model_catalog::*;
 pub use change_write::*;
 pub use code::*;
 pub use conversation::*;
