@@ -760,7 +760,8 @@ use super::*;
 
     /// evidence-producers REQ-EVP-001, task 1.1: a Dev verification that ends `succeeded` on the commit it was asked to verify
     /// leaves a `dev_verification.completed` statement about that commit, written with the verdict. A verification that ends
-    /// otherwise (the stand runs another commit) leaves none, and reading the finished session again adds nothing.
+    /// otherwise (the stand runs another commit) leaves a statement too, but one that does not say the stand was verified;
+    /// reading the finished session again adds nothing.
     #[tokio::test]
     async fn a_succeeded_dev_verification_leaves_evidence_on_the_verified_commit() {
         let DevVerifyFixture { fake, state, pool, repo_id, plan_id, alice, environment_id: _, desired_sha, other_sha, _repo_root, _env } = dev_verify_fixture().await;
@@ -779,23 +780,35 @@ use super::*;
             (operation, observed)
         } };
 
-        // The stand runs another commit: the verification is contaminated, and says nothing about the commit it was asked for.
+        // The stand runs another commit: the verification is contaminated. The statement says so, and does not say "verified".
         let (_, observed) = run(&other_sha).await;
         assert_eq!(observed["status"], "contaminated", "{observed}");
-        assert_eq!(evidence_of("dev_verification.completed").await, 0, "a contaminated stand verified nothing");
+        assert_eq!(evidence_of("dev_verification.completed").await, 1, "a contaminated verdict is a statement too");
+        let (predicate,): (serde_json::Value,) = sqlx::query_as("SELECT predicate FROM evidence WHERE repo_id = $1 AND subject_ref = $2 AND predicate_type = 'dev_verification.completed'").bind(repo_id.as_uuid()).bind(&desired_sha).fetch_one(&pool).await.unwrap();
+        assert_eq!((predicate["status"].as_str(), predicate["versions_match"].as_bool()), (Some("contaminated"), Some(false)), "{predicate}");
 
         // The stand runs the desired commit: verified. The same check the verdict already turns green is also a statement that stays.
         let (operation, observed) = run(&desired_sha).await;
         assert_eq!(observed["status"], "succeeded", "{observed}");
         assert_eq!(evidence_of("check.completed").await, 2, "control: the check path already records its verdicts (failure, then success)");
-        assert_eq!(evidence_of("dev_verification.completed").await, 1, "a verified stand leaves one statement about the commit");
-        let (predicate,): (serde_json::Value,) = sqlx::query_as("SELECT predicate FROM evidence WHERE repo_id = $1 AND subject_ref = $2 AND predicate_type = 'dev_verification.completed'").bind(repo_id.as_uuid()).bind(&desired_sha).fetch_one(&pool).await.unwrap();
-        assert_eq!(predicate["status"], "succeeded", "{predicate}");
+        assert_eq!(evidence_of("dev_verification.completed").await, 2, "the verified stand adds its own statement; the earlier one is not touched");
+        let (predicate,): (serde_json::Value,) = sqlx::query_as("SELECT predicate FROM evidence WHERE repo_id = $1 AND subject_ref = $2 AND predicate_type = 'dev_verification.completed' ORDER BY produced_at DESC LIMIT 1").bind(repo_id.as_uuid()).bind(&desired_sha).fetch_one(&pool).await.unwrap();
+        assert_eq!((predicate["status"].as_str(), predicate["versions_match"].as_bool()), (Some("succeeded"), Some(true)), "{predicate}");
 
         // Reading the finished session again is not a second verification.
         let (code, again) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/execution-plans/{plan_id}/dev-verifications/{operation}")).await;
         assert_eq!((code, again["status"].as_str()), (StatusCode::OK, Some("succeeded")), "{again}");
-        assert_eq!(evidence_of("dev_verification.completed").await, 1, "a second read adds no row");
+        assert_eq!(evidence_of("dev_verification.completed").await, 2, "a second read adds no row");
+
+        // A `code_sha` that is not a commit names nothing to make a statement about: the session still ends, and no row appears.
+        let rows_before: i64 = sqlx::query_scalar("SELECT count(*) FROM evidence WHERE repo_id = $1 AND predicate_type = 'dev_verification.completed'").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+        *fake.deployed.lock().unwrap() = Some("main".to_string());
+        let (code, started) = post_json_as(&app, Some(&alice), &start_uri, serde_json::json!({ "environment": "dev", "parameters": { "code_sha": "main" } })).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{started}");
+        let (code, observed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/execution-plans/{plan_id}/dev-verifications/{}", started["operation_id"].as_str().unwrap())).await;
+        assert_eq!((code, observed["status"].as_str()), (StatusCode::OK, Some("succeeded")), "{observed}");
+        let rows_after: i64 = sqlx::query_scalar("SELECT count(*) FROM evidence WHERE repo_id = $1 AND predicate_type = 'dev_verification.completed'").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows_after, rows_before, "no statement about a name that is not a commit");
     }
 
     /// REQ-AIP-006, task 4.3: a Dev verification that had to wait is not lost. It runs when its lease is
@@ -870,6 +883,12 @@ use super::*;
         assert_eq!(builds(), 4, "no binding, no Jenkins");
         let failed: i64 = sqlx::query_scalar("SELECT count(*) FROM dev_verification_session WHERE repo_id = $1 AND status = 'failed' AND lease_id = ANY($2)").bind(repo_id.as_uuid()).bind(vec![e["lease"]["id"].as_str().unwrap().parse::<Uuid>().unwrap(), f["lease"]["id"].as_str().unwrap().parse::<Uuid>().unwrap()]).fetch_one(&pool).await.unwrap();
         assert_eq!(failed, 2, "each start that could not run says so");
+        // evidence-producers REQ-EVP-001: a start that could not run is a terminal verdict too, one statement for each commit, no more.
+        for commit in [sha('4'), sha('5')] {
+            let rows: Vec<serde_json::Value> = sqlx::query_scalar("SELECT predicate FROM evidence WHERE repo_id = $1 AND subject_kind = 'commit' AND subject_ref = $2 AND predicate_type = 'dev_verification.completed'").bind(repo_id.as_uuid()).bind(&commit).fetch_all(&pool).await.unwrap();
+            assert_eq!(rows.len(), 1, "one statement for {commit}: {rows:?}");
+            assert_eq!((rows[0]["status"].as_str(), rows[0]["versions_match"].as_bool()), (Some("failed"), Some(false)), "{rows:?}");
+        }
         let held: i64 = sqlx::query_scalar("SELECT count(*) FROM environment_verification_lease WHERE repo_id = $1 AND status IN ('active', 'queued')").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
         assert_eq!(held, 0, "the environment is not held by a start that never ran");
     }
