@@ -771,6 +771,8 @@ fn transition_requirements_refusal(transition: &crate::ProductProcessTransition,
         let requirement = match &status.requirement {
             crate::ProductProcessRequirement::CheckPassed { context } => format!("check_passed {context}"),
             crate::ProductProcessRequirement::ValidationPassed {} => "validation_passed".to_owned(),
+            crate::ProductProcessRequirement::DevVerified {} => "dev_verified".to_owned(),
+            crate::ProductProcessRequirement::ReviewApproved {} => "review_approved".to_owned(),
         };
         let gaps = match &status.state {
             crate::RequirementState::Unmet { gaps } => gaps.iter().map(|gap| match gap {

@@ -89,6 +89,9 @@ enum Current {
 /// The current row of one question on one commit: the latest `produced_at`; a tie that disagrees fails.
 fn current_row(requirement: &ProductProcessRequirement, commit: &str, evidence: &[Evidence]) -> Current {
     let rows: Vec<&Evidence> = evidence.iter().filter(|row| row.subject_ref == commit && speaks_to(requirement, row)).collect();
+    if matches!(requirement, ProductProcessRequirement::ReviewApproved {}) {
+        return if rows.is_empty() { Current::None } else { review_current(requirement, &rows) };
+    }
     let Some(latest) = rows.iter().map(|row| row.produced_at).max() else {
         return Current::None;
     };
@@ -100,6 +103,36 @@ fn current_row(requirement: &ProductProcessRequirement, commit: &str, evidence: 
     }
 }
 
+/// The current state of `review_approved` on one commit (evidence-producers EVP-D4). The question is not answered by one row: each reviewer's
+/// latest decision on the commit stands, and the requirement is closed when at least one of those is a person's approval and none is a
+/// request for changes. A request for changes stays until the same reviewer decides again. An approval by an agent is a decision that
+/// closes nothing and cancels nothing. Two decisions of one reviewer at the same instant that disagree stand as the request.
+fn review_current(requirement: &ProductProcessRequirement, rows: &[&Evidence]) -> Current {
+    let is_request = |row: &Evidence| row.predicate["state"] == "changes_requested";
+    let mut reviewers: Vec<&str> = rows.iter().map(|row| row.predicate["reviewer"].as_str().unwrap_or("")).collect();
+    reviewers.sort_unstable();
+    reviewers.dedup();
+    let mut standing: Vec<&Evidence> = Vec::new();
+    for reviewer in reviewers {
+        let own: Vec<&Evidence> = rows.iter().copied().filter(|row| row.predicate["reviewer"].as_str().unwrap_or("") == reviewer).collect();
+        let latest = own.iter().map(|row| row.produced_at).max().expect("a reviewer in the list has a row");
+        let mut tied: Vec<&Evidence> = own.into_iter().filter(|row| row.produced_at == latest).collect();
+        tied.sort_by_key(|row| row.id);
+        standing.push(tied.iter().copied().find(|row| is_request(row)).or_else(|| tied.iter().copied().find(|row| closes(requirement, row))).unwrap_or(tied[0]));
+    }
+    let latest_of = |mut list: Vec<&Evidence>| {
+        list.sort_by_key(|row| (row.produced_at, row.id));
+        list.last().map(|row| row.id)
+    };
+    if let Some(id) = latest_of(standing.iter().copied().filter(|row| is_request(row)).collect()) {
+        return Current::Fails(id);
+    }
+    match latest_of(standing.iter().copied().filter(|row| closes(requirement, row)).collect()) {
+        Some(id) => Current::Closes(id),
+        None => Current::Fails(latest_of(standing).expect("a commit with rows has a standing decision")),
+    }
+}
+
 /// Whether a row is a statement about the question. A row that is about it but does not close it counts as a "no".
 fn speaks_to(requirement: &ProductProcessRequirement, row: &Evidence) -> bool {
     if row.subject_kind != SubjectKind::Commit.as_str() {
@@ -108,6 +141,8 @@ fn speaks_to(requirement: &ProductProcessRequirement, row: &Evidence) -> bool {
     match requirement {
         ProductProcessRequirement::CheckPassed { context } => row.predicate_type == "check.completed" && row.predicate["context"].as_str() == Some(context),
         ProductProcessRequirement::ValidationPassed {} => row.predicate_type == "validation.completed",
+        ProductProcessRequirement::DevVerified {} => row.predicate_type == "dev_verification.completed",
+        ProductProcessRequirement::ReviewApproved {} => row.predicate_type == "review.submitted",
     }
 }
 
@@ -115,6 +150,8 @@ fn closes(requirement: &ProductProcessRequirement, row: &Evidence) -> bool {
     satisfies(row).iter().any(|answer| match (requirement, answer) {
         (ProductProcessRequirement::CheckPassed { context }, Satisfied::CheckPassed { context: closed }) => context == closed,
         (ProductProcessRequirement::ValidationPassed {}, Satisfied::ValidationPassed { implementation_sha }) => *implementation_sha == row.subject_ref,
+        (ProductProcessRequirement::DevVerified {}, Satisfied::DevVerified { commit }) => *commit == row.subject_ref,
+        (ProductProcessRequirement::ReviewApproved {}, Satisfied::ReviewApproved { .. }) => true,
         _ => false,
     })
 }
@@ -309,6 +346,110 @@ mod tests {
         let green = check(A, "ci/unit", "success", 1);
         let status = evaluate_requirements(&needs_check("ci/unit"), &commits(&[A, A]), std::slice::from_ref(&green));
         assert_eq!(status[0].state, RequirementState::Met { evidence_ids: vec![green.id] });
+    }
+
+    fn dev(commit: &str, status: &str, versions_match: bool, second: i64) -> Evidence {
+        row("commit", commit, "dev_verification.completed", json!({ "status": status, "versions_match": versions_match, "session_id": Uuid::new_v4() }), second)
+    }
+
+    fn decision(commit: &str, reviewer: &str, state: &str, author_kind: &str, second: i64) -> Evidence {
+        row("commit", commit, "review.submitted", json!({ "state": state, "author_kind": author_kind, "reviewer": reviewer, "mr_id": Uuid::nil() }), second)
+    }
+
+    fn dev_verified() -> Vec<ProductProcessRequirement> {
+        vec![ProductProcessRequirement::DevVerified {}]
+    }
+
+    fn review_approved() -> Vec<ProductProcessRequirement> {
+        vec![ProductProcessRequirement::ReviewApproved {}]
+    }
+
+    fn is_met(requires: &[ProductProcessRequirement], list: &[&str], evidence: &[Evidence]) -> bool {
+        unmet_requirements(requires, &commits(list), evidence).is_empty()
+    }
+
+    /// evidence-producers REQ-EVP-003, EVP-D3: closed only by a verification that succeeded and found the versions it asked for.
+    #[test]
+    fn dev_verified_is_closed_by_a_succeeded_verification_whose_versions_match_and_by_nothing_else() {
+        assert!(is_met(&dev_verified(), &[A], &[dev(A, "succeeded", true, 1)]));
+        for (status, versions_match) in [("succeeded", false), ("contaminated", false), ("contaminated", true), ("failed", false), ("unknown", false)] {
+            let evidence = [dev(A, status, versions_match, 1)];
+            let unmet = unmet_requirements(&dev_verified(), &commits(&[A]), &evidence);
+            assert_eq!(unmet.len(), 1, "{status}/{versions_match} must not close dev_verified");
+            assert_eq!(unmet[0].state, RequirementState::Unmet { gaps: vec![RequirementGap::NotPassed { commit: A.to_owned(), evidence_id: evidence[0].id }] }, "{status}/{versions_match}");
+        }
+        // No statement at all is a different gap from a statement that says no.
+        let unmet = unmet_requirements(&dev_verified(), &commits(&[A]), &[]);
+        assert_eq!(unmet[0].state, RequirementState::Unmet { gaps: vec![RequirementGap::NoStatement { commit: A.to_owned() }] });
+    }
+
+    #[test]
+    fn the_last_dev_verification_of_a_commit_decides_and_another_commit_does_not_count() {
+        assert!(!is_met(&dev_verified(), &[A], &[dev(A, "succeeded", true, 1), dev(A, "contaminated", false, 2)]), "a later contaminated stand cancels an earlier success");
+        assert!(is_met(&dev_verified(), &[A], &[dev(A, "failed", false, 1), dev(A, "succeeded", true, 2)]), "a later success closes an earlier failure");
+        assert!(!is_met(&dev_verified(), &[A, B], &[dev(A, "succeeded", true, 1)]), "every linked commit needs its own verification");
+        assert!(is_met(&dev_verified(), &[A, B], &[dev(A, "succeeded", true, 1), dev(B, "succeeded", true, 2)]));
+        assert!(!is_met(&dev_verified(), &[B], &[dev(A, "succeeded", true, 1)]), "a verification of another commit says nothing about this one");
+    }
+
+    #[test]
+    fn an_agent_report_and_a_check_close_neither_new_kind() {
+        let noise = [
+            reported("success", 1),
+            row("commit", A, "agent.reported", json!({ "outcome": "success", "status": "succeeded", "versions_match": true, "state": "approved", "author_kind": "human", "reviewer": "bob" }), 2),
+            check(A, "ci/unit", "success", 3),
+        ];
+        assert!(!is_met(&dev_verified(), &[A], &noise));
+        assert!(!is_met(&review_approved(), &[A], &noise));
+    }
+
+    /// evidence-producers REQ-EVP-003, EVP-D4: a person's approval closes it, an agent's does not, a reviewer's latest word counts.
+    #[test]
+    fn review_approved_needs_a_human_approval_and_an_agent_approval_alone_does_not_close_it() {
+        assert!(is_met(&review_approved(), &[A], &[decision(A, "bob", "approved", "human", 1)]));
+        let agent_only = [decision(A, "bot", "approved", "agent", 1)];
+        let unmet = unmet_requirements(&review_approved(), &commits(&[A]), &agent_only);
+        assert_eq!(unmet.len(), 1, "an approval by an agent must not close review_approved");
+        assert_eq!(unmet[0].state, RequirementState::Unmet { gaps: vec![RequirementGap::NotPassed { commit: A.to_owned(), evidence_id: agent_only[0].id }] });
+        assert!(is_met(&review_approved(), &[A], &[decision(A, "bot", "approved", "agent", 1), decision(A, "bob", "approved", "human", 2)]), "an agent next to a person does not hurt");
+        let unmet = unmet_requirements(&review_approved(), &commits(&[A]), &[]);
+        assert_eq!(unmet[0].state, RequirementState::Unmet { gaps: vec![RequirementGap::NoStatement { commit: A.to_owned() }] });
+    }
+
+    #[test]
+    fn a_reviewers_latest_decision_counts_and_a_request_for_changes_cancels_an_approval() {
+        // The same reviewer approves, then asks for changes: the request stands. Then approves again: the approval stands.
+        assert!(!is_met(&review_approved(), &[A], &[decision(A, "bob", "approved", "human", 1), decision(A, "bob", "changes_requested", "human", 2)]));
+        assert!(is_met(&review_approved(), &[A], &[decision(A, "bob", "changes_requested", "human", 1), decision(A, "bob", "approved", "human", 2)]));
+        // Another reviewer's request for changes is still open next to a person's approval; their own later approval lifts it.
+        let carol_asks = [decision(A, "bob", "approved", "human", 1), decision(A, "carol", "changes_requested", "human", 2)];
+        assert!(!is_met(&review_approved(), &[A], &carol_asks));
+        let mut lifted = carol_asks.to_vec();
+        lifted.push(decision(A, "carol", "approved", "human", 3));
+        assert!(is_met(&review_approved(), &[A], &lifted));
+        // An agent's request for changes counts like anyone's: the work is not accepted while it stands.
+        assert!(!is_met(&review_approved(), &[A], &[decision(A, "bob", "approved", "human", 1), decision(A, "bot", "changes_requested", "agent", 2)]));
+        // Two decisions of one reviewer at the same instant that disagree decide against the requirement.
+        assert!(!is_met(&review_approved(), &[A], &[decision(A, "bob", "approved", "human", 1), decision(A, "bob", "changes_requested", "human", 1)]));
+    }
+
+    #[test]
+    fn an_approval_of_an_older_head_does_not_close_the_requirement_for_the_new_one() {
+        let evidence = [decision(A, "bob", "approved", "human", 1)];
+        assert!(is_met(&review_approved(), &[A], &evidence));
+        let unmet = unmet_requirements(&review_approved(), &commits(&[B]), &evidence);
+        assert_eq!(unmet[0].state, RequirementState::Unmet { gaps: vec![RequirementGap::NoStatement { commit: B.to_owned() }] });
+        assert!(!is_met(&review_approved(), &[A, B], &evidence), "every linked commit needs its own approval");
+    }
+
+    #[test]
+    fn the_row_that_closes_review_approved_is_a_human_approval_of_the_commit() {
+        let evidence = [decision(A, "bot", "approved", "agent", 1), decision(A, "bob", "approved", "human", 2), decision(A, "carol", "approved", "human", 3)];
+        let statuses = evaluate_requirements(&review_approved(), &commits(&[A]), &evidence);
+        match &statuses[0].state {
+            RequirementState::Met { evidence_ids } => assert_eq!(evidence_ids, &vec![evidence[2].id], "the latest human approval is the row that closes it"),
+            other => panic!("expected Met, got {other:?}"),
+        }
     }
 
     fn checked_in() -> ProductProcessDefinition {

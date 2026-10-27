@@ -298,6 +298,11 @@ pub enum Satisfied {
     CheckPassed { context: String },
     /// The validation execution passed on the commit that is the subject.
     ValidationPassed { implementation_sha: String },
+    /// A Dev verification of the commit that is the subject succeeded and the stand ran the versions that were asked for.
+    DevVerified { commit: String },
+    /// `reviewer`, a person, approved the commit that is the subject. One reviewer's word is not the whole question: whether it still
+    /// stands, and whether anyone asks for changes, is for the caller to read from the order and the reviewers of the rows.
+    ReviewApproved { reviewer: String },
 }
 
 /// The questions that one statement closes (EVG-D7, REQ-EVG-003). This is the only place that says which statements are proof and
@@ -313,6 +318,14 @@ pub fn satisfies(evidence: &Evidence) -> Vec<Satisfied> {
             evidence.predicate["context"].as_str().map(|context| vec![Satisfied::CheckPassed { context: context.to_owned() }]).unwrap_or_default()
         }
         "validation.completed" if evidence.predicate["status"] == "succeeded" => vec![Satisfied::ValidationPassed { implementation_sha: evidence.subject_ref.clone() }],
+        // EVP-D3: a verification that ended `succeeded` is not yet a verified stand; the versions the stand reported must be the ones asked for.
+        "dev_verification.completed" if evidence.predicate["status"] == "succeeded" && evidence.predicate["versions_match"] == true => {
+            vec![Satisfied::DevVerified { commit: evidence.subject_ref.clone() }]
+        }
+        // EVP-D4: only a person's approval is proof; an agent's approval and any request for changes close nothing by themselves.
+        "review.submitted" if evidence.predicate["state"] == "approved" && evidence.predicate["author_kind"] == "human" => {
+            evidence.predicate["reviewer"].as_str().map(|reviewer| vec![Satisfied::ReviewApproved { reviewer: reviewer.to_owned() }]).unwrap_or_default()
+        }
         _ => Vec::new(),
     }
 }
@@ -437,6 +450,24 @@ mod tests {
         assert!(satisfies(&stored("agent_run", "check.completed", serde_json::json!({ "context": "ci/test", "conclusion": "success" }))).is_empty());
         assert!(satisfies(&stored("commit", "agent.reported", serde_json::json!({ "outcome": "success", "conclusion": "success", "status": "succeeded" }))).is_empty());
         assert!(satisfies(&stored("commit", "check.completed", serde_json::json!({ "conclusion": "success" }))).is_empty(), "a check without its context closes no named question");
+    }
+
+    /// evidence-producers EVP-D3, EVP-D4: a Dev verification closes its question only when it succeeded with matching versions, and a
+    /// review decision only when a person approved; what an agent says, and what the platform says about another subject, never does.
+    #[test]
+    fn a_verified_stand_and_a_human_approval_close_their_questions_and_nothing_else_does() {
+        let dev = |status: &str, versions_match: serde_json::Value| stored("commit", "dev_verification.completed", serde_json::json!({ "status": status, "versions_match": versions_match }));
+        assert_eq!(satisfies(&dev("succeeded", serde_json::json!(true))), vec![Satisfied::DevVerified { commit: "b".repeat(40) }]);
+        for (status, versions_match) in [("succeeded", serde_json::json!(false)), ("succeeded", serde_json::Value::Null), ("contaminated", serde_json::json!(true)), ("failed", serde_json::json!(false)), ("unknown", serde_json::json!(false))] {
+            assert!(satisfies(&dev(status, versions_match.clone())).is_empty(), "{status}/{versions_match}");
+        }
+        let review = |state: &str, author_kind: &str| stored("commit", "review.submitted", serde_json::json!({ "state": state, "author_kind": author_kind, "reviewer": "bob" }));
+        assert_eq!(satisfies(&review("approved", "human")), vec![Satisfied::ReviewApproved { reviewer: "bob".into() }]);
+        assert!(satisfies(&review("approved", "agent")).is_empty(), "an agent's approval closes nothing");
+        assert!(satisfies(&review("changes_requested", "human")).is_empty());
+        assert!(satisfies(&stored("commit", "review.submitted", serde_json::json!({ "state": "approved", "author_kind": "human" }))).is_empty(), "an approval nobody signed closes nothing");
+        assert!(satisfies(&stored("agent_run", "review.submitted", serde_json::json!({ "state": "approved", "author_kind": "human", "reviewer": "bob" }))).is_empty());
+        assert!(satisfies(&stored("agent_run", "dev_verification.completed", serde_json::json!({ "status": "succeeded", "versions_match": true }))).is_empty());
     }
 
     #[tokio::test]
