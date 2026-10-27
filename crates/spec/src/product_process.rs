@@ -147,6 +147,10 @@ pub struct ProductProcessTransition {
 pub enum ProductProcessRequirement {
     CheckPassed { context: String },
     ValidationPassed {},
+    /// A Dev verification of the commit ended `succeeded` with the versions the stand reported equal to the ones asked for.
+    DevVerified {},
+    /// A person approved the merge request head that is this commit, and no reviewer's latest decision on it asks for changes.
+    ReviewApproved {},
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,6 +709,27 @@ mod tests {
             ("missing context", with_requires.replacen("kind: check_passed\n        context: ci/unit", "kind: check_passed", 1)),
             ("extra field", with_requires.replacen("kind: validation_passed", "kind: validation_passed\n        context: ci/unit", 1)),
             ("empty context", with_requires.replacen("context: ci/unit", "context: \"  \"", 1)),
+        ] {
+            assert!(parse_product_process("ai-product-lifecycle", &bad).is_err(), "{name} must be rejected at publication");
+        }
+    }
+
+    #[test]
+    fn requires_accepts_dev_verified_and_review_approved_and_still_rejects_what_is_not_a_kind() {
+        let with_new_kinds = REAL_DOCUMENT.replacen(
+            "id: task_plan_to_coding\n    from: task_plan\n    to: coding\n    kind: forward\n    condition: always",
+            "id: task_plan_to_coding\n    from: task_plan\n    to: coding\n    kind: forward\n    condition: always\n    requires:\n      - kind: dev_verified\n      - kind: review_approved",
+            1,
+        );
+        assert_ne!(with_new_kinds, REAL_DOCUMENT, "the variant must actually change the real document");
+        let parsed = parse_product_process("ai-product-lifecycle", &with_new_kinds).expect("the new kinds are accepted");
+        let transition = parsed.definition.transitions.iter().find(|t| t.id == "task_plan_to_coding").unwrap();
+        assert_eq!(transition.requires, vec![ProductProcessRequirement::DevVerified {}, ProductProcessRequirement::ReviewApproved {}]);
+
+        for (name, bad) in [
+            ("unknown kind", with_new_kinds.replacen("kind: review_approved", "kind: review_vibes", 1)),
+            ("extra field on dev_verified", with_new_kinds.replacen("kind: dev_verified", "kind: dev_verified\n        context: dev", 1)),
+            ("extra field on review_approved", with_new_kinds.replacen("kind: review_approved", "kind: review_approved\n        approvals: 2", 1)),
         ] {
             assert!(parse_product_process("ai-product-lifecycle", &bad).is_err(), "{name} must be rejected at publication");
         }
