@@ -112,30 +112,6 @@ fn validate_profile_identity(kind: CatalogKind, body: &Value) -> Result<(), Erro
     Ok(())
 }
 
-/// The tools a deployment's skills profile chooses, checked against the tools the
-/// platform really has (`model-skill-binding` REQ-MSB-003). Names are written the
-/// way the worker matches them, `mcp__<registered name>`: a bare or misspelt name
-/// would match nothing and leave the model without that tool and without an error.
-/// Returns the reason the list is refused, or `None` when it is acceptable.
-pub(crate) fn skill_tool_problem(body: &Value, registered: &[String]) -> Option<String> {
-    let tools = body.get("skills")?.get("tools")?.as_array()?;
-    let mut seen: Vec<&str> = Vec::new();
-    for tool in tools {
-        let Some(name) = tool.as_str() else {
-            return Some("skills.tools must be a list of tool names (text)".to_owned());
-        };
-        let known = name.strip_prefix("mcp__").is_some_and(|bare| registered.iter().any(|r| r == bare));
-        if !known {
-            return Some(format!("skills.tools names {name}, which is not a tool of this platform (write tools as mcp__<name>, for example mcp__get_requirement)"));
-        }
-        if seen.contains(&name) {
-            return Some(format!("skills.tools names {name} twice"));
-        }
-        seen.push(name);
-    }
-    None
-}
-
 /// Applies [`skill_tool_problem`] to a deployment about to be written.
 pub(crate) fn require_known_skill_tools(kind: CatalogKind, body: &Value) -> Result<(), Error> {
     // A deployment names its tools under `skills.tools`; a skill set names them at the top.
@@ -145,44 +121,10 @@ pub(crate) fn require_known_skill_tools(kind: CatalogKind, body: &Value) -> Resu
         _ => return Ok(()),
     };
     let registered: Vec<String> = agentgw::AgentGateway::registered_tool_names().into_iter().map(|tool| tool.name).collect();
-    match skill_tool_problem(&subject, &registered) {
+    match crate::model_catalog::skill_tool_problem(&subject, &registered) {
         Some(problem) => Err(Error::InvalidInput(problem)),
         None => Ok(()),
     }
-}
-
-/// agent-coding-iteration REQ-ACI-019: a `process-definition`'s stages name a
-/// `platform` primitive or `model` tools the platform really has -- the
-/// cross-reference check `metadata::model_catalog::validate_body` cannot do
-/// itself (it does not know the controller's primitive list or agentgw's
-/// tool registry, the same crate-boundary reason `skill_tool_problem` above
-/// is a server-side check, not a metadata one). Whether a stage's `skills`
-/// name an existing skill set is checked already, by `require_references`
-/// (the same mechanism `skills.set` uses), not here.
-pub(crate) fn process_stage_problem(body: &Value, registered_tools: &[String]) -> Option<String> {
-    let stages = body.get("stages")?.as_array()?;
-    for stage in stages {
-        let name = stage.get("name").and_then(Value::as_str).unwrap_or("");
-        if stage.get("kind").and_then(Value::as_str) == Some("platform")
-            && !agent_controller_core::KNOWN_PLATFORM_STAGE_NAMES.contains(&name)
-        {
-            return Some(format!(
-                "stage {name} names a platform primitive the controller does not have (known: {})",
-                agent_controller_core::KNOWN_PLATFORM_STAGE_NAMES.join(", ")
-            ));
-        }
-        let Some(tools) = stage.get("tools").and_then(Value::as_array) else { continue };
-        for tool in tools {
-            let Some(tool_name) = tool.as_str() else {
-                return Some(format!("stage {name} names a tool that is not text"));
-            };
-            let known = tool_name.strip_prefix("mcp__").is_some_and(|bare| registered_tools.iter().any(|r| r == bare));
-            if !known {
-                return Some(format!("stage {name} names {tool_name}, which is not a tool of this platform (write tools as mcp__<name>)"));
-            }
-        }
-    }
-    None
 }
 
 /// Applies [`process_stage_problem`] to a `process-definition` about to be written.
@@ -191,7 +133,7 @@ pub(crate) fn require_known_process_stages(kind: CatalogKind, body: &Value) -> R
         return Ok(());
     }
     let registered: Vec<String> = agentgw::AgentGateway::registered_tool_names().into_iter().map(|tool| tool.name).collect();
-    match process_stage_problem(body, &registered) {
+    match crate::model_catalog::process_stage_problem(body, &registered) {
         Some(problem) => Err(Error::InvalidInput(problem)),
         None => Ok(()),
     }
@@ -498,7 +440,6 @@ mod profile_identity_tests {
 // Test fixtures deliberately assert by panicking and index their known response shape.
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod skill_tool_tests {
-    use super::*;
     use serde_json::json;
 
     fn registered() -> Vec<String> {
@@ -511,7 +452,7 @@ mod skill_tool_tests {
     #[test]
     fn only_registered_tools_written_in_the_workers_form_are_accepted() {
         let ok = json!({"skills": {"max_chars": 4000, "form": "json-call", "tools": ["mcp__semantic_search_specifications", "mcp__get_requirement"]}});
-        assert!(skill_tool_problem(&ok, &registered()).is_none());
+        assert!(crate::model_catalog::skill_tool_problem(&ok, &registered()).is_none());
         for (label, tools, needle) in [
             ("an unknown tool", json!(["mcp__semantic_search_requirements"]), "mcp__semantic_search_requirements"),
             ("a bare registry name", json!(["get_requirement"]), "get_requirement"),
@@ -519,12 +460,12 @@ mod skill_tool_tests {
             ("something that is not a name", json!([5]), "text"),
         ] {
             let body = json!({"skills": {"max_chars": 4000, "form": "json-call", "tools": tools}});
-            let problem = skill_tool_problem(&body, &registered()).unwrap_or_else(|| panic!("{label} must be refused"));
+            let problem = crate::model_catalog::skill_tool_problem(&body, &registered()).unwrap_or_else(|| panic!("{label} must be refused"));
             assert!(problem.contains(needle), "{label}: {problem}");
         }
-        assert!(skill_tool_problem(&json!({"skills": {"max_chars": 4000, "form": "json-call", "tools": null}}), &registered()).is_none(), "no list is fine");
-        assert!(skill_tool_problem(&json!({"skills": null}), &registered()).is_none());
-        assert!(skill_tool_problem(&json!({"model_id": "m"}), &registered()).is_none());
+        assert!(crate::model_catalog::skill_tool_problem(&json!({"skills": {"max_chars": 4000, "form": "json-call", "tools": null}}), &registered()).is_none(), "no list is fine");
+        assert!(crate::model_catalog::skill_tool_problem(&json!({"skills": null}), &registered()).is_none());
+        assert!(crate::model_catalog::skill_tool_problem(&json!({"model_id": "m"}), &registered()).is_none());
     }
 
     /// agent-coding-iteration REQ-ACI-019: a `platform` stage names a
@@ -538,20 +479,20 @@ mod skill_tool_tests {
             {"name": "locate", "kind": "platform"},
             {"name": "plan", "kind": "model", "skills": ["plan-v1"], "tools": ["mcp__find_code_references"]},
         ]});
-        assert!(process_stage_problem(&ok, &registered()).is_none());
+        assert!(crate::model_catalog::process_stage_problem(&ok, &registered()).is_none());
 
         let unknown_primitive = json!({"stages": [{"name": "guess", "kind": "platform"}]});
-        let problem = process_stage_problem(&unknown_primitive, &registered()).expect("an unknown platform primitive must be refused");
+        let problem = crate::model_catalog::process_stage_problem(&unknown_primitive, &registered()).expect("an unknown platform primitive must be refused");
         assert!(problem.contains("guess"), "{problem}");
 
         let unknown_tool = json!({"stages": [{"name": "plan", "kind": "model", "skills": ["plan-v1"], "tools": ["mcp__no_such_tool"]}]});
-        let problem = process_stage_problem(&unknown_tool, &registered()).expect("an unknown tool must be refused");
+        let problem = crate::model_catalog::process_stage_problem(&unknown_tool, &registered()).expect("an unknown tool must be refused");
         assert!(problem.contains("mcp__no_such_tool"), "{problem}");
 
         let bare_tool = json!({"stages": [{"name": "plan", "kind": "model", "skills": ["plan-v1"], "tools": ["find_code_references"]}]});
-        assert!(process_stage_problem(&bare_tool, &registered()).is_some(), "a bare registry name (no mcp__ prefix) is refused");
+        assert!(crate::model_catalog::process_stage_problem(&bare_tool, &registered()).is_some(), "a bare registry name (no mcp__ prefix) is refused");
 
-        assert!(process_stage_problem(&json!({"model_id": "m"}), &registered()).is_none(), "not a process body at all");
-        assert!(process_stage_problem(&json!({"stages": [{"name": "plan", "kind": "model", "skills": ["plan-v1"]}]}), &registered()).is_none(), "a model stage without tools is fine");
+        assert!(crate::model_catalog::process_stage_problem(&json!({"model_id": "m"}), &registered()).is_none(), "not a process body at all");
+        assert!(crate::model_catalog::process_stage_problem(&json!({"stages": [{"name": "plan", "kind": "model", "skills": ["plan-v1"]}]}), &registered()).is_none(), "a model stage without tools is fine");
     }
 }

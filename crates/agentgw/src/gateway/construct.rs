@@ -79,6 +79,7 @@ impl AgentGateway {
             validation_in_flight: Arc::new(Mutex::new(HashMap::new())),
             validation_job_runner: None,
             external_mcp_secret_resolver: None,
+            model_catalog_write_service: None,
         }
     }
     /// Gives the gateway the ledger of model requests. Without it the tool `record_agent_run_usage` refuses, and a run that ends leaves its
@@ -91,6 +92,15 @@ impl AgentGateway {
     pub fn with_external_mcp_secret_resolver(mut self, resolver: Arc<dyn ExternalMcpSecretResolver>) -> Self {
         self.external_mcp_secret_resolver = Some(resolver);
         self
+    }
+    /// Gives future model catalog tools the same server-owned write path as REST.
+    pub fn with_model_catalog_write_service(mut self, service: Arc<dyn model_catalog_service::ModelCatalogWriteService>) -> Self {
+        self.model_catalog_write_service = Some(service);
+        self
+    }
+    /// The model catalog tools refuse writes when the composition root has not supplied the service.
+    pub fn model_catalog_write_service(&self) -> Option<Arc<dyn model_catalog_service::ModelCatalogWriteService>> {
+        self.model_catalog_write_service.clone()
     }
     /// Replaces the Kubernetes validation Job, for a composition root that has no cluster; `None`
     /// keeps the Job.
