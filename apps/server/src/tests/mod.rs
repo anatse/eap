@@ -38,6 +38,7 @@ mod model_quota_setting_tests;
 mod model_core_parity_tests;
 mod model_catalog_write_service_tests;
 mod model_catalog_agent_boundary_tests;
+mod model_catalog_provider_models_tests;
 mod model_gateway_probe_tests;
 mod model_gateway_observations_tests;
 mod model_gateway_shadow_worker_tests;

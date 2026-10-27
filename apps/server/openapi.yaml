@@ -6356,6 +6356,28 @@ paths:
         "401": { description: Missing or invalid credentials. }
         "403": { description: Organization Admin permission required, as for catalog reads. }
         "404": { description: Deployment not found. }
+  /orgs/{id}/model-catalog/providers/{slug}/models:
+    get:
+      operationId: listProviderModels
+      summary: Fetch the provider's live model list for an organization administrator.
+      description: Each call requests GET {base_url}/models. The response is not cached or persisted; model ids prefixed with `models/` are returned as bare ids. A provider key absent from the platform SecretStore prevents the outbound request.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Current normalized model ids returned by the provider.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProviderModelsResponse' }
+        "401": { description: Missing or invalid credentials. }
+        "403": { description: Organization Admin permission required. }
+        "404": { description: Organization or provider not found. }
+        "422": { description: The provider key is not available from the platform SecretStore. }
+        "502": { description: The provider is unavailable, rejected its key, or returned an invalid model list. }
   /repos/{id}/agent-runs/{run_id}/gateway-observations:
     get:
       operationId: getRunGatewayObservations
@@ -6393,6 +6415,13 @@ components:
         mint, enumerate, or revoke other PATs, or add an SSH key that would
         authenticate as its owner over a second transport.
   schemas:
+    ProviderModelsResponse:
+      type: object
+      required: [models]
+      properties:
+        models:
+          type: array
+          items: { type: string }
     GatewayObservationReport:
       type: object
       required: [counts, recent_issues]
