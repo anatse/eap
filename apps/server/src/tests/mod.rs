@@ -43,6 +43,7 @@ mod model_gateway_quota_tests;
 mod openapi_contract_tests;
 mod models_deployments_tests;
 mod product_process_tests;
+mod product_process_requires_tests;
 mod proposals_tests;
 mod release_lifecycle;
 mod rest_browse_tests;
