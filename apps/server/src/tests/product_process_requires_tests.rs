@@ -1,179 +1,380 @@
-//! `evidence-gated-transitions` 1.1 (REQ-EGT-002): a transition that `requires` a passed check does not run on an agent's
-//! own report. The scenario is the real Git Discovery flow: published definition, imported change, REST start, real phase
-//! tasks and Agent Runs over the MCP route. The only Evidence the change has is what the Run lifecycle itself writes.
+//! `evidence-gated-transitions` 1.1 and 2.1 (REQ-EGT-002): a transition that `requires` a passed check does not run on an agent's
+//! own report, and runs once the check has passed on every commit of the change. The scenario is the real Git Discovery flow:
+//! published definition, imported change, REST start, real phase tasks and Agent Runs over the MCP route. Evidence comes only from
+//! its producers: the Run lifecycle writes `agent.reported`, the REST check-run route a CI system uses writes `check.completed`,
+//! and the commit is linked to the change by a traced `propose_file_change`.
 use super::*;
 
-    #[tokio::test]
-    #[ignore = "red until evidence-gated-transitions 2.1 applies `requires` at the advance sites; run with --ignored"]
-    async fn an_agent_report_does_not_advance_a_stage_whose_transition_requires_a_passed_check() {
-        let repo_root = tempfile::tempdir().unwrap();
-        let state = test_state_real_db(repo_root.path()).await;
-        let org_id = common::OrgId::generate();
-        state.organizations.create_organization(
-            org_id, None, "Requires Gate",
-            common::OrgSlug::new(format!("requires_gate_{}", Uuid::new_v4().simple())).unwrap(),
-        ).await.unwrap();
-        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
-        let repo_id = RepoId::generate();
-        state.git_backend.create_repo(repo_id).await.unwrap();
-        let disk_path = state.storage.repo_dir(repo_id);
-        state.metadata.create_repository(
-            repo_id,
-            common::RepoPath::new(format!("requires-gate-{}", Uuid::new_v4().simple())).unwrap(),
-            Some(org_id.as_uuid()), &disk_path.to_string_lossy(),
-        ).await.unwrap();
-        state.system_repositories.add(org_id, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
-        let provider = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Provider, "requires-gate-provider", &serde_json::json!({
-            "display_name": "Requires gate provider", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1",
-            "secret_ref": {"store": "kubernetes", "name": "requires-gate-key", "version": 1}, "external": false, "enabled": true,
-        }), "alice").await.unwrap();
-        let deployment = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Deployment, "requires-gate-deployment", &serde_json::json!({
-            "provider": provider.slug, "model_id": "test-model", "compatibility_profile": "openai-chat-completions-v1",
-            "capabilities": ["explore"], "max_concurrency": 1, "enabled": true,
-        }), "alice").await.unwrap();
-        let config_hash = model_catalog::verification_hash(&deployment.body, &provider.body);
-        sqlx::query("INSERT INTO catalog_verification (entity_id, config_hash, ok, checks, checked_by, accepted_by, accepted_reason) VALUES ($1,$2,false,'[]'::jsonb,'alice','alice','test fixture')")
-            .bind(deployment.id).bind(config_hash).execute(&state.db_pool).await.unwrap();
-        let image = seed_image(&state.model_catalog, org_id.as_uuid()).await;
-        let profile_id = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Profile, "openai-compatible-explore-worker", &serde_json::json!({
-            "ready": true, "capabilities": ["explore"], "isolation": "standard",
-            "image": image, "service_account": "agent",
-            "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
-        }), "alice").await.unwrap();
-        state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Assignment, "requires-gate-assignment", &serde_json::json!({
-            "profile_id": profile_id.slug, "profile_version": 1,
-            "scope": {"kind": "organization", "id": org_id.as_uuid()}, "effect": "allow", "enabled": true,
-        }), "alice").await.unwrap();
-        state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Runtime, "requires-gate-runtime", &serde_json::json!({
-            "profile_id": profile_id.slug, "profile_version": 1, "role": "explore", "deployment": deployment.slug,
-            "priority": 1, "max_concurrency": 1, "enabled": true,
-        }), "alice").await.unwrap();
-        state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Skillset, "requires-gate-notes", &serde_json::json!({
-            "display_name": "Requires gate instructions", "notes": "REQUIRES-GATE-NOTE", "tools": ["mcp__semantic_search_specifications"],
-        }), "alice").await.unwrap();
+    /// The checked-in lifecycle, so the test exercises the published document and not a copy of it.
+    const CHECKED_IN: &str = include_str!("../../../../openspec/processes/ai-product-lifecycle.yaml");
 
-        // The checked-in lifecycle with two edits: the first stage gets an `after` phase, so its stage advances only
-        // when a later Run completes (after the agent's own report exists), and its outgoing transition requires a check.
-        let checked_in = include_str!("../../../../openspec/processes/ai-product-lifecycle.yaml");
-        let process = checked_in
-            .replacen(
-                "    adapter: discussion_intent\n    role: reader\n",
-                "    adapter: discussion_intent\n    role: reader\n    after_skills:\n      - skillset: requires-gate-notes\n        version: 1\n",
-                1,
-            )
-            .replacen(
-                "  - id: problem_to_hypothesis\n    from: problem\n    to: hypothesis\n    kind: forward\n    condition: always\n",
-                "  - id: problem_to_hypothesis\n    from: problem\n    to: hypothesis\n    kind: forward\n    condition: always\n    requires:\n      - kind: check_passed\n        context: ci/unit\n",
-                1,
-            );
-        assert_ne!(process, checked_in, "the variant must change the checked-in process");
-        assert!(process.contains("context: ci/unit") && process.contains("after_skills:"), "both edits must apply to the real document");
+    /// The first stage gets an `after` phase, so its stage advances only when a later Run completes (after the agent's report exists).
+    fn with_problem_after_phase(process: &str) -> String {
+        let edited = process.replacen(
+            "    adapter: discussion_intent\n    role: reader\n",
+            "    adapter: discussion_intent\n    role: reader\n    after_skills:\n      - skillset: requires-gate-notes\n        version: 1\n",
+            1,
+        );
+        assert_ne!(edited, process, "the after phase must apply to the real document");
+        edited
+    }
 
-        let work = tempfile::tempdir().unwrap();
-        let work_path = work.path().to_string_lossy().to_string();
-        run_git(&["init", "--initial-branch=main"], &work_path).await;
-        run_git(&["config", "user.email", "requires-gate@example.test"], &work_path).await;
-        run_git(&["config", "user.name", "Requires Gate Test"], &work_path).await;
-        let files = [
-            ("openspec/processes/ai-product-lifecycle.yaml", process.clone()),
-            ("openspec/changes/requires-gate/proposal.md", "# Requires gate\n".to_string()),
-            ("openspec/changes/requires-gate/tasks.md", "- [ ] 1. Explore the imported specification\n".to_string()),
-            ("openspec/changes/requires-gate/scope.yaml", format!("repositories:\n  - repo_id: {repo_id}\n")),
-            ("openspec/changes/requires-gate/specs/demo/spec.md",
-                "## ADDED Requirements\n\n### Requirement: Gate\n<!-- id: REQ-RGT-001 -->\nThe stage MUST wait for a passed check.\n\n#### Scenario: Report only\n- **WHEN** only an agent report exists\n- **THEN** the stage stays\n".to_string()),
-        ];
-        for (path, content) in files {
-            let target = work.path().join(path);
-            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-            std::fs::write(target, content).unwrap();
-        }
-        run_git(&["add", "-A"], &work_path).await;
-        run_git(&["commit", "-m", "publish requires gate specification"], &work_path).await;
-        run_git(&["push", disk_path.to_str().unwrap(), "HEAD:refs/heads/main"], &work_path).await;
-        let source_sha = rev_parse(&work_path, "HEAD").await;
-        let importer = spec_import::SpecImportDeps {
-            git_backend: state.git_backend.clone(), system_repositories: state.system_repositories.clone(),
-            metadata: state.metadata.clone(), model_catalog: state.model_catalog.clone(), store: (*state.spec).clone(),
-        };
-        let event = serde_json::to_vec(&events::RepositoryUpdated { repo: repo_id.to_string(), r#ref: "refs/heads/main".into(), old: "0".repeat(40), new: source_sha.clone() }).unwrap();
-        assert!(matches!(spec_import::import(&importer, &event).await, dlq::HandlerOutcome::Handled),
-            "the imported process must be accepted as published (a definition the parser rejects fails here, not below)");
-        let change_id: Uuid = sqlx::query_scalar("SELECT rc.id FROM repository_change rc JOIN spec_change c ON c.id = rc.spec_change_id WHERE c.repo_id = $1 AND c.slug = 'requires-gate'")
-            .bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
+    /// The transition out of the first stage requires a passed `ci/unit`.
+    fn with_problem_requires(process: &str) -> String {
+        let edited = process.replacen(
+            "  - id: problem_to_hypothesis\n    from: problem\n    to: hypothesis\n    kind: forward\n    condition: always\n",
+            "  - id: problem_to_hypothesis\n    from: problem\n    to: hypothesis\n    kind: forward\n    condition: always\n    requires:\n      - kind: check_passed\n        context: ci/unit\n",
+            1,
+        );
+        assert_ne!(edited, process, "the requirement must apply to the real document");
+        edited
+    }
 
-        let auth = authenticated_as(&state.db_pool, "alice").await;
-        let app = build_app(state.clone());
-        let (start_status, started) = post_json_as(&app, Some(&auth), &format!("/repos/{}/changes/{change_id}/product-process-executions", repo_id.as_uuid()), serde_json::json!({
-            "process_slug": "ai-product-lifecycle", "idempotency_key": "requires-gate-start",
-            "source_sha": source_sha, "instruction": "Investigate the pinned Git specification for this change.",
-        })).await;
-        assert_eq!(start_status, StatusCode::CREATED, "{started}");
-        let execution_id = Uuid::parse_str(started["id"].as_str().unwrap()).unwrap();
-        assert_eq!(started["definition"]["transitions"][0]["requires"][0]["context"], "ci/unit", "the pinned definition carries the requirement");
+    struct Gate {
+        _repo_root: tempfile::TempDir,
+        state: AppState,
+        app: axum::Router,
+        auth: String,
+        repo_id: RepoId,
+        change_id: Uuid,
+        execution_id: Uuid,
+        started: serde_json::Value,
+        source_sha: String,
+        /// `(phase, task, change of the task)` in phase order.
+        phase_tasks: Vec<(String, Uuid, Uuid)>,
+        agent_bearer: String,
+        mcp_session: String,
+    }
 
-        let phase_tasks: Vec<(String, Uuid, Uuid)> = sqlx::query_as(
-            "SELECT phase.phase, phase.agent_task_id, task.repository_change_id
-               FROM product_process_phase_invocation phase JOIN agent_task task ON task.id = phase.agent_task_id
-              WHERE phase.execution_id = $1 ORDER BY phase.phase_order",
-        ).bind(execution_id).fetch_all(&state.db_pool).await.unwrap();
-        assert_eq!(phase_tasks.iter().map(|(phase, _, _)| phase.as_str()).collect::<Vec<_>>(), ["main", "after"]);
+    impl Gate {
+        /// Publishes `process` in a new repository, imports the change `requires-gate` and starts the process over REST.
+        async fn start(process: String) -> Self {
+            // Catalog slugs are unique per kind across organizations, so each test names its own and the process names them too.
+            let tag = Uuid::new_v4().simple().to_string()[..12].to_owned();
+            let (provider_slug, profile_slug, skillset_slug) = (format!("rg-provider-{tag}"), format!("rg-worker-{tag}"), format!("rg-notes-{tag}"));
+            let process = process.replace("openai-compatible-explore-worker", &profile_slug).replace("requires-gate-notes", &skillset_slug);
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let org_id = common::OrgId::generate();
+            state.organizations.create_organization(
+                org_id, None, "Requires Gate",
+                common::OrgSlug::new(format!("requires_gate_{}", Uuid::new_v4().simple())).unwrap(),
+            ).await.unwrap();
+            // The spec repository's organization is a System, so the imported change can be adopted over MCP.
+            state.organizations.update_project_fields(org_id, metadata::OrgKind::System, None).await.unwrap();
+            bind_and_invalidate(&state, org_id, "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
+            let repo_id = RepoId::generate();
+            state.git_backend.create_repo(repo_id).await.unwrap();
+            let disk_path = state.storage.repo_dir(repo_id);
+            state.metadata.create_repository(
+                repo_id,
+                common::RepoPath::new(format!("requires-gate-{}", Uuid::new_v4().simple())).unwrap(),
+                Some(org_id.as_uuid()), &disk_path.to_string_lossy(),
+            ).await.unwrap();
+            state.system_repositories.add(org_id, repo_id, metadata::SystemRepositoryRole::Spec).await.unwrap();
+            let provider = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Provider, &provider_slug, &serde_json::json!({
+                "display_name": "Requires gate provider", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1",
+                "secret_ref": {"store": "kubernetes", "name": "requires-gate-key", "version": 1}, "external": false, "enabled": true,
+            }), "alice").await.unwrap();
+            let deployment = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Deployment, "requires-gate-deployment", &serde_json::json!({
+                "provider": provider.slug, "model_id": "test-model", "compatibility_profile": "openai-chat-completions-v1",
+                "capabilities": ["explore"], "max_concurrency": 1, "enabled": true,
+            }), "alice").await.unwrap();
+            let config_hash = model_catalog::verification_hash(&deployment.body, &provider.body);
+            sqlx::query("INSERT INTO catalog_verification (entity_id, config_hash, ok, checks, checked_by, accepted_by, accepted_reason) VALUES ($1,$2,false,'[]'::jsonb,'alice','alice','test fixture')")
+                .bind(deployment.id).bind(config_hash).execute(&state.db_pool).await.unwrap();
+            let image = seed_image(&state.model_catalog, org_id.as_uuid()).await;
+            let profile_id = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Profile, &profile_slug, &serde_json::json!({
+                "ready": true, "capabilities": ["explore"], "isolation": "standard",
+                "image": image, "service_account": "agent",
+                "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
+            }), "alice").await.unwrap();
+            state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Assignment, &format!("rg-assignment-{tag}"), &serde_json::json!({
+                "profile_id": profile_id.slug, "profile_version": 1,
+                "scope": {"kind": "organization", "id": org_id.as_uuid()}, "effect": "allow", "enabled": true,
+            }), "alice").await.unwrap();
+            state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Runtime, &format!("rg-runtime-{tag}"), &serde_json::json!({
+                "profile_id": profile_id.slug, "profile_version": 1, "role": "explore", "deployment": deployment.slug,
+                "priority": 1, "max_concurrency": 1, "enabled": true,
+            }), "alice").await.unwrap();
+            state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Skillset, &skillset_slug, &serde_json::json!({
+                "display_name": "Requires gate instructions", "notes": "REQUIRES-GATE-NOTE", "tools": ["mcp__semantic_search_specifications"],
+            }), "alice").await.unwrap();
 
-        let agent_pat = auth::pat::create_agent(&state.db_pool, "alice", "requires gate phase test", None).await.unwrap();
-        let agent_bearer = format!("Bearer {}", agent_pat.token);
-        let mcp_session = mcp_initialize(&app).await;
-        let current_stage = |state: AppState| async move {
-            state.spec.list_product_process_executions(repo_id, change_id).await.unwrap()
-                .into_iter().find(|item| item.id == execution_id).unwrap().current_stage_id
-        };
-        let mut last_completion = serde_json::Value::Null;
-        for (phase_name, task_id, task_change_id) in &phase_tasks {
-            let claimed = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "claim_task", serde_json::json!({
-                "repo_id": repo_id.as_uuid(), "task_id": task_id,
+            let work = tempfile::tempdir().unwrap();
+            let work_path = work.path().to_string_lossy().to_string();
+            run_git(&["init", "--initial-branch=main"], &work_path).await;
+            run_git(&["config", "user.email", "requires-gate@example.test"], &work_path).await;
+            run_git(&["config", "user.name", "Requires Gate Test"], &work_path).await;
+            let files = [
+                ("openspec/processes/ai-product-lifecycle.yaml", process),
+                ("openspec/changes/requires-gate/proposal.md", "# Requires gate\n".to_string()),
+                ("openspec/changes/requires-gate/tasks.md", "- [ ] 1. Explore the imported specification\n".to_string()),
+                ("openspec/changes/requires-gate/scope.yaml", format!("repositories:\n  - repo_id: {repo_id}\n")),
+                ("openspec/changes/requires-gate/specs/demo/spec.md",
+                    "## ADDED Requirements\n\n### Requirement: Gate\n<!-- id: REQ-RGT-001 -->\nThe stage MUST wait for a passed check.\n\n#### Scenario: Report only\n- **WHEN** only an agent report exists\n- **THEN** the stage stays\n".to_string()),
+            ];
+            for (path, content) in files {
+                let target = work.path().join(path);
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(target, content).unwrap();
+            }
+            run_git(&["add", "-A"], &work_path).await;
+            run_git(&["commit", "-m", "publish requires gate specification"], &work_path).await;
+            run_git(&["push", disk_path.to_str().unwrap(), "HEAD:refs/heads/main"], &work_path).await;
+            let source_sha = rev_parse(&work_path, "HEAD").await;
+            let importer = spec_import::SpecImportDeps {
+                git_backend: state.git_backend.clone(), system_repositories: state.system_repositories.clone(),
+                metadata: state.metadata.clone(), model_catalog: state.model_catalog.clone(), store: (*state.spec).clone(),
+            };
+            let event = serde_json::to_vec(&events::RepositoryUpdated { repo: repo_id.to_string(), r#ref: "refs/heads/main".into(), old: "0".repeat(40), new: source_sha.clone() }).unwrap();
+            assert!(matches!(spec_import::import(&importer, &event).await, dlq::HandlerOutcome::Handled),
+                "the imported process must be accepted as published (a definition the parser rejects fails here, not below)");
+            let change_id: Uuid = sqlx::query_scalar("SELECT rc.id FROM repository_change rc JOIN spec_change c ON c.id = rc.spec_change_id WHERE c.repo_id = $1 AND c.slug = 'requires-gate'")
+                .bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
+
+            let auth = authenticated_as(&state.db_pool, "alice").await;
+            let app = build_app(state.clone());
+            let (start_status, started) = post_json_as(&app, Some(&auth), &format!("/repos/{}/changes/{change_id}/product-process-executions", repo_id.as_uuid()), serde_json::json!({
+                "process_slug": "ai-product-lifecycle", "idempotency_key": "requires-gate-start",
+                "source_sha": source_sha, "instruction": "Investigate the pinned Git specification for this change.",
             })).await;
+            assert_eq!(start_status, StatusCode::CREATED, "{started}");
+            let execution_id = Uuid::parse_str(started["id"].as_str().unwrap()).unwrap();
+
+            let phase_tasks: Vec<(String, Uuid, Uuid)> = sqlx::query_as(
+                "SELECT phase.phase, phase.agent_task_id, task.repository_change_id
+                   FROM product_process_phase_invocation phase JOIN agent_task task ON task.id = phase.agent_task_id
+                  WHERE phase.execution_id = $1 ORDER BY phase.phase_order",
+            ).bind(execution_id).fetch_all(&state.db_pool).await.unwrap();
+            let agent_pat = auth::pat::create_agent(&state.db_pool, "alice", "requires gate phase test", None).await.unwrap();
+            let agent_bearer = format!("Bearer {}", agent_pat.token);
+            let mcp_session = mcp_initialize(&app).await;
+            Gate { _repo_root: repo_root, state, app, auth, repo_id, change_id, execution_id, started, source_sha, phase_tasks, agent_bearer, mcp_session }
+        }
+
+        async fn tool(&self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+            mcp_call_tool(&self.app, &self.mcp_session, Some(&self.agent_bearer), name, arguments).await
+        }
+
+        async fn stage(&self) -> String {
+            self.state.spec.list_product_process_executions(self.repo_id, self.change_id).await.unwrap()
+                .into_iter().find(|item| item.id == self.execution_id).unwrap().current_stage_id
+        }
+
+        /// [`Gate::finish_run`], then `complete_task` over MCP; answers what it answered.
+        async fn run_phase(&self, phase_name: &str, task_id: Uuid, task_change_id: Uuid) -> serde_json::Value {
+            self.finish_run(phase_name, task_id, task_change_id).await;
+            self.complete(task_id).await
+        }
+
+        /// Claims the task and runs a real Agent Run to `completed`. The main phase publishes its Explore result while its Run
+        /// is running.
+        async fn finish_run(&self, phase_name: &str, task_id: Uuid, task_change_id: Uuid) {
+            let claimed = self.tool("claim_task", serde_json::json!({"repo_id": self.repo_id.as_uuid(), "task_id": task_id})).await;
             assert!(claimed["result"]["structuredContent"]["id"].is_string(), "{phase_name} task claim: {claimed}");
-            let created = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "create_agent_run", serde_json::json!({
-                "repo_id": repo_id.as_uuid(), "harness": format!("requires-gate-{phase_name}"),
+            let created = self.tool("create_agent_run", serde_json::json!({
+                "repo_id": self.repo_id.as_uuid(), "harness": format!("requires-gate-{phase_name}"),
                 "agent_task_id": task_id, "repository_change_id": task_change_id,
             })).await;
             let run_id = Uuid::parse_str(created["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("create {phase_name} Run: {created}"))).unwrap();
-            let running = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "transition_agent_run", serde_json::json!({
-                "repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "running", "summary": format!("{phase_name} started"),
+            let running = self.tool("transition_agent_run", serde_json::json!({
+                "repo_id": self.repo_id.as_uuid(), "run_id": run_id, "status": "running", "summary": format!("{phase_name} started"),
             })).await;
             assert_eq!(running["result"]["structuredContent"]["status"], "running", "{running}");
             if phase_name == "main" {
-                let published = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "publish_explore_result", serde_json::json!({
-                    "repo_id": repo_id.as_uuid(), "agent_run_id": run_id,
+                let published = self.tool("publish_explore_result", serde_json::json!({
+                    "repo_id": self.repo_id.as_uuid(), "agent_run_id": run_id,
                     "answer": "The imported proposal contains the investigated problem statement.", "grounded": true,
-                    "sources": [{"tool":"mcp__semantic_search_files", "kind":"file", "reference":"openspec/changes/requires-gate/proposal.md", "revision":source_sha}],
+                    "sources": [{"tool":"mcp__semantic_search_files", "kind":"file", "reference":"openspec/changes/requires-gate/proposal.md", "revision":self.source_sha}],
                     "tool_calls": [{"round":1, "name":"mcp__semantic_search_files", "arguments":{"query":"problem statement"}, "ok":true, "sources":1}],
                 })).await;
                 assert!(published["result"]["structuredContent"].is_object(), "main phase publishes a real typed result: {published}");
             }
-            let finished = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "transition_agent_run", serde_json::json!({
-                "repo_id": repo_id.as_uuid(), "run_id": run_id, "status": "completed",
+            let finished = self.tool("transition_agent_run", serde_json::json!({
+                "repo_id": self.repo_id.as_uuid(), "run_id": run_id, "status": "completed",
                 "summary": format!("{phase_name} finished"), "outcome": "success",
             })).await;
             assert_eq!(finished["result"]["structuredContent"]["status"], "completed", "{finished}");
-            last_completion = mcp_call_tool(&app, &mcp_session, Some(&agent_bearer), "complete_task", serde_json::json!({
-                "repo_id": repo_id.as_uuid(), "task_id": task_id,
+        }
+
+        async fn complete(&self, task_id: Uuid) -> serde_json::Value {
+            self.tool("complete_task", serde_json::json!({"repo_id": self.repo_id.as_uuid(), "task_id": task_id})).await
+        }
+
+        /// `complete_task` over the REST route, as the same principal that claimed the task.
+        async fn complete_rest(&self, task_id: Uuid) -> (StatusCode, serde_json::Value) {
+            post_json_as(&self.app, Some(&self.auth), &format!("/repos/{}/tasks/{task_id}/complete", self.repo_id.as_uuid()), serde_json::json!({})).await
+        }
+
+        /// Links one commit to the change the way an agent does: the change's adopted task, a Run bound to it, and a traced
+        /// `propose_file_change`, which records the commit in `agent_provenance`.
+        async fn link_commit(&self, branch: &str) -> String {
+            let repo = self.repo_id.as_uuid();
+            let system_id: Uuid = sqlx::query_scalar("SELECT system_id FROM spec_change WHERE repo_id = $1 AND slug = 'requires-gate'")
+                .bind(repo).fetch_one(&self.state.db_pool).await.unwrap();
+            let adopted = self.tool("adopt_spec_change", serde_json::json!({"system_id": system_id, "slug": "requires-gate", "repo_id": repo})).await;
+            let task_id = adopted["result"]["structuredContent"]["tasks"][0]["id"].as_str().unwrap_or_else(|| panic!("adopt: {adopted}")).to_owned();
+            let claimed = self.tool("claim_task", serde_json::json!({"repo_id": repo, "task_id": task_id})).await;
+            assert!(claimed["result"]["structuredContent"]["id"].is_string(), "{claimed}");
+            let run = self.tool("create_agent_run", serde_json::json!({"repo_id": repo, "harness": "requires-gate-code", "repository_change_id": self.change_id, "agent_task_id": task_id})).await;
+            let run = &run["result"]["structuredContent"];
+            let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("code Run: {run}")));
+            let proposed = mcp_call_tool(&self.app, &self.mcp_session, Some(&grant), "propose_file_change", serde_json::json!({
+                "repo_id": repo, "new_branch": branch, "files": [{"path": "app/src/gate.rs", "content": format!("// {branch}\n")}],
+                "message": "requires gate code", "author_name": "A", "author_email": "a@example.com",
+                "agent_run_id": run["id"], "repository_change_id": self.change_id, "agent_task_id": task_id,
             })).await;
+            let sha = proposed["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("propose: {proposed}")).to_owned();
+            let linked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM agent_provenance WHERE repo_id = $1 AND repository_change_id = $2 AND commit_sha = $3)")
+                .bind(repo).bind(self.change_id).bind(&sha).fetch_one(&self.state.db_pool).await.unwrap();
+            assert!(linked, "the traced write links its commit to the change");
+            sha
+        }
+
+        /// Reports a completed check through the REST route a CI system uses.
+        async fn post_check(&self, sha: &str, conclusion: &str) {
+            let (status, body) = post_json_as(&self.app, Some(&self.auth), &format!("/repos/{}/commits/{sha}/check-runs", self.repo_id.as_uuid()),
+                serde_json::json!({ "context": "ci/unit", "status": "completed", "conclusion": conclusion, "details_json": {} })).await;
+            assert!(status.is_success(), "{status} {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_report_does_not_advance_a_stage_whose_transition_requires_a_passed_check() {
+        let gate = Gate::start(with_problem_requires(&with_problem_after_phase(CHECKED_IN))).await;
+        assert_eq!(gate.started["definition"]["transitions"][0]["requires"][0]["context"], "ci/unit", "the pinned definition carries the requirement");
+        assert_eq!(gate.phase_tasks.iter().map(|(phase, _, _)| phase.as_str()).collect::<Vec<_>>(), ["main", "after"]);
+
+        let mut last_completion = serde_json::Value::Null;
+        for (phase_name, task_id, task_change_id) in &gate.phase_tasks {
+            last_completion = gate.run_phase(phase_name, *task_id, *task_change_id).await;
             if phase_name == "main" {
                 assert!(last_completion["result"]["structuredContent"]["id"].is_string(), "{last_completion}");
-                assert_eq!(current_stage(state.clone()).await, "problem", "the after phase is still pending");
+                assert_eq!(gate.stage().await, "problem", "the after phase is still pending");
             }
         }
 
         // Precondition, read from the API and not assumed: the change has Evidence, it is the agent's own report, and
         // nothing in it satisfies a check. A row inserted by hand would make this test prove nothing about the producers.
-        let (evidence_status, evidence) = get_json_as(&app, Some(&auth), &format!("/repos/{}/evidence?limit=200", repo_id.as_uuid())).await;
+        let (evidence_status, evidence) = get_json_as(&gate.app, Some(&gate.auth), &format!("/repos/{}/evidence?limit=200", gate.repo_id.as_uuid())).await;
         assert_eq!(evidence_status, StatusCode::OK, "{evidence}");
         let rows = evidence["evidence"].as_array().expect("evidence list");
         assert!(rows.iter().any(|row| row["predicate_type"] == "agent.reported"), "the Run lifecycle wrote an agent report: {evidence}");
         assert!(rows.iter().all(|row| row["satisfies"].as_array().is_some_and(Vec::is_empty)),
             "no row of this change satisfies a check or a validation: {evidence}");
 
-        assert_eq!(current_stage(state.clone()).await, "problem",
+        assert_eq!(gate.stage().await, "problem",
             "an agent report must not run a transition that requires a passed check ci/unit; completion answered: {last_completion}");
         assert!(last_completion.to_string().contains("ci/unit"),
             "the answer names the unmet requirement: {last_completion}");
+    }
+
+    /// 2.1, the after-phase site: a check that passed on the change's commit opens the transition when the completion is asked again;
+    /// a later red check on the same commit closes it again, and the task, phase and visit stay as they were between the attempts.
+    #[tokio::test]
+    async fn a_passed_check_opens_the_transition_on_the_next_completion_and_a_later_red_one_closes_it_again() {
+        let gate = Gate::start(with_problem_requires(&with_problem_after_phase(CHECKED_IN))).await;
+        let sha = gate.link_commit("agent/requires-gate/after").await;
+        let (_, main_task, main_change) = gate.phase_tasks[0].clone();
+        let (_, after_task, after_change) = gate.phase_tasks[1].clone();
+        gate.run_phase("main", main_task, main_change).await;
+
+        let refused = gate.run_phase("after", after_task, after_change).await;
+        assert!(refused.to_string().contains(&format!("check_passed ci/unit (no statement on {sha})")), "the refusal names the requirement and the commit: {refused}");
+        assert_eq!(gate.stage().await, "problem");
+        let held: (String, String, String) = sqlx::query_as(
+            "SELECT task.status, phase.status,
+                    (SELECT state FROM product_process_stage_visit WHERE execution_id = phase.execution_id AND stage_id = 'problem' ORDER BY visit_number DESC, event_number DESC LIMIT 1)
+               FROM agent_task task JOIN product_process_phase_invocation phase ON phase.agent_task_id = task.id WHERE task.id = $1",
+        ).bind(after_task).fetch_one(&gate.state.db_pool).await.unwrap();
+        assert_eq!(held, ("done".to_owned(), "succeeded".to_owned(), "running".to_owned()),
+            "the refusal leaves the finished work finished and the visit open, with nothing half-written");
+
+        gate.post_check(&sha, "success").await;
+        gate.post_check(&sha, "failure").await;
+        let (retry_status, still_refused) = gate.complete_rest(after_task).await;
+        assert_eq!(retry_status, StatusCode::CONFLICT, "a REST retry answers the refusal, not the done task: {still_refused}");
+        assert!(still_refused.to_string().contains(&format!("check_passed ci/unit (not passed on {sha}")), "the later red check decides: {still_refused}");
+        assert_eq!(gate.stage().await, "problem", "a green check followed by a red one does not open the transition");
+
+        gate.post_check(&sha, "success").await;
+        gate.complete(after_task).await;
+        assert_eq!(gate.stage().await, "hypothesis", "the passed check on the change's only commit opens the transition");
+    }
+
+    /// 2.1, the site without an after phase: the Explore result is kept, the stage waits, and the completion of the main phase is
+    /// where the transition is refused and later decided again.
+    #[tokio::test]
+    async fn without_an_after_phase_the_explore_result_is_kept_and_the_main_completion_decides_the_transition() {
+        let gate = Gate::start(with_problem_requires(CHECKED_IN)).await;
+        assert_eq!(gate.phase_tasks.iter().map(|(phase, _, _)| phase.as_str()).collect::<Vec<_>>(), ["main"]);
+        let sha = gate.link_commit("agent/requires-gate/main").await;
+        let (_, main_task, main_change) = gate.phase_tasks[0].clone();
+
+        let refused = gate.run_phase("main", main_task, main_change).await;
+        let results: i64 = sqlx::query_scalar("SELECT count(*) FROM product_process_discovery_result WHERE execution_id = $1")
+            .bind(gate.execution_id).fetch_one(&gate.state.db_pool).await.unwrap();
+        assert_eq!(results, 1, "the Explore result is kept although the transition waits");
+        assert_eq!(gate.stage().await, "problem", "publication does not run a transition whose requirement is open");
+        assert!(refused.to_string().contains(&format!("check_passed ci/unit (no statement on {sha})")), "the main completion names the requirement: {refused}");
+
+        gate.post_check(&sha, "success").await;
+        gate.complete(main_task).await;
+        assert_eq!(gate.stage().await, "hypothesis", "the passed check opens the transition on the next completion of the main phase");
+    }
+
+    /// 2.1, the human review site: an approved review and finished after hooks do not run `review_resolved` while its check is open.
+    #[tokio::test]
+    async fn an_approved_review_does_not_advance_while_the_required_check_is_open() {
+        let process = with_problem_after_phase(CHECKED_IN)
+            .replacen(
+                "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n",
+                "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n    after_skills:\n      - skillset: requires-gate-notes\n        version: 1\n    agent:\n      profile_id: openai-compatible-explore-worker\n      profile_version: 1\n      backend: kubernetes_job\n",
+                1,
+            )
+            .replacen(
+                "    to: acceptance\n    kind: forward\n    condition: review_resolved\n",
+                "    to: acceptance\n    kind: forward\n    condition: review_resolved\n    requires:\n      - kind: check_passed\n        context: ci/unit\n",
+                1,
+            );
+        assert_eq!(process.matches("context: ci/unit").count(), 1, "only the review transition requires the check");
+        assert!(process.contains("profile_version: 1\n      backend: kubernetes_job"), "the review stage has an agent for its hooks");
+        let gate = Gate::start(process).await;
+        let sha = gate.link_commit("agent/requires-gate/review").await;
+        for (phase_name, task_id, task_change_id) in gate.phase_tasks.clone() {
+            gate.run_phase(&phase_name, task_id, task_change_id).await;
+        }
+        assert_eq!(gate.stage().await, "hypothesis", "a transition without requires runs as before");
+
+        // The stages between Discovery and review are observed, not advanced by code; the test enters review the way the existing
+        // review hook test does, and everything after that is the real human decision and the real hook task.
+        let repo = gate.repo_id.as_uuid();
+        let mr_id = Uuid::new_v4();
+        sqlx::query("UPDATE product_process_execution SET current_stage_id = 'review' WHERE id = $1").bind(gate.execution_id).execute(&gate.state.db_pool).await.unwrap();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1,$2,$2,'main','agent/requires-gate/review','Requires gate review','alice','open')")
+            .bind(mr_id).bind(repo).execute(&gate.state.db_pool).await.unwrap();
+        sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1").bind(gate.phase_tasks[0].1).bind(mr_id).execute(&gate.state.db_pool).await.unwrap();
+        let (review_status, review) = post_json_as(&gate.app, Some(&gate.auth), &format!("/repos/{repo}/merge-requests/{mr_id}/reviews"), serde_json::json!({"state":"approved"})).await;
+        assert_eq!(review_status, StatusCode::OK, "{review}");
+        let review_id = Uuid::parse_str(review["id"].as_str().unwrap()).unwrap();
+        assert!(gate.state.spec.queue_product_process_human_review_hooks(gate.execution_id, review_id, mr_id).await.unwrap(), "the approved review queues its hook");
+        let (hook_task, hook_change): (Uuid, Uuid) = sqlx::query_as(
+            "SELECT task.id, task.repository_change_id FROM product_process_phase_invocation phase JOIN agent_task task ON task.id = phase.agent_task_id
+              WHERE phase.execution_id = $1 AND phase.stage_id = 'review' AND phase.phase = 'after'",
+        ).bind(gate.execution_id).fetch_one(&gate.state.db_pool).await.unwrap();
+        assert_ne!(hook_change, gate.change_id, "the hook task runs under another change, so the gate must read the execution's change");
+
+        gate.finish_run("review-after", hook_task, hook_change).await;
+        let (refused_status, refused) = gate.complete_rest(hook_task).await;
+        assert_eq!(refused_status, StatusCode::CONFLICT, "the REST completion answers the refused transition: {refused}");
+        let hook_status: String = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1").bind(hook_task).fetch_one(&gate.state.db_pool).await.unwrap();
+        assert_eq!(hook_status, "done", "the hook's own work is finished although the transition waits");
+        assert!(refused.to_string().contains(&format!("transition review_to_acceptance from review to acceptance waits for unmet requirements: check_passed ci/unit (no statement on {sha})")),
+            "the review refusal names the transition and the requirement: {refused}");
+        assert_eq!(gate.stage().await, "review");
+
+        gate.post_check(&sha, "success").await;
+        gate.complete(hook_task).await;
+        assert_eq!(gate.stage().await, "acceptance", "the passed check opens the review transition on the next completion");
     }
