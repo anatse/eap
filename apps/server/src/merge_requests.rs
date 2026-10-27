@@ -1471,7 +1471,13 @@ pub async fn submit_review(
     // /pats` never mints an `agent`-kind PAT yet either (`NF-4`'s own
     // documented gap), so no REST-submitted review is actually
     // agent-authored today.
-    match state.mr_reviews.submit_review(Uuid::new_v4(), mr_id, &claims.subject, review_state, metadata::ReviewAuthorKind::Human).await {
+    // evidence-producers REQ-EVP-002: the decision is also a statement about the head the merge request has now. A head that cannot be read
+    // leaves the decision without one, and that is logged: the review itself must not depend on it.
+    let head = match resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await {
+        Ok(tip) => Some(tip),
+        Err(error) => { tracing::error!(%error, %mr_id, "review submitted without a head commit to make a statement about"); None }
+    };
+    match state.mr_reviews.submit_review(Uuid::new_v4(), mr_id, &claims.subject, review_state, metadata::ReviewAuthorKind::Human, head.as_ref().map(|tip| tip.as_str())).await {
         Ok(review) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, state = review.state.as_str(), "merge request review submitted");
             let payload = events::ReviewSubmitted {

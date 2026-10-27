@@ -484,9 +484,15 @@ impl AgentGateway {
             auth::pat::TokenKind::Human => metadata::ReviewAuthorKind::Human,
             auth::pat::TokenKind::Agent => metadata::ReviewAuthorKind::Agent,
         };
+        // evidence-producers REQ-EVP-002: the decision is also a statement about the head the merge request has now. A head that cannot be
+        // read leaves the decision without one, and that is logged: the review itself must not depend on it.
+        let head = match self.resolve_branch_tip(mr.source_repo_id, &mr.source_branch).await {
+            Ok(tip) => Some(tip),
+            Err(error) => { tracing::error!(%error, mr_id = %params.mr_id, "review submitted without a head commit to make a statement about"); None }
+        };
         let review = self
             .mr_reviews
-            .submit_review(Uuid::new_v4(), params.mr_id, &claims.subject, review_state, author_kind)
+            .submit_review(Uuid::new_v4(), params.mr_id, &claims.subject, review_state, author_kind, head.as_ref().map(|tip| tip.as_str()))
             .await
             .map_err(|e| McpError::internal_error(format!("failed to submit review: {e}"), None))?;
 

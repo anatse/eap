@@ -14,6 +14,7 @@
 //! nothing in P2-4's `merge_requests.rs` merge handler, refuses a merge
 //! for having too few approvals.
 
+use crate::evidence;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use common::{Error, Result};
@@ -128,7 +129,12 @@ pub trait MrReviewRepository: Send + Sync {
     /// a resubmission, same as `state` — a reviewer's *current* token
     /// kind describes their current review, not whatever kind their
     /// first-ever review happened to carry.
-    async fn submit_review(&self, id: Uuid, mr_id: Uuid, reviewer_subject: &str, state: ReviewState, author_kind: ReviewAuthorKind) -> Result<MrReview>;
+    ///
+    /// `head_sha` is the commit that is the merge request's head at the moment of the decision (evidence-producers
+    /// REQ-EVP-002). When it is given, the decision is also written as a `review.submitted` statement about that commit,
+    /// in the same transaction. The statement is appended on every call, although the review row above is replaced: the
+    /// earlier decisions of the same reviewer, on this head or another, stay as they were. `None` writes no statement.
+    async fn submit_review(&self, id: Uuid, mr_id: Uuid, reviewer_subject: &str, state: ReviewState, author_kind: ReviewAuthorKind, head_sha: Option<&str>) -> Result<MrReview>;
 
     async fn list_reviews(&self, mr_id: Uuid) -> Result<Vec<MrReview>>;
 }
@@ -154,7 +160,8 @@ fn row_to_review(row: Row) -> Result<MrReview> {
 
 #[async_trait]
 impl MrReviewRepository for PostgresMrReviewRepository {
-    async fn submit_review(&self, id: Uuid, mr_id: Uuid, reviewer_subject: &str, state: ReviewState, author_kind: ReviewAuthorKind) -> Result<MrReview> {
+    async fn submit_review(&self, id: Uuid, mr_id: Uuid, reviewer_subject: &str, state: ReviewState, author_kind: ReviewAuthorKind, head_sha: Option<&str>) -> Result<MrReview> {
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
         // ON CONFLICT deliberately does not touch `id` -- a resubmission
         // updates the existing row's state/timestamp in place, keeping
         // its original identity, not minting a second row for the same
@@ -170,11 +177,38 @@ impl MrReviewRepository for PostgresMrReviewRepository {
         .bind(reviewer_subject)
         .bind(state.as_str())
         .bind(author_kind.as_str())
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| Error::Other(e.to_string()))?;
+        let review = row_to_review(row)?;
 
-        row_to_review(row)
+        if let Some(head_sha) = head_sha {
+            // The commit lives in the source repository of the merge request, and the statement is about the commit.
+            let source_repo: Uuid = sqlx::query_scalar("SELECT source_repo_id FROM merge_request WHERE id = $1").bind(mr_id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+            let repo_id = common::RepoId::new(source_repo);
+            let (repository_change_id, agent_task_id) = evidence::links_of_commit(&mut *tx, repo_id, head_sha).await?;
+            evidence::record(
+                &mut *tx,
+                &evidence::NewEvidence {
+                    repo_id,
+                    subject_kind: evidence::SubjectKind::Commit,
+                    subject_ref: head_sha.to_string(),
+                    predicate_type: "review.submitted".to_string(),
+                    predicate: serde_json::json!({ "state": review.state.as_str(), "author_kind": review.author_kind.as_str(), "reviewer": reviewer_subject, "mr_id": mr_id }),
+                    produced_by_kind: match author_kind {
+                        ReviewAuthorKind::Human => evidence::ProducerKind::Human,
+                        ReviewAuthorKind::Agent => evidence::ProducerKind::Execution,
+                    },
+                    produced_by_id: reviewer_subject.to_string(),
+                    repository_change_id,
+                    agent_task_id,
+                },
+            )
+            .await?;
+        }
+
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        Ok(review)
     }
 
     async fn list_reviews(&self, mr_id: Uuid) -> Result<Vec<MrReview>> {
@@ -225,7 +259,7 @@ mod tests {
         let mr_id = make_mr(&pool).await;
         let repo = PostgresMrReviewRepository::new(pool);
 
-        let review = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Human).await.unwrap();
+        let review = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Human, None).await.unwrap();
         assert_eq!(review.state, ReviewState::Approved);
         assert_eq!(review.reviewer_subject, "bob");
 
@@ -244,12 +278,12 @@ mod tests {
         let mr_id = make_mr(&pool).await;
         let repo = PostgresMrReviewRepository::new(pool);
 
-        let review = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Agent).await.unwrap();
+        let review = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Agent, None).await.unwrap();
         assert_eq!(review.author_kind, ReviewAuthorKind::Agent);
         let listed = repo.list_reviews(mr_id).await.unwrap();
         assert_eq!(listed[0].author_kind, ReviewAuthorKind::Agent);
 
-        let resubmitted = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Human).await.unwrap();
+        let resubmitted = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Human, None).await.unwrap();
         assert_eq!(resubmitted.id, review.id, "sanity: still the same upserted row");
         assert_eq!(resubmitted.author_kind, ReviewAuthorKind::Human, "a resubmission must overwrite author_kind, not keep the original");
     }
@@ -260,8 +294,8 @@ mod tests {
         let mr_id = make_mr(&pool).await;
         let repo = PostgresMrReviewRepository::new(pool);
 
-        let first = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::ChangesRequested, ReviewAuthorKind::Human).await.unwrap();
-        let second = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Human).await.unwrap();
+        let first = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::ChangesRequested, ReviewAuthorKind::Human, None).await.unwrap();
+        let second = repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Human, None).await.unwrap();
 
         assert_eq!(first.id, second.id, "a resubmission by the same reviewer must update the existing row, not create a new one");
         assert_eq!(second.state, ReviewState::Approved);
@@ -277,8 +311,8 @@ mod tests {
         let mr_id = make_mr(&pool).await;
         let repo = PostgresMrReviewRepository::new(pool);
 
-        repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Human).await.unwrap();
-        repo.submit_review(Uuid::new_v4(), mr_id, "carol", ReviewState::ChangesRequested, ReviewAuthorKind::Human).await.unwrap();
+        repo.submit_review(Uuid::new_v4(), mr_id, "bob", ReviewState::Approved, ReviewAuthorKind::Human, None).await.unwrap();
+        repo.submit_review(Uuid::new_v4(), mr_id, "carol", ReviewState::ChangesRequested, ReviewAuthorKind::Human, None).await.unwrap();
 
         let listed = repo.list_reviews(mr_id).await.unwrap();
         assert_eq!(listed.len(), 2);

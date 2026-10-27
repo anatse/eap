@@ -254,6 +254,22 @@ use super::*;
             sha
         }
 
+        /// Another commit of the task that wrote `sha`, on a new branch: the way an MR's head moves in this harness.
+        async fn push_next_commit(&self, after_sha: &str, branch: &str) -> String {
+            let repo = self.repo_id.as_uuid();
+            let task_id: Uuid = sqlx::query_scalar("SELECT agent_task_id FROM agent_provenance WHERE repo_id = $1 AND commit_sha = $2 AND agent_task_id IS NOT NULL LIMIT 1")
+                .bind(repo).bind(after_sha).fetch_one(&self.state.db_pool).await.unwrap();
+            let run = self.tool("create_agent_run", serde_json::json!({"repo_id": repo, "harness": "requires-gate-code", "repository_change_id": self.change_id, "agent_task_id": task_id})).await;
+            let run = &run["result"]["structuredContent"];
+            let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("code Run: {run}")));
+            let proposed = mcp_call_tool(&self.app, &self.mcp_session, Some(&grant), "propose_file_change", serde_json::json!({
+                "repo_id": repo, "new_branch": branch, "files": [{"path": "app/src/gate.rs", "content": format!("// {branch}\n")}],
+                "message": "requires gate code, next", "author_name": "A", "author_email": "a@example.com",
+                "agent_run_id": run["id"], "repository_change_id": self.change_id, "agent_task_id": task_id,
+            })).await;
+            proposed["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("propose: {proposed}")).to_owned()
+        }
+
         /// Reports a completed check through the REST route a CI system uses.
         async fn post_check(&self, sha: &str, conclusion: &str) {
             self.post_check_in("ci/unit", sha, conclusion).await;
@@ -503,4 +519,55 @@ use super::*;
         assert_eq!(denied, StatusCode::FORBIDDEN, "a valid PAT without repository ACL must not read the explanation: {body}");
         let (missing, body) = gate.explain_as(Some(&gate.auth), "no_such_transition").await;
         assert_eq!(missing, StatusCode::NOT_FOUND, "{body}");
+
+    }
+
+    /// evidence-producers REQ-EVP-002, task 1.3: every reviewer decision on a merge request is also a statement about the
+    /// commit that was the MR's head when it was made. A decision on a later head is a new row; nothing earlier is replaced,
+    /// although `mr_review` itself keeps one row per reviewer.
+    #[tokio::test]
+    async fn a_review_decision_is_a_statement_about_the_head_it_was_made_on() {
+        let gate = Gate::start(CHECKED_IN.to_string()).await;
+        let first = gate.link_commit("agent/requires-gate/review-a").await;
+        let repo = gate.repo_id.as_uuid();
+        let mr_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1,$2,$2,'main','agent/requires-gate/review-a','Review evidence','alice','open')")
+            .bind(mr_id).bind(repo).execute(&gate.state.db_pool).await.unwrap();
+        let review_uri = format!("/repos/{repo}/merge-requests/{mr_id}/reviews");
+        let statements = |sha: String| { let pool = gate.state.db_pool.clone(); async move {
+            sqlx::query_as::<_, (serde_json::Value,)>("SELECT predicate FROM evidence WHERE repo_id = $1 AND subject_kind = 'commit' AND subject_ref = $2 AND predicate_type = 'review.submitted' ORDER BY produced_at, id")
+                .bind(repo).bind(sha).fetch_all(&pool).await.unwrap().into_iter().map(|(predicate,)| predicate).collect::<Vec<_>>()
+        } };
+
+        let (status, review) = post_json_as(&gate.app, Some(&gate.auth), &review_uri, serde_json::json!({"state": "approved"})).await;
+        assert_eq!(status, StatusCode::OK, "{review}");
+        let reviewer = review["reviewer_subject"].as_str().unwrap().to_string();
+        let on_first = statements(first.clone()).await;
+        assert_eq!(on_first.len(), 1, "an approval on the head leaves one statement about it: {on_first:?}");
+        assert_eq!((on_first[0]["state"].as_str(), on_first[0]["author_kind"].as_str(), on_first[0]["reviewer"].as_str()), (Some("approved"), Some("human"), Some(reviewer.as_str())), "{on_first:?}");
+        assert_eq!(on_first[0]["mr_id"].as_str(), Some(mr_id.to_string().as_str()));
+
+        // The same reviewer changes their mind on the same head: a second row, the first one untouched.
+        let (status, _) = post_json_as(&gate.app, Some(&gate.auth), &review_uri, serde_json::json!({"state": "changes_requested"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let states = |rows: &[serde_json::Value]| rows.iter().map(|row| row["state"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(states(&statements(first.clone()).await), ["approved", "changes_requested"], "a resubmission adds a row, it does not replace one");
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM mr_review WHERE mr_id = $1").bind(mr_id).fetch_one(&gate.state.db_pool).await.unwrap();
+        assert_eq!(kept, 1, "control: the review table still keeps one row per reviewer");
+
+        // The head moves; the decision made after that is about the new head, and the old head's rows do not change.
+        let second = gate.push_next_commit(&first, "agent/requires-gate/review-b").await;
+        assert_ne!(first, second);
+        sqlx::query("UPDATE merge_request SET source_branch = 'agent/requires-gate/review-b' WHERE id = $1").bind(mr_id).execute(&gate.state.db_pool).await.unwrap();
+        assert!(statements(second.clone()).await.is_empty(), "a head nobody decided on has no statement: reading does not write one");
+        let (status, _) = post_json_as(&gate.app, Some(&gate.auth), &review_uri, serde_json::json!({"state": "approved"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(states(&statements(second.clone()).await), ["approved"], "the new head has its own statement");
+        // The agent gateway's tool is the other way to decide, and it writes the same statement.
+        let tool = gate.tool("submit_review", serde_json::json!({"repo_id": repo, "mr_id": mr_id, "state": "changes_requested"})).await;
+        assert!(tool["result"]["structuredContent"]["id"].is_string(), "{tool}");
+        assert_eq!(states(&statements(second.clone()).await), ["approved", "changes_requested"], "the tool's decision is a statement about the head too");
+        let kinds = statements(second).await.iter().map(|row| row["author_kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(kinds, ["human", "agent"], "the statement names who decided: a person over REST, an agent through its token");
+        assert_eq!(states(&statements(first).await), ["approved", "changes_requested"], "the old head's statements are as they were");
     }
