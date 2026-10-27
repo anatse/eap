@@ -81,6 +81,7 @@ use super::*;
         RouteSpec { method: "GET", path: "/orgs/{id}/mcp-connections", body: None },
         RouteSpec { method: "POST", path: "/orgs/{id}/mcp-connections", body: Some(r#"{"slug":"x","endpoint":"https://example.org/mcp","allowed_tools":[{"name":"read","effect":"read"}]}"#) },
         RouteSpec { method: "GET", path: "/orgs/{id}/model-catalog", body: None },
+        RouteSpec { method: "GET", path: "/orgs/{id}/model-catalog/providers/{slug}/models", body: None },
         RouteSpec { method: "GET", path: "/mcp-connections/{id}", body: None },
         RouteSpec { method: "POST", path: "/mcp-connections/{id}/probe", body: Some("{}") },
         RouteSpec { method: "GET", path: "/orgs/{id}/agent-images", body: None },

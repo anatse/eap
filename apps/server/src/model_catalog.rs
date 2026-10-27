@@ -323,6 +323,54 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Path(org_id
     Ok(Json(entities.into_iter().map(|entity| entity_response_for_actor(entity, actor_kind)).collect()))
 }
 
+#[derive(Debug, Serialize)]
+pub struct ProviderModelsResponse {
+    pub models: Vec<String>,
+}
+
+/// Fetches the provider's current model list. No provider result is cached or
+/// written to the catalog; a missing SecretStore key stops before network I/O.
+#[allow(clippy::result_large_err)]
+pub async fn provider_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org_id, slug)): Path<(Uuid, String)>,
+) -> Result<Json<ProviderModelsResponse>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    require_admin(&state, claims, org_id, None).await?;
+    let providers = state.model_catalog.list(Some(org_id), Some(CatalogKind::Provider)).await.map_err(error_response)?;
+    let provider = providers.into_iter().find(|provider| provider.slug == slug)
+        .ok_or_else(|| error_response(Error::NotFound(format!("provider {slug}"))))?;
+    let (api_key, note) = provider_key(&state, org_id, &provider.body).await?;
+    let Some(api_key) = api_key.filter(|key| !key.trim().is_empty()) else {
+        let reason = note.unwrap_or_else(|| "the provider key is empty".to_owned());
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, format!("provider key unavailable: {reason}")).into_response());
+    };
+    let base_url = provider.body.get("base_url").and_then(Value::as_str).unwrap_or_default().trim_end_matches('/');
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()
+        .map_err(|_| error_response(Error::Other("could not create provider HTTP client".into())))?;
+    let response = client.get(format!("{base_url}/models")).bearer_auth(api_key).send().await
+        .map_err(|_| (StatusCode::BAD_GATEWAY, "provider unavailable: the model list endpoint could not be reached").into_response())?;
+    let status = response.status();
+    if !status.is_success() {
+        let reason = if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            format!("provider rejected its API key (HTTP {})", status.as_u16())
+        } else {
+            format!("provider returned HTTP {}", status.as_u16())
+        };
+        return Err((StatusCode::BAD_GATEWAY, reason).into_response());
+    }
+    let body: Value = response.json().await
+        .map_err(|_| (StatusCode::BAD_GATEWAY, "provider returned an invalid model list").into_response())?;
+    let entries = body.get("data").and_then(Value::as_array)
+        .or_else(|| body.get("models").and_then(Value::as_array))
+        .ok_or_else(|| (StatusCode::BAD_GATEWAY, "provider returned an invalid model list").into_response())?;
+    let models = entries.iter().filter_map(|entry| {
+        entry.get("id").and_then(Value::as_str).or_else(|| entry.get("name").and_then(Value::as_str))
+    }).map(|name| name.strip_prefix("models/").unwrap_or(name).to_owned()).collect();
+    Ok(Json(ProviderModelsResponse { models }))
+}
+
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
 #[allow(clippy::result_large_err)]
 pub async fn create(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>, Json(request): Json<CreateRequest>) -> Result<(StatusCode, Json<EntityResponse>), Response> {
