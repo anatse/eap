@@ -74,10 +74,11 @@ change самодостаточен. Порядок фиксируется в д
 | `change-set-orchestration` | 4 | архив `multi-repo-orchestration` (REQ-MRO-001…004) |
 | `context-fabric` | 5 | архив `context-fabric` (REQ-CFB-001…005) |
 | `harness-token-economy` | 5 | архив `harness-token-economy` (REQ-HTE-001…005) |
+| `evidence-graph` | 5 | архив `evidence-graph` (REQ-EVG-001…005) |
 | `model-gateway` | 10 | архив `model-gateway` (REQ-MGW-001…010) |
 | `workspace-boundaries` | 2 | архив `model-gateway` (REQ-WSB-001…002) |
 
-Всего 163 требования в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
+Всего 168 требований в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
 стабильные идентификаторы, хотя бы один сценарий у каждого требования,
 непустой Purpose у каждой capability.
 
@@ -89,7 +90,7 @@ change самодостаточен. Порядок фиксируется в д
 | `trustworthy-read-region` | 0/14 | не начат | параллельно первому |
 | `repository-home-region` | 0/12 | не начат | после обоих |
 | `spec-reading-view` | 9/9 — все задачи выполнены и влиты (1.1–5.1) | закрыт 2026-10-13, готов к архивации | отдельно от трёх выше |
-| `architecture-v2` | 10/11 (все, кроме отложенной 2.6) | направление принято 2026-10-15; реализация — change'ами фаз Ф0–Ф9; в архиве `model-gateway` (Ф0), `task-resource-binding` и `engineering-change` (Ф1), `agent-runtime` (Ф3), `multi-repo-orchestration` (Ф4), `context-fabric` (первый срез Ф5); Ф2 ждёт приёмки workbench 5.1 | Ф0 параллельно MVP, Ф1–Ф2 после приёмки workbench 5.1 (AV2-D7) |
+| `architecture-v2` | 10/11 (все, кроме отложенной 2.6) | направление принято 2026-10-15; реализация — change'ами фаз Ф0–Ф9; в архиве `model-gateway` (Ф0), `task-resource-binding` и `engineering-change` (Ф1), `agent-runtime` (Ф3), `multi-repo-orchestration` (Ф4), `context-fabric` (первый срез Ф5), `evidence-graph` (первый срез Ф2); второй срез Ф2 (`requires` у переходов по Evidence) решения приняты 2026-10-27, предложение готовится | Ф0 параллельно MVP, Ф1–Ф2 после приёмки workbench 5.1 (AV2-D7) |
 
 Восемь готовых change'ов заархивированы 2026-09-09: дельты слиты в `specs/`,
 каталоги перенесены в `changes/archive/`. `align-openspec-with-upstream`
