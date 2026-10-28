@@ -338,37 +338,51 @@ pub async fn provider_models(
 ) -> Result<Json<ProviderModelsResponse>, Response> {
     let claims = authn::authenticate(&state, &headers).await?;
     require_admin(&state, claims, org_id, None).await?;
-    let providers = state.model_catalog.list(Some(org_id), Some(CatalogKind::Provider)).await.map_err(error_response)?;
-    let provider = providers.into_iter().find(|provider| provider.slug == slug)
-        .ok_or_else(|| error_response(Error::NotFound(format!("provider {slug}"))))?;
-    let (api_key, note) = provider_key(&state, org_id, &provider.body).await?;
+    let models = provider_models_for_org(&state, org_id, &slug).await.map_err(provider_models_error_response)?;
+    Ok(Json(ProviderModelsResponse { models }))
+}
+
+pub(crate) async fn provider_models_for_org(
+    state: &AppState,
+    org_id: Uuid,
+    slug: &str,
+) -> Result<Vec<String>, agentgw::model_catalog_service::ProviderModelsError> {
+    use agentgw::model_catalog_service::ProviderModelsError as Failure;
+
+    let providers = state.model_catalog.list(Some(org_id), Some(CatalogKind::Provider)).await.map_err(|_| Failure::Internal)?;
+    let provider = providers.into_iter().find(|provider| provider.slug == slug).ok_or(Failure::NotFound)?;
+    let (api_key, note) = provider_key(state, org_id, &provider.body).await.map_err(|_| Failure::Internal)?;
     let Some(api_key) = api_key.filter(|key| !key.trim().is_empty()) else {
-        let reason = note.unwrap_or_else(|| "the provider key is empty".to_owned());
-        return Err((StatusCode::UNPROCESSABLE_ENTITY, format!("provider key unavailable: {reason}")).into_response());
+        return Err(Failure::KeyUnavailable(note.unwrap_or_else(|| "the provider key is empty".to_owned())));
     };
     let base_url = provider.body.get("base_url").and_then(Value::as_str).unwrap_or_default().trim_end_matches('/');
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()
-        .map_err(|_| error_response(Error::Other("could not create provider HTTP client".into())))?;
-    let response = client.get(format!("{base_url}/models")).bearer_auth(api_key).send().await
-        .map_err(|_| (StatusCode::BAD_GATEWAY, "provider unavailable: the model list endpoint could not be reached").into_response())?;
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().map_err(|_| Failure::Internal)?;
+    let response = client.get(format!("{base_url}/models")).bearer_auth(api_key).send().await.map_err(|_| Failure::ProviderUnavailable)?;
     let status = response.status();
     if !status.is_success() {
-        let reason = if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            format!("provider rejected its API key (HTTP {})", status.as_u16())
+        return Err(if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            Failure::ProviderRejectedKey(status.as_u16())
         } else {
-            format!("provider returned HTTP {}", status.as_u16())
-        };
-        return Err((StatusCode::BAD_GATEWAY, reason).into_response());
+            Failure::ProviderStatus(status.as_u16())
+        });
     }
-    let body: Value = response.json().await
-        .map_err(|_| (StatusCode::BAD_GATEWAY, "provider returned an invalid model list").into_response())?;
+    let body: Value = response.json().await.map_err(|_| Failure::InvalidResponse)?;
     let entries = body.get("data").and_then(Value::as_array)
-        .or_else(|| body.get("models").and_then(Value::as_array))
-        .ok_or_else(|| (StatusCode::BAD_GATEWAY, "provider returned an invalid model list").into_response())?;
-    let models = entries.iter().filter_map(|entry| {
+        .or_else(|| body.get("models").and_then(Value::as_array)).ok_or(Failure::InvalidResponse)?;
+    Ok(entries.iter().filter_map(|entry| {
         entry.get("id").and_then(Value::as_str).or_else(|| entry.get("name").and_then(Value::as_str))
-    }).map(|name| name.strip_prefix("models/").unwrap_or(name).to_owned()).collect();
-    Ok(Json(ProviderModelsResponse { models }))
+    }).map(|name| name.strip_prefix("models/").unwrap_or(name).to_owned()).collect())
+}
+
+fn provider_models_error_response(error: agentgw::model_catalog_service::ProviderModelsError) -> Response {
+    use agentgw::model_catalog_service::ProviderModelsError as Failure;
+    let status = match &error {
+        Failure::NotFound => StatusCode::NOT_FOUND,
+        Failure::KeyUnavailable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        Failure::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    (status, error.message()).into_response()
 }
 
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.

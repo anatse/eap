@@ -221,15 +221,26 @@ async fn mcp_agent_creates_deployment_verifies_it_then_enables_it_without_risk_a
     let model_url = format!("http://127.0.0.1:{}/v1", model_listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(model_listener, model_app).await.unwrap() });
 
-    let (state, app, org_id, agent, _human, _guard) = boundary_fixture().await;
+    let (state, app, org_id, agent, human, _guard) = boundary_fixture().await;
     let provider_slug = format!("mcp-write-provider-{}", Uuid::new_v4().simple());
+    let secret_uri = format!("/orgs/{}/model-catalog-secrets/mcp-write-key", org_id.as_uuid());
+    let (secret_status, secret_result) = put_json_as(&app, Some(&human), &secret_uri, serde_json::json!({"value":"mcp-provider-key"})).await;
+    assert_eq!(secret_status, StatusCode::OK, "provider key setup: {secret_result}");
     state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Provider, &provider_slug,
-        &serde_json::json!({"display_name":"MCP write provider","kind":"openai-compatible","base_url":model_url,"secret_ref":{"store":"kubernetes","name":"mcp-write-key"},"external":false,"enabled":true}), "fixture-human").await.unwrap();
+        &serde_json::json!({"display_name":"MCP write provider","kind":"openai-compatible","base_url":model_url,"secret_ref":{"store":"platform","name":"mcp-write-key","version":1},"external":true,"enabled":true}), "fixture-human").await.unwrap();
     let session = mcp_initialize(&app).await;
     let decoded = base64::engine::general_purpose::STANDARD.decode(agent.strip_prefix("Basic ").unwrap()).unwrap();
     let decoded = String::from_utf8(decoded).unwrap();
     let (_, token) = decoded.split_once(':').unwrap();
     let bearer = format!("Bearer {token}");
+    let listed = mcp_call_tool(&app, &session, Some(&bearer), "list_provider_models", serde_json::json!({
+        "organization_id": org_id.as_uuid(), "provider_slug": provider_slug
+    })).await;
+    assert_eq!(listed["result"]["structuredContent"]["models"], serde_json::json!(["mcp-model"]), "provider model ids are normalized for MCP: {listed}");
+    let missing_provider = mcp_call_tool(&app, &session, Some(&bearer), "list_provider_models", serde_json::json!({
+        "organization_id": org_id.as_uuid(), "provider_slug": "missing-provider"
+    })).await;
+    assert!(missing_provider.to_string().contains("not found"), "MCP names a missing provider: {missing_provider}");
     let created = mcp_call_tool(&app, &session, Some(&bearer), "create_model_catalog_entity", serde_json::json!({
         "organization_id": org_id.as_uuid(), "kind":"deployment", "slug":"mcp-write-deployment",
         "body":{"provider":provider_slug,"model_id":"mcp-model","compatibility_profile":"openai-chat-completions-v1","capabilities":["tool_calling"],"max_concurrency":1,"enabled":false}

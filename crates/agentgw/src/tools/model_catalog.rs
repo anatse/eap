@@ -2,6 +2,23 @@ use crate::*;
 use metadata::ModelCatalogRepository as _;
 
 impl AgentGateway {
+    pub(crate) async fn list_provider_models_impl(
+        &self,
+        params: ListProviderModelsParams,
+        parts: http::request::Parts,
+    ) -> Result<Json<ListProviderModelsOutput>, McpError> {
+        let (claims, _) = self.authenticate_with_kind(&parts).await?;
+        self.check_tool_allowed(&claims, "list_provider_models")?;
+        let organization_id = OrgId::new(params.organization_id);
+        self.authorizer.enforce(&claims, Resource::Organization(organization_id), Action::Admin).await
+            .map_err(|_| McpError::invalid_request("not authorized to administer this organization", None))?;
+        let service = self.model_catalog_write_service.as_ref()
+            .ok_or_else(|| McpError::internal_error("model catalog service is unavailable", None))?;
+        let models = service.list_provider_models(organization_id.as_uuid(), &params.provider_slug).await
+            .map_err(|error| McpError::invalid_request(error.message(), None))?;
+        Ok(Json(ListProviderModelsOutput { models }))
+    }
+
     pub(crate) async fn list_model_catalog_impl(
         &self,
         params: ListModelCatalogParams,

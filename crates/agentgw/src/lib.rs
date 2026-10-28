@@ -2255,7 +2255,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "submit_review", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
     "claim_task", "release_task", "complete_task",
     // Admin-scoped catalog operations use the shared write and verification gates.
-    "create_model_catalog_entity", "update_model_catalog_entity", "verify_model_deployment",
+    "create_model_catalog_entity", "update_model_catalog_entity", "verify_model_deployment", "list_provider_models",
     "list_agent_runs", "get_agent_run", "transition_agent_run", "record_agent_run_usage", "create_context_pack", "compile_context_pack", "get_context_pack", "create_checkpoint", "get_checkpoint", "get_best_checkpoint", "list_checkpoints",
 ];
 
@@ -2544,6 +2544,16 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ListModelCatalogOutput>, McpError> {
         self.list_model_catalog_impl(params, parts).await
+    }
+
+    /// Lists a provider's current models through the same live server path as REST.
+    #[tool(name = "list_provider_models", description = "Fetch the current models from an organization provider; errors name provider authentication, network, or response failures")]
+    async fn list_provider_models(
+        &self,
+        Parameters(params): Parameters<ListProviderModelsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListProviderModelsOutput>, McpError> {
+        self.list_provider_models_impl(params, parts).await
     }
 
     /// Creates an organization catalog entity through the shared server write path.
