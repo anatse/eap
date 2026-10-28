@@ -538,6 +538,23 @@ use super::*;
             .bind(review_mr_id).bind(repo_id.as_uuid()).execute(&state.db_pool).await.unwrap();
         sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1")
             .bind(phase_tasks[1].1).bind(review_mr_id).execute(&state.db_pool).await.unwrap();
+        // `review_to_acceptance` declares `review_approved` (condition-to-requires), and the platform applies it at this human review: the
+        // change needs a commit with a person's approval on it. The MR above is a bare row without a head, so the commit and the
+        // approval row are written the way the producers write them.
+        let approved_sha = "a".repeat(40);
+        sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, commit_sha) VALUES ($1, 'alice', 'agent', 'propose_file_change', 'agent/human-review-hook', $2, $3, $4)")
+            .bind(repo_id.as_uuid()).bind(change_id).bind(phase_tasks[1].1).bind(&approved_sha).execute(&state.db_pool).await.unwrap();
+        metadata::evidence::record(&state.db_pool, &metadata::evidence::NewEvidence {
+            repo_id,
+            subject_kind: metadata::evidence::SubjectKind::Commit,
+            subject_ref: approved_sha.clone(),
+            predicate_type: "review.submitted".to_owned(),
+            predicate: serde_json::json!({ "state": "approved", "author_kind": "human", "reviewer": "alice" }),
+            produced_by_kind: metadata::evidence::ProducerKind::Human,
+            produced_by_id: "alice".to_owned(),
+            repository_change_id: Some(change_id),
+            agent_task_id: None,
+        }).await.unwrap();
         let review_endpoint = format!("/repos/{}/merge-requests/{review_mr_id}/reviews", repo_id.as_uuid());
         let (review_status, review) = post_json_as(&app, Some(&auth), &review_endpoint, serde_json::json!({"state":"approved"})).await;
         assert_eq!(review_status, StatusCode::OK, "the real human decision must be accepted: {review}");

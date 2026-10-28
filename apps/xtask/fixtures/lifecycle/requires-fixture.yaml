@@ -1,5 +1,5 @@
-# Fixture for `xtask lifecycle-test` (lifecycle-test, task 3.1): a copy of the shipped definition with one `requires`, so the command
-# has something to prove while the real definition has none. Never imported: it lives outside `openspec/processes/`.
+# Fixture for `xtask lifecycle-test` (lifecycle-test, task 3.1): a copy of the shipped definition with one `requires`. The labels that demand
+# a `requires` (condition-to-requires) are set to `always`, so the fixture keeps exactly one. Never imported: it lives outside `openspec/processes/`.
 schema_version: 2
 execution_mode: controller_driven
 slug: requires-fixture
@@ -115,17 +115,17 @@ transitions:
     from: checks
     to: dev_verification
     kind: forward
-    condition: checks_passed
+    condition: always
   - id: dev_verification_to_review
     from: dev_verification
     to: review
     kind: forward
-    condition: dev_verified
+    condition: always
   - id: review_to_acceptance
     from: review
     to: acceptance
     kind: forward
-    condition: review_resolved
+    condition: always
   - id: review_back_to_specification
     from: review
     to: specification

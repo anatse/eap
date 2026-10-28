@@ -44,8 +44,8 @@ use super::*;
     /// The `checks` stage is derived from observed state; its transition gets a requirement the platform cannot apply.
     fn with_checks_requires(process: &str) -> String {
         let edited = process.replacen(
-            "  - id: checks_to_dev_verification\n    from: checks\n    to: dev_verification\n    kind: forward\n    condition: checks_passed\n",
-            "  - id: checks_to_dev_verification\n    from: checks\n    to: dev_verification\n    kind: forward\n    condition: checks_passed\n    requires:\n      - kind: check_passed\n        context: ci/unit\n",
+            "  - id: checks_to_dev_verification\n    from: checks\n    to: dev_verification\n    kind: forward\n    condition: checks_passed\n    requires:\n      - kind: validation_passed\n",
+            "  - id: checks_to_dev_verification\n    from: checks\n    to: dev_verification\n    kind: forward\n    condition: checks_passed\n    requires:\n      - kind: validation_passed\n      - kind: check_passed\n        context: ci/unit\n",
             1,
         );
         assert_ne!(edited, process, "the requirement must apply to the real document");
@@ -416,8 +416,8 @@ use super::*;
                 1,
             )
             .replacen(
-                "    to: acceptance\n    kind: forward\n    condition: review_resolved\n",
-                "    to: acceptance\n    kind: forward\n    condition: review_resolved\n    requires:\n      - kind: check_passed\n        context: ci/unit\n",
+                "    to: acceptance\n    kind: forward\n    condition: review_resolved\n    requires:\n      - kind: review_approved\n",
+                "    to: acceptance\n    kind: forward\n    condition: review_resolved\n    requires:\n      - kind: review_approved\n      - kind: check_passed\n        context: ci/unit\n",
                 1,
             );
         assert_eq!(process.matches("context: ci/unit").count(), 1, "only the review transition requires the check");
@@ -464,7 +464,7 @@ use super::*;
     /// The transition out of review requires a Dev verification of the commit and a person's approval of the merge request head.
     fn with_review_requires(process: &str) -> String {
         let edited = process.replacen(
-            "    to: acceptance\n    kind: forward\n    condition: review_resolved\n",
+            "    to: acceptance\n    kind: forward\n    condition: review_resolved\n    requires:\n      - kind: review_approved\n",
             "    to: acceptance\n    kind: forward\n    condition: review_resolved\n    requires:\n      - kind: dev_verified\n      - kind: review_approved\n",
             1,
         );
@@ -474,13 +474,9 @@ use super::*;
 
     /// The transition out of the observed `dev_verification` stage requires a Dev verification the platform cannot apply there.
     fn with_dev_stage_requires(process: &str) -> String {
-        let edited = process.replacen(
-            "    to: review\n    kind: forward\n    condition: dev_verified\n",
-            "    to: review\n    kind: forward\n    condition: dev_verified\n    requires:\n      - kind: dev_verified\n",
-            1,
-        );
-        assert_ne!(edited, process, "the requirement must apply to the real document");
-        edited
+        // The checked-in document declares it since condition-to-requires; the helper keeps the call sites and proves it is there.
+        assert!(process.contains("    to: review\n    kind: forward\n    condition: dev_verified\n    requires:\n      - kind: dev_verified\n"), "the requirement is in the real document");
+        process.to_owned()
     }
 
     /// What the Dev verification producer writes (`dev_verification.completed`, evidence-producers 1.2), written the way it writes it.
@@ -539,7 +535,7 @@ use super::*;
 
         let (status, answer) = gate.explain_as(Some(&gate.auth), "checks_to_dev_verification").await;
         assert_eq!(status, StatusCode::OK, "{answer}");
-        assert_eq!(answer["requirements"][0]["closed"], true, "the Evidence is still read and reported: {answer}");
+        assert_eq!(answer["requirements"][1]["closed"], true, "the Evidence is still read and reported (the check follows the declared validation_passed): {answer}");
         assert_eq!(answer["enforcement"]["mode"], "observed", "the stage is derived from observed state: {answer}");
         let note = answer["enforcement"]["note"].as_str().unwrap();
         assert!(note.contains("stage checks is observed") && note.contains("not applied as a condition of advancing"), "the answer says the requirement does not gate the stage: {note}");

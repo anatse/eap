@@ -111,16 +111,22 @@ transitions:
     to: dev_verification
     kind: forward
     condition: checks_passed
+    requires:
+      - kind: validation_passed
   - id: dev_verification_to_review
     from: dev_verification
     to: review
     kind: forward
     condition: dev_verified
+    requires:
+      - kind: dev_verified
   - id: review_to_acceptance
     from: review
     to: acceptance
     kind: forward
     condition: review_resolved
+    requires:
+      - kind: review_approved
   - id: review_back_to_specification
     from: review
     to: specification
