@@ -2241,7 +2241,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     // Read-only: which build and schema this backend runs, so a run can tell a stale server from a bug.
     "get_backend_build_info",
     "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
-    "get_spec_change", "get_change_trace", "preview_spec_change_adoption", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "get_work_graph", "get_change_set", "list_product_process_executions",
+    "get_spec_change", "get_change_trace", "list_evidence", "preview_spec_change_adoption", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "get_work_graph", "get_change_set", "list_product_process_executions",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
     "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
@@ -3392,6 +3392,11 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<AgentRunOutput>, McpError> {
         self.get_agent_run_impl(params, parts).await
+    }
+
+    #[tool(name = "list_evidence", description = "Read the Evidence of a repository, newest first: the statements about a commit (checks, validation, Dev verification, review) or a run, filtered by sha, change or predicate type. Each carries `satisfies`, the questions it closes with a yes; an empty list means a message that proves nothing, such as agent.reported")]
+    async fn list_evidence(&self, Parameters(params): Parameters<ListEvidenceParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListEvidenceOutput>, McpError> {
+        self.list_evidence_impl(params, parts).await
     }
 
     #[tool(name = "get_task_history", description = "Read the history of a task page by page: dispatch decisions and waits (with the reason), claims, every run with its outcome, retries, escalations, cancellations. Each run event says whether a detailed journal was written; the journal itself is read with get_agent_run_journal, which needs the rights to read the run")]
