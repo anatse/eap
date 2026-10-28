@@ -78,10 +78,11 @@ change самодостаточен. Порядок фиксируется в д
 | `evidence-gated-transitions` | 3 | архив `evidence-gated-transitions` (REQ-EGT-001…003) |
 | `evidence-producers` | 4 | архив `evidence-producers` (REQ-EVP-001…004) |
 | `lifecycle-test` | 3 | архив `lifecycle-test` (REQ-LCT-001…003) |
+| `condition-to-requires` | 3 | архив `condition-to-requires` (REQ-CTR-007…009) |
 | `model-gateway` | 10 | архив `model-gateway` (REQ-MGW-001…010) |
 | `workspace-boundaries` | 2 | архив `model-gateway` (REQ-WSB-001…002) |
 
-Всего 178 требований в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
+Всего 181 требование в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
 стабильные идентификаторы, хотя бы один сценарий у каждого требования,
 непустой Purpose у каждой capability.
 
@@ -93,7 +94,7 @@ change самодостаточен. Порядок фиксируется в д
 | `trustworthy-read-region` | 0/14 | не начат | параллельно первому |
 | `repository-home-region` | 0/12 | не начат | после обоих |
 | `spec-reading-view` | 9/9 — все задачи выполнены и влиты (1.1–5.1) | закрыт 2026-10-13, готов к архивации | отдельно от трёх выше |
-| `architecture-v2` | 10/11 (все, кроме отложенной 2.6) | направление принято 2026-10-15; реализация — change'ами фаз Ф0–Ф9; в архиве `model-gateway` (Ф0), `task-resource-binding` и `engineering-change` (Ф1), `agent-runtime` (Ф3), `multi-repo-orchestration` (Ф4), `context-fabric` (первый срез Ф5), `evidence-graph` (первый срез Ф2), `evidence-gated-transitions` (второй срез Ф2: `requires` у переходов, ответ «почему разрешено», приёмка на стенде 2026-10-27); `evidence-producers` (третий срез Ф2: `dev_verification.completed` и `review.submitted` пишутся в Evidence, виды `dev_verified` и `review_approved` у `requires`; приёмка на стенде 2026-10-28 подтвердила `review_approved`, а `dev_verified` на стенде не закрывался — нет Jenkins-binding и execution plan у `test-spec`, производитель доказан тестом); `lifecycle-test` (четвёртый срез Ф2: `xtask lifecycle-test` прогоняет сценарии рядом с определением кодом платформы, входит в `make lint` и CI, требует сценарии «разрешён» и «заблокирован» для перехода с `requires`; реальное определение сценариев не имеет, пока в нём нет `requires`; рядом закрыт MCP-инструмент `list_evidence`, проверен на стенде 2026-10-28) | Ф0 параллельно MVP, Ф1–Ф2 после приёмки workbench 5.1 (AV2-D7) |
+| `architecture-v2` | 10/11 (все, кроме отложенной 2.6) | направление принято 2026-10-15; реализация — change'ами фаз Ф0–Ф9; в архиве `model-gateway` (Ф0), `task-resource-binding` и `engineering-change` (Ф1), `agent-runtime` (Ф3), `multi-repo-orchestration` (Ф4), `context-fabric` (первый срез Ф5), `evidence-graph` (первый срез Ф2), `evidence-gated-transitions` (второй срез Ф2: `requires` у переходов, ответ «почему разрешено», приёмка на стенде 2026-10-27); `evidence-producers` (третий срез Ф2: `dev_verification.completed` и `review.submitted` пишутся в Evidence, виды `dev_verified` и `review_approved` у `requires`; приёмка на стенде 2026-10-28 подтвердила `review_approved`, а `dev_verified` на стенде не закрывался — нет Jenkins-binding и execution plan у `test-spec`, производитель доказан тестом); `lifecycle-test` (четвёртый срез Ф2: `xtask lifecycle-test` прогоняет сценарии рядом с определением кодом платформы, входит в `make lint` и CI, требует сценарии «разрешён» и «заблокирован» для перехода с `requires`; реальное определение сценариев не имеет, пока в нём нет `requires`; рядом закрыт MCP-инструмент `list_evidence`, проверен на стенде 2026-10-28); `condition-to-requires` (пятый срез Ф2: метка `checks_passed`/`dev_verified`/`review_resolved` у прямого перехода без согласованного `requires` отвергается при публикации; реальное определение объявляет `requires` у трёх переходов и имеет семь сценариев; стенд на сборке `a9eda381` показал `requires` 2026-10-28; запись `validation.completed` стадией `checks` не проверена) | Ф0 параллельно MVP, Ф1–Ф2 после приёмки workbench 5.1 (AV2-D7) |
 
 Восемь готовых change'ов заархивированы 2026-09-09: дельты слиты в `specs/`,
 каталоги перенесены в `changes/archive/`. `align-openspec-with-upstream`
