@@ -673,6 +673,68 @@ use super::*;
         assert_eq!(gate.stage().await, "acceptance", "with the verification recorded, the next completion advances the process");
     }
 
+    /// condition-to-requires REQ-CTR-009, task 2.3: the checked-in definition itself, with no requirement added by the test, holds the
+    /// human review at `review_to_acceptance` until a person's approval of the head stands, and the stage that is only observed is not held.
+    #[tokio::test]
+    async fn the_checked_in_definition_holds_the_review_until_a_person_approved_the_head() {
+        let process = with_problem_after_phase(CHECKED_IN).replacen(
+            "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n",
+            "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n    after_skills:\n      - skillset: requires-gate-notes\n        version: 1\n    agent:\n      profile_id: openai-compatible-explore-worker\n      profile_version: 1\n      backend: kubernetes_job\n",
+            1,
+        );
+        assert!(process.contains("condition: review_resolved\n    requires:\n      - kind: review_approved\n"), "the requirement comes from the checked-in document, not from the test");
+        let gate = Gate::start(process).await;
+        let sha = gate.link_commit("agent/requires-gate/real-review").await;
+        // The change has a second commit that the person has not looked at: the requirement is closed only when it is closed on every one.
+        let later = gate.push_next_commit(&sha, "agent/requires-gate/real-review-later").await;
+        for (phase_name, task_id, task_change_id) in gate.phase_tasks.clone() {
+            gate.run_phase(&phase_name, task_id, task_change_id).await;
+        }
+        let repo = gate.repo_id.as_uuid();
+        let mr_id = Uuid::new_v4();
+        sqlx::query("UPDATE product_process_execution SET current_stage_id = 'review' WHERE id = $1").bind(gate.execution_id).execute(&gate.state.db_pool).await.unwrap();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1,$2,$2,'main','agent/requires-gate/real-review','Real review','alice','open')")
+            .bind(mr_id).bind(repo).execute(&gate.state.db_pool).await.unwrap();
+        sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1").bind(gate.phase_tasks[0].1).bind(mr_id).execute(&gate.state.db_pool).await.unwrap();
+        let uri = format!("/repos/{repo}/merge-requests/{mr_id}/reviews");
+
+        // A person approves the head they reviewed, which queues the hook of the review.
+        let (status, review) = post_json_as(&gate.app, Some(&gate.auth), &uri, serde_json::json!({"state":"approved"})).await;
+        assert_eq!(status, StatusCode::OK, "{review}");
+        let review_id = Uuid::parse_str(review["id"].as_str().unwrap()).unwrap();
+        assert!(gate.state.spec.queue_product_process_human_review_hooks(gate.execution_id, review_id, mr_id).await.unwrap());
+        let (hook_task, hook_change): (Uuid, Uuid) = sqlx::query_as(
+            "SELECT task.id, task.repository_change_id FROM product_process_phase_invocation phase JOIN agent_task task ON task.id = phase.agent_task_id
+              WHERE phase.execution_id = $1 AND phase.stage_id = 'review' AND phase.phase = 'after'",
+        ).bind(gate.execution_id).fetch_one(&gate.state.db_pool).await.unwrap();
+        gate.finish_run("review-after", hook_task, hook_change).await;
+
+        // The approval is durable, but it is about the first commit only: the later one has no statement, and the transition waits.
+        let (refused_status, refused) = gate.complete_rest(hook_task).await;
+        assert_eq!(refused_status, StatusCode::CONFLICT, "{refused}");
+        let text = refused.to_string();
+        assert!(text.contains("transition review_to_acceptance from review to acceptance waits for unmet requirements: review_approved"), "the refusal names the transition and the requirement: {refused}");
+        assert!(text.contains(&later), "and the commit nobody approved: {refused}");
+        assert_eq!(gate.stage().await, "review");
+        let (_, waiting) = gate.explain_as(Some(&gate.auth), "review_to_acceptance").await;
+        assert_eq!((waiting["requirements_met"].as_bool(), waiting["enforcement"]["mode"].as_str()), (Some(false), Some("enforced")), "{waiting}");
+
+        // The person approves the head that is now the later commit: the requirement is closed on both, and the next completion advances.
+        sqlx::query("UPDATE merge_request SET source_branch = 'agent/requires-gate/real-review-later' WHERE id = $1").bind(mr_id).execute(&gate.state.db_pool).await.unwrap();
+        let (status, _) = post_json_as(&gate.app, Some(&gate.auth), &uri, serde_json::json!({"state":"approved"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, met) = gate.explain_as(Some(&gate.auth), "review_to_acceptance").await;
+        assert_eq!((met["requirements_met"].as_bool(), met["enforcement"]["mode"].as_str()), (Some(true), Some("enforced")), "{met}");
+        gate.complete(hook_task).await;
+        assert_eq!(gate.stage().await, "acceptance");
+
+        // The stage that is only observed is not held by its requirement: the answer says so and nothing is refused.
+        let (status, observed) = gate.explain_as(Some(&gate.auth), "dev_verification_to_review").await;
+        assert_eq!(status, StatusCode::OK, "{observed}");
+        assert_eq!(observed["enforcement"]["mode"], "observed", "{observed}");
+        assert_eq!(observed["requirements_met"], false, "the Dev verification is open, and it still holds nothing: {observed}");
+    }
+
     /// A request for changes after the approval takes `review_approved` away again, and the refusal says so.
     #[tokio::test]
     async fn a_request_for_changes_on_the_head_reopens_review_approved_in_the_explanation() {
