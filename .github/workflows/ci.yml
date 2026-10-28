@@ -102,5 +102,8 @@ jobs:
       - name: Contract-trait lint (REQ-WSB-002)
         run: cargo run -p xtask -- lint-spi
 
+      - name: Process-definition scenarios (REQ-LCT-003)
+        run: cargo run -p xtask -- lifecycle-test openspec/processes apps/xtask/fixtures/lifecycle
+
       - name: cargo test --workspace
         run: cargo test --workspace

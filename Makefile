@@ -29,6 +29,7 @@ help:
 	@echo "  lint          cargo clippy --workspace --all-targets -D warnings + lint-deps (via xtask clippy-report)"
 	@echo "  lint-deps     xtask lint-deps (crate dependency-direction check)"
 	@echo "  lint-spi      xtask lint-spi (every public contract trait has a production impl or an owned exception)"
+	@echo "  lint-lifecycle xtask lifecycle-test (process definitions run against the scenarios beside them)"
 	@echo "  audit         cargo deny check (advisories/bans/licenses/sources) + cargo audit -- needs cargo-deny/cargo-audit installed"
 	@echo "  build         cargo build --workspace"
 	@echo "  build-release cargo build --workspace --release"
@@ -60,7 +61,7 @@ fmt-check:
 # at the repo root so a CI job can show the real diagnostics on the PR
 # itself (see `demo/jenkins/Jenkinsfile.example`), not just its own
 # console log.
-lint: lint-deps lint-spi lint-truncated
+lint: lint-deps lint-spi lint-truncated lint-lifecycle
 	$(CARGO) run --release -p xtask -- clippy-report
 
 lint-deps:
@@ -72,6 +73,12 @@ lint-truncated:
 
 lint-spi:
 	$(CARGO) run --release -p xtask -- lint-spi
+
+# REQ-LCT-003: process definitions run against the scenarios beside them; the fixture keeps the command honest while the real
+# definition has no `requires` yet.
+.PHONY: lint-lifecycle
+lint-lifecycle:
+	$(CARGO) run --release -p xtask -- lifecycle-test openspec/processes apps/xtask/fixtures/lifecycle
 
 # Real dependency-supply-chain gate: advisories/license/banned-crate/
 # source checks against `deny.toml`'s own committed, dated, Russian-

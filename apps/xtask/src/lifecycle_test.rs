@@ -80,53 +80,86 @@ enum Expect {
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
-    let dir = args.first().map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from);
-    match check_dir(&dir) {
-        Ok(files) => {
-            println!("xtask lifecycle-test: OK ({files} scenario file(s))");
-            ExitCode::SUCCESS
-        }
-        Err(errors) => {
-            eprintln!("xtask lifecycle-test: {} problem(s):", errors.len());
-            for error in errors {
-                eprintln!("  {error}");
-            }
-            ExitCode::FAILURE
+    let dirs: Vec<PathBuf> = if args.is_empty() { vec![PathBuf::from(DEFAULT_DIR)] } else { args.iter().map(PathBuf::from).collect() };
+    let mut errors = Vec::new();
+    let mut files = 0;
+    for dir in &dirs {
+        match check_dir(dir) {
+            Ok(count) => files += count,
+            Err(mut found) => errors.append(&mut found),
         }
     }
+    if errors.is_empty() {
+        println!("xtask lifecycle-test: OK ({files} scenario file(s))");
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("xtask lifecycle-test: {} problem(s):", errors.len());
+    for error in errors {
+        eprintln!("  {error}");
+    }
+    ExitCode::FAILURE
 }
 
-/// Reads every `<slug>.scenarios.yaml` of the directory against `<slug>.yaml`; returns how many files were read.
+/// Checks every definition `<slug>.yaml` of the directory against its `<slug>.scenarios.yaml`; returns how many scenario files were read.
+/// A scenarios file without a definition is an error, and so is a definition with `requires` and no scenarios (REQ-LCT-003).
 fn check_dir(dir: &Path) -> Result<usize, Vec<String>> {
     let entries = std::fs::read_dir(dir).map_err(|error| vec![format!("{}: {error}", dir.display())])?;
-    let mut files: Vec<PathBuf> = entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| file_name(path).ends_with(SCENARIOS_SUFFIX)).collect();
-    files.sort();
+    let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.is_file()).collect();
+    paths.sort();
     let mut errors = Vec::new();
-    for path in &files {
-        if let Err(mut found) = check_file(path) {
-            errors.append(&mut found);
+    let mut read = 0;
+    for path in &paths {
+        let name = file_name(path);
+        if name.ends_with(SCENARIOS_SUFFIX) {
+            if !path.with_file_name(format!("{}.yaml", name.trim_end_matches(SCENARIOS_SUFFIX))).is_file() {
+                errors.push(format!("{}: no definition `{}.yaml` beside the scenarios", path.display(), name.trim_end_matches(SCENARIOS_SUFFIX)));
+            }
+        } else if name.ends_with(".yaml") {
+            match check_definition(path) {
+                Ok(had_scenarios) => read += usize::from(had_scenarios),
+                Err(mut found) => errors.append(&mut found),
+            }
         }
     }
-    if errors.is_empty() { Ok(files.len()) } else { Err(errors) }
+    if errors.is_empty() { Ok(read) } else { Err(errors) }
 }
 
 fn file_name(path: &Path) -> String {
     path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-fn check_file(scenarios_path: &Path) -> Result<(), Vec<String>> {
+/// Returns whether a scenarios file was beside the definition.
+fn check_definition(definition_path: &Path) -> Result<bool, Vec<String>> {
+    let slug = file_name(definition_path).trim_end_matches(".yaml").to_owned();
+    let scenarios_path = definition_path.with_file_name(format!("{slug}{SCENARIOS_SUFFIX}"));
     let label = scenarios_path.display().to_string();
-    let slug = file_name(scenarios_path).trim_end_matches(SCENARIOS_SUFFIX).to_owned();
-    let definition_path = scenarios_path.with_file_name(format!("{slug}.yaml"));
     let read = |path: &Path| std::fs::read_to_string(path).map_err(|error| vec![format!("{}: {error}", path.display())]);
-    let definition = parse_product_process(&slug, &read(&definition_path)?).map_err(|error| vec![format!("{}: {error}", definition_path.display())])?.definition;
-    let file: ScenarioFile = serde_yaml::from_str(&read(scenarios_path)?).map_err(|error| vec![format!("{label}: {error}")])?;
-    let mut errors: Vec<String> = file.scenarios.iter().flat_map(|scenario| check_scenario(&label, &definition, scenario)).collect();
+    let definition = parse_product_process(&slug, &read(definition_path)?).map_err(|error| vec![format!("{}: {error}", definition_path.display())])?.definition;
+    let scenarios = if scenarios_path.is_file() {
+        serde_yaml::from_str::<ScenarioFile>(&read(&scenarios_path)?).map_err(|error| vec![format!("{label}: {error}")])?.scenarios
+    } else {
+        Vec::new()
+    };
+    let mut errors: Vec<String> = scenarios.iter().flat_map(|scenario| check_scenario(&label, &definition, scenario)).collect();
     // A verdict on a scenario that names something unknown would be a verdict on nothing.
     if errors.is_empty() {
-        errors = file.scenarios.iter().filter_map(|scenario| verdict(&format!("{label}: scenario {:?}", scenario.name), &definition, scenario)).collect();
+        errors = scenarios.iter().filter_map(|scenario| verdict(&format!("{label}: scenario {:?}", scenario.name), &definition, scenario)).collect();
+        errors.extend(coverage(&label, &definition, &scenarios));
     }
-    if errors.is_empty() { Ok(()) } else { Err(errors) }
+    if errors.is_empty() { Ok(scenarios_path.is_file()) } else { Err(errors) }
+}
+
+/// A transition with `requires` must have a scenario that expects it allowed and one that expects it blocked (REQ-LCT-003).
+fn coverage(label: &str, definition: &ProductProcessDefinition, scenarios: &[Scenario]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for transition in definition.transitions.iter().filter(|transition| !transition.requires.is_empty()) {
+        for (expect, word) in [(Expect::Allowed, "allowed"), (Expect::Blocked, "blocked")] {
+            if !scenarios.iter().any(|scenario| scenario.transition == transition.id && scenario.expect == expect) {
+                errors.push(format!("{label}: transition {:?} has `requires` but no scenario that expects it {word}", transition.id));
+            }
+        }
+    }
+    errors
 }
 
 impl SubjectKind {

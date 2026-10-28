@@ -27,9 +27,22 @@ fn scenario(transition: &str, predicate_type: &str, subject_extra: &str, expect:
     )
 }
 
+/// The two scenarios that cover `TRANSITION`: the check passed, and nothing happened. Added to the scenario a test is about, so that the
+/// test reads its own verdict and not the coverage rule (REQ-LCT-003).
+const COVER: &str = "  - name: the check passed\n    transition: task_plan_to_coding\n    commits: [c1]\n    evidence:\n      - subject: { kind: commit, ref: c1 }\n        predicate_type: check.completed\n        predicate: { context: ci/unit, conclusion: success }\n        produced_by: { kind: external_system, id: jenkins }\n    expect: allowed\n  - name: nothing happened\n    transition: task_plan_to_coding\n    commits: [c1]\n    evidence: []\n    expect: blocked\n";
+
+fn run_on(dir: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_xtask")).arg("lifecycle-test").arg(dir).output().unwrap()
+}
+
+/// The scenario under test plus the covering pair.
 fn lifecycle_test(scenarios: &str) -> std::process::Output {
-    let dir = dir_with(scenarios);
-    Command::new(env!("CARGO_BIN_EXE_xtask")).arg("lifecycle-test").arg(dir.path()).output().unwrap()
+    run_on(dir_with(&format!("{scenarios}{COVER}")).path())
+}
+
+/// The scenarios exactly as written.
+fn lifecycle_test_raw(scenarios: &str) -> std::process::Output {
+    run_on(dir_with(scenarios).path())
 }
 
 /// Execute the shipped CLI on files, not a second copy of the rule: an agent message must not open a transition that waits for a check.
@@ -75,4 +88,39 @@ fn a_late_red_check_cancels_an_early_green_one_and_a_late_green_one_closes_an_ea
     // The opposite expectations are refused, so neither answer is a default.
     assert!(!lifecycle_test(&scenarios("success", "failure", "allowed")).status.success());
     assert!(!lifecycle_test(&scenarios("failure", "success", "blocked")).status.success());
+}
+
+/// REQ-LCT-003: a transition with `requires` needs a scenario that expects it allowed and one that expects it blocked.
+#[test]
+fn a_transition_with_requires_needs_an_allowed_and_a_blocked_scenario() {
+    let allowed_only = "scenarios:\n  - name: the check passed\n    transition: task_plan_to_coding\n    commits: [c1]\n    evidence:\n      - subject: { kind: commit, ref: c1 }\n        predicate_type: check.completed\n        predicate: { context: ci/unit, conclusion: success }\n        produced_by: { kind: external_system, id: jenkins }\n    expect: allowed\n";
+    let blocked_only = "scenarios:\n  - name: nothing happened\n    transition: task_plan_to_coding\n    commits: [c1]\n    evidence: []\n    expect: blocked\n";
+    for (scenarios, missing) in [(allowed_only, "blocked"), (blocked_only, "allowed")] {
+        let out = lifecycle_test_raw(scenarios);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "a missing `{missing}` scenario is an error, not a warning");
+        assert!(stderr.contains(TRANSITION) && stderr.contains(missing), "the message names the transition and the missing kind: {stderr}");
+    }
+    let both = lifecycle_test_raw(&format!("scenarios:\n{}", COVER));
+    assert!(both.status.success(), "{}", String::from_utf8_lossy(&both.stderr));
+
+    // A definition with `requires` and no scenarios file at all is the same error.
+    let dir = dir_with("scenarios: []\n");
+    std::fs::remove_file(dir.path().join("ai-product-lifecycle.scenarios.yaml")).unwrap();
+    let out = run_on(dir.path());
+    assert!(!out.status.success(), "a definition with requires and no scenarios is an error");
+    assert!(String::from_utf8_lossy(&out.stderr).contains(TRANSITION));
+}
+
+/// REQ-LCT-003: the command is in the routine `make lint` and in CI, not only available.
+#[test]
+fn the_command_runs_in_make_lint_and_in_ci() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let makefile = std::fs::read_to_string(root.join("Makefile")).unwrap();
+    let lint = makefile.lines().find(|line| line.starts_with("lint:")).unwrap();
+    assert!(lint.contains("lint-lifecycle"), "`make lint` depends on lint-lifecycle: {lint}");
+    let recipe = makefile.split("lint-lifecycle:").nth(1).unwrap_or_default().lines().nth(1).unwrap_or_default();
+    assert!(recipe.contains("xtask -- lifecycle-test"), "the lint-lifecycle recipe runs the command: {recipe}");
+    let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+    assert!(ci.contains("xtask -- lifecycle-test"), "CI runs the command");
 }
