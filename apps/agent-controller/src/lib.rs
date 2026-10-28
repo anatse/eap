@@ -38,6 +38,13 @@ impl std::fmt::Display for CreatedRunFailure {
 }
 impl std::error::Error for CreatedRunFailure {}
 
+/// What a failed managed startup is reported with, in the log and in the managed intent: the whole cause chain. `to_string` shows the
+/// outermost context only, so a refusal of the platform arrived as a bare `managed startup: PullSecretFailed` and the cause (an HTTP 403 for
+/// the controller's own token) was found by reading the code.
+fn startup_failure_text(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
 fn start_failure_code(error: &anyhow::Error, fallback: StartDiagnosticCode) -> StartDiagnosticCode {
     if let Some(failure) = error.downcast_ref::<StartFailure>() { failure.0 }
     else if error.downcast_ref::<BudgetUnavailable>().is_some() { StartDiagnosticCode::ProviderLimit }
@@ -3602,7 +3609,7 @@ async fn reconcile_managed_intents(
                     }
                     continue;
                 }
-                let error_text = error.to_string();
+                let error_text = startup_failure_text(&error);
                 let _ = client
                     .update_managed_intent(
                         &intent.repo_id,
@@ -3616,7 +3623,7 @@ async fn reconcile_managed_intents(
                     intent_id = %intent.id,
                     operation_key = %intent.operation_key,
                     run_id = %run_id,
-                    %error,
+                    error = %startup_failure_text(&error),
                     "managed intent remains due for another reconciliation sweep"
                 );
             }
@@ -4287,7 +4294,7 @@ async fn dispatch_managed_plan(
                 target.report(client, start_failure_code(&error, StartDiagnosticCode::JobSubmitUnknown)).await;
                 metrics.set_state(ControllerState::Waiting);
                 metrics.blocked();
-                let error_text = error.to_string();
+                let error_text = startup_failure_text(&error);
                 let _ = client
                     .update_managed_intent(
                         &plan.repo_id,
@@ -4301,7 +4308,7 @@ async fn dispatch_managed_plan(
                     task_id = %plan.task_id,
                     run_id = %run_id,
                     operation_key = %intent.operation_key,
-                    %error,
+                    error = %startup_failure_text(&error),
                     "managed task remains durable and will be reconciled again"
                 );
             }
@@ -5228,6 +5235,31 @@ mod tests {
         assert!(error.contains("409") && error.contains("ended") && !error.contains("pw-leak-canary"), "{error}");
         let request = seen.lock().unwrap()[0].to_lowercase();
         assert!(request.contains("authorization: basic"), "{request}");
+    }
+
+    /// A refusal of the platform to issue registry credentials reaches the log and the managed intent with its cause: the status of the answer
+    /// is in the text, not hidden behind the outermost context of the startup failure.
+    #[tokio::test]
+    async fn a_startup_failure_is_reported_with_the_refusal_of_the_platform_that_caused_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let reply = "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        let error = client.registry_pull_credential("r1", "run-1").await.unwrap_err().context(StartFailure(StartDiagnosticCode::PullSecretFailed));
+        let text = startup_failure_text(&error);
+        assert!(text.contains("PullSecretFailed") && text.contains("403") && text.contains("run-1"), "{text}");
+        assert!(!error.to_string().contains("403"), "the outermost context alone is what hid the cause: {error}");
     }
 
     /// REQ-ARI-008: the pull Secret is a `kubernetes.io/dockerconfigjson` for the registry host the image names, with the user, the password and

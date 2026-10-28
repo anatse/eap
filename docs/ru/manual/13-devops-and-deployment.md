@@ -388,7 +388,7 @@ ConfigMap/Secrets и перезапускает Deployment; новые знач�
 
 | Переменная | Обязательность / значение скрипта | Назначение |
 |---|---|---|
-| `APP_AGENT_CONTROLLER_TOKEN` | обязательна | Scoped PAT controller. Хранится в Kubernetes Secret; не помещать в командную историю или репозиторий. |
+| `APP_AGENT_CONTROLLER_TOKEN` | обязательна | PAT controller вида `human` (не агентский) администратора организации, чьи Run он запускает: платформа выдаёт учётные данные реестра образа только такому токену, а агентскому отвечает `403 only a person may receive registry pull credentials`, и тогда Run не стартует (`pull_secret_failed`). Хранится в Kubernetes Secret; не помещать в командную историю или репозиторий. |
 | `APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL` | обязательна | Отдельный секрет controller/server не короче 32 байт для подтверждения identity и остановки managed Job. Скрипт передаёт его controller; то же значение задаётся серверу как env var. |
 | `APP_WORKER_REPOSITORY_URL` | обязательна | Git URL репозитория для worker checkout. |
 | `APP_WORKER_BASE_REF` | `master` | Базовая ветка checkout. |

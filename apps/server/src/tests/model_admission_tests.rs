@@ -568,6 +568,14 @@ use super::*;
         let (status, _, body) = issue(Some(agent.clone()), repo_id, locked_run.clone()).await;
         assert!(status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED, "{status}: {body}");
         assert!(!body.to_string().contains(password));
+        // The controller's own token kind matters: the same administrator presented with an AGENT-kind token is refused with the reason, not with
+        // a bare code. The stand ran with such a controller token after the guard was added, and every managed Run stopped at `pull_secret_failed`.
+        let admin_agent_token = auth::pat::create_agent(&pool, "pull-admin", "pull admin as an agent", None).await.unwrap();
+        let admin_agent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", admin_agent_token.token)));
+        let (status, _, body) = issue(Some(admin_agent), repo_id, locked_run.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an agent-kind token of an administrator: {body}");
+        assert!(body.to_string().contains("only a person may receive registry pull credentials"), "the refusal says why: {body}");
+        assert!(!body.to_string().contains(password));
         // A profile with no image, and a registry whose secret is not user:password.
         let bare_run = run_of(repo_id, format!("bare-prof-{s}")).await;
         let (status, _, body) = issue(Some(controller.clone()), repo_id, bare_run).await;
