@@ -420,18 +420,19 @@ pub fn validate_product_process(
                     }
                 }
                 // condition-to-requires CTR-D1: a label that names a fact the platform has Evidence for must declare the wait as `requires`.
+                // `checks_passed` waits for check runs (checks-by-check-runs CBC-D1): the stage `checks` never writes `validation.completed`.
                 let (label, expected) = match transition.condition {
-                    ProductProcessCondition::ChecksPassed => ("checks_passed", Some("validation_passed")),
+                    ProductProcessCondition::ChecksPassed => ("checks_passed", Some("check_passed")),
                     ProductProcessCondition::DevVerified => ("dev_verified", Some("dev_verified")),
                     ProductProcessCondition::ReviewResolved => ("review_resolved", Some("review_approved")),
                     _ => ("", None),
                 };
                 if let Some(expected) = expected {
                     let declared = transition.requires.iter().any(|requirement| match requirement {
-                        ProductProcessRequirement::ValidationPassed {} => expected == "validation_passed",
+                        ProductProcessRequirement::ValidationPassed {} => false,
                         ProductProcessRequirement::DevVerified {} => expected == "dev_verified",
                         ProductProcessRequirement::ReviewApproved {} => expected == "review_approved",
-                        ProductProcessRequirement::CheckPassed { .. } => false,
+                        ProductProcessRequirement::CheckPassed { .. } => expected == "check_passed",
                     });
                     if !declared {
                         return Err(ProductProcessError(format!(
@@ -529,6 +530,8 @@ fn visit_forward<'a>(
 mod tests {
     use super::*;
 
+    /// The `checks_passed` transition of the checked-in document with its two named contexts (checks-by-check-runs, REQ-CTR-011).
+    const CHECKS_BLOCK: &str = "condition: checks_passed\n    requires:\n      - kind: check_passed\n        context: architecture/conformance\n      - kind: check_passed\n        context: spec/traceability\n";
     const REAL_DOCUMENT: &str =
         include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
 
@@ -712,18 +715,19 @@ mod tests {
     fn a_label_that_names_a_waited_for_fact_needs_the_matching_requires() {
         // The checked-in document declares the matching `requires` on its three labelled transitions. Taking one away must be refused,
         // and only that one: the others keep theirs, so a refusal can only come from the transition under test.
-        let labelled = [("checks_to_dev_verification", "checks_passed", "validation_passed"), ("dev_verification_to_review", "dev_verified", "dev_verified"), ("review_to_acceptance", "review_resolved", "review_approved")];
+        let labelled = [("checks_to_dev_verification", "checks_passed", "check_passed"), ("dev_verification_to_review", "dev_verified", "dev_verified"), ("review_to_acceptance", "review_resolved", "review_approved")];
         parse_product_process("ai-product-lifecycle", REAL_DOCUMENT).expect("the checked-in document is consistent");
         for (transition, condition, requirement) in labelled {
-            let block = format!("condition: {condition}\n    requires:\n      - kind: {requirement}\n");
+            let block = if condition == "checks_passed" { CHECKS_BLOCK.to_owned() } else { format!("condition: {condition}\n    requires:\n      - kind: {requirement}\n") };
             let document = REAL_DOCUMENT.replacen(&block, &format!("condition: {condition}\n"), 1);
             assert_ne!(document, REAL_DOCUMENT, "the variant must actually change the real document: {transition}");
             let error = parse_product_process("ai-product-lifecycle", &document).expect_err(&format!("{transition} labelled {condition} without requires must be refused"));
             let message = error.to_string();
             assert!(message.contains(transition) && message.contains(condition) && message.contains(requirement), "the message names the transition, the label and the requirement: {message}");
             // A requirement of another kind does not stand in for the matching one.
-            let wrong = REAL_DOCUMENT.replacen(&block, &format!("condition: {condition}\n    requires:\n      - kind: check_passed\n        context: ci/unit\n"), 1);
-            assert!(parse_product_process("ai-product-lifecycle", &wrong).is_err(), "{transition}: a check_passed does not replace {requirement}");
+            let other = if requirement == "check_passed" { "validation_passed\n" } else { "check_passed\n        context: ci/unit\n" };
+            let wrong = REAL_DOCUMENT.replacen(&block, &format!("condition: {condition}\n    requires:\n      - kind: {other}"), 1);
+            assert!(parse_product_process("ai-product-lifecycle", &wrong).is_err(), "{transition}: another kind does not replace {requirement}");
         }
         // Labels without a kind of Evidence stay labels: `always`, `specification_approved` and `rework_requested` pass without `requires`
         // (the checked-in document has all three and is accepted above).
@@ -793,12 +797,32 @@ mod tests {
             .contains("cannot declare requires"));
     }
 
+    /// checks-by-check-runs CBC-D1 (REQ-CTR-010): `checks_passed` waits for check runs. Only `validate_proposed_change` writes
+    /// `validation.completed`, so a `validation_passed` requirement on this label would never close for an ordinary change.
+    #[test]
+    fn checks_passed_waits_for_check_runs_not_for_a_validation() {
+        let validation = "condition: checks_passed\n    requires:\n      - kind: validation_passed\n";
+        let only_validation = REAL_DOCUMENT.replacen(CHECKS_BLOCK, validation, 1);
+        assert_ne!(only_validation, REAL_DOCUMENT, "the variant must actually change the real document");
+        parse_product_process("ai-product-lifecycle", REAL_DOCUMENT).expect("the checked-in document is consistent");
+        let refused = parse_product_process("ai-product-lifecycle", &only_validation).expect_err("checks_passed with validation_passed must be refused");
+        let message = refused.to_string();
+        assert!(message.contains("checks_to_dev_verification") && message.contains("checks_passed") && message.contains("check_passed"), "the message names the transition, the label and the requirement: {message}");
+        // One `check_passed` is enough for the shape; the real document names two contexts (REQ-CTR-011).
+        let one = only_validation.replacen(validation, "condition: checks_passed\n    requires:\n      - kind: check_passed\n        context: architecture/conformance\n", 1);
+        parse_product_process("ai-product-lifecycle", &one).expect("a check_passed requirement stands for checks_passed");
+        // A validation next to a check run is allowed: the rule demands a check run, it does not forbid other requirements.
+        let both = only_validation.replacen(validation, "condition: checks_passed\n    requires:\n      - kind: check_passed\n        context: architecture/conformance\n      - kind: validation_passed\n", 1);
+        parse_product_process("ai-product-lifecycle", &both).expect("a check_passed next to a validation_passed is accepted");
+    }
+
     #[test]
     fn a_definition_without_requires_serializes_without_the_field() {
         // The checked-in document declares `requires` since condition-to-requires; a definition that declares none is the same document
         // with the labels that demand one set back to `always`.
         let mut without_requires = REAL_DOCUMENT.to_owned();
-        for (condition, requirement) in [("checks_passed", "validation_passed"), ("dev_verified", "dev_verified"), ("review_resolved", "review_approved")] {
+        without_requires = without_requires.replacen(CHECKS_BLOCK, "condition: always\n", 1);
+        for (condition, requirement) in [("dev_verified", "dev_verified"), ("review_resolved", "review_approved")] {
             without_requires = without_requires.replacen(&format!("condition: {condition}\n    requires:\n      - kind: {requirement}\n"), "condition: always\n", 1);
         }
         assert!(!without_requires.contains("requires"), "no requires is left in the variant");

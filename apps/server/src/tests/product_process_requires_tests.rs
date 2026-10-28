@@ -41,17 +41,6 @@ use super::*;
         edited
     }
 
-    /// The `checks` stage is derived from observed state; its transition gets a requirement the platform cannot apply.
-    fn with_checks_requires(process: &str) -> String {
-        let edited = process.replacen(
-            "  - id: checks_to_dev_verification\n    from: checks\n    to: dev_verification\n    kind: forward\n    condition: checks_passed\n    requires:\n      - kind: validation_passed\n",
-            "  - id: checks_to_dev_verification\n    from: checks\n    to: dev_verification\n    kind: forward\n    condition: checks_passed\n    requires:\n      - kind: validation_passed\n      - kind: check_passed\n        context: ci/unit\n",
-            1,
-        );
-        assert_ne!(edited, process, "the requirement must apply to the real document");
-        edited
-    }
-
     struct Gate {
         _repo_root: tempfile::TempDir,
         state: AppState,
@@ -529,13 +518,15 @@ use super::*;
 
     #[tokio::test]
     async fn the_explanation_of_an_observed_stage_says_its_requirements_are_not_applied() {
-        let gate = Gate::start(with_checks_requires(CHECKED_IN)).await;
+        let gate = Gate::start(CHECKED_IN.to_owned()).await;
         let sha = gate.link_commit("agent/requires-gate/observed").await;
-        gate.post_check_in("ci/unit", &sha, "success").await;
+        gate.post_check_in("architecture/conformance", &sha, "success").await;
+        gate.post_check_in("spec/traceability", &sha, "success").await;
 
         let (status, answer) = gate.explain_as(Some(&gate.auth), "checks_to_dev_verification").await;
         assert_eq!(status, StatusCode::OK, "{answer}");
-        assert_eq!(answer["requirements"][1]["closed"], true, "the Evidence is still read and reported (the check follows the declared validation_passed): {answer}");
+        assert_eq!(answer["requirements"][0]["closed"], true, "the Evidence is still read and reported (architecture/conformance): {answer}");
+        assert_eq!(answer["requirements"][1]["closed"], true, "the Evidence is still read and reported (spec/traceability): {answer}");
         assert_eq!(answer["enforcement"]["mode"], "observed", "the stage is derived from observed state: {answer}");
         let note = answer["enforcement"]["note"].as_str().unwrap();
         assert!(note.contains("stage checks is observed") && note.contains("not applied as a condition of advancing"), "the answer says the requirement does not gate the stage: {note}");
