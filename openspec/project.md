@@ -63,6 +63,7 @@ change самодостаточен. Порядок фиксируется в д
 | `scheduled-task-start` | 6 | архив `scheduled-task-start` (REQ-STS-001…006) |
 | `cancelled-task-reopen` | 3 | архив `reopen-cancelled-task` (REQ-RCT-001…003) |
 | `model-catalog-lifecycle` | 4 | архив `model-catalog-cleanup` (REQ-MCC-001…004) |
+| `model-catalog-selfservice` | 6 | архив `model-catalog-selfservice` (REQ-MCS-001…006) |
 | `agent-run-liveness` | 2 | архив `stale-created-runs` (REQ-SCR-001…002) |
 | `repository-build-tasks` | 6 | архив `repository-native-build-tasks` (REQ-RBT-001…006) |
 | `agent-runtime-images` | 9 | архив `agent-images-and-run-journal` (REQ-ARI-001…007), `registry-pull-secret` (REQ-ARI-008), `registry-bearer-auth` (REQ-ARI-009) и `registry-auth-followups` (уточнения REQ-ARI-008 и 009) |
@@ -82,7 +83,7 @@ change самодостаточен. Порядок фиксируется в д
 | `model-gateway` | 10 | архив `model-gateway` (REQ-MGW-001…010) |
 | `workspace-boundaries` | 2 | архив `model-gateway` (REQ-WSB-001…002) |
 
-Всего 181 требование в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
+Всего 187 требований в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
 стабильные идентификаторы, хотя бы один сценарий у каждого требования,
 непустой Purpose у каждой capability.
 
