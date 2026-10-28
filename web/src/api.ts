@@ -3935,6 +3935,18 @@ export async function listCatalog(orgId: string, kind?: CatalogKind): Promise<Ca
   return (await res.json()) as CatalogEntity[];
 }
 
+export async function listProviderModels(orgId: string, providerSlug: string): Promise<string[]> {
+  const path = `/orgs/${orgId}/model-catalog/providers/${encodeURIComponent(providerSlug)}/models`;
+  const res = await expectOk(await apiFetch(path), "GET provider models");
+  const result = await res.json() as { models?: unknown };
+  if (!Array.isArray(result.models)) {
+    throw new Error("GET provider models -> invalid response");
+  }
+  const models = result.models.filter((model): model is string => typeof model === "string");
+  if (models.length !== result.models.length) throw new Error("GET provider models -> invalid response");
+  return models;
+}
+
 /// A deployment is enabled only after it passed verification; `acceptUnverified`
 /// is the administrator's own, recorded decision to enable it anyway.
 export interface AcceptRisk {
