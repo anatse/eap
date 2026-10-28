@@ -1,15 +1,17 @@
 //! `lifecycle-test` (REQ-LCT-001, REQ-LCT-002): reads the scenarios kept beside a process definition.
 //!
 //! A scenario is made of facts (Evidence rows in the platform's own vocabulary) and an expectation per named transition. It never says
-//! what a row proves: that is for `metadata::evidence::satisfies` (LCT-D3). This step reads and checks the scenario file; the verdict
-//! against `evaluate_requirements` is task 2.2 of `lifecycle-test`.
+//! what a row proves: that is for `metadata::evidence::satisfies` (LCT-D3). The command reads and checks the scenario file, then asks
+//! `spec::unmet_requirements`, the code the platform runs, whether the transition is open on those facts, and compares the answer with
+//! the expectation. It reaches no database, network or execution.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use metadata::evidence::KNOWN_PREDICATE_TYPES;
+use metadata::evidence::{self, Evidence, KNOWN_PREDICATE_TYPES};
 use serde::Deserialize;
-use spec::{parse_product_process, ProductProcessDefinition};
+use spec::{parse_product_process, unmet_requirements, ProductProcessDefinition};
+use uuid::Uuid;
 
 const SCENARIOS_SUFFIX: &str = ".scenarios.yaml";
 const DEFAULT_DIR: &str = "openspec/processes";
@@ -28,7 +30,6 @@ struct Scenario {
     /// The commits linked to the change, by name; a fact's `subject.ref` names one of them.
     commits: Vec<String>,
     evidence: Vec<Fact>,
-    #[allow(dead_code)] // read by the verdict step (task 2.2)
     expect: Expect,
 }
 
@@ -37,9 +38,7 @@ struct Scenario {
 struct Fact {
     subject: Subject,
     predicate_type: String,
-    #[allow(dead_code)] // read by the verdict step (task 2.2)
     predicate: serde_json::Value,
-    #[allow(dead_code)] // read by the verdict step (task 2.2)
     produced_by: Producer,
 }
 
@@ -54,9 +53,7 @@ struct Subject {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Producer {
-    #[allow(dead_code)] // read by the verdict step (task 2.2)
     kind: ProducerKind,
-    #[allow(dead_code)] // read by the verdict step (task 2.2)
     id: String,
 }
 
@@ -124,8 +121,71 @@ fn check_file(scenarios_path: &Path) -> Result<(), Vec<String>> {
     let read = |path: &Path| std::fs::read_to_string(path).map_err(|error| vec![format!("{}: {error}", path.display())]);
     let definition = parse_product_process(&slug, &read(&definition_path)?).map_err(|error| vec![format!("{}: {error}", definition_path.display())])?.definition;
     let file: ScenarioFile = serde_yaml::from_str(&read(scenarios_path)?).map_err(|error| vec![format!("{label}: {error}")])?;
-    let errors: Vec<String> = file.scenarios.iter().flat_map(|scenario| check_scenario(&label, &definition, scenario)).collect();
+    let mut errors: Vec<String> = file.scenarios.iter().flat_map(|scenario| check_scenario(&label, &definition, scenario)).collect();
+    // A verdict on a scenario that names something unknown would be a verdict on nothing.
+    if errors.is_empty() {
+        errors = file.scenarios.iter().filter_map(|scenario| verdict(&format!("{label}: scenario {:?}", scenario.name), &definition, scenario)).collect();
+    }
     if errors.is_empty() { Ok(()) } else { Err(errors) }
+}
+
+impl SubjectKind {
+    fn platform(self) -> evidence::SubjectKind {
+        match self {
+            SubjectKind::Commit => evidence::SubjectKind::Commit,
+            SubjectKind::AgentRun => evidence::SubjectKind::AgentRun,
+        }
+    }
+}
+
+impl ProducerKind {
+    fn platform(self) -> evidence::ProducerKind {
+        match self {
+            ProducerKind::Execution => evidence::ProducerKind::Execution,
+            ProducerKind::Human => evidence::ProducerKind::Human,
+            ProducerKind::ExternalSystem => evidence::ProducerKind::ExternalSystem,
+        }
+    }
+}
+
+/// The facts as the Evidence rows the platform would store. The order of the list is the order of time (`produced_at` grows by a second
+/// for each fact), so the rule "the last row per commit and question decides" is read from the scenario's own order.
+fn evidence_rows(scenario: &Scenario) -> Vec<Evidence> {
+    let base = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0).unwrap_or_default();
+    scenario
+        .evidence
+        .iter()
+        .enumerate()
+        .map(|(index, fact)| {
+            let offset = i64::try_from(index).unwrap_or(i64::MAX);
+            Evidence {
+                id: Uuid::from_u128(u128::try_from(index).unwrap_or(0) + 1),
+                digest: evidence::canonical_digest(fact.subject.kind.platform(), &fact.subject.reference, &fact.predicate_type, &fact.predicate, fact.produced_by.kind.platform(), &fact.produced_by.id),
+                repo_id: Uuid::nil(),
+                subject_kind: fact.subject.kind.platform().as_str().to_owned(),
+                subject_ref: fact.subject.reference.clone(),
+                predicate_type: fact.predicate_type.clone(),
+                predicate: fact.predicate.clone(),
+                produced_by_kind: fact.produced_by.kind.platform().as_str().to_owned(),
+                produced_by_id: fact.produced_by.id.clone(),
+                repository_change_id: None,
+                agent_task_id: None,
+                produced_at: base + chrono::Duration::seconds(offset),
+            }
+        })
+        .collect()
+}
+
+/// Whether the transition is open on the scenario's facts, by the platform's own rule, and a mismatch with the expectation.
+fn verdict(place: &str, definition: &ProductProcessDefinition, scenario: &Scenario) -> Option<String> {
+    let transition = definition.transitions.iter().find(|transition| transition.id == scenario.transition)?;
+    let unmet = unmet_requirements(&transition.requires, &scenario.commits, &evidence_rows(scenario));
+    let actual = if unmet.is_empty() { Expect::Allowed } else { Expect::Blocked };
+    if actual == scenario.expect {
+        return None;
+    }
+    let gaps = serde_json::to_string(&unmet).unwrap_or_default();
+    Some(format!("{place}: transition {:?} expected {:?} but the platform's rule says {:?}; unmet requirements: {gaps}", scenario.transition, scenario.expect, actual))
 }
 
 /// What the scenario names must exist: the transition in the definition, the statement types the platform produces, and the commits

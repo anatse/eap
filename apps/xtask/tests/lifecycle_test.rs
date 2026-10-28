@@ -59,3 +59,20 @@ fn a_scenario_with_an_unknown_transition_predicate_kind_or_extra_field_is_refuse
     // The extra field sits one level down, in `subject`: a `deny_unknown_fields` on the top level alone would let it through.
     refuse(scenario(TRANSITION, "agent.reported", ", verdict: closed", "blocked"), "verdict");
 }
+
+/// EGT-D6 through the command: on one commit and one check the later row decides, so the order of the facts is the order of time.
+#[test]
+fn a_late_red_check_cancels_an_early_green_one_and_a_late_green_one_closes_an_early_red_one() {
+    let check = |conclusion: &str| {
+        format!("      - subject: {{ kind: commit, ref: c1 }}\n        predicate_type: check.completed\n        predicate: {{ context: ci/unit, conclusion: {conclusion} }}\n        produced_by: {{ kind: external_system, id: jenkins }}\n")
+    };
+    let scenarios = |first: &str, second: &str, expect: &str| format!("scenarios:\n  - name: two runs of the check\n    transition: {TRANSITION}\n    commits: [c1]\n    evidence:\n{}{}    expect: {expect}\n", check(first), check(second));
+    let ok = |out: std::process::Output| {
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    ok(lifecycle_test(&scenarios("success", "failure", "blocked")));
+    ok(lifecycle_test(&scenarios("failure", "success", "allowed")));
+    // The opposite expectations are refused, so neither answer is a default.
+    assert!(!lifecycle_test(&scenarios("success", "failure", "allowed")).status.success());
+    assert!(!lifecycle_test(&scenarios("failure", "success", "blocked")).status.success());
+}
