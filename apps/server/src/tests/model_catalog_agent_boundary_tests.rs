@@ -14,6 +14,21 @@ fn catalog_provider(url: &str) -> serde_json::Value {
     })
 }
 
+#[tokio::test]
+async fn agent_tools_endpoint_lists_the_registered_catalog_tools() {
+    let (_state, app, _org_id, _agent, human, _guard) = boundary_fixture().await;
+    let (status, response) = get_json_as(&app, Some(&human), "/agent-tools").await;
+    assert_eq!(status, StatusCode::OK, "agent tool listing: {response}");
+    let listed: std::collections::BTreeSet<String> = response.as_array().into_iter().flatten()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect();
+    let registered: std::collections::BTreeSet<String> = agentgw::AgentGateway::registered_tool_names().into_iter()
+        .map(|tool| tool.name).collect();
+    assert_eq!(listed, registered, "GET /agent-tools must expose the live MCP tool router surface");
+    for name in ["list_model_catalog", "create_model_catalog_entity", "update_model_catalog_entity", "verify_model_deployment", "list_provider_models"] {
+        assert!(listed.contains(name), "GET /agent-tools must include {name}");
+    }
+}
+
 async fn boundary_fixture() -> (AppState, Router, common::OrgId, String, String, tempfile::TempDir) {
     let repo_root = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
