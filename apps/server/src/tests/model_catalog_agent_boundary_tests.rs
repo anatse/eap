@@ -238,6 +238,12 @@ async fn mcp_agent_creates_deployment_verifies_it_then_enables_it_without_risk_a
     assert!(entity["id"].is_string(), "agent-created deployment: {created}");
     let id = entity["id"].as_str().unwrap();
 
+    let missing_profile = mcp_call_tool(&app, &session, Some(&bearer), "create_model_catalog_entity", serde_json::json!({
+        "organization_id": org_id.as_uuid(), "kind":"runtime", "slug":"mcp-write-runtime",
+        "body":{"profile_id":"missing-profile","profile_version":1,"role":"explore","deployment":"mcp-write-deployment","priority":100,"max_concurrency":1,"enabled":false}
+    })).await;
+    assert!(missing_profile["error"].is_object() || missing_profile["result"]["isError"] == true, "runtime must reference an existing profile: {missing_profile}");
+
     let refused = mcp_call_tool(&app, &session, Some(&bearer), "update_model_catalog_entity", serde_json::json!({
         "id":id,"expected_version":1,"body":{"provider":provider_slug,"model_id":"mcp-model","compatibility_profile":"openai-chat-completions-v1","capabilities":["tool_calling"],"max_concurrency":1,"enabled":true}
     })).await;
