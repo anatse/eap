@@ -1054,7 +1054,7 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             if !valid_slug(&body.deployment) {
                 return Err(invalid("runtime.deployment must be a deployment slug"));
             }
-            Ok(vec![(CatalogKind::Deployment, body.deployment)])
+            Ok(vec![(CatalogKind::Profile, body.profile_id), (CatalogKind::Deployment, body.deployment)])
         }
     }
 }
@@ -1064,14 +1064,9 @@ fn is_deleted(body: &Value) -> bool {
     body.get("deleted").and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// What an entity refers to: what its shape validation names, and a runtime's profile too (a runtime follows its profile by slug and
-/// is not checked against the catalog when written, but it does refer to it, and the profile cannot go under it).
+/// What an entity refers to; the same references are checked on write and used to prevent deleting a referenced entity.
 fn references_of(kind: CatalogKind, body: &Value) -> Vec<(CatalogKind, String)> {
-    let mut references = validate_body(kind, body).unwrap_or_default();
-    if kind == CatalogKind::Runtime && let Some(profile) = body.get("profile_id").and_then(Value::as_str) {
-        references.push((CatalogKind::Profile, profile.to_owned()));
-    }
-    references
+    validate_body(kind, body).unwrap_or_default()
 }
 
 pub struct PostgresModelCatalogRepository {
@@ -1923,7 +1918,7 @@ mod tests {
         repo.create(one, CatalogKind::Provider, "ollama-one", &provider("http://a/v1"), "alice").await?;
         let deployment_entity = repo.create(one, CatalogKind::Deployment, "qwen", &deployment("ollama-one", "m"), "alice").await?;
         let runtime = json!({"profile_id": "explore-worker", "profile_version": 1, "role": "explore", "deployment": "qwen", "priority": 100, "max_concurrency": 1, "enabled": true});
-        repo.create(one, CatalogKind::Runtime, "explore", &runtime, "alice").await?;
+        assert!(matches!(repo.create(one, CatalogKind::Runtime, "explore", &runtime, "alice").await, Err(Error::InvalidInput(_))), "a runtime cannot reference a missing profile");
         // An edit that points at a missing provider is refused too, and changes nothing.
         let broken = deployment("gone", "m");
         assert!(matches!(repo.new_version(deployment_entity.id, 1, &broken, "alice").await, Err(Error::InvalidInput(_))));
