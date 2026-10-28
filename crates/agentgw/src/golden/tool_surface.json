@@ -2774,7 +2774,9 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
-        "body": true,
+        "body": {
+          "type": "object"
+        },
         "kind": {
           "type": "string"
         },
@@ -16373,7 +16375,9 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
-        "body": true,
+        "body": {
+          "type": "object"
+        },
         "expected_version": {
           "format": "int32",
           "type": "integer"
