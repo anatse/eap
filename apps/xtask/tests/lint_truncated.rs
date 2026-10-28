@@ -32,3 +32,13 @@ fn tracked_truncation_is_red_but_evidence_and_untracked_files_are_allowed() {
         assert!(lint().status.success(), "fixed working-tree content must be accepted even before staging");
     }
 }
+
+/// `make lint` runs the check; CI must run it too, or a truncated tool output in a tracked file passes the pipeline.
+#[test]
+fn ci_runs_the_same_check_as_make_lint() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let makefile = std::fs::read_to_string(root.join("Makefile")).unwrap();
+    assert!(makefile.lines().find(|line| line.starts_with("lint:")).unwrap().contains("lint-truncated"), "`make lint` runs lint-truncated");
+    let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+    assert!(ci.contains("xtask -- lint-truncated"), "CI runs lint-truncated");
+}

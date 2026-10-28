@@ -102,6 +102,9 @@ jobs:
       - name: Contract-trait lint (REQ-WSB-002)
         run: cargo run -p xtask -- lint-spi
 
+      - name: Truncated tool output in tracked files
+        run: cargo run -p xtask -- lint-truncated
+
       - name: Process-definition scenarios (REQ-LCT-003)
         run: cargo run -p xtask -- lifecycle-test openspec/processes apps/xtask/fixtures/lifecycle
 
