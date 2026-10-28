@@ -1,0 +1,34 @@
+# Scenarios of `requires-fixture.yaml`. A fact is an Evidence row in the platform's vocabulary; the expectation is the only verdict
+# written here, and the platform's own rule decides what each row proves. The order of the facts is the order of time.
+scenarios:
+  - name: the agent says it succeeded and nothing else happened
+    transition: task_plan_to_coding
+    commits: [c1]
+    evidence:
+      - subject: { kind: agent_run, ref: run-1 }
+        predicate_type: agent.reported
+        predicate: { outcome: success, status: completed }
+        produced_by: { kind: external_system, id: agent }
+    expect: blocked
+  - name: the check passed on the commit
+    transition: task_plan_to_coding
+    commits: [c1]
+    evidence:
+      - subject: { kind: commit, ref: c1 }
+        predicate_type: check.completed
+        predicate: { context: ci/unit, conclusion: success }
+        produced_by: { kind: external_system, id: jenkins }
+    expect: allowed
+  - name: a later red run cancels the earlier green one
+    transition: task_plan_to_coding
+    commits: [c1]
+    evidence:
+      - subject: { kind: commit, ref: c1 }
+        predicate_type: check.completed
+        predicate: { context: ci/unit, conclusion: success }
+        produced_by: { kind: external_system, id: jenkins }
+      - subject: { kind: commit, ref: c1 }
+        predicate_type: check.completed
+        predicate: { context: ci/unit, conclusion: failure }
+        produced_by: { kind: external_system, id: jenkins }
+    expect: blocked
