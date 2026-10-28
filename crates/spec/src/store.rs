@@ -808,10 +808,22 @@ pub struct ReleaseEvidence {
     pub produced_at: DateTime<Utc>,
 }
 
+/// Where a commit came from: the first write of it recorded in `agent_provenance` (REQ-RWA-003). A write made without a Run or a task
+/// names neither, and that absence is part of the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReleaseOrigin {
+    pub subject: String,
+    pub token_kind: String,
+    pub action: String,
+    pub agent_run_id: Option<Uuid>,
+    pub agent_task_id: Option<Uuid>,
+}
+
 /// One commit of a change with the Evidence stated about it.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReleaseCommit {
     pub commit: String,
+    pub origin: Option<ReleaseOrigin>,
     pub evidence: Vec<ReleaseEvidence>,
 }
 
@@ -1346,8 +1358,17 @@ impl SpecStore {
             .into_iter().map(|(id, status, merged_at, merge_commit_oid)| ReleaseMergeRequest { id, status, merged_at, merge_commit_oid }).collect();
         let mut conn = self.db_pool.acquire().await.map_err(|error| Error::Other(format!("failed to acquire a connection: {error}")))?;
         let (commit_shas, evidence) = change_commits_and_evidence(&mut conn, repo_id.as_uuid(), repository_change_id).await?;
+        let origins: HashMap<String, ReleaseOrigin> = sqlx::query_as::<_, (String, String, String, String, Option<Uuid>, Option<Uuid>)>(
+            "SELECT DISTINCT ON (commit_sha) commit_sha, subject, token_kind, action, agent_run_id, agent_task_id
+               FROM agent_provenance
+              WHERE repo_id = $1 AND repository_change_id = $2 AND commit_sha IS NOT NULL
+              ORDER BY commit_sha, created_at, id",
+        ).bind(repo_id.as_uuid()).bind(repository_change_id).fetch_all(&mut *conn).await
+            .map_err(|error| Error::Other(format!("failed to read the origin of the commits of the change: {error}")))?
+            .into_iter().map(|(commit, subject, token_kind, action, agent_run_id, agent_task_id)| (commit, ReleaseOrigin { subject, token_kind, action, agent_run_id, agent_task_id })).collect();
         let commits = commit_shas.iter().map(|commit| ReleaseCommit {
             commit: commit.clone(),
+            origin: origins.get(commit).cloned(),
             evidence: evidence.iter().filter(|row| row.subject_ref == *commit).map(|row| ReleaseEvidence {
                 evidence_id: row.id, predicate_type: row.predicate_type.clone(), predicate: row.predicate.clone(), produced_at: row.produced_at,
             }).collect(),
@@ -4314,6 +4335,27 @@ mod tests {
         assert!(!traceability.closed, "{traceability:?}");
         assert_eq!(traceability.gaps, [crate::RequirementGap::NoStatement { commit: second.clone() }], "the open requirement names the commit without a statement");
         assert!(traceability.closed_by.is_empty() && traceability_first != architecture_first);
+    }
+
+    /// release-why-allowed REQ-RWA-003: a commit is named with the Run and the task that wrote it; a write made without a Run is named as
+    /// such, not dropped.
+    #[tokio::test]
+    async fn a_commit_of_a_change_is_named_with_the_run_and_task_that_wrote_it() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, _system_id, repo_id, repository_change_id, agent_task_id) = lifecycle_fixture(&pool).await;
+        let (with_run, _) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "rwa-run").await;
+        let (without_run, _) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "rwa-norun").await;
+        let run_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness) VALUES ($1, $2, 'agent-test', 'agent', 'test')")
+            .bind(run_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE agent_provenance SET agent_run_id = $1 WHERE repo_id = $2 AND commit_sha = $3")
+            .bind(run_id).bind(repo_id.as_uuid()).bind(&with_run).execute(&pool).await.unwrap();
+
+        let answer = store.explain_change_release(repo_id, repository_change_id).await.unwrap();
+        let origin = |commit: &str| answer.commits.iter().find(|row| row.commit == commit).unwrap().origin.clone().expect("every commit of the change has an origin row");
+        assert_eq!(origin(&with_run), ReleaseOrigin { subject: "agent-test".into(), token_kind: "agent".into(), action: "propose_file_change".into(), agent_run_id: Some(run_id), agent_task_id: Some(agent_task_id) });
+        assert_eq!(origin(&without_run).agent_run_id, None, "a write without a Run is named without one");
+        assert_eq!(origin(&without_run).agent_task_id, Some(agent_task_id));
     }
 
     #[tokio::test]
