@@ -112,7 +112,10 @@ transitions:
     kind: forward
     condition: checks_passed
     requires:
-      - kind: validation_passed
+      - kind: check_passed
+        context: architecture/conformance
+      - kind: check_passed
+        context: spec/traceability
   - id: dev_verification_to_review
     from: dev_verification
     to: review

@@ -10,8 +10,12 @@ fn dir_with(scenarios: &str) -> tempfile::TempDir {
     let mut document = std::fs::read_to_string(real).unwrap();
     // The shipped definition declares `requires` on three more transitions (condition-to-requires) and has scenarios of its own. The
     // tests here are about one transition, so the labels that demand a `requires` go back to `always` in the copy.
-    for (condition, requirement) in [("checks_passed", "validation_passed"), ("dev_verified", "dev_verified"), ("review_resolved", "review_approved")] {
-        let block = format!("condition: {condition}\n    requires:\n      - kind: {requirement}\n");
+    for (condition, requirement) in [("checks_passed", "check_passed"), ("dev_verified", "dev_verified"), ("review_resolved", "review_approved")] {
+        let block = if condition == "checks_passed" {
+            "condition: checks_passed\n    requires:\n      - kind: check_passed\n        context: architecture/conformance\n      - kind: check_passed\n        context: spec/traceability\n".to_owned()
+        } else {
+            format!("condition: {condition}\n    requires:\n      - kind: {requirement}\n")
+        };
         assert!(document.contains(&block), "the shipped definition declares {requirement} on {condition}");
         document = document.replacen(&block, "condition: always\n", 1);
     }
