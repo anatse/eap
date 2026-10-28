@@ -41,14 +41,14 @@ test("deployment model can be selected from a provider list and entered manually
   });
 
   await page.goto(`/orgs/${orgId}/models?view=models`);
-  await expect(page.getByText("Fixture Provider")).toBeVisible();
+  await expect(page.getByTestId("row-provider-fixture-provider").getByText("Fixture Provider")).toBeVisible();
   await page.getByTestId("add-deployment").click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("button", { name: "Load models" }).click();
   const options = dialog.getByTestId("provider-model-options");
   await expect(options.locator("option")).toHaveCount(3);
   await options.selectOption("gpt-4.1-mini");
-  const modelInput = dialog.getByLabel("Model");
+  const modelInput = dialog.getByRole("textbox", { name: "Model", exact: true });
   await expect(modelInput).toHaveValue("gpt-4.1-mini");
 
   await modelInput.fill("manual-model-id");
