@@ -19,4 +19,4 @@
 
 ## 3. Стенд
 
-- [ ] 3.1 После деплоя `list_product_process_definitions` показывает `requires` у трёх переходов; `get_backend_build_info` называет сборку с кодом (Sonnet; зависит от 2.2, 2.3; REQ-CTR-008; доказательство: ответ MCP в `evidence/`; ловушка: стенд не пересобран).
+- [x] 3.1 После деплоя `list_product_process_definitions` показывает `requires` у трёх переходов; `get_backend_build_info` называет сборку с кодом (Sonnet; зависит от 2.2, 2.3; REQ-CTR-008; доказательство: ответ MCP в `evidence/`; ловушка: стенд не пересобран). Сделано: `evidence/3.1-stand.md`: сборка `a9eda381` и три перехода с `requires` в ответе стенда.
