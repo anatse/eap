@@ -12,6 +12,32 @@ use common::Error;
 use metadata::{CatalogEntity, CatalogKind};
 use serde_json::Value;
 
+/// Named failures for the live provider model listing shared by REST and MCP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderModelsError {
+    NotFound,
+    KeyUnavailable(String),
+    ProviderUnavailable,
+    ProviderRejectedKey(u16),
+    ProviderStatus(u16),
+    InvalidResponse,
+    Internal,
+}
+
+impl ProviderModelsError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotFound => "provider was not found in this organization".into(),
+            Self::KeyUnavailable(reason) => format!("provider key unavailable: {reason}"),
+            Self::ProviderUnavailable => "provider unavailable: the model list endpoint could not be reached".into(),
+            Self::ProviderRejectedKey(status) => format!("provider rejected its API key (HTTP {status})"),
+            Self::ProviderStatus(status) => format!("provider returned HTTP {status}"),
+            Self::InvalidResponse => "provider returned an invalid model list".into(),
+            Self::Internal => "could not load provider models".into(),
+        }
+    }
+}
+
 /// The verified credential kind at the presentation boundary. The write
 /// service receives it so a future MCP caller cannot silently skip MCS-002.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +99,8 @@ pub struct CatalogVersionSpec {
 /// The server's one write path, presented to the catalog tools.
 #[async_trait::async_trait]
 pub trait ModelCatalogWriteService: Send + Sync {
+    /// Fetches the provider's live model list through the same server path as REST.
+    async fn list_provider_models(&self, org_id: uuid::Uuid, slug: &str) -> Result<Vec<String>, ProviderModelsError>;
     /// Creates version 1 after the shared validation chain (profile identity,
     /// the platform secret, known skill tools and process stages, the
     /// assignment's own scope) and records the `created` audit event with

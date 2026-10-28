@@ -412,6 +412,10 @@ impl AppStateModelCatalogWrite {
 
 #[async_trait::async_trait]
 impl agentgw::ModelCatalogWriteService for AppStateModelCatalogWrite {
+    async fn list_provider_models(&self, org_id: Uuid, slug: &str) -> Result<Vec<String>, agentgw::model_catalog_service::ProviderModelsError> {
+        crate::model_catalog::provider_models_for_org(&self.state, org_id, slug).await
+    }
+
     async fn create_catalog_entity(&self, actor: &str, spec: CatalogCreateSpec) -> Result<CatalogEntity, Error> {
         create_catalog_entity(&self.state, actor, spec).await
     }
