@@ -30,6 +30,7 @@ pub(super) fn routes() -> Router<AppState> {
             "/repos/{id}/changes/{change_id}/product-process-executions/{execution_id}/transitions/{transition_id}/explanation",
             get(spec_api::explain_product_process_transition),
         )
+        .route("/repos/{id}/changes/{change_id}/release-explanation", get(spec_api::explain_change_release))
         .route(
             "/repos/{id}/changes/{change_id}/product-process-executions/{execution_id}/commands",
             post(spec_api::command_product_process_execution),
