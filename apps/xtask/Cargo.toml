@@ -25,6 +25,10 @@ auth = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 common = { workspace = true }
 search = { workspace = true }
+# lifecycle-test (REQ-LCT-002): the platform's own definition parser and requirement rule, not a copy.
+metadata = { workspace = true }
+spec = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
 # NF-31: `capability-matrix` parses the real `apps/server/openapi.yaml`
 # the exact same typed way `apps/server`'s own `openapi_contract` test
 # already does -- reusing that, not a second hand-rolled YAML reader.
