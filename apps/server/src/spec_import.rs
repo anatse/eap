@@ -133,6 +133,9 @@ const SPECS_DIR_PATH: &str = "openspec/specs";
 const CHANGES_DIR_PATH: &str = "openspec/changes";
 /// `openspec/processes/<slug>.yaml` — versioned product-process definitions.
 const PROCESSES_DIR_PATH: &str = "openspec/processes";
+/// `openspec/processes/<slug>.scenarios.yaml` — the lifecycle-test scenarios of a definition (LCT-D2). Not a definition: `xtask
+/// lifecycle-test` reads them, the importer never does.
+const PROCESS_SCENARIOS_SUFFIX: &str = ".scenarios.yaml";
 
 /// Platform-owned extension to an OpenSpec change. OpenSpec ignores this
 /// file, while the platform uses stable repository UUIDs to create the
@@ -400,7 +403,7 @@ async fn parse_processes_tree(
 ) -> Result<Vec<spec::ParsedProductProcess>, ChangesReadError> {
     let mut processes = Vec::new();
     for entry in entries {
-        if entry.is_dir || !entry.name.ends_with(".yaml") {
+        if entry.is_dir || !entry.name.ends_with(".yaml") || entry.name.ends_with(PROCESS_SCENARIOS_SUFFIX) {
             continue;
         }
         let Some(slug) = entry.name.strip_suffix(".yaml") else { continue };
@@ -883,6 +886,30 @@ mod tests {
         assert_eq!(stored.capabilities.len(), 1);
         assert_eq!(stored.capabilities[0].id, "release");
         assert_eq!(stored.capabilities[0].requirements[0].id.as_str(), "REQ-REL-001");
+    }
+
+    /// lifecycle-test LCT-D2: the scenarios of a process sit beside its definition in `openspec/processes/`, and the importer must read
+    /// the directory as the definitions only. The file goes through a real push, not a string handed to the parser.
+    #[tokio::test]
+    async fn a_scenarios_file_beside_the_definition_is_not_imported_as_a_definition() {
+        const PROCESS: &str = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
+        const SCENARIOS: &str = "scenarios:\n  - name: the agent says it succeeded\n    transition: task_plan_to_coding\n    commits: [c1]\n    evidence: []\n    expect: blocked\n";
+        let (deps, repo_id, bare_path, work, pool) = setup().await;
+        let process_doc = crate::tests::seed_agent_catalog_for_process(&deps.model_catalog, &pool, repo_id, PROCESS).await;
+        let sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[("openspec/processes/ai-product-lifecycle.yaml", Some(process_doc.as_str())), ("openspec/processes/ai-product-lifecycle.scenarios.yaml", Some(SCENARIOS))],
+            "add product process with its scenarios",
+        )
+        .await;
+
+        let outcome = import(&deps, &event(repo_id, "refs/heads/main", &"0".repeat(40), &sha)).await;
+        assert!(matches!(outcome, HandlerOutcome::Handled), "got {outcome:?}");
+
+        let projected = deps.store.get_process_definitions(repo_id).await.unwrap();
+        assert_eq!(projected.iter().map(|definition| definition.slug.as_str()).collect::<Vec<_>>(), ["ai-product-lifecycle"], "only the definition is projected");
     }
 
     #[tokio::test]
