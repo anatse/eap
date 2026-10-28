@@ -10731,15 +10731,18 @@ dependencies = [
  "chrono",
  "common",
  "gix",
+ "metadata",
  "openapiv3",
  "search",
  "serde",
  "serde_json",
  "serde_yaml",
+ "spec",
  "sqlx",
  "syn 2.0.119",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

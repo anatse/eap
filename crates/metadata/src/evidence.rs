@@ -305,6 +305,10 @@ pub enum Satisfied {
     ReviewApproved { reviewer: String },
 }
 
+/// The statement types the platform produces. `satisfies` below is the only place that says which of them is proof; a type outside this
+/// list closes nothing, and a scenario that names one is a typo, not a fact (`lifecycle-test`, REQ-LCT-001).
+pub const KNOWN_PREDICATE_TYPES: [&str; 5] = ["agent.reported", "check.completed", "validation.completed", "dev_verification.completed", "review.submitted"];
+
 /// The questions that one statement closes (EVG-D7, REQ-EVG-003). This is the only place that says which statements are proof and
 /// which are only a message: `agent.reported` closes nothing whatever its outcome says, and so does every statement whose type or
 /// subject is not one the platform produces for the question. One row answers for itself only: a later row for the same check may say
