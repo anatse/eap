@@ -103,3 +103,42 @@ async fn evidence_of_a_repository_is_not_readable_without_the_right_to_read_it()
     let (status, _) = get_json_as(&fixture.app, None, &uri).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "no credentials, no answer");
 }
+
+/// The MCP tool `list_evidence` gives the answer REST gives: the same rows in the same order with the same `satisfies`, the filters
+/// narrow the same way, and a caller without the right to read the repository gets no statement. The checks are posted through the real
+/// REST route, so the rows are the platform's own.
+///
+/// It was red on a master without the tool: `tools/call` answered an error for an unknown tool.
+#[tokio::test]
+async fn the_mcp_tool_reads_the_same_evidence_as_rest_and_refuses_a_stranger() {
+    let fixture = proposal_fixture(false).await;
+    let repo = fixture.repo_id.as_uuid();
+    let basic = |token: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+    let owner_token = auth::pat::create(&fixture.pool, &fixture.subject, "a person", None).await.unwrap().token;
+    let owner_rest = basic(&owner_token);
+    let sha = "b".repeat(40);
+    let uri = format!("/repos/{repo}/commits/{sha}/check-runs");
+    for (context, conclusion) in [("ci/build", "failure"), ("ci/build", "success")] {
+        let (code, body) = post_json_as(&fixture.app, Some(&owner_rest), &uri, serde_json::json!({ "context": context, "status": "completed", "conclusion": conclusion, "details_json": {} })).await;
+        assert!(code.is_success(), "{code} {body}");
+    }
+
+    let session = mcp_initialize(&fixture.app).await;
+    let owner_mcp = format!("Bearer {owner_token}");
+    let (status, rest) = get_json_as(&fixture.app, Some(&owner_rest), &format!("/repos/{repo}/evidence?sha={sha}")).await;
+    assert_eq!(status, StatusCode::OK, "{rest}");
+    let mcp = output(&mcp_call_tool(&fixture.app, &session, Some(&owner_mcp), "list_evidence", serde_json::json!({ "repo_id": repo, "sha": sha })).await);
+    assert_eq!(mcp, rest, "REST and MCP give one answer");
+    assert_eq!(mcp["evidence"].as_array().map(Vec::len), Some(2), "{mcp}");
+    assert_eq!(mcp["evidence"][0]["satisfies"], serde_json::json!([{ "kind": "check_passed", "context": "ci/build" }]), "{mcp}");
+
+    let by_type = output(&mcp_call_tool(&fixture.app, &session, Some(&owner_mcp), "list_evidence", serde_json::json!({ "repo_id": repo, "sha": sha, "predicate_type": "validation.completed" })).await);
+    assert_eq!(by_type["evidence"], serde_json::json!([]), "{by_type}");
+    let limited = output(&mcp_call_tool(&fixture.app, &session, Some(&owner_mcp), "list_evidence", serde_json::json!({ "repo_id": repo, "sha": sha, "limit": 1 })).await);
+    assert_eq!(limited["evidence"].as_array().map(Vec::len), Some(1), "{limited}");
+
+    let stranger_token = auth::pat::create(&fixture.pool, &format!("stranger-{}", Uuid::new_v4()), "a stranger", None).await.unwrap().token;
+    let denied = mcp_call_tool(&fixture.app, &session, Some(&format!("Bearer {stranger_token}")), "list_evidence", serde_json::json!({ "repo_id": repo, "sha": sha })).await;
+    assert!(denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true), "{denied}");
+    assert!(!denied.to_string().contains("ci/build"), "the refusal carries no evidence: {denied}");
+}

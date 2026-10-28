@@ -7,6 +7,7 @@ mod model_catalog_write;
 mod change_write;
 mod code;
 mod conversation;
+mod evidence;
 mod explore;
 mod knowledge;
 mod merge_parent;

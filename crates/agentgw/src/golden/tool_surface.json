@@ -10188,6 +10188,138 @@
     }
   },
   {
+    "description": "Read the Evidence of a repository, newest first: the statements about a commit (checks, validation, Dev verification, review) or a run, filtered by sha, change or predicate type. Each carries `satisfies`, the questions it closes with a yes; an empty list means a message that proves nothing, such as agent.reported",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "limit": {
+          "default": null,
+          "description": "At most this many statements, newest first (default 50, at most 200).",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "predicate_type": {
+          "default": null,
+          "description": "Only statements of this type, for example `check.completed`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repository_change_id": {
+          "default": null,
+          "description": "The statements of one change. A statement whose subject is a run (`agent.reported`) is found only this way.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha": {
+          "default": null,
+          "description": "A commit: the statements whose subject is that commit, whether or not a change is linked.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "repo_id"
+      ],
+      "type": "object"
+    },
+    "name": "list_evidence",
+    "outputSchema": {
+      "$defs": {
+        "EvidenceItem": {
+          "description": "Mirrors `apps/server::evidence_api::EvidenceResponse` field for field, so REST and MCP give one answer.",
+          "properties": {
+            "agent_task_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "digest": {
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "predicate": true,
+            "predicate_type": {
+              "type": "string"
+            },
+            "produced_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "produced_by_id": {
+              "type": "string"
+            },
+            "produced_by_kind": {
+              "type": "string"
+            },
+            "repository_change_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "satisfies": {
+              "description": "The questions this statement closes with a yes, each `{\"kind\": ..., ...}`. Empty for a message that proves nothing, such as `agent.reported`.",
+              "items": true,
+              "type": "array"
+            },
+            "subject_kind": {
+              "type": "string"
+            },
+            "subject_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "digest",
+            "subject_kind",
+            "subject_ref",
+            "predicate_type",
+            "predicate",
+            "produced_by_kind",
+            "produced_by_id",
+            "produced_at",
+            "satisfies"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "evidence": {
+          "items": {
+            "$ref": "#/$defs/EvidenceItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "evidence"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "List model catalog entities of every kind for an organization the caller administers; secret references are removed and deleted entities are hidden unless include_deleted is true",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -324,6 +324,7 @@ Git-примитив и не последовательность частичн
 | `get_diff` | `repo_id`, `mr_id` | Реальный дифф между целью и источником MR (постатейно, по хункам). | Read |
 | `list_comments` | `repo_id`, `sha` | Комментарии к коммиту (общие/построчные). | Read |
 | `post_comment` | `repo_id`, `sha`, `body`, `file_path?`, `line?` (оба вместе — построчный комментарий, оба отсутствуют — общий), `model_id?`, `prompt_hash?` | Созданный комментарий. Сочетается с `submit_review`: построчная и общая обратная связь здесь, итоговый вердикт (`approved`/`changes_requested`) — там, вместе — полноценное ревью. | **Write** |
+| `list_evidence` | `repo_id`, `sha?`, `repository_change_id?`, `predicate_type?`, `limit?` (по умолчанию 50, максимум 200) | Утверждения Evidence репозитория, новые первыми; тот же ответ, что у REST `GET /repos/{id}/evidence`. Каждое несёт `satisfies` — вопросы, на которые оно отвечает «да»; пустой список — сообщение, не доказательство (`agent.reported`). Утверждение, субъект которого run, находится только по `repository_change_id`. | Read |
 | `post_check_run` | `repo_id`, `sha`, `context`, `status`, `conclusion?`, `details_json?`, `target_url?`, `annotations[]?` | Опубликованный/обновлённый check run. Контексты `acceptance/*` зарезервированы: их пишет только собственная валидация платформы (`prove_task_evidence`, `run_required_acceptance`), отчёт с таким контекстом отклоняется. | **Write** |
 
 ### Provenance (журнал происхождения)
