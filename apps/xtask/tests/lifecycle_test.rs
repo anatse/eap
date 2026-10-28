@@ -7,7 +7,14 @@ const TRANSITION: &str = "task_plan_to_coding";
 /// The real shipped definition with one `requires` added, written beside the given scenarios text in a temporary directory.
 fn dir_with(scenarios: &str) -> tempfile::TempDir {
     let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../openspec/processes/ai-product-lifecycle.yaml");
-    let document = std::fs::read_to_string(real).unwrap();
+    let mut document = std::fs::read_to_string(real).unwrap();
+    // The shipped definition declares `requires` on three more transitions (condition-to-requires) and has scenarios of its own. The
+    // tests here are about one transition, so the labels that demand a `requires` go back to `always` in the copy.
+    for (condition, requirement) in [("checks_passed", "validation_passed"), ("dev_verified", "dev_verified"), ("review_resolved", "review_approved")] {
+        let block = format!("condition: {condition}\n    requires:\n      - kind: {requirement}\n");
+        assert!(document.contains(&block), "the shipped definition declares {requirement} on {condition}");
+        document = document.replacen(&block, "condition: always\n", 1);
+    }
     let with_requires = document.replacen(
         "id: task_plan_to_coding\n    from: task_plan\n    to: coding\n    kind: forward\n    condition: always",
         "id: task_plan_to_coding\n    from: task_plan\n    to: coding\n    kind: forward\n    condition: always\n    requires:\n      - kind: check_passed\n        context: ci/unit",

@@ -419,6 +419,27 @@ pub fn validate_product_process(
                         )));
                     }
                 }
+                // condition-to-requires CTR-D1: a label that names a fact the platform has Evidence for must declare the wait as `requires`.
+                let (label, expected) = match transition.condition {
+                    ProductProcessCondition::ChecksPassed => ("checks_passed", Some("validation_passed")),
+                    ProductProcessCondition::DevVerified => ("dev_verified", Some("dev_verified")),
+                    ProductProcessCondition::ReviewResolved => ("review_resolved", Some("review_approved")),
+                    _ => ("", None),
+                };
+                if let Some(expected) = expected {
+                    let declared = transition.requires.iter().any(|requirement| match requirement {
+                        ProductProcessRequirement::ValidationPassed {} => expected == "validation_passed",
+                        ProductProcessRequirement::DevVerified {} => expected == "dev_verified",
+                        ProductProcessRequirement::ReviewApproved {} => expected == "review_approved",
+                        ProductProcessRequirement::CheckPassed { .. } => false,
+                    });
+                    if !declared {
+                        return Err(ProductProcessError(format!(
+                            "forward transition {:?} has condition {label} and must declare a {expected} requirement",
+                            transition.id
+                        )));
+                    }
+                }
                 forward
                     .entry(transition.from.as_str())
                     .or_default()
@@ -689,27 +710,23 @@ mod tests {
     /// `requires`, so the label cannot drift from what the platform checks.
     #[test]
     fn a_label_that_names_a_waited_for_fact_needs_the_matching_requires() {
-        // The checked-in document labels three transitions with a fact that has Evidence and declares no `requires` at all.
-        for (transition, condition) in [("checks_to_dev_verification", "checks_passed"), ("dev_verification_to_review", "dev_verified"), ("review_to_acceptance", "review_resolved")] {
-            let mut document = REAL_DOCUMENT.to_owned();
-            // Every other labelled transition keeps a matching `requires`, so only this one is at fault.
-            for (other, other_condition, requirement) in [
-                ("checks_to_dev_verification", "checks_passed", "validation_passed"),
-                ("dev_verification_to_review", "dev_verified", "dev_verified"),
-                ("review_to_acceptance", "review_resolved", "review_approved"),
-            ] {
-                if other == transition {
-                    continue;
-                }
-                let line = format!("condition: {other_condition}");
-                let at = document.find(&format!("id: {other}\n")).expect("the transition is in the real document");
-                let end = at + document[at..].find(&line).expect("the label is in the real document") + line.len();
-                document.insert_str(end, &format!("\n    requires:\n      - kind: {requirement}"));
-            }
+        // The checked-in document declares the matching `requires` on its three labelled transitions. Taking one away must be refused,
+        // and only that one: the others keep theirs, so a refusal can only come from the transition under test.
+        let labelled = [("checks_to_dev_verification", "checks_passed", "validation_passed"), ("dev_verification_to_review", "dev_verified", "dev_verified"), ("review_to_acceptance", "review_resolved", "review_approved")];
+        parse_product_process("ai-product-lifecycle", REAL_DOCUMENT).expect("the checked-in document is consistent");
+        for (transition, condition, requirement) in labelled {
+            let block = format!("condition: {condition}\n    requires:\n      - kind: {requirement}\n");
+            let document = REAL_DOCUMENT.replacen(&block, &format!("condition: {condition}\n"), 1);
+            assert_ne!(document, REAL_DOCUMENT, "the variant must actually change the real document: {transition}");
             let error = parse_product_process("ai-product-lifecycle", &document).expect_err(&format!("{transition} labelled {condition} without requires must be refused"));
             let message = error.to_string();
-            assert!(message.contains(transition) && message.contains(condition), "the message names the transition and the label: {message}");
+            assert!(message.contains(transition) && message.contains(condition) && message.contains(requirement), "the message names the transition, the label and the requirement: {message}");
+            // A requirement of another kind does not stand in for the matching one.
+            let wrong = REAL_DOCUMENT.replacen(&block, &format!("condition: {condition}\n    requires:\n      - kind: check_passed\n        context: ci/unit\n"), 1);
+            assert!(parse_product_process("ai-product-lifecycle", &wrong).is_err(), "{transition}: a check_passed does not replace {requirement}");
         }
+        // Labels without a kind of Evidence stay labels: `always`, `specification_approved` and `rework_requested` pass without `requires`
+        // (the checked-in document has all three and is accepted above).
     }
 
     #[test]
@@ -778,7 +795,14 @@ mod tests {
 
     #[test]
     fn a_definition_without_requires_serializes_without_the_field() {
-        let parsed = parse_product_process("ai-product-lifecycle", REAL_DOCUMENT).unwrap();
+        // The checked-in document declares `requires` since condition-to-requires; a definition that declares none is the same document
+        // with the labels that demand one set back to `always`.
+        let mut without_requires = REAL_DOCUMENT.to_owned();
+        for (condition, requirement) in [("checks_passed", "validation_passed"), ("dev_verified", "dev_verified"), ("review_resolved", "review_approved")] {
+            without_requires = without_requires.replacen(&format!("condition: {condition}\n    requires:\n      - kind: {requirement}\n"), "condition: always\n", 1);
+        }
+        assert!(!without_requires.contains("requires"), "no requires is left in the variant");
+        let parsed = parse_product_process("ai-product-lifecycle", &without_requires).unwrap();
         assert!(parsed.definition.transitions.iter().all(|t| t.requires.is_empty()));
         let json = serde_json::to_string(&parsed.definition).unwrap();
         assert!(!json.contains("requires"), "pinned definitions of existing processes keep their bytes");
