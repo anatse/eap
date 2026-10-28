@@ -685,6 +685,33 @@ mod tests {
         );
     }
 
+    /// condition-to-requires CTR-D1 (REQ-CTR-007): a forward transition whose label says what it waits for must declare that wait as
+    /// `requires`, so the label cannot drift from what the platform checks.
+    #[test]
+    fn a_label_that_names_a_waited_for_fact_needs_the_matching_requires() {
+        // The checked-in document labels three transitions with a fact that has Evidence and declares no `requires` at all.
+        for (transition, condition) in [("checks_to_dev_verification", "checks_passed"), ("dev_verification_to_review", "dev_verified"), ("review_to_acceptance", "review_resolved")] {
+            let mut document = REAL_DOCUMENT.to_owned();
+            // Every other labelled transition keeps a matching `requires`, so only this one is at fault.
+            for (other, other_condition, requirement) in [
+                ("checks_to_dev_verification", "checks_passed", "validation_passed"),
+                ("dev_verification_to_review", "dev_verified", "dev_verified"),
+                ("review_to_acceptance", "review_resolved", "review_approved"),
+            ] {
+                if other == transition {
+                    continue;
+                }
+                let line = format!("condition: {other_condition}");
+                let at = document.find(&format!("id: {other}\n")).expect("the transition is in the real document");
+                let end = at + document[at..].find(&line).expect("the label is in the real document") + line.len();
+                document.insert_str(end, &format!("\n    requires:\n      - kind: {requirement}"));
+            }
+            let error = parse_product_process("ai-product-lifecycle", &document).expect_err(&format!("{transition} labelled {condition} without requires must be refused"));
+            let message = error.to_string();
+            assert!(message.contains(transition) && message.contains(condition), "the message names the transition and the label: {message}");
+        }
+    }
+
     #[test]
     fn requires_accepts_known_kinds_and_rejects_unknown_ones_at_publication() {
         let with_requires = REAL_DOCUMENT.replacen(
