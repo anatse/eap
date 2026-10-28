@@ -81,3 +81,15 @@ fn the_compact_submit_proposal_tool_declares_repair_as_an_object() {
     assert_eq!(properties["review_replies"]["type"], "array", "{properties}");
     assert_eq!(properties["slug"]["type"], "string", "{properties}");
 }
+
+/// `body` of the catalog write tools is a `serde_json::Value`, which the router declares as the bare
+/// schema `true`. An MCP client has no type to build from, sends the body as a JSON string, and the
+/// platform refuses it (`expected struct DeploymentBody`). The body of these tools is always an object.
+#[test]
+fn the_catalog_write_tools_declare_body_as_an_object() {
+    for tool in ["create_model_catalog_entity", "update_model_catalog_entity"] {
+        let info = AgentGateway::registered_tool_names().into_iter().find(|t| t.name == tool).unwrap_or_else(|| panic!("{tool} is registered"));
+        let body = &info.input_schema["properties"]["body"];
+        assert_eq!(body["type"], "object", "{tool}: body is declared as {body}");
+    }
+}

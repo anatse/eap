@@ -38,12 +38,19 @@ pub struct ListProviderModelsOutput {
     pub models: Vec<String>,
 }
 
+/// A `serde_json::Value` is declared as the bare schema `true`; an MCP client then sends the body as a
+/// JSON string. The body of a catalog entity is always an object.
+fn entity_body_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({"type": "object"})
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateModelCatalogEntityParams {
     pub organization_id: Uuid,
     pub kind: String,
     pub slug: String,
+    #[schemars(schema_with = "entity_body_schema")]
     pub body: serde_json::Value,
 }
 
@@ -52,6 +59,7 @@ pub struct CreateModelCatalogEntityParams {
 pub struct UpdateModelCatalogEntityParams {
     pub id: Uuid,
     pub expected_version: i32,
+    #[schemars(schema_with = "entity_body_schema")]
     pub body: serde_json::Value,
 }
 
