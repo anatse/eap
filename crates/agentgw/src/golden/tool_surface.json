@@ -2769,6 +2769,80 @@
     }
   },
   {
+    "description": "Create an allowed model catalog entity for an organization; provider credentials, images, registries, MCP connections, and accept_unverified are unavailable to agents",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "body": true,
+        "kind": {
+          "type": "string"
+        },
+        "organization_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "organization_id",
+        "kind",
+        "slug",
+        "body"
+      ],
+      "type": "object"
+    },
+    "name": "create_model_catalog_entity",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "body": true,
+        "changed_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "changed_by": {
+          "type": "string"
+        },
+        "created_by": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "org_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "version": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "org_id",
+        "kind",
+        "slug",
+        "version",
+        "body",
+        "created_by",
+        "changed_by",
+        "changed_at"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Add a plain, ad-hoc task to a repository's agent task queue -- NOT linked to any System change or tasks.md checklist (no field here can set that link). To work through a change's own already-pushed tasks.md as a claimable queue instead, call adopt_spec_change, which creates the properly linked tasks in one call.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -10114,6 +10188,94 @@
     }
   },
   {
+    "description": "List model catalog entities of every kind for an organization the caller administers; secret references are removed and deleted entities are hidden unless include_deleted is true",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "include_deleted": {
+          "default": false,
+          "type": "boolean"
+        },
+        "organization_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "organization_id"
+      ],
+      "type": "object"
+    },
+    "name": "list_model_catalog",
+    "outputSchema": {
+      "$defs": {
+        "ModelCatalogEntityOutput": {
+          "properties": {
+            "body": true,
+            "changed_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "changed_by": {
+              "type": "string"
+            },
+            "created_by": {
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "org_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "slug": {
+              "type": "string"
+            },
+            "version": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "org_id",
+            "kind",
+            "slug",
+            "version",
+            "body",
+            "created_by",
+            "changed_by",
+            "changed_at"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "entities": {
+          "items": {
+            "$ref": "#/$defs/ModelCatalogEntityOutput"
+          },
+          "type": "array"
+        },
+        "organization_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "organization_id",
+        "entities"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "List all reviews submitted on a Merge Request",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -10467,6 +10629,43 @@
     "name": "list_product_process_executions",
     "outputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
+    }
+  },
+  {
+    "description": "Fetch the current models from an organization provider; errors name provider authentication, network, or response failures",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "organization_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "provider_slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "organization_id",
+        "provider_slug"
+      ],
+      "type": "object"
+    },
+    "name": "list_provider_models",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "models": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "models"
+      ],
       "type": "object"
     }
   },
@@ -16037,6 +16236,77 @@
     }
   },
   {
+    "description": "Append a model catalog entity version using expected_version; deployment enabling requires a green verification and accept_unverified is unavailable",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "body": true,
+        "expected_version": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "expected_version",
+        "body"
+      ],
+      "type": "object"
+    },
+    "name": "update_model_catalog_entity",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "body": true,
+        "changed_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "changed_by": {
+          "type": "string"
+        },
+        "created_by": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "org_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "version": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "org_id",
+        "kind",
+        "slug",
+        "version",
+        "body",
+        "created_by",
+        "changed_by",
+        "changed_at"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Check out a ref in a real, isolated Kubernetes Job (Kata-isolated when the cluster has it) and run a real command against it -- see it build/test before opening an MR",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -16157,6 +16427,27 @@
         "sandbox_profile"
       ],
       "type": "object"
+    }
+  },
+  {
+    "description": "Run the live verification probe for a model deployment",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "name": "verify_model_deployment",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
     }
   }
 ]
