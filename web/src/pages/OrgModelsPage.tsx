@@ -16,6 +16,7 @@ import {
   getOrgDescendants,
   listCatalog,
   listCatalogSecrets,
+  listProviderModels,
   listRepos,
   type OrgSummary,
   type RepoSummary,
@@ -774,6 +775,10 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   // deployment
   const [providerSlug, setProviderSlug] = useState(text(body, "provider") || providers.find(isAvailable)?.slug || "");
   const [modelId, setModelId] = useState(text(body, "model_id"));
+  const [providerModels, setProviderModels] = useState<string[] | null>(null);
+  const [loadingProviderModels, setLoadingProviderModels] = useState(false);
+  const [providerModelsError, setProviderModelsError] = useState<string | null>(null);
+  const providerModelsRequest = useRef(0);
   const [compat, setCompat] = useState(text(body, "compatibility_profile") || COMPATIBILITY[0]);
   const [tokenBudgetEnabled, setTokenBudgetEnabled] = useState(typeof body.token_limit === "number" && typeof body.token_window_seconds === "number");
   const [tokenLimit, setTokenLimit] = useState(body.token_limit == null ? "" : String(body.token_limit));
@@ -827,6 +832,23 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const external = kind === "provider" && isExternalUrl(baseUrl);
   const needsConfirm = external && enabled && !(editing && flag(body, "enabled") && text(body, "base_url") === baseUrl);
   const csv = (value: string) => value.split(",").map((s) => s.trim()).filter(Boolean);
+
+  async function loadModelsForProvider() {
+    const request = ++providerModelsRequest.current;
+    setProviderModels(null);
+    setProviderModelsError(null);
+    setLoadingProviderModels(true);
+    try {
+      const models = await listProviderModels(orgId, providerSlug);
+      if (request === providerModelsRequest.current) setProviderModels(models);
+    } catch (e) {
+      if (request === providerModelsRequest.current) {
+        setProviderModelsError(t("org_models.provider_models_error", { reason: String(e).replace(/^Error:\s*/, "") }));
+      }
+    } finally {
+      if (request === providerModelsRequest.current) setLoadingProviderModels(false);
+    }
+  }
 
   async function save() {
     if (!editing && !isValidCatalogSlug(slug)) {
@@ -1048,9 +1070,34 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
           {kind === "deployment" && (
             <>
               <Field label={t("org_models.provider")}>
-                <EntitySelect all={providers} value={providerSlug} onChange={setProviderSlug} label={(p) => p.slug} emptyHint={t("org_models.no_enabled_provider")} />
+                <EntitySelect all={providers} value={providerSlug} onChange={(next) => {
+                  providerModelsRequest.current += 1;
+                  setProviderSlug(next);
+                  setProviderModels(null);
+                  setProviderModelsError(null);
+                  setLoadingProviderModels(false);
+                }} label={(p) => p.slug} emptyHint={t("org_models.no_enabled_provider")} />
               </Field>
               <Field label={t("org_models.model_id")}><Input value={modelId} onChange={(e) => setModelId(e.target.value)} placeholder="qwen2.5-coder:7b-instruct" /></Field>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button type="button" variant="outline" size="sm" disabled={!providerSlug || loadingProviderModels} onClick={() => void loadModelsForProvider()}>
+                  {t(loadingProviderModels ? "org_models.loading_provider_models" : "org_models.load_provider_models")}
+                </Button>
+                {providerModels && providerModels.length > 0 && (
+                  <select
+                    aria-label={t("org_models.provider_model_options")}
+                    className={SELECT_CLASS}
+                    data-testid="provider-model-options"
+                    value={providerModels.includes(modelId) ? modelId : ""}
+                    onChange={(e) => e.target.value && setModelId(e.target.value)}
+                  >
+                    <option value="">{t("org_models.choose_provider_model")}</option>
+                    {providerModels.map((model) => <option key={model} value={model}>{model}</option>)}
+                  </select>
+                )}
+              </div>
+              {providerModelsError && <p className="text-xs text-destructive" role="alert">{providerModelsError}</p>}
+              {providerModels && providerModels.length === 0 && <p className="text-xs text-muted-foreground" data-testid="provider-models-empty">{t("org_models.provider_models_empty")}</p>}
               <label className="flex items-center gap-2 text-sm">
                 <input type="checkbox" checked={tokenBudgetEnabled} onChange={(e) => setTokenBudgetEnabled(e.target.checked)} />
                 {t("org_models.budget_enabled")}
