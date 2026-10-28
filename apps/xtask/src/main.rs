@@ -18,6 +18,8 @@
 //! - `lint-spi` (REQ-WSB-002): every public trait of the contract crates in
 //!   `spi-contracts.yaml` has an implementation outside `#[cfg(test)]` or an
 //!   exception that names an owner phase and a reason. See `lint_spi.rs`.
+//! - `lifecycle-test` (REQ-LCT-002): runs the scenarios beside a process definition against the platform's own
+//!   `parse_product_process` and `evaluate_requirements` — see `lifecycle_test.rs`.
 //! - `bench-storage` (PFIX-5, `tasks/phase-fix-architecture-alignment.md`):
 //!   the large-repo `gix`-vs-`git` storage/plumbing bench for
 //!   `ARCHITECTURE.md` §9's #1-ranked risk — see `bench_storage.rs`.
@@ -73,6 +75,7 @@ mod capability_matrix;
 mod clippy_report;
 mod lint_deps;
 mod lint_spi;
+mod lifecycle_test;
 mod lint_truncated;
 mod load_test;
 mod nf11_backfill_report;
@@ -95,12 +98,13 @@ fn main() -> ExitCode {
         Some("build-report") => build_report::run(&args[1..]),
         Some("nf11-backfill-report") => nf11_backfill_report::run(&args[1..]),
         Some("capability-matrix") => capability_matrix::run(&args[1..]),
+        Some("lifecycle-test") => lifecycle_test::run(&args[1..]),
         Some("lint-deps") | None => lint_deps::run(),
         Some("lint-spi") => lint_spi::run(),
         Some("lint-truncated") => lint_truncated::run(),
         Some(other) => {
             eprintln!(
-                "xtask: unknown subcommand {other:?} (expected `lint-deps`, `lint-spi`, `lint-truncated`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, `weblint-report`, `build-report`, `nf11-backfill-report`, or `capability-matrix`)"
+                "xtask: unknown subcommand {other:?} (expected `lint-deps`, `lint-spi`, `lint-truncated`, `lifecycle-test`, `bench-storage`, `bench-merge`, `bench-search`, `seed-pat`, `load-test`, `clippy-report`, `weblint-report`, `build-report`, `nf11-backfill-report`, or `capability-matrix`)"
             );
             ExitCode::FAILURE
         }
