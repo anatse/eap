@@ -1791,7 +1791,23 @@
   "manual_page": {
     "sections": "Sections",
     "not_found": "Section not found.",
-    "to_index": "Back to contents"
+    "to_index": "Back to contents",
+    "index_title": "Contents",
+    "manual": "User manual",
+    "documentation": "Documentation",
+    "outline": "On this page",
+    "prev": "Previous",
+    "next": "Next",
+    "read_minutes_one": "{{count}} min read",
+    "read_minutes_other": "{{count}} min read",
+    "subsections_one": "{{count}} subsection",
+    "subsections_other": "{{count}} subsections",
+    "group_start": "Start",
+    "group_code": "Working with code",
+    "group_architecture": "Architecture and search",
+    "group_agents": "Agents",
+    "group_operations": "Operations",
+    "group_other": "More"
   },
   "mcp_setup_page": {
     "title": "MCP setup",

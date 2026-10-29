@@ -163,3 +163,99 @@ body {
   color: var(--muted-foreground);
   opacity: 0.6;
 }
+/* The user manual (`ManualPage`): reading typography for long documents. Written as real unlayered CSS so it wins over the compact
+   utilities `Markdown` sets for README and check-run output, which stay as they are everywhere else. */
+.manual-prose {
+  font-size: 15px;
+  line-height: 1.75;
+}
+.manual-prose > p:first-child {
+  font-size: 1rem;
+  color: var(--muted-foreground);
+}
+.manual-prose p {
+  margin: 0.9rem 0;
+}
+.manual-prose h2 {
+  margin: 2.75rem 0 0.9rem;
+  padding-bottom: 0.45rem;
+  font-size: 1.4rem;
+  line-height: 1.3;
+  scroll-margin-top: 1rem;
+}
+.manual-prose h3 {
+  margin: 1.9rem 0 0.6rem;
+  font-size: 1.1rem;
+  line-height: 1.35;
+  scroll-margin-top: 1rem;
+}
+.manual-prose h4 {
+  margin: 1.4rem 0 0.4rem;
+}
+.manual-prose ul,
+.manual-prose ol {
+  margin: 0.9rem 0;
+  padding-left: 1.75rem;
+}
+.manual-prose ol {
+  padding-left: 2.1rem;
+}
+.manual-prose li {
+  margin: 0.4rem 0;
+}
+.manual-prose li::marker {
+  color: var(--muted-foreground);
+}
+.manual-prose :not(pre) > code {
+  font-size: 0.86em;
+  padding: 0.12em 0.4em;
+  overflow-wrap: anywhere;
+}
+.manual-prose blockquote {
+  margin: 1.4rem 0;
+  padding: 0.7rem 1rem;
+  border: 1px solid color-mix(in oklab, #d29922 28%, transparent);
+  border-left: 3px solid #d29922;
+  border-radius: 0.6rem;
+  background: color-mix(in oklab, #d29922 9%, transparent);
+  font-size: 0.95em;
+}
+.manual-prose blockquote > p {
+  margin: 0.35rem 0;
+}
+.manual-prose table {
+  margin: 1.4rem 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--border);
+  border-radius: 0.65rem;
+  overflow: hidden;
+  font-size: 0.9em;
+  line-height: 1.55;
+}
+.manual-prose thead {
+  border: 0;
+  background: color-mix(in oklab, var(--muted) 70%, transparent);
+}
+.manual-prose th {
+  height: auto;
+  padding: 0.55rem 0.85rem;
+  font-size: 0.8em;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--muted-foreground);
+}
+.manual-prose td {
+  padding: 0.55rem 0.85rem;
+  vertical-align: top;
+}
+.manual-prose tbody tr {
+  border: 0;
+}
+.manual-prose tbody td {
+  border-top: 1px solid var(--border);
+}
+.manual-prose hr {
+  margin: 2rem 0;
+  border-color: var(--border);
+}

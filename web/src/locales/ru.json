@@ -1837,7 +1837,27 @@
   "manual_page": {
     "sections": "Разделы",
     "not_found": "Раздел не найден.",
-    "to_index": "К оглавлению"
+    "to_index": "К оглавлению",
+    "index_title": "Оглавление",
+    "manual": "Руководство пользователя",
+    "documentation": "Документация",
+    "outline": "На этой странице",
+    "prev": "Назад",
+    "next": "Дальше",
+    "read_minutes_one": "{{count}} мин чтения",
+    "read_minutes_few": "{{count}} мин чтения",
+    "read_minutes_many": "{{count}} мин чтения",
+    "read_minutes_other": "{{count}} мин чтения",
+    "subsections_one": "{{count}} подраздел",
+    "subsections_few": "{{count}} подраздела",
+    "subsections_many": "{{count}} подразделов",
+    "subsections_other": "{{count}} подраздела",
+    "group_start": "Старт",
+    "group_code": "Работа с кодом",
+    "group_architecture": "Архитектура и поиск",
+    "group_agents": "Агенты",
+    "group_operations": "Эксплуатация",
+    "group_other": "Прочее"
   },
   "mcp_setup_page": {
     "title": "Подключение MCP",

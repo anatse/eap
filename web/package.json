@@ -9,7 +9,7 @@
     "prebuild": "node scripts/sync-manual.mjs",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "test:unit": "node --test src/components/spec/*.test.ts src/components/models/*.test.ts src/components/change/*.test.ts src/components/stats/*.test.ts",
+    "test:unit": "node --test src/components/spec/*.test.ts src/components/models/*.test.ts src/components/change/*.test.ts src/components/stats/*.test.ts src/components/manual/*.test.ts",
     "check:conversation": "node scripts/check-conversation-markdown.mjs",
     "preview": "vite preview"
   },
