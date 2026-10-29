@@ -37,6 +37,29 @@ const view = {
   dev_evidence: [{ id: "dev1", execution_plan_id: "p", environment: "dev", status: "verified", desired_versions: {}, actual_versions: {}, desired_parameters: {}, evidence: {} }],
 };
 
+const sha = "2c04213d5dab7a52902ce04c44cfff92072357cc";
+const releaseExplanation = {
+  repository_change_id: changeId,
+  status: "MERGED",
+  merged: true,
+  merge_requests: [{ id: "mr1", status: "merged", merged_at: "2026-10-28T18:00:00Z", merge_commit_oid: "abc" }],
+  commits: [{
+    commit: sha,
+    origin: { subject: "agent", token_kind: "agent", action: "propose_file_change", agent_run_id: "00000000-0000-4000-8000-000000000201", agent_task_id: null },
+    evidence: [{ evidence_id: "e1", predicate_type: "check.completed", predicate: { context: "architecture/conformance", conclusion: "success" }, produced_at: "2026-10-28T18:00:00Z" }],
+  }],
+  executions: [{
+    execution_id: "x1", process_slug: "ai-product-lifecycle", current_stage_id: "checks",
+    transitions: [{
+      transition_id: "checks_to_dev_verification", from: "checks", to: "dev_verification", requirements_met: false,
+      requirements: [
+        { requirement: { kind: "check_passed", context: "architecture/conformance" }, closed: true, closed_by: [{ evidence_id: "e1", commit: sha, predicate_type: "check.completed" }], gaps: [] },
+        { requirement: { kind: "check_passed", context: "spec/traceability" }, closed: false, closed_by: [], gaps: [{ gap: "no_statement", commit: sha }] },
+      ],
+    }],
+  }],
+};
+
 async function setup(page: import("@playwright/test").Page) {
   await page.addInitScript(() => {
     sessionStorage.setItem("access_token", "ui-test-token");
@@ -47,6 +70,7 @@ async function setup(page: import("@playwright/test").Page) {
     const url = new URL(route.request().url());
     url.pathname = url.pathname.replace(/^\/api(?=\/)/, "");
     if (url.pathname === `/repos/${repoId}/changes/${changeId}/view`) await route.fulfill({ json: view });
+    else if (url.pathname === `/repos/${repoId}/changes/${changeId}/release-explanation`) await route.fulfill({ json: releaseExplanation });
     else if (url.pathname === `/repos/${repoId}`) await route.fulfill({ json: { id: repoId, path: "demo/product" } });
     else if (url.pathname === "/users") await route.fulfill({ json: { items: [], has_more: false } });
     else await route.fulfill({ json: [] });
@@ -95,4 +119,16 @@ test("a link to a Dev session lands on the tab that lists it", async ({ page }) 
   await page.goto(`/repos/${repoId}/changes/${changeId}/view#dev-evidence-dev1`);
   await expect(page.getByTestId("change-tab-mr")).toHaveAttribute("aria-current", "page");
   await expect(page.locator("#dev-evidence-dev1")).toBeVisible();
+});
+
+test("the process tab says why the change is merged and which requirements are still open", async ({ page }) => {
+  await setup(page);
+  await page.goto(`/repos/${repoId}/changes/${changeId}/view`);
+  const card = page.getByTestId("release-explanation");
+  await expect(card).toContainText("Why this change is merged");
+  await expect(page.getByTestId("release-merged")).toHaveText("Merged");
+  await expect(page.getByTestId("release-requirements")).toContainText("1 closed, 1 open");
+  await expect(page.getByTestId("release-open")).toContainText("check_passed · spec/traceability");
+  await expect(page.getByTestId("release-open")).toContainText("no statement on 2c04213d");
+  await expect(page.getByTestId("release-commits")).toContainText("2c04213d");
 });

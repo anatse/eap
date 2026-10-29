@@ -3173,6 +3173,14 @@ export async function listProductProcessExecutions(repoId: string, changeId: str
   return (await res.json()) as ProductProcessExecution[];
 }
 
+export type { ChangeReleaseExplanation } from "@/components/change/releaseSummary";
+
+/** Why a change is merged and allowed, in one answer (release-why-allowed). */
+export async function getChangeReleaseExplanation(repoId: string, changeId: string): Promise<import("@/components/change/releaseSummary").ChangeReleaseExplanation> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/changes/${changeId}/release-explanation`), "GET change release explanation");
+  return (await res.json()) as import("@/components/change/releaseSummary").ChangeReleaseExplanation;
+}
+
 export async function startProductProcessExecution(
   repoId: string,
   changeId: string,

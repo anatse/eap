@@ -105,6 +105,18 @@
     "run_agent": "Запустить агента",
     "more": "Ещё"
   },
+  "release_explanation": {
+    "title": "Почему change слит",
+    "loading": "Загрузка…",
+    "merged": "Слит",
+    "not_merged": "Не слит ({{status}})",
+    "counts": "{{commits}} коммитов · {{evidence}} строк Evidence · {{merge_requests}} merge request",
+    "no_execution": "У change нет исполнения процесса: показано только то, что доказано по коммитам.",
+    "requirements": "Требования процесса: закрыто {{closed}}, открыто {{open}}",
+    "evidence_rows": "{{count}} строк Evidence",
+    "run": "Run {{id}}",
+    "no_run": "записан без Run"
+  },
   "change_view": {
     "title": "Change {{id}}",
     "sections": "Разделы change",

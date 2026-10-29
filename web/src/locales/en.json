@@ -105,6 +105,18 @@
     "run_agent": "Run agent",
     "more": "More"
   },
+  "release_explanation": {
+    "title": "Why this change is merged",
+    "loading": "Loading…",
+    "merged": "Merged",
+    "not_merged": "Not merged ({{status}})",
+    "counts": "{{commits}} commits · {{evidence}} Evidence rows · {{merge_requests}} merge requests",
+    "no_execution": "The change has no process execution: only what is stated about the commits is shown.",
+    "requirements": "Process requirements: {{closed}} closed, {{open}} open",
+    "evidence_rows": "{{count}} Evidence rows",
+    "run": "Run {{id}}",
+    "no_run": "written without a Run"
+  },
   "change_view": {
     "title": "Change {{id}}",
     "sections": "Change sections",

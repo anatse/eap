@@ -6,6 +6,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { CheckpointsTab, ConversationTab, Id, MergeTab, RunsTab, StatusChip, StatusStrip, TaskRow, TasksTab } from "@/components/change/ChangeLists";
 import { countBy, describeCounts, shortId, splitTasks } from "@/components/change/changeSummary";
 import { ProcessCard } from "@/components/change/ProcessCard";
+import { ReleaseExplanationCard } from "@/components/change/ReleaseExplanationCard";
 import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -253,6 +254,7 @@ export function RepoChangeViewPage() {
               onCommand={(execution, action) => void commandExecution(execution, action)}
               message={processMessage}
             />
+            <ReleaseExplanationCard repoId={repoId} changeId={changeId} />
             <Card className="gap-3 p-4" data-testid="tasks-preview">
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold">{t("change_view.tab_tasks")}</h2>
