@@ -852,9 +852,16 @@ pub async fn explain_product_process_transition(
     }
 }
 
+/// `?limit=` of the release answer (REQ-RWA-005): the last N merge requests and commits, 50 by default, 500 at most.
+#[derive(Debug, Deserialize)]
+pub struct ReleaseExplanationQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
 /// `release-why-allowed` (REQ-RWA-001, REQ-RWA-002, REQ-RWA-004): why a change is merged and allowed, in one answer.
 pub async fn explain_change_release(
-    State(state): State<AppState>, headers: HeaderMap, Path((repo_uuid, change_id)): Path<(Uuid, Uuid)>,
+    State(state): State<AppState>, headers: HeaderMap, Path((repo_uuid, change_id)): Path<(Uuid, Uuid)>, Query(query): Query<ReleaseExplanationQuery>,
 ) -> Response {
     let repo_id = RepoId::new(repo_uuid);
     let claims = match authn::authenticate(&state, &headers).await {
@@ -864,7 +871,7 @@ pub async fn explain_change_release(
     if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
         return authn::forbidden(error);
     }
-    match state.spec.explain_change_release(repo_id, change_id).await {
+    match state.spec.explain_change_release(repo_id, change_id, query.limit).await {
         Ok(explanation) => Json(explanation).into_response(),
         Err(error) => error_response(error),
     }

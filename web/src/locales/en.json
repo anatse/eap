@@ -115,6 +115,7 @@
     "requirements": "Process requirements: {{closed}} closed, {{open}} open",
     "evidence_rows": "{{count}} Evidence rows",
     "run": "Run {{id}}",
+    "truncated": "Showing the last: {{commits}} of {{commits_total}} commits, {{merge_requests}} of {{merge_requests_total}} merge requests. Older rows are not shown.",
     "no_run": "written without a Run"
   },
   "change_view": {

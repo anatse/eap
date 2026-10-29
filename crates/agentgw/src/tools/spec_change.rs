@@ -279,7 +279,7 @@ impl AgentGateway {
             .map_err(|_| McpError::invalid_request("repository change is not readable", None))?;
         let explanation = self
             .spec
-            .explain_change_release(repo_id, params.repository_change_id)
+            .explain_change_release(repo_id, params.repository_change_id, None)
             .await
             .map_err(|error| match error {
                 common::Error::NotFound(_) => McpError::invalid_params("repository change not found", None),
