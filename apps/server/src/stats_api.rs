@@ -5,6 +5,7 @@
 //! |---|---|
 //! | `GET /stats?org_id=&from=&to=` | `read` on the node |
 //! | `GET /stats?repo_id=&from=&to=` | `read` on the repository |
+//! | `GET /stats/compare?org_id=&from=&to=` | `read` on the node; the children it may not read are left out and counted |
 //!
 //! The numbers come from `metadata::stats`, which counts exactly the repositories it is given. This module decides which ones: the
 //! repositories of the scope that the caller may read, and only those. The ones the caller may not read are not counted, and the answer
@@ -21,7 +22,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::{Error, OrgId, RepoId};
-use metadata::stats::{self, Breakdown, CostSummary, DurationSummary, Period, PeriodCounters, Throughput};
+use metadata::stats::{self, Breakdown, CostSummary, DurationSummary, MetricLeader, NodeValues, Period, PeriodCounters, Throughput};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -155,6 +156,141 @@ pub async fn get_stats(State(state): State<AppState>, headers: HeaderMap, Query(
         run_duration,
         cost,
         breakdown,
+    })
+    .into_response()
+}
+
+/// Why a node is shown in the comparison without the right to lead (REQ-SDB-007).
+const BELOW_SAMPLE_THRESHOLD: &str = "fewer done tasks in the period than the sample threshold";
+
+#[derive(Debug, Serialize)]
+pub struct Leadership {
+    pub may_lead: bool,
+    /// Set when `may_lead` is false.
+    pub reason: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NodeStats {
+    pub org_id: Uuid,
+    pub name: String,
+    pub repositories_counted: usize,
+    pub repositories_skipped: usize,
+    pub counters: PeriodCounters,
+    pub cycle_time: DurationSummary,
+    pub run_duration: DurationSummary,
+    pub cost: CostSummary,
+    pub leadership: Leadership,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CompareResponse {
+    pub parent: Uuid,
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    /// The done tasks a node needs in the period to be named a leader (SDB-D6).
+    pub sample_threshold: i64,
+    pub nodes: Vec<NodeStats>,
+    /// The children of the parent the caller may not read: not in `nodes` (REQ-SDB-002).
+    pub nodes_skipped: usize,
+    /// One entry per metric, each on its own; there is no summed rating (SDB-D6).
+    pub leaders: Vec<MetricLeader>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CompareQuery {
+    pub org_id: Uuid,
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+}
+
+/// REQ-SDB-007: the children of one node side by side, each with the numbers of its own subtree, and a leader per metric among those
+/// with enough done tasks. Each child is counted over the repositories of its subtree the caller may read, like `get_stats` does.
+pub async fn compare_children(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<CompareQuery>) -> Response {
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if query.from >= query.to {
+        return error_response(Error::InvalidInput("`from` must be before `to`".to_owned()));
+    }
+    let period = Period { from: query.from, to: query.to };
+    if let Err(e) = state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(query.org_id)), Action::Read).await {
+        return authn::forbidden(e);
+    }
+    let mut conn = match state.db_pool.acquire().await {
+        Ok(conn) => conn,
+        Err(e) => return error_response(Error::Other(format!("failed to acquire a connection: {e}"))),
+    };
+    let children = match stats::child_nodes(&mut conn, query.org_id).await {
+        Ok(children) => children,
+        Err(e) => return error_response(e),
+    };
+
+    let mut nodes = Vec::with_capacity(children.len());
+    let mut nodes_skipped = 0;
+    for (org_id, name) in children {
+        if state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(org_id)), Action::Read).await.is_err() {
+            nodes_skipped += 1;
+            continue;
+        }
+        let in_scope = match stats::repositories_in_subtree(&mut conn, org_id).await {
+            Ok(ids) => ids,
+            Err(e) => return error_response(e),
+        };
+        let total = in_scope.len();
+        let repo_ids = readable(&state, &claims, in_scope).await;
+        let numbers = async {
+            let counters = stats::period_counters(&mut conn, &repo_ids, period).await?;
+            let cycle_time = stats::cycle_time(&mut conn, &repo_ids, period).await?;
+            let run_duration = stats::run_duration(&mut conn, &repo_ids, period).await?;
+            let cost = stats::cost_per_task(&mut conn, &repo_ids, period).await?;
+            Ok::<_, Error>((counters, cycle_time, run_duration, cost))
+        }
+        .await;
+        let (counters, cycle_time, run_duration, cost) = match numbers {
+            Ok(numbers) => numbers,
+            Err(e) => return error_response(e),
+        };
+        nodes.push(NodeStats {
+            org_id,
+            name,
+            repositories_counted: repo_ids.len(),
+            repositories_skipped: total - repo_ids.len(),
+            counters,
+            cycle_time,
+            run_duration,
+            cost,
+            leadership: Leadership { may_lead: false, reason: Some(BELOW_SAMPLE_THRESHOLD) },
+        });
+    }
+
+    let values: Vec<NodeValues> = nodes
+        .iter()
+        .map(|n| NodeValues {
+            node: n.org_id,
+            tasks_done: n.counters.tasks_done,
+            merge_requests_merged: n.counters.merge_requests_merged,
+            specs_implemented: n.counters.specs_implemented,
+            cycle_time_median: n.cycle_time.median_seconds,
+            run_duration_median: n.run_duration.median_seconds,
+            cost_per_task_median: n.cost.cost_per_task_median_micros,
+        })
+        .collect();
+    for (node, value) in nodes.iter_mut().zip(&values) {
+        if value.may_lead(stats::LEADER_MIN_TASKS) {
+            node.leadership = Leadership { may_lead: true, reason: None };
+        }
+    }
+
+    Json(CompareResponse {
+        parent: query.org_id,
+        from: query.from,
+        to: query.to,
+        sample_threshold: stats::LEADER_MIN_TASKS,
+        leaders: stats::leaders(&values, stats::LEADER_MIN_TASKS),
+        nodes,
+        nodes_skipped,
     })
     .into_response()
 }
