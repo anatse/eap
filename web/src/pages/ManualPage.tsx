@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, BookOpen, Clock, ListTree } from "lucide-react";
+import { ArrowLeft, ArrowRight, BookOpen, Clock, ListTree, Search, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, Navigate, useLocation, useParams } from "react-router";
 import { Markdown } from "@/components/Markdown";
-import { groupPages, indexDescriptions, INDEX_SLUG, neighbours, readingMinutes, shortTitle, splitIndex, subsectionCount, uniqueSlugs, withoutTitle } from "@/components/manual/manualModel";
+import { groupPages, indexDescriptions, INDEX_SLUG, neighbours, readingMinutes, searchManual, shortTitle, slugify, splitIndex, subsectionCount, uniqueSlugs, withoutTitle } from "@/components/manual/manualModel";
 import { cn } from "@/lib/utils";
 import { MANUAL_PAGES, manualPageBySlug, resolveManualHref, type ManualPage as Section } from "@/manualContent";
 
@@ -23,10 +23,41 @@ function rewriteManualLinks(md: string): string {
   });
 }
 
+function SearchResults({ query, onPick }: { query: string; onPick: () => void }) {
+  const { t } = useTranslation();
+  const hits = useMemo(() => searchManual(MANUAL_PAGES, query), [query]);
+  if (hits.length === 0) return <p className="px-2 text-[13px] text-muted-foreground" data-testid="manual-no-results">{t("manual_page.search_none")}</p>;
+  return (
+    <ul className="flex flex-col gap-1" data-testid="manual-results">
+      {hits.map((h) => (
+        <li key={h.slug}>
+          <Link
+            to={`/docs/${h.slug}${h.heading ? `#${slugify(h.heading)}` : ""}`}
+            onClick={onPick}
+            className="flex flex-col gap-0.5 rounded-md px-2 py-1.5 hover:bg-muted/60 focus-visible:outline-2 focus-visible:outline-ring"
+          >
+            <span className="text-[13px] font-medium">{shortTitle(h.title)}</span>
+            {h.heading && <span className="text-[11.5px] text-emerald-500">{h.heading}</span>}
+            {h.snippet && (
+              <span className="line-clamp-2 text-[11.5px] leading-snug text-muted-foreground">
+                {h.snippet.text.slice(0, h.snippet.matchStart)}
+                <mark className="rounded-sm bg-amber-500/25 px-0.5 text-foreground">{h.snippet.text.slice(h.snippet.matchStart, h.snippet.matchEnd)}</mark>
+                {h.snippet.text.slice(h.snippet.matchEnd)}
+              </span>
+            )}
+          </Link>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function ManualSidebar({ currentSlug }: { currentSlug: string }) {
   const { t } = useTranslation();
   const groups = useMemo(() => groupPages(MANUAL_PAGES), []);
   const hasIndex = MANUAL_PAGES.some((p) => p.slug === INDEX_SLUG);
+  const [query, setQuery] = useState("");
+  const searching = query.trim().length > 0;
   const itemClass = (active: boolean) =>
     cn(
       "flex items-baseline gap-2.5 rounded-md border-l-2 px-2 py-1.5 text-[13px] leading-snug",
@@ -34,23 +65,47 @@ function ManualSidebar({ currentSlug }: { currentSlug: string }) {
     );
   return (
     <nav className="flex w-64 shrink-0 flex-col gap-5 overflow-y-auto border-r py-6 pr-3 pl-5" aria-label={t("manual_page.sections")} data-testid="manual-nav">
-      {hasIndex && (
-        <Link to={`/docs/${INDEX_SLUG}`} className={itemClass(currentSlug === INDEX_SLUG)}>
-          <BookOpen className="size-3.5 shrink-0 self-center" aria-hidden />
-          {t("manual_page.index_title")}
-        </Link>
-      )}
-      {groups.map((g) => (
-        <div key={g.id} className="flex flex-col gap-0.5">
-          <div className="mb-1 px-2 text-[10.5px] font-semibold tracking-wider text-muted-foreground/80 uppercase">{t(`manual_page.group_${g.id}`)}</div>
-          {g.pages.map((p) => (
-            <Link key={p.slug} to={`/docs/${p.slug}`} className={itemClass(p.slug === currentSlug)} aria-current={p.slug === currentSlug ? "page" : undefined}>
-              <span className="w-4 shrink-0 text-right font-mono text-[11px] text-muted-foreground/70 tabular-nums">{p.order}</span>
-              {shortTitle(p.title)}
+      <div className="relative">
+        <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden />
+        <input
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+          placeholder={t("manual_page.search_placeholder")}
+          aria-label={t("manual_page.search_placeholder")}
+          data-testid="manual-search"
+          className="h-8 w-full rounded-md border bg-card pr-7 pl-8 text-[13px] outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
+        />
+        {searching && (
+          <button type="button" onClick={() => setQuery("")} aria-label={t("manual_page.search_clear")} className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground">
+            <X className="size-3.5" />
+          </button>
+        )}
+      </div>
+      {searching ? (
+        <SearchResults query={query} onPick={() => setQuery("")} />
+      ) : (
+        <>
+          {hasIndex && (
+            <Link to={`/docs/${INDEX_SLUG}`} className={itemClass(currentSlug === INDEX_SLUG)}>
+              <BookOpen className="size-3.5 shrink-0 self-center" aria-hidden />
+              {t("manual_page.index_title")}
             </Link>
+          )}
+          {groups.map((g) => (
+            <div key={g.id} className="flex flex-col gap-0.5">
+              <div className="mb-1 px-2 text-[10.5px] font-semibold tracking-wider text-muted-foreground/80 uppercase">{t(`manual_page.group_${g.id}`)}</div>
+              {g.pages.map((p) => (
+                <Link key={p.slug} to={`/docs/${p.slug}`} className={itemClass(p.slug === currentSlug)} aria-current={p.slug === currentSlug ? "page" : undefined}>
+                  <span className="w-4 shrink-0 text-right font-mono text-[11px] text-muted-foreground/70 tabular-nums">{p.order}</span>
+                  {shortTitle(p.title)}
+                </Link>
+              ))}
+            </div>
           ))}
-        </div>
-      ))}
+        </>
+      )}
     </nav>
   );
 }

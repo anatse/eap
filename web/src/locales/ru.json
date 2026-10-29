@@ -1857,7 +1857,10 @@
     "group_architecture": "Архитектура и поиск",
     "group_agents": "Агенты",
     "group_operations": "Эксплуатация",
-    "group_other": "Прочее"
+    "group_other": "Прочее",
+    "search_placeholder": "Поиск по руководству",
+    "search_none": "Ничего не найдено",
+    "search_clear": "Очистить поиск"
   },
   "mcp_setup_page": {
     "title": "Подключение MCP",

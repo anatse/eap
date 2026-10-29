@@ -25,7 +25,7 @@ export const MANUAL_GROUPS: Array<{ id: Exclude<GroupId, "other">; slugs: string
 /// A section title cut at the first dash, bracket or colon: the navigation needs the name, not the whole sentence. A short tail after a
 /// colon (`Managed agent: FAQ`) is part of the name and stays.
 export function shortTitle(title: string): string {
-  const [head = "", ...tail] = title.split(/\s+[—–]\s+|\s\(/);
+  const [head = ""] = title.split(/\s+[—–]\s+|\s\(/);
   const colon = head.match(/^(.+?):\s+(.+)$/);
   const cut = colon && colon[2]!.length > 12 ? colon[1]! : head;
   return cut.trim() || title;
@@ -110,4 +110,50 @@ export function splitIndex(md: string): { before: string; after: string } {
   const afterHeading = md.indexOf("\n", start) + 1;
   const next = md.slice(afterHeading).search(/^##\s/m);
   return { before: md.slice(0, start).trimEnd(), after: next < 0 ? "" : md.slice(afterHeading + next) };
+}
+
+export interface ManualHit {
+  slug: string;
+  title: string;
+  /// The nearest heading above the match, for a hit inside a section; `null` for a hit in the title.
+  heading: string | null;
+  /// A line of text around the first match, with the match at `[matchStart, matchEnd)`.
+  snippet: { text: string; matchStart: number; matchEnd: number } | null;
+  score: number;
+}
+
+const SNIPPET_BEFORE = 40;
+const SNIPPET_AFTER = 90;
+
+/// Every section that holds all the words of `query` (any order, any case), best first: a title hit weighs most, then headings, then how
+/// often the words occur in the text. Fenced code is searched too, since a reader looks for a route or a config key as often as for a word.
+export function searchManual<T extends ManualPageLike>(pages: T[], query: string, limit = 12): ManualHit[] {
+  const words = query.toLowerCase().split(/\s+/).filter((w) => w.length > 0);
+  if (words.length === 0) return [];
+  const hits: ManualHit[] = [];
+  for (const page of pages) {
+    const title = page.title.toLowerCase();
+    const text = page.content.toLowerCase();
+    if (!words.every((w) => title.includes(w) || text.includes(w))) continue;
+    let score = 0;
+    for (const w of words) {
+      if (title.includes(w)) score += 20;
+      const inHeadings = (page.content.match(/^#{2,3}\s+.*$/gm) ?? []).filter((h) => h.toLowerCase().includes(w)).length;
+      score += inHeadings * 6 + Math.min(10, text.split(w).length - 1);
+    }
+    const at = text.indexOf(words[0]!);
+    let snippet: ManualHit["snippet"] = null;
+    let heading: string | null = null;
+    if (at >= 0) {
+      const from = Math.max(0, at - SNIPPET_BEFORE);
+      const plain = (md: string) => md.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\*\*|__|`/g, "").replace(/\s+/g, " ");
+      const before = from > 0 ? plain(page.content.slice(from, at)).trimStart() : plain(page.content.slice(from, at));
+      const body = plain(page.content.slice(at, at + SNIPPET_AFTER));
+      snippet = { text: `${from > 0 ? "…" : ""}${before}${body}`, matchStart: (from > 0 ? 1 : 0) + before.length, matchEnd: (from > 0 ? 1 : 0) + before.length + words[0]!.length };
+      const above = [...page.content.slice(0, at).matchAll(/^#{2,3}\s+(.*)$/gm)].pop();
+      heading = above ? above[1]!.replace(/[`*]/g, "").trim() : null;
+    }
+    hits.push({ slug: page.slug, title: page.title, heading, snippet, score });
+  }
+  return hits.sort((a, b) => b.score - a.score).slice(0, limit);
 }

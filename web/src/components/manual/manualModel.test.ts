@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { groupPages, indexDescriptions, neighbours, readingMinutes, shortTitle, slugify, splitIndex, subsectionCount, uniqueSlugs, withoutTitle, type ManualPageLike } from "./manualModel.ts";
+import { groupPages, indexDescriptions, neighbours, readingMinutes, searchManual, shortTitle, slugify, splitIndex, subsectionCount, uniqueSlugs, withoutTitle, type ManualPageLike } from "./manualModel.ts";
 
 const page = (order: number, slug: string, content = ""): ManualPageLike => ({ slug, order, title: slug, content });
 const pages = [page(15, "agent-setup"), page(0, "index"), page(6, "merge-requests"), page(1, "overview"), page(99, "brand-new"), page(14, "ai-programming")];
@@ -64,4 +64,24 @@ test("the index is split around its list of sections", () => {
   assert.equal(before, "# T\n\nВступление.");
   assert.equal(after, "## Чего нет\n\nТекст.\n");
   assert.deepEqual(splitIndex("# T\n\nтекст"), { before: "# T\n\nтекст", after: "" });
+});
+
+test("search finds the sections that hold every word, title hits first, with a snippet and the heading above it", () => {
+  const found = [
+    page(6, "merge-requests", "# 6. Merge Requests\n\nВступление.\n\n## 6.2. Открытие\n\nСлияние требует права write на цели."),
+    page(7, "protection", "# 7. Защита веток\n\n## 7.1. Правила\n\nСлияние идёт через gate; право write не хватает."),
+    page(8, "cicd", "# 8. CI/CD\n\nСлияние не упоминается вместе со вторым словом."),
+  ];
+  assert.deepEqual(searchManual(found, "слияние write").map((h) => h.slug), ["merge-requests", "protection"]);
+  assert.deepEqual(searchManual(found, "  "), []);
+  const [hit] = searchManual(found, "Открытие");
+  assert.equal(hit?.slug, "merge-requests");
+  const one = searchManual(found, "write")[0]!;
+  assert.equal(one.heading, one.slug === "merge-requests" ? "6.2. Открытие" : "7.1. Правила");
+  assert.equal(one.snippet!.text.slice(one.snippet!.matchStart, one.snippet!.matchEnd), "write");
+  assert.equal(searchManual(found, "слияние", 1).length, 1);
+  const marked = [page(1, "m", "# M\n\nСм. [раздел **7**](7.md) и `route` write здесь.")];
+  const snip = searchManual(marked, "write")[0]!.snippet!;
+  assert.ok(snip.text.endsWith("См. раздел 7 и route write здесь."));
+  assert.ok(!/[*`\]\[]/.test(snip.text));
 });
