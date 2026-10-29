@@ -6,6 +6,7 @@
 //! | `GET /stats?org_id=&from=&to=` | `read` on the node |
 //! | `GET /stats?repo_id=&from=&to=` | `read` on the repository |
 //! | `GET /stats/compare?org_id=&from=&to=` | `read` on the node; the children it may not read are left out and counted |
+//! | `GET /stats/entities?org_id\|repo_id&from&to&figure=` | as `GET /stats`; lists what one number of it is made of |
 //!
 //! The numbers come from `metadata::stats`, which counts exactly the repositories it is given. This module decides which ones: the
 //! repositories of the scope that the caller may read, and only those. The ones the caller may not read are not counted, and the answer
@@ -22,7 +23,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::{Error, OrgId, RepoId};
-use metadata::stats::{self, Breakdown, CostSummary, DurationSummary, MetricLeader, NodeValues, Period, PeriodCounters, Throughput};
+use metadata::stats::{self, Breakdown, CostSummary, DurationSummary, Entity, Figure, MetricLeader, NodeValues, Period, PeriodCounters, Throughput};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -36,6 +37,8 @@ pub struct StatsQuery {
 
 #[derive(Debug, Serialize)]
 pub struct StatsResponse {
+    /// The version of the metric definitions the numbers were counted by (REQ-SDB-008).
+    pub definitions_version: u32,
     pub scope: Scope,
     pub from: DateTime<Utc>,
     pub to: DateTime<Utc>,
@@ -85,6 +88,34 @@ async fn readable(state: &AppState, claims: &auth::Claims, ids: Vec<Uuid>) -> Ve
     kept
 }
 
+/// The scope, the check that the caller may read it at all, and the repositories in it, plus for a node the number of readable
+/// repositories that lie in no node. Shared by every route that answers for a scope, so they all cut the scope the same way.
+async fn resolve_scope(
+    state: &AppState,
+    claims: &auth::Claims,
+    conn: &mut sqlx::PgConnection,
+    org_id: Option<Uuid>,
+    repo_id: Option<Uuid>,
+) -> Result<(Scope, Vec<Uuid>, Option<usize>), Box<Response>> {
+    match (org_id, repo_id) {
+        (Some(org_id), None) => {
+            if let Err(e) = state.authorizer.enforce(claims, Resource::Organization(OrgId::new(org_id)), Action::Read).await {
+                return Err(Box::new(authn::forbidden(e)));
+            }
+            let in_scope = stats::repositories_in_subtree(conn, org_id).await.map_err(|e| Box::new(error_response(e)))?;
+            let without_org = stats::repositories_without_org(conn).await.map_err(|e| Box::new(error_response(e)))?;
+            Ok((Scope { kind: "organization", id: org_id }, in_scope, Some(readable(state, claims, without_org).await.len())))
+        }
+        (None, Some(repo_id)) => {
+            if let Err(e) = state.authorizer.enforce(claims, Resource::Repository(RepoId::new(repo_id)), Action::Read).await {
+                return Err(Box::new(authn::forbidden(e)));
+            }
+            Ok((Scope { kind: "repository", id: repo_id }, vec![repo_id], None))
+        }
+        _ => Err(Box::new(error_response(Error::InvalidInput("give exactly one of `org_id` and `repo_id`".to_owned())))),
+    }
+}
+
 pub async fn get_stats(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<StatsQuery>) -> Response {
     let claims = match authn::authenticate(&state, &headers).await {
         Ok(claims) => claims,
@@ -100,29 +131,9 @@ pub async fn get_stats(State(state): State<AppState>, headers: HeaderMap, Query(
         Err(e) => return error_response(Error::Other(format!("failed to acquire a connection: {e}"))),
     };
 
-    // The scope, the check that the caller may read it at all, and the repositories in it.
-    let (scope, in_scope, outside_tree) = match (query.org_id, query.repo_id) {
-        (Some(org_id), None) => {
-            if let Err(e) = state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(org_id)), Action::Read).await {
-                return authn::forbidden(e);
-            }
-            let in_scope = match stats::repositories_in_subtree(&mut conn, org_id).await {
-                Ok(ids) => ids,
-                Err(e) => return error_response(e),
-            };
-            let without_org = match stats::repositories_without_org(&mut conn).await {
-                Ok(ids) => ids,
-                Err(e) => return error_response(e),
-            };
-            (Scope { kind: "organization", id: org_id }, in_scope, Some(readable(&state, &claims, without_org).await.len()))
-        }
-        (None, Some(repo_id)) => {
-            if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(RepoId::new(repo_id)), Action::Read).await {
-                return authn::forbidden(e);
-            }
-            (Scope { kind: "repository", id: repo_id }, vec![repo_id], None)
-        }
-        _ => return error_response(Error::InvalidInput("give exactly one of `org_id` and `repo_id`".to_owned())),
+    let (scope, in_scope, outside_tree) = match resolve_scope(&state, &claims, &mut conn, query.org_id, query.repo_id).await {
+        Ok(resolved) => resolved,
+        Err(response) => return *response,
     };
 
     let total = in_scope.len();
@@ -143,6 +154,7 @@ pub async fn get_stats(State(state): State<AppState>, headers: HeaderMap, Query(
     };
 
     Json(StatsResponse {
+        definitions_version: stats::DEFINITIONS_VERSION,
         scope,
         from: query.from,
         to: query.to,
@@ -185,6 +197,7 @@ pub struct NodeStats {
 
 #[derive(Debug, Serialize)]
 pub struct CompareResponse {
+    pub definitions_version: u32,
     pub parent: Uuid,
     pub from: DateTime<Utc>,
     pub to: DateTime<Utc>,
@@ -284,6 +297,7 @@ pub async fn compare_children(State(state): State<AppState>, headers: HeaderMap,
     }
 
     Json(CompareResponse {
+        definitions_version: stats::DEFINITIONS_VERSION,
         parent: query.org_id,
         from: query.from,
         to: query.to,
@@ -291,6 +305,63 @@ pub async fn compare_children(State(state): State<AppState>, headers: HeaderMap,
         leaders: stats::leaders(&values, stats::LEADER_MIN_TASKS),
         nodes,
         nodes_skipped,
+    })
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EntitiesQuery {
+    pub org_id: Option<Uuid>,
+    pub repo_id: Option<Uuid>,
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub figure: Figure,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EntitiesResponse {
+    pub definitions_version: u32,
+    pub scope: Scope,
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub figure: Figure,
+    /// Equals the length of `entities`, and the number of the figure in `GET /stats` for the same scope and period.
+    pub count: usize,
+    pub entities: Vec<Entity>,
+}
+
+/// REQ-SDB-008: the entities one number of `GET /stats` is made of. The scope is cut as `get_stats` cuts it (the readable repositories of
+/// the node or the repository), so the list has exactly as many entries as the number, never entities of a repository the number leaves out.
+pub async fn get_entities(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<EntitiesQuery>) -> Response {
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if query.from >= query.to {
+        return error_response(Error::InvalidInput("`from` must be before `to`".to_owned()));
+    }
+    let period = Period { from: query.from, to: query.to };
+    let mut conn = match state.db_pool.acquire().await {
+        Ok(conn) => conn,
+        Err(e) => return error_response(Error::Other(format!("failed to acquire a connection: {e}"))),
+    };
+    let (scope, in_scope, _) = match resolve_scope(&state, &claims, &mut conn, query.org_id, query.repo_id).await {
+        Ok(resolved) => resolved,
+        Err(response) => return *response,
+    };
+    let repo_ids = readable(&state, &claims, in_scope).await;
+    let entities = match stats::entities(&mut conn, &repo_ids, period, query.figure).await {
+        Ok(entities) => entities,
+        Err(e) => return error_response(e),
+    };
+    Json(EntitiesResponse {
+        definitions_version: stats::DEFINITIONS_VERSION,
+        scope,
+        from: query.from,
+        to: query.to,
+        figure: query.figure,
+        count: entities.len(),
+        entities,
     })
     .into_response()
 }

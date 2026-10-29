@@ -6211,6 +6211,69 @@ paths:
           description: Missing or invalid credentials.
         "403":
           description: The caller may not read the parent node.
+  /stats/entities:
+    get:
+      operationId: getStatsEntities
+      summary: The entities one number of GET /stats is made of (stats-dashboard, REQ-SDB-008).
+      description: >
+        Same scope, caller rights and period as GET /stats. The figure names
+        the number to open; entities has exactly as many entries as that
+        number in GET /stats for the same scope and period. Tasks, spec
+        changes, merge requests or runs, depending on the figure.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: org_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: repo_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: from
+          in: query
+          required: true
+          description: Start of the period, inclusive (RFC 3339).
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: true
+          description: End of the period, exclusive (RFC 3339). Must be after from.
+          schema:
+            type: string
+            format: date-time
+        - name: figure
+          in: query
+          required: true
+          description: >
+            tasks_done, tasks_done_by_spec, tasks_done_outside_spec,
+            specs_implemented, merge_requests_merged, runs (the runs of the
+            breakdown), run_duration_samples (the completed runs of the run
+            duration), cost_runs (every run of the done tasks).
+          schema:
+            type: string
+            enum: [tasks_done, tasks_done_by_spec, tasks_done_outside_spec, specs_implemented, merge_requests_merged, runs, run_duration_samples, cost_runs]
+      responses:
+        "200":
+          description: The entities.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatsEntitiesResponse"
+        "400":
+          description: Neither or both of org_id and repo_id, a missing or malformed parameter, an unknown figure, or from not before to.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: The caller may not read the node or the repository.
   /search/commits:
     get:
       operationId: searchCommits
@@ -9645,8 +9708,11 @@ components:
           type: integer
     StatsResponse:
       type: object
-      required: [scope, from, to, repositories_counted, repositories_skipped, counters, agents, cycle_time, run_duration, cost, breakdown]
+      required: [definitions_version, scope, from, to, repositories_counted, repositories_skipped, counters, agents, cycle_time, run_duration, cost, breakdown]
       properties:
+        definitions_version:
+          type: integer
+          description: The version of the metric definitions the numbers were counted by. Raised when a definition changes.
         scope:
           type: object
           required: [kind, id]
@@ -9766,10 +9832,62 @@ components:
                     type: string
                   runs:
                     type: integer
+    StatsEntitiesResponse:
+      type: object
+      required: [definitions_version, scope, from, to, figure, count, entities]
+      properties:
+        definitions_version:
+          type: integer
+        scope:
+          type: object
+          required: [kind, id]
+          properties:
+            kind:
+              type: string
+              enum: [organization, repository]
+            id:
+              type: string
+              format: uuid
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        figure:
+          type: string
+          enum: [tasks_done, tasks_done_by_spec, tasks_done_outside_spec, specs_implemented, merge_requests_merged, runs, run_duration_samples, cost_runs]
+        count:
+          type: integer
+          description: The length of entities.
+        entities:
+          type: array
+          items:
+            type: object
+            required: [kind, id, repo_id, label, at]
+            properties:
+              kind:
+                type: string
+                enum: [task, spec_change, merge_request, run]
+              id:
+                type: string
+                format: uuid
+              repo_id:
+                type: string
+                format: uuid
+                nullable: true
+              label:
+                type: string
+              at:
+                type: string
+                format: date-time
     StatsCompareResponse:
       type: object
-      required: [parent, from, to, sample_threshold, nodes, nodes_skipped, leaders]
+      required: [definitions_version, parent, from, to, sample_threshold, nodes, nodes_skipped, leaders]
       properties:
+        definitions_version:
+          type: integer
+          description: The version of the metric definitions the numbers were counted by.
         parent:
           type: string
           format: uuid

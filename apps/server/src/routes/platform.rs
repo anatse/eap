@@ -21,4 +21,6 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/stats", get(stats_api::get_stats))
         // `stats-dashboard` REQ-SDB-007: the children of a node side by side, a leader per metric (`stats_api.rs`).
         .route("/stats/compare", get(stats_api::compare_children))
+        // `stats-dashboard` REQ-SDB-008: the entities one number of `/stats` is made of (`stats_api.rs`).
+        .route("/stats/entities", get(stats_api::get_entities))
 }

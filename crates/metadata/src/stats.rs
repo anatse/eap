@@ -43,6 +43,24 @@ const DONE_TASKS: &str = "t.repo_id = ANY($1)
            AND t.claimed_at IS NOT NULL
            AND t.completed_at >= $2 AND t.completed_at < $3";
 
+/// The spec changes counted as implemented (REQ-SDB-001): archived in `$2..$3`, with a repository change in one of `$1`. Shared by the
+/// counter and by [`entities`], so the list of a number is cut by the filter that cut the number.
+const SPECS_IMPLEMENTED: &str = "spec_change sc
+         WHERE EXISTS (SELECT 1 FROM repository_change rc WHERE rc.spec_change_id = sc.id AND rc.repo_id = ANY($1))
+           AND sc.archived_at >= $2 AND sc.archived_at < $3";
+
+/// The merge requests counted as merged, over `$1` repositories and the period `$2..$3`.
+const MERGED_MRS: &str = "merge_request mr
+         WHERE mr.target_repo_id = ANY($1)
+           AND mr.status = 'merged'
+           AND mr.merged_at >= $2 AND mr.merged_at < $3";
+
+/// The runs whose duration REQ-SDB-004 summarises: `completed` runs that started and finished in the period.
+const COMPLETED_RUNS: &str = "r.repo_id = ANY($1)
+           AND r.status = 'completed'
+           AND r.started_at IS NOT NULL
+           AND r.finished_at >= $2 AND r.finished_at < $3";
+
 pub async fn period_counters(conn: &mut PgConnection, repo_ids: &[Uuid], period: Period) -> Result<PeriodCounters> {
     let tasks_query = format!(
         "SELECT count(*),
@@ -60,13 +78,8 @@ pub async fn period_counters(conn: &mut PgConnection, repo_ids: &[Uuid], period:
         .await
         .map_err(|e| db("done tasks", e))?;
 
-    let specs_implemented: i64 = sqlx::query_scalar(
-        "SELECT count(DISTINCT sc.id)
-         FROM spec_change sc
-         JOIN repository_change rc ON rc.spec_change_id = sc.id
-         WHERE rc.repo_id = ANY($1)
-           AND sc.archived_at >= $2 AND sc.archived_at < $3",
-    )
+    let specs_query = format!("SELECT count(*) FROM {SPECS_IMPLEMENTED}");
+    let specs_implemented: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(specs_query))
     .bind(repo_ids)
     .bind(period.from)
     .bind(period.to)
@@ -74,13 +87,8 @@ pub async fn period_counters(conn: &mut PgConnection, repo_ids: &[Uuid], period:
     .await
     .map_err(|e| db("implemented specs", e))?;
 
-    let merge_requests_merged: i64 = sqlx::query_scalar(
-        "SELECT count(*)
-         FROM merge_request mr
-         WHERE mr.target_repo_id = ANY($1)
-           AND mr.status = 'merged'
-           AND mr.merged_at >= $2 AND mr.merged_at < $3",
-    )
+    let merged_query = format!("SELECT count(*) FROM {MERGED_MRS}");
+    let merge_requests_merged: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(merged_query))
     .bind(repo_ids)
     .bind(period.from)
     .bind(period.to)
@@ -123,16 +131,14 @@ pub async fn cycle_time(conn: &mut PgConnection, repo_ids: &[Uuid], period: Peri
 /// REQ-SDB-004: `started_at` to `finished_at` of the `completed` runs that finished in the period. A run still `running`, or one that
 /// failed or was cancelled, is not a duration of finished work.
 pub async fn run_duration(conn: &mut PgConnection, repo_ids: &[Uuid], period: Period) -> Result<DurationSummary> {
-    let (samples, median_seconds, p90_seconds): (i64, Option<f64>, Option<f64>) = sqlx::query_as(
+    let query = format!(
         "SELECT count(*),
                 percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM (r.finished_at - r.started_at))),
                 percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM (r.finished_at - r.started_at)))
          FROM agent_run r
-         WHERE r.repo_id = ANY($1)
-           AND r.status = 'completed'
-           AND r.started_at IS NOT NULL
-           AND r.finished_at >= $2 AND r.finished_at < $3",
-    )
+         WHERE {COMPLETED_RUNS}"
+    );
+    let (samples, median_seconds, p90_seconds): (i64, Option<f64>, Option<f64>) = sqlx::query_as(sqlx::AssertSqlSafe(query))
     .bind(repo_ids)
     .bind(period.from)
     .bind(period.to)
@@ -320,6 +326,103 @@ pub async fn breakdown(conn: &mut PgConnection, repo_ids: &[Uuid], period: Perio
         .map_err(|e| db("human token runs", e))?;
 
     Ok(Breakdown { agents, models, human_token_runs })
+}
+
+/// The version of the metric definitions (REQ-SDB-008): the filters above (`DONE_TASKS`, `RUNS_IN_PERIOD`, `COMPLETED_RUNS`, `SPECS_IMPLEMENTED`,
+/// `MERGED_MRS`), the leader metrics and the sample threshold. Raise it in the same change that alters any of them, so two answers with one
+/// version were counted by one definition.
+pub const DEFINITIONS_VERSION: u32 = 1;
+
+/// A number of the answer that can be opened into the entities it is made of (REQ-SDB-008). Each variant names the number it lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Figure {
+    /// `counters.tasks_done`, which is also the sample of `cycle_time` and `cost.tasks`.
+    TasksDone,
+    /// `counters.tasks_done_by_spec`.
+    TasksDoneBySpec,
+    /// `counters.tasks_done_outside_spec`.
+    TasksDoneOutsideSpec,
+    /// `counters.specs_implemented`.
+    SpecsImplemented,
+    /// `counters.merge_requests_merged`.
+    MergeRequestsMerged,
+    /// The runs of `breakdown`: the sum of `runs` of its model rows.
+    Runs,
+    /// `run_duration.samples`.
+    RunDurationSamples,
+    /// `cost.runs`: every run of the done tasks.
+    CostRuns,
+}
+
+/// One thing a number is made of: a task, a spec change, a merge request or a run.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Entity {
+    pub kind: &'static str,
+    pub id: Uuid,
+    /// `None` for a spec change, which may span repositories.
+    pub repo_id: Option<Uuid>,
+    pub label: String,
+    /// When it counted: completion, archival, merge or the end of the run.
+    pub at: DateTime<Utc>,
+}
+
+/// REQ-SDB-008: the entities behind `figure`, cut by the same filters as the number, over the same `repo_ids` and period.
+pub async fn entities(conn: &mut PgConnection, repo_ids: &[Uuid], period: Period, figure: Figure) -> Result<Vec<Entity>> {
+    let (kind, query) = match figure {
+        Figure::TasksDone => (
+            "task",
+            format!("SELECT t.id, t.repo_id, t.title, t.completed_at FROM agent_task t WHERE {DONE_TASKS} ORDER BY t.completed_at, t.id"),
+        ),
+        Figure::TasksDoneBySpec => (
+            "task",
+            format!(
+                "SELECT t.id, t.repo_id, t.title, t.completed_at FROM agent_task t
+                 JOIN repository_change rc ON rc.id = t.repository_change_id
+                 WHERE {DONE_TASKS} AND rc.kind = 'spec' ORDER BY t.completed_at, t.id"
+            ),
+        ),
+        Figure::TasksDoneOutsideSpec => (
+            "task",
+            format!(
+                "SELECT t.id, t.repo_id, t.title, t.completed_at FROM agent_task t
+                 LEFT JOIN repository_change rc ON rc.id = t.repository_change_id
+                 WHERE {DONE_TASKS} AND rc.kind IS DISTINCT FROM 'spec' ORDER BY t.completed_at, t.id"
+            ),
+        ),
+        Figure::SpecsImplemented => (
+            "spec_change",
+            format!("SELECT sc.id, NULL::uuid, COALESCE(sc.title, sc.slug), sc.archived_at FROM {SPECS_IMPLEMENTED} ORDER BY sc.archived_at, sc.id"),
+        ),
+        Figure::MergeRequestsMerged => (
+            "merge_request",
+            format!("SELECT mr.id, mr.target_repo_id, mr.title, mr.merged_at FROM {MERGED_MRS} ORDER BY mr.merged_at, mr.id"),
+        ),
+        Figure::Runs => (
+            "run",
+            format!("SELECT r.id, r.repo_id, r.subject || ' / ' || r.harness, r.finished_at FROM agent_run r WHERE {RUNS_IN_PERIOD} ORDER BY r.finished_at, r.id"),
+        ),
+        Figure::RunDurationSamples => (
+            "run",
+            format!("SELECT r.id, r.repo_id, r.subject || ' / ' || r.harness, r.finished_at FROM agent_run r WHERE {COMPLETED_RUNS} ORDER BY r.finished_at, r.id"),
+        ),
+        Figure::CostRuns => (
+            "run",
+            format!(
+                "SELECT r.id, r.repo_id, r.subject || ' / ' || r.harness, COALESCE(r.finished_at, r.created_at)
+                 FROM agent_task t JOIN agent_run r ON r.agent_task_id = t.id
+                 WHERE {DONE_TASKS} ORDER BY 4, r.id"
+            ),
+        ),
+    };
+    let rows: Vec<(Uuid, Option<Uuid>, String, DateTime<Utc>)> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .bind(repo_ids)
+        .bind(period.from)
+        .bind(period.to)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| db("the entities of a figure", e))?;
+    Ok(rows.into_iter().map(|(id, repo_id, label, at)| Entity { kind, id, repo_id, label, at }).collect())
 }
 
 /// The repositories of the subtree of `org_id`: the node itself and every descendant (SDB-D3). A repository belongs to exactly one node

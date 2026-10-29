@@ -323,6 +323,7 @@ use super::*;
         // stats-dashboard task 2.1 (REQ-SDB-001/002).
         RouteSpec { method: "GET", path: "/stats", body: None },
         RouteSpec { method: "GET", path: "/stats/compare", body: None },
+        RouteSpec { method: "GET", path: "/stats/entities", body: None },
         RouteSpec { method: "GET", path: "/search/commits", body: None },
         RouteSpec { method: "GET", path: "/search/code", body: None },
         // agent-work-continuity tasks 2.5/2.6 (REQ-AWC-005/006).

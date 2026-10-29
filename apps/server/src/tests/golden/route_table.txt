@@ -150,6 +150,7 @@ GET /search/commits -> 400 [text/plain; charset=utf-8] q must not be empty
 GET /ssh-keys -> 401 [text/plain; charset=utf-8] missing Bearer token
 GET /stats -> 400 [text/plain; charset=utf-8] Failed to deserialize query string: missing field `from`
 GET /stats/compare -> 400 [text/plain; charset=utf-8] Failed to deserialize query string: missing field `org_id`
+GET /stats/entities -> 400 [text/plain; charset=utf-8] Failed to deserialize query string: missing field `from`
 GET /systems/{id}/spec/changes -> 404 [text/plain; charset=utf-8] organization <uuid>
 GET /systems/{id}/spec/changes/{slug} -> 404 [text/plain; charset=utf-8] organization <uuid>
 GET /systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adoption-preview -> 404 [text/plain; charset=utf-8] organization <uuid>
