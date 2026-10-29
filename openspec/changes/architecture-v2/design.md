@@ -1666,13 +1666,13 @@ flowchart LR
 (Ф2, Ф6). Упоминания `work_package_id` в других разделах (ключи Evidence и grant'ов) читаются как `agent_task.id`.
 Реализация Ф1b — после приёмки workbench 5.1 (AV2-D7, D6).
 
-**Состояние Ф2 (2026-10-28).** Ф2 режется на срезы, каждый — отдельный change со своими REQ-ID. Выполнены и в архиве:
+**Состояние Ф2 (2026-10-29).** Ф2 режется на срезы, каждый — отдельный change со своими REQ-ID. Выполнены и в архиве:
 `evidence-graph` (индекс Evidence и digest), `evidence-gated-transitions` (`requires` у переходов, ответ «почему разрешён
 переход»), `evidence-producers` (`dev_verification.completed` и `review.submitted`), `lifecycle-test` (сценарии рядом с
 определением, входят в `make lint`), `condition-to-requires` (метка перехода согласована с `requires`) и
 `checks-by-check-runs` (`checks_passed` ждёт `check_passed` по контекстам `architecture/conformance` и `spec/traceability`,
-а не `validation_passed`: стадия `checks` не пишет `validation.completed`). Предложен `release-why-allowed` (один ответ
-«почему change слит» по REST, MCP и в UI). Решение RWA-D2 меняет формулировку раздела 15: вопрос «почему разрешено» отвечает
+а не `validation_passed`: стадия `checks` не пишет `validation.completed`). `release-why-allowed` (один ответ
+«почему change слит» по REST, MCP и в UI, приёмка на стенде 2026-10-29). Решение RWA-D2 меняет формулировку раздела 15: вопрос «почему разрешено» отвечает
 сводом по переходам и `agent_provenance` известной глубины, без рёбер между строками Evidence и без `WITH RECURSIVE`. Не сделано:
 виды Evidence для `specification_approved`, `human_acceptance`, `archived`; живой запуск схемы 2 через три перехода (нужен
 настоящий Explore). Сводка — `openspec/project.md`, строка `architecture-v2`.
