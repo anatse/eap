@@ -200,6 +200,126 @@ pub async fn cost_per_task(conn: &mut PgConnection, repo_ids: &[Uuid], period: P
         .map_err(|e| db("task cost", e))
 }
 
+/// The runs that finished in the period in the repositories of `$1` (SDB-D10): the unit of the per-agent and per-model rows is the run,
+/// not the task, because a task can have runs of several agents and models and nothing says which of them it belongs to. Every status
+/// counts for the runs and their cost (SDB-D9); only the `completed` ones have a duration.
+const RUNS_IN_PERIOD: &str = "r.repo_id = ANY($1)
+           AND r.finished_at >= $2 AND r.finished_at < $3";
+
+/// The columns every breakdown row carries, selected the same way for the agent rows and the model rows.
+const RUN_STATS: &str = "count(*) AS runs,
+                count(*) FILTER (WHERE r.status = 'completed' AND r.started_at IS NOT NULL) AS completed_runs,
+                percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM (r.finished_at - r.started_at)))
+                    FILTER (WHERE r.status = 'completed' AND r.started_at IS NOT NULL) AS median_seconds,
+                percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM (r.finished_at - r.started_at)))
+                    FILTER (WHERE r.status = 'completed' AND r.started_at IS NOT NULL) AS p90_seconds,
+                count(*) FILTER (WHERE r.input_tokens IS NULL OR r.output_tokens IS NULL) AS runs_without_tokens,
+                count(*) FILTER (WHERE r.reported_cost_micros IS NULL) AS runs_without_cost,
+                COALESCE(sum(r.input_tokens) FILTER (WHERE r.input_tokens IS NOT NULL AND r.output_tokens IS NOT NULL), 0)::bigint AS input_tokens,
+                COALESCE(sum(r.output_tokens) FILTER (WHERE r.input_tokens IS NOT NULL AND r.output_tokens IS NOT NULL), 0)::bigint AS output_tokens,
+                COALESCE(sum(r.reported_cost_micros), 0)::bigint AS cost_micros";
+
+/// What the runs of one agent or one model did in the period. Median and p90 are over the completed runs only and `None` without one;
+/// a run that reported no usage is counted in `runs_without_*` and adds nothing to the sums, as in [`CostSummary`].
+#[derive(Debug, Clone, Copy, PartialEq, Default, sqlx::FromRow)]
+pub struct RunStats {
+    pub runs: i64,
+    pub completed_runs: i64,
+    pub median_seconds: Option<f64>,
+    pub p90_seconds: Option<f64>,
+    pub runs_without_tokens: i64,
+    pub runs_without_cost: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_micros: i64,
+}
+
+/// One agent: a distinct `subject` of runs opened with an agent token (SDB-D4).
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct AgentRow {
+    pub subject: String,
+    #[sqlx(flatten)]
+    pub stats: RunStats,
+}
+
+/// One model: `provider` and `model_id`, of the runs of any token kind -- the model axis is independent of the agent axis (SDB-D4).
+/// A run that named no model is the row where both are `None`.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct ModelRow {
+    pub provider: Option<String>,
+    pub model_id: Option<String>,
+    #[sqlx(flatten)]
+    pub stats: RunStats,
+}
+
+/// The runs opened with a human token, per `harness` (SDB-D5, variant C): an external agent such as Claude Code or Codex works under
+/// one, so it is not in the agent rows, and this is where its work shows.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct HumanTokenRuns {
+    pub harness: String,
+    pub runs: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Breakdown {
+    /// The agent rows; their number is the number of agents of REQ-SDB-001.
+    pub agents: Vec<AgentRow>,
+    pub models: Vec<ModelRow>,
+    pub human_token_runs: Vec<HumanTokenRuns>,
+}
+
+/// REQ-SDB-006: speed per agent and per model, as two independent sets of rows.
+pub async fn breakdown(conn: &mut PgConnection, repo_ids: &[Uuid], period: Period) -> Result<Breakdown> {
+    let agents_query = format!(
+        "SELECT r.subject, {RUN_STATS}
+         FROM agent_run r
+         WHERE {RUNS_IN_PERIOD}
+           AND r.token_kind = 'agent'
+         GROUP BY r.subject
+         ORDER BY r.subject"
+    );
+    let agents = sqlx::query_as::<_, AgentRow>(sqlx::AssertSqlSafe(agents_query))
+        .bind(repo_ids)
+        .bind(period.from)
+        .bind(period.to)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| db("agent rows", e))?;
+
+    let models_query = format!(
+        "SELECT r.provider, r.model_id, {RUN_STATS}
+         FROM agent_run r
+         WHERE {RUNS_IN_PERIOD}
+         GROUP BY r.provider, r.model_id
+         ORDER BY r.provider NULLS LAST, r.model_id NULLS LAST"
+    );
+    let models = sqlx::query_as::<_, ModelRow>(sqlx::AssertSqlSafe(models_query))
+        .bind(repo_ids)
+        .bind(period.from)
+        .bind(period.to)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| db("model rows", e))?;
+
+    let human_query = format!(
+        "SELECT r.harness, count(*) AS runs
+         FROM agent_run r
+         WHERE {RUNS_IN_PERIOD}
+           AND r.token_kind = 'human'
+         GROUP BY r.harness
+         ORDER BY r.harness"
+    );
+    let human_token_runs = sqlx::query_as::<_, HumanTokenRuns>(sqlx::AssertSqlSafe(human_query))
+        .bind(repo_ids)
+        .bind(period.from)
+        .bind(period.to)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| db("human token runs", e))?;
+
+    Ok(Breakdown { agents, models, human_token_runs })
+}
+
 /// REQ-SDB-001 / SDB-D1: throughput is the counters over the length of the period. `None` for a period of no length, never infinity.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Throughput {
@@ -414,6 +534,80 @@ mod tests {
                 cost_per_task_p90_micros: None,
             }
         );
+    }
+
+    /// REQ-SDB-006 / SDB-D4, D5, D10. Two agents share one model and one agent works with two: the agent rows and the model rows are two
+    /// sets that do not follow each other, and one agent working through two harnesses is still one row. Runs under a human token stay out of the agent rows, are in the model rows, and show up as
+    /// their own row per harness.
+    #[tokio::test]
+    async fn breakdown_has_a_row_per_agent_and_a_row_per_model_and_keeps_human_token_runs_out_of_the_agents() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let mut conn = pool.acquire().await.unwrap();
+        let schema = format!("sdb_1_3_{}", Uuid::new_v4().simple());
+        for statement in [
+            format!("CREATE SCHEMA {schema}"),
+            format!("CREATE TABLE {schema}.agent_run (LIKE public.agent_run INCLUDING DEFAULTS)"),
+            format!("SET search_path TO {schema}, public"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&mut *conn).await.unwrap();
+        }
+
+        let (repo_a, repo_b) = (Uuid::new_v4(), Uuid::new_v4());
+        let before = at(1) - chrono::Duration::days(40);
+        // (repo, subject, token kind, harness, provider, model, status, run seconds, finished, input, output, cost)
+        #[allow(clippy::type_complexity)]
+        let runs: Vec<(Uuid, &str, &str, &str, Option<&str>, Option<&str>, &str, i64, Option<DateTime<Utc>>, Option<i64>, Option<i64>, Option<i64>)> = vec![
+            (repo_a, "agent-a", "agent", "h", Some("anthropic"), Some("m1"), "completed", 60, Some(at(3)), Some(100), Some(50), Some(10)),
+            (repo_a, "agent-a", "agent", "h", Some("anthropic"), Some("m1"), "completed", 180, Some(at(3)), Some(200), Some(100), Some(20)),
+            (repo_a, "agent-a", "agent", "h2", Some("anthropic"), Some("m1"), "failed", 30, Some(at(3)), Some(10), Some(5), Some(5)),
+            (repo_a, "agent-b", "agent", "h", Some("anthropic"), Some("m1"), "completed", 120, Some(at(3)), None, None, None),
+            (repo_a, "agent-b", "agent", "h", Some("anthropic"), Some("m2"), "completed", 6000, Some(at(3)), Some(1), Some(1), Some(7)),
+            (repo_a, "person", "human", "claude", Some("anthropic"), Some("m2"), "completed", 90, Some(at(3)), None, None, None),
+            (repo_a, "person", "human", "codex", None, None, "failed", 30, Some(at(3)), None, None, None),
+            (repo_b, "agent-a", "agent", "h", Some("anthropic"), Some("m1"), "completed", 10, Some(at(3)), None, None, None),   // another repository
+            (repo_a, "agent-a", "agent", "h", Some("anthropic"), Some("m1"), "completed", 10, Some(before), None, None, None), // finished before the period
+            (repo_a, "agent-a", "agent", "h", Some("anthropic"), Some("m1"), "running", 10, None, None, None, None),           // not finished
+        ];
+        for (repo, subject, kind, harness, provider, model, status, seconds, finished, input, output, cost) in runs {
+            let started = finished.map(|f| f - chrono::Duration::seconds(seconds));
+            sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness, provider, model_id, status, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)")
+                .bind(Uuid::new_v4()).bind(repo).bind(subject).bind(kind).bind(harness).bind(provider).bind(model).bind(status).bind(started).bind(finished).bind(input).bind(output).bind(cost)
+                .execute(&mut *conn).await.unwrap();
+        }
+
+        let period = Period { from: Utc.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).unwrap(), to: Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap() };
+        let rows = breakdown(&mut conn, &[repo_a], period).await;
+        sqlx::query("SET search_path TO public").execute(&mut *conn).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&mut *conn).await.unwrap();
+        let rows = rows.unwrap();
+
+        // agent-a: 60s and 180s completed, one failed run that still costs; agent-b: 120s and 6000s, one run reported no usage.
+        assert_eq!(rows.agents.iter().map(|a| a.subject.as_str()).collect::<Vec<_>>(), ["agent-a", "agent-b"], "the human token is not an agent");
+        let (a, b) = (rows.agents[0].stats, rows.agents[1].stats);
+        assert_eq!((a.runs, a.completed_runs, a.median_seconds), (3, 2, Some(120.0)));
+        close(a.p90_seconds, 60.0 + 0.9 * 120.0);
+        assert_eq!((a.runs_without_tokens, a.runs_without_cost, a.input_tokens, a.output_tokens, a.cost_micros), (0, 0, 310, 155, 35));
+        assert_eq!((b.runs, b.completed_runs, b.median_seconds), (2, 2, Some(3060.0)));
+        close(b.p90_seconds, 120.0 + 0.9 * 5880.0);
+        assert_eq!((b.runs_without_tokens, b.runs_without_cost, b.input_tokens, b.output_tokens, b.cost_micros), (1, 1, 1, 1, 7));
+
+        // Three models: m1 has the runs of both agents, m2 one agent's and the person's, and the run that named none is its own row.
+        let key = |m: &ModelRow| (m.provider.clone(), m.model_id.clone());
+        assert_eq!(
+            rows.models.iter().map(key).collect::<Vec<_>>(),
+            [(Some("anthropic".to_owned()), Some("m1".to_owned())), (Some("anthropic".to_owned()), Some("m2".to_owned())), (None, None)]
+        );
+        let (m1, m2, none) = (rows.models[0].stats, rows.models[1].stats, rows.models[2].stats);
+        assert_eq!((m1.runs, m1.completed_runs, m1.median_seconds), (4, 3, Some(120.0)));
+        close(m1.p90_seconds, 120.0 + 0.8 * 60.0);
+        assert_eq!((m1.runs_without_tokens, m1.runs_without_cost, m1.cost_micros), (1, 1, 35));
+        assert_eq!((m2.runs, m2.completed_runs, m2.median_seconds), (2, 2, Some(3045.0)));
+        close(m2.p90_seconds, 90.0 + 0.9 * 5910.0);
+        assert_eq!((m2.runs_without_tokens, m2.runs_without_cost, m2.input_tokens, m2.cost_micros), (1, 1, 1, 7));
+        assert_eq!((none.runs, none.completed_runs, none.median_seconds, none.p90_seconds), (1, 0, None, None));
+
+        // The person's runs, per harness.
+        assert_eq!(rows.human_token_runs, [HumanTokenRuns { harness: "claude".into(), runs: 1 }, HumanTokenRuns { harness: "codex".into(), runs: 1 }]);
     }
 
     #[test]
