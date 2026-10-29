@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
+  BarChart3,
   Bot,
   BookOpen,
   Building2,
@@ -38,6 +39,7 @@ const NAV_GROUPS: { labelKey: string; items: { to: string; labelKey: string; ico
     items: [
       { to: "/", labelKey: "app_header.repositories", icon: FolderGit2, end: true },
       { to: "/orgs", labelKey: "app_header.organizations", icon: Building2 },
+      { to: "/stats", labelKey: "app_header.statistics", icon: BarChart3 },
       { to: "/cluster", labelKey: "app_header.cluster", icon: Server },
     ],
   },

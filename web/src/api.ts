@@ -4198,3 +4198,145 @@ export async function requestProposal(repoId: string, sessionId: string, clientE
   }), "POST proposal request");
   return (await res.json()) as ProposalRequestResult;
 }
+
+// `stats-dashboard` (REQ-SDB-001/007/008): the statistics of a period for a node of the organization tree or one repository, the
+// children of a node side by side, and the entities one number is made of. The shapes mirror `apps/server/src/stats_api.rs`.
+
+export interface StatsCounters {
+  tasks_done: number;
+  tasks_done_by_spec: number;
+  tasks_done_outside_spec: number;
+  specs_implemented: number;
+  merge_requests_merged: number;
+}
+
+/// Median and p90 of a duration; both are `null` without a sample, which is not zero.
+export interface StatsDuration {
+  samples: number;
+  median_seconds: number | null;
+  p90_seconds: number | null;
+}
+
+export interface StatsCost {
+  tasks: number;
+  tasks_without_runs: number;
+  tasks_with_incomplete_cost: number;
+  runs: number;
+  runs_without_tokens: number;
+  runs_without_cost: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_micros: number;
+  cost_per_task_median_micros: number | null;
+  cost_per_task_p90_micros: number | null;
+}
+
+export interface StatsRunRow {
+  runs: number;
+  completed_runs: number;
+  median_seconds: number | null;
+  p90_seconds: number | null;
+  runs_without_tokens: number;
+  runs_without_cost: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_micros: number;
+}
+
+export interface StatsResponse {
+  definitions_version: number;
+  scope: { kind: "organization" | "repository"; id: string };
+  from: string;
+  to: string;
+  repositories_counted: number;
+  repositories_skipped: number;
+  /// For a node: readable repositories that lie in no node. `null` for a repository.
+  repositories_outside_tree: number | null;
+  counters: StatsCounters;
+  agents: number;
+  cycle_time: StatsDuration;
+  run_duration: StatsDuration;
+  cost: StatsCost;
+  throughput: { tasks_done_per_day: number; merge_requests_merged_per_day: number } | null;
+  breakdown: {
+    agents: Array<StatsRunRow & { subject: string }>;
+    models: Array<StatsRunRow & { provider: string | null; model_id: string | null }>;
+    human_token_runs: Array<{ harness: string; runs: number }>;
+  };
+}
+
+export type StatsMetric = "tasks_done" | "merge_requests_merged" | "specs_implemented" | "cycle_time_median" | "run_duration_median" | "cost_per_task_median";
+
+export interface StatsNode {
+  org_id: string;
+  name: string;
+  repositories_counted: number;
+  repositories_skipped: number;
+  counters: StatsCounters;
+  cycle_time: StatsDuration;
+  run_duration: StatsDuration;
+  cost: StatsCost;
+  leadership: { may_lead: boolean; reason: string | null };
+}
+
+export interface StatsCompareResponse {
+  definitions_version: number;
+  parent: string;
+  from: string;
+  to: string;
+  sample_threshold: number;
+  nodes: StatsNode[];
+  nodes_skipped: number;
+  leaders: Array<{ metric: StatsMetric; lower_is_better: boolean; value: number | null; leaders: string[] }>;
+}
+
+export type StatsFigure =
+  | "tasks_done"
+  | "tasks_done_by_spec"
+  | "tasks_done_outside_spec"
+  | "specs_implemented"
+  | "merge_requests_merged"
+  | "runs"
+  | "run_duration_samples"
+  | "cost_runs";
+
+export interface StatsEntity {
+  kind: "task" | "spec_change" | "merge_request" | "run";
+  id: string;
+  repo_id: string | null;
+  label: string;
+  at: string;
+}
+
+export interface StatsEntitiesResponse {
+  definitions_version: number;
+  figure: StatsFigure;
+  count: number;
+  entities: StatsEntity[];
+}
+
+/// Exactly one of `org` and `repo`: the node (with its subtree) or the one repository the numbers are for.
+export type StatsScope = { org: string } | { repo: string };
+
+function statsQuery(scope: StatsScope, from: string, to: string): string {
+  const q = new URLSearchParams("org" in scope ? { org_id: scope.org } : { repo_id: scope.repo });
+  q.set("from", from);
+  q.set("to", to);
+  return q.toString();
+}
+
+export async function getStats(scope: StatsScope, from: string, to: string): Promise<StatsResponse> {
+  const res = await expectOk(await apiFetch(`/stats?${statsQuery(scope, from, to)}`), "GET stats");
+  return (await res.json()) as StatsResponse;
+}
+
+export async function compareStats(orgId: string, from: string, to: string): Promise<StatsCompareResponse> {
+  const q = new URLSearchParams({ org_id: orgId, from, to });
+  const res = await expectOk(await apiFetch(`/stats/compare?${q}`), "GET stats compare");
+  return (await res.json()) as StatsCompareResponse;
+}
+
+export async function getStatsEntities(scope: StatsScope, from: string, to: string, figure: StatsFigure): Promise<StatsEntitiesResponse> {
+  const res = await expectOk(await apiFetch(`/stats/entities?${statsQuery(scope, from, to)}&figure=${figure}`), "GET stats entities");
+  return (await res.json()) as StatsEntitiesResponse;
+}
