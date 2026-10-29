@@ -76,6 +76,85 @@ impl StatsFixture {
             .unwrap();
     }
 
+    /// A done task someone claimed, completed now, linked to `repository_change` when given. Returns its id.
+    async fn linked_done_task(&self, repo: RepoId, repository_change: Option<Uuid>) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_task (id, repo_id, title, status, author_subject, claimed_at, completed_at, repository_change_id) VALUES ($1, $2, 't', 'done', 'u', now() - interval '1 hour', now(), $3)")
+            .bind(id)
+            .bind(repo.as_uuid())
+            .bind(repository_change)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    /// A spec change archived now with a `spec` repository change in `repo`. Returns (spec change id, repository change id).
+    async fn archived_spec(&self, repo: RepoId) -> (Uuid, Uuid) {
+        let (system_id, spec_change_id, repository_change_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+            .bind(system_id)
+            .bind(format!("stats-system-{system_id}"))
+            .bind(format!("stats_sys_{}", &system_id.simple().to_string()[..16]))
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+            .bind(repo.as_uuid())
+            .bind(system_id)
+            .bind("a".repeat(40))
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha, archived_at) VALUES ($1, $2, $3, 'stats-change', $4, now())")
+            .bind(spec_change_id)
+            .bind(system_id)
+            .bind(repo.as_uuid())
+            .bind("a".repeat(40))
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')")
+            .bind(repository_change_id)
+            .bind(spec_change_id)
+            .bind(repo.as_uuid())
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        (spec_change_id, repository_change_id)
+    }
+
+    async fn merged_mr(&self, repo: RepoId) {
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status, merged_at) VALUES ($1,$2,$2,'main',$3,'Delivered','alice','merged', now())")
+            .bind(Uuid::new_v4())
+            .bind(repo.as_uuid())
+            .bind(format!("b-{}", Uuid::new_v4()))
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    /// A run of `task` in `status`; `finished` runs ended now, and a `completed` one also started ten minutes before.
+    async fn task_run(&self, repo: RepoId, task: Uuid, status: &str, finished: bool) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness, status, started_at, finished_at, agent_task_id) VALUES ($1, $2, 'r', 'agent', 'h', $3, now() - interval '10 minutes', CASE WHEN $4 THEN now() END, $5)")
+            .bind(id)
+            .bind(repo.as_uuid())
+            .bind(status)
+            .bind(finished)
+            .bind(task)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn entities(&self, auth: Option<&str>, scope: &str, figure: &str) -> (StatusCode, serde_json::Value) {
+        let from = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let to = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        get_json_as(&self.app, auth, &format!("/stats/entities?{scope}&from={from}&to={to}&figure={figure}")).await
+    }
+
     async fn stats(&self, auth: Option<&str>, scope: &str) -> (StatusCode, serde_json::Value) {
         let from = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let to = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -190,6 +269,108 @@ async fn a_request_without_credentials_is_401_and_a_malformed_scope_or_period_is
     assert_eq!(status, StatusCode::BAD_REQUEST, "no period");
 }
 
+/// REQ-SDB-008: every number of `GET /stats` opens into exactly the entities it is made of. For each figure the list has as many entries as
+/// the number, and its ids are the ones seeded in the readable repositories: the denied repository's tasks, specs, MRs and runs are in neither.
+#[tokio::test]
+async fn every_number_opens_into_exactly_the_entities_it_counts() {
+    let f = stats_fixture().await;
+    let alice = authenticated_as(&f.pool, &f.subject).await;
+
+    let (spec, spec_rc) = f.archived_spec(f.in_root).await;
+    let by_spec = f.linked_done_task(f.in_root, Some(spec_rc)).await;
+    let plain_a = f.linked_done_task(f.in_root, None).await;
+    let plain_b = f.linked_done_task(f.in_child, None).await;
+    // A task under the `operations` change has a repository change that is not a spec one: it is outside the specs.
+    let operations_rc = Uuid::new_v4();
+    sqlx::query("INSERT INTO repository_change (id, repo_id, status, kind) VALUES ($1, $2, 'IN_PROGRESS', 'operations')")
+        .bind(operations_rc)
+        .bind(f.in_child.as_uuid())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let operations_task = f.linked_done_task(f.in_child, Some(operations_rc)).await;
+    f.merged_mr(f.in_root).await;
+    f.merged_mr(f.in_child).await;
+    // A completed run and a failed one end now; a running one has not ended, so it is a run of the task's cost and of no period.
+    let completed = f.task_run(f.in_root, by_spec, "completed", true).await;
+    let failed = f.task_run(f.in_root, plain_a, "failed", true).await;
+    let running = f.task_run(f.in_child, plain_b, "running", false).await;
+    // The denied repository holds the same kinds of facts, which no list may carry.
+    let (hidden_spec, hidden_rc) = f.archived_spec(f.denied).await;
+    let hidden_task = f.linked_done_task(f.denied, Some(hidden_rc)).await;
+    f.merged_mr(f.denied).await;
+    let hidden_run = f.task_run(f.denied, hidden_task, "completed", true).await;
+
+    let scope = format!("org_id={}", f.root.as_uuid());
+    let (status, stats) = f.stats(Some(&alice), &scope).await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["definitions_version"], metadata::stats::DEFINITIONS_VERSION, "{stats}");
+    let model_runs: u64 = stats["breakdown"]["models"].as_array().unwrap().iter().map(|m| m["runs"].as_u64().unwrap()).sum();
+
+    let ids = |body: &serde_json::Value| {
+        let mut ids: Vec<String> = body["entities"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_owned()).collect();
+        ids.sort();
+        ids
+    };
+    let sorted = |ids: &[Uuid]| {
+        let mut ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        ids.sort();
+        ids
+    };
+    // (figure, the number it opens, the ids that must be in it)
+    let cases = [
+        ("tasks_done", stats["counters"]["tasks_done"].as_u64().unwrap(), vec![by_spec, plain_a, plain_b, operations_task]),
+        ("tasks_done_by_spec", stats["counters"]["tasks_done_by_spec"].as_u64().unwrap(), vec![by_spec]),
+        ("tasks_done_outside_spec", stats["counters"]["tasks_done_outside_spec"].as_u64().unwrap(), vec![plain_a, plain_b, operations_task]),
+        ("specs_implemented", stats["counters"]["specs_implemented"].as_u64().unwrap(), vec![spec]),
+        ("merge_requests_merged", stats["counters"]["merge_requests_merged"].as_u64().unwrap(), vec![]),
+        ("runs", model_runs, vec![completed, failed]),
+        ("run_duration_samples", stats["run_duration"]["samples"].as_u64().unwrap(), vec![completed]),
+        ("cost_runs", stats["cost"]["runs"].as_u64().unwrap(), vec![completed, failed, running]),
+    ];
+    for (figure, number, expected) in cases {
+        let (status, body) = f.entities(Some(&alice), &scope, figure).await;
+        assert_eq!(status, StatusCode::OK, "{figure}: {body}");
+        assert_eq!(body["definitions_version"], metadata::stats::DEFINITIONS_VERSION, "{figure}: {body}");
+        assert_eq!(body["count"].as_u64().unwrap(), number, "{figure}: the count is the number of /stats: {body}");
+        assert_eq!(body["entities"].as_array().unwrap().len() as u64, number, "{figure}: the list has as many entries as the number: {body}");
+        if figure == "merge_requests_merged" {
+            assert_eq!(number, 2, "the two readable repositories' MRs, not the denied one's: {body}");
+            continue;
+        }
+        assert_eq!(ids(&body), sorted(&expected), "{figure}: {body}");
+        for hidden in [hidden_spec, hidden_task, hidden_run] {
+            assert!(!ids(&body).contains(&hidden.to_string()), "{figure}: an entity of the denied repository is listed: {body}");
+        }
+    }
+
+    // One repository answers the same way for itself, and a repository the caller is denied is refused.
+    let (status, body) = f.entities(Some(&alice), &format!("repo_id={}", f.in_root.as_uuid()), "tasks_done").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ids(&body), sorted(&[by_spec, plain_a]), "{body}");
+    let (status, body) = f.entities(Some(&alice), &format!("repo_id={}", f.denied.as_uuid()), "tasks_done").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+/// The entities route needs credentials, a scope that is exactly one of node and repository, a known figure and a period that runs forward.
+#[tokio::test]
+async fn the_entities_route_refuses_what_it_cannot_answer() {
+    let f = stats_fixture().await;
+    let alice = authenticated_as(&f.pool, &f.subject).await;
+    let (org, repo) = (f.root.as_uuid(), f.in_root.as_uuid());
+
+    let (status, _) = f.entities(None, &format!("org_id={org}"), "tasks_done").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = f.entities(Some(&alice), "", "tasks_done").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "neither: {body}");
+    let (status, body) = f.entities(Some(&alice), &format!("org_id={org}&repo_id={repo}"), "tasks_done").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "both: {body}");
+    let (status, body) = f.entities(Some(&alice), &format!("org_id={org}"), "no_such_figure").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unknown figure: {body}");
+    let (status, body) = get_json_as(&f.app, Some(&alice), &format!("/stats/entities?org_id={org}&from=2026-10-02T00:00:00Z&to=2026-10-01T00:00:00Z&figure=runs")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "backwards: {body}");
+}
+
 /// A parent node with four children and a caller who reads the parent: `a` and `b` have the sample to lead, `small` is the fastest but did
 /// four tasks, and `closed` is a child the caller is denied. `a` also holds a repository the caller is denied, with many tasks.
 struct CompareFixture {
@@ -279,6 +460,7 @@ async fn siblings_are_compared_and_a_node_under_the_threshold_is_shown_but_does_
 
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["sample_threshold"], 5);
+    assert_eq!(body["definitions_version"], metadata::stats::DEFINITIONS_VERSION, "{body}");
     assert_eq!(body["nodes_skipped"], 1, "the closed child is counted, not shown: {body}");
     let nodes = body["nodes"].as_array().unwrap();
     let node = |id: common::OrgId| nodes.iter().find(|n| n["org_id"] == id.as_uuid().to_string()).unwrap_or_else(|| panic!("node {} missing: {body}", id.as_uuid()));
