@@ -8,6 +8,7 @@ import { RepoListPage } from "@/pages/RepoListPage";
 import { RepoBrowsePage } from "@/pages/RepoBrowsePage";
 import { CommitDiffPage } from "@/pages/CommitDiffPage";
 import { CommitHistoryPage } from "@/pages/CommitHistoryPage";
+import { StatsPage } from "@/pages/StatsPage";
 import { OrgsPage } from "@/pages/OrgsPage";
 import { OrgModelsRedirect } from "@/pages/OrgModelsRedirect";
 import { OrgMcpConnectionsPage } from "@/pages/OrgMcpConnectionsPage";
@@ -146,6 +147,7 @@ function App() {
           <Route path="/repos/:repoId/intents/new" element={<ProposalWorkbenchPage />} />
           <Route path="/repos/:repoId/agent-activity" element={<AgentActivityPage />} />
           <Route path="/repos/:repoId/approvals" element={<RepoApprovalsPage />} />
+          <Route path="/stats" element={<StatsPage />} />
           <Route path="/orgs" element={<OrgsPage />} />
           <Route path="/orgs/:orgId" element={<OrgDetailPage />} />
           <Route path="/orgs/:orgId/models" element={<OrgModelsRedirect />} />
