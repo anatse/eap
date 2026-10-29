@@ -6095,6 +6095,69 @@ paths:
                 $ref: "#/components/schemas/BackfillStatusResponse"
         "401":
           description: Missing or invalid credentials.
+  /stats:
+    get:
+      operationId: getStats
+      summary: Statistics of a period for an organization node or a repository (stats-dashboard, REQ-SDB-001/002).
+      description: >
+        Give exactly one of org_id and repo_id. For a node the subtree counts
+        (the node and its descendants); a repository belongs to one node.
+        Only the repositories the caller may read are counted, and
+        repositories_skipped says how many of the scope were left out, so a
+        total is not taken for the whole subtree when it is not. For a node,
+        repositories_outside_tree is the number of readable repositories that
+        have no organization and so are in no node's numbers.
+
+
+        A done task counts only if someone claimed it (a task closed by
+        adopting an already ticked tasks.md line is not work). Cycle time and
+        run duration are medians and p90, not means. The agent rows are runs
+        opened with an agent token; runs under a human token are in
+        breakdown.human_token_runs, per harness. Archived repositories are
+        counted.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: org_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: repo_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: from
+          in: query
+          required: true
+          description: Start of the period, inclusive (RFC 3339).
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: true
+          description: End of the period, exclusive (RFC 3339). Must be after from.
+          schema:
+            type: string
+            format: date-time
+      responses:
+        "200":
+          description: The statistics of the period.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatsResponse"
+        "400":
+          description: Neither or both of org_id and repo_id, a missing or malformed period, or from not before to.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: The caller may not read the node or the repository.
   /search/commits:
     get:
       operationId: searchCommits
@@ -9487,6 +9550,169 @@ components:
           description: >
             Time holding the permit; null while queued. Watch this against
             repositories_processed across two polls to tell slow from hung.
+    StatsDurationSummary:
+      type: object
+      required: [samples, median_seconds, p90_seconds]
+      properties:
+        samples:
+          type: integer
+        median_seconds:
+          type: number
+          nullable: true
+          description: Null without a sample, never zero.
+        p90_seconds:
+          type: number
+          nullable: true
+    StatsRunRow:
+      type: object
+      required: [runs, completed_runs, median_seconds, p90_seconds, runs_without_tokens, runs_without_cost, input_tokens, output_tokens, cost_micros]
+      properties:
+        runs:
+          type: integer
+          description: Runs that finished in the period, of any status.
+        completed_runs:
+          type: integer
+        median_seconds:
+          type: number
+          nullable: true
+          description: Of the completed runs only.
+        p90_seconds:
+          type: number
+          nullable: true
+        runs_without_tokens:
+          type: integer
+          description: Runs that reported no usage; they add nothing to the sums and are not read as zero.
+        runs_without_cost:
+          type: integer
+        input_tokens:
+          type: integer
+        output_tokens:
+          type: integer
+        cost_micros:
+          type: integer
+    StatsResponse:
+      type: object
+      required: [scope, from, to, repositories_counted, repositories_skipped, counters, agents, cycle_time, run_duration, cost, breakdown]
+      properties:
+        scope:
+          type: object
+          required: [kind, id]
+          properties:
+            kind:
+              type: string
+              enum: [organization, repository]
+            id:
+              type: string
+              format: uuid
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        repositories_counted:
+          type: integer
+        repositories_skipped:
+          type: integer
+          description: Repositories of the scope the caller may not read; not in the numbers.
+        repositories_outside_tree:
+          type: integer
+          nullable: true
+          description: For a node, readable repositories with no organization; null for a repository.
+        counters:
+          type: object
+          required: [tasks_done, tasks_done_by_spec, tasks_done_outside_spec, specs_implemented, merge_requests_merged]
+          properties:
+            tasks_done:
+              type: integer
+            tasks_done_by_spec:
+              type: integer
+            tasks_done_outside_spec:
+              type: integer
+            specs_implemented:
+              type: integer
+            merge_requests_merged:
+              type: integer
+        agents:
+          type: integer
+          description: The number of agent rows in breakdown.
+        cycle_time:
+          $ref: "#/components/schemas/StatsDurationSummary"
+        run_duration:
+          $ref: "#/components/schemas/StatsDurationSummary"
+        cost:
+          type: object
+          required: [tasks, tasks_without_runs, tasks_with_incomplete_cost, runs, runs_without_tokens, runs_without_cost, input_tokens, output_tokens, cost_micros]
+          properties:
+            tasks:
+              type: integer
+            tasks_without_runs:
+              type: integer
+            tasks_with_incomplete_cost:
+              type: integer
+            runs:
+              type: integer
+            runs_without_tokens:
+              type: integer
+            runs_without_cost:
+              type: integer
+            input_tokens:
+              type: integer
+            output_tokens:
+              type: integer
+            cost_micros:
+              type: integer
+            cost_per_task_median_micros:
+              type: number
+              nullable: true
+            cost_per_task_p90_micros:
+              type: number
+              nullable: true
+        throughput:
+          type: object
+          nullable: true
+          properties:
+            tasks_done_per_day:
+              type: number
+            merge_requests_merged_per_day:
+              type: number
+        breakdown:
+          type: object
+          required: [agents, models, human_token_runs]
+          properties:
+            agents:
+              type: array
+              items:
+                allOf:
+                  - $ref: "#/components/schemas/StatsRunRow"
+                  - type: object
+                    required: [subject]
+                    properties:
+                      subject:
+                        type: string
+            models:
+              type: array
+              items:
+                allOf:
+                  - $ref: "#/components/schemas/StatsRunRow"
+                  - type: object
+                    properties:
+                      provider:
+                        type: string
+                        nullable: true
+                      model_id:
+                        type: string
+                        nullable: true
+            human_token_runs:
+              type: array
+              items:
+                type: object
+                required: [harness, runs]
+                properties:
+                  harness:
+                    type: string
+                  runs:
+                    type: integer
     BackfillStatusResponse:
       type: object
       required: [node_id, concurrency_limit, startup_work_in_progress, running, queued, sweeps]

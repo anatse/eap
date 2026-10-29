@@ -1,4 +1,4 @@
-//! Health, metrics, build info and cluster status.
+//! Health, metrics, build info, cluster status and the statistics of a period.
 
 use crate::*;
 use axum::routing::{get};
@@ -17,4 +17,6 @@ pub(super) fn routes() -> Router<AppState> {
         // but unlike its neighbour it answers for the process that served
         // the request, not the cluster; see `backfill_status`'s module doc.
         .route("/cluster/backfills", get(backfill_status::get_backfill_status))
+        // `stats-dashboard` REQ-SDB-001/002: the statistics of a period for a node or a repository (`stats_api.rs`).
+        .route("/stats", get(stats_api::get_stats))
 }

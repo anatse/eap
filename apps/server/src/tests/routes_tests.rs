@@ -320,6 +320,8 @@ use super::*;
         // route itself, rather than leaving the gap `/cluster/nodes` above
         // had to be retrofitted for.
         RouteSpec { method: "GET", path: "/cluster/backfills", body: None },
+        // stats-dashboard task 2.1 (REQ-SDB-001/002).
+        RouteSpec { method: "GET", path: "/stats", body: None },
         RouteSpec { method: "GET", path: "/search/commits", body: None },
         RouteSpec { method: "GET", path: "/search/code", body: None },
         // agent-work-continuity tasks 2.5/2.6 (REQ-AWC-005/006).

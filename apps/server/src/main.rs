@@ -121,6 +121,7 @@ mod proposal_adoption;
 mod spec_import;
 mod ssh_server;
 mod state;
+mod stats_api;
 mod system_repositories;
 mod task_references;
 mod users;

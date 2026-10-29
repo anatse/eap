@@ -17,7 +17,7 @@ pub struct Period {
 }
 
 /// The period counters of REQ-SDB-001, without the agent count (task 1.3 owns it with the per-agent split).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
 pub struct PeriodCounters {
     /// Done tasks someone claimed (SDB-D7): a task closed by adopting an already ticked `tasks.md` line has no `claimed_at` and is not work.
     pub tasks_done: i64,
@@ -93,7 +93,7 @@ pub async fn period_counters(conn: &mut PgConnection, repo_ids: &[Uuid], period:
 
 /// A duration summarised the way SDB-D1 asks: the median and the p90 of the samples, never the mean -- a pause for a model limit or a
 /// `start_not_before` makes a long outlier, and the mean follows it. Both are `None` when there is no sample, not zero.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize)]
 pub struct DurationSummary {
     pub samples: i64,
     pub median_seconds: Option<f64>,
@@ -145,7 +145,7 @@ pub async fn run_duration(conn: &mut PgConnection, repo_ids: &[Uuid], period: Pe
 /// REQ-SDB-005: what the runs of the done tasks cost. Only reported usage is summed; a run that reported none is counted in
 /// `runs_without_tokens` / `runs_without_cost` and adds nothing -- it is never read as zero. Every run of a task counts, whatever its
 /// status: a failed attempt is part of the price of getting the task done (SDB-D9).
-#[derive(Debug, Clone, Copy, PartialEq, Default, sqlx::FromRow)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, sqlx::FromRow, serde::Serialize)]
 pub struct CostSummary {
     pub tasks: i64,
     /// Done tasks with no run at all (closed by a person): their cost is unknown, not zero.
@@ -221,7 +221,7 @@ const RUN_STATS: &str = "count(*) AS runs,
 
 /// What the runs of one agent or one model did in the period. Median and p90 are over the completed runs only and `None` without one;
 /// a run that reported no usage is counted in `runs_without_*` and adds nothing to the sums, as in [`CostSummary`].
-#[derive(Debug, Clone, Copy, PartialEq, Default, sqlx::FromRow)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, sqlx::FromRow, serde::Serialize)]
 pub struct RunStats {
     pub runs: i64,
     pub completed_runs: i64,
@@ -235,32 +235,34 @@ pub struct RunStats {
 }
 
 /// One agent: a distinct `subject` of runs opened with an agent token (SDB-D4).
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow, serde::Serialize)]
 pub struct AgentRow {
     pub subject: String,
     #[sqlx(flatten)]
+    #[serde(flatten)]
     pub stats: RunStats,
 }
 
 /// One model: `provider` and `model_id`, of the runs of any token kind -- the model axis is independent of the agent axis (SDB-D4).
 /// A run that named no model is the row where both are `None`.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow, serde::Serialize)]
 pub struct ModelRow {
     pub provider: Option<String>,
     pub model_id: Option<String>,
     #[sqlx(flatten)]
+    #[serde(flatten)]
     pub stats: RunStats,
 }
 
 /// The runs opened with a human token, per `harness` (SDB-D5, variant C): an external agent such as Claude Code or Codex works under
 /// one, so it is not in the agent rows, and this is where its work shows.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow, serde::Serialize)]
 pub struct HumanTokenRuns {
     pub harness: String,
     pub runs: i64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Breakdown {
     /// The agent rows; their number is the number of agents of REQ-SDB-001.
     pub agents: Vec<AgentRow>,
@@ -320,8 +322,35 @@ pub async fn breakdown(conn: &mut PgConnection, repo_ids: &[Uuid], period: Perio
     Ok(Breakdown { agents, models, human_token_runs })
 }
 
+/// The repositories of the subtree of `org_id`: the node itself and every descendant (SDB-D3). A repository belongs to exactly one node
+/// (`repository.org_id`), so no repository is listed twice. Archived repositories are listed: the work done in them in the period was
+/// real (SDB-D11). Which of them a caller may read is decided by the caller (REQ-SDB-002).
+pub async fn repositories_in_subtree(conn: &mut PgConnection, org_id: Uuid) -> Result<Vec<Uuid>> {
+    let rows: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT r.id
+         FROM repository r
+         JOIN organization o ON o.id = r.org_id
+         WHERE o.path <@ (SELECT path FROM organization WHERE id = $1)
+         ORDER BY r.id",
+    )
+    .bind(org_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| db("repositories of the subtree", e))?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// The repositories that lie in no node of the tree (`repository.org_id IS NULL`, migration 0002): in no node's sums (SDB-D8).
+pub async fn repositories_without_org(conn: &mut PgConnection) -> Result<Vec<Uuid>> {
+    let rows: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM repository WHERE org_id IS NULL ORDER BY id")
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| db("repositories without an organization", e))?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
 /// REQ-SDB-001 / SDB-D1: throughput is the counters over the length of the period. `None` for a period of no length, never infinity.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct Throughput {
     pub tasks_done_per_day: f64,
     pub merge_requests_merged_per_day: f64,
