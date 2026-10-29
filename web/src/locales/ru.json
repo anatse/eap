@@ -115,7 +115,8 @@
     "requirements": "Требования процесса: закрыто {{closed}}, открыто {{open}}",
     "evidence_rows": "{{count}} строк Evidence",
     "run": "Run {{id}}",
-    "no_run": "записан без Run"
+    "no_run": "записан без Run",
+    "truncated": "Показаны последние: коммитов {{commits}} из {{commits_total}}, merge request {{merge_requests}} из {{merge_requests_total}}. Более старые строки не показаны."
   },
   "change_view": {
     "title": "Change {{id}}",

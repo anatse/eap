@@ -790,6 +790,10 @@ pub struct TransitionExplanation {
     pub requirements: Vec<RequirementExplanation>,
 }
 
+/// The size bound of the lists in the release answer (REQ-RWA-005).
+pub const DEFAULT_RELEASE_LIMIT: usize = 50;
+pub const MAX_RELEASE_LIMIT: usize = 500;
+
 /// A merge request that carried commits of a change, as `release-why-allowed` names it (REQ-RWA-001).
 #[derive(Debug, Clone, Serialize)]
 pub struct ReleaseMergeRequest {
@@ -844,8 +848,12 @@ pub struct ChangeReleaseExplanation {
     pub repository_change_id: Uuid,
     pub status: String,
     pub merged: bool,
+    /// The last `limit` merge requests of the change; `merge_requests_total` names how many there are (RWA-D8).
     pub merge_requests: Vec<ReleaseMergeRequest>,
+    pub merge_requests_total: usize,
+    /// The last `limit` commits, provenance commits first and merge commits after them; `commits_total` names how many there are.
     pub commits: Vec<ReleaseCommit>,
+    pub commits_total: usize,
     pub executions: Vec<ReleaseExecution>,
 }
 
@@ -1345,12 +1353,15 @@ impl SpecStore {
     /// requests and commits of the change, the Evidence stated about the commits, and every transition of each pinned execution read by
     /// the same rule as `explain_product_process_transition`. A change that is not merged gets the same answer with `merged: false`
     /// (RWA-D5), and a change without an execution gets `executions: []` (RWA-D4).
-    pub async fn explain_change_release(&self, repo_id: RepoId, repository_change_id: Uuid) -> Result<ChangeReleaseExplanation> {
+    pub async fn explain_change_release(&self, repo_id: RepoId, repository_change_id: Uuid, limit: Option<usize>) -> Result<ChangeReleaseExplanation> {
+        let limit = limit.unwrap_or(DEFAULT_RELEASE_LIMIT);
+        if limit == 0 { return Err(Error::InvalidInput("limit must be at least 1".into())); }
+        let limit = limit.min(MAX_RELEASE_LIMIT);
         let status: Option<String> = sqlx::query_scalar("SELECT status FROM repository_change WHERE id = $1 AND repo_id = $2")
             .bind(repository_change_id).bind(repo_id.as_uuid()).fetch_optional(&self.db_pool).await
             .map_err(|error| Error::Other(format!("failed to read the repository change: {error}")))?;
         let status = RepositoryChangeStatus::from_db_str(&status.ok_or_else(|| Error::NotFound(format!("repository change {repository_change_id} not found")))?);
-        let merge_requests: Vec<ReleaseMergeRequest> = sqlx::query_as::<_, (Uuid, String, Option<DateTime<Utc>>, Option<String>)>(
+        let mut merge_requests: Vec<ReleaseMergeRequest> = sqlx::query_as::<_, (Uuid, String, Option<DateTime<Utc>>, Option<String>)>(
             "SELECT mr.id, mr.status, mr.merged_at, mr.merge_commit_oid
                FROM merge_request mr
               WHERE mr.id IN (SELECT merge_request_id FROM agent_provenance WHERE repo_id = $1 AND repository_change_id = $2 AND merge_request_id IS NOT NULL)
@@ -1399,7 +1410,11 @@ impl SpecStore {
             let transitions = process.transitions.iter().map(|transition| explain_transition(&process, transition, execution.id, commit_shas.clone(), &evidence)).collect();
             executions.push(ReleaseExecution { execution_id: execution.id, process_slug: execution.process_slug.clone(), current_stage_id: execution.current_stage_id.clone(), transitions });
         }
-        Ok(ChangeReleaseExplanation { repository_change_id, status: status.as_str().to_owned(), merged, merge_requests, commits, executions })
+        // RWA-D8: `merged` and the transitions above read the whole lists, only what is returned is cut to the last `limit`.
+        let (merge_requests_total, commits_total) = (merge_requests.len(), commits.len());
+        let merge_requests = merge_requests.split_off(merge_requests_total.saturating_sub(limit));
+        let commits = commits.split_off(commits_total.saturating_sub(limit));
+        Ok(ChangeReleaseExplanation { repository_change_id, status: status.as_str().to_owned(), merged, merge_requests_total, merge_requests, commits_total, commits, executions })
     }
 
     pub async fn list_product_process_executions(&self, repo_id: RepoId, repository_change_id: Uuid) -> Result<Vec<StoredProductProcessExecution>> {
@@ -4323,7 +4338,7 @@ mod tests {
         ).bind(execution_id).bind(repo_id.as_uuid()).bind(repository_change_id).bind(&process.content_sha).bind(serde_json::to_value(&process.definition).unwrap())
             .execute(&pool).await.unwrap();
 
-        let answer = store.explain_change_release(repo_id, repository_change_id).await.unwrap();
+        let answer = store.explain_change_release(repo_id, repository_change_id, None).await.unwrap();
         assert!(answer.merged, "{answer:?}");
         assert_eq!(answer.status, "MERGED");
         let mut merge_requests: Vec<Uuid> = answer.merge_requests.iter().map(|mr| mr.id).collect();
@@ -4370,7 +4385,7 @@ mod tests {
         sqlx::query("UPDATE agent_provenance SET agent_run_id = $1 WHERE repo_id = $2 AND commit_sha = $3")
             .bind(run_id).bind(repo_id.as_uuid()).bind(&with_run).execute(&pool).await.unwrap();
 
-        let answer = store.explain_change_release(repo_id, repository_change_id).await.unwrap();
+        let answer = store.explain_change_release(repo_id, repository_change_id, None).await.unwrap();
         let origin = |commit: &str| answer.commits.iter().find(|row| row.commit == commit).unwrap().origin.clone().expect("every commit of the change has an origin row");
         assert_eq!(origin(&with_run), ReleaseOrigin { subject: "agent-test".into(), token_kind: "agent".into(), action: "propose_file_change".into(), agent_run_id: Some(run_id), agent_task_id: Some(agent_task_id) });
         assert_eq!(origin(&without_run).agent_run_id, None, "a write without a Run is named without one");
@@ -4383,15 +4398,15 @@ mod tests {
     async fn a_change_is_merged_when_all_its_merge_requests_are_merged_whatever_its_status_says() {
         let pool = test_support::ephemeral_db_pool().await;
         let (store, _system_id, repo_id, repository_change_id, agent_task_id) = lifecycle_fixture(&pool).await;
-        let none = store.explain_change_release(repo_id, repository_change_id).await.unwrap();
+        let none = store.explain_change_release(repo_id, repository_change_id, None).await.unwrap();
         assert!(!none.merged, "a change without merge requests is not merged: {none:?}");
         let (_, first_mr) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "rwa-m1").await;
         let (_, second_mr) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "rwa-m2").await;
         sqlx::query("UPDATE merge_request SET status = 'merged', merge_commit_oid = 'merge-m1', merged_at = now() WHERE id = $1").bind(first_mr).execute(&pool).await.unwrap();
-        let partial = store.explain_change_release(repo_id, repository_change_id).await.unwrap();
+        let partial = store.explain_change_release(repo_id, repository_change_id, None).await.unwrap();
         assert!(!partial.merged, "an open merge request keeps the change unmerged: {partial:?}");
         sqlx::query("UPDATE merge_request SET status = 'merged', merge_commit_oid = 'merge-m2', merged_at = now() WHERE id = $1").bind(second_mr).execute(&pool).await.unwrap();
-        let all = store.explain_change_release(repo_id, repository_change_id).await.unwrap();
+        let all = store.explain_change_release(repo_id, repository_change_id, None).await.unwrap();
         assert!(all.merged, "every merge request is merged: {all:?}");
         assert_ne!(all.status, "MERGED", "the status is reported as stored, it lags without reconcile: {all:?}");
     }
@@ -4408,7 +4423,7 @@ mod tests {
         sqlx::query("UPDATE merge_request SET status = 'merged', merge_commit_oid = 'merge-git', merged_at = now() WHERE id = $1").bind(git_mr).execute(&pool).await.unwrap();
         let row = record_check(&pool, repo_id, "merge-git", "architecture/conformance", repository_change_id, agent_task_id).await;
 
-        let answer = store.explain_change_release(repo_id, repository_change_id).await.unwrap();
+        let answer = store.explain_change_release(repo_id, repository_change_id, None).await.unwrap();
         let by_commit = |commit: &str| answer.commits.iter().find(|row| row.commit == commit);
         let merge = by_commit("merge-git").unwrap_or_else(|| panic!("the merge commit is named: {answer:?}"));
         assert_eq!(merge.source, "merge");
@@ -4416,6 +4431,33 @@ mod tests {
         assert!(merge.origin.is_none(), "a merge commit has no provenance row of its own: {merge:?}");
         assert_eq!(by_commit(&provenance_sha).expect("the provenance commit stays").source, "provenance");
         assert_eq!(answer.commits.len(), 2, "{answer:?}");
+    }
+
+    /// release-why-allowed REQ-RWA-005 (RWA-D8): the lists are cut to the last `limit` items and the answer names how many there are.
+    #[tokio::test]
+    async fn the_lists_of_the_release_answer_are_cut_to_the_limit_and_name_their_totals() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, _system_id, repo_id, repository_change_id, agent_task_id) = lifecycle_fixture(&pool).await;
+        let mut shas = Vec::new();
+        for index in 0..3 {
+            let (sha, mr) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, &format!("rwa-limit-{index}")).await;
+            sqlx::query("UPDATE merge_request SET created_at = now() + make_interval(secs => $2) WHERE id = $1").bind(mr).bind(f64::from(index)).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE agent_provenance SET created_at = now() + make_interval(secs => $2) WHERE merge_request_id = $1").bind(mr).bind(f64::from(index)).execute(&pool).await.unwrap();
+            shas.push(sha);
+        }
+        let all = store.explain_change_release(repo_id, repository_change_id, None).await.unwrap();
+        assert_eq!((all.merge_requests.len(), all.commits.len(), all.merge_requests_total, all.commits_total), (3, 3, 3, 3), "under the limit nothing is cut: {all:?}");
+
+        let cut = store.explain_change_release(repo_id, repository_change_id, Some(2)).await.unwrap();
+        assert_eq!((cut.merge_requests.len(), cut.commits.len()), (2, 2), "{cut:?}");
+        assert_eq!((cut.merge_requests_total, cut.commits_total), (3, 3), "the totals name the whole lists: {cut:?}");
+        let commits: Vec<&str> = cut.commits.iter().map(|commit| commit.commit.as_str()).collect();
+        assert_eq!(commits, [shas[1].as_str(), shas[2].as_str()], "the last commits are kept");
+        assert_eq!(cut.merge_requests[1].id, all.merge_requests[2].id, "the last merge request is kept");
+
+        assert!(matches!(store.explain_change_release(repo_id, repository_change_id, Some(0)).await, Err(common::Error::InvalidInput(_))), "a limit of 0 is refused");
+        let large = store.explain_change_release(repo_id, repository_change_id, Some(100_000)).await.unwrap();
+        assert_eq!(large.commits.len(), 3, "a large limit is clamped, not refused");
     }
 
     #[tokio::test]

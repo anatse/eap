@@ -28,6 +28,8 @@ export interface ChangeReleaseExplanation {
   repository_change_id: string;
   status: string;
   merged: boolean;
+  merge_requests_total?: number;
+  commits_total?: number;
   merge_requests: { id: string; status: string; merged_at: string | null; merge_commit_oid: string | null }[];
   commits: {
     commit: string;

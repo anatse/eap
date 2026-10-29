@@ -38,6 +38,9 @@ function Body({ answer }: { answer: ChangeReleaseExplanation }) {
         <Badge variant={summary.merged ? "default" : "secondary"} data-testid="release-merged">{summary.merged ? t("release_explanation.merged") : t("release_explanation.not_merged", { status: answer.status })}</Badge>
         <span className="text-muted-foreground">{t("release_explanation.counts", { commits: summary.commitCount, evidence: summary.evidenceCount, merge_requests: answer.merge_requests.length })}</span>
       </div>
+      {((answer.commits_total ?? 0) > answer.commits.length || (answer.merge_requests_total ?? 0) > answer.merge_requests.length) && (
+        <p className="text-sm text-muted-foreground" data-testid="release-truncated">{t("release_explanation.truncated", { commits: answer.commits.length, commits_total: answer.commits_total ?? answer.commits.length, merge_requests: answer.merge_requests.length, merge_requests_total: answer.merge_requests_total ?? answer.merge_requests.length })}</p>
+      )}
       {answer.executions.length === 0
         ? <p className="text-sm text-muted-foreground" data-testid="release-no-execution">{t("release_explanation.no_execution")}</p>
         : <p className="text-sm" data-testid="release-requirements">{t("release_explanation.requirements", { closed: summary.closedRequirements, open: summary.open.length })}</p>}

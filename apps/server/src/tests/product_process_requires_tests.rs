@@ -572,6 +572,13 @@ use super::*;
         assert_eq!(get_json_as(&gate.app, Some(&stranger), &uri).await.0, StatusCode::FORBIDDEN, "a valid PAT without repository ACL must not read the answer");
         let unknown = format!("/repos/{}/changes/{}/release-explanation", gate.repo_id.as_uuid(), Uuid::new_v4());
         assert_eq!(get_json_as(&gate.app, Some(&gate.auth), &unknown).await.0, StatusCode::NOT_FOUND);
+
+        // REQ-RWA-005: the totals are named, and `limit` is read from the query.
+        assert_eq!(answer["commits_total"], 1, "{answer}");
+        assert_eq!(answer["merge_requests_total"], answer["merge_requests"].as_array().unwrap().len(), "{answer}");
+        let (status, cut) = get_json_as(&gate.app, Some(&gate.auth), &format!("{uri}?limit=1")).await;
+        assert_eq!((status, cut["commits"].as_array().map(Vec::len)), (StatusCode::OK, Some(1)), "{cut}");
+        assert_eq!(get_json_as(&gate.app, Some(&gate.auth), &format!("{uri}?limit=0")).await.0, StatusCode::BAD_REQUEST, "a limit of 0 is refused");
     }
 
     /// release-why-allowed REQ-RWA-004: the MCP tool `explain_change_release` gives the answer REST gives, and a caller without the right
