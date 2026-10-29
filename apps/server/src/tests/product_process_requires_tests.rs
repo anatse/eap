@@ -574,6 +574,30 @@ use super::*;
         assert_eq!(get_json_as(&gate.app, Some(&gate.auth), &unknown).await.0, StatusCode::NOT_FOUND);
     }
 
+    /// release-why-allowed REQ-RWA-004: the MCP tool `explain_change_release` gives the answer REST gives, and a caller without the right
+    /// to read the repository gets nothing.
+    ///
+    /// It was red on a master without the tool: `tools/call` answered an error for an unknown tool.
+    #[tokio::test]
+    async fn the_mcp_release_explanation_is_the_answer_of_rest_and_refuses_a_stranger() {
+        let gate = Gate::start(CHECKED_IN.to_owned()).await;
+        let sha = gate.link_commit("agent/requires-gate/release-mcp").await;
+        gate.post_check_in("architecture/conformance", &sha, "success").await;
+        let uri = format!("/repos/{}/changes/{}/release-explanation", gate.repo_id.as_uuid(), gate.change_id);
+        let (status, rest) = get_json_as(&gate.app, Some(&gate.auth), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{rest}");
+
+        let arguments = serde_json::json!({ "repo_id": gate.repo_id.as_uuid(), "repository_change_id": gate.change_id });
+        let mcp = output(&gate.tool("explain_change_release", arguments.clone()).await);
+        assert_eq!(mcp, rest, "REST and MCP give one answer");
+        assert_eq!(mcp["commits"][0]["evidence"][0]["predicate_type"], "check.completed", "{mcp}");
+
+        let stranger = auth::pat::create(&gate.state.db_pool, &format!("release-stranger-{}", Uuid::new_v4()), "a stranger", None).await.unwrap().token;
+        let denied = mcp_call_tool(&gate.app, &gate.mcp_session, Some(&format!("Bearer {stranger}")), "explain_change_release", arguments).await;
+        assert!(denied["error"].is_object() || denied["result"]["isError"] == serde_json::json!(true), "{denied}");
+        assert!(!denied.to_string().contains("check.completed"), "the refusal carries no evidence: {denied}");
+    }
+
     /// evidence-producers REQ-EVP-002, task 1.3: every reviewer decision on a merge request is also a statement about the
     /// commit that was the MR's head when it was made. A decision on a later head is a new row; nothing earlier is replaced,
     /// although `mr_review` itself keeps one row per reviewer.

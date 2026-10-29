@@ -2241,7 +2241,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     // Read-only: which build and schema this backend runs, so a run can tell a stale server from a bug.
     "get_backend_build_info",
     "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
-    "get_spec_change", "get_change_trace", "list_evidence", "preview_spec_change_adoption", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "get_work_graph", "get_change_set", "list_product_process_executions",
+    "get_spec_change", "get_change_trace", "list_evidence", "preview_spec_change_adoption", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "get_work_graph", "get_change_set", "list_product_process_executions", "explain_change_release",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
     "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
@@ -3789,6 +3789,16 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ObjectOutput>, McpError> {
         self.list_product_process_executions_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
+    }
+
+    /// Why a change is merged and allowed, in one answer (release-why-allowed).
+    #[tool(name = "explain_change_release", description = "Why a repository change is merged and allowed: its merge requests, its commits with the Run and task that wrote each and the Evidence stated about it, and every transition of each pinned process execution with the requirements it closes or leaves open. A change that is not merged gets the same answer with merged false; one without an execution gets executions []")]
+    async fn explain_change_release(
+        &self,
+        Parameters(params): Parameters<ExplainChangeReleaseParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.explain_change_release_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     /// Lists validated Git product-process definitions, preserving whether a profile reference is pinned.

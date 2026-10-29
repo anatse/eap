@@ -268,6 +268,26 @@ impl AgentGateway {
         Ok(Json(serde_json::json!({"executions": executions})))
     }
 
+    /// `release-why-allowed` (REQ-RWA-004): the answer REST gives at `/repos/{id}/changes/{change_id}/release-explanation`.
+    pub(crate) async fn explain_change_release_impl(&self, params: ExplainChangeReleaseParams, parts: http::request::Parts) -> Result<Json<serde_json::Value>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.check_tool_allowed(&claims, "explain_change_release")?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorizer
+            .enforce(&claims, Resource::Repository(repo_id), Action::Read)
+            .await
+            .map_err(|_| McpError::invalid_request("repository change is not readable", None))?;
+        let explanation = self
+            .spec
+            .explain_change_release(repo_id, params.repository_change_id)
+            .await
+            .map_err(|error| match error {
+                common::Error::NotFound(_) => McpError::invalid_params("repository change not found", None),
+                other => McpError::internal_error(format!("failed to explain the release of the change: {other}"), None),
+            })?;
+        serde_json::to_value(explanation).map(Json).map_err(|error| McpError::internal_error(format!("failed to encode the explanation: {error}"), None))
+    }
+
     pub(crate) async fn list_product_process_definitions_impl(&self, params: ListProductProcessDefinitionsParams, parts: http::request::Parts) -> Result<Json<serde_json::Value>, McpError> {
         let claims = self.authenticate(&parts).await?;
         self.check_tool_allowed(&claims, "list_product_process_definitions")?;
