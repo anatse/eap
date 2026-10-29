@@ -546,6 +546,34 @@ use super::*;
 
     }
 
+    /// release-why-allowed REQ-RWA-001, REQ-RWA-002, REQ-RWA-004 (RWA-D5): the answer reads the commits, their Evidence and the pinned
+    /// process of a change that is not merged yet, and it is read-only for a person with read access alone.
+    #[tokio::test]
+    async fn the_release_explanation_names_the_commits_the_evidence_and_every_transition_of_the_pinned_process() {
+        let gate = Gate::start(CHECKED_IN.to_owned()).await;
+        let sha = gate.link_commit("agent/requires-gate/release").await;
+        gate.post_check_in("architecture/conformance", &sha, "success").await;
+        let uri = format!("/repos/{}/changes/{}/release-explanation", gate.repo_id.as_uuid(), gate.change_id);
+
+        let (status, answer) = get_json_as(&gate.app, Some(&gate.auth), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["merged"], false, "a change that is not merged still gets the answer, marked: {answer}");
+        assert_eq!(answer["commits"][0]["commit"], sha.as_str(), "{answer}");
+        assert_eq!(answer["commits"][0]["evidence"][0]["predicate_type"], "check.completed", "{answer}");
+        assert_eq!(answer["executions"].as_array().unwrap().len(), 1, "{answer}");
+        let transitions = answer["executions"][0]["transitions"].as_array().unwrap();
+        assert_eq!(transitions.len(), 9, "every transition of the pinned definition is explained: {answer}");
+        let checks = transitions.iter().find(|transition| transition["transition_id"] == "checks_to_dev_verification").unwrap();
+        assert_eq!(checks["requirements"][0]["closed"], true, "{checks}");
+        assert_eq!(checks["requirements"][1]["closed"], false, "the traceability check is not stated yet: {checks}");
+
+        let stranger = authenticated_as(&gate.state.db_pool, "no-acl-release-stranger").await;
+        assert_eq!(get_json_as(&gate.app, None, &uri).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(get_json_as(&gate.app, Some(&stranger), &uri).await.0, StatusCode::FORBIDDEN, "a valid PAT without repository ACL must not read the answer");
+        let unknown = format!("/repos/{}/changes/{}/release-explanation", gate.repo_id.as_uuid(), Uuid::new_v4());
+        assert_eq!(get_json_as(&gate.app, Some(&gate.auth), &unknown).await.0, StatusCode::NOT_FOUND);
+    }
+
     /// evidence-producers REQ-EVP-002, task 1.3: every reviewer decision on a merge request is also a statement about the
     /// commit that was the MR's head when it was made. A decision on a later head is a new row; nothing earlier is replaced,
     /// although `mr_review` itself keeps one row per reviewer.

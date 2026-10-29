@@ -852,6 +852,24 @@ pub async fn explain_product_process_transition(
     }
 }
 
+/// `release-why-allowed` (REQ-RWA-001, REQ-RWA-002, REQ-RWA-004): why a change is merged and allowed, in one answer.
+pub async fn explain_change_release(
+    State(state): State<AppState>, headers: HeaderMap, Path((repo_uuid, change_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let repo_id = RepoId::new(repo_uuid);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Read).await {
+        return authn::forbidden(error);
+    }
+    match state.spec.explain_change_release(repo_id, change_id).await {
+        Ok(explanation) => Json(explanation).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProductProcessExecutionCommandRequest {

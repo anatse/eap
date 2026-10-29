@@ -722,6 +722,31 @@ async fn unmet_transition_requirements(
 }
 
 /// The commits linked to a change through `agent_provenance` and every Evidence row about them, for the gate and for its explanation.
+/// The reading of one transition over the commits and Evidence of a change: each requirement closed by which rows, or open with which gaps.
+fn explain_transition(process: &ProductProcessDefinition, transition: &crate::ProductProcessTransition, execution_id: Uuid, commits: Vec<String>, evidence: &[metadata::evidence::Evidence]) -> TransitionExplanation {
+    let requirements: Vec<RequirementExplanation> = crate::evaluate_requirements(&transition.requires, &commits, evidence).into_iter().map(|status| match status.state {
+        crate::RequirementState::Met { evidence_ids } => RequirementExplanation {
+            requirement: status.requirement,
+            closed: true,
+            closed_by: evidence_ids.iter().filter_map(|id| evidence.iter().find(|row| row.id == *id)).map(|row| EvidenceRowRef {
+                evidence_id: row.id, commit: row.subject_ref.clone(), predicate_type: row.predicate_type.clone(), produced_at: row.produced_at,
+            }).collect(),
+            gaps: Vec::new(),
+        },
+        crate::RequirementState::Unmet { gaps } => RequirementExplanation { requirement: status.requirement, closed: false, closed_by: Vec::new(), gaps },
+    }).collect();
+    TransitionExplanation {
+        execution_id,
+        transition_id: transition.id.clone(),
+        from: transition.from.clone(),
+        to: transition.to.clone(),
+        enforcement: crate::transition_enforcement(process, transition),
+        requirements_met: requirements.iter().all(|requirement| requirement.closed),
+        commits,
+        requirements,
+    }
+}
+
 async fn change_commits_and_evidence(conn: &mut sqlx::PgConnection, repo_id: Uuid, repository_change_id: Uuid) -> Result<(Vec<String>, Vec<metadata::evidence::Evidence>)> {
     let commits: Vec<String> = sqlx::query_scalar(
         "SELECT commit_sha FROM agent_provenance
@@ -763,6 +788,63 @@ pub struct TransitionExplanation {
     pub requirements_met: bool,
     pub commits: Vec<String>,
     pub requirements: Vec<RequirementExplanation>,
+}
+
+/// A merge request that carried commits of a change, as `release-why-allowed` names it (REQ-RWA-001).
+#[derive(Debug, Clone, Serialize)]
+pub struct ReleaseMergeRequest {
+    pub id: Uuid,
+    pub status: String,
+    pub merged_at: Option<DateTime<Utc>>,
+    pub merge_commit_oid: Option<String>,
+}
+
+/// One Evidence row about a commit, as the release answer carries it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReleaseEvidence {
+    pub evidence_id: Uuid,
+    pub predicate_type: String,
+    pub predicate: serde_json::Value,
+    pub produced_at: DateTime<Utc>,
+}
+
+/// Where a commit came from: the first write of it recorded in `agent_provenance` (REQ-RWA-003). A write made without a Run or a task
+/// names neither, and that absence is part of the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReleaseOrigin {
+    pub subject: String,
+    pub token_kind: String,
+    pub action: String,
+    pub agent_run_id: Option<Uuid>,
+    pub agent_task_id: Option<Uuid>,
+}
+
+/// One commit of a change with the Evidence stated about it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReleaseCommit {
+    pub commit: String,
+    pub origin: Option<ReleaseOrigin>,
+    pub evidence: Vec<ReleaseEvidence>,
+}
+
+/// One execution of a process over the change, with every transition of its pinned definition explained (REQ-RWA-002).
+#[derive(Debug, Clone, Serialize)]
+pub struct ReleaseExecution {
+    pub execution_id: Uuid,
+    pub process_slug: String,
+    pub current_stage_id: String,
+    pub transitions: Vec<TransitionExplanation>,
+}
+
+/// The answer to "why is this change merged and allowed": what was merged, what is stated about it and how the pinned process reads it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChangeReleaseExplanation {
+    pub repository_change_id: Uuid,
+    pub status: String,
+    pub merged: bool,
+    pub merge_requests: Vec<ReleaseMergeRequest>,
+    pub commits: Vec<ReleaseCommit>,
+    pub executions: Vec<ReleaseExecution>,
 }
 
 /// The refusal of a transition whose `requires` are not closed: it names the transition and every unmet requirement with its gaps.
@@ -1254,27 +1336,52 @@ impl SpecStore {
             .ok_or_else(|| Error::NotFound(format!("transition {transition_id} is not in the pinned definition of the execution")))?;
         let mut conn = self.db_pool.acquire().await.map_err(|error| Error::Other(format!("failed to acquire a connection: {error}")))?;
         let (commits, evidence) = change_commits_and_evidence(&mut conn, repo_id.as_uuid(), execution.repository_change_id).await?;
-        let requirements: Vec<RequirementExplanation> = crate::evaluate_requirements(&transition.requires, &commits, &evidence).into_iter().map(|status| match status.state {
-            crate::RequirementState::Met { evidence_ids } => RequirementExplanation {
-                requirement: status.requirement,
-                closed: true,
-                closed_by: evidence_ids.iter().filter_map(|id| evidence.iter().find(|row| row.id == *id)).map(|row| EvidenceRowRef {
-                    evidence_id: row.id, commit: row.subject_ref.clone(), predicate_type: row.predicate_type.clone(), produced_at: row.produced_at,
-                }).collect(),
-                gaps: Vec::new(),
-            },
-            crate::RequirementState::Unmet { gaps } => RequirementExplanation { requirement: status.requirement, closed: false, closed_by: Vec::new(), gaps },
+        Ok(explain_transition(&process, transition, execution_id, commits, &evidence))
+    }
+
+    /// `release-why-allowed` (REQ-RWA-001, REQ-RWA-002): one answer to why a change is merged and allowed. It sums what exists: the merge
+    /// requests and commits of the change, the Evidence stated about the commits, and every transition of each pinned execution read by
+    /// the same rule as `explain_product_process_transition`. A change that is not merged gets the same answer with `merged: false`
+    /// (RWA-D5), and a change without an execution gets `executions: []` (RWA-D4).
+    pub async fn explain_change_release(&self, repo_id: RepoId, repository_change_id: Uuid) -> Result<ChangeReleaseExplanation> {
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM repository_change WHERE id = $1 AND repo_id = $2")
+            .bind(repository_change_id).bind(repo_id.as_uuid()).fetch_optional(&self.db_pool).await
+            .map_err(|error| Error::Other(format!("failed to read the repository change: {error}")))?;
+        let status = RepositoryChangeStatus::from_db_str(&status.ok_or_else(|| Error::NotFound(format!("repository change {repository_change_id} not found")))?);
+        let merge_requests = sqlx::query_as::<_, (Uuid, String, Option<DateTime<Utc>>, Option<String>)>(
+            "SELECT mr.id, mr.status, mr.merged_at, mr.merge_commit_oid
+               FROM merge_request mr
+              WHERE mr.id IN (SELECT merge_request_id FROM agent_provenance WHERE repo_id = $1 AND repository_change_id = $2 AND merge_request_id IS NOT NULL)
+              ORDER BY mr.created_at, mr.id",
+        ).bind(repo_id.as_uuid()).bind(repository_change_id).fetch_all(&self.db_pool).await
+            .map_err(|error| Error::Other(format!("failed to read the merge requests of the change: {error}")))?
+            .into_iter().map(|(id, status, merged_at, merge_commit_oid)| ReleaseMergeRequest { id, status, merged_at, merge_commit_oid }).collect();
+        let mut conn = self.db_pool.acquire().await.map_err(|error| Error::Other(format!("failed to acquire a connection: {error}")))?;
+        let (commit_shas, evidence) = change_commits_and_evidence(&mut conn, repo_id.as_uuid(), repository_change_id).await?;
+        let origins: HashMap<String, ReleaseOrigin> = sqlx::query_as::<_, (String, String, String, String, Option<Uuid>, Option<Uuid>)>(
+            "SELECT DISTINCT ON (commit_sha) commit_sha, subject, token_kind, action, agent_run_id, agent_task_id
+               FROM agent_provenance
+              WHERE repo_id = $1 AND repository_change_id = $2 AND commit_sha IS NOT NULL
+              ORDER BY commit_sha, created_at, id",
+        ).bind(repo_id.as_uuid()).bind(repository_change_id).fetch_all(&mut *conn).await
+            .map_err(|error| Error::Other(format!("failed to read the origin of the commits of the change: {error}")))?
+            .into_iter().map(|(commit, subject, token_kind, action, agent_run_id, agent_task_id)| (commit, ReleaseOrigin { subject, token_kind, action, agent_run_id, agent_task_id })).collect();
+        let commits = commit_shas.iter().map(|commit| ReleaseCommit {
+            commit: commit.clone(),
+            origin: origins.get(commit).cloned(),
+            evidence: evidence.iter().filter(|row| row.subject_ref == *commit).map(|row| ReleaseEvidence {
+                evidence_id: row.id, predicate_type: row.predicate_type.clone(), predicate: row.predicate.clone(), produced_at: row.produced_at,
+            }).collect(),
         }).collect();
-        Ok(TransitionExplanation {
-            execution_id,
-            transition_id: transition.id.clone(),
-            from: transition.from.clone(),
-            to: transition.to.clone(),
-            enforcement: crate::transition_enforcement(&process, transition),
-            requirements_met: requirements.iter().all(|requirement| requirement.closed),
-            commits,
-            requirements,
-        })
+        drop(conn);
+        let mut executions = Vec::new();
+        for execution in self.list_product_process_executions(repo_id, repository_change_id).await? {
+            let process: ProductProcessDefinition = serde_json::from_value(execution.definition.clone())
+                .map_err(|error| Error::Other(format!("pinned product-process definition is invalid: {error}")))?;
+            let transitions = process.transitions.iter().map(|transition| explain_transition(&process, transition, execution.id, commit_shas.clone(), &evidence)).collect();
+            executions.push(ReleaseExecution { execution_id: execution.id, process_slug: execution.process_slug.clone(), current_stage_id: execution.current_stage_id.clone(), transitions });
+        }
+        Ok(ChangeReleaseExplanation { repository_change_id, status: status.as_str().to_owned(), merged: status == RepositoryChangeStatus::Merged, merge_requests, commits, executions })
     }
 
     pub async fn list_product_process_executions(&self, repo_id: RepoId, repository_change_id: Uuid) -> Result<Vec<StoredProductProcessExecution>> {
@@ -4154,6 +4261,101 @@ mod tests {
         let merged = store.reconcile_repository_change(system_id, "lifecycle-test", repo_id).await.unwrap();
         assert_eq!(merged.repository_change.status, RepositoryChangeStatus::Merged);
         assert_eq!(store.reconcile_repository_change(system_id, "lifecycle-test", repo_id).await.unwrap().repository_change.status, RepositoryChangeStatus::Merged);
+    }
+
+    async fn record_check(pool: &sqlx::PgPool, repo_id: RepoId, sha: &str, context: &str, repository_change_id: Uuid, agent_task_id: Uuid) -> Uuid {
+        metadata::evidence::record(pool, &metadata::evidence::NewEvidence {
+            repo_id,
+            subject_kind: metadata::evidence::SubjectKind::Commit,
+            subject_ref: sha.to_owned(),
+            predicate_type: "check.completed".to_owned(),
+            predicate: serde_json::json!({ "context": context, "conclusion": "success" }),
+            produced_by_kind: metadata::evidence::ProducerKind::ExternalSystem,
+            produced_by_id: "mr_status_check".to_owned(),
+            repository_change_id: Some(repository_change_id),
+            agent_task_id: Some(agent_task_id),
+        }).await.unwrap().id
+    }
+
+    /// release-why-allowed REQ-RWA-001, REQ-RWA-002: a merged change with two commits answers with its merge requests, its commits with
+    /// their Evidence, and every transition of the pinned process with the rows that close each requirement and the gap that leaves one open.
+    #[tokio::test]
+    async fn a_merged_change_explains_what_was_merged_and_why_its_process_allows_it() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, system_id, repo_id, repository_change_id, agent_task_id) = lifecycle_fixture(&pool).await;
+        let (first, first_mr) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "rwa-a").await;
+        let (second, second_mr) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "rwa-b").await;
+        let architecture_first = record_check(&pool, repo_id, &first, "architecture/conformance", repository_change_id, agent_task_id).await;
+        let traceability_first = record_check(&pool, repo_id, &first, "spec/traceability", repository_change_id, agent_task_id).await;
+        let architecture_second = record_check(&pool, repo_id, &second, "architecture/conformance", repository_change_id, agent_task_id).await;
+        for mr in [first_mr, second_mr] {
+            sqlx::query("UPDATE merge_request SET status = 'merged', merge_commit_oid = $2, merged_at = now() WHERE id = $1").bind(mr).bind(format!("merge-{mr}")).execute(&pool).await.unwrap();
+        }
+        for sha in [&first, &second] {
+            insert_success_check(&pool, repo_id, sha, "success").await;
+        }
+        let merged = store.reconcile_repository_change(system_id, "lifecycle-test", repo_id).await.unwrap();
+        assert_eq!(merged.repository_change.status, RepositoryChangeStatus::Merged, "the fixture is a merged change");
+
+        let process = crate::parse_product_process("ai-product-lifecycle", include_str!("../../../openspec/processes/ai-product-lifecycle.yaml")).unwrap();
+        let execution_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO product_process_execution (id, repo_id, repository_change_id, process_slug, definition_sha, content_sha, schema_version, definition, current_stage_id, idempotency_key, started_by)
+             VALUES ($1, $2, $3, 'ai-product-lifecycle', 'definition-sha', $4, 2, $5, 'checks', 'rwa-1', 'agent-test')",
+        ).bind(execution_id).bind(repo_id.as_uuid()).bind(repository_change_id).bind(&process.content_sha).bind(serde_json::to_value(&process.definition).unwrap())
+            .execute(&pool).await.unwrap();
+
+        let answer = store.explain_change_release(repo_id, repository_change_id).await.unwrap();
+        assert!(answer.merged, "{answer:?}");
+        assert_eq!(answer.status, "MERGED");
+        let mut merge_requests: Vec<Uuid> = answer.merge_requests.iter().map(|mr| mr.id).collect();
+        merge_requests.sort();
+        let mut expected = vec![first_mr, second_mr];
+        expected.sort();
+        assert_eq!(merge_requests, expected, "both merge requests are named");
+        assert!(answer.merge_requests.iter().all(|mr| mr.status == "merged" && mr.merged_at.is_some()), "{answer:?}");
+        let commits: Vec<&str> = answer.commits.iter().map(|commit| commit.commit.as_str()).collect();
+        assert_eq!(commits, [first.as_str(), second.as_str()], "the commits are named in the order they were made");
+        assert_eq!(answer.commits[0].evidence.len(), 2, "the first commit has both check rows: {answer:?}");
+        assert_eq!(answer.commits[1].evidence.len(), 1, "the second commit has one check row: {answer:?}");
+
+        assert_eq!(answer.executions.len(), 1, "{answer:?}");
+        let execution = &answer.executions[0];
+        assert_eq!((execution.execution_id, execution.process_slug.as_str(), execution.current_stage_id.as_str()), (execution_id, "ai-product-lifecycle", "checks"));
+        assert_eq!(execution.transitions.len(), process.definition.transitions.len(), "every transition of the pinned definition is explained");
+        let checks = execution.transitions.iter().find(|transition| transition.transition_id == "checks_to_dev_verification").expect("the checks transition is explained");
+        assert!(!checks.requirements_met, "one commit lacks the traceability check");
+        let architecture = &checks.requirements[0];
+        let mut closed_by: Vec<Uuid> = architecture.closed_by.iter().map(|row| row.evidence_id).collect();
+        closed_by.sort();
+        let mut expected_rows = vec![architecture_first, architecture_second];
+        expected_rows.sort();
+        assert!(architecture.closed && closed_by == expected_rows, "architecture/conformance is closed by one row per commit: {architecture:?}");
+        let traceability = &checks.requirements[1];
+        assert!(!traceability.closed, "{traceability:?}");
+        assert_eq!(traceability.gaps, [crate::RequirementGap::NoStatement { commit: second.clone() }], "the open requirement names the commit without a statement");
+        assert!(traceability.closed_by.is_empty() && traceability_first != architecture_first);
+    }
+
+    /// release-why-allowed REQ-RWA-003: a commit is named with the Run and the task that wrote it; a write made without a Run is named as
+    /// such, not dropped.
+    #[tokio::test]
+    async fn a_commit_of_a_change_is_named_with_the_run_and_task_that_wrote_it() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, _system_id, repo_id, repository_change_id, agent_task_id) = lifecycle_fixture(&pool).await;
+        let (with_run, _) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "rwa-run").await;
+        let (without_run, _) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "rwa-norun").await;
+        let run_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness) VALUES ($1, $2, 'agent-test', 'agent', 'test')")
+            .bind(run_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE agent_provenance SET agent_run_id = $1 WHERE repo_id = $2 AND commit_sha = $3")
+            .bind(run_id).bind(repo_id.as_uuid()).bind(&with_run).execute(&pool).await.unwrap();
+
+        let answer = store.explain_change_release(repo_id, repository_change_id).await.unwrap();
+        let origin = |commit: &str| answer.commits.iter().find(|row| row.commit == commit).unwrap().origin.clone().expect("every commit of the change has an origin row");
+        assert_eq!(origin(&with_run), ReleaseOrigin { subject: "agent-test".into(), token_kind: "agent".into(), action: "propose_file_change".into(), agent_run_id: Some(run_id), agent_task_id: Some(agent_task_id) });
+        assert_eq!(origin(&without_run).agent_run_id, None, "a write without a Run is named without one");
+        assert_eq!(origin(&without_run).agent_task_id, Some(agent_task_id));
     }
 
     #[tokio::test]
