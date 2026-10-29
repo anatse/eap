@@ -52,6 +52,7 @@ mod release_lifecycle;
 mod rest_browse_tests;
 mod route_golden_tests;
 mod routes_tests;
+mod stats_api_tests;
 mod spec_task_fields_tests;
 mod task_binding_adoption_tests;
 mod change_set_from_trace_tests;
