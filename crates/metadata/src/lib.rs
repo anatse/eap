@@ -61,6 +61,7 @@ pub mod role_binding;
 pub mod risk_policy;
 pub mod system_repository;
 pub mod task_reference;
+pub mod stats;
 pub mod task_tracker;
 
 use async_trait::async_trait;
