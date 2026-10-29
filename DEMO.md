@@ -88,9 +88,9 @@ tokens, forking, and the full audit log.
 - **Agent Gateway sandbox validation** (the MCP tool that runs an
   AI-proposed change in an isolated Kubernetes Job) needs a real
   Kubernetes cluster, which this bundle doesn't provision. Every other
-  feature works normally; this one specific tool will report a
-  configuration error if invoked (`APP_VALIDATION_IMAGE_ALLOWLIST` is
-  intentionally left empty — the platform's own fail-closed default).
+  feature works normally. `APP_VALIDATION_IMAGE_ALLOWLIST` is set in
+  `docker-compose.demo.yml` to three public images; that list does not
+  replace the cluster.
 - **Observability** (OpenObserve/OTLP tracing) and **object storage**
   (MinIO) aren't started — neither is required for the application to
   run; they exist in the full contributor dev stack for
@@ -216,9 +216,10 @@ rather than directly.
 
 ## Publishing to Docker Hub
 
-Both images publish under **one** Docker Hub repository
-(`anatolse/entegit`), distinguished by tag — `:server` and `:web` — not
-two separate repositories:
+All images publish under **one** Docker Hub repository
+(`anatolse/entegit`), distinguished by tag, not separate repositories.
+`build_and_push.sh` publishes six tags. This compose file has `build:`
+blocks only for `server` and `web`, so only those two tags come from it:
 
 ```sh
 docker login
