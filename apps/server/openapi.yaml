@@ -6158,6 +6158,59 @@ paths:
           description: Missing or invalid credentials.
         "403":
           description: The caller may not read the node or the repository.
+  /stats/compare:
+    get:
+      operationId: compareStats
+      summary: The children of an organization node side by side, with a leader per metric (stats-dashboard, REQ-SDB-007).
+      description: >
+        Each direct child of org_id is counted over the repositories of its
+        own subtree that the caller may read, like GET /stats. A child the
+        caller may not read is left out and counted in nodes_skipped.
+
+
+        A leader is named per metric, each on its own, among the children with
+        at least sample_threshold done tasks in the period and a value of that
+        metric. A child below the threshold is listed with
+        leadership.may_lead false and the reason. There is no summed rating.
+        On a tie every tied child is named. Counts are led by the highest,
+        times and cost by the lowest.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: org_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: from
+          in: query
+          required: true
+          description: Start of the period, inclusive (RFC 3339).
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: true
+          description: End of the period, exclusive (RFC 3339). Must be after from.
+          schema:
+            type: string
+            format: date-time
+      responses:
+        "200":
+          description: The comparison.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatsCompareResponse"
+        "400":
+          description: A missing or malformed parameter, or from not before to.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: The caller may not read the parent node.
   /search/commits:
     get:
       operationId: searchCommits
@@ -9713,6 +9766,76 @@ components:
                     type: string
                   runs:
                     type: integer
+    StatsCompareResponse:
+      type: object
+      required: [parent, from, to, sample_threshold, nodes, nodes_skipped, leaders]
+      properties:
+        parent:
+          type: string
+          format: uuid
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        sample_threshold:
+          type: integer
+          description: Done tasks a child needs in the period to be named a leader.
+        nodes_skipped:
+          type: integer
+          description: Children the caller may not read; not in nodes.
+        nodes:
+          type: array
+          items:
+            type: object
+            required: [org_id, name, repositories_counted, repositories_skipped, counters, cycle_time, run_duration, cost, leadership]
+            properties:
+              org_id:
+                type: string
+                format: uuid
+              name:
+                type: string
+              repositories_counted:
+                type: integer
+              repositories_skipped:
+                type: integer
+              counters:
+                $ref: "#/components/schemas/StatsResponse/properties/counters"
+              cycle_time:
+                $ref: "#/components/schemas/StatsDurationSummary"
+              run_duration:
+                $ref: "#/components/schemas/StatsDurationSummary"
+              cost:
+                $ref: "#/components/schemas/StatsResponse/properties/cost"
+              leadership:
+                type: object
+                required: [may_lead]
+                properties:
+                  may_lead:
+                    type: boolean
+                  reason:
+                    type: string
+                    nullable: true
+        leaders:
+          type: array
+          items:
+            type: object
+            required: [metric, lower_is_better, leaders]
+            properties:
+              metric:
+                type: string
+                enum: [tasks_done, merge_requests_merged, specs_implemented, cycle_time_median, run_duration_median, cost_per_task_median]
+              lower_is_better:
+                type: boolean
+              value:
+                type: number
+                nullable: true
+              leaders:
+                type: array
+                items:
+                  type: string
+                  format: uuid
     BackfillStatusResponse:
       type: object
       required: [node_id, concurrency_limit, startup_work_in_progress, running, queued, sweeps]

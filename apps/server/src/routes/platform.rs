@@ -19,4 +19,6 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/cluster/backfills", get(backfill_status::get_backfill_status))
         // `stats-dashboard` REQ-SDB-001/002: the statistics of a period for a node or a repository (`stats_api.rs`).
         .route("/stats", get(stats_api::get_stats))
+        // `stats-dashboard` REQ-SDB-007: the children of a node side by side, a leader per metric (`stats_api.rs`).
+        .route("/stats/compare", get(stats_api::compare_children))
 }

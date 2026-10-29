@@ -364,6 +364,107 @@ pub fn throughput(counters: &PeriodCounters, period: Period) -> Option<Throughpu
     })
 }
 
+/// SDB-D6: a node may lead a metric only with at least this many done tasks in the period.
+pub const LEADER_MIN_TASKS: i64 = 5;
+
+/// The child nodes of `org_id`, for the comparison of siblings (SDB-D3). The synthetic per-repository nodes that repository-scoped role
+/// bindings hang under an organization (`organization.repo_id`, migration 0039) are not nodes of the tree and are left out.
+pub async fn child_nodes(conn: &mut PgConnection, org_id: Uuid) -> Result<Vec<(Uuid, String)>> {
+    sqlx::query_as("SELECT id, name FROM organization WHERE parent_id = $1 AND repo_id IS NULL ORDER BY name, id")
+        .bind(org_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| db("child nodes", e))
+}
+
+/// The metrics a leader is named for, each on its own (SDB-D6): there is no summed rating, because one needs weights nobody has accepted.
+/// The number of agents and the throughput are not here: the first measures size, not performance, and the second is `tasks_done` over
+/// the same period for every node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Metric {
+    TasksDone,
+    MergeRequestsMerged,
+    SpecsImplemented,
+    CycleTimeMedian,
+    RunDurationMedian,
+    CostPerTaskMedian,
+}
+
+impl Metric {
+    pub const ALL: [Metric; 6] = [
+        Metric::TasksDone,
+        Metric::MergeRequestsMerged,
+        Metric::SpecsImplemented,
+        Metric::CycleTimeMedian,
+        Metric::RunDurationMedian,
+        Metric::CostPerTaskMedian,
+    ];
+
+    /// Counts are better higher; times and cost are better lower.
+    pub fn lower_is_better(self) -> bool {
+        matches!(self, Metric::CycleTimeMedian | Metric::RunDurationMedian | Metric::CostPerTaskMedian)
+    }
+}
+
+/// One node's value of every metric. A time or cost is `None` where there is no sample: such a node does not compete for that metric,
+/// it is never read as zero (which would make it the fastest).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NodeValues {
+    pub node: Uuid,
+    pub tasks_done: i64,
+    pub merge_requests_merged: i64,
+    pub specs_implemented: i64,
+    pub cycle_time_median: Option<f64>,
+    pub run_duration_median: Option<f64>,
+    pub cost_per_task_median: Option<f64>,
+}
+
+impl NodeValues {
+    fn value(&self, metric: Metric) -> Option<f64> {
+        match metric {
+            Metric::TasksDone => Some(self.tasks_done as f64),
+            Metric::MergeRequestsMerged => Some(self.merge_requests_merged as f64),
+            Metric::SpecsImplemented => Some(self.specs_implemented as f64),
+            Metric::CycleTimeMedian => self.cycle_time_median,
+            Metric::RunDurationMedian => self.run_duration_median,
+            Metric::CostPerTaskMedian => self.cost_per_task_median,
+        }
+    }
+
+    /// Whether the node has the sample to be named a leader at all (SDB-D6): the same for every metric.
+    pub fn may_lead(&self, min_tasks: i64) -> bool {
+        self.tasks_done >= min_tasks
+    }
+}
+
+/// The leader of one metric among the siblings. More than one node when they tie on the best value; none when no node may lead or has a value.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct MetricLeader {
+    pub metric: Metric,
+    pub lower_is_better: bool,
+    pub value: Option<f64>,
+    pub leaders: Vec<Uuid>,
+}
+
+/// REQ-SDB-007 / SDB-D6: a leader per metric among the nodes with at least `min_tasks` done tasks and a value of that metric.
+pub fn leaders(nodes: &[NodeValues], min_tasks: i64) -> Vec<MetricLeader> {
+    Metric::ALL
+        .iter()
+        .map(|&metric| {
+            let lower_is_better = metric.lower_is_better();
+            let contenders: Vec<(Uuid, f64)> = nodes
+                .iter()
+                .filter(|n| n.may_lead(min_tasks))
+                .filter_map(|n| n.value(metric).map(|v| (n.node, v)))
+                .collect();
+            let best = contenders.iter().map(|&(_, v)| v).reduce(|a, b| if lower_is_better { a.min(b) } else { a.max(b) });
+            let leaders = best.map(|best| contenders.iter().filter(|&&(_, v)| v == best).map(|&(n, _)| n).collect()).unwrap_or_default();
+            MetricLeader { metric, lower_is_better, value: best, leaders }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,5 +746,59 @@ mod tests {
         let counters = PeriodCounters { tasks_done: 62, merge_requests_merged: 31, ..PeriodCounters::default() };
         assert_eq!(throughput(&counters, period), Some(Throughput { tasks_done_per_day: 2.0, merge_requests_merged_per_day: 1.0 }));
         assert_eq!(throughput(&counters, Period { from: period.from, to: period.from }), None);
+    }
+
+    fn node(n: u128, tasks: i64, mrs: i64, cycle: Option<f64>) -> NodeValues {
+        NodeValues {
+            node: Uuid::from_u128(n),
+            tasks_done: tasks,
+            merge_requests_merged: mrs,
+            specs_implemented: 0,
+            cycle_time_median: cycle,
+            run_duration_median: None,
+            cost_per_task_median: None,
+        }
+    }
+
+    fn leader(result: &[MetricLeader], metric: Metric) -> (Option<f64>, Vec<u128>) {
+        let found = result.iter().find(|l| l.metric == metric).unwrap();
+        (found.value, found.leaders.iter().map(Uuid::as_u128).collect())
+    }
+
+    /// REQ-SDB-007 / SDB-D6: a count is led by the highest, a time by the lowest, and a node under the threshold leads nothing even when it has the
+    /// best value -- here the fastest node did only four tasks.
+    #[test]
+    fn the_leader_of_a_metric_is_the_best_node_with_enough_done_tasks() {
+        let nodes = [node(1, 5, 1, Some(7200.0)), node(2, 9, 3, Some(3600.0)), node(3, 4, 99, Some(60.0))];
+
+        let result = leaders(&nodes, LEADER_MIN_TASKS);
+
+        assert_eq!(leader(&result, Metric::TasksDone), (Some(9.0), vec![2]), "the most tasks");
+        assert_eq!(leader(&result, Metric::MergeRequestsMerged), (Some(3.0), vec![2]), "node 3 merged 99 but did four tasks");
+        assert_eq!(leader(&result, Metric::CycleTimeMedian), (Some(3600.0), vec![2]), "the lowest time, not node 3's 60 s");
+        assert!(result.iter().find(|l| l.metric == Metric::CycleTimeMedian).unwrap().lower_is_better);
+        assert!(!result.iter().find(|l| l.metric == Metric::TasksDone).unwrap().lower_is_better);
+    }
+
+    /// The threshold is "at least five": a node with exactly five may lead, a node with four may not.
+    #[test]
+    fn exactly_the_threshold_may_lead_and_one_task_less_may_not() {
+        let at = leaders(&[node(1, 5, 0, None), node(2, 1, 0, None)], 5);
+        let under = leaders(&[node(1, 4, 0, None), node(2, 1, 0, None)], 5);
+
+        assert_eq!(leader(&at, Metric::TasksDone), (Some(5.0), vec![1]));
+        assert_eq!(leader(&under, Metric::TasksDone), (None, vec![]), "nobody has the sample, so nobody is named");
+    }
+
+    /// A node with no sample of a time metric does not compete for it: it is not the fastest for having no time. A tie names every tied node.
+    #[test]
+    fn a_node_without_a_value_does_not_compete_and_a_tie_names_every_tied_node() {
+        let nodes = [node(1, 6, 2, None), node(2, 6, 2, Some(100.0)), node(3, 6, 2, Some(100.0)), node(4, 6, 1, Some(500.0))];
+
+        let result = leaders(&nodes, LEADER_MIN_TASKS);
+
+        assert_eq!(leader(&result, Metric::CycleTimeMedian), (Some(100.0), vec![2, 3]), "node 1 has no cycle time and is not the fastest");
+        assert_eq!(leader(&result, Metric::MergeRequestsMerged), (Some(2.0), vec![1, 2, 3]));
+        assert_eq!(leader(&result, Metric::RunDurationMedian), (None, vec![]), "no node has a run duration");
     }
 }
