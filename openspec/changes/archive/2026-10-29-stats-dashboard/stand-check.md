@@ -28,4 +28,4 @@
 - e2e `web/e2e/stats.spec.ts` написан и не запускался.
 - Полный тестовый бинарник `server` не запускался; на чистом master красны два теста, не связанные с этой работой: `routes_tests::every_gated_route_rejects_an_unauthenticated_request` (падает на `GET /mcp-connections/{id}`) и `route_golden_tests::the_route_table_answers_as_the_golden_file_records` (устарел golden для чужих маршрутов).
 - Нагрузка на объёме больше нынешнего; граница периода у длительности run'а (`finished_at`) и у задачи (`completed_at`) разная.
-- Решения D12–D15 пользователем не подтверждены.
+- Решения D12–D15 были не подтверждены на момент проверки; пользователь принял их 2026-10-29 после слияния заметки.

@@ -81,10 +81,11 @@ change самодостаточен. Порядок фиксируется в д
 | `lifecycle-test` | 3 | архив `lifecycle-test` (REQ-LCT-001…003) |
 | `condition-to-requires` | 5 | архивы `condition-to-requires` (REQ-CTR-007…009) и `checks-by-check-runs` (REQ-CTR-010, 011; REQ-CTR-007 изменён) |
 | `release-why-allowed` | 5 | архив `release-why-allowed` (REQ-RWA-001…005) |
+| `stats-dashboard` | 8 | архив `stats-dashboard` (REQ-SDB-001…008) |
 | `model-gateway` | 10 | архив `model-gateway` (REQ-MGW-001…010) |
 | `workspace-boundaries` | 2 | архив `model-gateway` (REQ-WSB-001…002) |
 
-Всего 194 требования в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
+Всего 202 требования в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
 стабильные идентификаторы, хотя бы один сценарий у каждого требования,
 непустой Purpose у каждой capability.
 
