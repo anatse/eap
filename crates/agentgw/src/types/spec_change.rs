@@ -26,6 +26,12 @@ pub struct ListProductProcessExecutionsParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExplainChangeReleaseParams {
+    pub repo_id: Uuid,
+    pub repository_change_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListProductProcessDefinitionsParams {
     pub repo_id: Uuid,
 }
