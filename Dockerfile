@@ -56,6 +56,8 @@ COPY crates/common/Cargo.toml crates/common/Cargo.toml
 COPY crates/git/Cargo.toml crates/git/Cargo.toml
 COPY crates/intelligence/Cargo.toml crates/intelligence/Cargo.toml
 COPY crates/metadata/Cargo.toml crates/metadata/Cargo.toml
+COPY crates/model-core/Cargo.toml crates/model-core/Cargo.toml
+COPY crates/rig-runtime/Cargo.toml crates/rig-runtime/Cargo.toml
 COPY crates/plugin/Cargo.toml crates/plugin/Cargo.toml
 COPY crates/search/Cargo.toml crates/search/Cargo.toml
 COPY crates/secrets/Cargo.toml crates/secrets/Cargo.toml
