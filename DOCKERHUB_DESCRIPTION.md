@@ -12,6 +12,7 @@
 | `anatolse/entegit:web` | Веб-интерфейс React, раздаваемый nginx |
 | `anatolse/entegit:server-intelligence` | Сервер с включённой моделью для семантического поиска |
 | `anatolse/entegit:agent-controller` | Опциональный Kubernetes controller managed-агентов |
+| `anatolse/entegit:model-gateway` | Шлюз моделей для управляемых worker'ов; слушает порт 8081 |
 | `anatolse/entegit:managed-agent-worker` | Worker для Kubernetes Jobs; содержит Rust/Cargo и Git |
 
 ## Быстрый запуск
@@ -36,6 +37,13 @@ docker compose logs -f server
 Порты: 5173 — web; 8080 — API/HTTP Git; 2233 — SSH Git; 8081 — Keycloak; 5432 — Postgres; 8200 — Vault; 9092 — Kafka API Redpanda. Данные сохраняются в Docker volumes. Остановка без удаления данных: `docker compose down`; полный сброс: `docker compose down -v`.
 
 Семантический поиск выключен по умолчанию. В стандартном server image нет скачивания модели при запуске. Для варианта с моделью поменяйте тег server на `server-intelligence`, удалите bind mount модели из Compose и установите `APP_INTELLIGENCE_ENABLED: "true"`. Managed-agent images не запускаются этим demo Compose: им нужен Kubernetes и настроенные deployment, provider и agent profiles. Для worker profile закрепляйте образ по digest, а не по изменяемому тегу.
+
+## Ограничения
+
+- Образ `server` собран `FROM scratch`. Оболочка есть только BusyBox `sh` для git-хуков. Для отладки начните с `docker compose logs server`.
+- Открыть сервис под другим именем (LAN IP, домен) можно, если добавить это имя в `APP_MCP_ALLOWED_HOSTS` у сервиса `server` в `docker-compose.yml`. Иначе `/mcp` отвечает `rejected request with disallowed Host header`. По умолчанию разрешены `localhost,127.0.0.1,::1`.
+- Проверка изменений агента в песочнице (Agent Gateway sandbox validation) требует кластер Kubernetes, которого в этом compose нет.
+- Образы managed-агентов (`agent-controller`, `managed-agent-worker`, `model-gateway`) этим compose не запускаются: им нужен Kubernetes.
 
 ## Файл 1: docker-compose.yml
 
@@ -192,6 +200,9 @@ services:
       APP_VAULT_TRANSIT_KEY_NAME: platform-secrets-kek
       APP_GIT_CLONE_BASE_URL: http://127.0.0.1:8080
       APP_VALIDATION_IMAGE_ALLOWLIST: "docker.io/alpine/git:latest,docker.io/library/rust:1.98.1-slim-trixie,docker.io/library/node:22-bookworm-slim"
+      # rmcp's DNS-rebinding guard on POST /mcp. Add the host name or LAN IP
+      # the server is reached under, or /mcp rejects the request.
+      APP_MCP_ALLOWED_HOSTS: "${APP_MCP_ALLOWED_HOSTS:-localhost,127.0.0.1,::1}"
       APP_INTELLIGENCE_ENABLED: "${APP_INTELLIGENCE_ENABLED:-false}"
       APP_INTELLIGENCE_BACKFILL_MODE: "${APP_INTELLIGENCE_BACKFILL_MODE:-off}"
       APP_EMBEDDING_MODEL_DIR: /opt/platform/models/multilingual-e5-small
@@ -242,6 +253,7 @@ volumes:
   "clientScopes": [
     {
       "name": "basic",
+      "description": "UI-1a: Keycloak's own built-in scope -- its oidc-sub-mapper is what puts `sub` in the access token. Missing here (a hand-authored realm, not a real export) broke real user login until added -- see tasks/ui-workstream-context.md.",
       "protocol": "openid-connect",
       "attributes": {
         "include.in.token.scope": "false",
@@ -262,6 +274,7 @@ volumes:
     },
     {
       "name": "platform-api-audience",
+      "description": "P1-2: mints a real aud (\"platform-api\") instead of Keycloak's default \"account\" — see tasks/phase-1-context.md",
       "protocol": "openid-connect",
       "attributes": {
         "include.in.token.scope": "true",
@@ -282,9 +295,7 @@ volumes:
       ]
     }
   ],
-  "defaultDefaultClientScopes": [
-    "platform-api-audience"
-  ],
+  "defaultDefaultClientScopes": ["platform-api-audience"],
   "clients": [
     {
       "clientId": "platform-server",
@@ -297,9 +308,7 @@ volumes:
       "directAccessGrantsEnabled": false,
       "redirectUris": [],
       "webOrigins": [],
-      "defaultClientScopes": [
-        "platform-api-audience"
-      ]
+      "defaultClientScopes": ["platform-api-audience"]
     },
     {
       "clientId": "platform-web",
@@ -309,22 +318,9 @@ volumes:
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": false,
-      "redirectUris": [
-        "http://127.0.0.1:5173/*",
-        "http://localhost:5173/*",
-        "https://127.0.0.1:5173/*",
-        "https://localhost:5173/*"
-      ],
-      "webOrigins": [
-        "http://127.0.0.1:5173",
-        "http://localhost:5173",
-        "https://127.0.0.1:5173",
-        "https://localhost:5173"
-      ],
-      "defaultClientScopes": [
-        "platform-api-audience",
-        "basic"
-      ],
+      "redirectUris": ["http://127.0.0.1:5173/*", "http://localhost:5173/*", "https://127.0.0.1:5173/*", "https://localhost:5173/*"],
+      "webOrigins": ["http://127.0.0.1:5173", "http://localhost:5173", "https://127.0.0.1:5173", "https://localhost:5173"],
+      "defaultClientScopes": ["platform-api-audience", "basic"],
       "attributes": {
         "pkce.code.challenge.method": "S256"
       }
@@ -336,11 +332,7 @@ volumes:
       "enabled": true,
       "serviceAccountClientId": "platform-server",
       "clientRoles": {
-        "realm-management": [
-          "view-users",
-          "query-users",
-          "query-groups"
-        ]
+        "realm-management": ["view-users", "query-users", "query-groups"]
       }
     },
     {
