@@ -1,4 +1,4 @@
-import type { StatsCompareResponse, StatsFigure, StatsMetric, StatsNode, StatsResponse } from "@/api";
+import type { StatsCompareResponse, StatsDuration, StatsFigure, StatsMetric, StatsNode, StatsResponse } from "@/api";
 
 /// What the statistics page shows, decided here and not in the components, so a test can pin it without a browser.
 
@@ -39,6 +39,65 @@ export function hasNoActivity(stats: StatsResponse): boolean {
   const c = stats.counters;
   const runs = stats.breakdown.models.reduce((sum, m) => sum + m.runs, 0);
   return c.tasks_done + c.specs_implemented + c.merge_requests_merged + runs === 0;
+}
+
+export interface SpecSplit {
+  bySpec: number;
+  outside: number;
+  /// Whole percent of the tasks done under specifications; the outside share is its complement, so the two always add up to 100. `null` for no task.
+  bySpecPercent: number | null;
+}
+
+/// How the done tasks divide between planned work (under a specification) and the rest. Both counts are the server's; only the share is derived.
+export function specSplit(stats: StatsResponse): SpecSplit {
+  const bySpec = stats.counters.tasks_done_by_spec;
+  const outside = stats.counters.tasks_done_outside_spec;
+  const total = bySpec + outside;
+  return { bySpec, outside, bySpecPercent: total === 0 ? null : Math.round((bySpec / total) * 100) };
+}
+
+/// How far the typical (median) duration reaches toward the slow end (p90), 0 to 1; `null` when either is missing.
+export function medianShare(summary: StatsDuration): number | null {
+  const { median_seconds: median, p90_seconds: p90 } = summary;
+  if (median === null || p90 === null || p90 <= 0) return null;
+  return Math.min(1, median / p90);
+}
+
+export interface ModelRow {
+  key: string;
+  provider: string | null;
+  modelId: string | null;
+  runs: number;
+  /// Bar length as a share of the busiest model, 0 to 1.
+  share: number;
+}
+
+export interface WorkSummary {
+  rows: ModelRow[];
+  /// Models left out of `rows`.
+  others: number;
+  models: number;
+  /// Runs of external agents working under a human token, which no agent or model row holds.
+  humanTokenRuns: number;
+}
+
+/// The models that did the most runs, busiest first, and the totals the page names next to them.
+export function workSummary(stats: StatsResponse, limit = 5): WorkSummary {
+  const models = [...stats.breakdown.models].sort((a, b) => b.runs - a.runs);
+  const busiest = models[0]?.runs ?? 0;
+  const rows = models.slice(0, limit).map((m) => ({
+    key: `${m.provider}/${m.model_id}`,
+    provider: m.provider,
+    modelId: m.model_id,
+    runs: m.runs,
+    share: busiest > 0 ? m.runs / busiest : 0,
+  }));
+  return {
+    rows,
+    others: models.length - rows.length,
+    models: models.length,
+    humanTokenRuns: stats.breakdown.human_token_runs.reduce((sum, h) => sum + h.runs, 0),
+  };
 }
 
 export type DurationUnit = "s" | "min" | "h" | "d";
