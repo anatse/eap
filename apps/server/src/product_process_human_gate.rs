@@ -60,74 +60,16 @@ async fn handle(payload: &[u8], pool: &PgPool) -> HandlerOutcome {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
-    use rdkafka::admin::{AdminClient, AdminOptions};
-    use rdkafka::consumer::BaseConsumer;
-    use rdkafka::ClientConfig;
-    use std::time::Duration;
-
-    const BROKERS: &str = "127.0.0.1:9092";
-
-    /// Stops the consumer task and deletes the two topics the test names, also when an assertion fails. A fresh thread and runtime:
-    /// `drop` is sync and may run inside the `#[tokio::test]` runtime.
-    struct Cleanup {
-        topics: Vec<String>,
-        task: tokio::task::AbortHandle,
-    }
-
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            self.task.abort();
-            let topics = std::mem::take(&mut self.topics);
-            // Joined: a detached thread dies with the test process before the delete lands and the topics stay on the broker.
-            let _ = std::thread::spawn(move || {
-                let Ok(admin) = ClientConfig::new().set("bootstrap.servers", BROKERS).create::<AdminClient<rdkafka::client::DefaultClientContext>>() else { return };
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-                let names: Vec<&str> = topics.iter().map(String::as_str).collect();
-                for _ in 0..3 {
-                    std::thread::sleep(Duration::from_millis(500));
-                    let _ = rt.block_on(admin.delete_topics(&names, &AdminOptions::new()));
-                }
-            })
-            .join();
-        }
-    }
-
-    async fn topic_exists(topic: &str) -> bool {
-        let topic = topic.to_string();
-        tokio::task::spawn_blocking(move || {
-            let probe: BaseConsumer = ClientConfig::new().set("bootstrap.servers", BROKERS).set("group.id", "human-gate-topic-probe").create().unwrap();
-            let metadata = rdkafka::consumer::Consumer::fetch_metadata(&probe, Some(&topic), Duration::from_secs(3)).unwrap();
-            metadata.topics().iter().any(|t| t.name() == topic && t.error().is_none())
-        })
-        .await
-        .unwrap()
-    }
 
     /// On a fresh broker nothing creates the topic the consumer reads: it is not in `events::ALL_DOMAIN_EVENT_TOPICS`, and it appears
-    /// only when something publishes to it. Until then the consumer subscribes to a topic that is not there and the group stays dead.
-    /// The consumer must provision its own source topic, as it already does for the dead-letter one.
+    /// only when something publishes to it.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_consumer_provisions_the_topic_it_reads() {
-        let suffix = Uuid::new_v4();
-        let topic = format!("human-gate-topic-test-{suffix}");
-        let dlq_topic = format!("{topic}.dlq");
-        let pool = test_support::ephemeral_db_pool().await;
-        assert!(!topic_exists(&topic).await, "the fixture topic must not exist before the consumer starts");
-
-        let task = spawn_consumer_on(BROKERS, &topic, &format!("human-gate-topic-test-group-{suffix}"), &dlq_topic, pool);
-        let _cleanup = Cleanup { topics: vec![topic.clone(), dlq_topic], task: task.abort_handle() };
-
-        let mut provisioned = false;
-        for _ in 0..20 {
-            if topic_exists(&topic).await {
-                provisioned = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        assert!(provisioned, "the consumer started on a missing topic and never provisioned it");
+        crate::dlq::source_topic_test::assert_consumer_provisions_its_topic("human-gate-topic", |brokers, topic, group_id, dlq_topic, pool| {
+            spawn_consumer_on(brokers, topic, group_id, dlq_topic, pool)
+        })
+        .await;
     }
 }
