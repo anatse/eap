@@ -172,7 +172,7 @@ async fn dead_letter(publisher: &EventProducer, dlq_topic: &str, payload: &[u8],
 /// own small copy rather than a shared dependency, since this module is
 /// deliberately generic over event types and shouldn't need to know about
 /// `events.rs`'s specific ones.
-async fn ensure_topic_exists(brokers: &str, topic: &str) -> Result<(), String> {
+pub(crate) async fn ensure_topic_exists(brokers: &str, topic: &str) -> Result<(), String> {
     let admin: AdminClient<rdkafka::client::DefaultClientContext> =
         ClientConfig::new().set("bootstrap.servers", brokers).create().map_err(|e| format!("failed to construct Kafka admin client: {e}"))?;
 
@@ -183,7 +183,7 @@ async fn ensure_topic_exists(brokers: &str, topic: &str) -> Result<(), String> {
         match result {
             Ok(_) => {}
             Err((topic, err)) if err.to_string().contains("already exists") => {
-                tracing::debug!(topic = %topic, "DLQ topic already existed");
+                tracing::debug!(topic = %topic, "topic already existed");
             }
             Err((topic, err)) => return Err(format!("failed to create topic {topic}: {err}")),
         }
