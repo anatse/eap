@@ -29,6 +29,9 @@ pub struct ListProductProcessExecutionsParams {
 pub struct ExplainChangeReleaseParams {
     pub repo_id: Uuid,
     pub repository_change_id: Uuid,
+    /// How many of the last merge requests and commits to return. Defaults to 50, at most 500; the answer names the totals.
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

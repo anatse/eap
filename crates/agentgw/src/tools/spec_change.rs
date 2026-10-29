@@ -279,10 +279,11 @@ impl AgentGateway {
             .map_err(|_| McpError::invalid_request("repository change is not readable", None))?;
         let explanation = self
             .spec
-            .explain_change_release(repo_id, params.repository_change_id, None)
+            .explain_change_release(repo_id, params.repository_change_id, params.limit)
             .await
             .map_err(|error| match error {
                 common::Error::NotFound(_) => McpError::invalid_params("repository change not found", None),
+                common::Error::InvalidInput(message) => McpError::invalid_params(message, None),
                 other => McpError::internal_error(format!("failed to explain the release of the change: {other}"), None),
             })?;
         serde_json::to_value(explanation).map(Json).map_err(|error| McpError::internal_error(format!("failed to encode the explanation: {error}"), None))

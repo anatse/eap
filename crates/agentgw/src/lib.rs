@@ -3792,7 +3792,7 @@ impl AgentGateway {
     }
 
     /// Why a change is merged and allowed, in one answer (release-why-allowed).
-    #[tool(name = "explain_change_release", description = "Why a repository change is merged and allowed: its merge requests, its commits with the Run and task that wrote each and the Evidence stated about it, and every transition of each pinned process execution with the requirements it closes or leaves open. A change that is not merged gets the same answer with merged false; one without an execution gets executions []")]
+    #[tool(name = "explain_change_release", description = "Why a repository change is merged and allowed: its merge requests, its commits with the Run and task that wrote each and the Evidence stated about it, and every transition of each pinned process execution with the requirements it closes or leaves open. A change that is not merged gets the same answer with merged false; one without an execution gets executions []. Merge requests and commits are cut to the last `limit` (default 50, at most 500) and merge_requests_total and commits_total name how many there are")]
     async fn explain_change_release(
         &self,
         Parameters(params): Parameters<ExplainChangeReleaseParams>,
