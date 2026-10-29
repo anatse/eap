@@ -31,6 +31,7 @@ export interface ChangeReleaseExplanation {
   merge_requests: { id: string; status: string; merged_at: string | null; merge_commit_oid: string | null }[];
   commits: {
     commit: string;
+    source?: "provenance" | "merge";
     origin: { subject: string; token_kind: string; action: string; agent_run_id: string | null; agent_task_id: string | null } | null;
     evidence: { evidence_id: string; predicate_type: string; predicate: Record<string, unknown>; produced_at: string }[];
   }[];
