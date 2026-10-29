@@ -1369,8 +1369,9 @@ impl SpecStore {
         ).bind(repo_id.as_uuid()).bind(repository_change_id).fetch_all(&self.db_pool).await
             .map_err(|error| Error::Other(format!("failed to read the merge requests of the change: {error}")))?
             .into_iter().map(|(id, status, merged_at, merge_commit_oid)| ReleaseMergeRequest { id, status, merged_at, merge_commit_oid }).collect();
-        // RWA-D6: the status lags without a `reconcile`, the merge requests are the fact.
-        let merged = !merge_requests.is_empty() && merge_requests.iter().all(|mr| mr.status == "merged");
+        // RWA-D6, RWA-D9: the status lags without a `reconcile`, the merge requests are the fact. One merged and none open; a request
+        // closed without a merge is abandoned and stays in the list with its status.
+        let merged = merge_requests.iter().any(|mr| mr.status == "merged") && merge_requests.iter().all(|mr| mr.status != "open");
         let mut conn = self.db_pool.acquire().await.map_err(|error| Error::Other(format!("failed to acquire a connection: {error}")))?;
         let (commit_shas, evidence) = change_commits_and_evidence(&mut conn, repo_id.as_uuid(), repository_change_id).await?;
         let origins: HashMap<String, ReleaseOrigin> = sqlx::query_as::<_, (String, String, String, String, Option<Uuid>, Option<Uuid>)>(
@@ -4478,6 +4479,26 @@ mod tests {
         let answer = store.explain_change_release(repo_id, repository_change_id, Some(2)).await.unwrap();
         let commits: Vec<&str> = answer.commits.iter().map(|commit| commit.commit.as_str()).collect();
         assert_eq!(commits, ["mmm-middle", "aaa-newest"], "the newest two, oldest of them first: {answer:?}");
+    }
+
+    /// release-why-allowed REQ-RWA-001 (RWA-D9): a merge request closed without a merge does not keep the change unmerged, an open one does.
+    /// It was red when `merged` asked for every merge request to be merged: the stand named the operations change unmerged.
+    #[tokio::test]
+    async fn a_closed_merge_request_does_not_keep_a_change_from_being_merged() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, _system_id, repo_id, repository_change_id, agent_task_id) = lifecycle_fixture(&pool).await;
+        let (_, merged_mr) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "rwa-d9-merged").await;
+        let (_, other_mr) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "rwa-d9-other").await;
+        sqlx::query("UPDATE merge_request SET status = 'merged', merge_commit_oid = 'merge-d9', merged_at = now() WHERE id = $1").bind(merged_mr).execute(&pool).await.unwrap();
+        let open = store.explain_change_release(repo_id, repository_change_id, None).await.unwrap();
+        assert!(!open.merged, "an open merge request keeps the change unmerged: {open:?}");
+        sqlx::query("UPDATE merge_request SET status = 'closed' WHERE id = $1").bind(other_mr).execute(&pool).await.unwrap();
+        let closed = store.explain_change_release(repo_id, repository_change_id, None).await.unwrap();
+        assert!(closed.merged, "a closed merge request is abandoned, not a blocker: {closed:?}");
+        assert_eq!(closed.merge_requests.len(), 2, "the closed merge request stays in the list: {closed:?}");
+        sqlx::query("UPDATE merge_request SET status = 'closed' WHERE id = $1").bind(merged_mr).execute(&pool).await.unwrap();
+        let none_merged = store.explain_change_release(repo_id, repository_change_id, None).await.unwrap();
+        assert!(!none_merged.merged, "no merged merge request, nothing merged: {none_merged:?}");
     }
 
     #[tokio::test]
