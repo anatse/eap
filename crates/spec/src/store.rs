@@ -823,6 +823,8 @@ pub struct ReleaseOrigin {
 #[derive(Debug, Clone, Serialize)]
 pub struct ReleaseCommit {
     pub commit: String,
+    /// `provenance` for a commit written through the platform, `merge` for the merge commit of a merge request (RWA-D7).
+    pub source: String,
     pub origin: Option<ReleaseOrigin>,
     pub evidence: Vec<ReleaseEvidence>,
 }
@@ -1348,7 +1350,7 @@ impl SpecStore {
             .bind(repository_change_id).bind(repo_id.as_uuid()).fetch_optional(&self.db_pool).await
             .map_err(|error| Error::Other(format!("failed to read the repository change: {error}")))?;
         let status = RepositoryChangeStatus::from_db_str(&status.ok_or_else(|| Error::NotFound(format!("repository change {repository_change_id} not found")))?);
-        let merge_requests = sqlx::query_as::<_, (Uuid, String, Option<DateTime<Utc>>, Option<String>)>(
+        let merge_requests: Vec<ReleaseMergeRequest> = sqlx::query_as::<_, (Uuid, String, Option<DateTime<Utc>>, Option<String>)>(
             "SELECT mr.id, mr.status, mr.merged_at, mr.merge_commit_oid
                FROM merge_request mr
               WHERE mr.id IN (SELECT merge_request_id FROM agent_provenance WHERE repo_id = $1 AND repository_change_id = $2 AND merge_request_id IS NOT NULL)
@@ -1356,6 +1358,8 @@ impl SpecStore {
         ).bind(repo_id.as_uuid()).bind(repository_change_id).fetch_all(&self.db_pool).await
             .map_err(|error| Error::Other(format!("failed to read the merge requests of the change: {error}")))?
             .into_iter().map(|(id, status, merged_at, merge_commit_oid)| ReleaseMergeRequest { id, status, merged_at, merge_commit_oid }).collect();
+        // RWA-D6: the status lags without a `reconcile`, the merge requests are the fact.
+        let merged = !merge_requests.is_empty() && merge_requests.iter().all(|mr| mr.status == "merged");
         let mut conn = self.db_pool.acquire().await.map_err(|error| Error::Other(format!("failed to acquire a connection: {error}")))?;
         let (commit_shas, evidence) = change_commits_and_evidence(&mut conn, repo_id.as_uuid(), repository_change_id).await?;
         let origins: HashMap<String, ReleaseOrigin> = sqlx::query_as::<_, (String, String, String, String, Option<Uuid>, Option<Uuid>)>(
@@ -1366,13 +1370,27 @@ impl SpecStore {
         ).bind(repo_id.as_uuid()).bind(repository_change_id).fetch_all(&mut *conn).await
             .map_err(|error| Error::Other(format!("failed to read the origin of the commits of the change: {error}")))?
             .into_iter().map(|(commit, subject, token_kind, action, agent_run_id, agent_task_id)| (commit, ReleaseOrigin { subject, token_kind, action, agent_run_id, agent_task_id })).collect();
-        let commits = commit_shas.iter().map(|commit| ReleaseCommit {
-            commit: commit.clone(),
-            origin: origins.get(commit).cloned(),
-            evidence: evidence.iter().filter(|row| row.subject_ref == *commit).map(|row| ReleaseEvidence {
+        // The merge commits of the merge requests are named too (RWA-D7): a change pushed with git has no commit in `agent_provenance`.
+        // Transitions below keep reading the provenance commits only, as `explain_product_process_transition` does.
+        let merge_shas: Vec<String> = merge_requests.iter().filter_map(|mr| mr.merge_commit_oid.clone()).filter(|oid| !commit_shas.contains(oid)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let merge_evidence = metadata::evidence::list_for_commits(&mut *conn, repo_id, &merge_shas).await?;
+        let release_evidence = |commit: &str, rows: &[metadata::evidence::Evidence]| -> Vec<ReleaseEvidence> {
+            rows.iter().filter(|row| row.subject_ref == commit).map(|row| ReleaseEvidence {
                 evidence_id: row.id, predicate_type: row.predicate_type.clone(), predicate: row.predicate.clone(), produced_at: row.produced_at,
-            }).collect(),
+            }).collect()
+        };
+        let mut commits: Vec<ReleaseCommit> = commit_shas.iter().map(|commit| ReleaseCommit {
+            commit: commit.clone(),
+            source: "provenance".to_owned(),
+            origin: origins.get(commit).cloned(),
+            evidence: release_evidence(commit, &evidence),
         }).collect();
+        commits.extend(merge_shas.iter().map(|commit| ReleaseCommit {
+            commit: commit.clone(),
+            source: "merge".to_owned(),
+            origin: None,
+            evidence: release_evidence(commit, &merge_evidence),
+        }));
         drop(conn);
         let mut executions = Vec::new();
         for execution in self.list_product_process_executions(repo_id, repository_change_id).await? {
@@ -1381,7 +1399,7 @@ impl SpecStore {
             let transitions = process.transitions.iter().map(|transition| explain_transition(&process, transition, execution.id, commit_shas.clone(), &evidence)).collect();
             executions.push(ReleaseExecution { execution_id: execution.id, process_slug: execution.process_slug.clone(), current_stage_id: execution.current_stage_id.clone(), transitions });
         }
-        Ok(ChangeReleaseExplanation { repository_change_id, status: status.as_str().to_owned(), merged: status == RepositoryChangeStatus::Merged, merge_requests, commits, executions })
+        Ok(ChangeReleaseExplanation { repository_change_id, status: status.as_str().to_owned(), merged, merge_requests, commits, executions })
     }
 
     pub async fn list_product_process_executions(&self, repo_id: RepoId, repository_change_id: Uuid) -> Result<Vec<StoredProductProcessExecution>> {
@@ -4314,8 +4332,9 @@ mod tests {
         expected.sort();
         assert_eq!(merge_requests, expected, "both merge requests are named");
         assert!(answer.merge_requests.iter().all(|mr| mr.status == "merged" && mr.merged_at.is_some()), "{answer:?}");
-        let commits: Vec<&str> = answer.commits.iter().map(|commit| commit.commit.as_str()).collect();
+        let commits: Vec<&str> = answer.commits.iter().filter(|commit| commit.source == "provenance").map(|commit| commit.commit.as_str()).collect();
         assert_eq!(commits, [first.as_str(), second.as_str()], "the commits are named in the order they were made");
+        assert_eq!(answer.commits.iter().filter(|commit| commit.source == "merge").count(), 2, "and the merge commit of each merge request after them: {answer:?}");
         assert_eq!(answer.commits[0].evidence.len(), 2, "the first commit has both check rows: {answer:?}");
         assert_eq!(answer.commits[1].evidence.len(), 1, "the second commit has one check row: {answer:?}");
 
@@ -4356,6 +4375,47 @@ mod tests {
         assert_eq!(origin(&with_run), ReleaseOrigin { subject: "agent-test".into(), token_kind: "agent".into(), action: "propose_file_change".into(), agent_run_id: Some(run_id), agent_task_id: Some(agent_task_id) });
         assert_eq!(origin(&without_run).agent_run_id, None, "a write without a Run is named without one");
         assert_eq!(origin(&without_run).agent_task_id, Some(agent_task_id));
+    }
+
+    /// release-why-allowed REQ-RWA-001 (RWA-D6): `merged` is read from the merge requests, not from a status that lags without a
+    /// `reconcile`. The status stays in the answer as it is.
+    #[tokio::test]
+    async fn a_change_is_merged_when_all_its_merge_requests_are_merged_whatever_its_status_says() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, _system_id, repo_id, repository_change_id, agent_task_id) = lifecycle_fixture(&pool).await;
+        let none = store.explain_change_release(repo_id, repository_change_id).await.unwrap();
+        assert!(!none.merged, "a change without merge requests is not merged: {none:?}");
+        let (_, first_mr) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "rwa-m1").await;
+        let (_, second_mr) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "rwa-m2").await;
+        sqlx::query("UPDATE merge_request SET status = 'merged', merge_commit_oid = 'merge-m1', merged_at = now() WHERE id = $1").bind(first_mr).execute(&pool).await.unwrap();
+        let partial = store.explain_change_release(repo_id, repository_change_id).await.unwrap();
+        assert!(!partial.merged, "an open merge request keeps the change unmerged: {partial:?}");
+        sqlx::query("UPDATE merge_request SET status = 'merged', merge_commit_oid = 'merge-m2', merged_at = now() WHERE id = $1").bind(second_mr).execute(&pool).await.unwrap();
+        let all = store.explain_change_release(repo_id, repository_change_id).await.unwrap();
+        assert!(all.merged, "every merge request is merged: {all:?}");
+        assert_ne!(all.status, "MERGED", "the status is reported as stored, it lags without reconcile: {all:?}");
+    }
+
+    /// release-why-allowed REQ-RWA-001, REQ-RWA-003 (RWA-D7): a change whose code was pushed with git has no commit in `agent_provenance`,
+    /// but the merge commit of its merge request carries Evidence, and the answer names it with its source.
+    #[tokio::test]
+    async fn the_merge_commit_of_a_merge_request_is_named_with_its_evidence_and_its_source() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, _system_id, repo_id, repository_change_id, agent_task_id) = lifecycle_fixture(&pool).await;
+        let (provenance_sha, _) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "rwa-prov").await;
+        let (_, git_mr) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, "rwa-git").await;
+        sqlx::query("UPDATE agent_provenance SET commit_sha = NULL WHERE merge_request_id = $1").bind(git_mr).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE merge_request SET status = 'merged', merge_commit_oid = 'merge-git', merged_at = now() WHERE id = $1").bind(git_mr).execute(&pool).await.unwrap();
+        let row = record_check(&pool, repo_id, "merge-git", "architecture/conformance", repository_change_id, agent_task_id).await;
+
+        let answer = store.explain_change_release(repo_id, repository_change_id).await.unwrap();
+        let by_commit = |commit: &str| answer.commits.iter().find(|row| row.commit == commit);
+        let merge = by_commit("merge-git").unwrap_or_else(|| panic!("the merge commit is named: {answer:?}"));
+        assert_eq!(merge.source, "merge");
+        assert_eq!(merge.evidence.iter().map(|evidence| evidence.evidence_id).collect::<Vec<_>>(), [row]);
+        assert!(merge.origin.is_none(), "a merge commit has no provenance row of its own: {merge:?}");
+        assert_eq!(by_commit(&provenance_sha).expect("the provenance commit stays").source, "provenance");
+        assert_eq!(answer.commits.len(), 2, "{answer:?}");
     }
 
     #[tokio::test]
