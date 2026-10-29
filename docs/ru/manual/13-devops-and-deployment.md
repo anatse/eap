@@ -1176,14 +1176,27 @@ Multi-node/гео-репликация тоже не поднимаются — 
 
 ### 13.2.3. Публикация образов
 
-Оба образа публикуются в **один** Docker Hub репозиторий
-(`anatolse/entegit`), различаются тегом — `:server` и `:web`, плюс
-датированные снапшоты (`:server-YYYY.MM.DD`) на каждую публикацию:
+Скрипт `build_and_push.sh` в корне репозитория собирает и публикует шесть
+образов в **один** Docker Hub репозиторий (`docker.io/anatolse/entegit`,
+переопределяется `IMAGE_REPOSITORY`). Образы различаются тегом:
+
+| Тег | Образ |
+|-----|-------|
+| `:server` | сервер (`--target runtime`) |
+| `:web` | веб-интерфейс (`web/Dockerfile`) |
+| `:server-intelligence` | сервер со встроенной embedding-моделью (`--target runtime-intelligence`, необязательный вариант, см. DEMO.md) |
+| `:agent-controller` | контроллер managed-пула (`--target runtime-controller`) |
+| `:model-gateway` | model gateway (`--target runtime-model-gateway`) |
+| `:managed-agent-worker` | эфемерный worker Job (`--target runtime-managed-agent-worker`) |
+
+Все образы собираются до первой публикации: если одна сборка падает, в
+реестр ничего не уходит. Движок контейнеров задаётся `CONTAINER_ENGINE`
+(по умолчанию `podman`). `docker-compose.demo.yml` собирает только `server`
+и `web` и ничего не публикует.
 
 ```sh
-docker login
-docker compose -f docker-compose.demo.yml build
-docker compose -f docker-compose.demo.yml push
+podman login docker.io
+./build_and_push.sh
 ```
 
 `:server`'s runtime-образ собран `FROM scratch` — ни пакетного менеджера,
