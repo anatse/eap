@@ -391,7 +391,17 @@ pub async fn redact_details_for_caller(state: &crate::state::AppState, claims: &
     redacted
 }
 
+/// Every write of a completed check is a new `check.completed` Evidence row (REQ-EVG-002), and the periodic sweep re-evaluates the same
+/// tip every tick. A re-evaluation that reproduces the stored verdict byte for byte says nothing new, so the stored check run is returned
+/// untouched; a changed conclusion or changed details is drift and is written as before.
 async fn publish(deps: &ConformanceDeps, repo_id: RepoId, sha: &Oid, conclusion: CheckConclusion, details: serde_json::Value) -> Result<CheckRun> {
+    if let Some(stored) = deps.check_runs.list_check_runs(repo_id, sha).await?.into_iter().find(|run| run.context == CONFORMANCE_CHECK_CONTEXT)
+        && stored.status == CheckStatus::Completed
+        && stored.conclusion == Some(conclusion)
+        && stored.details == details
+    {
+        return Ok(stored);
+    }
     deps.check_runs.upsert_check_run(repo_id, sha, CONFORMANCE_CHECK_CONTEXT, CheckStatus::Completed, Some(conclusion), details, None, &[]).await
 }
 
@@ -546,6 +556,41 @@ mod tests {
         assert_eq!(l3["findings"][0]["type"], "undeclared_relation");
         assert_eq!(l3["findings"][0]["from"], "Billing");
         assert_eq!(l3["findings"][0]["to"], "Ledger");
+    }
+
+    async fn conformance_evidence_rows(pool: &sqlx::PgPool, repo_id: RepoId, sha: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM evidence WHERE repo_id = $1 AND subject_ref = $2 AND predicate_type = 'check.completed' AND predicate->>'context' = $3")
+            .bind(repo_id.as_uuid())
+            .bind(sha)
+            .bind(CONFORMANCE_CHECK_CONTEXT)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The periodic sweep re-evaluates the default branch's tip every tick. Re-confirming an unchanged verdict on an unchanged sha must
+    /// not write another `check.completed` Evidence row (each one also wakes the `evidence.recorded` outbox consumers); a changed verdict
+    /// still must, so drift stays on record (REQ-EVG-002).
+    #[tokio::test]
+    async fn re_evaluating_an_unchanged_sha_writes_evidence_once_and_a_changed_verdict_writes_again() {
+        let (deps, repo_id, repo_path, bare_path, work) = setup().await;
+        let sha = commit_and_push_files(&work, &bare_path, "main", &[("architecture.yaml", Some(&two_element_model_yaml(&repo_path)))], "declare Billing and Ledger").await;
+        let oid = Oid::new(sha.clone()).unwrap();
+        let pool = test_support::ephemeral_db_pool().await;
+        insert_occurrence(&pool, repo_id, &sha, "src/ledger/lib.rs", "sym1", true).await;
+        insert_occurrence(&pool, repo_id, &sha, "src/billing/main.rs", "sym1", false).await;
+
+        let first = run_and_publish(&deps, repo_id, &oid).await.unwrap();
+        let second = run_and_publish(&deps, repo_id, &oid).await.unwrap();
+        let third = run_and_publish(&deps, repo_id, &oid).await.unwrap();
+        assert_eq!(conformance_evidence_rows(&pool, repo_id, &sha).await, 1, "two sweeps over an unchanged sha and verdict must leave the one row the first run wrote");
+        assert_eq!((second.id, third.id), (first.id, first.id), "the re-confirmation returns the stored check run");
+
+        // The verdict changes at the same sha (an operator turns blocking on, with no push): drift is a new statement.
+        deps.architecture.set_blocking(repo_id, true).await.unwrap();
+        let changed = run_and_publish(&deps, repo_id, &oid).await.unwrap();
+        assert_eq!((first.conclusion, changed.conclusion), (Some(CheckConclusion::Success), Some(CheckConclusion::Failure)), "the fixture must really change the verdict");
+        assert_eq!(conformance_evidence_rows(&pool, repo_id, &sha).await, 2, "a changed verdict is a second row");
     }
 
     /// `S-13`/§10.5: a check run states the model was modified in this
