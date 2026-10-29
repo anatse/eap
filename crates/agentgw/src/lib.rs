@@ -2582,8 +2582,8 @@ impl AgentGateway {
         &self,
         Parameters(params): Parameters<VerifyModelDeploymentParams>,
         Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<serde_json::Value>, McpError> {
-        self.verify_model_deployment_impl(params, parts).await
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.verify_model_deployment_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     /// Reserve one or more real, collision-free OpenSpec requirement ids

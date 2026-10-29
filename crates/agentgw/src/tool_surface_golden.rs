@@ -93,3 +93,15 @@ fn the_catalog_write_tools_declare_body_as_an_object() {
         assert_eq!(body["type"], "object", "{tool}: body is declared as {body}");
     }
 }
+
+/// MCP clients (OpenCode among them) refuse the whole `tools/list` answer when one tool's `outputSchema` has no `"type": "object"`:
+/// `Invalid result for tools/list ... outputSchema.type expected "object"`. A tool that returns a bare `serde_json::Value` gets a
+/// schema without a type, so it must return `ObjectOutput` instead.
+#[test]
+fn every_tool_declares_an_object_output_schema() {
+    let bad: Vec<String> = AgentGateway::tool_router().list_all().iter()
+        .filter(|tool| tool.output_schema.as_ref().is_some_and(|schema| schema.get("type").and_then(serde_json::Value::as_str) != Some("object")))
+        .map(|tool| tool.name.to_string())
+        .collect();
+    assert!(bad.is_empty(), "these tools declare an output schema that is not an object: {bad:?}");
+}
