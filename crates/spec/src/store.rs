@@ -1383,7 +1383,10 @@ impl SpecStore {
             .into_iter().map(|(commit, subject, token_kind, action, agent_run_id, agent_task_id)| (commit, ReleaseOrigin { subject, token_kind, action, agent_run_id, agent_task_id })).collect();
         // The merge commits of the merge requests are named too (RWA-D7): a change pushed with git has no commit in `agent_provenance`.
         // Transitions below keep reading the provenance commits only, as `explain_product_process_transition` does.
-        let merge_shas: Vec<String> = merge_requests.iter().filter_map(|mr| mr.merge_commit_oid.clone()).filter(|oid| !commit_shas.contains(oid)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let merge_shas: Vec<String> = merge_requests.iter().filter_map(|mr| mr.merge_commit_oid.clone()).filter(|oid| !commit_shas.contains(oid)).collect();
+        // The merge requests come oldest first; a commit named twice keeps its first place.
+        let mut seen = std::collections::HashSet::new();
+        let merge_shas: Vec<String> = merge_shas.into_iter().filter(|oid| seen.insert(oid.clone())).collect();
         let merge_evidence = metadata::evidence::list_for_commits(&mut *conn, repo_id, &merge_shas).await?;
         let release_evidence = |commit: &str, rows: &[metadata::evidence::Evidence]| -> Vec<ReleaseEvidence> {
             rows.iter().filter(|row| row.subject_ref == commit).map(|row| ReleaseEvidence {
@@ -4458,6 +4461,23 @@ mod tests {
         assert!(matches!(store.explain_change_release(repo_id, repository_change_id, Some(0)).await, Err(common::Error::InvalidInput(_))), "a limit of 0 is refused");
         let large = store.explain_change_release(repo_id, repository_change_id, Some(100_000)).await.unwrap();
         assert_eq!(large.commits.len(), 3, "a large limit is clamped, not refused");
+    }
+
+    /// release-why-allowed REQ-RWA-005 (RWA-D8): the "last" merge commits are the newest ones, in the order of their merge requests, not of
+    /// their ids. It was red when they were sorted by sha: the stand answer kept commits starting with `e`…`f`.
+    #[tokio::test]
+    async fn the_merge_commits_of_the_release_answer_follow_the_order_of_their_merge_requests() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, _system_id, repo_id, repository_change_id, agent_task_id) = lifecycle_fixture(&pool).await;
+        for (index, oid) in [(0, "zzz-oldest"), (1, "mmm-middle"), (2, "aaa-newest")] {
+            let (_, mr) = insert_artifact(&pool, repo_id, repository_change_id, agent_task_id, &format!("rwa-order-{index}")).await;
+            sqlx::query("UPDATE agent_provenance SET commit_sha = NULL WHERE merge_request_id = $1").bind(mr).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE merge_request SET status = 'merged', merge_commit_oid = $2, merged_at = now(), created_at = now() + make_interval(secs => $3) WHERE id = $1")
+                .bind(mr).bind(oid).bind(f64::from(index)).execute(&pool).await.unwrap();
+        }
+        let answer = store.explain_change_release(repo_id, repository_change_id, Some(2)).await.unwrap();
+        let commits: Vec<&str> = answer.commits.iter().map(|commit| commit.commit.as_str()).collect();
+        assert_eq!(commits, ["mmm-middle", "aaa-newest"], "the newest two, oldest of them first: {answer:?}");
     }
 
     #[tokio::test]

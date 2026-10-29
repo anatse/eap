@@ -3427,8 +3427,7 @@
         "limit": {
           "default": null,
           "description": "How many of the last merge requests and commits to return. Defaults to 50, at most 500; the answer names the totals.",
-          "format": "uint",
-          "minimum": 0,
+          "format": "int64",
           "type": [
             "integer",
             "null"

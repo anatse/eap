@@ -277,9 +277,11 @@ impl AgentGateway {
             .enforce(&claims, Resource::Repository(repo_id), Action::Read)
             .await
             .map_err(|_| McpError::invalid_request("repository change is not readable", None))?;
+        // `i64` like the other `limit` parameters: a client that types an `integer` schema sends it as a number.
+        let limit = params.limit.map(|limit| usize::try_from(limit).unwrap_or(0));
         let explanation = self
             .spec
-            .explain_change_release(repo_id, params.repository_change_id, params.limit)
+            .explain_change_release(repo_id, params.repository_change_id, limit)
             .await
             .map_err(|error| match error {
                 common::Error::NotFound(_) => McpError::invalid_params("repository change not found", None),
