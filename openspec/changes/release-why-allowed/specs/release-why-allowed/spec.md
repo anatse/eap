@@ -8,11 +8,15 @@
 
 ### Requirement: Ответ называет, что слито и чем
 <!-- id: REQ-RWA-001 -->
-Платформа MUST по `repository_change` отвечать одним вызовом: статус change'а, признак `merged` (у change'а есть merge request'ы и все они слиты), его merge request'ы, коммиты change'а (из записей происхождения и merge-коммиты merge request'ов, с указанием источника) и строки Evidence по этим коммитам. Читать ответ MUST только тот, у кого есть право чтения репозитория.
+Платформа MUST по `repository_change` отвечать одним вызовом: статус change'а, признак `merged` (у change'а есть слитый merge request и нет открытых; закрытый без слияния не мешает), его merge request'ы, коммиты change'а (из записей происхождения и merge-коммиты merge request'ов, с указанием источника) и строки Evidence по этим коммитам. Читать ответ MUST только тот, у кого есть право чтения репозитория.
 
 #### Scenario: Слитый change
 - **WHEN** запрошен ответ по change'у, у которого все merge request'ы слиты, а статус ещё `IN_PROGRESS`
 - **THEN** ответ называет `merged: true`, статус отдельно, merge request'ы и их merge-коммиты со строками Evidence
+
+#### Scenario: Отказавшийся merge request
+- **WHEN** у change'а один слитый merge request и один закрытый без слияния
+- **THEN** ответ называет `merged: true` и оба merge request'а со своими статусами
 
 ### Requirement: Ответ раскладывает закреплённый процесс по переходам
 <!-- id: REQ-RWA-002 -->
