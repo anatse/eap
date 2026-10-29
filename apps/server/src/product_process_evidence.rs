@@ -1,6 +1,6 @@
 //! Decides again the product-process transitions that wait for `requires` when Evidence about one of their commits is recorded
 //! (`evidence-gated-transitions`). The event is written by `metadata::evidence::record` in the transaction of the statement.
-use crate::dlq::{run_with_dlq, HandlerOutcome};
+use crate::dlq::{ensure_topic_exists, run_with_dlq, HandlerOutcome};
 use crate::events;
 use common::RepoId;
 use rdkafka::consumer::{Consumer, StreamConsumer};
@@ -10,20 +10,29 @@ use uuid::Uuid;
 const MAX_RETRIES: u32 = 5;
 const DLQ_TOPIC: &str = "evidence-recorded.dlq";
 
-#[allow(clippy::panic, clippy::unwrap_used)]
 pub fn spawn_consumer(brokers: &str, pool: PgPool) -> tokio::task::JoinHandle<()> {
+    spawn_consumer_on(brokers, events::EVIDENCE_RECORDED_TOPIC, "product-process-evidence", DLQ_TOPIC, pool)
+}
+
+/// Split out from [`spawn_consumer`] so a test can name its own topic and group and leave the production ones alone.
+#[allow(clippy::panic, clippy::unwrap_used)]
+fn spawn_consumer_on(brokers: &str, topic: &str, group_id: &str, dlq_topic: &str, pool: PgPool) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
-        .set("group.id", "product-process-evidence")
+        .set("group.id", group_id)
         .set("auto.offset.reset", "earliest")
         .set("enable.auto.commit", "false")
         .create()
         .unwrap_or_else(|error| panic!("failed to create the product-process evidence consumer: {error}"));
-    consumer.subscribe(&[events::EVIDENCE_RECORDED_TOPIC])
-        .expect("failed to subscribe to evidence events");
     let brokers = brokers.to_string();
+    let topic = topic.to_string();
+    let dlq_topic = dlq_topic.to_string();
     tokio::spawn(async move {
-        run_with_dlq(consumer, &brokers, DLQ_TOPIC.to_string(), MAX_RETRIES, move |_topic, payload, _attempt| {
+        // The topic is in no provisioning list and appears only when something first records Evidence about a commit; subscribing to a
+        // missing topic logs `UnknownTopicOrPartition` and leaves the group dead. Provision it first, as `run_with_dlq` does for the dead-letter one.
+        ensure_topic_exists(&brokers, &topic).await.unwrap_or_else(|error| panic!("failed to provision the evidence topic {topic}: {error}"));
+        consumer.subscribe(&[topic.as_str()]).expect("failed to subscribe to evidence events");
+        run_with_dlq(consumer, &brokers, dlq_topic, MAX_RETRIES, move |_topic, payload, _attempt| {
             let pool = pool.clone();
             async move { handle(&payload, &pool).await }
         }).await;
@@ -46,5 +55,20 @@ pub(crate) async fn handle(payload: &[u8], pool: &PgPool) -> HandlerOutcome {
     match spec::SpecStore::new(pool.clone()).reevaluate_product_process_transitions_for_commit(repo_id, sha).await {
         Ok(_) => HandlerOutcome::Handled,
         Err(error) => HandlerOutcome::Retry(format!("failed to decide transitions waiting for evidence: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The topic is written to only when Evidence about a commit is recorded, and it is in no provisioning list, so on a fresh broker it does
+    /// not exist when the consumer starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_consumer_provisions_the_topic_it_reads() {
+        crate::dlq::source_topic_test::assert_consumer_provisions_its_topic("evidence-topic", |brokers, topic, group_id, dlq_topic, pool| {
+            spawn_consumer_on(brokers, topic, group_id, dlq_topic, pool)
+        })
+        .await;
     }
 }
