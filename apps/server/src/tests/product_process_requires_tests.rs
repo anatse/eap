@@ -605,6 +605,24 @@ use super::*;
         assert!(!denied.to_string().contains("check.completed"), "the refusal carries no evidence: {denied}");
     }
 
+    /// release-why-allowed REQ-RWA-005: the MCP tool takes the same `limit` as REST and names the totals.
+    ///
+    /// It was red on a tool without the parameter: the answer carried both commits.
+    #[tokio::test]
+    async fn the_mcp_release_explanation_takes_a_limit() {
+        let gate = Gate::start(CHECKED_IN.to_owned()).await;
+        let first = gate.link_commit("agent/requires-gate/release-limit-a").await;
+        let last = gate.push_next_commit(&first, "agent/requires-gate/release-limit-b").await;
+        let arguments = |limit: serde_json::Value| serde_json::json!({ "repo_id": gate.repo_id.as_uuid(), "repository_change_id": gate.change_id, "limit": limit });
+
+        let cut = output(&gate.tool("explain_change_release", arguments(serde_json::json!(1))).await);
+        assert_eq!(cut["commits"].as_array().map(Vec::len), Some(1), "{cut}");
+        assert_eq!(cut["commits"][0]["commit"], last.as_str(), "the last commit is kept: {cut}");
+        assert_eq!(cut["commits_total"], 2, "the total names the whole list: {cut}");
+        let whole = output(&gate.tool("explain_change_release", arguments(serde_json::Value::Null)).await);
+        assert_eq!(whole["commits"].as_array().map(Vec::len), Some(2), "{whole}");
+    }
+
     /// evidence-producers REQ-EVP-002, task 1.3: every reviewer decision on a merge request is also a statement about the
     /// commit that was the MR's head when it was made. A decision on a later head is a new row; nothing earlier is replaced,
     /// although `mr_review` itself keeps one row per reviewer.
