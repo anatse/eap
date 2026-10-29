@@ -1,6 +1,6 @@
 # Builds the web SPA (Vite/React) as a real production build, then
 # serves the static output via nginx — the container image published to
-# Docker Hub as `<namespace>/egp-web`, consumed by docker-compose.demo.yml.
+# Docker Hub as `anatolse/entegit:web` (build_and_push.sh), consumed by docker-compose.demo.yml.
 #
 # `VITE_*` values below are still compiled INTO the bundle at build time
 # (Vite has no runtime env-injection story for a plain static build) —
