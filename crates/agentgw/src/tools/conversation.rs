@@ -118,6 +118,13 @@ impl AgentGateway {
         }))
     }
 
+    fn map_acceptance_error(error: common::Error) -> McpError {
+        match error {
+            common::Error::InvalidInput(message) => McpError::invalid_request(message, None),
+            other => McpError::internal_error(other.to_string(), None),
+        }
+    }
+
     pub(crate) async fn submit_conversation_action_impl(&self, params: ConversationActionParams, parts: http::request::Parts) -> Result<Json<ConversationEventOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
@@ -134,6 +141,10 @@ impl AgentGateway {
         }
         if !matches!(params.action.as_str(), "clarification" | "approval" | "risk_approval" | "acceptance") {
             return Err(McpError::invalid_request("action must be clarification, approval, risk_approval, or acceptance", None));
+        }
+        // REQ-EVK-002: only a person accepts a change. An agent token is refused before any fact is read.
+        if params.action == "acceptance" && matches!(kind, auth::pat::TokenKind::Agent) {
+            return Err(McpError::invalid_request("only a person accepts a change; an agent token cannot submit an acceptance", None));
         }
         if session.subject != claims.subject {
             return Err(McpError::invalid_request("conversation session belongs to another subject", None));
@@ -172,6 +183,25 @@ impl AgentGateway {
             if inserted { for task_id in &task_ids { self.agent_tasks.reopen_for_new_attempt(*task_id).await.map_err(|error| McpError::invalid_request(error.to_string(), None))?; } }
             return Ok(Json(event.into()));
         }
+        // Follow-up 3a835703: an acceptance over MCP is the acceptance of the REST action route -- the facts first, then the event, then
+        // the statement in Evidence (REQ-EVK-002). Archiving the spec change stays with `accept_change`.
+        let mut accepted = None;
+        if params.action == "acceptance" {
+            let service = self.conversation_acceptance.clone().ok_or_else(|| McpError::invalid_request("acceptance is not available on this gateway", None))?;
+            let object = params.payload.as_object().ok_or_else(|| McpError::invalid_request("acceptance payload must be an object", None))?;
+            let repository_change_id = object.get("repository_change_id").and_then(serde_json::Value::as_str)
+                .ok_or_else(|| McpError::invalid_request("acceptance requires repository_change_id", None))?
+                .parse::<Uuid>().map_err(|_| McpError::invalid_request("repository_change_id must be a UUID", None))?;
+            let commit_sha = object.get("commit_sha").and_then(serde_json::Value::as_str)
+                .ok_or_else(|| McpError::invalid_request("acceptance requires commit_sha", None))?.trim().to_owned();
+            let target = conversation_acceptance::AcceptanceTarget { repository_change_id, commit_sha };
+            let request = conversation_acceptance::AcceptanceRequest { session_id: params.session_id, intent_sha: params.intent_sha.clone(), spec_sha: params.spec_sha.clone(), client_event_id: params.client_event_id.clone() };
+            let missing = service.missing(repo_id, &target, &request).await.map_err(Self::map_acceptance_error)?;
+            if !missing.is_empty() {
+                return Err(McpError::invalid_request(format!("acceptance refused, missing: {}", missing.join(", ")), None));
+            }
+            accepted = Some((service, target));
+        }
         let payload = serde_json::json!({
             "action": params.action,
             "intent_sha": params.intent_sha,
@@ -182,9 +212,13 @@ impl AgentGateway {
             session_id: params.session_id,
             client_event_id: params.client_event_id,
             kind: "request".to_string(),
-            actor_subject: claims.subject,
+            actor_subject: claims.subject.clone(),
             payload,
         }).await.map_err(Self::map_conversation_error)?;
+        // A replay writes the statement if the first attempt stopped after the event.
+        if let Some((service, target)) = accepted {
+            service.record(repo_id, &target, &claims.subject).await.map_err(Self::map_acceptance_error)?;
+        }
         Ok(Json(event.into()))
     }
 

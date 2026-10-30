@@ -182,6 +182,8 @@ mod jenkins_runner;
 pub mod tool_skills;
 pub mod knowledge_store;
 pub use model_catalog_service::ModelCatalogWriteService;
+pub mod conversation_acceptance;
+pub use conversation_acceptance::ConversationAcceptanceService;
 mod types;
 pub use types::*;
 mod gateway;
@@ -750,6 +752,9 @@ pub struct AgentGateway {
     /// One server-owned write path for model catalog changes, shared by REST
     /// and the MCP tools added in the next slice.
     model_catalog_write_service: Option<Arc<dyn model_catalog_service::ModelCatalogWriteService>>,
+    /// The server's acceptance of a change in a conversation (follow-up 3a835703): `submit_conversation_action` with `acceptance` checks the
+    /// facts and writes the statement through it. A gateway without one refuses an acceptance.
+    conversation_acceptance: Option<Arc<dyn conversation_acceptance::ConversationAcceptanceService>>,
     /// NF-6 (`tasks/new_features_plan.md`): where `validate_proposed_change`
     /// posts its outcome as a real `mr_status_check` row -- the exact
     /// same trait `apps/server::check_runs`'s own inbound REST route

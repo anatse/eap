@@ -80,7 +80,13 @@ impl AgentGateway {
             validation_job_runner: None,
             external_mcp_secret_resolver: None,
             model_catalog_write_service: None,
+            conversation_acceptance: None,
         }
+    }
+    /// Gives `submit_conversation_action` the server's acceptance: the same facts and the same statement as the REST action route.
+    pub fn with_conversation_acceptance(mut self, service: Arc<dyn conversation_acceptance::ConversationAcceptanceService>) -> Self {
+        self.conversation_acceptance = Some(service);
+        self
     }
     /// Gives the gateway the ledger of model requests. Without it the tool `record_agent_run_usage` refuses, and a run that ends leaves its
     /// unreported requests as they are.
