@@ -259,6 +259,23 @@ use super::*;
             proposed["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("propose: {proposed}")).to_owned()
         }
 
+        /// [`Gate::push_next_commit`] built on `after_sha`: the new commit has it as its parent, so the branch is a merge request head
+        /// that contains the earlier commit.
+        async fn push_commit_on(&self, after_sha: &str, branch: &str) -> String {
+            let repo = self.repo_id.as_uuid();
+            let task_id: Uuid = sqlx::query_scalar("SELECT agent_task_id FROM agent_provenance WHERE repo_id = $1 AND commit_sha = $2 AND agent_task_id IS NOT NULL LIMIT 1")
+                .bind(repo).bind(after_sha).fetch_one(&self.state.db_pool).await.unwrap();
+            let run = self.tool("create_agent_run", serde_json::json!({"repo_id": repo, "harness": "requires-gate-code", "repository_change_id": self.change_id, "agent_task_id": task_id})).await;
+            let run = &run["result"]["structuredContent"];
+            let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("code Run: {run}")));
+            let proposed = mcp_call_tool(&self.app, &self.mcp_session, Some(&grant), "propose_file_change", serde_json::json!({
+                "repo_id": repo, "new_branch": branch, "base_ref": after_sha, "files": [{"path": "app/src/gate.rs", "content": format!("// {branch}\n")}],
+                "message": "requires gate code, on top", "author_name": "A", "author_email": "a@example.com",
+                "agent_run_id": run["id"], "repository_change_id": self.change_id, "agent_task_id": task_id,
+            })).await;
+            proposed["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("propose: {proposed}")).to_owned()
+        }
+
         /// Reports a completed check through the REST route a CI system uses.
         async fn post_check(&self, sha: &str, conclusion: &str) {
             self.post_check_in("ci/unit", sha, conclusion).await;
@@ -801,6 +818,53 @@ use super::*;
         assert_eq!(status, StatusCode::OK, "{observed}");
         assert_eq!(observed["enforcement"]["mode"], "observed", "{observed}");
         assert_eq!(observed["requirements_met"], false, "the Dev verification is open, and it still holds nothing: {observed}");
+    }
+
+    /// review-approval-covers-ancestors REQ-EVP-003 (EVR-D1): a merge request whose head moved from the first commit to a second one
+    /// before anybody reviewed it. The person approves once, the final head, and that one approval opens the enforced transition: the
+    /// earlier commit is part of what the person approved. The review goes through the REST route and the hook through the completion
+    /// route, so a `review.submitted` row is never written by hand. Red on a master that asks for a statement on every commit.
+    #[tokio::test]
+    async fn one_approval_of_the_final_head_closes_review_approved_for_the_earlier_commit_too() {
+        let process = with_problem_after_phase(CHECKED_IN).replacen(
+            "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n",
+            "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n    after_skills:\n      - skillset: requires-gate-notes\n        version: 1\n    agent:\n      profile_id: openai-compatible-explore-worker\n      profile_version: 1\n      backend: kubernetes_job\n",
+            1,
+        );
+        let gate = Gate::start(process).await;
+        let first = gate.link_commit("agent/requires-gate/two-commits").await;
+        let head = gate.push_commit_on(&first, "agent/requires-gate/two-commits-head").await;
+        for (phase_name, task_id, task_change_id) in gate.phase_tasks.clone() {
+            gate.run_phase(&phase_name, task_id, task_change_id).await;
+        }
+        let repo = gate.repo_id.as_uuid();
+        let mr_id = Uuid::new_v4();
+        sqlx::query("UPDATE product_process_execution SET current_stage_id = 'review' WHERE id = $1").bind(gate.execution_id).execute(&gate.state.db_pool).await.unwrap();
+        // The head is already the second commit when the person first looks at the merge request.
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, source_repo_id, target_branch, source_branch, title, author_subject, status) VALUES ($1,$2,$2,'main','agent/requires-gate/two-commits-head','Two commits','alice','open')")
+            .bind(mr_id).bind(repo).execute(&gate.state.db_pool).await.unwrap();
+        sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1").bind(gate.phase_tasks[0].1).bind(mr_id).execute(&gate.state.db_pool).await.unwrap();
+        let uri = format!("/repos/{repo}/merge-requests/{mr_id}/reviews");
+        let (status, review) = post_json_as(&gate.app, Some(&gate.auth), &uri, serde_json::json!({"state":"approved"})).await;
+        assert_eq!(status, StatusCode::OK, "{review}");
+        let review_id = Uuid::parse_str(review["id"].as_str().unwrap()).unwrap();
+        assert!(gate.state.spec.queue_product_process_human_review_hooks(gate.execution_id, review_id, mr_id).await.unwrap());
+        let (hook_task, hook_change): (Uuid, Uuid) = sqlx::query_as(
+            "SELECT task.id, task.repository_change_id FROM product_process_phase_invocation phase JOIN agent_task task ON task.id = phase.agent_task_id
+              WHERE phase.execution_id = $1 AND phase.stage_id = 'review' AND phase.phase = 'after'",
+        ).bind(gate.execution_id).fetch_one(&gate.state.db_pool).await.unwrap();
+        gate.finish_run("review-after", hook_task, hook_change).await;
+
+        let (_, answer) = gate.explain_as(Some(&gate.auth), "review_to_acceptance").await;
+        let (status, completed) = gate.complete_rest(hook_task).await;
+        assert_eq!(status, StatusCode::OK, "the one approval of the head covers the earlier commit: {completed}\nexplanation: {answer}");
+        assert_eq!(gate.stage().await, "acceptance");
+        // The explanation names the row of the head for both commits (EVR-D5).
+        let review_req = answer["requirements"].as_array().unwrap().iter().find(|req| req["requirement"]["kind"] == "review_approved").unwrap_or_else(|| panic!("{answer}"));
+        assert_eq!(review_req["closed"], true, "{answer}");
+        let closed_by = review_req["closed_by"].as_array().unwrap();
+        assert_eq!(closed_by.len(), 2, "one closing row for each commit of the change, in the order of `commits`: {answer}");
+        assert!(closed_by.iter().all(|row| row["commit"] == head.as_str() && row["predicate_type"] == "review.submitted"), "both commits are closed by the row of the head: {answer}");
     }
 
     /// A request for changes after the approval takes `review_approved` away again, and the refusal says so.
