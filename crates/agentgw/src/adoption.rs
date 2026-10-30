@@ -534,9 +534,17 @@ async fn merge_artifacts_divergent(source: &AdoptionSourceCtx<'_>, source_repo_i
 }
 
 /// The checklist rows the store carries, in checklist order: the content check compares a
-/// fresh parse of the approved file against exactly these.
+/// fresh parse of the approved file against exactly these. A row whose every task is cancelled
+/// is left out: the projection keeps such a row for history after its line leaves `tasks.md`,
+/// and it is not a line the approved file still asks for. A row with any live task stays.
 async fn checklist_rows(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid) -> Vec<(Option<String>, String, bool)> {
-    sqlx::query_as("SELECT number, text, done FROM spec_change_task WHERE spec_change_id = $1 ORDER BY position")
+    sqlx::query_as(
+        "SELECT sct.number, sct.text, sct.done FROM spec_change_task sct \
+         WHERE sct.spec_change_id = $1 \
+           AND (NOT EXISTS (SELECT 1 FROM agent_task at WHERE at.spec_change_task_id = sct.id) \
+                OR EXISTS (SELECT 1 FROM agent_task at WHERE at.spec_change_task_id = sct.id AND at.status <> 'cancelled')) \
+         ORDER BY sct.position",
+    )
         .bind(spec_change_id)
         .fetch_all(source.db_pool)
         .await
