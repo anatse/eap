@@ -812,6 +812,18 @@ pub struct ReleaseEvidence {
     pub produced_at: DateTime<Utc>,
 }
 
+/// A decision a person made about the change, as the release answer carries it (evidence-human-kinds REQ-EVK-003): the approval of the
+/// specification (`spec.approved`, about the approved proposal commit) or the acceptance of the change (`human.accepted`, about the accepted
+/// commit). The commit is named here and not under `commits`, because it is not necessarily a commit the change wrote.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReleaseDecision {
+    pub evidence_id: Uuid,
+    pub predicate_type: String,
+    pub commit: String,
+    pub predicate: serde_json::Value,
+    pub produced_at: DateTime<Utc>,
+}
+
 /// Where a commit came from: the first write of it recorded in `agent_provenance` (REQ-RWA-003). A write made without a Run or a task
 /// names neither, and that absence is part of the answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -854,6 +866,10 @@ pub struct ChangeReleaseExplanation {
     /// The last `limit` commits, provenance commits first and merge commits after them; `commits_total` names how many there are.
     pub commits: Vec<ReleaseCommit>,
     pub commits_total: usize,
+    /// The approval of the specification and the acceptance of this change, oldest first (REQ-EVK-003). They are found by the change,
+    /// not through its `agent_provenance` commits, and they are not cut by `limit`: a change has one row for each approved version of its
+    /// specification and one for each commit a person accepted.
+    pub decisions: Vec<ReleaseDecision>,
     pub executions: Vec<ReleaseExecution>,
 }
 
@@ -1406,6 +1422,23 @@ impl SpecStore {
             origin: None,
             evidence: release_evidence(commit, &merge_evidence),
         }));
+        // evidence-human-kinds REQ-EVK-003 (EVK-D2): `spec.approved` is about the approved proposal commit of a plan version and
+        // `human.accepted` about the commit a person accepted; neither has to be a commit the change wrote, so neither is found through
+        // `agent_provenance`. The approval is found through the commits of the change's plan versions in the spec repository (it uses
+        // `evidence_subject_idx`) and kept only when it names this change; the acceptance carries the change as its link.
+        let decisions: Vec<ReleaseDecision> = sqlx::query_as::<_, (Uuid, String, String, serde_json::Value, DateTime<Utc>)>(
+            "SELECT e.id, e.predicate_type, e.subject_ref, e.predicate, e.produced_at
+               FROM evidence e
+              WHERE e.subject_kind = 'commit'
+                AND ((e.predicate_type = 'spec.approved'
+                      AND e.repo_id = (SELECT c.repo_id FROM spec_change c JOIN repository_change rc ON rc.spec_change_id = c.id WHERE rc.id = $2)
+                      AND e.subject_ref IN (SELECT p.approved_proposal_commit_sha FROM spec_execution_plan p JOIN repository_change rc ON rc.spec_change_id = p.spec_change_id WHERE rc.id = $2)
+                      AND e.predicate->>'spec_change_id' = (SELECT rc.spec_change_id::text FROM repository_change rc WHERE rc.id = $2))
+                  OR (e.predicate_type = 'human.accepted' AND e.repo_id = $1 AND e.repository_change_id = $2))
+              ORDER BY e.produced_at, e.id",
+        ).bind(repo_id.as_uuid()).bind(repository_change_id).fetch_all(&mut *conn).await
+            .map_err(|error| Error::Other(format!("failed to read the human decisions of the change: {error}")))?
+            .into_iter().map(|(evidence_id, predicate_type, commit, predicate, produced_at)| ReleaseDecision { evidence_id, predicate_type, commit, predicate, produced_at }).collect();
         drop(conn);
         let mut executions = Vec::new();
         for execution in self.list_product_process_executions(repo_id, repository_change_id).await? {
@@ -1418,7 +1451,7 @@ impl SpecStore {
         let (merge_requests_total, commits_total) = (merge_requests.len(), commits.len());
         let merge_requests = merge_requests.split_off(merge_requests_total.saturating_sub(limit));
         let commits = commits.split_off(commits_total.saturating_sub(limit));
-        Ok(ChangeReleaseExplanation { repository_change_id, status: status.as_str().to_owned(), merged, merge_requests_total, merge_requests, commits_total, commits, executions })
+        Ok(ChangeReleaseExplanation { repository_change_id, status: status.as_str().to_owned(), merged, merge_requests_total, merge_requests, commits_total, commits, decisions, executions })
     }
 
     pub async fn list_product_process_executions(&self, repo_id: RepoId, repository_change_id: Uuid) -> Result<Vec<StoredProductProcessExecution>> {
