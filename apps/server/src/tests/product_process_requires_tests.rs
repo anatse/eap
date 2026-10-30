@@ -276,6 +276,43 @@ use super::*;
             proposed["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("propose: {proposed}")).to_owned()
         }
 
+        /// A Run bound to the task that wrote `commit`, with the arguments of a traced write and its bearer: what an agent has when it
+        /// opens a merge request or appends to its branch.
+        async fn traced_as_run(&self, commit: &str) -> (String, serde_json::Value) {
+            let repo = self.repo_id.as_uuid();
+            let task_id: Uuid = sqlx::query_scalar("SELECT agent_task_id FROM agent_provenance WHERE repo_id = $1 AND commit_sha = $2 AND agent_task_id IS NOT NULL LIMIT 1")
+                .bind(repo).bind(commit).fetch_one(&self.state.db_pool).await.unwrap();
+            let run = self.tool("create_agent_run", serde_json::json!({"repo_id": repo, "harness": "requires-gate-code", "repository_change_id": self.change_id, "agent_task_id": task_id})).await;
+            let run = &run["result"]["structuredContent"];
+            let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("code Run: {run}")));
+            (grant, serde_json::json!({
+                "repo_id": repo, "author_name": "A", "author_email": "a@example.com",
+                "agent_run_id": run["id"], "repository_change_id": self.change_id, "agent_task_id": task_id,
+            }))
+        }
+
+        /// Opens the merge request of `branch` the way an agent does, over MCP with its Run, so the request is the caller's own.
+        async fn open_merge_request_of(&self, branch: &str, commit: &str) -> Uuid {
+            let (grant, mut args) = self.traced_as_run(commit).await;
+            args["source_branch"] = serde_json::json!(branch);
+            args["target_branch"] = serde_json::json!("main");
+            args["title"] = serde_json::json!("Review covers ancestors");
+            let opened = mcp_call_tool(&self.app, &self.mcp_session, Some(&grant), "open_merge_request", args).await;
+            let id = opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("open_merge_request: {opened}"));
+            Uuid::parse_str(id).unwrap()
+        }
+
+        /// Appends a commit to the branch of the caller's open merge request through `update_branch`, the way an agent adds work to it.
+        async fn append_to_branch(&self, branch: &str, tip: &str) -> String {
+            let (grant, mut args) = self.traced_as_run(tip).await;
+            args["update_branch"] = serde_json::json!(branch);
+            args["expected_old_sha"] = serde_json::json!(tip);
+            args["files"] = serde_json::json!([{"path": "app/src/gate.rs", "content": format!("// appended after {tip}\n")}]);
+            args["message"] = serde_json::json!("requires gate code, appended");
+            let appended = mcp_call_tool(&self.app, &self.mcp_session, Some(&grant), "propose_file_change", args).await;
+            appended["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("update_branch: {appended}")).to_owned()
+        }
+
         /// Reports a completed check through the REST route a CI system uses.
         async fn post_check(&self, sha: &str, conclusion: &str) {
             self.post_check_in("ci/unit", sha, conclusion).await;
@@ -886,6 +923,111 @@ use super::*;
         assert!(!ancestry.is_ancestor_or_equal(repo, &missing, &on_top).await, "a commit that does not exist is not an ancestor");
         assert!(!ancestry.is_ancestor_or_equal(repo, &first, &missing).await, "nothing is contained in a commit that does not exist");
         assert!(!ancestry.is_ancestor_or_equal(repo, "not-a-commit", &on_top).await, "a value that is no object id is not an ancestor");
+    }
+
+    /// The process of the two-commit review tests: the review stage waits for a hook that the human review queues.
+    fn with_review_hook(process: &str) -> String {
+        with_problem_after_phase(process).replacen(
+            "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n",
+            "  - id: review\n    track: delivery\n    adapter: review\n    role: maintainer\n    after_skills:\n      - skillset: requires-gate-notes\n        version: 1\n    agent:\n      profile_id: openai-compatible-explore-worker\n      profile_version: 1\n      backend: kubernetes_job\n",
+            1,
+        )
+    }
+
+    /// Moves the execution to the review stage with the phases of the earlier stages done.
+    async fn enter_review(gate: &Gate) {
+        for (phase_name, task_id, task_change_id) in gate.phase_tasks.clone() {
+            gate.run_phase(&phase_name, task_id, task_change_id).await;
+        }
+        sqlx::query("UPDATE product_process_execution SET current_stage_id = 'review' WHERE id = $1").bind(gate.execution_id).execute(&gate.state.db_pool).await.unwrap();
+    }
+
+    /// A person's decision over the REST review route, then the hook the approval queues, finished and not yet completed.
+    async fn review_and_finish_hook(gate: &Gate, mr_id: Uuid, state: &str) -> Uuid {
+        let uri = format!("/repos/{}/merge-requests/{mr_id}/reviews", gate.repo_id.as_uuid());
+        let (status, review) = post_json_as(&gate.app, Some(&gate.auth), &uri, serde_json::json!({"state": state})).await;
+        assert_eq!(status, StatusCode::OK, "{review}");
+        let review_id = Uuid::parse_str(review["id"].as_str().unwrap()).unwrap();
+        assert!(gate.state.spec.queue_product_process_human_review_hooks(gate.execution_id, review_id, mr_id).await.unwrap());
+        let (hook_task, hook_change): (Uuid, Uuid) = sqlx::query_as(
+            "SELECT task.id, task.repository_change_id FROM product_process_phase_invocation phase JOIN agent_task task ON task.id = phase.agent_task_id
+              WHERE phase.execution_id = $1 AND phase.stage_id = 'review' AND phase.phase = 'after'",
+        ).bind(gate.execution_id).fetch_one(&gate.state.db_pool).await.unwrap();
+        gate.finish_run("review-after", hook_task, hook_change).await;
+        hook_task
+    }
+
+    fn review_requirement(answer: &serde_json::Value) -> &serde_json::Value {
+        answer["requirements"].as_array().unwrap().iter().find(|req| req["requirement"]["kind"] == "review_approved").unwrap_or_else(|| panic!("{answer}"))
+    }
+
+    /// review-approval-covers-ancestors REQ-EVP-003 (EVR-D1): a commit added to the merge request after the head was approved is not
+    /// covered by that approval. The commit is appended to the branch of the open merge request through `update_branch`, as an agent
+    /// adds work to it; the review goes over the REST route and the hook completes over the completion route.
+    #[tokio::test]
+    async fn a_commit_appended_after_the_approval_keeps_the_transition_waiting() {
+        let gate = Gate::start(with_review_hook(CHECKED_IN)).await;
+        let branch = "agent/requires-gate/appended";
+        let first = gate.link_commit(branch).await;
+        enter_review(&gate).await;
+        let mr_id = gate.open_merge_request_of(branch, &first).await;
+        sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1").bind(gate.phase_tasks[0].1).bind(mr_id).execute(&gate.state.db_pool).await.unwrap();
+        let hook_task = review_and_finish_hook(&gate, mr_id, "approved").await;
+        let (_, covered) = gate.explain_as(Some(&gate.auth), "review_to_acceptance").await;
+        assert_eq!(review_requirement(&covered)["closed"], true, "the approved head closes the only commit: {covered}");
+
+        let appended = gate.append_to_branch(branch, &first).await;
+        let recorded: Option<String> = sqlx::query_scalar("SELECT commit_sha FROM agent_provenance WHERE repo_id = $1 AND repository_change_id = $2 AND commit_sha = $3")
+            .bind(gate.repo_id.as_uuid()).bind(gate.change_id).bind(&appended).fetch_optional(&gate.state.db_pool).await.unwrap();
+        assert_eq!(recorded.as_deref(), Some(appended.as_str()), "the append through update_branch records its commit under the change");
+
+        let (_, open) = gate.explain_as(Some(&gate.auth), "review_to_acceptance").await;
+        assert_eq!(review_requirement(&open)["closed"], false, "{open}");
+        assert_eq!(review_requirement(&open)["gaps"], serde_json::json!([{"gap": "no_statement", "commit": appended}]), "only the commit after the approval is open: {open}");
+        let (status, refused) = gate.complete_rest(hook_task).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert!(refused.to_string().contains(&appended) && !refused.to_string().contains(&first), "the refusal names the commit after the approval: {refused}");
+        assert_eq!(gate.stage().await, "review");
+
+        // A person who approves the new head closes both commits.
+        let uri = format!("/repos/{}/merge-requests/{mr_id}/reviews", gate.repo_id.as_uuid());
+        let (status, _) = post_json_as(&gate.app, Some(&gate.auth), &uri, serde_json::json!({"state": "approved"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, closed) = gate.explain_as(Some(&gate.auth), "review_to_acceptance").await;
+        assert_eq!(review_requirement(&closed)["closed"], true, "{closed}");
+    }
+
+    /// review-approval-covers-ancestors REQ-EVP-003 (EVR-D1): a request for changes on the head takes the closing back from the earlier
+    /// commit too: the explanation keeps both commits open on the row of the request, and the hook is refused.
+    #[tokio::test]
+    async fn a_request_for_changes_on_the_head_keeps_the_transition_waiting_for_the_earlier_commit_too() {
+        let gate = Gate::start(with_review_hook(CHECKED_IN)).await;
+        let first = gate.link_commit("agent/requires-gate/changes-base").await;
+        let head = gate.push_commit_on(&first, "agent/requires-gate/changes-head").await;
+        enter_review(&gate).await;
+        let mr_id = gate.open_merge_request_of("agent/requires-gate/changes-head", &head).await;
+        sqlx::query("UPDATE agent_task SET merge_request_id = $2 WHERE id = $1").bind(gate.phase_tasks[0].1).bind(mr_id).execute(&gate.state.db_pool).await.unwrap();
+        let hook_task = review_and_finish_hook(&gate, mr_id, "approved").await;
+        let (_, covered) = gate.explain_as(Some(&gate.auth), "review_to_acceptance").await;
+        assert_eq!(review_requirement(&covered)["closed"], true, "the one approval of the head closes both commits: {covered}");
+
+        // The request comes after the approval and before the hook completes.
+        let uri = format!("/repos/{}/merge-requests/{mr_id}/reviews", gate.repo_id.as_uuid());
+        let (status, _) = post_json_as(&gate.app, Some(&gate.auth), &uri, serde_json::json!({"state": "changes_requested"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, reopened) = gate.explain_as(Some(&gate.auth), "review_to_acceptance").await;
+        let requirement = review_requirement(&reopened);
+        assert_eq!(requirement["closed"], false, "{reopened}");
+        let gaps = requirement["gaps"].as_array().unwrap();
+        assert_eq!(gaps.len(), 2, "both commits are open: {reopened}");
+        assert!(gaps.iter().all(|gap| gap["gap"] == "not_passed"), "{reopened}");
+        assert_eq!(gaps.iter().map(|gap| gap["evidence_id"].clone()).collect::<std::collections::HashSet<_>>().len(), 1, "both name the row of the request on the head: {reopened}");
+        let (status, refused) = gate.complete_rest(hook_task).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        // The hook is refused earlier than the requirements here: the latest decision of the reviewer is not an approval, so the human review
+        // itself is not durable. The explanation above is where both commits are named.
+        assert!(refused.to_string().contains("durable human approval"), "{refused}");
+        assert_eq!(gate.stage().await, "review");
     }
 
     /// A request for changes after the approval takes `review_approved` away again, and the refusal says so.
