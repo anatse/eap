@@ -77,7 +77,7 @@ change самодостаточен. Порядок фиксируется в д
 | `harness-token-economy` | 5 | архив `harness-token-economy` (REQ-HTE-001…005) |
 | `evidence-graph` | 5 | архив `evidence-graph` (REQ-EVG-001…005) |
 | `evidence-gated-transitions` | 3 | архив `evidence-gated-transitions` (REQ-EGT-001…003) |
-| `evidence-producers` | 4 | архив `evidence-producers` (REQ-EVP-001…004) |
+| `evidence-producers` | 4 | архив `evidence-producers` (REQ-EVP-001…004; REQ-EVP-003 изменён архивом `review-approval-covers-ancestors` 2026-10-30: одно одобрение головы MR закрывает `review_approved` и на её предках) |
 | `lifecycle-test` | 3 | архив `lifecycle-test` (REQ-LCT-001…003) |
 | `condition-to-requires` | 5 | архивы `condition-to-requires` (REQ-CTR-007…009) и `checks-by-check-runs` (REQ-CTR-010, 011; REQ-CTR-007 изменён) |
 | `release-why-allowed` | 5 | архив `release-why-allowed` (REQ-RWA-001…005) |
