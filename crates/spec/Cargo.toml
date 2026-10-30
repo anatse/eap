@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 common = { workspace = true }
 metadata = { workspace = true }
@@ -20,7 +21,6 @@ thiserror = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
-async-trait = "0.1"
 tempfile = "3"
 test-support = { workspace = true }
 tokio = { version = "1", features = ["rt", "macros"] }

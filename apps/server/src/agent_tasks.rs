@@ -664,7 +664,7 @@ pub async fn complete_task(State(state): State<AppState>, headers: HeaderMap, Pa
     };
     match state.agent_tasks.complete(task_id, &claims.subject).await {
         Ok(task) => {
-            let advanced = spec::SpecStore::new(state.db_pool.clone()).complete_product_process_phase_task(task_id).await;
+            let advanced = state.spec.complete_product_process_phase_task(task_id).await;
             // The task is done either way, so its status change is announced before a refused transition is answered.
             publish_task_status_changed(&state, &task, existing.status.as_str()).await;
             announce_unblocked_dependents(&state, task.id).await;
@@ -681,7 +681,7 @@ pub async fn complete_task(State(state): State<AppState>, headers: HeaderMap, Pa
             // A retry also reconciles the durable phase checkpoint if the
             // task completion committed before a prior phase-finalization error,
             // and decides again a transition that waited for its `requires`.
-            if let Err(error) = spec::SpecStore::new(state.db_pool.clone()).complete_product_process_phase_task(task_id).await {
+            if let Err(error) = state.spec.complete_product_process_phase_task(task_id).await {
                 tracing::warn!(%error, %task_id, "failed to reconcile completed product-process phase");
                 return error_response(error);
             }
