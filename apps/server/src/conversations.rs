@@ -733,6 +733,7 @@ pub async fn submit_action(
         return Ok((if inserted { StatusCode::CREATED } else { StatusCode::OK }, Json(event.into())));
     }
 
+    let mut accepted: Option<(Uuid, String)> = None;
     if matches!(request.action, ConversationAction::Acceptance) {
         let object = request.payload.as_object().ok_or_else(|| {
             (StatusCode::BAD_REQUEST, "acceptance payload must be an object").into_response()
@@ -752,7 +753,7 @@ pub async fn submit_action(
             conversation_session_id: Some(session_id),
             intent_sha: Some(request.intent_sha.clone()),
             spec_sha: Some(request.spec_sha.clone()),
-            commit_sha,
+            commit_sha: commit_sha.clone(),
             client_event_id: request.client_event_id.clone(),
         };
         let verdict = crate::mvp_acceptance::evaluate_human_acceptance(
@@ -770,6 +771,7 @@ pub async fn submit_action(
                 })),
             ).into_response());
         }
+        accepted = Some((repository_change_id, commit_sha.trim().to_owned()));
     }
 
     let payload = serde_json::json!({
@@ -782,9 +784,13 @@ pub async fn submit_action(
         session_id,
         client_event_id: request.client_event_id,
         kind: "request".to_string(),
-        actor_subject: claims.subject,
+        actor_subject: claims.subject.clone(),
         payload,
     }).await.map_err(error_response)?;
+    // evidence-human-kinds REQ-EVK-002: the accepted action is a statement in Evidence; a replay writes it if the first attempt did not.
+    if let Some((repository_change_id, commit_sha)) = accepted {
+        crate::mvp_acceptance::record_human_accepted_after_event(&state, RepoId::new(repo_id), repository_change_id, &commit_sha, &claims.subject).await.map_err(error_response)?;
+    }
     Ok((if inserted { StatusCode::CREATED } else { StatusCode::OK }, Json(event.into())))
 }
 
