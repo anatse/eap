@@ -37,6 +37,7 @@ mod default_reviewers;
 mod branches;
 mod browse;
 mod commit_comments;
+mod conversation_acceptance;
 mod conversations;
 mod model_catalog;
 mod model_catalog_write;

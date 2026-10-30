@@ -60,6 +60,7 @@ pub(super) fn routes(state: &AppState) -> Router<AppState> {
                 state.db_pool.clone(), state.secret_store.clone(),
             )));
                 gateway = gateway.with_model_catalog_write_service(Arc::new(crate::model_catalog_write::AppStateModelCatalogWrite::new(state.clone())));
+                gateway = gateway.with_conversation_acceptance(Arc::new(crate::conversation_acceptance::AppStateConversationAcceptance::new(state.clone())));
                 gateway.start_validation_dispatcher();
                 gateway
             },

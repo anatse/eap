@@ -1355,4 +1355,90 @@ mod tests {
         assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
         assert!(acceptances_of(&change).await.is_empty(), "no refusal wrote a statement");
     }
+
+    /// The `acceptance` events of a conversation: what a refusal or an agent must not leave behind.
+    async fn acceptance_events_of(change: &AcceptableChange, session_id: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM conversation_event WHERE session_id = $1 AND payload->>'action' = 'acceptance'")
+            .bind(session_id).fetch_one(&change.pool).await.unwrap()
+    }
+
+    /// Calls `submit_conversation_action` with an acceptance on the real MCP route, as the holder of `bearer`.
+    async fn mcp_acceptance(change: &AcceptableChange, bearer: &str, session_id: Uuid, event: &str) -> serde_json::Value {
+        let app = build_app(change.state.clone());
+        let sid = crate::tests::mcp_initialize(&app).await;
+        crate::tests::mcp_call_tool(&app, &sid, Some(bearer), "submit_conversation_action", serde_json::json!({
+            "repo_id": change.repo_id.as_uuid(), "session_id": session_id, "client_event_id": event, "action": "acceptance",
+            "intent_sha": change.sha, "spec_sha": change.sha,
+            "payload": { "repository_change_id": change.change_id, "commit_sha": change.commit_sha },
+        })).await
+    }
+
+    async fn bearer_of_alice(change: &AcceptableChange, agent: bool) -> String {
+        let issued = if agent { auth::pat::create_agent(&change.pool, "alice", "mcp acceptance agent", None).await } else { auth::pat::create(&change.pool, "alice", "mcp acceptance person", None).await };
+        format!("Bearer {}", issued.unwrap().token)
+    }
+
+    fn mcp_failed(answer: &serde_json::Value) -> bool {
+        answer["error"].is_object() || answer["result"]["isError"] == serde_json::json!(true)
+    }
+
+    /// 3a835703: the MCP tool is the same acceptance as the REST action route, not a second, unchecked one. A person's acceptance over MCP is
+    /// a statement in Evidence, once for a request and its replays.
+    #[tokio::test]
+    async fn an_acceptance_over_mcp_is_a_statement_in_evidence() {
+        let change = acceptable_change().await;
+        let session_id = conversation_of(&change).await;
+        let person = bearer_of_alice(&change, false).await;
+
+        let accepted = mcp_acceptance(&change, &person, session_id, "accept-1").await;
+        assert!(!mcp_failed(&accepted), "{accepted}");
+        accepted_by_alice(&acceptances_of(&change).await, &change);
+
+        let replay = mcp_acceptance(&change, &person, session_id, "accept-1").await;
+        assert!(!mcp_failed(&replay), "{replay}");
+        assert_eq!(acceptances_of(&change).await.len(), 1, "a repeat of the same acceptance adds no row");
+        assert_eq!(acceptance_events_of(&change, session_id).await, 1, "and no second event");
+    }
+
+    /// The first attempt wrote the event and stopped before the statement: the same request over MCP leaves the statement behind.
+    #[tokio::test]
+    async fn a_replayed_acceptance_over_mcp_completes_a_missing_statement() {
+        let change = acceptable_change().await;
+        let session_id = conversation_of(&change).await;
+        change.state.conversations.append_event(metadata::NewConversationEvent {
+            session_id, client_event_id: "accept-1".to_string(), kind: "request".to_string(), actor_subject: "alice".to_string(),
+            payload: serde_json::json!({ "action": "acceptance", "intent_sha": change.sha, "spec_sha": change.sha, "payload": { "repository_change_id": change.change_id, "commit_sha": change.commit_sha } }),
+        }).await.unwrap();
+        assert!(acceptances_of(&change).await.is_empty());
+
+        let replay = mcp_acceptance(&change, &bearer_of_alice(&change, false).await, session_id, "accept-1").await;
+        assert!(!mcp_failed(&replay), "{replay}");
+        accepted_by_alice(&acceptances_of(&change).await, &change);
+    }
+
+    /// A refusal over MCP is a refusal: it names the missing fact and leaves neither an event nor a statement.
+    #[tokio::test]
+    async fn a_refused_acceptance_over_mcp_writes_no_event_and_no_statement() {
+        let change = acceptable_change().await;
+        let session_id = conversation_of(&change).await;
+        sqlx::query("UPDATE mr_status_check SET conclusion = 'failure' WHERE repo_id = $1 AND sha = $2").bind(change.repo_id.as_uuid()).bind(&change.commit_sha).execute(&change.pool).await.unwrap();
+
+        let refused = mcp_acceptance(&change, &bearer_of_alice(&change, false).await, session_id, "refused-1").await;
+        assert!(mcp_failed(&refused), "a missing fact refuses the acceptance: {refused}");
+        assert!(refused.to_string().contains("missing"), "the refusal names what is missing: {refused}");
+        assert_eq!(acceptance_events_of(&change, session_id).await, 0, "a refusal leaves no event");
+        assert!(acceptances_of(&change).await.is_empty(), "and no statement");
+    }
+
+    /// Only a person accepts a change (REQ-EVK-002): an agent token is refused before any fact is read, even when every fact is there.
+    #[tokio::test]
+    async fn an_agent_token_cannot_accept_a_change_over_mcp() {
+        let change = acceptable_change().await;
+        let session_id = conversation_of(&change).await;
+
+        let refused = mcp_acceptance(&change, &bearer_of_alice(&change, true).await, session_id, "agent-1").await;
+        assert!(mcp_failed(&refused), "an agent does not accept: {refused}");
+        assert_eq!(acceptance_events_of(&change, session_id).await, 0, "an agent leaves no acceptance event");
+        assert!(acceptances_of(&change).await.is_empty(), "and no statement");
+    }
 }
