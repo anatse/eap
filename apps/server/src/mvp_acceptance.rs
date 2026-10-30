@@ -437,6 +437,58 @@ pub async fn evaluate_human_acceptance(
     Ok(verdict)
 }
 
+/// evidence-human-kinds REQ-EVK-002: a person's acceptance of a change is a statement in Evidence about the accepted commit. The
+/// caller has already decided (the gate passed and the person is the principal of the request), so an agent cannot reach this line
+/// through a refused request. The statement is written once for one acceptance of one commit: two requests that accept the same
+/// commit of the same change are the same acceptance, whatever their `client_event_id`. The lock serializes them, and the
+/// existence check makes a replay a no-op, which is also how a replay completes an acceptance whose first attempt stopped between
+/// the decision and the statement.
+pub(crate) async fn record_human_accepted(conn: &mut sqlx::PgConnection, repo_id: RepoId, repository_change_id: Uuid, commit_sha: &str, accepted_by: &str) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("human.accepted:{repository_change_id}:{commit_sha}"))
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| Error::Other(format!("failed to lock the acceptance statement: {e}")))?;
+    let written: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM evidence WHERE repo_id = $1 AND subject_kind = 'commit' AND subject_ref = $2 \
+                          AND predicate_type = 'human.accepted' AND repository_change_id = $3)",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(commit_sha)
+    .bind(repository_change_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| Error::Other(format!("failed to read the acceptance statement: {e}")))?;
+    if written {
+        return Ok(());
+    }
+    metadata::evidence::record(
+        &mut *conn,
+        &metadata::evidence::NewEvidence {
+            repo_id,
+            subject_kind: metadata::evidence::SubjectKind::Commit,
+            subject_ref: commit_sha.to_owned(),
+            predicate_type: "human.accepted".to_owned(),
+            predicate: serde_json::json!({ "author_kind": "human", "accepted_by": accepted_by, "repository_change_id": repository_change_id }),
+            produced_by_kind: metadata::evidence::ProducerKind::Human,
+            produced_by_id: accepted_by.to_owned(),
+            repository_change_id: Some(repository_change_id),
+            agent_task_id: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// [`record_human_accepted`] in a transaction of its own, for an acceptance whose decision the conversation store writes on its own
+/// connection (`append_event`): the statement follows the event, and a replay of the same request writes it if it is missing.
+pub(crate) async fn record_human_accepted_after_event(state: &AppState, repo_id: RepoId, repository_change_id: Uuid, commit_sha: &str, accepted_by: &str) -> Result<()> {
+    let mut tx = state.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start the acceptance statement transaction: {e}")))?;
+    record_human_accepted(&mut tx, repo_id, repository_change_id, commit_sha, accepted_by).await?;
+    tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the acceptance statement: {e}")))?;
+    Ok(())
+}
+
 pub async fn accept_change(
     State(state): State<AppState>,
     Path((repo_uuid, change_id)): Path<(Uuid, Uuid)>,
@@ -461,6 +513,12 @@ pub async fn accept_change(
     if let Some(session_id) = request.conversation_session_id {
         if let Ok(events) = state.conversations.list_events(session_id, 0, 500).await
             && let Some(existing) = events.into_iter().find(|event| event.client_event_id == request.client_event_id) {
+                // The first attempt may have stopped after the event: the replay leaves the statement behind (REQ-EVK-002).
+                if existing.payload["action"] == "acceptance"
+                    && let (Some(accepted_change), Some(commit_sha)) = (existing.payload["repository_change_id"].as_str().and_then(|id| id.parse::<Uuid>().ok()), existing.payload["commit_sha"].as_str())
+                    && let Err(error) = record_human_accepted_after_event(&state, repo_id, accepted_change, commit_sha, &existing.actor_subject).await {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+                }
                 return (StatusCode::OK, Json(HumanAcceptanceResponse { accepted: true, missing: Vec::new(), event_id: Some(existing.id) })).into_response();
             }
     } else if let Some(existing_id) = sqlx::query_scalar::<_, Uuid>(
@@ -496,10 +554,20 @@ pub async fn accept_change(
             session_id, client_event_id: request.client_event_id,
             kind: "request".to_string(), actor_subject: claims.subject.clone(), payload,
         }).await {
-            Ok((event, _)) => event.id,
+            Ok((event, _)) => {
+                if let Err(error) = record_human_accepted_after_event(&state, repo_id, change_id, request.commit_sha.trim(), &claims.subject).await {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+                }
+                event.id
+            }
             Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
         }
     } else {
+        // The record and its statement are one transaction (REQ-EVK-002): an acceptance exists exactly when its statement does.
+        let mut tx = match state.db_pool.begin().await {
+            Ok(tx) => tx,
+            Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+        };
         let inserted: Option<Uuid> = match sqlx::query_scalar(
             "INSERT INTO repository_change_acceptance (repository_change_id, repo_id, commit_sha, accepted_by, client_event_id)
              VALUES ($1, $2, $3, $4, $5)
@@ -507,10 +575,17 @@ pub async fn accept_change(
              RETURNING id",
         ).bind(change_id).bind(repo_id.as_uuid()).bind(request.commit_sha.trim())
          .bind(&claims.subject).bind(&request.client_event_id)
-         .fetch_optional(&state.db_pool).await {
+         .fetch_optional(&mut *tx).await {
             Ok(id) => id,
             Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
         };
+        if inserted.is_some()
+            && let Err(error) = record_human_accepted(&mut tx, repo_id, change_id, request.commit_sha.trim(), &claims.subject).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
+        if let Err(error) = tx.commit().await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
         match inserted {
             Some(id) => id,
             None => match sqlx::query_scalar::<_, Uuid>(
@@ -870,18 +945,32 @@ mod tests {
         assert_eq!(accepted_commit.as_deref(), Some(commit_sha), "acceptance must recognize the same paired commit and MR");
     }
 
-    /// REQ-AIP-007 / REQ-AIP-010, task 6.2: human acceptance of a change is allowed only when every fact
-    /// is there. A complete change (durable chat, the approved intent and spec versions, a merged scope
-    /// with a real code diff, a green check on the exact commit, a Dev deployment that observed that
-    /// commit, no unresolved blocking review item) is accepted; when one fact is taken away, acceptance
-    /// names exactly that fact. The change is built the way production writes it: the commit and the MR
-    /// are two provenance rows.
-    #[tokio::test]
-    async fn human_acceptance_needs_every_fact_and_names_the_one_that_is_missing() {
+    /// A change that has every fact the human acceptance gate asks for, built the way production writes it (the commit and the MR
+    /// are two provenance rows). `human_acceptance_needs_every_fact_and_names_the_one_that_is_missing` and the Evidence tests of
+    /// `evidence-human-kinds` start from it.
+    struct AcceptableChange {
+        _repo_root: tempfile::TempDir,
+        state: AppState,
+        pool: sqlx::PgPool,
+        repo_id: RepoId,
+        sha: String,
+        commit_sha: String,
+        change_id: Uuid,
+        task_id: Uuid,
+        implementation_mr: Uuid,
+        dev_id: Uuid,
+        versions: serde_json::Value,
+    }
+
+    async fn acceptable_change() -> AcceptableChange {
         let repo_root = tempfile::tempdir().unwrap();
         let state = mvp_test_state(repo_root.path()).await;
         let pool = state.db_pool.clone();
-        let repo_id = create_test_repo(&state, &format!("acceptance-gate-{}", Uuid::new_v4().simple())).await;
+        let system_id = Uuid::new_v4();
+        state.organizations.create_organization(common::OrgId::new(system_id), None, "Acceptance Gate Org", common::OrgSlug::new(format!("accept_gate_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        // The repository belongs to the System, so a person bound there can use the acceptance route (`Action::Write`).
+        let repo_id = crate::tests::create_repo_in_org(&state, common::OrgId::new(system_id), &format!("acceptance-gate-{}", Uuid::new_v4().simple())).await;
+        crate::tests::bind_and_invalidate(&state, common::OrgId::new(system_id), "alice", metadata::Role::Owner, metadata::Effect::Allow).await;
         let seed = push_files(&state, repo_id, &[("README.md", "seed\n"), ("openspec/processes/ai-product-lifecycle.yaml", &crate::tests::observation_variant_of(include_str!("../../../openspec/processes/ai-product-lifecycle.yaml")))]).await;
         let sha = seed.to_string();
 
@@ -891,8 +980,6 @@ mod tests {
         state.git_backend.update_ref(repo_id, &format!("refs/heads/{branch}"), Oid::new("0".repeat(40)).unwrap(), commit.clone()).await.unwrap();
         let commit_sha = commit.to_string();
 
-        let system_id = Uuid::new_v4();
-        state.organizations.create_organization(common::OrgId::new(system_id), None, "Acceptance Gate Org", common::OrgSlug::new(format!("accept_gate_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
         sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)").bind(repo_id.as_uuid()).bind(system_id).bind(&sha).execute(&pool).await.unwrap();
         let head = tokio::process::Command::new("git").arg("--git-dir").arg(state.storage.repo_dir(repo_id))
             .args(["symbolic-ref", "HEAD", "refs/heads/main"]).output().await.unwrap();
@@ -930,6 +1017,18 @@ mod tests {
         let versions = serde_json::json!({ "service_sha": commit_sha });
         sqlx::query("INSERT INTO dev_verification_session (id, execution_plan_id, repo_id, environment, lease_id, operation_id, desired_parameters, desired_versions, actual_versions, status) VALUES ($1, $2, $3, 'dev', $4, 'op-1', '{}'::jsonb, $5, $5, 'succeeded')").bind(dev_id).bind(plan_id).bind(repo_id.as_uuid()).bind(lease_id).bind(&versions).execute(&pool).await.unwrap();
 
+        AcceptableChange { _repo_root: repo_root, state, pool, repo_id, sha, commit_sha, change_id, task_id, implementation_mr, dev_id, versions }
+    }
+
+    /// REQ-AIP-007 / REQ-AIP-010, task 6.2: human acceptance of a change is allowed only when every fact
+    /// is there. A complete change (durable chat, the approved intent and spec versions, a merged scope
+    /// with a real code diff, a green check on the exact commit, a Dev deployment that observed that
+    /// commit, no unresolved blocking review item) is accepted; when one fact is taken away, acceptance
+    /// names exactly that fact. The change is built the way production writes it: the commit and the MR
+    /// are two provenance rows.
+    #[tokio::test]
+    async fn human_acceptance_needs_every_fact_and_names_the_one_that_is_missing() {
+        let AcceptableChange { _repo_root, state, pool, repo_id, sha, commit_sha, change_id, task_id, implementation_mr, dev_id, versions } = acceptable_change().await;
         let new_session = |intent: &str, spec: &str| metadata::NewConversationSession { repo_id, subject: "alice".to_string(), title: Some("acceptance gate".to_string()), mode: metadata::ConversationMode::Intent, intent_sha: Some(intent.to_string()), spec_sha: Some(spec.to_string()) };
         let session = state.conversations.create_session(new_session(&sha, &sha)).await.unwrap();
         state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "first".to_string(), kind: "message".to_string(), actor_subject: "alice".to_string(), payload: serde_json::json!({ "text": "build it" }) }).await.unwrap();
@@ -1113,5 +1212,147 @@ mod tests {
         for item in ALL_ITEMS {
             assert!(verdict.missing.contains(&item), "{item:?} must be reported missing");
         }
+    }
+
+    // evidence-human-kinds REQ-EVK-002: a person's acceptance is a statement in Evidence about the accepted commit. Every test below goes
+    // through the platform's own route as a person with a real token; the change is `acceptable_change`, which has every fact the gate asks for.
+
+    /// The spec repository holds the change's files, the way the platform finds them when an acceptance archives the change.
+    async fn with_active_change_files(change: &AcceptableChange) {
+        let tip = crate::merge_requests::resolve_branch_tip(change.state.git_backend.as_ref(), change.repo_id, "main").await.unwrap();
+        let tree = change.state.git_backend.write_tree_with_files(change.repo_id, tip.clone(), &[
+            FileOp::Write { path: "openspec/changes/acceptance-gate/proposal.md".to_string(), mode: FileMode::Regular, content: b"## Why\nGate.\n".to_vec() },
+            FileOp::Write {
+                path: "openspec/changes/acceptance-gate/specs/gate/spec.md".to_string(), mode: FileMode::Regular,
+                content: b"## Purpose\n\nThe gate exists.\n\n## ADDED Requirements\n\n### Requirement: Gate\n<!-- id: REQ-GATE-001 -->\nThe system MUST gate.\n".to_vec(),
+            },
+        ]).await.unwrap();
+        let commit = change.state.git_backend.create_commit(change.repo_id, tree, std::slice::from_ref(&tip), Signature { name: "alice".to_string(), email: "alice@platform.invalid".to_string() }, "change files").await.unwrap();
+        change.state.git_backend.update_ref(change.repo_id, "refs/heads/main", tip, commit).await.unwrap();
+    }
+
+    /// Without a conversation the gate asks for the required scenarios of the change to have passed on the commit.
+    async fn with_passed_required_scenario(change: &AcceptableChange) {
+        sqlx::query("UPDATE spec_change_delta SET text = text || E'\n<!-- acceptance: required -->'").execute(&change.pool).await.unwrap();
+        sqlx::query("INSERT INTO mr_status_check (repo_id, sha, context, status, conclusion, details_json) VALUES ($1, $2, 'acceptance/gate/ci', 'completed', 'success', '{\"scenario_key\": \"gate\"}'::jsonb)")
+            .bind(change.repo_id.as_uuid()).bind(&change.commit_sha).execute(&change.pool).await.unwrap();
+    }
+
+    async fn conversation_of(change: &AcceptableChange) -> Uuid {
+        let session = change.state.conversations.create_session(metadata::NewConversationSession {
+            repo_id: change.repo_id, subject: "alice".to_string(), title: Some("acceptance evidence".to_string()), mode: metadata::ConversationMode::Intent,
+            intent_sha: Some(change.sha.clone()), spec_sha: Some(change.sha.clone()),
+        }).await.unwrap();
+        change.state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "first".to_string(), kind: "message".to_string(), actor_subject: "alice".to_string(), payload: serde_json::json!({ "text": "build it" }) }).await.unwrap();
+        session.id
+    }
+
+    async fn post_as_alice(change: &AcceptableChange, uri: String, body: serde_json::Value) -> (axum::http::StatusCode, serde_json::Value) {
+        let human = crate::tests::authenticated_as(&change.pool, "alice").await;
+        crate::tests::post_json_as(&build_app(change.state.clone()), Some(&human), &uri, body).await
+    }
+
+    /// The `human.accepted` statements of the change: subject commit, who produced it, and what it says.
+    async fn acceptances_of(change: &AcceptableChange) -> Vec<(String, String, String, serde_json::Value)> {
+        sqlx::query_as("SELECT subject_ref, produced_by_kind, produced_by_id, predicate FROM evidence WHERE predicate_type = 'human.accepted' AND repository_change_id = $1 ORDER BY produced_at, id")
+            .bind(change.change_id).fetch_all(&change.pool).await.unwrap()
+    }
+
+    fn accepted_by_alice(rows: &[(String, String, String, serde_json::Value)], change: &AcceptableChange) {
+        assert_eq!(rows.len(), 1, "one acceptance, one statement: {rows:?}");
+        let (subject, produced_by_kind, produced_by_id, predicate) = &rows[0];
+        assert_eq!(subject, &change.commit_sha, "the statement is about the commit the person accepted");
+        assert_eq!((produced_by_kind.as_str(), produced_by_id.as_str()), ("human", "alice"));
+        assert_eq!(predicate["author_kind"], "human");
+        assert_eq!(predicate["accepted_by"], "alice");
+        assert_eq!(predicate["repository_change_id"], change.change_id.to_string());
+    }
+
+    #[tokio::test]
+    async fn an_acceptance_without_a_conversation_is_a_statement_in_evidence() {
+        let change = acceptable_change().await;
+        with_active_change_files(&change).await;
+        with_passed_required_scenario(&change).await;
+        let uri = format!("/repos/{}/changes/{}/acceptance", change.repo_id.as_uuid(), change.change_id);
+        let accept = |event: &str| serde_json::json!({ "client_event_id": event, "commit_sha": change.commit_sha });
+
+        let (status, body) = post_as_alice(&change, uri.clone(), accept("accept-1")).await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        accepted_by_alice(&acceptances_of(&change).await, &change);
+
+        let (status, _) = post_as_alice(&change, uri.clone(), accept("accept-1")).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "the same request again is a replay");
+        let (status, _) = post_as_alice(&change, uri, accept("accept-2")).await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "another request for the same acceptance finds the earlier one");
+        assert_eq!(acceptances_of(&change).await.len(), 1, "a repeat of the same acceptance adds no row");
+    }
+
+    #[tokio::test]
+    async fn an_acceptance_with_a_conversation_is_a_statement_in_evidence() {
+        let change = acceptable_change().await;
+        with_active_change_files(&change).await;
+        let session_id = conversation_of(&change).await;
+        let uri = format!("/repos/{}/changes/{}/acceptance", change.repo_id.as_uuid(), change.change_id);
+        let accept = |event: &str| serde_json::json!({ "client_event_id": event, "commit_sha": change.commit_sha, "conversation_session_id": session_id, "intent_sha": change.sha, "spec_sha": change.sha });
+
+        let (status, body) = post_as_alice(&change, uri.clone(), accept("accept-1")).await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        accepted_by_alice(&acceptances_of(&change).await, &change);
+
+        let (status, _) = post_as_alice(&change, uri, accept("accept-1")).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "the same request again is a replay");
+        assert_eq!(acceptances_of(&change).await.len(), 1, "a repeat of the same acceptance adds no row");
+    }
+
+    /// The first attempt recorded the acceptance event and stopped before the statement (the event is written by the conversation
+    /// store on its own connection). The same request again must leave the statement behind, not return early without it.
+    #[tokio::test]
+    async fn a_replayed_acceptance_with_a_conversation_completes_a_missing_statement() {
+        let change = acceptable_change().await;
+        with_active_change_files(&change).await;
+        let session_id = conversation_of(&change).await;
+        change.state.conversations.append_event(metadata::NewConversationEvent {
+            session_id, client_event_id: "accept-1".to_string(), kind: "request".to_string(), actor_subject: "alice".to_string(),
+            payload: serde_json::json!({ "action": "acceptance", "repository_change_id": change.change_id, "intent_sha": change.sha, "spec_sha": change.sha, "commit_sha": change.commit_sha }),
+        }).await.unwrap();
+        assert!(acceptances_of(&change).await.is_empty());
+
+        let uri = format!("/repos/{}/changes/{}/acceptance", change.repo_id.as_uuid(), change.change_id);
+        let (status, body) = post_as_alice(&change, uri, serde_json::json!({ "client_event_id": "accept-1", "commit_sha": change.commit_sha, "conversation_session_id": session_id, "intent_sha": change.sha, "spec_sha": change.sha })).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        accepted_by_alice(&acceptances_of(&change).await, &change);
+    }
+
+    #[tokio::test]
+    async fn an_acceptance_action_of_a_conversation_is_a_statement_in_evidence() {
+        let change = acceptable_change().await;
+        let session_id = conversation_of(&change).await;
+        let uri = format!("/repos/{}/conversations/{}/actions", change.repo_id.as_uuid(), session_id);
+        let action = |event: &str| serde_json::json!({ "action": "acceptance", "client_event_id": event, "intent_sha": change.sha, "spec_sha": change.sha, "payload": { "repository_change_id": change.change_id, "commit_sha": change.commit_sha } });
+
+        let (status, body) = post_as_alice(&change, uri.clone(), action("accept-1")).await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        accepted_by_alice(&acceptances_of(&change).await, &change);
+
+        let (status, _) = post_as_alice(&change, uri, action("accept-1")).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "the same action again is a replay");
+        assert_eq!(acceptances_of(&change).await.len(), 1, "a repeat of the same acceptance adds no row");
+    }
+
+    /// A refusal is not an acceptance: on every route a missing fact leaves Evidence without the statement.
+    #[tokio::test]
+    async fn a_refused_acceptance_writes_no_statement() {
+        let change = acceptable_change().await;
+        with_active_change_files(&change).await;
+        let session_id = conversation_of(&change).await;
+        sqlx::query("UPDATE mr_status_check SET conclusion = 'failure' WHERE repo_id = $1 AND sha = $2").bind(change.repo_id.as_uuid()).bind(&change.commit_sha).execute(&change.pool).await.unwrap();
+
+        let (status, body) = post_as_alice(&change, format!("/repos/{}/changes/{}/acceptance", change.repo_id.as_uuid(), change.change_id), serde_json::json!({ "client_event_id": "refused-1", "commit_sha": change.commit_sha, "conversation_session_id": session_id, "intent_sha": change.sha, "spec_sha": change.sha })).await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
+        let (status, body) = post_as_alice(&change, format!("/repos/{}/changes/{}/acceptance", change.repo_id.as_uuid(), change.change_id), serde_json::json!({ "client_event_id": "refused-2", "commit_sha": change.commit_sha })).await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
+        let (status, body) = post_as_alice(&change, format!("/repos/{}/conversations/{}/actions", change.repo_id.as_uuid(), session_id), serde_json::json!({ "action": "acceptance", "client_event_id": "refused-3", "intent_sha": change.sha, "spec_sha": change.sha, "payload": { "repository_change_id": change.change_id, "commit_sha": change.commit_sha } })).await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
+        assert!(acceptances_of(&change).await.is_empty(), "no refusal wrote a statement");
     }
 }
