@@ -9,6 +9,12 @@
 //! not about the question (`agent.reported` above all) is not a row of the question: it neither closes it nor cancels a row that does.
 //! Rows with the same `produced_at` that disagree decide against the requirement, so the answer does not depend on row order.
 //! With no linked commit nothing is closed.
+//!
+//! **Coverage (review-approval-covers-ancestors, EVR-D1).** For `review_approved` alone, a commit is also closed by the decisions on a
+//! head of the change that contains it. Which heads contain which commit is a fact of git; the caller supplies it as a [`ReviewCoverage`]
+//! and this module stays free of git. Without coverage a commit is contained only by itself.
+
+use std::collections::BTreeMap;
 
 use metadata::evidence::{satisfies, Evidence, Satisfied, SubjectKind};
 use serde::Serialize;
@@ -43,8 +49,17 @@ pub enum RequirementGap {
     NotPassed { commit: String, evidence_id: Uuid },
 }
 
-/// The status of every requirement, in the order of `requires`.
+/// For a commit of the change, the other commits of the change that contain it (it is their ancestor). The commit itself is not listed:
+/// it always contains itself. Only commits that are linked to the change count (EVR-D3); the function ignores any other entry.
+pub type ReviewCoverage = BTreeMap<String, Vec<String>>;
+
+/// The status of every requirement, in the order of `requires`. A commit is contained only by itself (EVR-D6).
 pub fn evaluate_requirements(requires: &[ProductProcessRequirement], commits: &[String], evidence: &[Evidence]) -> Vec<RequirementStatus> {
+    evaluate_requirements_covered(requires, commits, evidence, &ReviewCoverage::new())
+}
+
+/// [`evaluate_requirements`] with the heads that contain each commit; the coverage applies to `review_approved` only (EVR-D1).
+pub fn evaluate_requirements_covered(requires: &[ProductProcessRequirement], commits: &[String], evidence: &[Evidence], coverage: &ReviewCoverage) -> Vec<RequirementStatus> {
     let mut linked: Vec<&String> = Vec::new();
     for commit in commits {
         if !linked.contains(&commit) {
@@ -60,7 +75,7 @@ pub fn evaluate_requirements(requires: &[ProductProcessRequirement], commits: &[
             let mut closed_by = Vec::new();
             let mut gaps = Vec::new();
             for commit in linked.iter().copied() {
-                match current_row(requirement, commit, evidence) {
+                match current_row(requirement, commit, &linked, evidence, coverage) {
                     Current::None => gaps.push(RequirementGap::NoStatement { commit: commit.clone() }),
                     Current::Closes(id) => closed_by.push(id),
                     Current::Fails(id) => gaps.push(RequirementGap::NotPassed { commit: commit.clone(), evidence_id: id }),
@@ -74,7 +89,12 @@ pub fn evaluate_requirements(requires: &[ProductProcessRequirement], commits: &[
 
 /// The requirements the Evidence does not close, with their gaps. Empty means the transition may run on its `requires`.
 pub fn unmet_requirements(requires: &[ProductProcessRequirement], commits: &[String], evidence: &[Evidence]) -> Vec<RequirementStatus> {
-    evaluate_requirements(requires, commits, evidence)
+    unmet_requirements_covered(requires, commits, evidence, &ReviewCoverage::new())
+}
+
+/// [`unmet_requirements`] with the heads that contain each commit.
+pub fn unmet_requirements_covered(requires: &[ProductProcessRequirement], commits: &[String], evidence: &[Evidence], coverage: &ReviewCoverage) -> Vec<RequirementStatus> {
+    evaluate_requirements_covered(requires, commits, evidence, coverage)
         .into_iter()
         .filter(|status| matches!(status.state, RequirementState::Unmet { .. }))
         .collect()
@@ -87,11 +107,11 @@ enum Current {
 }
 
 /// The current row of one question on one commit: the latest `produced_at`; a tie that disagrees fails.
-fn current_row(requirement: &ProductProcessRequirement, commit: &str, evidence: &[Evidence]) -> Current {
-    let rows: Vec<&Evidence> = evidence.iter().filter(|row| row.subject_ref == commit && speaks_to(requirement, row)).collect();
+fn current_row(requirement: &ProductProcessRequirement, commit: &str, linked: &[&String], evidence: &[Evidence], coverage: &ReviewCoverage) -> Current {
     if matches!(requirement, ProductProcessRequirement::ReviewApproved {}) {
-        return if rows.is_empty() { Current::None } else { review_current(requirement, &rows) };
+        return covered_review_current(requirement, commit, linked, evidence, coverage);
     }
+    let rows: Vec<&Evidence> = evidence.iter().filter(|row| row.subject_ref == commit && speaks_to(requirement, row)).collect();
     let Some(latest) = rows.iter().map(|row| row.produced_at).max() else {
         return Current::None;
     };
@@ -101,6 +121,35 @@ fn current_row(requirement: &ProductProcessRequirement, commit: &str, evidence: 
         Some(failing) => Current::Fails(failing.id),
         None => Current::Closes(tied[0].id),
     }
+}
+
+/// `review_approved` on one commit with its covering heads (review-approval-covers-ancestors EVR-D1). The candidates are the commit and the
+/// commits of the change that contain it, each read by [`review_current`] on its own rows. The commit is closed when any candidate is, by
+/// the row that closes that candidate (the commit's own first). If none is closed but some candidate has rows, the commit is open on the
+/// row of the head that decides the refusal: one with a standing request for changes, else the latest.
+fn covered_review_current(requirement: &ProductProcessRequirement, commit: &str, linked: &[&String], evidence: &[Evidence], coverage: &ReviewCoverage) -> Current {
+    let mut heads: Vec<&str> = vec![commit];
+    for head in coverage.get(commit).into_iter().flatten() {
+        if linked.iter().any(|known| known.as_str() == head) && !heads.contains(&head.as_str()) {
+            heads.push(head);
+        }
+    }
+    let mut failing: Vec<Uuid> = Vec::new();
+    for head in heads {
+        let rows: Vec<&Evidence> = evidence.iter().filter(|row| row.subject_ref == head && speaks_to(requirement, row)).collect();
+        if rows.is_empty() {
+            continue;
+        }
+        match review_current(requirement, &rows) {
+            Current::Closes(id) => return Current::Closes(id),
+            Current::Fails(id) => failing.push(id),
+            Current::None => {}
+        }
+    }
+    let row_of = |id: Uuid| evidence.iter().find(|row| row.id == id).expect("a failing row comes from the evidence");
+    let deciding = failing.iter().copied().filter(|id| row_of(*id).predicate["state"] == "changes_requested").max_by_key(|id| (row_of(*id).produced_at, *id))
+        .or_else(|| failing.iter().copied().max_by_key(|id| (row_of(*id).produced_at, *id)));
+    deciding.map_or(Current::None, Current::Fails)
 }
 
 /// The current state of `review_approved` on one commit (evidence-producers EVP-D4). The question is not answered by one row: each reviewer's
@@ -200,6 +249,7 @@ mod tests {
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
     fn row(subject_kind: &str, subject: &str, predicate_type: &str, predicate: Value, second: i64) -> Evidence {
         Evidence {
@@ -450,6 +500,100 @@ mod tests {
             RequirementState::Met { evidence_ids } => assert_eq!(evidence_ids, &vec![evidence[2].id], "the latest human approval is the row that closes it"),
             other => panic!("expected Met, got {other:?}"),
         }
+    }
+
+    fn covered(pairs: &[(&str, &[&str])]) -> ReviewCoverage {
+        pairs.iter().map(|(commit, heads)| ((*commit).to_owned(), heads.iter().map(|head| (*head).to_owned()).collect())).collect()
+    }
+
+    fn unmet_covered(requires: &[ProductProcessRequirement], list: &[&str], evidence: &[Evidence], coverage: &ReviewCoverage) -> Vec<RequirementStatus> {
+        unmet_requirements_covered(requires, &commits(list), evidence, coverage)
+    }
+
+    /// review-approval-covers-ancestors REQ-EVP-003 (EVR-D1, EVR-D5): the approval of the head closes its ancestor, and the row that closes
+    /// the ancestor is the row of the head.
+    #[test]
+    fn an_approval_of_a_head_closes_its_ancestor_by_the_row_of_the_head() {
+        let evidence = [decision(B, "bob", "approved", "human", 1)];
+        let coverage = covered(&[(A, &[B])]);
+        assert!(unmet_covered(&review_approved(), &[A, B], &evidence, &coverage).is_empty());
+        let statuses = evaluate_requirements_covered(&review_approved(), &commits(&[A, B]), &evidence, &coverage);
+        assert_eq!(statuses[0].state, RequirementState::Met { evidence_ids: vec![evidence[0].id, evidence[0].id] }, "one row per commit, the head's for both");
+        assert!(!is_met(&review_approved(), &[A, B], &evidence), "without coverage the ancestor has no statement, as before");
+    }
+
+    #[test]
+    fn the_row_of_the_commit_itself_closes_it_before_the_row_of_a_head() {
+        let evidence = [decision(A, "bob", "approved", "human", 1), decision(B, "bob", "approved", "human", 2)];
+        let statuses = evaluate_requirements_covered(&review_approved(), &commits(&[A, B]), &evidence, &covered(&[(A, &[B])]));
+        assert_eq!(statuses[0].state, RequirementState::Met { evidence_ids: vec![evidence[0].id, evidence[1].id] });
+    }
+
+    /// A commit added after the approved head is open until a head that contains it is approved.
+    #[test]
+    fn a_commit_after_the_approved_head_stays_open() {
+        let evidence = [decision(A, "bob", "approved", "human", 1)];
+        let coverage = covered(&[(B, &[])]);
+        let unmet = unmet_covered(&review_approved(), &[A, B], &evidence, &coverage);
+        assert_eq!(unmet[0].state, RequirementState::Unmet { gaps: vec![RequirementGap::NoStatement { commit: B.to_owned() }] });
+    }
+
+    /// A request for changes on the head takes the closing back from its ancestors, and the refusal names the row of the request.
+    #[test]
+    fn a_request_for_changes_on_the_head_opens_its_ancestors() {
+        let evidence = [decision(B, "bob", "approved", "human", 1), decision(B, "carol", "changes_requested", "human", 2)];
+        let coverage = covered(&[(A, &[B])]);
+        let unmet = unmet_covered(&review_approved(), &[A, B], &evidence, &coverage);
+        assert_eq!(unmet[0].state, RequirementState::Unmet { gaps: vec![
+            RequirementGap::NotPassed { commit: A.to_owned(), evidence_id: evidence[1].id },
+            RequirementGap::NotPassed { commit: B.to_owned(), evidence_id: evidence[1].id },
+        ] });
+    }
+
+    /// Another head approved on its own closes the ancestor, whatever a request on a different head says about that head (EVR-D1 item 3).
+    #[test]
+    fn an_ancestor_is_closed_by_any_approved_head_that_contains_it() {
+        let evidence = [decision(B, "carol", "changes_requested", "human", 2), decision(C, "bob", "approved", "human", 3)];
+        let coverage = covered(&[(A, &[B, C])]);
+        let unmet = unmet_covered(&review_approved(), &[A, B, C], &evidence, &coverage);
+        assert_eq!(unmet.len(), 1);
+        assert_eq!(unmet[0].state, RequirementState::Unmet { gaps: vec![RequirementGap::NotPassed { commit: B.to_owned(), evidence_id: evidence[0].id }] }, "only B is open");
+    }
+
+    /// With no head closed, the refusal names the head with a standing request for changes, even when a later decision on another head
+    /// closes nothing either (EVR-D1 item 4).
+    #[test]
+    fn the_refusal_names_the_standing_request_before_a_later_decision_that_closes_nothing() {
+        let evidence = [decision(B, "carol", "changes_requested", "human", 1), decision(C, "bot", "approved", "agent", 3)];
+        let unmet = unmet_covered(&review_approved(), &[A, B, C], &evidence, &covered(&[(A, &[B, C])]));
+        let RequirementState::Unmet { gaps } = &unmet[0].state else { panic!("{unmet:?}") };
+        assert_eq!(gaps[0], RequirementGap::NotPassed { commit: A.to_owned(), evidence_id: evidence[0].id });
+    }
+
+    /// A head that is not a commit of the change does not close anything (EVR-D3), and an agent approval of a head closes nothing.
+    #[test]
+    fn a_head_outside_the_change_and_an_agent_approval_do_not_cover() {
+        let outside = [decision(B, "bob", "approved", "human", 1)];
+        let unmet = unmet_covered(&review_approved(), &[A], &outside, &covered(&[(A, &[B])]));
+        assert_eq!(unmet[0].state, RequirementState::Unmet { gaps: vec![RequirementGap::NoStatement { commit: A.to_owned() }] });
+        let agent = [decision(B, "bot", "approved", "agent", 1)];
+        let unmet = unmet_covered(&review_approved(), &[A, B], &agent, &covered(&[(A, &[B])]));
+        assert_eq!(unmet[0].state, RequirementState::Unmet { gaps: vec![
+            RequirementGap::NotPassed { commit: A.to_owned(), evidence_id: agent[0].id },
+            RequirementGap::NotPassed { commit: B.to_owned(), evidence_id: agent[0].id },
+        ] });
+    }
+
+    /// The coverage is for `review_approved` alone: a Dev verification or a check of the head does not close the ancestor.
+    #[test]
+    fn the_coverage_does_not_reach_dev_verified_or_check_passed() {
+        let coverage = covered(&[(A, &[B])]);
+        let verified = [dev(B, "succeeded", true, 1)];
+        let unmet = unmet_covered(&dev_verified(), &[A, B], &verified, &coverage);
+        assert_eq!(unmet[0].state, RequirementState::Unmet { gaps: vec![RequirementGap::NoStatement { commit: A.to_owned() }] }, "dev_verified stays per commit");
+        let green = [check(B, "ci/unit", "success", 1)];
+        let unmet = unmet_covered(&needs_check("ci/unit"), &[A, B], &green, &coverage);
+        assert_eq!(unmet[0].state, RequirementState::Unmet { gaps: vec![RequirementGap::NoStatement { commit: A.to_owned() }] }, "check_passed stays per commit");
     }
 
     fn checked_in() -> ProductProcessDefinition {

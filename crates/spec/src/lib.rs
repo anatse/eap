@@ -69,7 +69,7 @@ pub use parser::{
     check_unique_ids, parse, scenario_requires_verification, scenario_verifications, Capability, DuplicateId, Finding, FindingKind, ParseError, Requirement, RequirementId, Scenario,
     ScenarioVerification, MAX_FILE_BYTES, MAX_REQUIREMENTS, MAX_SCENARIOS_PER_REQUIREMENT,
 };
-pub use evidence_gate::{evaluate_requirements, transition_enforcement, unmet_requirements, RequirementGap, RequirementState, RequirementStatus, TransitionEnforcement};
+pub use evidence_gate::{evaluate_requirements, evaluate_requirements_covered, transition_enforcement, unmet_requirements, unmet_requirements_covered, RequirementGap, RequirementState, RequirementStatus, ReviewCoverage, TransitionEnforcement};
 pub use product_process::{parse_product_process, validate_product_process, ParsedProductProcess, ProductProcessAdapter, ProductProcessAgentBinding, ProductProcessCondition, ProductProcessDefinition, ProductProcessDiscoveryOutcome, ProductProcessDiscoveryResult, ProductProcessDiscoverySource, ProductProcessError, ProductProcessExecutionBackend, ProductProcessExecutionMode, ProductProcessGate, ProductProcessHumanDecision, ProductProcessJoin, ProductProcessRequirement, ProductProcessSkillsetBinding, ProductProcessStage, ProductProcessTrack, ProductProcessTransition, ProductProcessTransitionKind, MAX_PRODUCT_PROCESS_BYTES};
 pub use task_graph::{
     bind_scenario_tasks, declared_task_checks, parse_repository_task_graph, DeclaredCheckError, scenario_key, select_scenario_tasks, RepositoryTask,
