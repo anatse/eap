@@ -840,3 +840,63 @@ use super::*;
         let note = answer["enforcement"]["note"].as_str().unwrap();
         assert!(note.contains("stage dev_verification is observed") && note.contains("not applied as a condition of advancing"), "the answer says the requirement does not gate the stage: {note}");
     }
+
+    /// A second change of the same System in the same repository, to show that its statements stay out of the first change's answer.
+    async fn another_change_of(gate: &Gate) -> (Uuid, Uuid) {
+        let (system_id, spec_repo): (Uuid, Uuid) = sqlx::query_as("SELECT system_id, repo_id FROM spec_change WHERE id = (SELECT spec_change_id FROM repository_change WHERE id = $1)")
+            .bind(gate.change_id).fetch_one(&gate.state.db_pool).await.unwrap();
+        let (spec_change_id, change_id) = (Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'another-gate', $4)")
+            .bind(spec_change_id).bind(system_id).bind(spec_repo).bind(&gate.source_sha).execute(&gate.state.db_pool).await.unwrap();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'IN_PROGRESS')")
+            .bind(change_id).bind(spec_change_id).bind(gate.repo_id.as_uuid()).execute(&gate.state.db_pool).await.unwrap();
+        (spec_change_id, change_id)
+    }
+
+    /// An approved proposal for `spec_change_id` through the store, the way the merge of the proposal makes one.
+    async fn approve_proposal(gate: &Gate, spec_change_id: Uuid, commit: &str) {
+        let mr_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject, status) VALUES ($1, $2, 'main', $2, $3, 'Approved proposal', 'alice', 'merged')")
+            .bind(mr_id).bind(gate.repo_id.as_uuid()).bind(format!("proposal-{mr_id}")).execute(&gate.state.db_pool).await.unwrap();
+        gate.state.spec.ensure_execution_plan(spec_change_id, mr_id, "intent", "spec", commit).await.unwrap();
+    }
+
+    /// evidence-human-kinds REQ-EVK-003: the answer names the approval of the specification and the acceptance of this change, whichever
+    /// commit they are about, and no other change's. It was red on a master whose answer carried only the Evidence of the commits of
+    /// `agent_provenance`: neither commit below is one, so the statements were written and the answer did not show them.
+    #[tokio::test]
+    async fn the_release_explanation_names_the_human_decisions_of_its_own_change_over_rest_and_mcp() {
+        let gate = Gate::start(CHECKED_IN.to_owned()).await;
+        let uri = format!("/repos/{}/changes/{}/release-explanation", gate.repo_id.as_uuid(), gate.change_id);
+        let arguments = serde_json::json!({ "repo_id": gate.repo_id.as_uuid(), "repository_change_id": gate.change_id });
+        let (status, before) = get_json_as(&gate.app, Some(&gate.auth), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{before}");
+        assert_eq!(before["decisions"], serde_json::json!([]), "a change nobody approved or accepted has no decisions, and the answer says so: {before}");
+
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT spec_change_id FROM repository_change WHERE id = $1").bind(gate.change_id).fetch_one(&gate.state.db_pool).await.unwrap();
+        let (approved, accepted) = ("a1".repeat(20), "b2".repeat(20));
+        approve_proposal(&gate, spec_change_id, &approved).await;
+        let mut conn = gate.state.db_pool.acquire().await.unwrap();
+        crate::mvp_acceptance::record_human_accepted(&mut conn, gate.repo_id, gate.change_id, &accepted, "alice").await.unwrap();
+        // Another change approved the very same commit and accepted the very same one.
+        let (other_spec_change, other_change) = another_change_of(&gate).await;
+        approve_proposal(&gate, other_spec_change, &approved).await;
+        crate::mvp_acceptance::record_human_accepted(&mut conn, gate.repo_id, other_change, &accepted, "bob").await.unwrap();
+        drop(conn);
+
+        let (status, rest) = get_json_as(&gate.app, Some(&gate.auth), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{rest}");
+        let decisions = rest["decisions"].as_array().unwrap_or_else(|| panic!("the answer carries decisions: {rest}"));
+        assert_eq!(decisions.len(), 2, "one approval and one acceptance, and none of the other change: {rest}");
+        let approval = decisions.iter().find(|row| row["predicate_type"] == "spec.approved").unwrap_or_else(|| panic!("{rest}"));
+        assert_eq!(approval["commit"], approved.as_str());
+        assert_eq!(approval["predicate"]["spec_change_id"], spec_change_id.to_string());
+        let acceptance = decisions.iter().find(|row| row["predicate_type"] == "human.accepted").unwrap_or_else(|| panic!("{rest}"));
+        assert_eq!(acceptance["commit"], accepted.as_str());
+        assert_eq!(acceptance["predicate"]["accepted_by"], "alice");
+        assert!(rest["commits"].as_array().unwrap().iter().all(|commit| commit["evidence"].as_array().unwrap().iter().all(|row| row["predicate_type"] != "spec.approved" && row["predicate_type"] != "human.accepted")),
+            "the decisions are not about the commits the change wrote: {rest}");
+
+        let mcp = output(&gate.tool("explain_change_release", arguments).await);
+        assert_eq!(mcp, rest, "REST and MCP give one answer");
+    }

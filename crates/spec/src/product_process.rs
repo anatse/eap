@@ -783,6 +783,24 @@ mod tests {
         }
     }
 
+    /// evidence-human-kinds REQ-EVK-003 (EVK-D6): the approval of a specification and a person's acceptance are statements in Evidence, not
+    /// kinds a transition can wait for. A definition that asks for them is a typo for a kind the platform does not have.
+    #[test]
+    fn requires_rejects_the_human_statements_as_kinds() {
+        let with_requires = REAL_DOCUMENT.replacen(
+            "id: task_plan_to_coding\n    from: task_plan\n    to: coding\n    kind: forward\n    condition: always",
+            "id: task_plan_to_coding\n    from: task_plan\n    to: coding\n    kind: forward\n    condition: always\n    requires:\n      - kind: validation_passed",
+            1,
+        );
+        assert_ne!(with_requires, REAL_DOCUMENT, "the variant must actually change the real document");
+        assert!(parse_product_process("ai-product-lifecycle", &with_requires).is_ok(), "the variant is a valid document before the kind is changed");
+        for kind in ["spec_approved", "human_accepted", "specification_approved", "human_acceptance"] {
+            let bad = with_requires.replacen("kind: validation_passed", &format!("kind: {kind}"), 1);
+            let error = parse_product_process("ai-product-lifecycle", &bad).expect_err(&format!("kind {kind} must be rejected at publication")).to_string();
+            assert!(error.contains("unknown variant"), "{kind}: {error}");
+        }
+    }
+
     #[test]
     fn requires_on_a_rework_transition_is_rejected() {
         let rework = REAL_DOCUMENT.replacen(
