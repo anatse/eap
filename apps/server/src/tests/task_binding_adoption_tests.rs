@@ -52,7 +52,7 @@ pub(super) struct MergedChange {
     pub(super) third: RepoId,
     pub(super) slug: String,
     pub(super) spec_change_id: Uuid,
-    merge_request_id: Uuid,
+    pub(super) merge_request_id: Uuid,
     _repo_root: tempfile::TempDir,
 }
 
