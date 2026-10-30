@@ -390,6 +390,14 @@ pub(crate) async fn import(deps: &SpecImportDeps, payload: &[u8]) -> HandlerOutc
         return HandlerOutcome::Retry(format!("failed to store the product-process projection for repo {repo_id}: {e}"));
     }
 
+    tracing::info!(
+        %repo_id,
+        source_sha = %event.new,
+        capabilities = capabilities.len(),
+        changes = parsed_changes.len(),
+        processes = parsed_processes.len(),
+        "openspec tree imported"
+    );
     HandlerOutcome::Handled
 }
 
@@ -721,7 +729,10 @@ async fn spec_scope(deps: &SpecImportDeps, repo_id: RepoId) -> Result<(Option<Uu
 
 async fn record_error(deps: &SpecImportDeps, repo_id: RepoId, system_id: Option<Uuid>, scope: SpecScope, source_sha: &str, message: &str) -> HandlerOutcome {
     match deps.store.record_import_error(repo_id, system_id, scope, source_sha, message).await {
-        Ok(()) => HandlerOutcome::Handled,
+        Ok(()) => {
+            tracing::warn!(%repo_id, source_sha, parse_error = message, "openspec tree rejected; previous projection kept");
+            HandlerOutcome::Handled
+        }
         Err(e) => HandlerOutcome::Retry(format!("failed to record a spec import error for repo {repo_id}: {e}")),
     }
 }
@@ -1234,6 +1245,84 @@ mod tests {
             assert!(source.parse_error.is_some(), "invalid variant {index} must record its parse error");
             previous_sha = broken_sha;
         }
+    }
+
+    /// Collects what `tracing` events a test emits on its own thread, so a
+    /// log assertion reads the real `import` output, not a copy of its format.
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = LogBuffer;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture_logs() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt().with_writer(buffer.clone()).with_ansi(false).with_max_level(tracing::Level::INFO).finish();
+        (buffer, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn logged(buffer: &LogBuffer) -> String {
+        String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_rejected_openspec_tree_logs_its_parse_error() {
+        const PROCESS: &str = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
+        let (deps, repo_id, bare_path, work, pool) = setup().await;
+        let process_doc = crate::tests::seed_agent_catalog_for_process(&deps.model_catalog, &pool, repo_id, PROCESS).await;
+        let broken = process_doc.replacen("role: reader", "role: unknown_role", 1);
+        let broken_sha = commit_and_push_files(&work, &bare_path, "main", &[("openspec/processes/ai-product-lifecycle.yaml", Some(&broken))], "invalid product process").await;
+
+        let (buffer, _guard) = capture_logs();
+        assert!(matches!(import(&deps, &event(repo_id, "refs/heads/main", &"0".repeat(40), &broken_sha)).await, HandlerOutcome::Handled));
+
+        let stored = deps.store.get_specs(repo_id).await.unwrap().unwrap().parse_error.expect("the error is recorded");
+        let log = logged(&buffer);
+        assert!(log.contains("WARN"), "a rejected import logs at warn: {log}");
+        assert!(log.contains(&repo_id.to_string()), "the log names the repo: {log}");
+        assert!(log.contains(&broken_sha), "the log names the pushed sha: {log}");
+        assert!(log.contains("unknown_role") || log.contains(stored.lines().next().unwrap()), "the log carries the parse error text: {log}");
+    }
+
+    #[tokio::test]
+    async fn an_accepted_openspec_tree_logs_its_source_sha_and_counts() {
+        const PROCESS: &str = include_str!("../../../openspec/processes/ai-product-lifecycle.yaml");
+        let (deps, repo_id, bare_path, work, pool) = setup().await;
+        let process_doc = crate::tests::seed_agent_catalog_for_process(&deps.model_catalog, &pool, repo_id, PROCESS).await;
+        let good_sha = commit_and_push_files(&work, &bare_path, "main", &[("openspec/processes/ai-product-lifecycle.yaml", Some(&process_doc))], "add product process").await;
+
+        let (buffer, _guard) = capture_logs();
+        assert!(matches!(import(&deps, &event(repo_id, "refs/heads/main", &"0".repeat(40), &good_sha)).await, HandlerOutcome::Handled));
+
+        let log = logged(&buffer);
+        assert!(log.contains("INFO"), "an accepted import logs at info: {log}");
+        assert!(log.contains(&repo_id.to_string()) && log.contains(&good_sha), "the log names repo and sha: {log}");
+        assert!(log.contains("processes=1"), "the log carries the process count: {log}");
+    }
+
+    #[tokio::test]
+    async fn skipped_pushes_stay_silent() {
+        let (deps, repo_id, bare_path, work, _pool) = setup().await;
+        let sha = commit_and_push_files(&work, &bare_path, "main", &[("README.md", Some("no openspec here\n"))], "no openspec").await;
+
+        let (buffer, _guard) = capture_logs();
+        assert!(matches!(import(&deps, &event(repo_id, "refs/heads/main", &"0".repeat(40), &sha)).await, HandlerOutcome::Handled));
+        assert!(matches!(import(&deps, &event(repo_id, "refs/heads/feature", &"0".repeat(40), &sha)).await, HandlerOutcome::Handled));
+        assert_eq!(logged(&buffer), "", "no openspec tree and non-default branch log nothing");
     }
 
     #[tokio::test]
