@@ -1,25 +1,33 @@
-# Виды Evidence для человеческих переходов (фаза Ф2 архитектуры v2, пятый срез)
+# Утверждения Evidence о человеческих решениях (фаза Ф2 архитектуры v2, пятый срез)
 
 ## Why
 
-Ф2 в `architecture-v2` требует «переходы только по доказательствам». Срезы `evidence-graph`, `evidence-gated-transitions`, `evidence-producers`, `condition-to-requires` и `checks-by-check-runs` закрыли проверки коммита, Dev-проверку и ревью. Два человеческих перехода остались без вида Evidence:
+Ф2 в `architecture-v2` требует «переходы только по доказательствам». Срезы `evidence-graph`, `evidence-gated-transitions`, `evidence-producers`, `condition-to-requires`, `checks-by-check-runs` и `release-why-allowed` закрыли проверки коммита, Dev-проверку и ревью. Два человеческих решения в Evidence не пишутся:
 
-- `specification_approved` — метка перехода в `ai-product-lifecycle` (`crates/spec/src/product_process.rs:673`). Вида Evidence нет, поэтому метка не проверяется кодом. По комментарию у `product_process.rs:732` такая метка проходит без `requires`.
-- `human_acceptance` — приёмка человеком на голову change'а. Вида Evidence нет; решение о приёмке живёт вне Evidence.
+- **Одобрение спецификации.** Фиксируется планом исполнения: `spec_execution_plan.approved_proposal_commit_sha` (`crates/spec/src/store.rs`, `ensure_execution_plan`, вызов из `apps/server/src/proposal_adoption.rs`). Утверждения в Evidence нет.
+- **Приёмка человеком.** Фиксируется строкой `repository_change_acceptance` или событием разговора (`apps/server/src/mvp_acceptance.rs`). Утверждения в Evidence нет.
 
-Решение пользователя 2026-10-30 (принята рекомендация): у обоих переходов появляются виды Evidence, на которые `requires` может ссылаться. Вид `archived` не заводится: это конечное состояние, гейтить нечего.
+Поэтому ответ «почему change слит и разрешён» (`release-why-allowed`) не может назвать ни одобрение спецификации, ни приёмку.
+
+Первая версия этого change'а заводила виды `requires` `spec_approved` и `human_accepted`. Проверка кода показала, что так их применить нельзя (решение EVK-D6, `design.md`):
+
+- гейт читает `requires` по коммитам, привязанным к change через `agent_provenance`; спецификацию одобряют до кода, и на `specification_to_task_plan` привязанных коммитов нет — вид не закрылся бы никогда;
+- из стадии `acceptance` перехода нет (архивация идёт внутри стадии), повесить `requires: human_accepted` некуда;
+- `specification_to_task_plan` код не продвигает (`evidence_gate::transition_enforcement`), `requires` там только отвечал бы на вопрос.
 
 ## What changes
 
-- Capability `evidence-human-kinds` (REQ-EVK-001…003): два новых вида требований `spec_approved` и `human_accepted`; правило закрытия — только по решению человека; применение на переходах.
-- Производители: одобрение спецификации и приёмка человеком пишут утверждения в Evidence на коммит, в той же транзакции, что и решение.
-- Метки `specification_approved` и `human_acceptance` в определении процесса получают парные `requires` (правило CTR-D1 из `condition-to-requires`: метка, которая называет ожидаемый факт, объявляет его `requires`).
-- Решения, принятые этим change'ем по умолчанию (записаны в `design.md`): субъект утверждения — коммит; одобрение агента не закрывает ни один из двух видов.
-- Не входит: `archived`, живой прогон схемы 2 через три перехода (нужен стенд и Explore, решение пользователя отдельно), код. Этот MR документальный; код — отдельный MR после приёмки спеки.
+- Capability `evidence-human-kinds` (REQ-EVK-001…003):
+  - одобрение спецификации пишет утверждение `spec.approved` о коммите `approved_proposal_commit_sha` в той же транзакции, что и план исполнения;
+  - приёмка человеком пишет утверждение `human.accepted` о принятом коммите в той же транзакции, что и запись приёмки, на обоих путях приёмки;
+  - ответ «почему change слит и разрешён» показывает оба утверждения.
+- Новых видов `requires` нет. Определение процесса не меняется. Вид для одобрения спецификации заводится тогда, когда стадию спецификации начнёт продвигать код (ADR-V2-004: граница вводится вместе с потребителем).
+- Вид и утверждение для `archived` не заводятся (EVK-D5).
+- Не входит: живой прогон схемы 2 через три перехода (нужен стенд и Explore, решение пользователя отдельно).
 
 ## Impact
 
-- Capability: новая `evidence-human-kinds` (REQ-EVK-001…003). `evidence-gated-transitions` (REQ-EGT-001) и `evidence-producers` (REQ-EVP-003) не меняются по тексту, но их перечень видов расширяется.
-- Код последующей реализации: `crates/spec/src/product_process.rs`, `crates/spec/src/evidence_gate.rs`, `crates/metadata/src/evidence.rs` (`satisfies`), точки одобрения спецификации и приёмки в `apps/server` и `crates/spec/src/store.rs`, тесты `apps/server/src/tests/product_process_requires_tests.rs`.
-- Определение `ai-product-lifecycle` меняется в реализации, не в этом MR.
-- Зависимости от других change'ов: в архиве `evidence-producers` и `condition-to-requires`; других ожиданий нет.
+- Capability: новая `evidence-human-kinds` (REQ-EVK-001…003). Перечень известных типов утверждений (`KNOWN_PREDICATE_TYPES`, REQ-LCT-001) растёт на два; ответ о выпуске получает две новые строки.
+- Код последующей реализации: `crates/metadata/src/evidence.rs` (типы утверждений), `crates/spec/src/store.rs` (`ensure_execution_plan`, ответ о выпуске), `apps/server/src/mvp_acceptance.rs` (оба пути приёмки), тесты `apps/server/src/tests`.
+- `ai-product-lifecycle.yaml`, `ProductProcessRequirement` и гейт не меняются.
+- Зависимости: в архиве `evidence-producers`, `condition-to-requires`, `release-why-allowed`.
