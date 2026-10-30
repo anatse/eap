@@ -375,7 +375,7 @@ use super::*;
             ).bind(gate.repo_id.as_uuid()).bind(events::EVIDENCE_RECORDED_TOPIC).bind(&sha).fetch_one(&gate.state.db_pool).await
                 .expect("the recorded check wrote its evidence event");
             assert_eq!(payload["sha"], sha.as_str(), "{payload}");
-            let outcome = crate::product_process_evidence::handle(&serde_json::to_vec(&payload).unwrap(), &gate.state.db_pool).await;
+            let outcome = crate::product_process_evidence::handle(&serde_json::to_vec(&payload).unwrap(), &gate.state.spec).await;
             assert!(matches!(outcome, dlq::HandlerOutcome::Handled), "the consumer handles the event");
         };
 
@@ -865,6 +865,27 @@ use super::*;
         let closed_by = review_req["closed_by"].as_array().unwrap();
         assert_eq!(closed_by.len(), 2, "one closing row for each commit of the change, in the order of `commits`: {answer}");
         assert!(closed_by.iter().all(|row| row["commit"] == head.as_str() && row["predicate_type"] == "review.submitted"), "both commits are closed by the row of the head: {answer}");
+    }
+
+    /// review-approval-covers-ancestors REQ-EVP-003 (EVR-D2, EVR-D4): the server's `CommitAncestry` over a real repository. A commit is
+    /// contained in itself and in the commit built on it, not in its parent or in a sibling; a pair git cannot answer is "not an ancestor".
+    #[tokio::test]
+    async fn the_server_ancestry_answers_from_git_and_reads_a_git_error_as_not_an_ancestor() {
+        use spec::CommitAncestry;
+        let gate = Gate::start(CHECKED_IN.to_owned()).await;
+        let first = gate.link_commit("agent/requires-gate/ancestry").await;
+        let on_top = gate.push_commit_on(&first, "agent/requires-gate/ancestry-top").await;
+        let sibling = gate.push_next_commit(&first, "agent/requires-gate/ancestry-sibling").await;
+        let ancestry = crate::commit_ancestry::GitCommitAncestry::new(gate.state.git_backend.clone());
+        let repo = gate.repo_id;
+        assert!(ancestry.is_ancestor_or_equal(repo, &first, &first).await, "a commit contains itself");
+        assert!(ancestry.is_ancestor_or_equal(repo, &first, &on_top).await, "the commit built on top contains its parent");
+        assert!(!ancestry.is_ancestor_or_equal(repo, &on_top, &first).await, "the parent does not contain the commit built on it");
+        assert!(!ancestry.is_ancestor_or_equal(repo, &first, &sibling).await && !ancestry.is_ancestor_or_equal(repo, &sibling, &first).await, "a sibling branch contains neither");
+        let missing = "ab".repeat(20);
+        assert!(!ancestry.is_ancestor_or_equal(repo, &missing, &on_top).await, "a commit that does not exist is not an ancestor");
+        assert!(!ancestry.is_ancestor_or_equal(repo, &first, &missing).await, "nothing is contained in a commit that does not exist");
+        assert!(!ancestry.is_ancestor_or_equal(repo, "not-a-commit", &on_top).await, "a value that is no object id is not an ancestor");
     }
 
     /// A request for changes after the approval takes `review_approved` away again, and the refusal says so.

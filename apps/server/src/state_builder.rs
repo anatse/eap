@@ -296,7 +296,10 @@ pub(crate) async fn build_state(
     let embedder: Arc<dyn intelligence::Embedder> = Arc::new(LazyEmbedder { model_dir: unconfigured_embedding_model_dir(), intra_threads: 1, batch_size: 1 });
     let vector_index = Arc::new(intelligence::PgVectorIndex::new(db_pool.clone()));
     let architecture = Arc::new(architecture::ArchitectureStore::new(db_pool.clone()));
-    let spec = Arc::new(spec::SpecStore::new(db_pool.clone()));
+    // review-approval-covers-ancestors EVR-D6: a store without the ancestry would silently read each commit as contained only by itself, so
+    // the one every route, consumer and tool uses is built here with it.
+    let git_backend: Arc<dyn git::GitBackend> = Arc::new(GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(repo_root)));
+    let spec = Arc::new(spec::SpecStore::new(db_pool.clone()).with_ancestry(Arc::new(crate::commit_ancestry::GitCommitAncestry::new(git_backend.clone()))));
 
     AppState {
         // P1-8: wrapped unconditionally — `ForkAwareRepositoryStorage`
@@ -306,7 +309,7 @@ pub(crate) async fn build_state(
         // (`ARCHITECTURE.md` §4.6: "no component outside `storage` needs
         // to know forks exist").
         storage: Arc::new(ForkAwareRepositoryStorage::new(LocalFilesystemRepositoryStorage::new(repo_root))),
-        git_backend: Arc::new(GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(repo_root))),
+        git_backend,
         metadata,
         organizations,
         role_bindings,

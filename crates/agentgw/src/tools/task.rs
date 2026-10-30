@@ -135,7 +135,7 @@ impl AgentGateway {
         }
 
         let task_result = self.agent_tasks.complete_with_merge_request(params.task_id, &claims.subject, params.merge_request_id).await;
-        if let Err(error) = spec::SpecStore::new(self.db_pool.clone()).complete_product_process_phase_task(params.task_id).await {
+        if let Err(error) = self.spec.complete_product_process_phase_task(params.task_id).await {
             tracing::error!(%error, task_id = %params.task_id, "failed to advance completed product-process phase via MCP");
             return Err(McpError::internal_error(format!("failed to reconcile completed product-process phase: {error}"), None));
         }

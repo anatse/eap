@@ -35,7 +35,7 @@ use regex::Regex;
 use serde::Serialize;
 use sqlx::PgPool;
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use uuid::Uuid;
 
 async fn pin_process_skillsets(
@@ -710,6 +710,7 @@ async fn load_product_process_execution(
 /// the phase task, which for hook tasks is the repository's operations change and links other changes' work.
 async fn unmet_transition_requirements(
     conn: &mut sqlx::PgConnection,
+    ancestry: Option<&Arc<dyn CommitAncestry>>,
     repo_id: Uuid,
     repository_change_id: Uuid,
     transition: &crate::ProductProcessTransition,
@@ -718,13 +719,40 @@ async fn unmet_transition_requirements(
         return Ok(Vec::new());
     }
     let (commits, evidence) = change_commits_and_evidence(conn, repo_id, repository_change_id).await?;
-    Ok(crate::unmet_requirements(&transition.requires, &commits, &evidence))
+    let coverage = review_coverage(ancestry, RepoId::new(repo_id), std::slice::from_ref(transition), &commits, &evidence).await;
+    Ok(crate::unmet_requirements_covered(&transition.requires, &commits, &evidence, &coverage))
+}
+
+/// Which commits of a change contain which others, for the transitions that wait for `review_approved` (review-approval-covers-ancestors
+/// EVR-D2). Only commits with decisions of reviewers can be the head that closes another, so only those are asked about; no question is
+/// asked of git when no transition waits for the requirement or the store has no [`CommitAncestry`] (EVR-D6).
+async fn review_coverage(
+    ancestry: Option<&Arc<dyn CommitAncestry>>,
+    repo_id: RepoId,
+    transitions: &[crate::ProductProcessTransition],
+    commits: &[String],
+    evidence: &[metadata::evidence::Evidence],
+) -> crate::ReviewCoverage {
+    let mut coverage = crate::ReviewCoverage::new();
+    let waits_for_review = transitions.iter().any(|transition| transition.requires.iter().any(|requirement| matches!(requirement, crate::ProductProcessRequirement::ReviewApproved {})));
+    let Some(ancestry) = ancestry.filter(|_| waits_for_review) else {
+        return coverage;
+    };
+    let heads: Vec<&String> = commits.iter().filter(|commit| evidence.iter().any(|row| row.predicate_type == "review.submitted" && row.subject_ref == **commit)).collect();
+    for commit in commits {
+        for head in heads.iter().copied().filter(|head| *head != commit) {
+            if ancestry.is_ancestor_or_equal(repo_id, commit, head).await {
+                coverage.entry(commit.clone()).or_default().push(head.clone());
+            }
+        }
+    }
+    coverage
 }
 
 /// The commits linked to a change through `agent_provenance` and every Evidence row about them, for the gate and for its explanation.
 /// The reading of one transition over the commits and Evidence of a change: each requirement closed by which rows, or open with which gaps.
-fn explain_transition(process: &ProductProcessDefinition, transition: &crate::ProductProcessTransition, execution_id: Uuid, commits: Vec<String>, evidence: &[metadata::evidence::Evidence]) -> TransitionExplanation {
-    let requirements: Vec<RequirementExplanation> = crate::evaluate_requirements(&transition.requires, &commits, evidence).into_iter().map(|status| match status.state {
+fn explain_transition(process: &ProductProcessDefinition, transition: &crate::ProductProcessTransition, execution_id: Uuid, commits: Vec<String>, evidence: &[metadata::evidence::Evidence], coverage: &crate::ReviewCoverage) -> TransitionExplanation {
+    let requirements: Vec<RequirementExplanation> = crate::evaluate_requirements_covered(&transition.requires, &commits, evidence, coverage).into_iter().map(|status| match status.state {
         crate::RequirementState::Met { evidence_ids } => RequirementExplanation {
             requirement: status.requirement,
             closed: true,
@@ -960,14 +988,33 @@ async fn record_definition_changes(conn: &mut sqlx::PgConnection, change_id: Uui
     Ok(())
 }
 
+/// The one question about git the evidence gate asks (review-approval-covers-ancestors EVR-D2): whether a commit of a change is contained
+/// in another commit of it. `crates/spec` owns the boundary and has no dependency on `crates/git`; the server implements it.
+#[async_trait::async_trait]
+pub trait CommitAncestry: Send + Sync {
+    /// Whether `ancestor` is `descendant` or an ancestor of it in the repository. A pair git cannot answer (the object is missing, the
+    /// process failed) is `false` (EVR-D4): the gate decides against the requirement, and the implementation records the failure.
+    async fn is_ancestor_or_equal(&self, repo_id: RepoId, ancestor: &str, descendant: &str) -> bool;
+}
+
 #[derive(Clone)]
 pub struct SpecStore {
     db_pool: PgPool,
+    /// `None` makes a commit contained only by itself (EVR-D6): the gate then behaves as before review-approval-covers-ancestors. The server
+    /// always sets it; a store built without one is for tests that need no git.
+    ancestry: Option<Arc<dyn CommitAncestry>>,
 }
 
 impl SpecStore {
     pub fn new(db_pool: PgPool) -> Self {
-        Self { db_pool }
+        Self { db_pool, ancestry: None }
+    }
+
+    /// The same store with the answer to "is this commit contained in that one" (EVR-D2).
+    #[must_use]
+    pub fn with_ancestry(mut self, ancestry: Arc<dyn CommitAncestry>) -> Self {
+        self.ancestry = Some(ancestry);
+        self
     }
 
     /// The pool, for the read models of this crate that live in their own module.
@@ -1362,7 +1409,8 @@ impl SpecStore {
             .ok_or_else(|| Error::NotFound(format!("transition {transition_id} is not in the pinned definition of the execution")))?;
         let mut conn = self.db_pool.acquire().await.map_err(|error| Error::Other(format!("failed to acquire a connection: {error}")))?;
         let (commits, evidence) = change_commits_and_evidence(&mut conn, repo_id.as_uuid(), execution.repository_change_id).await?;
-        Ok(explain_transition(&process, transition, execution_id, commits, &evidence))
+        let coverage = review_coverage(self.ancestry.as_ref(), repo_id, std::slice::from_ref(transition), &commits, &evidence).await;
+        Ok(explain_transition(&process, transition, execution_id, commits, &evidence, &coverage))
     }
 
     /// `release-why-allowed` (REQ-RWA-001, REQ-RWA-002): one answer to why a change is merged and allowed. It sums what exists: the merge
@@ -1444,7 +1492,8 @@ impl SpecStore {
         for execution in self.list_product_process_executions(repo_id, repository_change_id).await? {
             let process: ProductProcessDefinition = serde_json::from_value(execution.definition.clone())
                 .map_err(|error| Error::Other(format!("pinned product-process definition is invalid: {error}")))?;
-            let transitions = process.transitions.iter().map(|transition| explain_transition(&process, transition, execution.id, commit_shas.clone(), &evidence)).collect();
+            let coverage = review_coverage(self.ancestry.as_ref(), repo_id, &process.transitions, &commit_shas, &evidence).await;
+            let transitions = process.transitions.iter().map(|transition| explain_transition(&process, transition, execution.id, commit_shas.clone(), &evidence, &coverage)).collect();
             executions.push(ReleaseExecution { execution_id: execution.id, process_slug: execution.process_slug.clone(), current_stage_id: execution.current_stage_id.clone(), transitions });
         }
         // RWA-D8: `merged` and the transitions above read the whole lists, only what is returned is cut to the last `limit`.
@@ -2061,7 +2110,7 @@ impl SpecStore {
         // evidence-gated-transitions 2.1: the result is the Run's work and is kept either way; a transition whose `requires` are not
         // closed only leaves the visit running, and the completion of this main phase decides the transition again.
         let requirements_met = match transition {
-            Some(transition) if !has_after_phases => unmet_transition_requirements(&mut tx, execution_repo, execution_change, transition).await?.is_empty(),
+            Some(transition) if !has_after_phases => unmet_transition_requirements(&mut tx, self.ancestry.as_ref(), execution_repo, execution_change, transition).await?.is_empty(),
             _ => true,
         };
 
@@ -2341,7 +2390,7 @@ impl SpecStore {
                 .and_then(|transition| process.stages.iter().find(|candidate| candidate.id == transition.to))
                 .ok_or_else(|| Error::Conflict("no forward stage is ready after the human review hooks".into()))?;
             if let Some(transition) = transition {
-                let unmet = unmet_transition_requirements(&mut tx, execution_repo, execution_change, transition).await?;
+                let unmet = unmet_transition_requirements(&mut tx, self.ancestry.as_ref(), execution_repo, execution_change, transition).await?;
                 if !unmet.is_empty() {
                     return Err(transition_requirements_refusal(transition, &unmet));
                 }
@@ -2387,7 +2436,7 @@ impl SpecStore {
             .filter(|candidate| candidate.inputs.iter().all(|input| input == &output || available_outputs.contains(input)))
             .ok_or_else(|| Error::Conflict("no forward stage is ready from the verified Discovery output".into()))?;
         if let Some(transition) = transition {
-            let unmet = unmet_transition_requirements(&mut tx, execution_repo, execution_change, transition).await?;
+            let unmet = unmet_transition_requirements(&mut tx, self.ancestry.as_ref(), execution_repo, execution_change, transition).await?;
             if !unmet.is_empty() {
                 return Err(transition_requirements_refusal(transition, &unmet));
             }

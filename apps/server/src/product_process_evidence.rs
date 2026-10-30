@@ -4,19 +4,19 @@ use crate::dlq::{ensure_topic_exists, run_with_dlq, HandlerOutcome};
 use crate::events;
 use common::RepoId;
 use rdkafka::consumer::{Consumer, StreamConsumer};
-use sqlx::PgPool;
+use std::sync::Arc;
 use uuid::Uuid;
 
 const MAX_RETRIES: u32 = 5;
 const DLQ_TOPIC: &str = "evidence-recorded.dlq";
 
-pub fn spawn_consumer(brokers: &str, pool: PgPool) -> tokio::task::JoinHandle<()> {
-    spawn_consumer_on(brokers, events::EVIDENCE_RECORDED_TOPIC, "product-process-evidence", DLQ_TOPIC, pool)
+pub fn spawn_consumer(brokers: &str, spec: Arc<spec::SpecStore>) -> tokio::task::JoinHandle<()> {
+    spawn_consumer_on(brokers, events::EVIDENCE_RECORDED_TOPIC, "product-process-evidence", DLQ_TOPIC, spec)
 }
 
 /// Split out from [`spawn_consumer`] so a test can name its own topic and group and leave the production ones alone.
 #[allow(clippy::panic, clippy::unwrap_used)]
-fn spawn_consumer_on(brokers: &str, topic: &str, group_id: &str, dlq_topic: &str, pool: PgPool) -> tokio::task::JoinHandle<()> {
+fn spawn_consumer_on(brokers: &str, topic: &str, group_id: &str, dlq_topic: &str, spec: Arc<spec::SpecStore>) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
         .set("group.id", group_id)
@@ -33,13 +33,13 @@ fn spawn_consumer_on(brokers: &str, topic: &str, group_id: &str, dlq_topic: &str
         ensure_topic_exists(&brokers, &topic).await.unwrap_or_else(|error| panic!("failed to provision the evidence topic {topic}: {error}"));
         consumer.subscribe(&[topic.as_str()]).expect("failed to subscribe to evidence events");
         run_with_dlq(consumer, &brokers, dlq_topic, MAX_RETRIES, move |_topic, payload, _attempt| {
-            let pool = pool.clone();
-            async move { handle(&payload, &pool).await }
+            let spec = spec.clone();
+            async move { handle(&payload, &spec).await }
         }).await;
     })
 }
 
-pub(crate) async fn handle(payload: &[u8], pool: &PgPool) -> HandlerOutcome {
+pub(crate) async fn handle(payload: &[u8], spec: &spec::SpecStore) -> HandlerOutcome {
     let value: serde_json::Value = match serde_json::from_slice(payload) {
         Ok(value) => value,
         Err(error) => return HandlerOutcome::Poison(format!("invalid evidence event JSON: {error}")),
@@ -52,7 +52,7 @@ pub(crate) async fn handle(payload: &[u8], pool: &PgPool) -> HandlerOutcome {
     let Some(sha) = value.get("sha").and_then(serde_json::Value::as_str) else {
         return HandlerOutcome::Poison("evidence event has no sha".into());
     };
-    match spec::SpecStore::new(pool.clone()).reevaluate_product_process_transitions_for_commit(repo_id, sha).await {
+    match spec.reevaluate_product_process_transitions_for_commit(repo_id, sha).await {
         Ok(_) => HandlerOutcome::Handled,
         Err(error) => HandlerOutcome::Retry(format!("failed to decide transitions waiting for evidence: {error}")),
     }
@@ -67,7 +67,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_consumer_provisions_the_topic_it_reads() {
         crate::dlq::source_topic_test::assert_consumer_provisions_its_topic("evidence-topic", |brokers, topic, group_id, dlq_topic, pool| {
-            spawn_consumer_on(brokers, topic, group_id, dlq_topic, pool)
+            spawn_consumer_on(brokers, topic, group_id, dlq_topic, Arc::new(spec::SpecStore::new(pool)))
         })
         .await;
     }
