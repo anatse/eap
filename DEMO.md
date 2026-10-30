@@ -218,14 +218,17 @@ rather than directly.
 
 All images publish under **one** Docker Hub repository
 (`anatolse/entegit`), distinguished by tag, not separate repositories.
-`build_and_push.sh` publishes six tags. This compose file has `build:`
-blocks only for `server` and `web`, so only those two tags come from it:
+`build_and_push.sh` builds and pushes all six tags in one run. It builds
+every image before the first push, so a failed build pushes nothing:
 
 ```sh
-docker login
-docker compose -f docker-compose.demo.yml build
-docker compose -f docker-compose.demo.yml push
+podman login docker.io          # or: docker login, and CONTAINER_ENGINE=docker
+./build_and_push.sh
 ```
+
+`docker-compose.demo.yml` has `build:` blocks only for `server` and `web`.
+Use it to run the stack from this checkout, not to publish: publishing goes
+through the script.
 
 Anyone can then run the demo **without cloning this repo or building
 anything locally** — see the Docker Hub repository's own description for
