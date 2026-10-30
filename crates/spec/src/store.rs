@@ -3115,7 +3115,7 @@ impl SpecStore {
         approved_proposal_commit_sha: &str,
     ) -> Result<StoredExecutionPlan> {
         let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start execution-plan transaction: {e}")))?;
-        sqlx::query("SELECT id FROM spec_change WHERE id = $1 FOR UPDATE")
+        let (spec_repo_id,): (Uuid,) = sqlx::query_as("SELECT repo_id FROM spec_change WHERE id = $1 FOR UPDATE")
             .bind(spec_change_id)
             .fetch_optional(&mut *tx)
             .await
@@ -3154,6 +3154,30 @@ impl SpecStore {
         )
         .bind(spec_change_id).bind(proposal_merge_request_id).bind(approved_intent_sha).bind(approved_spec_sha).bind(approved_proposal_commit_sha).bind(version)
         .fetch_one(&mut *tx).await.map_err(|e| Error::Other(format!("failed to append execution-plan version: {e}")))?;
+        // evidence-human-kinds REQ-EVK-001: a plan exists only for a merged proposal, and nothing but a person merges one (the MCP tools
+        // have no merge), so the approval is a human statement about the approved commit. Only a new version reaches this line: a repeat
+        // of an existing version returned above, which is why the same approval is not written twice (EVK-D3). The change is carried in
+        // the predicate: the commit may be none of the change's `agent_provenance` commits (EVK-D2).
+        metadata::evidence::record(
+            &mut *tx,
+            &metadata::evidence::NewEvidence {
+                repo_id: RepoId::new(spec_repo_id),
+                subject_kind: metadata::evidence::SubjectKind::Commit,
+                subject_ref: approved_proposal_commit_sha.to_owned(),
+                predicate_type: "spec.approved".to_owned(),
+                predicate: serde_json::json!({
+                    "author_kind": "human",
+                    "spec_change_id": spec_change_id,
+                    "proposal_merge_request_id": proposal_merge_request_id,
+                    "plan_version": version,
+                }),
+                produced_by_kind: metadata::evidence::ProducerKind::Human,
+                produced_by_id: proposal_merge_request_id.to_string(),
+                repository_change_id: None,
+                agent_task_id: None,
+            },
+        )
+        .await?;
         tx.commit().await.map_err(|e| Error::Other(format!("failed to commit execution plan: {e}")))?;
         Ok(StoredExecutionPlan { id: row.0, spec_change_id, proposal_merge_request_id: row.1, approved_intent_sha: row.2, approved_spec_sha: row.3, approved_proposal_commit_sha: row.4, created_at: row.5 })
     }
@@ -4211,8 +4235,8 @@ mod tests {
     #[tokio::test]
     async fn execution_plan_is_created_once_for_one_approved_version() {
         let pool = test_support::ephemeral_db_pool().await;
-        let (store, _system_id, repo_id, _repository_change_id, _agent_task_id) = lifecycle_fixture(&pool).await;
-        let spec_change_id: Uuid = sqlx::query_scalar("SELECT spec_change_id FROM repository_change LIMIT 1").fetch_one(&pool).await.unwrap();
+        let (store, _system_id, repo_id, repository_change_id, _agent_task_id) = lifecycle_fixture(&pool).await;
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT spec_change_id FROM repository_change WHERE id = $1").bind(repository_change_id).fetch_one(&pool).await.unwrap();
         let mr_id = Uuid::new_v4();
         sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) VALUES ($1, $2, 'main', $2, 'proposal', 'Approved proposal', 'human')")
             .bind(mr_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
@@ -4228,6 +4252,42 @@ mod tests {
         assert_eq!(store.ensure_execution_plan(spec_change_id, mr_id, "intent-a", "spec-a", "proposal-a").await.unwrap(), first, "replaying an older approval must not append or promote it");
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM spec_execution_plan WHERE spec_change_id = $1").bind(spec_change_id).fetch_one(&pool).await.unwrap();
         assert_eq!(count, 2);
+    }
+
+    /// evidence-human-kinds REQ-EVK-001: the approval is written on the connection of the plan. The store here owns a pool of one
+    /// connection, so a statement that went to the pool instead of the transaction could never get one and the call would fail.
+    #[tokio::test]
+    async fn the_approval_of_a_plan_version_is_written_in_the_transaction_of_the_plan() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (_store, _system_id, repo_id, repository_change_id, _agent_task_id) = lifecycle_fixture(&pool).await;
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT spec_change_id FROM repository_change WHERE id = $1").bind(repository_change_id).fetch_one(&pool).await.unwrap();
+        let mut merge_requests = Vec::new();
+        for branch in ["proposal", "amendment"] {
+            let mr_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) VALUES ($1, $2, 'main', $2, $3, 'Approved', 'human')")
+                .bind(mr_id).bind(repo_id.as_uuid()).bind(branch).execute(&pool).await.unwrap();
+            merge_requests.push(mr_id);
+        }
+        let single = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(3))
+            .connect_with((*pool.connect_options()).clone())
+            .await
+            .unwrap();
+        let store = SpecStore::new(single);
+        let approvals = || async {
+            let rows: Vec<(String, serde_json::Value)> = sqlx::query_as("SELECT subject_ref, predicate FROM evidence WHERE predicate_type = 'spec.approved' AND predicate->>'spec_change_id' = $1 ORDER BY produced_at, id")
+                .bind(spec_change_id.to_string()).fetch_all(&pool).await.unwrap();
+            rows
+        };
+        store.ensure_execution_plan(spec_change_id, merge_requests[0], "intent-a", "spec-a", "proposal-a").await.unwrap();
+        store.ensure_execution_plan(spec_change_id, merge_requests[0], "intent-a", "spec-a", "proposal-a").await.unwrap();
+        assert_eq!(approvals().await.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(), ["proposal-a"], "one approved version, one row, however often it is delivered");
+        store.ensure_execution_plan(spec_change_id, merge_requests[1], "intent-b", "spec-b", "proposal-b").await.unwrap();
+        store.ensure_execution_plan(spec_change_id, merge_requests[0], "intent-a", "spec-a", "proposal-a").await.unwrap();
+        let rows = approvals().await;
+        assert_eq!(rows.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(), ["proposal-a", "proposal-b"], "an amendment is a new row and the earlier one stays; replaying the older version adds none");
+        assert_eq!(rows[1].1["plan_version"], 2);
     }
 
     async fn insert_artifact(pool: &sqlx::PgPool, repo_id: RepoId, repository_change_id: Uuid, agent_task_id: Uuid, suffix: &str) -> (String, Uuid) {
