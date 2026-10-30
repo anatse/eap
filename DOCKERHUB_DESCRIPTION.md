@@ -36,7 +36,7 @@ docker compose logs -f server
 
 Порты: 5173 — web; 8080 — API/HTTP Git; 2233 — SSH Git; 8081 — Keycloak; 5432 — Postgres; 8200 — Vault; 9092 — Kafka API Redpanda. Данные сохраняются в Docker volumes. Остановка без удаления данных: `docker compose down`; полный сброс: `docker compose down -v`.
 
-Семантический поиск выключен по умолчанию. В стандартном server image нет скачивания модели при запуске. Для варианта с моделью поменяйте тег server на `server-intelligence`, удалите bind mount модели из Compose и установите `APP_INTELLIGENCE_ENABLED: "true"`. Managed-agent images не запускаются этим demo Compose: им нужен Kubernetes и настроенные deployment, provider и agent profiles. Для worker profile закрепляйте образ по digest, а не по изменяемому тегу.
+Семантический поиск выключен по умолчанию. В стандартном server image нет скачивания модели при запуске. Для варианта с моделью в сервисе `server` замените образ на `anatolse/entegit:server-intelligence`, удалите строку bind mount модели (`APP_EMBEDDING_MODEL_HOST_DIR`) и запускайте `APP_INTELLIGENCE_ENABLED=true APP_INTELLIGENCE_BACKFILL_MODE=off docker compose up -d`. Managed-agent images не запускаются этим demo Compose: им нужен Kubernetes и настроенные deployment, provider и agent profiles. Для worker profile закрепляйте образ по digest, а не по изменяемому тегу.
 
 ## Ограничения
 
