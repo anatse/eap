@@ -521,3 +521,62 @@ use sha2::{Digest as _, Sha256};
         assert_eq!(answer["contents"]["scope_file:crates/scope/src/lib.rs"], SCOPE_FILE);
         assert!(items.iter().any(|item| item["kind"] == "change_file"), "the change text of an adopted task stays: {}", answer["manifest"]);
     }
+
+    /// A run of the given arm: a deployment whose catalog body carries `context_mode` (or none), a run created on it the way the
+    /// platform creates one (the arm is read from the deployment at creation), and the token of that run, the credential a worker
+    /// calls `compile_context_pack` with. Nothing here sets the arm on the run directly.
+    async fn run_token_on_deployment(fixture: &Adopted, context_mode: Option<&str>) -> (String, String) {
+        let Adopted { state, repo_id, org_id, subject, .. } = fixture;
+        let deployment_id = Uuid::new_v4();
+        let slug = format!("arm-{}", deployment_id.simple());
+        sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
+            .bind(deployment_id).bind(org_id.as_uuid()).bind(&slug).execute(&state.db_pool).await.unwrap();
+        let mut body = serde_json::json!({"provider": "ollama", "model_id": "qwen", "enabled": true});
+        if let Some(mode) = context_mode {
+            body["context_mode"] = serde_json::json!(mode);
+        }
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 1, $2, 'test')")
+            .bind(deployment_id).bind(&body).execute(&state.db_pool).await.unwrap();
+        let run = state.agent_runs.create(metadata::NewAgentRun {
+            id: Uuid::new_v4(), repo_id: *repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+            subject: subject.clone(), token_kind: "agent".into(), harness: "claude".into(), provider: None, model_id: None, profile_id: None, profile_version: None,
+            deployment_id: Some(slug), deployment_catalog_entity_id: Some(deployment_id), deployment_version: Some(1),
+            model_secret_store: Some("platform".into()), model_secret_name: Some("key".into()), model_secret_version: Some(1),
+        }).await.unwrap();
+        let scope = auth::pat::AgentScope { repo_ids: Some(vec![*repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: Some(run.id) };
+        let token = auth::pat::create_agent_scoped(&state.db_pool, subject, "ab arm", None, scope).await.unwrap().token;
+        use base64::Engine;
+        // The MCP door takes the token as a bearer, the REST door as the password of a git-style basic credential.
+        (format!("Bearer {token}"), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}"))))
+    }
+
+    /// context-ab-eval 2.1 (REQ-CAB-001, CAB-D2): the arm of the comparison is a setting of the deployment, read when the run is
+    /// created and applied when the run asks the platform for its context. A run on a `legacy` deployment is refused the compiled
+    /// pack, over both doors (the MCP tool and the REST route), and the refusal names the arm, which is the text the worker puts
+    /// in the run journal; a run on a `compiled` deployment and one on a deployment without the setting get the pack as before.
+    /// The task, the repository and the token's reach are the same in all three, so the arm is the only difference.
+    ///
+    /// It was red on a master that does not read the setting: the `legacy` run was given the pack.
+    #[tokio::test]
+    async fn a_run_on_a_legacy_deployment_is_refused_the_compiled_pack_and_one_on_a_compiled_deployment_gets_it() {
+        let fixture = adopted().await;
+        let Adopted { app, repo_id, task_id, .. } = &fixture;
+        let (repo_id, task_id) = (*repo_id, *task_id);
+        let args = serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000});
+        let rest = format!("/repos/{}/agent-tasks/{task_id}/compiled-context?budget_tokens=20000", repo_id.as_uuid());
+
+        let (legacy, legacy_basic) = run_token_on_deployment(&fixture, Some("legacy")).await;
+        let refused = mcp_as(app, &legacy, "compile_context_pack", args.clone()).await;
+        assert!(refused["result"]["structuredContent"]["manifest"].is_null(), "a legacy run was given the compiled pack: {refused}");
+        assert!(refused.to_string().contains("context_mode=legacy"), "the refusal names the arm: {refused}");
+        let (status, over_rest) = get_json_as(app, Some(&legacy_basic), &rest).await;
+        assert!(!status.is_success() && over_rest.to_string().contains("context_mode=legacy"), "the REST door refuses it too: {status} {over_rest}");
+
+        for mode in [Some("compiled"), None] {
+            let (token, basic) = run_token_on_deployment(&fixture, mode).await;
+            let answer = mcp_as(app, &token, "compile_context_pack", args.clone()).await;
+            assert!(answer["result"]["structuredContent"]["manifest"]["items"].is_array(), "a run with context_mode {mode:?} must get the pack: {answer}");
+            let (status, over_rest) = get_json_as(app, Some(&basic), &rest).await;
+            assert_eq!(status, StatusCode::OK, "{over_rest}");
+        }
+    }

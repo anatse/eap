@@ -206,6 +206,10 @@ struct DeploymentBody {
     provider_circuit_breaker: Option<CircuitBreakerBody>,
     #[serde(default)]
     gateway_mode: Option<String>,
+    /// context-ab-eval REQ-CAB-001: the arm of the context comparison a run on this deployment takes: `compiled` (the default when
+    /// absent) or `legacy` (the platform refuses `compile_context_pack`, so the worker renders the pack of the run).
+    #[serde(default)]
+    context_mode: Option<String>,
     /// REQ-MGW-006: the name under which the Model Gateway sends the response limit: `max_tokens` (the default when absent),
     /// `max_completion_tokens`, or `none` (the limit is reserved but not sent).
     #[serde(default)]
@@ -227,6 +231,7 @@ struct PromptCacheBody {
 const PROMPT_CACHE_MODES: [&str; 4] = ["automatic", "explicit", "unsupported", "unknown"];
 
 const OUTPUT_CAP_PARAMETER_MESSAGE: &str = "output_cap_parameter must be one of max_tokens, max_completion_tokens or none";
+const CONTEXT_MODE_MESSAGE: &str = "context_mode must be either compiled or legacy";
 
 /// The settings of a deployment's circuit breaker: both numbers or no breaker at all.
 #[derive(Debug, Deserialize)]
@@ -695,6 +700,9 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             if body.get("gateway_mode").is_some_and(|mode| !matches!(mode.as_str(), Some("shadow" | "enforce"))) {
                 return Err(invalid("gateway_mode must be either shadow or enforce"));
             }
+            if body.get("context_mode").is_some_and(|mode| !matches!(mode.as_str(), Some("compiled" | "legacy"))) {
+                return Err(invalid(CONTEXT_MODE_MESSAGE));
+            }
             if body.get("output_cap_parameter").is_some_and(|name| !matches!(name.as_str(), Some("max_tokens" | "max_completion_tokens" | "none"))) {
                 return Err(invalid(OUTPUT_CAP_PARAMETER_MESSAGE));
             }
@@ -743,6 +751,9 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if body.gateway_mode.as_deref().is_some_and(|mode| !matches!(mode, "shadow" | "enforce")) {
                 return Err(invalid("gateway_mode must be either shadow or enforce"));
+            }
+            if body.context_mode.as_deref().is_some_and(|mode| !matches!(mode, "compiled" | "legacy")) {
+                return Err(invalid(CONTEXT_MODE_MESSAGE));
             }
             if body.output_cap_parameter.as_deref().is_some_and(|name| !matches!(name, "max_tokens" | "max_completion_tokens" | "none")) {
                 return Err(invalid(OUTPUT_CAP_PARAMETER_MESSAGE));
@@ -1584,6 +1595,36 @@ mod tests {
 
     fn deployment(provider: &str, model: &str) -> Value {
         json!({"provider": provider, "model_id": model, "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call"}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})
+    }
+
+    /// context-ab-eval REQ-CAB-001: `context_mode` is `compiled` or `legacy`; a deployment without it is valid and means `compiled`; any
+    /// other value, and an explicit null, is refused with the name of the setting, through the validator and through the repository.
+    #[tokio::test]
+    async fn deployment_context_mode_accepts_the_two_arms_and_rejects_anything_else() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        repo.create(org, CatalogKind::Provider, "ollama", &provider("http://ollama:11434/v1"), "alice").await?;
+        let body = deployment("ollama", "qwen");
+        assert!(validate_body(CatalogKind::Deployment, &body).is_ok(), "no setting is valid");
+        for (slug, mode) in [("compiled-arm", "compiled"), ("legacy-arm", "legacy")] {
+            let mut arm = body.clone();
+            arm["context_mode"] = json!(mode);
+            assert!(validate_body(CatalogKind::Deployment, &arm).is_ok());
+            let created = repo.create(org, CatalogKind::Deployment, slug, &arm, "alice").await?;
+            assert_eq!(created.body.get("context_mode"), Some(&json!(mode)));
+        }
+        for (slug, mode) in [("other-arm", json!("other")), ("null-arm", Value::Null)] {
+            let mut invalid = body.clone();
+            invalid["context_mode"] = mode;
+            let error = validate_body(CatalogKind::Deployment, &invalid).unwrap_err().to_string();
+            assert!(error.contains("context_mode") && error.contains("compiled") && error.contains("legacy"), "{error}");
+            let error = repo.create(org, CatalogKind::Deployment, slug, &invalid, "alice").await.unwrap_err().to_string();
+            assert!(error.contains("context_mode"), "{error}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
