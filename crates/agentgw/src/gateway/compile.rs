@@ -30,6 +30,15 @@ impl AgentGateway {
     /// manifest (digests, sources, reasons, estimates) and, beside it, the text of every item the manifest lists, so that
     /// whoever shows a model the pack shows exactly the items the manifest records.
     pub async fn compile_context_for_task(&self, claims: &Claims, repo_id: RepoId, task_id: Uuid, budget_tokens: Option<u64>, hits_per_kind: Option<i64>) -> Result<CompiledContextOutput, McpError> {
+        // The legacy arm of the context comparison (context-ab-eval REQ-CAB-001): the run's own pack is the context, so the worker
+        // gets a refusal that names the arm, and writes that text in the run journal. Only a run's own token is bound to a run.
+        if let Some(run_id) = claims.agent_scope.agent_run_id {
+            let mode: Option<String> = sqlx::query_scalar("SELECT context_mode FROM agent_run WHERE id = $1").bind(run_id).fetch_optional(&self.db_pool).await
+                .map_err(|e| McpError::internal_error(format!("failed to read the context mode of the run: {e}"), None))?;
+            if mode.as_deref() == Some("legacy") {
+                return Err(McpError::invalid_request("context_mode=legacy: the deployment of this run is on the legacy arm of the context comparison, so the platform does not compile its context pack", None));
+            }
+        }
         let budget = budget_tokens.unwrap_or(DEFAULT_COMPILE_BUDGET_TOKENS);
         if budget == 0 || budget > MAX_COMPILE_BUDGET_TOKENS {
             return Err(McpError::invalid_params(format!("budget_tokens must be between 1 and {MAX_COMPILE_BUDGET_TOKENS}"), None));

@@ -245,4 +245,5 @@
     <include file="0224-explicit-proposal-revision-request.sql" relativeToChangelogFile="true"/>
     <include file="0225-proposal-amendment-plans.sql" relativeToChangelogFile="true"/>
     <include file="0226-evidence.sql" relativeToChangelogFile="true"/>
+    <include file="0227-agent-run-context-mode.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

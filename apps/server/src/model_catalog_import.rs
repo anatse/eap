@@ -43,7 +43,7 @@ pub type Planned = (CatalogKind, String, Value);
 
 /// The deployment settings the platform keeps and the controller's catalog does not know. The strict parser of the controller's catalog would
 /// refuse them, so they are taken out before it reads the file and put back into the planned body, where the catalog's validator judges them.
-const PLATFORM_DEPLOYMENT_SETTINGS: [&str; 2] = ["gateway_mode", "output_cap_parameter"];
+const PLATFORM_DEPLOYMENT_SETTINGS: [&str; 3] = ["gateway_mode", "output_cap_parameter", "context_mode"];
 
 /// Parse the controller catalog while preserving platform-only deployment settings.
 fn plan_import_payload(payload: &[u8]) -> Result<(DispatchCatalog, Vec<Planned>), String> {
@@ -296,5 +296,20 @@ mod gateway_mode_import_tests {
         let (_, planned) = plan_import_payload(payload("").as_bytes()).expect("valid controller catalog without the setting");
         let deployment = planned.iter().find(|(kind, slug, _)| *kind == CatalogKind::Deployment && slug == "qwen-local").expect("the deployment is planned");
         assert!(deployment.2.get("output_cap_parameter").is_none(), "a file without the setting writes none");
+    }
+
+    /// context-ab-eval REQ-CAB-001: the arm of the context comparison survives the import, and a value that is not an arm is kept for the
+    /// validator to refuse, not dropped as if it were absent.
+    #[test]
+    fn import_preserves_deployment_context_mode_for_catalog_validation() {
+        let payload = |setting: &str| format!(r#"{{"profiles":[],"deployments":[{{"id":"qwen-local","version":1,"provider":"openai-compatible","model_id":"qwen","base_url":"http://ollama:11434/v1","compatibility_profile":"ollama-json-content-v1","credential_ref":{{"store":"kubernetes","name":"model-credentials"}},"skills":null,"history":null,"capabilities":[],"ready":true,"max_concurrency":1{setting}}}]}}"#);
+        for (setting, expected) in [(r#","context_mode":"legacy""#, json!("legacy")), (r#","context_mode":"other""#, json!("other")), (r#","context_mode":null"#, Value::Null)] {
+            let (_, planned) = plan_import_payload(payload(setting).as_bytes()).expect("valid controller catalog with a platform setting");
+            let deployment = planned.iter().find(|(kind, slug, _)| *kind == CatalogKind::Deployment && slug == "qwen-local").expect("the deployment is planned");
+            assert_eq!(deployment.2.get("context_mode"), Some(&expected), "{setting}");
+        }
+        let (_, planned) = plan_import_payload(payload("").as_bytes()).expect("valid controller catalog without the setting");
+        let deployment = planned.iter().find(|(kind, slug, _)| *kind == CatalogKind::Deployment && slug == "qwen-local").expect("the deployment is planned");
+        assert!(deployment.2.get("context_mode").is_none(), "a file without the setting writes none");
     }
 }

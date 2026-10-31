@@ -133,6 +133,9 @@ pub struct AgentRun {
     pub deployment_version: Option<i32>,
     /// Gateway accounting mode copied from the deployment's current version when this run is created.
     pub gateway_mode: String,
+    /// The arm of the context comparison (`compiled` or `legacy`), copied from the deployment's current version when this run
+    /// is created (context-ab-eval REQ-CAB-001); a deployment without the setting means `compiled`.
+    pub context_mode: String,
     pub model_secret_store: Option<String>,
     pub model_secret_name: Option<String>,
     pub model_secret_version: Option<i32>,
@@ -307,6 +310,7 @@ struct Row {
     deployment_catalog_entity_id: Option<Uuid>,
     deployment_version: Option<i32>,
     gateway_mode: String,
+    context_mode: String,
     model_secret_store: Option<String>,
     model_secret_name: Option<String>,
     model_secret_version: Option<i32>,
@@ -327,7 +331,7 @@ struct Row {
     updated_at: DateTime<Utc>,
 }
 
-const RUN_COLUMNS: &str = "id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, gateway_mode, status, context_pack_id, grant_id, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros, usage_source, outcome, summary, journal_enabled, journal_first_missing_seq, created_at, updated_at";
+const RUN_COLUMNS: &str = "id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, gateway_mode, context_mode, status, context_pack_id, grant_id, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros, usage_source, outcome, summary, journal_enabled, journal_first_missing_seq, created_at, updated_at";
 
 fn row_to_run(row: Row) -> Result<AgentRun> {
     Ok(AgentRun {
@@ -349,6 +353,7 @@ fn row_to_run(row: Row) -> Result<AgentRun> {
         deployment_catalog_entity_id: row.deployment_catalog_entity_id,
         deployment_version: row.deployment_version,
         gateway_mode: row.gateway_mode,
+        context_mode: row.context_mode,
         model_secret_store: row.model_secret_store,
         model_secret_name: row.model_secret_name,
         model_secret_version: row.model_secret_version,
@@ -374,8 +379,9 @@ fn row_to_run(row: Row) -> Result<AgentRun> {
 impl AgentRunRepository for PostgresAgentRunRepository {
     async fn create(&self, run: NewAgentRun) -> Result<AgentRun> {
         let query = format!(
-            "INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, gateway_mode, journal_enabled) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, \
+            "INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, gateway_mode, context_mode, journal_enabled) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, \
             COALESCE((SELECT version.body->>'gateway_mode' FROM catalog_entity entity JOIN catalog_entity_version version ON version.entity_id = entity.id AND version.version = entity.current_version WHERE entity.id = $16 AND entity.kind = 'deployment'), 'shadow'), \
+            COALESCE((SELECT version.body->>'context_mode' FROM catalog_entity entity JOIN catalog_entity_version version ON version.entity_id = entity.id AND version.version = entity.current_version WHERE entity.id = $16 AND entity.kind = 'deployment'), 'compiled'), \
             COALESCE((SELECT o.agent_run_journal_enabled FROM repository r JOIN organization o ON o.id = r.org_id WHERE r.id = $2), false)) RETURNING {RUN_COLUMNS}"
         );
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
@@ -694,6 +700,48 @@ mod tests {
         let ledger: Vec<(Uuid, String, i64, i64)> = sqlx::query_as("SELECT agent_run_id, request_key, input_tokens, output_tokens FROM deployment_token_usage_event WHERE deployment_catalog_entity_id = $1 ORDER BY request_key")
             .bind(deployment_id).fetch_all(&pool).await.unwrap();
         assert_eq!(ledger, vec![(old, "old-ledger-row".into(), 4, 5)], "mode changes never rewrite prior ledger entries");
+    }
+
+    /// context-ab-eval REQ-CAB-001: a run takes the arm of the context comparison from the current version of its deployment when it
+    /// is created (`compiled` when the version has none), and a later change of the deployment does not rewrite a run that exists.
+    #[tokio::test]
+    async fn a_run_pins_the_deployment_context_mode_at_creation() {
+        use serde_json::json;
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let org_id = Uuid::new_v4();
+        let org_slug = format!("org_{}", org_id.simple());
+        sqlx::query("INSERT INTO organization (id, parent_id, name, slug, path) VALUES ($1, NULL, $2, $3, $3::ltree)")
+            .bind(org_id).bind(&org_slug).bind(&org_slug).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1").bind(repo_id.as_uuid()).bind(org_id).execute(&pool).await.unwrap();
+        let deployment_id = Uuid::new_v4();
+        let deployment_slug = format!("dep-{}", deployment_id.simple());
+        sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
+            .bind(deployment_id).bind(org_id).bind(&deployment_slug).execute(&pool).await.unwrap();
+        let without = json!({"provider":"ollama","model_id":"qwen","enabled":true});
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 1, $2, 'test')")
+            .bind(deployment_id).bind(&without).execute(&pool).await.unwrap();
+        let repository = PostgresAgentRunRepository::new(pool.clone());
+        let create_run = |id| NewAgentRun {
+            id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+            subject: "agent-a".into(), token_kind: "agent".into(), harness: "codex".into(), provider: None, model_id: None,
+            profile_id: Some("worker".into()), profile_version: Some(1), deployment_id: Some(deployment_slug.clone()),
+            deployment_catalog_entity_id: Some(deployment_id), deployment_version: Some(1), model_secret_store: Some("platform".into()),
+            model_secret_name: Some("key".into()), model_secret_version: Some(1),
+        };
+        let compiled = Uuid::new_v4();
+        assert_eq!(repository.create(create_run(compiled)).await.unwrap().context_mode, "compiled", "a deployment version without the field means compiled");
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 2, $2, 'test')")
+            .bind(deployment_id).bind(json!({"provider":"ollama","model_id":"qwen","enabled":true,"context_mode":"legacy"})).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE catalog_entity SET current_version = 2 WHERE id = $1").bind(deployment_id).execute(&pool).await.unwrap();
+        let legacy = Uuid::new_v4();
+        assert_eq!(repository.create(create_run(legacy)).await.unwrap().context_mode, "legacy");
+        assert_eq!(repository.get(compiled).await.unwrap().context_mode, "compiled", "changing the deployment does not rewrite existing runs");
+        let run_without_deployment = Uuid::new_v4();
+        let mut bare = create_run(run_without_deployment);
+        bare.deployment_id = None; bare.deployment_catalog_entity_id = None; bare.deployment_version = None;
+        bare.model_secret_store = None; bare.model_secret_name = None; bare.model_secret_version = None;
+        assert_eq!(repository.create(bare).await.unwrap().context_mode, "compiled", "a run without a deployment is compiled");
     }
 
     /// plw 4.49 (REQ-PLW-018, D18): one parent Run gets at most one managed child; the refusal is a conflict, not a server error. Runs
