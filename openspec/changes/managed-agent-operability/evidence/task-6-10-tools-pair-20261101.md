@@ -65,3 +65,15 @@ B выполнил один `semantic_search_files` tool call за 2 model reque
 Каждый вариант получает отдельную Explore session, один вызов `semantic_search_files` с соответствующим query, чтение только одного из возвращённых путей на pinned SHA и одинаковый лимит ответа. A затем B, последовательно, без ручных retries. Rubric accepted=1 только если ответ подтверждён на pinned source и включает raw requirement id, normalized requirement text, scenario name и normalized scenario text, NUL separators между этими четырьмя inputs, whitespace split/join-one-space normalization и lowercase hexadecimal SHA-256. Иначе accepted=0 с перечислением пропусков.
 
 До model requests direct-tool preflight (не часть cohort) дал A соседние parser/render/spec files без `crates/spec/src/task_graph.rs`, а B включил этот файл в top-10 выдачи. Targeted read на SHA подтвердил в нём строку 440–465. Это проверка выбранных запросов и target, но не доказательство будущего model outcome. Если конкретный Run не получит target path в своём tool result, его нельзя читать или угадывать.
+
+### Исполнение E-tools-03
+
+| Вариант | Session / task / Run | Итог | Requests / calls | Input / output | Cache read / miss / write | Active latency | Credit |
+|---|---|---|---:|---:|---:|---:|---:|
+| A, broad | `80c4e185-13da-42d1-9b80-8a6c1cfa47bb` / `2178ed40-ea44-4532-c23b-102f4c35e6d5` / `166a0541-8d39-4c14-844f-2d836e5abdb3` | `accepted=0`; прочитан только нерелевантный `parser.rs`, модель не угадывала task-graph path | 8 / 7 | 36,224 / 1,354 | 22,912 / 13,312 / 0 | 29.245 s | 0.78 |
+| B, targeted | `e2e85166-f7c8-4edf-b544-7a995e86bfda` / `ea45148f-d972-c82e-5e4c-63628ea82c70` / `caf3a0ed-a50c-4ed5-917e-4cc6c0a58322` | `accepted=1`; `task_graph.rs` найден, ответ верно описывает hashing inputs, separators, normalization и lowercase hex с точными citations | 7 / 6 | 26,796 / 1,173 | 21,760 / 5,036 / 0 | 25.873 s | 0.40 |
+| Cohort total | — | 1 принятый ответ из 2 | 15 / 13 | 63,020 / 2,527 | 44,672 / 18,348 / 0 | — | 1.18 |
+
+Фактическая модель и pins обоих Runs совпали: `deepseek-v4-flash`, Explore profile v61, deployment `924e1634-31a1-4631-9d52-36cabf8fbdd9` v8; source SHA также совпал. Image digest не удалось получить для обоих Jobs, поэтому строгая причинная эквивалентность не подтверждена. Все 15 receipts известны; у каждого currency, price source/version и amount_micros отсутствуют. Следовательно, 1.18 — provider credit на один принятый ответ для этой пары с включённой стоимостью неудачного A, а денежная цена unknown.
+
+В этой паре targeted query обнаружил нужный source и дал принятый результат; broad query направил модель в соседний parser и дал отказ. Это один sample при неизвестном image pin, не оценка production default и не переносится на другие роли/strata.
