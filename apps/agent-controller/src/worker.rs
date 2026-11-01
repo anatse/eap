@@ -3696,7 +3696,7 @@ const RUNNABLE_STAGE_SKILLS: &[&str] = &["write_test", "plan", "edit"];
 const PLAN_STAGE_INSTRUCTION: &str = "Before any edit, write the plan of this task. Reply with ONLY a JSON array; each element is an object with exactly three string fields: \"file\" (a path that exists in the repository, relative to it), \"symbol\" (a function, type or constant that already exists in that file, where the change is made or next to which code is added) and \"change\" (one sentence: what to change there). Use only files from the context above or files a search found earlier in this attempt. Do not call any tool in this reply: tools are listed only so that this request matches the earlier ones, and a call is not made. Do not split the task, do not change its wording, do not add other fields. At most 8 places.";
 
 /// What the `write_test` stage asks of the model (ACI28 path A): the task's evidence test, and its name.
-const WRITE_TEST_STAGE_INSTRUCTION: &str = "Before any change to product code, write the automated test that proves this task: it must fail on the current code and pass once the task is done. Add it with workspace__edit_file next to the code it tests, and change nothing else. When the test is written, reply with ONLY a JSON object {\"test\": {\"package\": \"<package that contains the test>\", \"name\": \"<test function name>\"}}. If what proves this task cannot be an automated test, reply with ONLY {\"test\": null, \"reason\": \"<why>\"} Not finding the code to test is not such a reason: search for it first.";
+const WRITE_TEST_STAGE_INSTRUCTION: &str = "Before any change to product code, write the automated test that proves this task: it must fail on the current code and pass once the task is done. Add it with workspace__edit_file next to the code it tests. Change nothing else, with one exception: if the test needs a function, method, type or constant that does not exist yet, you may declare exactly that in product code so the test compiles, with a body that fails when called (todo!() or unimplemented!() in Rust, raise NotImplementedError in Python, throw new Error(\"not implemented\") in JavaScript). Never put the behavior of the task into that declaration: the test must fail by that failure or by its own assertion, not by a compile error. When the test is written, reply with ONLY a JSON object {\"test\": {\"package\": \"<package that contains the test>\", \"name\": \"<test function name>\"}}. If what proves this task cannot be an automated test, reply with ONLY {\"test\": null, \"reason\": \"<why>\"} Not finding the code to test is not such a reason: search for it first.";
 
 /// The last turn of the `write_test` stage when its rounds are spent: the answer is asked for without another tool round.
 const WRITE_TEST_NAMING_INSTRUCTION: &str = "The round budget of this stage is spent; no more tool calls will be run. Reply now with ONLY a JSON object {\"test\": {\"package\": \"<package that contains the test>\", \"name\": \"<test function name>\"}} naming the test you wrote with workspace__edit_file. If you wrote no test, reply with ONLY {\"test\": null, \"reason\": \"<why>\"}.";
@@ -7094,6 +7094,54 @@ mod tests {
         let last = seen.last().expect("the naming request")["messages"].as_array().unwrap().last().unwrap().clone();
         assert_eq!(last["role"], "user", "{last}");
         assert!(last["content"].as_str().unwrap().contains("round budget of this stage is spent"), "{last}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// A task that adds a declaration gets a red test only if the stage may declare what the test needs (REQ-ACI-031): the model is told
+    /// so in the request itself, and the stub it then writes makes the test fail by panic, not by a compile error.
+    const STUB_FN_EDIT: &str = "pub fn answer_doubled() -> u32 {\n    todo!()\n}\n\npub fn answer() -> u32 {";
+    const STUB_TEST: &str = "    #[test]\n    fn answer_doubled_is_eighty_four() {\n        assert_eq!(answer_doubled(), 84);\n    }";
+
+    #[tokio::test]
+    async fn the_write_test_request_allows_a_stub_that_panics_for_a_new_declaration() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = cargo_fixture("stub-allowed", FIXTURE_LIB);
+        let (url, _, bodies) = mock_model_recording(vec![
+            edit_call("t1", "pub fn answer() -> u32 {", STUB_FN_EDIT),
+            edit_call("t2", "    // evidence tests go here", STUB_TEST),
+            r#"{"test": {"package": "fixture", "name": "answer_doubled_is_eighty_four"}}"#.to_owned(),
+        ]).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"add answer_doubled() returning 84"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[])]);
+
+        run_stages(&process, &mut host).await.unwrap();
+
+        assert!(host.red_seen, "a test over a panicking stub is red, not a compile error");
+        let seen = bodies.lock().unwrap().clone();
+        let first = seen.first().expect("the first request")["messages"].to_string();
+        assert!(first.contains("may declare"), "the request must allow the declaration: {first}");
+        assert!(first.contains("todo!()"), "the request must name the failing body: {first}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// A stage that wrote the behavior instead of a stub leaves the test green: `test_not_red` (REQ-ACI-031), the same guard as ACI28.
+    #[tokio::test]
+    async fn a_stage_that_implements_instead_of_stubbing_is_test_not_red() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = cargo_fixture("stub-implemented", FIXTURE_LIB);
+        let (url, _) = mock_model(vec![
+            edit_call("t1", "pub fn answer() -> u32 {", &STUB_FN_EDIT.replace("todo!()", "84")),
+            edit_call("t2", "    // evidence tests go here", STUB_TEST),
+            r#"{"test": {"package": "fixture", "name": "answer_doubled_is_eighty_four"}}"#.to_owned(),
+        ]).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"add answer_doubled() returning 84"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[])]);
+
+        let agent_controller_core::stages::StageRunError::Host(error) = run_stages(&process, &mut host).await.unwrap_err() else { panic!("a host error was expected") };
+
+        assert_eq!(attempt_failure_of(&error).map(|failure| failure.class), Some("test_not_red"));
         fs::remove_dir_all(workspace).unwrap();
     }
 
