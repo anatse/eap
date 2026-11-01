@@ -178,6 +178,7 @@ pub mod model_catalog_service;
 pub mod context_compile;
 pub mod context_manifest;
 pub mod context_search_lane;
+pub mod context_reference;
 mod jenkins_runner;
 pub mod tool_skills;
 pub mod knowledge_store;
@@ -250,7 +251,7 @@ pub fn backend_build_info() -> BackendBuildInfo {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or("unknown")
             .to_string(),
-        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0227"),
+        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0228"),
     }
 }
 

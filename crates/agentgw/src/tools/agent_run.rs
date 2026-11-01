@@ -318,6 +318,10 @@ impl AgentGateway {
             ManagedIdentityError::Internal(error) => McpError::internal_error(error, None),
         })?;
         self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
+        if let Some(reference) = params.reference_merge_request_id {
+            crate::context_reference::check_reference_merge_request(&self.db_pool, params.repo_id, reference).await
+                .map_err(|reason| McpError::invalid_request(reason, None))?;
+        }
         if let Some(parent_id) = params.parent_run_id {
             let parent = self.agent_runs.get(parent_id).await.map_err(Self::map_agent_run_error)?;
             if parent.repo_id != repo_id || parent.subject != claims.subject {
@@ -396,6 +400,10 @@ impl AgentGateway {
             Ok(run) => run,
             Err(error) => return Err(Self::map_agent_run_error(error)),
         };
+        if let Some(reference) = params.reference_merge_request_id {
+            crate::context_reference::pin_reference_merge_request(&self.db_pool, run.id, reference).await
+                .map_err(|reason| McpError::internal_error(reason, None))?;
+        }
         if let Some(identity_id) = agent_identity_id {
             sqlx::query("UPDATE agent_run SET agent_identity_id = $1 WHERE id = $2")
                 .bind(identity_id)
