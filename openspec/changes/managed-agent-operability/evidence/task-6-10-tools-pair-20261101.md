@@ -6,16 +6,16 @@
 
 - Repository и источник ответа: `b55623ed-10b1-414b-8985-3f8da06df039`, SHA `10419543422dbb9e799255a5762c21e26055e04d`.
 - Цель чтения: `openspec/changes/managed-agent-operability/design.md`, раздел D5, строки 83–85.
-- Единственный меняемый фактор — способ найти нужный источник. Модель, Explore role/profile/deployment/image, repo SHA, вопрос, лимит ответа и rubric должны совпасть; фактические pins берутся из Run/Job/request, а различие pins аннулирует причинное сравнение, сохраняя расходы.
+- Единственный заданный фактор — формулировка запроса к `semantic_search_files`: broad против targeted. Вопрос, модель, Explore role/profile/deployment/image, repo SHA, лимит ответа и rubric должны совпасть; фактические pins берутся из Run/Job/request, а различие pins аннулирует причинное сравнение, сохраняя расходы. Это проверяет только query formulation, не точный pinned-range tool и не production defaults.
 - Варианты идут последовательно в отдельных Explore sessions, без параллельных Jobs и ручных retries. Любой автоматический retry входит в cohort и расход.
 
 ## Одинаковое задание
 
 По закреплённому исходнику объяснить: (1) формулу reported cost на принятый результат; (2) входят ли failed attempts и retries; (3) что делать при нуле принятых результатов; (4) можно ли трактовать provider `credit` как деньги без currency и price version. Ответ — не более четырёх пунктов, каждый с точными `path:line` и полным SHA. Read-only; не предлагать правки.
 
-Вариант A получает стратегию широкого семантического поиска: найти в репозитории D5 о стоимости принятого результата через `semantic_search_files`, использовать только возвращённый им путь, затем прочитать источник на закреплённом SHA. Если target-файл не найден, не угадывать путь и зафиксировать отказ.
+Вариант A получает широкий семантический запрос `reported cost of an accepted outcome, failed attempts, retries, zero accepted outcomes, provider credit currency and price version`; это уже отправленный вариант. Он должен использовать только путь, возвращённый `semantic_search_files`, затем читать источник на закреплённом SHA. Если target-файл не найден, не угадывать путь и зафиксировать отказ.
 
-Вариант B получает стратегию ограниченного поиска: применить `search_code` с `query="aggregate cohort cost"`, `path_prefix="openspec/changes/managed-agent-operability/design.md"` и `ref="10419543422dbb9e799255a5762c21e26055e04d"`; прочитать найденный диапазон на том же SHA.
+Вариант B получает targeted семантический запрос `managed-agent-operability D5 cost per accepted outcome including failed attempts retries zero accepted provider credit currency price version`; использовать только найденный `semantic_search_files` путь и прочитать источник на закреплённом SHA. Запрос B закреплён до его model request; остальные части задания и rubric не меняются.
 
 ## Rubric до запуска
 
@@ -25,7 +25,7 @@
 
 ## Ограничения
 
-Прямой `search_code` на закреплённом SHA до регистрации нашёл целевой файл и строку 85; это проверка доступности инструмента, не результат model cohort. Семантический поиск не принимает SHA/ref и выдаёт ранжированные файлы, поэтому A подтверждает только retrieval discovery; авторитет ответа в обоих вариантах — чтение на immutable SHA. Эта проба не held-out. Она не исправляет предыдущие невалидные пары и не закрывает задачу 6.10.
+Прямой preflight `search_code` на закреплённом SHA нашёл целевой файл и строку 85; он не входит в model cohort. `semantic_search_files` не принимает SHA/ref и выдаёт ранжированные файлы, поэтому обе модели должны читать результат на immutable SHA. Эта проба не held-out и не доказывает effect pinned-range tools. Она не исправляет предыдущие невалидные пары и не закрывает задачу 6.10.
 
 ## Исполнение варианта A
 
@@ -34,3 +34,5 @@ Explore session `1de9c6bf-5d12-42d0-be42-aa616b486e54`, task `eabd0c79-b9cb-1741
 Модель сделала 4 requests и 6 tool calls. Все 4 receipts известны: 11,968 input, 996 output, 6,400 cache-read, 5,568 miss, 0 cache-write и 0.38 provider credit; currency, price source/version и amount_micros отсутствуют, поэтому money unknown. Суммы проверены по Run receipts, а не выведены из summary.
 
 Broad `semantic_search_files` вернул только `demo/evidence/**` JSON и не нашёл целевой файл. Модель также вызвала `semantic_search_specifications` и `semantic_search_architecture`, которые не были частью зарегистрированной стратегии A; после нескольких широких запросов она честно сообщила target-not-found и не угадывала путь. Целевой файл не читался, поэтому rubric даёт accepted=0 и grounding ответа на D5 не измерен. Run timestamps дают 27.974 s active latency; это одна попытка и не статистическая оценка. Вариант B ещё не запускался.
+
+После исполнения A пользователь выбрал сравнение semantic query formulations вместо недоступного pinned-search варианта. До model request B протокол перерегистрирован; он не будет интерпретироваться как точный tools/range comparison. A не повторяется.
