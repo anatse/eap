@@ -580,3 +580,150 @@ use sha2::{Digest as _, Sha256};
             assert_eq!(status, StatusCode::OK, "{over_rest}");
         }
     }
+
+    /// The REST door takes a token as the password of a git-style basic credential; `bearer` is `Bearer <token>`.
+    fn basic_of(bearer: &str) -> String {
+        use base64::Engine;
+        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", bearer.trim_start_matches("Bearer "))))
+    }
+
+    /// A merged merge request in the fixture's repository, as a task of the A/B sample leaves it: a branch of two commits
+    /// that adds `src/gadget_reference.rs` and edits `docs/gearbox.md` (a file older than the merge request), merged with a
+    /// merge commit. Returns the merge request id, the two branch commits and the merge commit.
+    async fn merged_reference(fixture: &Adopted, title: &str) -> (Uuid, String, String, String) {
+        let dir = fixture._work.path().to_str().unwrap().to_owned();
+        let git_out = |args: &'static [&'static str]| {
+            let dir = dir.clone();
+            async move { String::from_utf8(tokio::process::Command::new("git").args(args).current_dir(&dir).output().await.unwrap().stdout).unwrap().trim().to_owned() }
+        };
+        run_git(&["checkout", "-b", "reference-branch"], &dir).await;
+        std::fs::create_dir_all(fixture._work.path().join("src")).unwrap();
+        std::fs::write(fixture._work.path().join("src/gadget_reference.rs"), "pub fn gadget_reference() {} // REFERENCE-NEW-FILE\n").unwrap();
+        run_git(&["add", "."], &dir).await;
+        run_git(&["commit", "-m", "add the gadget"], &dir).await;
+        let first = git_out(&["rev-parse", "HEAD"]).await;
+        std::fs::write(fixture._work.path().join("docs/gearbox.md"), format!("{GEARBOX_TEXT}REFERENCE-EDIT-OF-OLD-FILE\n")).unwrap();
+        run_git(&["add", "."], &dir).await;
+        run_git(&["commit", "-m", "edit the gearbox doc"], &dir).await;
+        let second = git_out(&["rev-parse", "HEAD"]).await;
+        run_git(&["checkout", "main"], &dir).await;
+        run_git(&["merge", "--no-ff", "reference-branch", "-m", "Merge the gadget"], &dir).await;
+        let merge = git_out(&["rev-parse", "HEAD"]).await;
+        run_git(&["push", fixture.state.storage.repo_dir(fixture.repo_id).to_str().unwrap(), "main", "reference-branch"], &dir).await;
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, description, author_subject, status, merge_commit_oid, merged_at) VALUES ($1, $2, 'main', $2, 'reference-branch', $3, 'the gadget', $4, 'merged', $5, now())")
+            .bind(id).bind(fixture.repo_id.as_uuid()).bind(title).bind(&fixture.subject).bind(&merge).execute(&fixture.state.db_pool).await.unwrap();
+        (id, first, second, merge)
+    }
+
+    /// context-ab-eval 2.2 (REQ-CAB-002, CAB-Q1 A): the index of the repository holds the merge request that solved the task
+    /// of a sample run: the merge request, its commits and the merge commit, a file it added, a file it only edited, and a
+    /// decision recorded on it. The pack of the run flagged with that merge request has none of its sources except the old
+    /// file it edited (that file was there before the task); an ordinary run's pack keeps all of them. The exclusion is by
+    /// source: a decoy merge request and a decoy decision with the same title, and a decoy commit, all from other sources,
+    /// stay in the flagged run's pack.
+    ///
+    /// It was red on a master that has no flag on the run: both runs got every hit.
+    #[tokio::test]
+    async fn the_pack_of_a_sample_run_leaves_out_the_sources_of_its_reference_merge_request_and_an_ordinary_run_keeps_them() {
+        let fixture = adopted().await;
+        let Adopted { state, app, repo_id, task_id, agent, .. } = &fixture;
+        let (repo_id, task_id) = (*repo_id, *task_id);
+        let title = "calibrate the sprocket gearbox";
+        let (reference, first, second, merge) = merged_reference(&fixture, title).await;
+        let decoy_mr = Uuid::new_v4();
+        let decoy_commit = format!("{:040x}", Uuid::new_v4().as_u128());
+        let model = state.embedder.model_id().to_owned();
+        let vector = state.embedder.embed(&["calibrate the sprocket gearbox".to_owned()]).await.unwrap().remove(0);
+        let index = state.vector_index.as_ref();
+        let blob = format!("{:040x}", Uuid::new_v4().as_u128());
+        for sha in [&first, &second, &merge, &decoy_commit] {
+            index.upsert_commit_embedding(repo_id, sha, &model, &vector).await.unwrap();
+        }
+        for path in ["src/gadget_reference.rs", "docs/gearbox.md"] {
+            index.upsert_file_embedding(repo_id, path, &merge, &blob, &model, &vector).await.unwrap();
+        }
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, description, author_subject) VALUES ($1, $2, 'main', $2, 'decoy-branch', $3, 'the gadget', $4)")
+            .bind(decoy_mr).bind(repo_id.as_uuid()).bind(title).bind(&fixture.subject).execute(&state.db_pool).await.unwrap();
+        for mr in [reference, decoy_mr] {
+            index.upsert_merge_request_embedding(mr, repo_id, title, "the gadget", Some(&second), &model, &vector).await.unwrap();
+        }
+        // A decision recorded on the reference merge request, and a decoy with the same title recorded on the decoy merge request.
+        let (decision_on_mr, decoy_decision) = (Uuid::new_v4(), Uuid::new_v4());
+        for (decision, mr) in [(decision_on_mr, Some(reference)), (decoy_decision, Some(decoy_mr))] {
+            sqlx::query("INSERT INTO decision_record (id, repo_id, title, body, author_subject, mr_id) VALUES ($1, $2, $3, 'why the gadget', $4, $5)")
+                .bind(decision).bind(repo_id.as_uuid()).bind(title).bind(&fixture.subject).bind(mr).execute(&state.db_pool).await.unwrap();
+            index.upsert_decision_record_embedding(decision, repo_id, title, "why the gadget", None, mr, "human", chrono::Utc::now(), &model, &vector).await.unwrap();
+        }
+        // A hit is in the answer when it is an item or is named as unavailable (a commit the stand-in index has no message for).
+        let keys = |answer: &serde_json::Value| {
+            let manifest = &answer["manifest"];
+            let items = manifest["items"].as_array().unwrap_or_else(|| panic!("no manifest: {answer}"));
+            items.iter().chain(manifest["unavailable"].as_array().into_iter().flatten()).map(|item| item["key"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        let compile = |bearer: String| {
+            let app = app.clone();
+            async move { mcp_as(&app, &bearer, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 200_000, "hits_per_kind": 20})).await["result"]["structuredContent"].clone() }
+        };
+        let make_run = |reference: Option<Uuid>| {
+            let app = app.clone();
+            let agent = agent.clone();
+            async move {
+                let mut args = serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "ab-sample"});
+                if let Some(reference) = reference { args["reference_merge_request_id"] = serde_json::json!(reference); }
+                let made = mcp_as(&app, &agent, "create_agent_run", args).await;
+                format!("Bearer {}", made["result"]["structuredContent"]["grant_token"].as_str().unwrap_or_else(|| panic!("run not created: {made}")))
+            }
+        };
+        // The REST door pins the same flag on the run it creates.
+        let (status, rest_run) = post_json_as(app, Some(&basic_of(agent)), &format!("/repos/{}/agent-runs", repo_id.as_uuid()), serde_json::json!({"harness": "ab-rest", "reference_merge_request_id": reference})).await;
+        assert!(status.is_success(), "{rest_run}");
+        let pinned: Option<Uuid> = sqlx::query_scalar("SELECT reference_merge_request_id FROM agent_run WHERE id = $1").bind(Uuid::parse_str(rest_run["id"].as_str().unwrap()).unwrap()).fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!(pinned, Some(reference), "the run created over REST carries the reference");
+        let (ordinary, sample) = (compile(make_run(None).await).await, compile(make_run(Some(reference)).await).await);
+        let (ordinary, sample) = (keys(&ordinary), keys(&sample));
+        let repo = repo_id.as_uuid();
+        let commit_key = |sha: &str| format!("commit:{repo}:{sha}");
+        let file_key = |path: &str| format!("file:{repo}:{path}");
+        let mr_key = |id: Uuid| format!("merge_request:{id}");
+
+        let decision_key = |id: Uuid| format!("decision:{id}");
+        let reference_sources = [commit_key(&first), commit_key(&second), commit_key(&merge), file_key("src/gadget_reference.rs"), mr_key(reference), decision_key(decision_on_mr)];
+        for key in &reference_sources {
+            // Present in the ordinary run (or unavailable only because the stand-in index has no text for it): the proof that the
+            // sample run lacks it is that the ordinary one has it.
+            assert!(ordinary.contains(key), "the ordinary run must keep {key}: {ordinary:?}");
+            assert!(!sample.contains(key), "the sample run must not see {key}: {sample:?}");
+        }
+        // The edited file existed before the task, so it stays; so do sources of other origin with the same words.
+        for key in [file_key("docs/gearbox.md"), mr_key(decoy_mr), commit_key(&decoy_commit), decision_key(decoy_decision)] {
+            assert!(sample.contains(&key), "the sample run must keep {key}: {sample:?}");
+        }
+    }
+
+    /// A run is flagged only with a merge request that is merged into the repository of the run: an unknown one, an open one
+    /// and one of another repository are refused when the run is created, over MCP and over REST, so a flag that would leave
+    /// nothing out cannot be set by mistake.
+    #[tokio::test]
+    async fn a_run_cannot_be_flagged_with_a_merge_request_that_is_unknown_open_or_in_another_repository() {
+        let fixture = adopted().await;
+        let Adopted { state, app, repo_id, agent, .. } = &fixture;
+        let open_mr = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, description, author_subject) VALUES ($1, $2, 'main', $2, 'open-branch', 'open', '', $3)")
+            .bind(open_mr).bind(repo_id.as_uuid()).bind(&fixture.subject).execute(&state.db_pool).await.unwrap();
+        let other_repo = RepoId::generate();
+        state.git_backend.create_repo(other_repo).await.unwrap();
+        state.metadata.create_repository(other_repo, common::RepoPath::new(format!("other-{}", Uuid::new_v4().simple())).unwrap(), Some(fixture.org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let foreign_mr = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, description, author_subject, status, merge_commit_oid, merged_at) VALUES ($1, $2, 'main', $2, 'b', 'foreign', '', $3, 'merged', $4, now())")
+            .bind(foreign_mr).bind(other_repo.as_uuid()).bind(&fixture.subject).bind("a".repeat(40)).execute(&state.db_pool).await.unwrap();
+        for (what, mr) in [("unknown", Uuid::new_v4()), ("open", open_mr), ("foreign", foreign_mr)] {
+            let made = mcp_as(app, agent, "create_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "ab-sample", "reference_merge_request_id": mr})).await;
+            assert!(made.to_string().contains("reference_merge_request_id") && made["result"]["structuredContent"]["id"].is_null(), "{what} merge request must be refused: {made}");
+        }
+        let rest = format!("/repos/{}/agent-runs", repo_id.as_uuid());
+        let (status, body) = post_json_as(app, Some(&basic_of(agent)), &rest, serde_json::json!({"harness": "ab-sample", "reference_merge_request_id": open_mr})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "the REST door refuses an open merge request too: {body}");
+        let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run WHERE repo_id = $1 AND harness = 'ab-sample'").bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!(runs, 0, "a refused flag leaves no run behind");
+    }
