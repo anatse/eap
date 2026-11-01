@@ -1,6 +1,7 @@
 //! Compile on request (context-fabric 3.1, REQ-CFB-001, REQ-CFB-002): the platform chooses the items of a task's pack.
 
 use crate::context_compile::{query_text, selection_input};
+use crate::context_reference::ReferenceSources;
 use crate::context_search_lane::{compile, hit_key, search_lane};
 use crate::context_select::{select, Unavailable};
 use crate::knowledge_store::{IndexKnowledgeStore, KnowledgeHit, KnowledgeKind, KnowledgeQuery, KnowledgeStore};
@@ -32,11 +33,15 @@ impl AgentGateway {
     pub async fn compile_context_for_task(&self, claims: &Claims, repo_id: RepoId, task_id: Uuid, budget_tokens: Option<u64>, hits_per_kind: Option<i64>) -> Result<CompiledContextOutput, McpError> {
         // The legacy arm of the context comparison (context-ab-eval REQ-CAB-001): the run's own pack is the context, so the worker
         // gets a refusal that names the arm, and writes that text in the run journal. Only a run's own token is bound to a run.
+        let mut reference_merge_request: Option<Uuid> = None;
         if let Some(run_id) = claims.agent_scope.agent_run_id {
-            let mode: Option<String> = sqlx::query_scalar("SELECT context_mode FROM agent_run WHERE id = $1").bind(run_id).fetch_optional(&self.db_pool).await
-                .map_err(|e| McpError::internal_error(format!("failed to read the context mode of the run: {e}"), None))?;
-            if mode.as_deref() == Some("legacy") {
-                return Err(McpError::invalid_request("context_mode=legacy: the deployment of this run is on the legacy arm of the context comparison, so the platform does not compile its context pack", None));
+            let run: Option<(String, Option<Uuid>)> = sqlx::query_as("SELECT context_mode, reference_merge_request_id FROM agent_run WHERE id = $1").bind(run_id).fetch_optional(&self.db_pool).await
+                .map_err(|e| McpError::internal_error(format!("failed to read the context settings of the run: {e}"), None))?;
+            if let Some((mode, reference)) = run {
+                if mode == "legacy" {
+                    return Err(McpError::invalid_request("context_mode=legacy: the deployment of this run is on the legacy arm of the context comparison, so the platform does not compile its context pack", None));
+                }
+                reference_merge_request = reference;
             }
         }
         let budget = budget_tokens.unwrap_or(DEFAULT_COMPILE_BUDGET_TOKENS);
@@ -80,6 +85,11 @@ impl AgentGateway {
                 // The links still make a pack; the missing search is named, not hidden.
                 Err(error) => lane_unavailable.push(Unavailable { key: "search".to_owned(), reason: error.to_string() }),
             }
+            // A sample run is not shown the merge request that solved its task (REQ-CAB-002). Cut before any text is read.
+            if let Some(merge_request_id) = reference_merge_request {
+                let sources = self.reference_sources(merge_request_id).await?;
+                answer.hits.retain(|hit| !sources.excludes(hit));
+            }
             for hit in &answer.hits {
                 if let Some(text) = self.hit_text(hit).await? {
                     hit_contents.insert(hit_key(hit), text);
@@ -99,6 +109,24 @@ impl AgentGateway {
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let contents = fitted.included.iter().map(|placed| (placed.item.key.clone(), placed.item.content.clone())).collect();
         Ok(CompiledContextOutput { task_id, manifest, contents })
+    }
+
+    /// What the reference merge request of a sample run put in the repository: its commits and the paths it created. The base
+    /// is the merge base of the two parents of the merge commit, so changes that reached the target branch meanwhile are not
+    /// counted as the merge request's.
+    async fn reference_sources(&self, merge_request_id: Uuid) -> Result<ReferenceSources, McpError> {
+        let internal = |what: &str, e: &dyn std::fmt::Display| McpError::internal_error(format!("reference merge request: failed to {what}: {e}"), None);
+        let mr = self.merge_requests.get(merge_request_id).await.map_err(|e| internal("read it", &e))?;
+        let merge_commit = mr.merge_commit_oid.clone().ok_or_else(|| McpError::internal_error("reference merge request is not merged", None))?;
+        let (target_tip, source_tip) = self.mr_diff_tips(mr.target_repo_id, &mr, merge_request_id).await?;
+        let base = self.git_backend.merge_base(mr.target_repo_id, target_tip, source_tip.clone(), None).await.map_err(|e| internal("find its base", &e))?;
+        let mut commits: std::collections::HashSet<String> = self.git_backend.commit_log(mr.target_repo_id, Some(base.clone()), source_tip.clone()).await
+            .map_err(|e| internal("list its commits", &e))?.into_iter().map(|commit| commit.oid.as_str().to_owned()).collect();
+        commits.insert(merge_commit.as_str().to_owned());
+        let new_paths = self.git_backend.diff_tree_paths(mr.target_repo_id, base, source_tip).await.map_err(|e| internal("list its paths", &e))?.into_iter()
+            .filter(|change| matches!(change.kind, git::ChangeKind::Added | git::ChangeKind::Renamed { .. } | git::ChangeKind::Copied { .. }))
+            .map(|change| change.path).collect();
+        Ok(ReferenceSources { merge_request_id, commits, new_paths })
     }
 
     /// The material of a task that has no adopted change, in the shape `selection_input` reads from the material of an

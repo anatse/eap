@@ -301,6 +301,9 @@ pub struct CreateAgentRunRequest {
     pub model_secret_name: Option<String>,
     #[serde(default)]
     pub model_secret_version: Option<i32>,
+    /// A run of the context A/B sample names the merged merge request that solved its task (context-ab-eval REQ-CAB-002).
+    #[serde(default)]
+    pub reference_merge_request_id: Option<Uuid>,
 }
 
 // JSON Value reads return Null for absent keys; writes use constructed or validated objects.
@@ -831,6 +834,12 @@ pub async fn create_agent_run(
         None
     };
     let replayed = replayed_run.is_some();
+    if let Some(reference) = request.reference_merge_request_id
+        && !replayed
+        && let Err(reason) = agentgw::context_reference::check_reference_merge_request(&state.db_pool, repo_id.as_uuid(), reference).await
+    {
+        return error_response(Error::InvalidInput(reason));
+    }
     let run = if let Some(existing) = replayed_run {
         existing
     } else {
@@ -861,6 +870,12 @@ pub async fn create_agent_run(
             Err(error) => return error_response(error),
         }
     };
+    if let Some(reference) = request.reference_merge_request_id
+        && !replayed
+        && let Err(reason) = agentgw::context_reference::pin_reference_merge_request(&state.db_pool, run.id, reference).await
+    {
+        return error_response(Error::Other(reason));
+    }
     if let Some(identity_id) = agent_identity_id
         && let Err(error) = sqlx::query("UPDATE agent_run SET agent_identity_id = $1 WHERE id = $2")
             .bind(identity_id).bind(run.id).execute(&state.db_pool).await

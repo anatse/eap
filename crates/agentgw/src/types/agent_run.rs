@@ -167,6 +167,9 @@ pub struct CreateAgentRunParams {
     #[serde(default)] pub parent_run_id: Option<Uuid>,
     #[serde(default)] pub profile_id: Option<String>,
     #[serde(default)] pub profile_version: Option<i32>,
+    /// A run of the context A/B sample names the merged merge request that solved its task; the compiled context pack of
+    /// this run leaves out that merge request, its commits and the files it added. Leave it out for an ordinary run.
+    #[serde(default)] pub reference_merge_request_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
