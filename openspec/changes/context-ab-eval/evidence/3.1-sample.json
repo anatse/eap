@@ -1,0 +1,13 @@
+{
+  "note": "Frozen sample of 1.1 (8 tasks). task_prefix is the 8-character id prefix of the original task, whose title and description the runner copies. sandbox_repo_id is the repository whose default branch is the base commit of the task (CAB-Q5); the user creates it, the runner refuses a null.",
+  "tasks": [
+    {"code": "mar12", "task_prefix": "7f00463f", "class": "behaviour", "base": "5dac87cd8", "merge": "1c6d74663", "sandbox_repo_id": null},
+    {"code": "peb21", "task_prefix": "1dda4bcf", "class": "behaviour", "base": "8339ca89a", "merge": "a185fe62e", "sandbox_repo_id": null},
+    {"code": "mar31", "task_prefix": "4b0daaa7", "class": "new-name", "base": "00152b641", "merge": "2fa10b198", "sandbox_repo_id": null},
+    {"code": "mro12", "task_prefix": "2faaecd8", "class": "new-name", "base": "abddf0bee", "merge": "87a0043a1", "sandbox_repo_id": null},
+    {"code": "mar41", "task_prefix": "98aa994e", "class": "new-name", "base": "6403b71c0", "merge": "5dac87cd8", "sandbox_repo_id": null},
+    {"code": "mar71", "task_prefix": "0db5a721", "class": "new-name", "base": "65db189c9", "merge": "68706174b", "sandbox_repo_id": null},
+    {"code": "peb15", "task_prefix": "68a403bf", "class": "new-name", "base": "96c4d8774", "merge": "dd8fd2810", "sandbox_repo_id": null},
+    {"code": "mar69", "task_prefix": "844d08c5", "class": "new-name", "base": "0648873ef", "merge": "8339ca89a", "sandbox_repo_id": null}
+  ]
+}

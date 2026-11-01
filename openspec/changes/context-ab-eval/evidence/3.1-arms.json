@@ -1,0 +1,8 @@
+{
+  "note": "The two arms differ in ONE thing: the deployment context_mode behind the profile the task is routed to. Everything else the runner sends is identical. The user fills profile ids and routing tags after creating the two profiles; null is refused.",
+  "arms": {
+    "compiled": {"profile_id": null, "profile_version": null, "skill_tags": null},
+    "legacy": {"profile_id": null, "profile_version": null, "skill_tags": null}
+  },
+  "repeats": 3
+}
