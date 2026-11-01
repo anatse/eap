@@ -60,6 +60,7 @@ function DiagnosticDetails({ event }: { event: NonNullable<TaskHistoryEvent["dia
 export function TaskHistoryPanel({ repoId, taskId }: { repoId: string; taskId: string }) {
   const { t } = useTranslation();
   const [events, setEvents] = useState<TaskHistoryEvent[]>([]);
+  const [dispatchEvaluation, setDispatchEvaluation] = useState<Awaited<ReturnType<typeof getTaskHistory>>["dispatch_evaluation"]>(null);
   const [next, setNext] = useState<number | null>(null);
   const [error, setError] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -69,6 +70,7 @@ export function TaskHistoryPanel({ repoId, taskId }: { repoId: string; taskId: s
     try {
       const page = await getTaskHistory(repoId, taskId, after);
       setEvents((previous) => (after === 0 ? page.events : [...previous, ...page.events]));
+      setDispatchEvaluation(page.dispatch_evaluation ?? null);
       setNext(page.next_after_seq);
       setError(false);
     } catch {
@@ -89,6 +91,12 @@ export function TaskHistoryPanel({ repoId, taskId }: { repoId: string; taskId: s
       {error && <p className="text-destructive">{t("task_history.load_error")}</p>}
       {!error && loading && events.length === 0 && <p className="text-muted-foreground">{t("task_history.loading")}</p>}
       {!error && !loading && events.length === 0 && <p className="text-muted-foreground">{t("task_history.empty")}</p>}
+      {!error && dispatchEvaluation && <section className="mb-2 rounded border p-2" data-testid="task-dispatch-evaluation">
+        <p className="font-medium">{t("task_history.dispatch_reason")}: {t(`task_history.dispatch_reasons.${dispatchEvaluation.reason}`, dispatchEvaluation.reason)}</p>
+        {dispatchEvaluation.excluded_candidates.length > 0 && <ul className="mt-1 list-disc pl-5">
+          {dispatchEvaluation.excluded_candidates.map(({ reason, count }) => <li key={reason}>{t(`task_history.excluded_reasons.${reason}`, reason)}: {count}</li>)}
+        </ul>}
+      </section>}
       <ol className="flex flex-col gap-2">
         {events.map((event) => (
           <li key={event.seq} className="rounded border p-1.5" data-testid={`history-event-${event.seq}`}>

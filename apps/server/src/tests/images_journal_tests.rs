@@ -681,6 +681,17 @@ use super::*;
             .bind(task_id).bind(managed_run)
             .bind(serde_json::json!({"code":"provider_limit","stage":"provider_limit","retryable":true,"next_action":"wait_until_retry","last_progress_at":null,"retry_at":"2026-10-15T07:00:00Z","operation_key":"internal-operation-secret","raw_error":"MUST-NOT-LEAK"}))
             .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO managed_dispatch_evaluation (repo_id, task_id, dedup_key, state, explanation) VALUES ($1, $2, 'private-profile-fixture', 'waiting', $3)")
+            .bind(repo).bind(task_id)
+            .bind(serde_json::json!({
+                "reason":"no_profile_for_stack: kotlin",
+                "excluded_candidates":[
+                    "private-profile@7:missing_capability:stack:kotlin",
+                    "private-profile@7:invalid_credential_ref:vault://private-org/worker-token",
+                    "another-private-profile@1:role_mismatch"
+                ]
+            }))
+            .execute(&pool).await.unwrap();
 
         let owner_token = auth::pat::create(&pool, &fixture.subject, "diagnostic projection reader", None).await.unwrap().token;
         let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{owner_token}")));
@@ -692,6 +703,17 @@ use super::*;
         assert_eq!(rest_task["diagnostics"]["status"], "present");
         assert_eq!(rest_task["diagnostics"]["events"][0]["code"], "no_eligible_profile");
         assert_eq!(rest_task["diagnostics"]["events"][1]["code"], "provider_limit");
+        assert_eq!(rest_task["dispatch_evaluation"]["reason"], "no_profile_for_stack");
+        assert_eq!(rest_task["dispatch_evaluation"]["excluded_candidates"].as_array().unwrap().len(), 3);
+        assert_eq!(rest_task["dispatch_evaluation"]["excluded_candidates"].as_array().unwrap().iter().find(|entry| entry["reason"] == "missing_capability").unwrap()["count"], 1);
+        assert_eq!(rest_task["dispatch_evaluation"], mcp_task["dispatch_evaluation"]);
+        assert!(!rest_task.to_string().contains("private-profile"), "unexpected private profile data in task history: {rest_task}");
+        assert!(!rest_task.to_string().contains("worker-token"));
+        let (status, dispatch) = get_json_as(&fixture.app, Some(&basic), &format!("/repos/{repo}/tasks/{task_id}/dispatch-evaluation")).await;
+        assert_eq!(status, StatusCode::OK, "{dispatch}");
+        assert_eq!(dispatch["explanation"]["reason"], "no_profile_for_stack");
+        assert!(!dispatch.to_string().contains("private-profile"));
+        assert!(!dispatch.to_string().contains("worker-token"));
         let pre_run_event = rest_task["events"].as_array().unwrap().iter()
             .find(|event| event["kind"] == "diagnostic" && event["run_id"].is_null()).unwrap();
         assert_eq!(pre_run_event["diagnostic"]["code"], "no_eligible_profile");

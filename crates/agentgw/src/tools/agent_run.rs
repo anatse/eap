@@ -531,7 +531,7 @@ impl AgentGateway {
         if task.repo_id != repo_id {
             return Err(McpError::invalid_request("task is not in this repository", None));
         }
-        let page = task_history::read_page(self.agent_tasks.as_ref(), params.task_id, params.after_seq, params.limit).await.map_err(Self::map_task_error)?;
+        let page = task_history::read_page(&self.db_pool, self.agent_tasks.as_ref(), repo_id.as_uuid(), params.task_id, params.after_seq, params.limit).await.map_err(Self::map_task_error)?;
         Ok(Json(page))
     }
 

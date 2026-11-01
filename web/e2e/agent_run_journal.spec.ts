@@ -27,12 +27,16 @@ async function signedIn(page: Page) {
   });
 }
 
-async function mockApi(page: Page, journalRequests: string[]) {
+async function mockApi(page: Page, journalRequests: string[], diagnostics?: { managed: Record<string, unknown>; manual: Record<string, unknown> }) {
   const fulfillApi = async (route: Route) => {
     const url = new URL(route.request().url());
     url.pathname = url.pathname.replace(/^\/api(?=\/)/, "");
     if (url.pathname === `/repos/${repoId}/agent-runs`) {
       await route.fulfill({ json: [run(journalRun, { journal_incomplete: true, journal_first_missing_seq: 7 }), run(plainRun, { journal_enabled: false })] });
+    } else if (url.pathname === `/repos/${repoId}/agent-runs/${journalRun}`) {
+      await route.fulfill({ json: run(journalRun, { diagnostics: diagnostics?.managed }) });
+    } else if (url.pathname === `/repos/${repoId}/agent-runs/${plainRun}`) {
+      await route.fulfill({ json: run(plainRun, { harness: "codex", diagnostics: diagnostics?.manual }) });
     } else if (url.pathname === `/repos/${repoId}/agent-runs/${journalRun}/journal`) {
       const after = Number(url.searchParams.get("after_seq") ?? "0");
       journalRequests.push(`after=${after}`);
@@ -113,4 +117,36 @@ test("a run that wrote no journal says so instead of showing an empty list", asy
   await expect(journal).toContainText("No detailed journal was written for this run");
   await expect(journal.getByTestId("journal-round-1")).toHaveCount(0);
   await expect(journal.getByTestId("run-journal-incomplete")).toHaveCount(0);
+});
+
+test("the run page explains managed diagnostics and distinguishes a manual run", async ({ page }) => {
+  await signedIn(page);
+  await mockApi(page, [], {
+    managed: {
+      status: "present",
+      events: [{
+        seq: 4,
+        run_id: journalRun,
+        recorded_at: "2026-10-08T08:04:00Z",
+        code: "provider_limit",
+        stage: "provider_limit",
+        retryable: true,
+        next_action: "wait_until_retry",
+        last_progress_at: null,
+        retry_at: "2026-10-08T08:10:00Z",
+      }],
+    },
+    manual: { status: "manual", events: [] },
+  });
+
+  await page.goto(`/repos/${repoId}/agent-activity?run=${journalRun}`);
+  const managedDiagnostics = page.getByTestId("agent-run-diagnostics");
+  await expect(managedDiagnostics).toContainText("provider_limit");
+  await expect(managedDiagnostics).toContainText("Last progress");
+  await expect(managedDiagnostics).toContainText("Unknown");
+  await expect(managedDiagnostics).toContainText("wait_until_retry");
+  await expect(managedDiagnostics).toContainText("2026");
+
+  await page.goto(`/repos/${repoId}/agent-activity?run=${plainRun}`);
+  await expect(page.getByTestId("agent-run-diagnostics")).toContainText("This run was started manually");
 });

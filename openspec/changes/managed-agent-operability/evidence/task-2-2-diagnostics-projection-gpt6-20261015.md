@@ -15,3 +15,17 @@ REST и MCP теперь используют один безопасный proj
 ## Пределы
 
 Полный `agent/validate` и validation Job на опубликованном SHA ещё не запускались. Эти локальные проверки не заменяют обязательную изолированную проверку change graph.
+
+## Дополнение: безопасная проекция ожидания dispatch, 2026-11-01
+
+На актуальном `origin/master` отсутствовала безопасная проекция `managed_dispatch_evaluation`, оставшаяся в закрытом MR `6045504f-4615-4a46-b097-694acdfef13c`. Перенесён его срез без переноса закрытого MR: REST и MCP history используют общую проекцию; REST endpoint dispatch-evaluation также отдаёт только безопасную причину и агрегированные категории исключений; UI показывает эти категории. Имена профилей, версии, capability и credential reference не попадают в ответы.
+
+Для настоящей функции `project_dispatch_evaluation` тест `dispatch_projection_aggregates_categories_without_candidate_or_credential_details` был сломан в отдельной мутации: отображение `invalid_credential_ref` заменено на `other`; тест завершился красным на отсутствии `credential_configuration`. Файл восстановлен из резервной копии; `cmp` подтвердил байтовое совпадение. После восстановления тот же тест прошёл: 1 passed.
+
+Проверки на свежем `origin/master` `daa7e3a6a1`:
+
+- `cargo clippy --locked -p agentgw -p server --all-targets -- -D warnings` — успешно.
+- `npm ci` по существующему lockfile и `npm run build` — успешно; новых зависимостей в manifest/lockfile не добавлено.
+- `git diff --check` — успешно.
+
+DB-backed REST/MCP integration test, Playwright и изолированная platform validation в этом проходе не запускались: тестовая оснастка создаёт отдельную БД, а browser run требует поднять Vite; действующие инструкции разрешают только scratch-схему и запрещают запуск сервера/runtime. Поэтому эти проверки и поведение на живом endpoint здесь непроверены. Ранее записанные результаты первоначального среза 2.2 выше относятся к его отдельному тестовому прогону.
