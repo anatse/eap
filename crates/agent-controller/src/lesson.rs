@@ -45,6 +45,14 @@ pub fn previous_attempt_block(previous: &Value) -> Option<String> {
             "Its plan named places the platform could not find. Name only files and symbols that exist in the context above.".to_owned(),
             Some(quoted(&data["problems"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))),
         ),
+        // REQ-ACI-032: the evidence test itself did not build, which is another cause than a broken edit.
+        "compile_error" if data["stage"] == "prove_red" => (
+            format!(
+                "Its evidence test{} did not compile, so it was never seen failing. If the error below names a function, method, type or constant that does not exist yet, declare exactly that in product code with a body that fails when called (todo!(), unimplemented!()) and keep the test; do not implement the behavior there.",
+                data["test"].as_str().map(|name| format!(" {}", clip(name, 120))).unwrap_or_default()
+            ),
+            data["output_tail"].as_str().map(quoted),
+        ),
         "compile_error" => ("Its edit did not compile. Fix the error below first.".to_owned(), data["output_tail"].as_str().map(quoted)),
         "test_failed" => ("Its edit compiled but the check failed. Make the check pass without weakening it.".to_owned(), data["output_tail"].as_str().map(quoted)),
         "stuck" => ("It used every round without finishing. Make the first edit early and check it, instead of reading further.".to_owned(), None),

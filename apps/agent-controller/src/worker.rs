@@ -3869,7 +3869,7 @@ impl CodingStages<'_> {
             EvidenceVerdict::CompileError => Err(AttemptFailure::new(
                 "compile_error",
                 format!("compile_error: the evidence test {} does not compile", test.name),
-                json!({ "stage": "prove_red", "exit_code": exit_code, "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
+                json!({ "stage": "prove_red", "test": test.name, "exit_code": exit_code, "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
             )
             .into()),
             verdict => Err(AttemptFailure::new(

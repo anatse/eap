@@ -426,6 +426,23 @@ mod tests {
         }
     }
 
+    /// REQ-ACI-032: a `compile_error` of the evidence test (stage prove_red) names the test and allows a stub; the same class from
+    /// any other stage keeps the lesson about a broken edit.
+    #[test]
+    fn the_lesson_after_a_compile_error_on_prove_red_names_the_test_and_allows_a_stub() {
+        let on_prove_red = json!({ "class": "compile_error", "data": { "stage": "prove_red", "test": "handle_is_called", "output_tail": "error[E0425]: cannot find function `handle`" } });
+        let prompt = render_task_context(&pack_after(on_prove_red), "do the task").unwrap().prompt;
+        for wanted in ["evidence test handle_is_called did not compile", "todo!()", "> error[E0425]: cannot find function `handle`", "(class compile_error)"] {
+            assert!(prompt.contains(wanted), "{wanted} missing:\n{prompt}");
+        }
+        for stage in ["verify", ""] {
+            let elsewhere = json!({ "class": "compile_error", "data": { "stage": stage, "output_tail": "error[E0308]: mismatched types" } });
+            let prompt = render_task_context(&pack_after(elsewhere), "do the task").unwrap().prompt;
+            assert!(prompt.contains("Its edit did not compile. Fix the error below first."), "{stage}:\n{prompt}");
+            assert!(!prompt.contains("todo!()"), "{stage}: the stub permission belongs to the evidence test only:\n{prompt}");
+        }
+    }
+
     /// The worker learns from the pack how the attempt it continues failed, to know a second `plan_invalid`.
     #[test]
     fn the_class_and_run_of_the_previous_attempt_are_read_from_the_pack() {
