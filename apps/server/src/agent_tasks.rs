@@ -1084,7 +1084,7 @@ pub async fn get_task_history(State(state): State<AppState>, headers: HeaderMap,
     if let Err(e) = get_owned(&state, repo_id, task_id).await {
         return error_response(e);
     }
-    match agentgw::task_history::read_page(state.agent_tasks.as_ref(), task_id, query.after_seq, query.limit).await {
+    match agentgw::task_history::read_page(&state.db_pool, state.agent_tasks.as_ref(), repo_id.as_uuid(), task_id, query.after_seq, query.limit).await {
         Ok(page) => Json(page).into_response(),
         Err(e) => error_response(e),
     }

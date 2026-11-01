@@ -1646,20 +1646,16 @@ pub async fn get_dispatch_evaluation(
     if let Err(response) = authorize_read(&state, &headers, repo_id).await {
         return response;
     }
-    match sqlx::query_as::<_, (String, serde_json::Value, chrono::DateTime<chrono::Utc>)>(
-        "SELECT state, explanation, updated_at FROM managed_dispatch_evaluation
-          WHERE repo_id = $1 AND task_id = $2",
-    )
-    .bind(repo_id.as_uuid())
-    .bind(task_id)
-    .fetch_optional(&state.db_pool)
-    .await
-    {
-        Ok(Some((state, explanation, updated_at))) => {
-            Json(serde_json::json!({ "state": state, "explanation": explanation, "updated_at": updated_at })).into_response()
+    match agentgw::task_history::read_dispatch_evaluation(&state.db_pool, repo_id.as_uuid(), task_id).await {
+        Ok(Some(evaluation)) => {
+            let explanation = serde_json::json!({
+                "reason": evaluation.reason,
+                "excluded_candidates": evaluation.excluded_candidates,
+            });
+            Json(serde_json::json!({ "state": evaluation.state, "explanation": explanation, "updated_at": evaluation.updated_at })).into_response()
         }
         Ok(None) => error_response(Error::NotFound("dispatch evaluation not found".into())),
-        Err(error) => error_response(Error::Other(error.to_string())),
+        Err(error) => error_response(error),
     }
 }
 

@@ -2310,6 +2310,7 @@ export interface TaskHistoryPage {
   task_id: string;
   events: TaskHistoryEvent[];
   diagnostics: DiagnosticProjection;
+  dispatch_evaluation: { state: string; reason: string; excluded_candidates: Array<{ reason: string; count: number }>; updated_at: string } | null;
   next_after_seq: number | null;
 }
 
