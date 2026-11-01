@@ -3601,6 +3601,9 @@ struct CodingStages<'a> {
     evidence: Option<EvidenceTest>,
     /// `prove_red` saw the evidence test fail before any product code was edited (REQ-ACI-015).
     red_seen: bool,
+    /// Rounds of the budget the running stage must leave unspent, for a turn that is not a tool round (the `write_test` stage keeps
+    /// one for naming its test).
+    reserved_rounds: usize,
     /// The `write_test` stage is running: its edits are the test, not the task's change.
     writing_test: bool,
     /// The `write_test` stage changed the workspace.
@@ -3645,6 +3648,7 @@ impl<'a> CodingStages<'a> {
             signals: EditSignals::default(),
             evidence: None,
             red_seen: false,
+            reserved_rounds: 0,
             writing_test: false,
             test_written: false,
             declared: None,
@@ -3694,6 +3698,13 @@ const PLAN_STAGE_INSTRUCTION: &str = "Before any edit, write the plan of this ta
 /// What the `write_test` stage asks of the model (ACI28 path A): the task's evidence test, and its name.
 const WRITE_TEST_STAGE_INSTRUCTION: &str = "Before any change to product code, write the automated test that proves this task: it must fail on the current code and pass once the task is done. Add it with workspace__edit_file next to the code it tests, and change nothing else. When the test is written, reply with ONLY a JSON object {\"test\": {\"package\": \"<package that contains the test>\", \"name\": \"<test function name>\"}}. If what proves this task cannot be an automated test, reply with ONLY {\"test\": null, \"reason\": \"<why>\"} Not finding the code to test is not such a reason: search for it first.";
 
+/// The last turn of the `write_test` stage when its rounds are spent: the answer is asked for without another tool round.
+const WRITE_TEST_NAMING_INSTRUCTION: &str = "The round budget of this stage is spent; no more tool calls will be run. Reply now with ONLY a JSON object {\"test\": {\"package\": \"<package that contains the test>\", \"name\": \"<test function name>\"}} naming the test you wrote with workspace__edit_file. If you wrote no test, reply with ONLY {\"test\": null, \"reason\": \"<why>\"}.";
+
+/// The rounds-left notice of the `write_test` stage is sent only when this many rounds are left, so the prompt prefix between the
+/// thresholds stays the same (REQ-HTE-004).
+const WRITE_TEST_ROUND_NOTICES: [usize; 3] = [8, 4, 2];
+
 /// Reads files of the checkout for the platform's check of a plan.
 struct WorkspaceView<'a>(&'a Worker);
 
@@ -3714,11 +3725,22 @@ impl CodingStages<'_> {
         }
         self.messages.push(json!({ "role": "user", "content": WRITE_TEST_STAGE_INSTRUCTION }));
         self.writing_test = true;
+        // One round of the budget is kept for the answer: a model that explores until the budget is gone would otherwise be cut
+        // off with its test written and no turn left to name it (defect dd7e7449).
+        let chain_used = self.stage_rounds_used.values().fold(0usize, |sum, rounds| sum.saturating_add(*rounds));
+        let round_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        let can_reserve = round_limit.saturating_sub(chain_used) >= 2;
+        self.reserved_rounds = usize::from(can_reserve);
         let looped = self.tool_loop().await;
+        self.reserved_rounds = 0;
         self.writing_test = false;
-        let (flow, reply) = looped?;
+        let (flow, mut reply) = looped?;
         if flow == StageFlow::Finish {
             return Ok(flow);
+        }
+        let exhausted = self.signals.rounds_exhausted;
+        if exhausted && can_reserve {
+            reply = self.write_test_naming_turn().await?;
         }
         match parse_evidence_naming(&reply) {
             EvidenceNaming::Named(test) => {
@@ -3729,6 +3751,21 @@ impl CodingStages<'_> {
             EvidenceNaming::NotATest(reason) => {
                 Err(AttemptFailure::new("unclear_task", format!("unclear_task: the task's evidence is not an automated test: {reason}"), json!({ "reason": reason })).into())
             }
+            EvidenceNaming::Missing if exhausted => Err(AttemptFailure::new(
+                "stuck",
+                format!("stuck: the write_test stage spent its {} model rounds without naming an evidence test", self.signals.rounds_limit),
+                json!({
+                    "reason": "the pinned profile model-round budget is exhausted before the evidence test was named",
+                    "budget": "rounds",
+                    "stage": "write_test",
+                    "spent": self.signals.rounds_used,
+                    "limit": self.signals.rounds_limit,
+                    "test_written": self.test_written,
+                    "reply_tail": tail(&reply, 500),
+                    "next_action": "narrow the task, or raise the pinned round limit; this retry chain will not repeat the exhausted budget"
+                }),
+            )
+            .into()),
             EvidenceNaming::Missing => Err(AttemptFailure::new(
                 "test_not_red",
                 "test_not_red: the write_test stage named no evidence test".to_owned(),
@@ -3736,6 +3773,29 @@ impl CodingStages<'_> {
             )
             .into()),
         }
+    }
+
+    /// The answer turn of the `write_test` stage once its tool rounds are spent. The tools stay in the request so that it matches the
+    /// earlier ones (the cache key), a call the model makes in this turn is not run, and the turn counts as a round.
+    async fn write_test_naming_turn(&mut self) -> Result<String> {
+        self.messages.push(json!({ "role": "user", "content": WRITE_TEST_NAMING_INSTRUCTION }));
+        self.record_stage_round();
+        self.checkpoint_before_model_request("before write_test naming request").await?;
+        let offered_tools = self.offered_tools();
+        let turn = match self.worker.managed_model_turn("coding-edit", &self.messages, &offered_tools, None).await {
+            Ok(turn) => turn,
+            Err(error) => {
+                self.reconcile_failed_model_round(&error).await?;
+                self.checkpoint_budget_refusal(&error).await?;
+                return Err(error);
+            }
+        };
+        accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
+        if !turn.text.is_empty() {
+            self.worker.emit(HarnessEvent::ModelText { text: turn.text.clone() });
+        }
+        self.messages.push(json!({ "role": "assistant", "content": turn.text.clone() }));
+        Ok(turn.text)
     }
 
     /// ACI28 path B: asks the platform, once per attempt and before any model call, to run the
@@ -4329,8 +4389,15 @@ impl CodingStages<'_> {
         self.signals.tool_calls_limit = self.worker.config.max_tool_calls;
         let chain_rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, rounds| sum.saturating_add(*rounds));
         self.signals.rounds_used = chain_rounds_used;
-        let remaining_rounds = round_limit.saturating_sub(chain_rounds_used);
+        let remaining_rounds = round_limit.saturating_sub(chain_rounds_used).saturating_sub(self.reserved_rounds);
         for round in rounds_used..rounds_used.saturating_add(remaining_rounds) {
+            if self.writing_test {
+                let left = rounds_used.saturating_add(remaining_rounds).saturating_sub(round);
+                if WRITE_TEST_ROUND_NOTICES.contains(&left) {
+                    self.messages.push(json!({ "role": "user", "content": format!(
+                        "Round budget: {left} model rounds left in this stage. Write the test with workspace__edit_file before they run out; the last round is kept for naming it.") }));
+                }
+            }
             if self.tool_calls_used >= self.worker.config.max_tool_calls {
                 self.signals.tool_calls_exhausted = true;
                 self.signals.tool_calls_used = self.tool_calls_used;
@@ -6981,6 +7048,83 @@ mod tests {
         }
     }
 
+    /// A write_test stage that explores until its rounds are gone must not look like a model that named nothing: the class is
+    /// `stuck`, with the budget spent, so the retry chain learns the real reason (defect dd7e7449).
+    #[tokio::test]
+    async fn a_write_test_stage_that_spends_every_round_exploring_ends_stuck_not_test_not_red() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = cargo_fixture("explores-forever", FIXTURE_LIB);
+        let (url, _) = mock_model((1..=4).map(read_slice).collect()).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        worker.config.max_model_rounds = 4;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[]), stage_of("edit", Model, &["edit"])]);
+
+        let agent_controller_core::stages::StageRunError::Host(error) = run_stages(&process, &mut host).await.unwrap_err() else { panic!("a host error was expected") };
+
+        let failure = attempt_failure_of(&error).expect("the attempt's own failure");
+        assert_eq!(failure.class, "stuck", "{}", failure.data);
+        assert_eq!(failure.data["budget"], "rounds", "{}", failure.data);
+        assert_eq!(failure.data["stage"], "write_test", "{}", failure.data);
+        assert_eq!(failure.data["limit"], 4, "{}", failure.data);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// The last round of the budget is kept for the answer: after the exploring rounds the model is told, in so many words, to reply
+    /// with the JSON only, and the test it names then is used (defect dd7e7449).
+    #[tokio::test]
+    async fn the_last_round_of_a_write_test_stage_is_kept_for_naming_the_test() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = cargo_fixture("naming-turn", FIXTURE_LIB);
+        let (url, _, bodies) = mock_model_recording(vec![
+            read_slice(1),
+            read_slice(2),
+            edit_call("t1", "    // evidence tests go here", EVIDENCE_TEST),
+            r#"{"test": {"package": "fixture", "name": "answer_is_forty_two"}}"#.to_owned(),
+        ]).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        worker.config.max_model_rounds = 4;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"make answer() return 42"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[])]);
+
+        run_stages(&process, &mut host).await.unwrap();
+
+        assert!(host.red_seen, "the named test must have been proven red");
+        let seen = bodies.lock().unwrap().clone();
+        let last = seen.last().expect("the naming request")["messages"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["role"], "user", "{last}");
+        assert!(last["content"].as_str().unwrap().contains("round budget of this stage is spent"), "{last}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// The model sees how many rounds are left, but only at thresholds, so the prefix of the prompt stays stable between them.
+    #[tokio::test]
+    async fn a_write_test_stage_tells_the_model_the_rounds_left_only_at_thresholds() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = cargo_fixture("round-notices", FIXTURE_LIB);
+        let mut replies: Vec<String> = (1..=11).map(read_slice).collect();
+        replies.push(r#"{"test": null, "reason": "enough"}"#.to_owned());
+        let (url, _, bodies) = mock_model_recording(replies).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        worker.config.max_model_rounds = 12;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[])]);
+
+        let _ = run_stages(&process, &mut host).await;
+
+        let seen = bodies.lock().unwrap().clone();
+        let notices: Vec<String> = seen.iter().filter_map(|body| {
+            let last = body["messages"].as_array()?.last()?.clone();
+            let text = last["content"].as_str()?.to_owned();
+            (last["role"] == "user" && text.contains("model rounds left")).then_some(text)
+        }).collect();
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        for (notice, left) in notices.iter().zip(["8", "4", "2"]) {
+            assert!(notice.contains(&format!("{left} model rounds left")), "{notice}");
+        }
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     /// Reads one HTTP request (head and body) from a mock's socket.
     async fn read_request(socket: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
         use tokio::io::AsyncReadExt;
@@ -7455,6 +7599,12 @@ mod tests {
             "actual POST body is smaller than duplicate-observation baseline");
         fs::remove_dir_all(workspace).unwrap();
         Ok(())
+    }
+
+    /// A read of a different slice of the file each time, so that the no-progress detector (same observation repeated) stays quiet.
+    fn read_slice(n: usize) -> String {
+        json!({ "tool_calls": [{ "index": 0, "id": format!("r{n}"), "type": "function", "function": {
+            "name": "workspace__read_file", "arguments": json!({ "path": "src/lib.rs", "start_line": n, "end_line": n + 1 }).to_string() } }] }).to_string()
     }
 
     fn read_call(id: &str, path: &str) -> String {
