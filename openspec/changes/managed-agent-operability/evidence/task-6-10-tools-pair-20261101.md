@@ -52,3 +52,16 @@ B выполнил один `semantic_search_files` tool call за 2 model reque
 Все 6 receipts известны, request keys уникальны внутри каждого Run; total input равен cache-read + miss. У всех receipts currency, price source/version и amount_micros отсутствуют: money unknown. Cost-per-accepted не вычисляется при accepted=0.
 
 Наблюдение этой пары: ни широкая, ни targeted формулировка не вернула целевой документ. B использовала ровно один file-search tool call; A дополнительно вызывала specification/architecture search, что является зарегистрированным отклонением. Даже при совпавших model/profile/deployment неизвестное равенство image digest не позволяет утверждать причинное сравнение. Эта выборка не даёт вывода о качестве retrieval в целом или production defaults. Точное чтение на pinned SHA не состоялось ни в одном варианте.
+
+## Следующая пара E-tools-03 — Rust scenario-key retrieval
+
+Протокол зарегистрирован до model requests для новой пары, 2026-11-01; источник — тот же immutable SHA `10419543422dbb9e799255a5762c21e26055e04d`. Это отдельный Explore sample query-formulation; он не held-out и не исправляет E-tools-02.
+
+Одинаковый вопрос для A/B: «На закреплённом SHA объясни, из каких частей строится scenario key: перечисли входы и разделители, нормализацию текста и формат результата; процитируй точные `path:line` и полный SHA. Только чтение, без изменений».
+
+- A broad query: `How the OpenSpec task graph gives each scenario a stable identity based on requirement and scenario content, and how whitespace affects it`.
+- B targeted query: `scenario_key canonical_markdown task_graph.rs SHA256`.
+
+Каждый вариант получает отдельную Explore session, один вызов `semantic_search_files` с соответствующим query, чтение только одного из возвращённых путей на pinned SHA и одинаковый лимит ответа. A затем B, последовательно, без ручных retries. Rubric accepted=1 только если ответ подтверждён на pinned source и включает raw requirement id, normalized requirement text, scenario name и normalized scenario text, NUL separators между этими четырьмя inputs, whitespace split/join-one-space normalization и lowercase hexadecimal SHA-256. Иначе accepted=0 с перечислением пропусков.
+
+До model requests direct-tool preflight (не часть cohort) дал A соседние parser/render/spec files без `crates/spec/src/task_graph.rs`, а B включил этот файл в top-10 выдачи. Targeted read на SHA подтвердил в нём строку 440–465. Это проверка выбранных запросов и target, но не доказательство будущего model outcome. Если конкретный Run не получит target path в своём tool result, его нельзя читать или угадывать.
