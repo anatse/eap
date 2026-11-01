@@ -48,7 +48,7 @@ pub fn previous_attempt_block(previous: &Value) -> Option<String> {
         // REQ-ACI-032: the evidence test itself did not build, which is another cause than a broken edit.
         "compile_error" if data["stage"] == "prove_red" => (
             format!(
-                "Its evidence test{} did not compile, so it was never seen failing. If the error below names a function, method, type or constant that does not exist yet, declare exactly that in product code with a body that fails when called (todo!(), unimplemented!()) and keep the test; do not implement the behavior there.",
+                "Its evidence test{} did not compile, so it was never seen failing. If the error below names a function, method, type or constant that does not exist yet, declare exactly that in product code with a body that fails when called (todo!(), unimplemented!()) and keep the test; if it names an existing declaration that is private to the test's module, widen its visibility to exactly what the test needs and change nothing else in it. Do not implement the behavior there.",
                 data["test"].as_str().map(|name| format!(" {}", clip(name, 120))).unwrap_or_default()
             ),
             data["output_tail"].as_str().map(quoted),
