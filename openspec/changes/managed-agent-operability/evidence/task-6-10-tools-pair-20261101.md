@@ -26,3 +26,11 @@
 ## Ограничения
 
 Прямой `search_code` на закреплённом SHA до регистрации нашёл целевой файл и строку 85; это проверка доступности инструмента, не результат model cohort. Семантический поиск не принимает SHA/ref и выдаёт ранжированные файлы, поэтому A подтверждает только retrieval discovery; авторитет ответа в обоих вариантах — чтение на immutable SHA. Эта проба не held-out. Она не исправляет предыдущие невалидные пары и не закрывает задачу 6.10.
+
+## Исполнение варианта A
+
+Explore session `1de9c6bf-5d12-42d0-be42-aa616b486e54`, task `eabd0c79-b9cb-1741-7777-abd3791f99c5`, Run `95c7b0b7-407f-4342-ad0f-e94a1df398e3`; completed `explore_answered`. Фактические pins: `deepseek-v4-flash`, Explore profile v61, deployment `924e1634-31a1-4631-9d52-36cabf8fbdd9` v8. Полный job image digest в этом Run не прочитан.
+
+Модель сделала 4 requests и 6 tool calls. Все 4 receipts известны: 11,968 input, 996 output, 6,400 cache-read, 5,568 miss, 0 cache-write и 0.38 provider credit; currency, price source/version и amount_micros отсутствуют, поэтому money unknown. Суммы проверены по Run receipts, а не выведены из summary.
+
+Broad `semantic_search_files` вернул только `demo/evidence/**` JSON и не нашёл целевой файл. Модель также вызвала `semantic_search_specifications` и `semantic_search_architecture`, которые не были частью зарегистрированной стратегии A; после нескольких широких запросов она честно сообщила target-not-found и не угадывала путь. Целевой файл не читался, поэтому rubric даёт accepted=0 и grounding ответа на D5 не измерен. Run timestamps дают 27.974 s active latency; это одна попытка и не статистическая оценка. Вариант B ещё не запускался.
