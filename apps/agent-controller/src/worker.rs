@@ -3696,7 +3696,7 @@ const RUNNABLE_STAGE_SKILLS: &[&str] = &["write_test", "plan", "edit"];
 const PLAN_STAGE_INSTRUCTION: &str = "Before any edit, write the plan of this task. Reply with ONLY a JSON array; each element is an object with exactly three string fields: \"file\" (a path that exists in the repository, relative to it), \"symbol\" (a function, type or constant that already exists in that file, where the change is made or next to which code is added) and \"change\" (one sentence: what to change there). Use only files from the context above or files a search found earlier in this attempt. Do not call any tool in this reply: tools are listed only so that this request matches the earlier ones, and a call is not made. Do not split the task, do not change its wording, do not add other fields. At most 8 places.";
 
 /// What the `write_test` stage asks of the model (ACI28 path A): the task's evidence test, and its name.
-const WRITE_TEST_STAGE_INSTRUCTION: &str = "Before any change to product code, write the automated test that proves this task: it must fail on the current code and pass once the task is done. Add it with workspace__edit_file next to the code it tests. Change nothing else, with one exception: if the test needs a function, method, type or constant that does not exist yet, you may declare exactly that in product code so the test compiles, with a body that fails when called (todo!() or unimplemented!() in Rust, raise NotImplementedError in Python, throw new Error(\"not implemented\") in JavaScript). Never put the behavior of the task into that declaration: the test must fail by that failure or by its own assertion, not by a compile error. When the test is written, reply with ONLY a JSON object {\"test\": {\"package\": \"<package that contains the test>\", \"name\": \"<test function name>\"}}. If what proves this task cannot be an automated test, reply with ONLY {\"test\": null, \"reason\": \"<why>\"} Not finding the code to test is not such a reason: search for it first.";
+const WRITE_TEST_STAGE_INSTRUCTION: &str = "Before any change to product code, write the automated test that proves this task: it must fail on the current code and pass once the task is done. Add it with workspace__edit_file next to the code it tests. Change nothing else, with one exception: if the test needs a function, method, type or constant that does not exist yet, you may declare exactly that in product code so the test compiles, with a body that fails when called (todo!() or unimplemented!() in Rust, raise NotImplementedError in Python, throw new Error(\"not implemented\") in JavaScript). The same exception covers an existing declaration that is private to the module of your test (for example a function that is not pub): you may widen its visibility to exactly what the test needs (pub(super), pub(crate), export) and change nothing else in it. Never put the behavior of the task into these declarations: the test must fail by that failure or by its own assertion, not by a compile error. When the test is written, reply with ONLY a JSON object {\"test\": {\"package\": \"<package that contains the test>\", \"name\": \"<test function name>\"}}. If what proves this task cannot be an automated test, reply with ONLY {\"test\": null, \"reason\": \"<why>\"} Not finding the code to test is not such a reason: search for it first.";
 
 /// The last turn of the `write_test` stage when its rounds are spent: the answer is asked for without another tool round.
 const WRITE_TEST_NAMING_INSTRUCTION: &str = "The round budget of this stage is spent; no more tool calls will be run. Reply now with ONLY a JSON object {\"test\": {\"package\": \"<package that contains the test>\", \"name\": \"<test function name>\"}} naming the test you wrote with workspace__edit_file. If you wrote no test, reply with ONLY {\"test\": null, \"reason\": \"<why>\"}.";
@@ -7122,6 +7122,73 @@ mod tests {
         let first = seen.first().expect("the first request")["messages"].to_string();
         assert!(first.contains("may declare"), "the request must allow the declaration: {first}");
         assert!(first.contains("todo!()"), "the request must name the failing body: {first}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-ACI-033: a test over an existing declaration that is closed to its module is red only if the stage may widen that visibility.
+    const HIDDEN_LIB: &str = "mod inner {\n    fn hidden() -> u32 {\n        41\n    }\n    pub fn shown() -> u32 {\n        hidden()\n    }\n}\n\npub fn answer() -> u32 {\n    inner::shown()\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    // evidence tests go here\n}\n";
+    const HIDDEN_TEST: &str = "    #[test]\n    fn hidden_is_forty_two() {\n        assert_eq!(inner::hidden(), 42);\n    }";
+    const WIDEN_EDIT: &str = "    pub(super) fn hidden() -> u32 {\n        41\n    }";
+
+    #[tokio::test]
+    async fn the_write_test_request_allows_widening_the_visibility_of_an_existing_declaration() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = cargo_fixture("visibility-allowed", HIDDEN_LIB);
+        let (url, _, bodies) = mock_model_recording(vec![
+            edit_call("t1", "    fn hidden() -> u32 {\n        41\n    }", WIDEN_EDIT),
+            edit_call("t2", "    // evidence tests go here", HIDDEN_TEST),
+            r#"{"test": {"package": "fixture", "name": "hidden_is_forty_two"}}"#.to_owned(),
+        ]).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"make hidden() return 42"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[])]);
+
+        run_stages(&process, &mut host).await.unwrap();
+
+        assert!(host.red_seen, "a test over a widened declaration fails by its assertion, not by a compile error");
+        let seen = bodies.lock().unwrap().clone();
+        let first = seen.first().expect("the first request")["messages"].to_string();
+        assert!(first.contains("visibility"), "the request must allow widening the visibility: {first}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// Without the widening the same test does not compile: `compile_error` from `prove_red`, the class whose lesson names the permission.
+    #[tokio::test]
+    async fn a_test_over_a_closed_declaration_without_widening_is_compile_error() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = cargo_fixture("visibility-missing", HIDDEN_LIB);
+        let (url, _) = mock_model(vec![
+            edit_call("t1", "    // evidence tests go here", HIDDEN_TEST),
+            r#"{"test": {"package": "fixture", "name": "hidden_is_forty_two"}}"#.to_owned(),
+        ]).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"make hidden() return 42"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[])]);
+
+        let agent_controller_core::stages::StageRunError::Host(error) = run_stages(&process, &mut host).await.unwrap_err() else { panic!("a host error was expected") };
+
+        let failure = attempt_failure_of(&error).expect("the attempt's own failure");
+        assert_eq!((failure.class, failure.data["stage"].as_str()), ("compile_error", Some("prove_red")), "{}", failure.data);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// Widening together with the behavior leaves the test green: `test_not_red` (REQ-ACI-033), the guard of ACI28.
+    #[tokio::test]
+    async fn a_stage_that_widens_and_implements_is_test_not_red() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = cargo_fixture("visibility-implemented", HIDDEN_LIB);
+        let (url, _) = mock_model(vec![
+            edit_call("t1", "    fn hidden() -> u32 {\n        41\n    }", &WIDEN_EDIT.replace("41", "42")),
+            edit_call("t2", "    // evidence tests go here", HIDDEN_TEST),
+            r#"{"test": {"package": "fixture", "name": "hidden_is_forty_two"}}"#.to_owned(),
+        ]).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"make hidden() return 42"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[])]);
+
+        let agent_controller_core::stages::StageRunError::Host(error) = run_stages(&process, &mut host).await.unwrap_err() else { panic!("a host error was expected") };
+
+        assert_eq!(attempt_failure_of(&error).map(|failure| failure.class), Some("test_not_red"));
         fs::remove_dir_all(workspace).unwrap();
     }
 

@@ -432,7 +432,7 @@ mod tests {
     fn the_lesson_after_a_compile_error_on_prove_red_names_the_test_and_allows_a_stub() {
         let on_prove_red = json!({ "class": "compile_error", "data": { "stage": "prove_red", "test": "handle_is_called", "output_tail": "error[E0425]: cannot find function `handle`" } });
         let prompt = render_task_context(&pack_after(on_prove_red), "do the task").unwrap().prompt;
-        for wanted in ["evidence test handle_is_called did not compile", "todo!()", "> error[E0425]: cannot find function `handle`", "(class compile_error)"] {
+        for wanted in ["evidence test handle_is_called did not compile", "todo!()", "visibility", "> error[E0425]: cannot find function `handle`", "(class compile_error)"] {
             assert!(prompt.contains(wanted), "{wanted} missing:\n{prompt}");
         }
         for stage in ["verify", ""] {
