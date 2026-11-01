@@ -36,3 +36,19 @@ Explore session `1de9c6bf-5d12-42d0-be42-aa616b486e54`, task `eabd0c79-b9cb-1741
 Broad `semantic_search_files` вернул только `demo/evidence/**` JSON и не нашёл целевой файл. Модель также вызвала `semantic_search_specifications` и `semantic_search_architecture`, которые не были частью зарегистрированной стратегии A; после нескольких широких запросов она честно сообщила target-not-found и не угадывала путь. Целевой файл не читался, поэтому rubric даёт accepted=0 и grounding ответа на D5 не измерен. Run timestamps дают 27.974 s active latency; это одна попытка и не статистическая оценка. Вариант B ещё не запускался.
 
 После исполнения A пользователь выбрал сравнение semantic query formulations вместо недоступного pinned-search варианта. До model request B протокол перерегистрирован; он не будет интерпретироваться как точный tools/range comparison. A не повторяется.
+
+## Исполнение варианта B и парная оценка
+
+Explore session `f506e41a-ac3f-48ad-b744-5d2957341ba3`, task `455fd5dd-f57b-a4f7-0afd-022c849a5abe`, Run `f07c60f0-1ea4-42a4-bd0e-75ee30e36b94`; completed `explore_answered`. Фактические pins совпали с A: `deepseek-v4-flash`, Explore profile v61 и deployment `924e1634-31a1-4631-9d52-36cabf8fbdd9` v8. Полный job image digest обоих вариантов не прочитан, поэтому равенство image pins не подтверждено.
+
+B выполнил один `semantic_search_files` tool call за 2 model requests и получил только `demo/evidence/**` JSON. Target `design.md` снова не найден; модель не прочитала D5 и отказалась отвечать. Rubric: accepted=0, grounding не измерен.
+
+| Вариант | Requests / calls | Input / output | Cache read / miss / write | Active latency | Provider credit | Accepted |
+|---|---:|---:|---:|---:|---:|---:|
+| A, broad query | 4 / 6 | 11,968 / 996 | 6,400 / 5,568 / 0 | 27.974 s | 0.38 | 0 |
+| B, targeted query | 2 / 1 | 3,691 / 467 | 2,816 / 875 / 0 | 8.325 s | 0.10 | 0 |
+| Cohort total | 6 / 7 | 15,659 / 1,463 | 9,216 / 6,443 / 0 | — | 0.48 | 0 |
+
+Все 6 receipts известны, request keys уникальны внутри каждого Run; total input равен cache-read + miss. У всех receipts currency, price source/version и amount_micros отсутствуют: money unknown. Cost-per-accepted не вычисляется при accepted=0.
+
+Наблюдение этой пары: ни широкая, ни targeted формулировка не вернула целевой документ. B использовала ровно один file-search tool call; A дополнительно вызывала specification/architecture search, что является зарегистрированным отклонением. Даже при совпавших model/profile/deployment неизвестное равенство image digest не позволяет утверждать причинное сравнение. Эта выборка не даёт вывода о качестве retrieval в целом или production defaults. Точное чтение на pinned SHA не состоялось ни в одном варианте.
