@@ -1552,16 +1552,7 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         if let Some(object) = deleted_body.as_object_mut() {
             object.insert("deleted".to_owned(), Value::Bool(true));
         }
-        let next = current + 1;
-        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, $2, $3, $4)")
-            .bind(id)
-            .bind(next)
-            .bind(&deleted_body)
-            .bind(actor)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        sqlx::query("UPDATE catalog_entity SET current_version = $2 WHERE id = $1").bind(id).bind(next).execute(&mut *tx).await.map_err(db_error)?;
+        append_version(&mut tx, id, &deleted_body, actor).await?;
         Self::bump_revision(&mut tx).await?;
         tx.commit().await.map_err(db_error)?;
         self.get(id).await
