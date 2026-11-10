@@ -1135,6 +1135,47 @@ fn db_error(error: sqlx::Error) -> Error {
     Error::Other(error.to_string())
 }
 
+/// SQLSTATE of a unique-key violation.
+const UNIQUE_VIOLATION: &str = "23505";
+
+/// Appends a version row above every existing one and moves `current_version` to it. The next number is `max(version) + 1`, not
+/// `current_version + 1`: a version row above the head (left by a rewound `current_version`) must not turn the write into a
+/// duplicate-key error. A lost race on the key is a `Conflict` the caller can retry, never an internal error.
+async fn append_version(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, id: Uuid, body: &Value, actor: &str) -> Result<i32> {
+    let (next,): (i32,) = sqlx::query_as("SELECT COALESCE(MAX(version), 0) + 1 FROM catalog_entity_version WHERE entity_id = $1")
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, $2, $3, $4)")
+        .bind(id)
+        .bind(next)
+        .bind(body)
+        .bind(actor)
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| match error.as_database_error().and_then(|database| database.code()).as_deref() {
+            Some(UNIQUE_VIOLATION) => Error::Conflict(format!("version {next} of catalog entity {id} already exists: reload and retry")),
+            _ => db_error(error),
+        })?;
+    sqlx::query("UPDATE catalog_entity SET current_version = $2 WHERE id = $1").bind(id).bind(next).execute(&mut **tx).await.map_err(db_error)?;
+    Ok(next)
+}
+
+impl PostgresModelCatalogRepository {
+    /// Entities whose newest version row is not the one `current_version` names, as `(id, kind, slug, current, max)`. Reading only:
+    /// the server reports them at start, an operator decides what the right head is.
+    pub async fn versions_out_of_step(&self) -> Result<Vec<(Uuid, String, String, i32, i32)>> {
+        sqlx::query_as(
+            "SELECT e.id, e.kind, e.slug, e.current_version, MAX(v.version)::int FROM catalog_entity e \
+             JOIN catalog_entity_version v ON v.entity_id = e.id GROUP BY e.id HAVING MAX(v.version) <> e.current_version ORDER BY e.kind, e.slug",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)
+    }
+}
+
 /// The deployment probe's stable dependency hash; catalog readiness and edits use the same inputs.
 ///
 /// REQ-PLW-021: the response limit is part of it, because it changes the request every check sends, so an admission is not
@@ -1387,16 +1428,7 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         }
         self.require_image_registry(&mut tx, org_id, kind, body, Some(&previous)).await?;
         self.require_image_roles(&mut tx, org_id, kind, &slug, body).await?;
-        let next = current + 1;
-        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, $2, $3, $4)")
-            .bind(id)
-            .bind(next)
-            .bind(body)
-            .bind(actor)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        sqlx::query("UPDATE catalog_entity SET current_version = $2 WHERE id = $1").bind(id).bind(next).execute(&mut *tx).await.map_err(db_error)?;
+        append_version(&mut tx, id, body, actor).await?;
         Self::bump_revision(&mut tx).await?;
         tx.commit().await.map_err(db_error)?;
         self.get(id).await
@@ -1520,16 +1552,7 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         if let Some(object) = deleted_body.as_object_mut() {
             object.insert("deleted".to_owned(), Value::Bool(true));
         }
-        let next = current + 1;
-        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, $2, $3, $4)")
-            .bind(id)
-            .bind(next)
-            .bind(&deleted_body)
-            .bind(actor)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        sqlx::query("UPDATE catalog_entity SET current_version = $2 WHERE id = $1").bind(id).bind(next).execute(&mut *tx).await.map_err(db_error)?;
+        append_version(&mut tx, id, &deleted_body, actor).await?;
         Self::bump_revision(&mut tx).await?;
         tx.commit().await.map_err(db_error)?;
         self.get(id).await
@@ -1906,6 +1929,64 @@ mod tests {
         assert_eq!(history.iter().map(|v| v.version).collect::<Vec<_>>(), vec![2, 1]);
         assert_eq!(history[0].changed_by, "bob");
         assert_eq!(history[0].created_by, "alice", "the entity's creator does not change");
+        Ok(())
+    }
+
+    /// The state the stand reached on 2026-11-10: `current_version` behind a version row that exists.
+    async fn rewind_head(pool: &PgPool, id: Uuid, to: i32) {
+        sqlx::query("UPDATE catalog_entity SET current_version = $2 WHERE id = $1").bind(id).bind(to).execute(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_edit_continues_from_the_newest_version_row_when_the_head_was_rewound() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        let created = repo.create(org, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        repo.new_version(created.id, 1, &provider("http://b/v1"), "alice").await?;
+        repo.new_version(created.id, 2, &provider("http://c/v1"), "alice").await?;
+        rewind_head(&pool, created.id, 1).await;
+        // Version 2 and 3 rows exist above the head 1: the edit must not collide with them.
+        let edited = repo.new_version(created.id, 1, &provider("http://d/v1"), "bob").await?;
+        assert_eq!(edited.version, 4, "the next number is above every existing row");
+        assert_eq!(repo.get(created.id).await?.body["base_url"], "http://d/v1");
+        let history = repo.history(created.id).await?;
+        assert_eq!(history.iter().map(|v| v.version).collect::<Vec<_>>(), vec![4, 3, 2, 1], "no row is overwritten");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_delete_continues_from_the_newest_version_row_when_the_head_was_rewound() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        let created = repo.create(org, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        repo.new_version(created.id, 1, &provider("http://b/v1"), "alice").await?;
+        rewind_head(&pool, created.id, 1).await;
+        let deleted = repo.delete(created.id, 1, "bob").await?;
+        assert_eq!(deleted.version, 3);
+        assert_eq!(deleted.body["deleted"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_head_behind_its_newest_row_is_reported_and_a_consistent_one_is_not() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        let fine = repo.create(org, CatalogKind::Provider, "fine", &provider("http://a/v1"), "alice").await?;
+        let behind = repo.create(org, CatalogKind::Provider, "behind", &provider("http://b/v1"), "alice").await?;
+        repo.new_version(behind.id, 1, &provider("http://c/v1"), "alice").await?;
+        rewind_head(&pool, behind.id, 1).await;
+        let found = repo.versions_out_of_step().await?;
+        assert_eq!(found, vec![(behind.id, "provider".to_owned(), "behind".to_owned(), 1, 2)]);
+        assert!(found.iter().all(|entry| entry.0 != fine.id));
         Ok(())
     }
 

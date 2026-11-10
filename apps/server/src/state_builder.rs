@@ -135,6 +135,14 @@ pub(crate) async fn build_state(
     let agent_runs: Arc<dyn AgentRunRepository> = Arc::new(PostgresAgentRunRepository::new(db_pool.clone()));
     let model_ledger: Arc<dyn model_core::ModelLedger> = Arc::new(model_core::PostgresModelLedger::new(db_pool.clone()));
     let conversations: Arc<dyn ConversationRepository> = Arc::new(PostgresConversationRepository::new(db_pool.clone()));
+    match metadata::PostgresModelCatalogRepository::new(db_pool.clone()).versions_out_of_step().await {
+        Ok(entities) => {
+            for (id, kind, slug, current, newest) in entities {
+                tracing::warn!(%id, %kind, %slug, current_version = current, newest_version = newest, "catalog entity has a version row above current_version; the next edit continues from the newest row");
+            }
+        }
+        Err(error) => tracing::warn!(%error, "could not check catalog versions"),
+    }
     let model_catalog: Arc<dyn metadata::ModelCatalogRepository> = Arc::new(metadata::PostgresModelCatalogRepository::new(db_pool.clone()));
     let agent_run_feedback: Arc<dyn AgentRunFeedbackRepository> = Arc::new(PostgresAgentRunFeedbackRepository::new(db_pool.clone()));
     let context_packs: Arc<dyn ContextPackRepository> = Arc::new(PostgresContextPackRepository::new(db_pool.clone()));
