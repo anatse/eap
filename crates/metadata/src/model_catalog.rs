@@ -1135,6 +1135,47 @@ fn db_error(error: sqlx::Error) -> Error {
     Error::Other(error.to_string())
 }
 
+/// SQLSTATE of a unique-key violation.
+const UNIQUE_VIOLATION: &str = "23505";
+
+/// Appends a version row above every existing one and moves `current_version` to it. The next number is `max(version) + 1`, not
+/// `current_version + 1`: a version row above the head (left by a rewound `current_version`) must not turn the write into a
+/// duplicate-key error. A lost race on the key is a `Conflict` the caller can retry, never an internal error.
+async fn append_version(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, id: Uuid, body: &Value, actor: &str) -> Result<i32> {
+    let (next,): (i32,) = sqlx::query_as("SELECT COALESCE(MAX(version), 0) + 1 FROM catalog_entity_version WHERE entity_id = $1")
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, $2, $3, $4)")
+        .bind(id)
+        .bind(next)
+        .bind(body)
+        .bind(actor)
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| match error.as_database_error().and_then(|database| database.code()).as_deref() {
+            Some(UNIQUE_VIOLATION) => Error::Conflict(format!("version {next} of catalog entity {id} already exists: reload and retry")),
+            _ => db_error(error),
+        })?;
+    sqlx::query("UPDATE catalog_entity SET current_version = $2 WHERE id = $1").bind(id).bind(next).execute(&mut **tx).await.map_err(db_error)?;
+    Ok(next)
+}
+
+impl PostgresModelCatalogRepository {
+    /// Entities whose newest version row is not the one `current_version` names, as `(id, kind, slug, current, max)`. Reading only:
+    /// the server reports them at start, an operator decides what the right head is.
+    pub async fn versions_out_of_step(&self) -> Result<Vec<(Uuid, String, String, i32, i32)>> {
+        sqlx::query_as(
+            "SELECT e.id, e.kind, e.slug, e.current_version, MAX(v.version)::int FROM catalog_entity e \
+             JOIN catalog_entity_version v ON v.entity_id = e.id GROUP BY e.id HAVING MAX(v.version) <> e.current_version ORDER BY e.kind, e.slug",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)
+    }
+}
+
 /// The deployment probe's stable dependency hash; catalog readiness and edits use the same inputs.
 ///
 /// REQ-PLW-021: the response limit is part of it, because it changes the request every check sends, so an admission is not
