@@ -110,8 +110,11 @@ pub fn build_code_map(files: &[MapFile], task_text: &str, max_bytes: usize, skip
     }).collect();
     scored.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.file.path.cmp(&b.file.path)));
     scored.truncate(MAX_LISTED_FILES);
-    if scored.is_empty() {
-        return CodeMap { text: String::new(), reason: format!("no code map: no file defines or mentions {}{skipped_note}", identifiers.join(", ")), has_template: false };
+    // Files that only mention an identifier point nowhere (found on the stand: a product name in a Russian task gave twelve
+    // such files and an unrelated template). A map needs at least one file that defines one of the identifiers.
+    if scored.iter().all(|entry| entry.defined.is_empty()) {
+        let why = if scored.is_empty() { format!("no file defines or mentions {}", identifiers.join(", ")) } else { format!("no file defines an identifier of the task ({}); {} files only mention them", identifiers.join(", "), scored.len()) };
+        return CodeMap { text: String::new(), reason: format!("no code map: {why}{skipped_note}"), has_template: false };
     }
 
     let mut sections: Vec<String> = Vec::new();
@@ -316,6 +319,16 @@ mod tests {
         assert!(!map.has_template && !map.text.contains("Closest existing test"), "{}", map.text);
         assert!(map.text.contains("src/invoice.rs defines"), "the files are still listed");
         assert!(map.reason.contains("template not chosen: no test function mentions an identifier of the task"), "{}", map.reason);
+    }
+
+    /// Found on the stand: a task whose only identifier is a product name got twelve files that merely mention it. A map in
+    /// which no file defines an identifier of the task points nowhere, so there is none.
+    #[test]
+    fn files_that_only_mention_an_identifier_make_no_map() {
+        let files = vec![file("src/a.rs", "// see OpenSpec here\n"), file("src/b.rs", "let name = \"OpenSpec\";\n#[test]\nfn t() {\n    assert!(\"OpenSpec\".len() > 0);\n}\n")];
+        let map = build_code_map(&files, "Parse OpenSpec text with ParseOpenSpec", DEFAULT_CODE_MAP_BYTES, 0);
+        assert!(map.text.is_empty() && !map.has_template, "{map:?}");
+        assert!(map.reason.contains("no file defines an identifier of the task"), "{}", map.reason);
     }
 
     /// The words of a requirement do not choose the template: only the identifiers of the task do.
