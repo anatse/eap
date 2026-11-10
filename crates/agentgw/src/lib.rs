@@ -178,6 +178,7 @@ pub mod model_catalog_service;
 pub mod context_compile;
 pub mod context_manifest;
 pub mod context_search_lane;
+pub mod context_code_map;
 pub mod context_reference;
 mod jenkins_runner;
 pub mod tool_skills;

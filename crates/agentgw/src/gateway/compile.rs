@@ -3,7 +3,8 @@
 use crate::context_compile::{query_text, selection_input};
 use crate::context_reference::ReferenceSources;
 use crate::context_search_lane::{compile, hit_key, search_lane};
-use crate::context_select::{select, Unavailable};
+use crate::context_code_map::{configured_code_map_bytes, read_code_map};
+use crate::context_select::{digest, select, ItemKind, ItemSource, SelectedItem, Unavailable};
 use crate::knowledge_store::{IndexKnowledgeStore, KnowledgeHit, KnowledgeKind, KnowledgeQuery, KnowledgeStore};
 use crate::*;
 
@@ -70,7 +71,25 @@ impl AgentGateway {
             None => self.ad_hoc_material(claims, repo_id, &task).await?,
         };
         let input = selection_input(&material, task_id).ok_or_else(|| McpError::invalid_request("the task is not a readable participant in the authoritative change snapshot", None))?;
-        let linked = select(&input);
+        let mut linked = select(&input);
+        // The code map (locate-economy 2.1, REQ-CFB-006): read at the commit this pack records as its source, within the
+        // paths the caller may read. A map that cannot be built is named, not hidden, and does not stop the pack.
+        if let Some(source_sha) = material.pointer("/repository/source_sha").and_then(serde_json::Value::as_str).and_then(|sha| common::Oid::new(sha.to_owned()).ok()) {
+            let task_text = format!("{}\n{}", input.task.title, input.task.description);
+            match read_code_map(self.git_backend.as_ref(), repo_id, &source_sha, claims.agent_scope.path_globs.as_deref(), &task_text, configured_code_map_bytes()).await {
+                Ok(map) if !map.text.is_empty() => linked.items.push(SelectedItem {
+                    kind: ItemKind::CodeMap,
+                    key: "code_map".to_owned(),
+                    reason: map.reason,
+                    source: ItemSource { repository_id: repo_id.as_uuid(), version: Some(source_sha.as_str().to_owned()), locator: "code_map".to_owned() },
+                    digest: digest(&map.text),
+                    content: map.text,
+                    full_tokens: None,
+                }),
+                Ok(map) => linked.unavailable.push(Unavailable { key: "code_map".to_owned(), reason: map.reason }),
+                Err(reason) => linked.unavailable.push(Unavailable { key: "code_map".to_owned(), reason }),
+            }
+        }
 
         let mut lane_unavailable: Vec<Unavailable> = Vec::new();
         let mut hit_contents = HashMap::new();

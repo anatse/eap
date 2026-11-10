@@ -86,6 +86,8 @@ pub enum ItemKind {
     Specification,
     Architecture,
     Decision,
+    /// The code map of the pack (`context_code_map`): files that define the task's identifiers and a test to copy.
+    CodeMap,
 }
 
 impl ItemKind {
@@ -102,6 +104,7 @@ impl ItemKind {
             Self::Specification => "specification",
             Self::Architecture => "architecture",
             Self::Decision => "decision",
+            Self::CodeMap => "code_map",
         }
     }
 }
