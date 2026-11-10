@@ -30,6 +30,20 @@ load_image() {
 }
 
 up() {
+    # The controller's PAT is issued and renewed here, not by hand: apps/server/src/bin/controller_token.rs keeps the current
+    # token while it has plenty of life left and otherwise issues a new one for the same subject. A revoked token stops the
+    # script, because revoking is a human decision. APP_CONTROLLER_TOKEN_REFRESH=0 uses APP_AGENT_CONTROLLER_TOKEN as given.
+    if [ "${APP_CONTROLLER_TOKEN_REFRESH:-1}" != "0" ]; then
+        require_command cargo
+        cargo build --release -p server --bin controller_token
+        refreshed=$("${CARGO_TARGET_DIR:-target}/release/controller_token") || {
+            echo "could not issue or renew the controller PAT; see the controller-token message above" >&2
+            exit 1
+        }
+        [ -n "$refreshed" ] || { echo "controller-token printed no token" >&2; exit 1; }
+        APP_AGENT_CONTROLLER_TOKEN=$refreshed
+        export APP_AGENT_CONTROLLER_TOKEN
+    fi
     : "${APP_AGENT_CONTROLLER_TOKEN:?APP_AGENT_CONTROLLER_TOKEN is required}"
     : "${APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL:?APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL is required}"
     [ "${#APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL}" -ge 32 ] || {
