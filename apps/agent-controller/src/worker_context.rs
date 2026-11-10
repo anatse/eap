@@ -228,6 +228,7 @@ pub fn render_compiled_context(pack: &Value, compiled: &Value, task_prompt: &str
     let mut blocks: Vec<String> = Vec::new();
     let (mut change_shown, mut scope_shown, mut dependencies) = (0usize, 0usize, 0usize);
     let mut waited_for: Vec<String> = Vec::new();
+    let mut code_map: Option<String> = None;
     for item in items {
         let key = item["key"].as_str().unwrap_or_default();
         let Some(content) = compiled["contents"][key].as_str() else { continue };
@@ -264,12 +265,22 @@ pub fn render_compiled_context(pack: &Value, compiled: &Value, task_prompt: &str
                 blocks.push(format!("Approved change file {locator}:\n{}", quote(content)));
                 change_shown += 1;
             }
+            "code_map" => {
+                // locate-economy 2.2: a map the platform built from the identifiers of the task. It is not a search hit, so it has
+                // its own heading; its reason says why a test template is missing. It is placed after the task (below). Whether it
+                // fits next to the files of the edit scope was decided by the platform: it ranks after them in the manifest.
+                code_map = Some(format!("Code map of the repository, built by the platform from the identifiers of the task ({}):\n{}", clip(item["reason"].as_str().unwrap_or_default(), 300), quote(content)));
+            }
             kind => blocks.push(format!(
                 "Search result ({kind}) {locator}, found by similarity and not by a link of the task; {}:\n{}",
                 clip(item["reason"].as_str().unwrap_or_default(), 200),
                 quote(content)
             )),
         }
+    }
+    if let Some(map) = code_map {
+        let at = blocks.iter().position(|block| !block.starts_with("Your task")).unwrap_or(blocks.len());
+        blocks.insert(at, map);
     }
     if !waited_for.is_empty() {
         let at = blocks.iter().position(|block| !block.starts_with("Your task")).unwrap_or(blocks.len());
@@ -779,6 +790,30 @@ mod tests {
         assert!(rendered.prompt.ends_with("Task:\nimplement 2.1"));
         assert!(rendered.prompt.contains("> fn found_by_search() {}") && rendered.prompt.contains("found by similarity and not by a link"), "{}", rendered.prompt);
         assert_eq!((rendered.scope_files_shown, rendered.files_shown), (1, 1));
+    }
+
+    fn with_code_map(reason: &str) -> Value {
+        let mut answer = compiled();
+        answer["manifest"]["items"].as_array_mut().unwrap().insert(3, json!({ "key": "code_map", "kind": "code_map", "lane": "deterministic", "reason": reason, "source": { "locator": "code_map", "version": "abc" } }));
+        answer["contents"]["code_map"] = json!("Files for the identifiers of this task (apply_rate):\n- src/a.rs defines apply_rate L3\n");
+        answer
+    }
+
+    /// locate-economy 2.2 (REQ-CFB-006): the code map the platform compiled is shown as a map, before the task text, and a
+    /// pack without one renders as before.
+    #[test]
+    fn the_code_map_is_shown_as_a_map_before_the_task_and_a_pack_without_one_is_unchanged() {
+        let reason = "code map for apply_rate (1 files listed, template not chosen: no test function mentions an identifier of the task)";
+        let rendered = render_compiled_context(&pack(), &with_code_map(reason), "implement 2.1").unwrap();
+        let block = rendered.prompt.find("Code map").expect(&rendered.prompt);
+        assert!(rendered.prompt.contains("> - src/a.rs defines apply_rate L3"), "{}", rendered.prompt);
+        assert!(rendered.prompt.contains("template not chosen: no test function mentions an identifier of the task"), "the reason of the missing template is in the block: {}", rendered.prompt);
+        assert!(!rendered.prompt.contains("Search result (code_map)") && !rendered.prompt.contains("found by similarity and not by a link of the task; code map"), "{}", rendered.prompt);
+        assert!(block < rendered.prompt.rfind("Task:\nimplement 2.1").unwrap(), "the map comes before the task text");
+        assert!(block < rendered.prompt.find("fn found_by_search").unwrap(), "the map comes before the search hits");
+        let without = render_compiled_context(&pack(), &compiled(), "implement 2.1").unwrap();
+        assert!(!without.prompt.contains("Code map"), "{}", without.prompt);
+        assert_eq!((rendered.scope_files_shown, rendered.files_shown), (without.scope_files_shown, without.files_shown), "the map does not take the place of an edit-scope file");
     }
 
     /// REQ-CFB-002: a task with no change behind it was not approved by anyone, and the prompt must not say it was.
