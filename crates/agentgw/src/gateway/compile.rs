@@ -3,7 +3,7 @@
 use crate::context_compile::{query_text, selection_input};
 use crate::context_reference::ReferenceSources;
 use crate::context_search_lane::{compile, hit_key, search_lane};
-use crate::context_code_map::{configured_code_map_bytes, read_code_map};
+use crate::context_code_map::{configured_code_map_bytes, place_code_map, read_code_map};
 use crate::context_select::{digest, select, ItemKind, ItemSource, SelectedItem, Unavailable};
 use crate::knowledge_store::{IndexKnowledgeStore, KnowledgeHit, KnowledgeKind, KnowledgeQuery, KnowledgeStore};
 use crate::*;
@@ -77,7 +77,7 @@ impl AgentGateway {
         if let Some(source_sha) = material.pointer("/repository/source_sha").and_then(serde_json::Value::as_str).and_then(|sha| common::Oid::new(sha.to_owned()).ok()) {
             let task_text = format!("{}\n{}", input.task.title, input.task.description);
             match read_code_map(self.git_backend.as_ref(), repo_id, &source_sha, claims.agent_scope.path_globs.as_deref(), &task_text, configured_code_map_bytes()).await {
-                Ok(map) if !map.text.is_empty() => linked.items.push(SelectedItem {
+                Ok(map) if !map.text.is_empty() => place_code_map(&mut linked.items, SelectedItem {
                     kind: ItemKind::CodeMap,
                     key: "code_map".to_owned(),
                     reason: map.reason,

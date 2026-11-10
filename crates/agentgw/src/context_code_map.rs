@@ -234,6 +234,14 @@ fn fit_sections(sections: Vec<String>, max_bytes: usize) -> String {
     out
 }
 
+/// Puts the map of a pack among its linked items: right after the task, before the files of the edit scope (LOC-D7). Those
+/// files are cut to a fixed size and fill a small budget on their own (stand check 2026-11-10: 5738 of 6000 tokens, the map
+/// was left out and the model never saw it), while the map points at the files worth reading in full.
+pub fn place_code_map(items: &mut Vec<crate::context_select::SelectedItem>, map: crate::context_select::SelectedItem) {
+    let at = items.iter().position(|item| item.kind != crate::context_select::ItemKind::Task).unwrap_or(items.len());
+    items.insert(at, map);
+}
+
 /// Reads the files of `tip` the caller may see and builds the map of them. Nothing is read from a checkout: `tip` is the
 /// commit the pack records as its source, so the same pack is the same map (LOC-D1). A path outside `path_globs` is never
 /// opened (REQ-CFB-004), so it can neither be listed nor lend an identifier.
@@ -366,6 +374,49 @@ mod tests {
     fn files_not_read_are_named_in_the_reason() {
         let map = build_code_map(&fixture(), TASK, DEFAULT_CODE_MAP_BYTES, 17);
         assert!(map.reason.contains("17 files were not read"), "{}", map.reason);
+    }
+
+    fn item(kind: crate::context_select::ItemKind, key: &str, chars: usize) -> crate::context_select::SelectedItem {
+        let content = "x".repeat(chars);
+        crate::context_select::SelectedItem {
+            kind,
+            key: key.to_owned(),
+            reason: "r".to_owned(),
+            source: crate::context_select::ItemSource { repository_id: uuid::Uuid::from_u128(1), version: None, locator: key.to_owned() },
+            digest: crate::context_select::digest(&content),
+            content,
+            full_tokens: None,
+        }
+    }
+
+    /// LOC-D7: scope files that fill the budget must not push the map out; one of them is the item named as left out.
+    #[test]
+    fn the_map_takes_its_place_before_the_scope_files_and_a_full_budget_leaves_a_file_out() {
+        use crate::context_select::{ItemKind, Selection};
+        let mut items = vec![
+            item(ItemKind::Task, "task:t", 400),
+            item(ItemKind::ScopeFile, "scope_file:a.rs", 4000),
+            item(ItemKind::ScopeFile, "scope_file:b.rs", 4000),
+            item(ItemKind::ScopeFile, "scope_file:c.rs", 4000),
+        ];
+        place_code_map(&mut items, item(ItemKind::CodeMap, "code_map", 2000));
+        assert_eq!(items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["task:t", "code_map", "scope_file:a.rs", "scope_file:b.rs", "scope_file:c.rs"]);
+        let linked = Selection { items, unavailable: vec![] };
+        // Budget in tokens (chars/4): task 100 + map 500 + two files of 1000 = 2600; the third file does not fit.
+        let (fitted, _) = crate::context_search_lane::compile(&linked, crate::context_search_lane::SearchLane::default(), 2600);
+        assert_eq!(fitted.included.iter().map(|p| p.item.key.as_str()).collect::<Vec<_>>(), ["task:t", "code_map", "scope_file:a.rs", "scope_file:b.rs"]);
+        assert_eq!(fitted.left_out.iter().map(|p| p.item.key.as_str()).collect::<Vec<_>>(), ["scope_file:c.rs"], "a file of the scope, not the map, is the one left out");
+    }
+
+    #[test]
+    fn a_pack_with_no_task_item_or_no_other_item_still_gets_the_map() {
+        use crate::context_select::ItemKind;
+        let mut alone = vec![item(ItemKind::Task, "task:t", 4)];
+        place_code_map(&mut alone, item(ItemKind::CodeMap, "code_map", 4));
+        assert_eq!(alone.iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["task:t", "code_map"]);
+        let mut empty = Vec::new();
+        place_code_map(&mut empty, item(ItemKind::CodeMap, "code_map", 4));
+        assert_eq!(empty.len(), 1);
     }
 
     async fn git(args: &[&str], dir: &std::path::Path) -> String {
