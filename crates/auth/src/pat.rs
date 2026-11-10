@@ -415,6 +415,182 @@ pub async fn revoke(pool: &PgPool, id: Uuid, subject: &str) -> Result<()> {
     Ok(())
 }
 
+/// The outcome of [`ensure_service_token`].
+#[derive(Debug)]
+pub struct EnsuredToken {
+    pub token: String,
+    /// `true` when a new PAT was issued, `false` when the presented one is still good.
+    pub minted: bool,
+}
+
+/// Keeps a long-running service (the agent controller) supplied with a working PAT without a person issuing one by hand.
+///
+/// * a token that verifies and stays valid longer than `renew_within` (or never expires) is returned unchanged;
+/// * an expired token, or one that expires within `renew_within`, is replaced by a new PAT of the same subject that lives for `ttl`;
+/// * a REVOKED token is refused and nothing is minted: revoking is an administrator's decision, and silently replacing the
+///   token would undo it;
+/// * a token that is missing, malformed or unknown has no subject of its own, so `fallback_subject` is required to replace it.
+///
+/// The old row is left as it is (an expired token is dead anyway; one inside the renewal window dies on its own).
+pub async fn ensure_service_token(
+    pool: &PgPool,
+    current: Option<&str>,
+    fallback_subject: Option<&str>,
+    name: &str,
+    ttl: chrono::Duration,
+    renew_within: chrono::Duration,
+) -> Result<EnsuredToken> {
+    let mut subject = fallback_subject.map(str::to_owned);
+    if let Some(presented) = current.filter(|token| !token.is_empty())
+        && let Some((id, _)) = parse(presented)
+    {
+        let row: Option<(String, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> =
+            sqlx::query_as("SELECT subject, expires_at, revoked_at FROM personal_access_token WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(lookup_error)?;
+        if let Some((row_subject, expires_at, revoked_at)) = row {
+            if revoked_at.is_some() {
+                return Err(Error::InvalidInput(format!("PAT {id} is revoked; issue a replacement by hand, revocation is not undone automatically")));
+            }
+            let renewal_not_due = expires_at.is_none_or(|at| at > Utc::now() + renew_within);
+            if renewal_not_due && verify(pool, presented).await.is_ok() {
+                return Ok(EnsuredToken { token: presented.to_owned(), minted: false });
+            }
+            // The row names the owner even when the token no longer verifies; a stale fallback must not win over it.
+            subject = Some(row_subject);
+        }
+    }
+    let subject = subject.ok_or_else(|| Error::InvalidInput("the presented PAT is unknown and no fallback subject was given".to_string()))?;
+    let issued = create(pool, &subject, name, Some(Utc::now() + ttl)).await?;
+    Ok(EnsuredToken { token: issued.token, minted: true })
+}
+
+#[cfg(test)]
+mod service_token_tests {
+    use super::*;
+
+    fn unique_subject() -> String {
+        format!("test-subject-{}", Uuid::new_v4().simple())
+    }
+
+    async fn tokens_named(pool: &PgPool, subject: &str, name: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM personal_access_token WHERE subject = $1 AND name = $2")
+            .bind(subject)
+            .bind(name)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    fn days(n: i64) -> chrono::Duration {
+        chrono::Duration::days(n)
+    }
+
+    #[tokio::test]
+    async fn a_service_token_with_plenty_of_life_left_is_returned_unchanged() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let subject = unique_subject();
+        let issued = create(&pool, &subject, "svc", Some(Utc::now() + days(100))).await.unwrap();
+
+        let ensured = ensure_service_token(&pool, Some(&issued.token), None, "svc", days(365), days(30)).await.unwrap();
+
+        assert!(!ensured.minted);
+        assert_eq!(ensured.token, issued.token);
+        assert_eq!(tokens_named(&pool, &subject, "svc").await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_service_token_without_an_expiry_is_never_replaced() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let subject = unique_subject();
+        let issued = create(&pool, &subject, "svc", None).await.unwrap();
+
+        let ensured = ensure_service_token(&pool, Some(&issued.token), None, "svc", days(365), days(30)).await.unwrap();
+
+        assert!(!ensured.minted);
+        assert_eq!(ensured.token, issued.token);
+    }
+
+    #[tokio::test]
+    async fn an_expired_service_token_is_replaced_by_a_working_one_of_the_same_subject() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let subject = unique_subject();
+        let expired = create(&pool, &subject, "svc", Some(Utc::now() - days(1))).await.unwrap();
+        assert!(verify(&pool, &expired.token).await.is_err(), "the fixture token must really be expired");
+
+        let ensured = ensure_service_token(&pool, Some(&expired.token), None, "svc", days(365), days(30)).await.unwrap();
+
+        assert!(ensured.minted);
+        assert_ne!(ensured.token, expired.token);
+        assert_eq!(verify(&pool, &ensured.token).await.unwrap(), subject);
+        let expires_at: DateTime<Utc> = sqlx::query_scalar("SELECT expires_at FROM personal_access_token WHERE subject = $1 AND name = 'svc' AND expires_at > now()")
+            .bind(&subject)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(expires_at > Utc::now() + days(364), "the new token must live for the requested ttl, got {expires_at}");
+    }
+
+    #[tokio::test]
+    async fn a_service_token_inside_the_renewal_window_is_replaced_before_it_expires() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let subject = unique_subject();
+        let soon = create(&pool, &subject, "svc", Some(Utc::now() + days(5))).await.unwrap();
+
+        let ensured = ensure_service_token(&pool, Some(&soon.token), None, "svc", days(365), days(30)).await.unwrap();
+
+        assert!(ensured.minted);
+        assert_eq!(verify(&pool, &ensured.token).await.unwrap(), subject);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_service_token_is_never_replaced_because_revocation_is_a_human_decision() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let subject = unique_subject();
+        let issued = create(&pool, &subject, "svc", Some(Utc::now() + days(100))).await.unwrap();
+        revoke(&pool, issued.id, &subject).await.unwrap();
+
+        let result = ensure_service_token(&pool, Some(&issued.token), Some(&subject), "svc", days(365), days(30)).await;
+
+        assert!(result.is_err(), "a revoked token must be refused, got {result:?}");
+        assert_eq!(tokens_named(&pool, &subject, "svc").await, 1, "nothing may be minted for a revoked token");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_service_token_needs_a_fallback_subject_to_be_replaced() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let subject = unique_subject();
+        let unknown = format!("pat_{}_{}", Uuid::new_v4(), "0".repeat(64));
+
+        let refused = ensure_service_token(&pool, Some(&unknown), None, "svc", days(365), days(30)).await;
+        assert!(refused.is_err(), "no subject, no token: {refused:?}");
+        assert_eq!(tokens_named(&pool, &subject, "svc").await, 0);
+
+        let ensured = ensure_service_token(&pool, Some(&unknown), Some(&subject), "svc", days(365), days(30)).await.unwrap();
+        assert!(ensured.minted);
+        assert_eq!(verify(&pool, &ensured.token).await.unwrap(), subject);
+
+        let first_run = ensure_service_token(&pool, None, Some(&subject), "svc", days(365), days(30)).await.unwrap();
+        assert!(first_run.minted, "no current token at all is the same as an unknown one");
+    }
+
+    #[tokio::test]
+    async fn the_owner_of_an_expired_service_token_is_kept_even_when_a_different_fallback_subject_is_given() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let owner = unique_subject();
+        let other = unique_subject();
+        let expired = create(&pool, &owner, "svc", Some(Utc::now() - days(1))).await.unwrap();
+
+        let ensured = ensure_service_token(&pool, Some(&expired.token), Some(&other), "svc", days(365), days(30)).await.unwrap();
+
+        assert!(ensured.minted);
+        assert_eq!(verify(&pool, &ensured.token).await.unwrap(), owner, "the replacement belongs to the owner of the old token");
+        assert_eq!(tokens_named(&pool, &other, "svc").await, 0);
+    }
+}
+
 fn parse(presented: &str) -> Option<(Uuid, &str)> {
     let rest = presented.strip_prefix(TOKEN_PREFIX)?.strip_prefix('_')?;
     let (id_str, secret) = rest.split_once('_')?;
