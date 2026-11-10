@@ -1793,6 +1793,9 @@ fn worker_mcp_tool_allowed(name: &str) -> bool {
                 | "mcp__list_comments" | "mcp__list_replies" | "mcp__list_review_task_history"
                 | "mcp__post_comment" | "mcp__transition_review_task"
         )
+        // Reading code by words: offered to the coding stages so the model finds the file of a task without
+        // walking the tree by hand (locate-economy, REQ-CFB-006). Read-only.
+        || name == "mcp__search_code"
         || (name.starts_with("mcp__external__") && name.len() > "mcp__external__".len())
 }
 
@@ -4607,7 +4610,7 @@ mod tests {
     use super::{
         terminal_failure_report, attempt_failure_of, classify_failed_check, tail, terminal_arguments, AttemptFailure, CodingStages, EditSignals, PreviousFailure, NEEDS_DECOMPOSITION,
         bind_wait_transition_identity, bind_working_agreement_identity, checkpoint_changes, decode_mcp_envelope, git_name_status_args, mcp_application_error, normalize_tool_schema,
-        parse_command, parse_ollama_json_tool_call, test_lock, truncate, worker_mcp_tool_allowed, GatewayMode, ModelToolCallMode,
+        parse_command, permitted_worker_mcp_tools, parse_ollama_json_tool_call, test_lock, truncate, worker_mcp_tool_allowed, GatewayMode, ModelToolCallMode,
         OpenAiCompatibleAdapter, Worker, WorkerConfig, WorkerMode,
     };
     use std::{
@@ -4655,6 +4658,15 @@ mod tests {
         assert_eq!(normalized["properties"]["payload"], serde_json::json!({}));
         assert_eq!(normalized["properties"]["impossible"], serde_json::json!({"not": {}}));
         assert_eq!(normalized["properties"]["enabled"]["default"], true);
+    }
+
+    #[test]
+    fn the_worker_offers_the_code_search_tool_and_nothing_else_of_the_search_family() {
+        let definition = |name: &str| json!({"type": "function", "function": {"name": name}});
+        let offered = permitted_worker_mcp_tools(vec![definition("mcp__search_code"), definition("mcp__complete_task"), definition("mcp__submit_review")]);
+        let names: Vec<&str> = offered.iter().filter_map(|tool| tool["function"]["name"].as_str()).collect();
+        assert_eq!(names, ["mcp__search_code"], "mcp__search_code reaches the model; tools outside the allowlist still do not");
+        assert!(worker_mcp_tool_allowed("mcp__search_code"), "a call to it is not refused as outside the allowlist");
     }
 
     #[test]
