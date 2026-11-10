@@ -1932,6 +1932,64 @@ mod tests {
         Ok(())
     }
 
+    /// The state the stand reached on 2026-11-10: `current_version` behind a version row that exists.
+    async fn rewind_head(pool: &PgPool, id: Uuid, to: i32) {
+        sqlx::query("UPDATE catalog_entity SET current_version = $2 WHERE id = $1").bind(id).bind(to).execute(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_edit_continues_from_the_newest_version_row_when_the_head_was_rewound() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        let created = repo.create(org, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        repo.new_version(created.id, 1, &provider("http://b/v1"), "alice").await?;
+        repo.new_version(created.id, 2, &provider("http://c/v1"), "alice").await?;
+        rewind_head(&pool, created.id, 1).await;
+        // Version 2 and 3 rows exist above the head 1: the edit must not collide with them.
+        let edited = repo.new_version(created.id, 1, &provider("http://d/v1"), "bob").await?;
+        assert_eq!(edited.version, 4, "the next number is above every existing row");
+        assert_eq!(repo.get(created.id).await?.body["base_url"], "http://d/v1");
+        let history = repo.history(created.id).await?;
+        assert_eq!(history.iter().map(|v| v.version).collect::<Vec<_>>(), vec![4, 3, 2, 1], "no row is overwritten");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_delete_continues_from_the_newest_version_row_when_the_head_was_rewound() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        let created = repo.create(org, CatalogKind::Provider, "ollama", &provider("http://a/v1"), "alice").await?;
+        repo.new_version(created.id, 1, &provider("http://b/v1"), "alice").await?;
+        rewind_head(&pool, created.id, 1).await;
+        let deleted = repo.delete(created.id, 1, "bob").await?;
+        assert_eq!(deleted.version, 3);
+        assert_eq!(deleted.body["deleted"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_head_behind_its_newest_row_is_reported_and_a_consistent_one_is_not() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool.clone());
+        let fine = repo.create(org, CatalogKind::Provider, "fine", &provider("http://a/v1"), "alice").await?;
+        let behind = repo.create(org, CatalogKind::Provider, "behind", &provider("http://b/v1"), "alice").await?;
+        repo.new_version(behind.id, 1, &provider("http://c/v1"), "alice").await?;
+        rewind_head(&pool, behind.id, 1).await;
+        let found = repo.versions_out_of_step().await?;
+        assert_eq!(found, vec![(behind.id, "provider".to_owned(), "behind".to_owned(), 1, 2)]);
+        assert!(found.iter().all(|entry| entry.0 != fine.id));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_stale_edit_is_refused_instead_of_overwriting_a_concurrent_one() -> Result<()> {
         let _turn = SERIAL.lock().await;
