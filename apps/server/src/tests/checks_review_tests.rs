@@ -532,13 +532,19 @@ use super::*;
         assert_eq!(second["profile_id"], "standard-profile", "{second}");
         assert_eq!(second["profile_version"], 67, "{second}");
 
-        // A live lease means a controller is working on the intent: its profile must not move under it.
+        // The intent sweep keeps a pending intent leased almost all the time. A live lease must not freeze the profile:
+        // the next selection still re-pins it, and the lease is cleared so its old holder cannot write under the old profile.
         let intent_id = Uuid::parse_str(second["id"].as_str().ok_or("reserve response has no intent id")?)?;
-        let (status, _) = post_json_as(&app, Some(&controller), &format!("{base}/{intent_id}/lease"), serde_json::json!({"lease_owner":Uuid::new_v4()})).await;
+        let owner = Uuid::new_v4();
+        let (status, _) = post_json_as(&app, Some(&controller), &format!("{base}/{intent_id}/lease"), serde_json::json!({"lease_owner":owner})).await;
         assert_eq!(status, StatusCode::OK);
         let (status, third) = post_json_as(&app, Some(&controller), &base, reserve("other-profile", 9)).await;
         assert!(status.is_success(), "{status} {third}");
-        assert_eq!(third["profile_id"], "standard-profile", "a leased intent keeps its profile: {third}");
+        assert_eq!(third["id"], first["id"], "{third}");
+        assert_eq!(third["profile_id"], "other-profile", "a leased unstarted intent follows the selection: {third}");
+        let lease_cleared: bool = sqlx::query_scalar("SELECT lease_owner IS NULL AND lease_expires_at IS NULL FROM managed_job_intent WHERE id = $1")
+            .bind(intent_id).fetch_one(&pool).await?;
+        assert!(lease_cleared, "the old holder must lose its lease");
         Ok(())
     }
 

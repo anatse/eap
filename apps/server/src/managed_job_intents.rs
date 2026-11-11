@@ -539,9 +539,9 @@ pub async fn reserve(
             match sqlx::query_as::<_, IntentRow>(
                 "UPDATE managed_job_intent
                     SET profile_id = $2, profile_version = $3, selection_explanation = $4, process = $5,
-                        deployment_catalog_entity_id = $6, max_concurrency = $7, last_error = NULL, updated_at = now()
+                        deployment_catalog_entity_id = $6, max_concurrency = $7, last_error = NULL,
+                        lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
                   WHERE id = $1 AND run_id IS NULL AND state = 'pending'
-                    AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= now())
               RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
                         profile_version, attempt, run_id, state, last_error, selection_explanation, process",
             )
