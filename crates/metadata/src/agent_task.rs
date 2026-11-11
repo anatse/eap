@@ -308,11 +308,12 @@ pub trait AgentTaskRepository: Send + Sync {
     /// such a task returns to dispatch; callers admit human credentials only.
     async fn reopen_after_decomposition(&self, id: Uuid) -> Result<AgentTask>;
 
-    /// `cancelled -> open` (reopen-cancelled-task, REQ-RCT-001/002): a person brings a cancelled task back. The task is `open`, or
+    /// `cancelled -> open` or `done -> open` (reopen-cancelled-task, REQ-RCT-001/002; a task closed by mistake returns the same way):
+    /// a person brings a cancelled or finished task back. The task is `open`, or
     /// `blocked` by its dependencies when a blocker is not closed, so a reopened task never skips them. The owner and the claim time
     /// are cleared; the start time is kept. The keys of the intents the cancel ended are freed (the rows and their history stay), so
     /// the next reservation for the task makes a new intent. `Conflict` while a run of the task is under way, or when the task is
-    /// not `cancelled`. Callers admit human credentials only.
+    /// neither `cancelled` nor `done`. Callers admit human credentials only. The history records `reopened` with the status it came from.
     async fn reopen_cancelled(&self, id: Uuid) -> Result<AgentTask>;
 
     /// `in_progress -> open`, clearing `claimed_by`/`claimed_at`.
@@ -941,8 +942,9 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         let status: Option<String> = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1 FOR UPDATE")
             .bind(id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
         let Some(status) = status else { return Err(Error::NotFound(format!("agent task {id}"))); };
-        if status != "cancelled" {
-            return Err(Error::Conflict(format!("agent task {id} is {status}, not cancelled")));
+        // A task a person closed by mistake (`done`) returns by the same decision as a cancelled one.
+        if status != "cancelled" && status != "done" {
+            return Err(Error::Conflict(format!("agent task {id} is {status}, neither cancelled nor done")));
         }
         if task_has_live_run(&mut tx, id).await? {
             return Err(Error::Conflict(format!("agent task {id} has a run under way; it cannot return to the queue now")));
@@ -1641,6 +1643,39 @@ mod tests {
         assert_eq!((reopened.status, reopened.blocked_reason), (AgentTaskStatus::Open, None));
         assert!(matches!(tasks.reopen_after_decomposition(t.id).await.unwrap_err(), Error::Conflict(_)));
         tasks.claim(t.id, "controller").await.unwrap();
+    }
+
+    /// A task closed by mistake returns to the queue by a person's decision, like a cancelled one: open again with no owner and no
+    /// completion time, still held by its unclosed blockers, and never while a run of it is under way. An open or claimed task is no
+    /// candidate.
+    #[tokio::test]
+    async fn a_task_closed_by_mistake_can_be_returned_to_the_queue() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let t = tasks.create(Uuid::new_v4(), repo_id, "Closed by mistake", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        assert!(matches!(tasks.reopen_cancelled(t.id).await.unwrap_err(), Error::Conflict(_)), "an open task is not returned");
+        tasks.claim(t.id, "bob").await.unwrap();
+        assert!(matches!(tasks.reopen_cancelled(t.id).await.unwrap_err(), Error::Conflict(_)), "a claimed task is not returned");
+        tasks.complete(t.id, "bob").await.unwrap();
+        assert!(tasks.get(t.id).await.unwrap().completed_at.is_some());
+
+        let back = tasks.reopen_cancelled(t.id).await.unwrap();
+        assert_eq!(back.status, AgentTaskStatus::Open);
+        assert!(back.claimed_by.is_none() && back.claimed_at.is_none() && back.completed_at.is_none(), "no owner, no completion time: {back:?}");
+        let from: String = sqlx::query_scalar("SELECT data->>'from' FROM agent_task_event WHERE task_id = $1 AND kind = 'reopened'")
+            .bind(t.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(from, "done", "the history says where the task came back from");
+        tasks.claim(t.id, "bob").await.unwrap();
+
+        // A run under way refuses the return of a finished task too.
+        let busy = tasks.create(Uuid::new_v4(), repo_id, "Done with a run under way", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        tasks.claim(busy.id, "bob").await.unwrap();
+        tasks.complete(busy.id, "bob").await.unwrap();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, subject, token_kind, harness, status) VALUES (gen_random_uuid(), $1, $2, 'alice', 'agent', 'test', 'running')")
+            .bind(repo_id.as_uuid()).bind(busy.id).execute(&pool).await.unwrap();
+        assert!(matches!(tasks.reopen_cancelled(busy.id).await.unwrap_err(), Error::Conflict(_)), "a run under way refuses the return");
+        assert_eq!(tasks.get(busy.id).await.unwrap().status, AgentTaskStatus::Done);
     }
 
     /// ACI28: a chain stopped on declared evidence that proves nothing leaves the task blocked for
