@@ -1663,9 +1663,12 @@ fn task_requirements_from_tags(catalog: &agent_controller_core::DispatchCatalog,
     let tags: Vec<String> = skill_tags
         .iter()
         .map(|tag| tag.trim().to_owned())
-        .filter(|tag| !tag.is_empty() && !tag.starts_with("product-process-profile:"))
+        .filter(|tag| !tag.is_empty() && !tag.starts_with("product-process-profile:") && !tag.to_ascii_lowercase().starts_with(agent_controller_core::AGENT_TAG_PREFIX))
         .collect();
-    let (required_capabilities, optional_capabilities) = catalog.split_task_tags(organization_id, &tags);
+    let (mut required_capabilities, optional_capabilities) = catalog.split_task_tags(organization_id, &tags);
+    // `agent:<name>` names the agent the task asks for: the profile or its deployment has to carry that capability. The tag only
+    // narrows the choice; a capability nobody carries leaves the task waiting with `missing_capability:agent:<name>`.
+    required_capabilities.extend(agent_controller_core::agent_capability_tags(skill_tags));
     agent_controller_core::TaskRequirements {
         required_capabilities,
         optional_capabilities,
@@ -5400,6 +5403,18 @@ mod tests {
     }
 
     #[test]
+    fn a_named_agent_tag_is_a_required_capability_and_agent_managed_is_not() {
+        let requirements = task_requirements_from_tags(&agent_controller_core::DispatchCatalog::default(), None, &[
+            "agent:deepseek-v4-pro".into(),
+            "Agent:Managed".into(),
+            "coding".into(),
+            "rust".into(),
+        ]);
+        assert_eq!(requirements.required_capabilities, ["agent:deepseek-v4-pro"]);
+        assert_eq!(requirements.optional_capabilities, ["coding", "rust"], "agent tags are not optional hints");
+    }
+
+    #[test]
     fn explore_role_puts_explore_mode_in_the_job_env() {
         use agent_controller_core::ProfileRole;
         assert_eq!(worker_mode_for(ProfileRole::Explore), "explore");
@@ -6958,8 +6973,8 @@ mod tests {
     }
 
     /// REQ-STS-003: an open task without an intent goes through the same selection as the event that opened it. With no profile
-    /// to take it the reason is recorded, nothing is reserved, and the task stays offered. A task `plan_for` would not plan (no tag,
-    /// no plan behind it) is not touched.
+    /// to take it the reason is recorded, nothing is reserved, and the task stays offered. A task `plan_for` would not plan (no agent tag,
+    /// whatever plan stands behind it) is not touched.
     #[tokio::test]
     async fn an_open_task_without_an_intent_is_dispatched_like_its_event_and_waits_with_a_reason() {
         let (base, seen) = recording_platform(vec![(
@@ -6967,7 +6982,9 @@ mod tests {
             "200 OK",
             r#"[{"task_id":"t1","repo_id":"r","skill_tags":["coding"],"coding_ready":false},
                 {"task_id":"t2","repo_id":"r","skill_tags":[],"coding_ready":false},
-                {"task_id":"t3","repo_id":"r","skill_tags":[],"coding_ready":true}]"#,
+                {"task_id":"t3","repo_id":"r","skill_tags":["agent:deepseek-v4-pro"],"coding_ready":false},
+                {"task_id":"t4","repo_id":"r","skill_tags":["claude-manual"],"coding_ready":true},
+                {"task_id":"t5","repo_id":"r","skill_tags":[],"coding_ready":true}]"#,
         ), ("POST /repos/r/tasks/t1/dispatch-evaluation", "200 OK", "{}"), ("POST /repos/r/tasks/t3/dispatch-evaluation", "200 OK", "{}")]).await;
         let client = PlatformTaskClient::new(&base, "token").unwrap();
         let metrics = ControllerMetrics::default();
@@ -6978,8 +6995,10 @@ mod tests {
 
         let seen = seen.lock().unwrap().clone();
         assert!(seen.contains(&"POST /repos/r/tasks/t1/dispatch-evaluation".to_owned()), "the tagged task is selected: {seen:?}");
-        assert!(seen.contains(&"POST /repos/r/tasks/t3/dispatch-evaluation".to_owned()), "the planned task is selected: {seen:?}");
-        assert!(!seen.iter().any(|request| request.contains("/t2")), "a task with neither tag nor plan is not touched: {seen:?}");
+        assert!(seen.contains(&"POST /repos/r/tasks/t3/dispatch-evaluation".to_owned()), "the task that names an agent is selected: {seen:?}");
+        for untouched in ["/t2", "/t4", "/t5"] {
+            assert!(!seen.iter().any(|request| request.contains(untouched)), "a task that does not ask for an agent is not touched, plan or not: {untouched} {seen:?}");
+        }
         assert!(!seen.iter().any(|request| request.contains("managed-job-intents") && request.starts_with("POST")), "no profile took it, so nothing is reserved: {seen:?}");
         assert_eq!(dispatched, 2, "both reached the selection path and returned");
     }

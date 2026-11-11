@@ -1408,6 +1408,39 @@ pub struct TaskStatusEvent {
     pub coding_ready: bool,
 }
 
+/// Prefix of the tag that names the managed agent a task asks for: `agent:managed` is any managed agent, any other
+/// `agent:<name>` is a capability the profile or its model deployment has to carry (`agent:deepseek-v4-pro`), so the
+/// operator decides in the catalog which deployment answers to which name.
+pub const AGENT_TAG_PREFIX: &str = "agent:";
+
+/// The generic request for a managed agent, any profile; `coding` is the older spelling of it.
+const ANY_MANAGED_AGENT_TAGS: [&str; 2] = ["agent:managed", "coding"];
+
+/// True when the task asks for a managed agent: an `agent:*` tag, the legacy `coding`, a role tag (`explore`, `propose`)
+/// or a pinned product-process profile. Every other tag is about the task, not a request to run an agent on it.
+pub fn requests_managed_agent(skill_tags: &[String]) -> bool {
+    skill_tags.iter().any(|tag| {
+        let tag = tag.trim();
+        let lower = tag.to_ascii_lowercase();
+        (lower.starts_with(AGENT_TAG_PREFIX) && lower.len() > AGENT_TAG_PREFIX.len())
+            || tag.starts_with("product-process-profile:")
+            || matches!(lower.as_str(), "coding" | "explore" | "propose")
+    })
+}
+
+/// The `agent:<name>` tags of a task that name a specific agent (not the generic `agent:managed`); each is a capability
+/// the selected profile or deployment must carry.
+pub fn agent_capability_tags(skill_tags: &[String]) -> Vec<String> {
+    let mut named: Vec<String> = skill_tags
+        .iter()
+        .map(|tag| tag.trim().to_ascii_lowercase())
+        .filter(|tag| tag.starts_with(AGENT_TAG_PREFIX) && tag.len() > AGENT_TAG_PREFIX.len() && !ANY_MANAGED_AGENT_TAGS.contains(&tag.as_str()))
+        .collect();
+    named.sort();
+    named.dedup();
+    named
+}
+
 /// Minimal durable signal for a cold recovery. It intentionally carries no
 /// token, profile or file content; the controller resolves those only through
 /// the platform resume boundary after validating the checkpoint.
@@ -1489,10 +1522,10 @@ impl ControllerConfig {
         if !self.enabled || event.new_status != "open" || event.old_status == "open" {
             return None;
         }
-        // A plain open task with no tag and no plan behind it is not a
-        // request to run a coding agent; only tagged or planned tasks are.
-        let tagged = event.skill_tags.iter().any(|tag| !tag.trim().is_empty());
-        if !tagged && !event.coding_ready {
+        // A task is handed to a managed agent only when it asks for one by tag
+        // (see `requests_managed_agent`). A plan behind the task, or any other
+        // tag (`claude-manual`, a topic), is not a request.
+        if !requests_managed_agent(&event.skill_tags) {
             return None;
         }
         Some(DispatchPlan {
@@ -1656,7 +1689,7 @@ mod tests {
             repo_id: "repo-1".into(),
             old_status: old_status.into(),
             new_status: new_status.into(),
-            skill_tags: vec!["review".into()],
+            skill_tags: vec!["agent:managed".into()],
             coding_ready: false,
         };
         assert!(config.plan_for(event("blocked", "open")).is_some());
@@ -1678,25 +1711,39 @@ mod tests {
     }
 
     #[test]
-    fn an_untagged_task_without_a_plan_is_not_dispatched_but_a_planned_one_is() {
+    fn only_a_task_that_asks_for_a_managed_agent_is_dispatched() {
         let config = ControllerConfig {
             enabled: true,
             mode: DispatchMode::Mixed,
         };
-        let event = |tags: Vec<String>, coding_ready: bool| TaskStatusEvent {
+        let event = |tags: &[&str], coding_ready: bool| TaskStatusEvent {
             task_id: "task-1".into(),
             repo_id: "repo-1".into(),
             old_status: "created".into(),
             new_status: "open".into(),
-            skill_tags: tags,
+            skill_tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             coding_ready,
         };
-        assert!(config.plan_for(event(Vec::new(), false)).is_none());
-        assert!(config.plan_for(event(vec!["  ".into()], false)).is_none());
-        assert!(config.plan_for(event(Vec::new(), true)).is_some());
-        assert!(config.plan_for(event(vec!["explore".into()], false)).is_some());
+        // No request: untagged, blank, a plan behind the task, another tag, a topic tag.
+        assert!(config.plan_for(event(&[], false)).is_none());
+        assert!(config.plan_for(event(&["  "], false)).is_none());
+        assert!(config.plan_for(event(&[], true)).is_none(), "a plan is not a request");
+        assert!(config.plan_for(event(&["claude-manual"], true)).is_none());
+        assert!(config.plan_for(event(&["rust", "kubernetes"], false)).is_none());
+        assert!(config.plan_for(event(&["agent:"], false)).is_none(), "an empty agent name is no request");
+        // A request: an agent tag, the legacy coding, a role, a pinned profile.
+        for tags in [&["agent:managed"][..], &["agent:deepseek-v4-pro"], &["Agent:DeepSeek"], &["coding"], &["claude-manual", "coding"], &["explore"], &["propose"], &["product-process-profile:p@1"]] {
+            assert!(config.plan_for(event(tags, false)).is_some(), "{tags:?} asks for an agent");
+        }
         let legacy = br#"{"task_id":"t","repo_id":"r","old_status":"created","new_status":"open"}"#;
         assert!(config.plan_for(TaskStatusEvent::from_json(legacy).unwrap()).is_none());
+    }
+
+    #[test]
+    fn a_named_agent_tag_is_a_capability_and_the_generic_ones_are_not() {
+        let tags = |list: &[&str]| list.iter().map(|tag| (*tag).to_owned()).collect::<Vec<_>>();
+        assert_eq!(agent_capability_tags(&tags(&["agent:deepseek-v4-pro", " Agent:DeepSeek-V4-Pro ", "rust"])), vec!["agent:deepseek-v4-pro"]);
+        assert!(agent_capability_tags(&tags(&["agent:managed", "coding", "agent:"])).is_empty());
     }
 
     #[test]

@@ -698,8 +698,9 @@ pub async fn acquire_lease(
     Json(ManagedJobIntentResponse::from(row)).into_response()
 }
 
-/// An open task nobody is dispatching: no intent was ever reserved for it. `coding_ready` is the same flag the
-/// `task-status-changed` event carries, so the controller applies the same `plan_for` rule to it.
+/// An open task nobody is dispatching: no intent was ever reserved for it, and it asks for a managed agent by tag (the rule
+/// of `requests_managed_agent` in the controller core; the query repeats it so that untagged tasks do not fill the limited
+/// offer). `coding_ready` is the flag the `task-status-changed` event carries.
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct UndispatchedTask {
     pub task_id: Uuid,
@@ -724,6 +725,10 @@ async fn undispatched_tasks(pool: &sqlx::PgPool, grace_seconds: i64, repo_ids: &
           WHERE task.status = 'open'
             AND task.repo_id = ANY($2)
             AND task.updated_at < now() - make_interval(secs => $1)
+            AND EXISTS (SELECT 1 FROM unnest(task.skill_tags) AS tag
+                         WHERE lower(btrim(tag)) IN ('coding', 'explore', 'propose')
+                            OR (lower(btrim(tag)) LIKE 'agent:%' AND length(btrim(tag)) > 6)
+                            OR btrim(tag) LIKE 'product-process-profile:%')
             AND (task.start_not_before IS NULL OR task.start_not_before <= now())
             AND NOT EXISTS (SELECT 1 FROM managed_job_intent intent WHERE intent.task_id = task.id)
           ORDER BY task.created_at, task.id
@@ -742,6 +747,10 @@ async fn undispatched_repos(pool: &sqlx::PgPool, grace_seconds: i64) -> Result<V
         "SELECT DISTINCT task.repo_id FROM agent_task task
           WHERE task.status = 'open'
             AND task.updated_at < now() - make_interval(secs => $1)
+            AND EXISTS (SELECT 1 FROM unnest(task.skill_tags) AS tag
+                         WHERE lower(btrim(tag)) IN ('coding', 'explore', 'propose')
+                            OR (lower(btrim(tag)) LIKE 'agent:%' AND length(btrim(tag)) > 6)
+                            OR btrim(tag) LIKE 'product-process-profile:%')
             AND (task.start_not_before IS NULL OR task.start_not_before <= now())
             AND NOT EXISTS (SELECT 1 FROM managed_job_intent intent WHERE intent.task_id = task.id)",
     )
@@ -3476,6 +3485,11 @@ mod managed_retry_tests {
             async move { tasks.create(Uuid::new_v4(), repo_id, "t", "", AgentTaskPriority::Normal, "alice", None, None, &tags).await.unwrap().id }
         };
         let tagged = make(&["coding"]).await;
+        let named_agent = make(&["claude-manual", "agent:deepseek-v4-pro"]).await;
+        // Not a request for a managed agent: no tag, another tag, a bare agent prefix. None of them is offered.
+        let _untagged = make(&[]).await;
+        let _other_tag = make(&["claude-manual"]).await;
+        let _bare_prefix = make(&["agent:"]).await;
         let with_intent = make(&["coding"]).await;
         let with_blocked_intent = make(&["coding"]).await;
         let taken = make(&["coding"]).await;
@@ -3495,10 +3509,10 @@ mod managed_retry_tests {
         let offered = mine(undispatched_tasks(&pool, 0, &[repo_id.as_uuid()]).await.unwrap());
         let mut offered_ids: Vec<Uuid> = offered.iter().map(|task| task.task_id).collect();
         offered_ids.sort();
-        let mut expected = vec![tagged, due_now];
+        let mut expected = vec![tagged, named_agent, due_now];
         expected.sort();
-        assert_eq!(offered_ids, expected, "only open tasks without an intent whose time has come (or has none), not the scheduled one: {offered:?}");
-        assert!(offered.iter().all(|task| task.skill_tags == vec!["coding".to_owned()] && !task.coding_ready), "hand-made tagged tasks: {offered:?}");
+        assert_eq!(offered_ids, expected, "only open tasks that ask for an agent, without an intent, whose time has come (or has none), not the scheduled one: {offered:?}");
+        assert!(offered.iter().all(|task| task.skill_tags.iter().any(|tag| tag == "coding" || tag == "agent:deepseek-v4-pro") && !task.coding_ready), "hand-made tagged tasks: {offered:?}");
 
         assert!(mine(undispatched_tasks(&pool, 3600, &[repo_id.as_uuid()]).await.unwrap()).is_empty(), "a task that opened just now is left to its own event");
     }
