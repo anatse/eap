@@ -37,9 +37,12 @@ LEFT JOIN LATERAL (
 WHERE p.repository_change_id = $1
 ORDER BY p.created_at, p.id"#;
 
+/// The conversations tied to a change that `$3` (the reader's subject) may see: its own and the public ones, the rule of
+/// `ConversationSession::is_visible_to` (REQ-DLG-018). Another person's private conversation is not listed, not even by id and title.
 pub(crate) const CHANGE_VIEW_CONVERSATIONS_QUERY: &str = r#"SELECT s.id, s.title, s.status, s.updated_at::text
 FROM conversation_session s
 WHERE s.repo_id = $1
+  AND (s.subject = $3 OR s.visibility = 'public')
   AND (
       EXISTS (
           SELECT 1 FROM conversation_event e
@@ -314,7 +317,7 @@ pub async fn get_change_view(
     };
     let sessions: Vec<Value> = match sqlx::query_as::<_, (Uuid, Option<String>, String, String)>(
         CHANGE_VIEW_CONVERSATIONS_QUERY,
-    ).bind(repo_id.as_uuid()).bind(id).fetch_all(&state.db_pool).await {
+    ).bind(repo_id.as_uuid()).bind(id).bind(&claims.subject).fetch_all(&state.db_pool).await {
         Ok(rows) => rows.into_iter().map(|(session_id, title, session_status, updated_at)| json!({
             "id": session_id, "title": title, "status": session_status, "updated_at": updated_at
         })).collect(),

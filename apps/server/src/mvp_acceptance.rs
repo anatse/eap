@@ -937,7 +937,7 @@ mod tests {
         }), "the change view must project the MR beside its matching branch commit");
 
         let conversations: Vec<(Uuid, Option<String>, String, String)> = sqlx::query_as(crate::change_view::CHANGE_VIEW_CONVERSATIONS_QUERY)
-            .bind(repo_id.as_uuid()).bind(change_id).fetch_all(&pool).await.unwrap();
+            .bind(repo_id.as_uuid()).bind(change_id).bind("alice").fetch_all(&pool).await.unwrap();
         assert!(conversations.iter().any(|(id, ..)| *id == session_id), "the adopted proposal MR must resolve its source conversation");
 
         let accepted_commit: Option<String> = sqlx::query_scalar(EXACT_IMPLEMENTATION_PROVENANCE_QUERY)
