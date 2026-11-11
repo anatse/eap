@@ -58,9 +58,14 @@ pub fn previous_attempt_block(previous: &Value) -> Option<String> {
         "stuck" => ("It used every round without finishing. Make the first edit early and check it, instead of reading further.".to_owned(), None),
         "task_too_large" => ("Its plan named more places than one attempt may change. Take the smallest part of the task that can be checked on its own.".to_owned(), None),
         "unclear_task" => ("It could not tell what the task asks for.".to_owned(), None),
+        // REQ-ACI-034: the model's own last reply shows the name it gave and the platform did not take.
         "test_not_red" => (
             "Its evidence test was not seen failing before the edit. Write a test that checks what the task asks for and must fail on the current code; name it exactly.".to_owned(),
-            data["output_tail"].as_str().map(quoted),
+            {
+                let parts: Vec<String> = [data["output_tail"].as_str().map(quoted), data["reply_tail"].as_str().map(|tail| format!("Its last reply:\n{}", quote(&clip(tail, 1_000))))]
+                    .into_iter().flatten().collect();
+                (!parts.is_empty()).then(|| parts.join("\n"))
+            },
         ),
         "provider_unavailable" => ("It never got an answer from its model provider (no credits, a rate limit, a server error or silence); nothing it did is at fault. Start as for a first attempt.".to_owned(), None),
         "request_too_large" => ("Its model request was larger than the whole token limit of the deployment; no retry can fit it.".to_owned(), None),
