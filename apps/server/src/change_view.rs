@@ -37,9 +37,12 @@ LEFT JOIN LATERAL (
 WHERE p.repository_change_id = $1
 ORDER BY p.created_at, p.id"#;
 
+/// The conversations tied to a change that `$3` (the reader's subject) may see: its own and the public ones, the rule of
+/// `ConversationSession::is_visible_to` (REQ-DLG-018). Another person's private conversation is not listed, not even by id and title.
 pub(crate) const CHANGE_VIEW_CONVERSATIONS_QUERY: &str = r#"SELECT s.id, s.title, s.status, s.updated_at::text
 FROM conversation_session s
 WHERE s.repo_id = $1
+  AND (s.subject = $3 OR s.visibility = 'public')
   AND (
       EXISTS (
           SELECT 1 FROM conversation_event e

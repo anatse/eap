@@ -217,6 +217,43 @@ async fn managed_recovery_is_human_only_idempotent_and_waits_for_controller_conf
         assert_eq!((body["status"].as_str(), body.get("blocked_reason")), (Some("open"), None), "{body}");
     }
 
+    /// public-dialogs (REQ-DLG-018): the conversations the change page lists follow the same rule as every other read of a
+    /// conversation. The owner sees its own and the public ones; another person's private conversation is not listed, not even by
+    /// id and title.
+    #[tokio::test]
+    async fn the_change_page_lists_only_the_conversations_its_reader_may_see() {
+        let fixture = proposal_fixture(false).await;
+        let repo = fixture.repo_id.as_uuid();
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = fixture.app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let operations = call(fixture.agent_bearer.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await;
+        let change_id = output(&operations)["repository_change_id"].as_str().unwrap().to_owned();
+        let mut sessions = std::collections::BTreeMap::new();
+        for (name, owner, visibility) in [("mine", fixture.subject.as_str(), "private"), ("theirs_public", "bob", "public"), ("theirs_private", "bob", "private")] {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO conversation_session (id, repo_id, subject, title, visibility) VALUES ($1, $2, $3, $4, $5)")
+                .bind(id).bind(repo).bind(owner).bind(format!("title of {name}")).bind(visibility).execute(&fixture.pool).await.unwrap();
+            sqlx::query("INSERT INTO conversation_event (id, session_id, sequence, client_event_id, kind, actor_subject, payload) VALUES ($1, $2, 1, 'e1', 'message', $3, $4)")
+                .bind(Uuid::new_v4()).bind(id).bind(owner).bind(serde_json::json!({"repository_change_id": change_id})).execute(&fixture.pool).await.unwrap();
+            sessions.insert(name, id.to_string());
+        }
+        let basic = |token: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let human = basic(&auth::pat::create(&fixture.pool, &fixture.subject, "a person", None).await.unwrap().token);
+        let (status, view) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/changes/{change_id}/view")).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        let listed: Vec<String> = view["conversations"].as_array().unwrap_or_else(|| panic!("the view has a conversations list: {view}"))
+            .iter().map(|conversation| conversation["id"].as_str().unwrap().to_owned()).collect();
+        assert!(listed.contains(&sessions["mine"]), "the reader's own private conversation is listed: {view}");
+        assert!(listed.contains(&sessions["theirs_public"]), "a public conversation of another person is listed: {view}");
+        assert!(!listed.contains(&sessions["theirs_private"]), "another person's private conversation is not listed: {view}");
+        assert!(!view.to_string().contains("title of theirs_private"), "its title is not told either: {view}");
+    }
+
     /// `propose-onto-existing-branch` 1.3 (REQ-PEB-002): the append mode carries its trace like the creation of a branch. Where a trace is
     /// required, an append without a run and an adopted task is refused and leaves the branch alone; one that carries them is recorded
     /// with its run, task and change, the branch, the tip it was built on and the commit it made, which is what the change trace reads.
