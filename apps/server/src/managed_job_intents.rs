@@ -533,15 +533,17 @@ pub async fn reserve(
             && (row.profile_id != request.profile_id.trim() || row.profile_version != request.profile_version as i32)
         {
             // The intent was reserved for a profile that dispatch no longer selects (the catalog changed between the
-            // two selections) and nothing has started on it: no run, no Job, no live lease. Keep the intent and its
+            // two selections) and nothing has started on it: no run, no Job. Any lease is cleared: the intent sweep re-leases a pending intent every
+            // two minutes, so a lease says nothing about work in progress, and the holder's own update needs its lease, so it
+            // cannot start a run on the old profile. Keep the intent and its
             // operation key, move it to the profile of the current selection. Without this the controller finds the
             // old profile on the intent, reports `profile_mismatch` (not retryable) and the task never starts.
             match sqlx::query_as::<_, IntentRow>(
                 "UPDATE managed_job_intent
                     SET profile_id = $2, profile_version = $3, selection_explanation = $4, process = $5,
-                        deployment_catalog_entity_id = $6, max_concurrency = $7, last_error = NULL, updated_at = now()
+                        deployment_catalog_entity_id = $6, max_concurrency = $7, last_error = NULL,
+                        lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
                   WHERE id = $1 AND run_id IS NULL AND state = 'pending'
-                    AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= now())
               RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
                         profile_version, attempt, run_id, state, last_error, selection_explanation, process",
             )
