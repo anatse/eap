@@ -260,7 +260,14 @@ impl AgentGateway {
         let target = if failure.class == "no_edit" {
             edit_scope.iter().find(|file| file["found"] == true).map(|file| serde_json::json!({ "path": file["path"], "line_ranges": file["line_ranges"] }))
         } else { None };
-        Ok(Some(serde_json::json!({ "run_id": parent, "class": failure.class, "data": failure.data, "recorded_at": failure.recorded_at, "target": target })))
+        // REQ-ACI-034: what the attempt left, as the platform measured it from its last checkpoint.
+        let handoff = self.handoff_of(parent, &failure).await?;
+        // The failure's own data carries the worker's words too (the tail of its last reply), and the lesson quotes them: they are masked
+        // with what the parent run held, as the handoff is.
+        let mut data = failure.data.clone();
+        self.run_secret_masker.mask_for_run(parent, &mut data).await
+            .map_err(|error| McpError::internal_error(format!("failed to mask the failure of the previous attempt: {error}"), None))?;
+        Ok(Some(serde_json::json!({ "run_id": parent, "class": failure.class, "data": data, "recorded_at": failure.recorded_at, "target": target, "handoff": handoff })))
     }
     /// The change's own text -- `proposal.md`, `design.md` and the spec delta of
     /// each capability -- read from the commit the change was adopted at, never

@@ -391,6 +391,7 @@ pub(crate) fn spawn_all(cfg: &AppConfig, state: &AppState) {
             state.context_packs.clone(),
             state.checkpoints.clone(),
             state.blob_store.clone(),
+            std::sync::Arc::new(crate::agent_run_journal::ServerRunSecretMasker::new(state.clone())),
             Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
             state.mcp_gateway_enabled.clone(),
         )

@@ -1083,6 +1083,7 @@ pub async fn get_compiled_context(
         state.context_packs.clone(),
         state.checkpoints.clone(),
         state.blob_store.clone(),
+        std::sync::Arc::new(crate::agent_run_journal::ServerRunSecretMasker::new(state.clone())),
         std::sync::Arc::new(crate::mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
         state.mcp_gateway_enabled.clone(),
     );
