@@ -18,7 +18,7 @@ pub use stale_cache::StaleWhileErrorCache;
 
 /// Human-readable platform name, used in startup banners and `/healthz`.
 pub fn platform_name() -> &'static str {
-    "Enterprise Git Platform"
+    "EGP"
 }
 
 #[cfg(test)]
@@ -27,6 +27,11 @@ mod tests {
 
     #[test]
     fn platform_name_is_stable() {
-        assert_eq!(platform_name(), "Enterprise Git Platform");
+        assert_eq!(platform_name(), "EGP");
+    }
+
+    #[test]
+    fn platform_name_is_egp() {
+        assert_eq!(platform_name(), "EGP");
     }
 }
