@@ -3485,6 +3485,11 @@ mod managed_retry_tests {
             async move { tasks.create(Uuid::new_v4(), repo_id, "t", "", AgentTaskPriority::Normal, "alice", None, None, &tags).await.unwrap().id }
         };
         let tagged = make(&["coding"]).await;
+        let named_agent = make(&["claude-manual", "agent:deepseek-v4-pro"]).await;
+        // Not a request for a managed agent: no tag, another tag, a bare agent prefix. None of them is offered.
+        let _untagged = make(&[]).await;
+        let _other_tag = make(&["claude-manual"]).await;
+        let _bare_prefix = make(&["agent:"]).await;
         let with_intent = make(&["coding"]).await;
         let with_blocked_intent = make(&["coding"]).await;
         let taken = make(&["coding"]).await;

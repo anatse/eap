@@ -1711,25 +1711,39 @@ mod tests {
     }
 
     #[test]
-    fn an_untagged_task_without_a_plan_is_not_dispatched_but_a_planned_one_is() {
+    fn only_a_task_that_asks_for_a_managed_agent_is_dispatched() {
         let config = ControllerConfig {
             enabled: true,
             mode: DispatchMode::Mixed,
         };
-        let event = |tags: Vec<String>, coding_ready: bool| TaskStatusEvent {
+        let event = |tags: &[&str], coding_ready: bool| TaskStatusEvent {
             task_id: "task-1".into(),
             repo_id: "repo-1".into(),
             old_status: "created".into(),
             new_status: "open".into(),
-            skill_tags: tags,
+            skill_tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             coding_ready,
         };
-        assert!(config.plan_for(event(Vec::new(), false)).is_none());
-        assert!(config.plan_for(event(vec!["  ".into()], false)).is_none());
-        assert!(config.plan_for(event(Vec::new(), true)).is_some());
-        assert!(config.plan_for(event(vec!["explore".into()], false)).is_some());
+        // No request: untagged, blank, a plan behind the task, another tag, a topic tag.
+        assert!(config.plan_for(event(&[], false)).is_none());
+        assert!(config.plan_for(event(&["  "], false)).is_none());
+        assert!(config.plan_for(event(&[], true)).is_none(), "a plan is not a request");
+        assert!(config.plan_for(event(&["claude-manual"], true)).is_none());
+        assert!(config.plan_for(event(&["rust", "kubernetes"], false)).is_none());
+        assert!(config.plan_for(event(&["agent:"], false)).is_none(), "an empty agent name is no request");
+        // A request: an agent tag, the legacy coding, a role, a pinned profile.
+        for tags in [&["agent:managed"][..], &["agent:deepseek-v4-pro"], &["Agent:DeepSeek"], &["coding"], &["claude-manual", "coding"], &["explore"], &["propose"], &["product-process-profile:p@1"]] {
+            assert!(config.plan_for(event(tags, false)).is_some(), "{tags:?} asks for an agent");
+        }
         let legacy = br#"{"task_id":"t","repo_id":"r","old_status":"created","new_status":"open"}"#;
         assert!(config.plan_for(TaskStatusEvent::from_json(legacy).unwrap()).is_none());
+    }
+
+    #[test]
+    fn a_named_agent_tag_is_a_capability_and_the_generic_ones_are_not() {
+        let tags = |list: &[&str]| list.iter().map(|tag| (*tag).to_owned()).collect::<Vec<_>>();
+        assert_eq!(agent_capability_tags(&tags(&["agent:deepseek-v4-pro", " Agent:DeepSeek-V4-Pro ", "rust"])), vec!["agent:deepseek-v4-pro"]);
+        assert!(agent_capability_tags(&tags(&["agent:managed", "coding", "agent:"])).is_empty());
     }
 
     #[test]

@@ -6982,7 +6982,9 @@ mod tests {
             "200 OK",
             r#"[{"task_id":"t1","repo_id":"r","skill_tags":["coding"],"coding_ready":false},
                 {"task_id":"t2","repo_id":"r","skill_tags":[],"coding_ready":false},
-                {"task_id":"t3","repo_id":"r","skill_tags":[],"coding_ready":true}]"#,
+                {"task_id":"t3","repo_id":"r","skill_tags":["agent:deepseek-v4-pro"],"coding_ready":false},
+                {"task_id":"t4","repo_id":"r","skill_tags":["claude-manual"],"coding_ready":true},
+                {"task_id":"t5","repo_id":"r","skill_tags":[],"coding_ready":true}]"#,
         ), ("POST /repos/r/tasks/t1/dispatch-evaluation", "200 OK", "{}"), ("POST /repos/r/tasks/t3/dispatch-evaluation", "200 OK", "{}")]).await;
         let client = PlatformTaskClient::new(&base, "token").unwrap();
         let metrics = ControllerMetrics::default();
