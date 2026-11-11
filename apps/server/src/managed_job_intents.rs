@@ -725,6 +725,10 @@ async fn undispatched_tasks(pool: &sqlx::PgPool, grace_seconds: i64, repo_ids: &
           WHERE task.status = 'open'
             AND task.repo_id = ANY($2)
             AND task.updated_at < now() - make_interval(secs => $1)
+            AND EXISTS (SELECT 1 FROM unnest(task.skill_tags) AS tag
+                         WHERE lower(btrim(tag)) IN ('coding', 'explore', 'propose')
+                            OR (lower(btrim(tag)) LIKE 'agent:%' AND length(btrim(tag)) > 6)
+                            OR btrim(tag) LIKE 'product-process-profile:%')
             AND (task.start_not_before IS NULL OR task.start_not_before <= now())
             AND NOT EXISTS (SELECT 1 FROM managed_job_intent intent WHERE intent.task_id = task.id)
           ORDER BY task.created_at, task.id

@@ -1522,10 +1522,10 @@ impl ControllerConfig {
         if !self.enabled || event.new_status != "open" || event.old_status == "open" {
             return None;
         }
-        // A plain open task with no tag and no plan behind it is not a
-        // request to run a coding agent; only tagged or planned tasks are.
-        let tagged = event.skill_tags.iter().any(|tag| !tag.trim().is_empty());
-        if !tagged && !event.coding_ready {
+        // A task is handed to a managed agent only when it asks for one by tag
+        // (see `requests_managed_agent`). A plan behind the task, or any other
+        // tag (`claude-manual`, a topic), is not a request.
+        if !requests_managed_agent(&event.skill_tags) {
             return None;
         }
         Some(DispatchPlan {

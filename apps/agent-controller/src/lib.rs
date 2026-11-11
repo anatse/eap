@@ -5403,6 +5403,18 @@ mod tests {
     }
 
     #[test]
+    fn a_named_agent_tag_is_a_required_capability_and_agent_managed_is_not() {
+        let requirements = task_requirements_from_tags(&agent_controller_core::DispatchCatalog::default(), None, &[
+            "agent:deepseek-v4-pro".into(),
+            "Agent:Managed".into(),
+            "coding".into(),
+            "rust".into(),
+        ]);
+        assert_eq!(requirements.required_capabilities, ["agent:deepseek-v4-pro"]);
+        assert_eq!(requirements.optional_capabilities, ["coding", "rust"], "agent tags are not optional hints");
+    }
+
+    #[test]
     fn explore_role_puts_explore_mode_in_the_job_env() {
         use agent_controller_core::ProfileRole;
         assert_eq!(worker_mode_for(ProfileRole::Explore), "explore");
