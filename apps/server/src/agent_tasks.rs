@@ -743,7 +743,7 @@ pub async fn reopen_task(State(state): State<AppState>, headers: HeaderMap, Path
         return response;
     }
     if crate::agent_runs::token_kind(&state, &headers).await == "agent" {
-        return (StatusCode::FORBIDDEN, "only a person may return a cancelled task, or one stopped for decomposition or clarification, to the queue").into_response();
+        return (StatusCode::FORBIDDEN, "only a person may return a cancelled or finished task, or one stopped for decomposition or clarification, to the queue").into_response();
     }
     let existing = match get_owned(&state, repo_id, task_id).await {
         Ok(task) => task,

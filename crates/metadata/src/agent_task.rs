@@ -308,7 +308,8 @@ pub trait AgentTaskRepository: Send + Sync {
     /// such a task returns to dispatch; callers admit human credentials only.
     async fn reopen_after_decomposition(&self, id: Uuid) -> Result<AgentTask>;
 
-    /// `cancelled -> open` (reopen-cancelled-task, REQ-RCT-001/002): a person brings a cancelled task back. The task is `open`, or
+    /// `cancelled -> open` or `done -> open` (reopen-cancelled-task, REQ-RCT-001/002; a task closed by mistake returns the same way):
+    /// a person brings a cancelled or finished task back. The task is `open`, or
     /// `blocked` by its dependencies when a blocker is not closed, so a reopened task never skips them. The owner and the claim time
     /// are cleared; the start time is kept. The keys of the intents the cancel ended are freed (the rows and their history stay), so
     /// the next reservation for the task makes a new intent. `Conflict` while a run of the task is under way, or when the task is
