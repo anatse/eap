@@ -254,6 +254,44 @@ async fn managed_recovery_is_human_only_idempotent_and_waits_for_controller_conf
         assert!(!view.to_string().contains("title of theirs_private"), "its title is not told either: {view}");
     }
 
+    /// A task closed by mistake (`done`) is returned to the queue by a person, over REST, like a cancelled one: an agent token is
+    /// refused, a person gets it back `open` with no owner and no completion time, and the history says it came back from `done`.
+    #[tokio::test]
+    async fn a_person_can_return_a_task_closed_by_mistake() {
+        let fixture = proposal_fixture(false).await;
+        let repo = fixture.repo_id.as_uuid();
+        let agent = fixture.agent_bearer.clone();
+        let call = |tool: &'static str, args: serde_json::Value| {
+            let (app, agent) = (fixture.app.clone(), agent.clone());
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&agent), tool, args).await
+            }
+        };
+        let operations = call("ensure_operations_change", serde_json::json!({"repo_id": repo})).await;
+        let change_id = output(&operations)["repository_change_id"].as_str().unwrap().to_owned();
+        let created = call("create_task", serde_json::json!({"repo_id": repo, "title": "closed by mistake", "repository_change_id": change_id})).await;
+        let task_id: Uuid = output(&created)["id"].as_str().unwrap().parse().unwrap();
+        output(&call("claim_task", serde_json::json!({"repo_id": repo, "task_id": task_id})).await);
+        output(&call("complete_task", serde_json::json!({"repo_id": repo, "task_id": task_id})).await);
+
+        let basic = |token: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let human = basic(&auth::pat::create(&fixture.pool, &fixture.subject, "a person", None).await.unwrap().token);
+        let agent_rest = basic(agent.strip_prefix("Bearer ").unwrap());
+        let reopen = format!("/repos/{repo}/tasks/{task_id}/reopen");
+        let (status, refused) = post_json_as(&fixture.app, Some(&agent_rest), &reopen, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an agent token must not return a finished task: {refused}");
+        let (status, back) = post_json_as(&fixture.app, Some(&human), &reopen, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{back}");
+        assert_eq!(back["status"], "open", "{back}");
+        assert!(back["claimed_by"].is_null() && back["completed_at"].is_null(), "no owner, no completion time: {back}");
+        let from: String = sqlx::query_scalar("SELECT data->>'from' FROM agent_task_event WHERE task_id = $1 AND kind = 'reopened'")
+            .bind(task_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(from, "done");
+        let (status, again) = post_json_as(&fixture.app, Some(&human), &reopen, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "an open task is not returned again: {again}");
+    }
+
     /// `propose-onto-existing-branch` 1.3 (REQ-PEB-002): the append mode carries its trace like the creation of a branch. Where a trace is
     /// required, an append without a run and an adopted task is refused and leaves the branch alone; one that carries them is recorded
     /// with its run, task and change, the branch, the tip it was built on and the commit it made, which is what the change trace reads.

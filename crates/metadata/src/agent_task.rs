@@ -313,7 +313,7 @@ pub trait AgentTaskRepository: Send + Sync {
     /// `blocked` by its dependencies when a blocker is not closed, so a reopened task never skips them. The owner and the claim time
     /// are cleared; the start time is kept. The keys of the intents the cancel ended are freed (the rows and their history stay), so
     /// the next reservation for the task makes a new intent. `Conflict` while a run of the task is under way, or when the task is
-    /// not `cancelled`. Callers admit human credentials only.
+    /// neither `cancelled` nor `done`. Callers admit human credentials only. The history records `reopened` with the status it came from.
     async fn reopen_cancelled(&self, id: Uuid) -> Result<AgentTask>;
 
     /// `in_progress -> open`, clearing `claimed_by`/`claimed_at`.
