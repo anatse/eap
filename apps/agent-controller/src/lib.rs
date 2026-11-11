@@ -6973,8 +6973,8 @@ mod tests {
     }
 
     /// REQ-STS-003: an open task without an intent goes through the same selection as the event that opened it. With no profile
-    /// to take it the reason is recorded, nothing is reserved, and the task stays offered. A task `plan_for` would not plan (no tag,
-    /// no plan behind it) is not touched.
+    /// to take it the reason is recorded, nothing is reserved, and the task stays offered. A task `plan_for` would not plan (no agent tag,
+    /// whatever plan stands behind it) is not touched.
     #[tokio::test]
     async fn an_open_task_without_an_intent_is_dispatched_like_its_event_and_waits_with_a_reason() {
         let (base, seen) = recording_platform(vec![(

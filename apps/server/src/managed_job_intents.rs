@@ -747,6 +747,10 @@ async fn undispatched_repos(pool: &sqlx::PgPool, grace_seconds: i64) -> Result<V
         "SELECT DISTINCT task.repo_id FROM agent_task task
           WHERE task.status = 'open'
             AND task.updated_at < now() - make_interval(secs => $1)
+            AND EXISTS (SELECT 1 FROM unnest(task.skill_tags) AS tag
+                         WHERE lower(btrim(tag)) IN ('coding', 'explore', 'propose')
+                            OR (lower(btrim(tag)) LIKE 'agent:%' AND length(btrim(tag)) > 6)
+                            OR btrim(tag) LIKE 'product-process-profile:%')
             AND (task.start_not_before IS NULL OR task.start_not_before <= now())
             AND NOT EXISTS (SELECT 1 FROM managed_job_intent intent WHERE intent.task_id = task.id)",
     )

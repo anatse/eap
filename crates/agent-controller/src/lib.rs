@@ -1689,7 +1689,7 @@ mod tests {
             repo_id: "repo-1".into(),
             old_status: old_status.into(),
             new_status: new_status.into(),
-            skill_tags: vec!["review".into()],
+            skill_tags: vec!["agent:managed".into()],
             coding_ready: false,
         };
         assert!(config.plan_for(event("blocked", "open")).is_some());
