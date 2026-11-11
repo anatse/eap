@@ -942,8 +942,9 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         let status: Option<String> = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1 FOR UPDATE")
             .bind(id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
         let Some(status) = status else { return Err(Error::NotFound(format!("agent task {id}"))); };
-        if status != "cancelled" {
-            return Err(Error::Conflict(format!("agent task {id} is {status}, not cancelled")));
+        // A task a person closed by mistake (`done`) returns by the same decision as a cancelled one.
+        if status != "cancelled" && status != "done" {
+            return Err(Error::Conflict(format!("agent task {id} is {status}, neither cancelled nor done")));
         }
         if task_has_live_run(&mut tx, id).await? {
             return Err(Error::Conflict(format!("agent task {id} has a run under way; it cannot return to the queue now")));

@@ -752,8 +752,8 @@ pub async fn reopen_task(State(state): State<AppState>, headers: HeaderMap, Path
     // Both reasons a chain stops a task for a person (REQ-ACI-017, ACI28) return the same way: a person
     // decides it can be attempted again. A clarification has no conversation behind an adopted task, so
     // this is its only way back.
-    let reopened = if existing.status == metadata::AgentTaskStatus::Cancelled {
-        // reopen-cancelled-task (REQ-RCT-001): a cancelled task comes back by the same person's decision.
+    let reopened = if matches!(existing.status, metadata::AgentTaskStatus::Cancelled | metadata::AgentTaskStatus::Done) {
+        // reopen-cancelled-task (REQ-RCT-001): a cancelled task, or one closed by mistake (`done`), comes back by the same person's decision.
         state.agent_tasks.reopen_cancelled(task_id).await
     } else if existing.blocked_reason == Some(metadata::AgentTaskBlockedReason::Clarification) {
         state.agent_tasks.reopen_for_new_attempt(task_id).await
