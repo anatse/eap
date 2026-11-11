@@ -58,9 +58,14 @@ pub fn previous_attempt_block(previous: &Value) -> Option<String> {
         "stuck" => ("It used every round without finishing. Make the first edit early and check it, instead of reading further.".to_owned(), None),
         "task_too_large" => ("Its plan named more places than one attempt may change. Take the smallest part of the task that can be checked on its own.".to_owned(), None),
         "unclear_task" => ("It could not tell what the task asks for.".to_owned(), None),
+        // REQ-ACI-034: the model's own last reply shows the name it gave and the platform did not take.
         "test_not_red" => (
             "Its evidence test was not seen failing before the edit. Write a test that checks what the task asks for and must fail on the current code; name it exactly.".to_owned(),
-            data["output_tail"].as_str().map(quoted),
+            {
+                let parts: Vec<String> = [data["output_tail"].as_str().map(quoted), data["reply_tail"].as_str().map(|tail| format!("Its last reply:\n{}", quote(&clip(tail, 1_000))))]
+                    .into_iter().flatten().collect();
+                (!parts.is_empty()).then(|| parts.join("\n"))
+            },
         ),
         "provider_unavailable" => ("It never got an answer from its model provider (no credits, a rate limit, a server error or silence); nothing it did is at fault. Start as for a first attempt.".to_owned(), None),
         "request_too_large" => ("Its model request was larger than the whole token limit of the deployment; no retry can fit it.".to_owned(), None),
@@ -68,8 +73,100 @@ pub fn previous_attempt_block(previous: &Value) -> Option<String> {
         other => (format!("It failed with the class {}.", clip(other, 40)), None),
     };
     let head = format!("The previous attempt of this task failed (class {}). {lesson}", clip(class, 40));
-    Some(match evidence {
+    let mut block = match evidence {
         Some(evidence) => format!("{head}\nEvidence, quoted:\n{evidence}"),
         None => head,
-    })
+    };
+    // A provider failure says nothing about the attempt's own work, so what it left is not a lesson.
+    if class != "provider_unavailable" {
+        if let Some(files) = handoff_block(&previous["handoff"]) {
+            block.push('\n');
+            block.push_str(&files);
+        }
+    }
+    Some(block)
+}
+
+/// REQ-ACI-034 (design D2): what the previous attempt left in its tree, as the platform measured it from
+/// that attempt's last checkpoint -- the files it changed and the diff against the base, quoted as data.
+fn handoff_block(handoff: &Value) -> Option<String> {
+    let files: Vec<String> = handoff["files"].as_array().into_iter().flatten()
+        .filter_map(|file| Some(format!("- {} ({}, {} bytes)", clip(file["path"].as_str()?, 300), file["status"].as_str().unwrap_or("?"), file["bytes"].as_u64().unwrap_or(0))))
+        .collect();
+    let diff = handoff["diff"].as_str().filter(|diff| !diff.is_empty());
+    if files.is_empty() && diff.is_none() {
+        return None;
+    }
+    let mut block = "Files of the previous attempt (from its last checkpoint, quoted data):".to_owned();
+    for file in &files {
+        block.push('\n');
+        block.push_str(file);
+    }
+    if handoff["truncated"]["files"] == true {
+        block.push_str("\n- (list cut)");
+    }
+    if let Some(diff) = diff {
+        let cut = match handoff["truncated"]["original_bytes"].as_u64() {
+            Some(total) if handoff["truncated"]["diff"] == true => format!(", cut from {total} bytes"),
+            _ => String::new(),
+        };
+        block.push_str(&format!("\nIts diff against the base{cut}:\n{}", quote(&clip(diff, 8 * 1024))));
+    }
+    Some(block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::previous_attempt_block;
+    use serde_json::json;
+
+    fn quoted_lines(lesson: &str) -> Vec<&str> {
+        lesson.lines().filter(|line| line.starts_with("> ")).collect()
+    }
+
+    /// REQ-ACI-034: the model's own last reply on `test_not_red` is quoted evidence, so the next attempt
+    /// sees the name it gave and why it was not taken.
+    #[test]
+    fn lesson_test_not_red_quotes_the_reply_tail() {
+        let previous = json!({"class": "test_not_red", "data": {"reason": "no test named", "reply_tail": "{\"test\": {\"package\": \"web\", \"name\": \"a b\"}}"}});
+        let lesson = previous_attempt_block(&previous).unwrap();
+        assert!(quoted_lines(&lesson).iter().any(|line| line.contains("\"name\": \"a b\"")), "{lesson}");
+    }
+
+    #[test]
+    fn lesson_test_not_red_without_reply_tail_or_handoff_has_no_quote() {
+        let previous = json!({"class": "test_not_red", "data": {"reason": "no test named"}});
+        let lesson = previous_attempt_block(&previous).unwrap();
+        assert!(lesson.starts_with("The previous attempt of this task failed (class test_not_red)."), "{lesson}");
+        assert!(quoted_lines(&lesson).is_empty() && !lesson.contains("Evidence, quoted") && !lesson.contains("Files of the previous attempt"), "{lesson}");
+    }
+
+    #[test]
+    fn lesson_test_not_red_names_the_files_of_the_handoff() {
+        let previous = json!({"class": "test_not_red", "data": {"reason": "no test named"}, "handoff": {"files": [{"path": "web/x.test.ts", "status": "A", "bytes": 10}]}});
+        let lesson = previous_attempt_block(&previous).unwrap();
+        let files = lesson.split_once("Files of the previous attempt").unwrap_or_else(|| panic!("no files block: {lesson}")).1;
+        assert!(files.contains("web/x.test.ts"), "{lesson}");
+    }
+
+    #[test]
+    fn lesson_compile_error_names_the_files_and_quotes_the_diff_of_the_handoff() {
+        let previous = json!({"class": "compile_error", "data": {"stage": "edit", "output_tail": "error[E0425]"}, "handoff": {
+            "files": [{"path": "crates/a/src/lib.rs", "status": "M", "bytes": 120}],
+            "diff": "--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n+fn broken(",
+        }});
+        let lesson = previous_attempt_block(&previous).unwrap();
+        let files = lesson.split_once("Files of the previous attempt").unwrap_or_else(|| panic!("no files block: {lesson}")).1;
+        assert!(files.contains("crates/a/src/lib.rs"), "{lesson}");
+        assert!(quoted_lines(files).iter().any(|line| line.contains("+fn broken(")), "the diff must be quoted: {lesson}");
+        assert!(quoted_lines(&lesson).iter().any(|line| line.contains("error[E0425]")), "the build log stays: {lesson}");
+    }
+
+    /// A provider failure says nothing about the attempt's work, so its files are not a lesson.
+    #[test]
+    fn lesson_provider_unavailable_gets_no_files() {
+        let previous = json!({"class": "provider_unavailable", "data": {}, "handoff": {"files": [{"path": "web/x.test.ts", "status": "A", "bytes": 10}], "diff": "+x"}});
+        let lesson = previous_attempt_block(&previous).unwrap();
+        assert!(!lesson.contains("web/x.test.ts") && !lesson.contains("Files of the previous attempt"), "{lesson}");
+    }
 }
