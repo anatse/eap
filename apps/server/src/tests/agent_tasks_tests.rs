@@ -715,3 +715,45 @@ async fn managed_recovery_is_human_only_idempotent_and_waits_for_controller_conf
         let (status, body) = post_json_as(&fixture.app, Some(&human), &reopen, serde_json::json!({})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
     }
+
+    /// `managed-retry-handoff` 1.1 (REQ-ACI-034): a task of the operations change has no spec change, so its
+    /// run's Context Pack is built by v1 (`build_context_pack`). The run that continues a failed attempt of
+    /// the same task still finds that attempt's class and run in `authoritative.previous_attempt` -- the
+    /// same field v2 fills -- so the lesson reaches the retry on this path too.
+    #[tokio::test]
+    async fn a_retry_of_an_operations_task_finds_the_previous_attempt_in_its_v1_pack() {
+        let fixture = proposal_fixture(false).await;
+        let repo = fixture.repo_id.as_uuid();
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = fixture.app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let agent = fixture.agent_bearer.clone();
+        let change_id = output(&call(agent.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await)["repository_change_id"].as_str().unwrap().to_owned();
+        let task_id = output(&call(agent.clone(), "create_task", serde_json::json!({"repo_id": repo, "title": "name a web test", "repository_change_id": change_id})).await)["id"].as_str().unwrap().to_owned();
+        output(&call(agent.clone(), "claim_task", serde_json::json!({"repo_id": repo, "task_id": task_id})).await);
+        let parent = output(&call(agent.clone(), "create_agent_run", serde_json::json!({"repo_id": repo, "harness": "mrh-test", "repository_change_id": change_id, "agent_task_id": task_id})).await).clone();
+        assert!(parent["spec_change_id"].is_null(), "an operations task has no spec change: {parent}");
+        let parent_grant = format!("Bearer {}", parent["grant_token"].as_str().unwrap());
+        let first_pack = output(&call(parent_grant.clone(), "create_context_pack", serde_json::json!({"repo_id": repo, "run_id": parent["id"]})).await).clone();
+        assert_eq!(first_pack["manifest"]["schema_version"], 1, "this test is about the v1 pack: {first_pack}");
+        assert!(first_pack["manifest"]["authoritative"]["previous_attempt"].is_null(), "a first attempt has no previous one: {first_pack}");
+        output(&call(parent_grant.clone(), "transition_agent_run", serde_json::json!({"repo_id": repo, "run_id": parent["id"], "status": "running"})).await);
+        let data = serde_json::json!({"reason": "no test named", "stage": "write_test"});
+        output(&call(parent_grant, "transition_agent_run", serde_json::json!({"repo_id": repo, "run_id": parent["id"], "status": "failed", "outcome": "failed", "failure": {"class": "test_not_red", "data": data}})).await);
+
+        let retry = output(&call(agent.clone(), "create_agent_run", serde_json::json!({"repo_id": repo, "harness": "mrh-test", "repository_change_id": change_id, "agent_task_id": task_id, "parent_run_id": parent["id"]})).await).clone();
+        let retry_grant = format!("Bearer {}", retry["grant_token"].as_str().unwrap());
+        let pack = output(&call(retry_grant.clone(), "create_context_pack", serde_json::json!({"repo_id": repo, "run_id": retry["id"]})).await).clone();
+        assert_eq!(pack["manifest"]["schema_version"], 1, "{pack}");
+        let previous = &pack["manifest"]["authoritative"]["previous_attempt"];
+        assert_eq!((previous["class"].as_str(), previous["run_id"].as_str()), (Some("test_not_red"), parent["id"].as_str()), "{pack}");
+        assert_eq!(previous["data"], data, "{previous}");
+        // The stored pack is read back as it was built: the lesson is platform data, not a repository entry the
+        // reader must find provenance for.
+        let read = call(retry_grant, "get_context_pack", serde_json::json!({"repo_id": repo, "pack_id": pack["id"]})).await;
+        assert_eq!(read["result"]["structuredContent"]["manifest"]["authoritative"]["previous_attempt"]["class"], "test_not_red", "{read}");
+    }

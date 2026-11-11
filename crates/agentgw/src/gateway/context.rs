@@ -46,7 +46,9 @@ impl AgentGateway {
         }
         let entries = manifest.get("authoritative").and_then(serde_json::Value::as_object)
             .ok_or_else(|| McpError::internal_error("context pack is missing authoritative entries", None))?;
-        for (name, entry) in entries { if !entry.is_null() { valid_entry(name, entry, manifest_repo_id)?; } }
+        // `previous_attempt` is the platform's own record of the parent run, not content read from the repository, so it
+        // has no source commit to prove (v2 does not check it either).
+        for (name, entry) in entries { if !entry.is_null() && name != "previous_attempt" { valid_entry(name, entry, manifest_repo_id)?; } }
         Ok(())
     }
     /// An OpenSpec projection is a repository-backed authoritative source,
@@ -149,11 +151,14 @@ impl AgentGateway {
             "paths": claims.agent_scope.path_globs,
             "tools": claims.agent_scope.tool_allowlist,
         });
+        // REQ-ACI-034: a task of the operations change has no spec change, so its run comes here and not to v2; the
+        // attempt it continues is found the same way. v1 has no edit scope, so a `no_edit` lesson names no target file.
+        let previous_attempt = self.previous_attempt(run_id, &[]).await?;
         let manifest = serde_json::json!({
             "schema_version": 1,
             "run_id": run_id,
             "repository": { "id": repo_id.as_uuid(), "path": repository.path.to_string(), "source_ref": source_ref, "source_sha": source_sha },
-            "authoritative": { "specification": spec_value },
+            "authoritative": { "specification": spec_value, "previous_attempt": previous_attempt },
             "filtered": { "specification": if spec.is_some() && !spec_visible { Some("acl_or_path_scope") } else { None::<&str> } },
             "retrieval_results": Self::serialize_retrieval_results(retrieval_results)?,
             "scope": scope,
