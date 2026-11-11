@@ -6995,8 +6995,10 @@ mod tests {
 
         let seen = seen.lock().unwrap().clone();
         assert!(seen.contains(&"POST /repos/r/tasks/t1/dispatch-evaluation".to_owned()), "the tagged task is selected: {seen:?}");
-        assert!(seen.contains(&"POST /repos/r/tasks/t3/dispatch-evaluation".to_owned()), "the planned task is selected: {seen:?}");
-        assert!(!seen.iter().any(|request| request.contains("/t2")), "a task with neither tag nor plan is not touched: {seen:?}");
+        assert!(seen.contains(&"POST /repos/r/tasks/t3/dispatch-evaluation".to_owned()), "the task that names an agent is selected: {seen:?}");
+        for untouched in ["/t2", "/t4", "/t5"] {
+            assert!(!seen.iter().any(|request| request.contains(untouched)), "a task that does not ask for an agent is not touched, plan or not: {untouched} {seen:?}");
+        }
         assert!(!seen.iter().any(|request| request.contains("managed-job-intents") && request.starts_with("POST")), "no profile took it, so nothing is reserved: {seen:?}");
         assert_eq!(dispatched, 2, "both reached the selection path and returned");
     }

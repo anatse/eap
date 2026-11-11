@@ -3509,10 +3509,10 @@ mod managed_retry_tests {
         let offered = mine(undispatched_tasks(&pool, 0, &[repo_id.as_uuid()]).await.unwrap());
         let mut offered_ids: Vec<Uuid> = offered.iter().map(|task| task.task_id).collect();
         offered_ids.sort();
-        let mut expected = vec![tagged, due_now];
+        let mut expected = vec![tagged, named_agent, due_now];
         expected.sort();
-        assert_eq!(offered_ids, expected, "only open tasks without an intent whose time has come (or has none), not the scheduled one: {offered:?}");
-        assert!(offered.iter().all(|task| task.skill_tags == vec!["coding".to_owned()] && !task.coding_ready), "hand-made tagged tasks: {offered:?}");
+        assert_eq!(offered_ids, expected, "only open tasks that ask for an agent, without an intent, whose time has come (or has none), not the scheduled one: {offered:?}");
+        assert!(offered.iter().all(|task| task.skill_tags.iter().any(|tag| tag == "coding" || tag == "agent:deepseek-v4-pro") && !task.coding_ready), "hand-made tagged tasks: {offered:?}");
 
         assert!(mine(undispatched_tasks(&pool, 3600, &[repo_id.as_uuid()]).await.unwrap()).is_empty(), "a task that opened just now is left to its own event");
     }
