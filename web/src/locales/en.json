@@ -2126,6 +2126,7 @@
     "closed_by_default": "Rules are in force: a profile that no rule allows is not dispatched, and a deny beats an allow.",
     "admit_propose": "Admit to propose",
     "admitting": "Checking…",
+    "admission_progress_hint": "Check in progress. It tries up to three times and can take up to 3 minutes. Do not close the page.",
     "admit_propose_hint": "The model writes a proposal for a fixture conversation; admitted only for a valid result",
     "propose_admitted": "propose: admitted",
     "propose_not_admitted_yet": "propose: not checked",

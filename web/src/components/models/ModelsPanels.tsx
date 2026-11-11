@@ -187,6 +187,9 @@ export function EntityPanel({
                 {busy("coding") ? t("org_models.admitting") : s.coding?.admitted ? t("org_models.readmit_coding") : t("org_models.admit_coding")}
               </Button>
             </div>
+            {(busy("propose") || busy("coding")) && (
+              <p className="text-xs text-muted-foreground" data-testid="admission-progress-hint">{t("org_models.admission_progress_hint")}</p>
+            )}
           </PanelSection>
           <PanelSection title={t("org_models.graph.settings")}>
             <p className="text-xs text-muted-foreground" data-testid="deployment-settings">{s.settings}</p>
