@@ -698,8 +698,9 @@ pub async fn acquire_lease(
     Json(ManagedJobIntentResponse::from(row)).into_response()
 }
 
-/// An open task nobody is dispatching: no intent was ever reserved for it. `coding_ready` is the same flag the
-/// `task-status-changed` event carries, so the controller applies the same `plan_for` rule to it.
+/// An open task nobody is dispatching: no intent was ever reserved for it, and it asks for a managed agent by tag (the rule
+/// of `requests_managed_agent` in the controller core; the query repeats it so that untagged tasks do not fill the limited
+/// offer). `coding_ready` is the flag the `task-status-changed` event carries.
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct UndispatchedTask {
     pub task_id: Uuid,

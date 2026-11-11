@@ -1663,9 +1663,12 @@ fn task_requirements_from_tags(catalog: &agent_controller_core::DispatchCatalog,
     let tags: Vec<String> = skill_tags
         .iter()
         .map(|tag| tag.trim().to_owned())
-        .filter(|tag| !tag.is_empty() && !tag.starts_with("product-process-profile:"))
+        .filter(|tag| !tag.is_empty() && !tag.starts_with("product-process-profile:") && !tag.to_ascii_lowercase().starts_with(agent_controller_core::AGENT_TAG_PREFIX))
         .collect();
-    let (required_capabilities, optional_capabilities) = catalog.split_task_tags(organization_id, &tags);
+    let (mut required_capabilities, optional_capabilities) = catalog.split_task_tags(organization_id, &tags);
+    // `agent:<name>` names the agent the task asks for: the profile or its deployment has to carry that capability. The tag only
+    // narrows the choice; a capability nobody carries leaves the task waiting with `missing_capability:agent:<name>`.
+    required_capabilities.extend(agent_controller_core::agent_capability_tags(skill_tags));
     agent_controller_core::TaskRequirements {
         required_capabilities,
         optional_capabilities,

@@ -1408,6 +1408,39 @@ pub struct TaskStatusEvent {
     pub coding_ready: bool,
 }
 
+/// Prefix of the tag that names the managed agent a task asks for: `agent:managed` is any managed agent, any other
+/// `agent:<name>` is a capability the profile or its model deployment has to carry (`agent:deepseek-v4-pro`), so the
+/// operator decides in the catalog which deployment answers to which name.
+pub const AGENT_TAG_PREFIX: &str = "agent:";
+
+/// The generic request for a managed agent, any profile; `coding` is the older spelling of it.
+const ANY_MANAGED_AGENT_TAGS: [&str; 2] = ["agent:managed", "coding"];
+
+/// True when the task asks for a managed agent: an `agent:*` tag, the legacy `coding`, a role tag (`explore`, `propose`)
+/// or a pinned product-process profile. Every other tag is about the task, not a request to run an agent on it.
+pub fn requests_managed_agent(skill_tags: &[String]) -> bool {
+    skill_tags.iter().any(|tag| {
+        let tag = tag.trim();
+        let lower = tag.to_ascii_lowercase();
+        (lower.starts_with(AGENT_TAG_PREFIX) && lower.len() > AGENT_TAG_PREFIX.len())
+            || tag.starts_with("product-process-profile:")
+            || matches!(lower.as_str(), "coding" | "explore" | "propose")
+    })
+}
+
+/// The `agent:<name>` tags of a task that name a specific agent (not the generic `agent:managed`); each is a capability
+/// the selected profile or deployment must carry.
+pub fn agent_capability_tags(skill_tags: &[String]) -> Vec<String> {
+    let mut named: Vec<String> = skill_tags
+        .iter()
+        .map(|tag| tag.trim().to_ascii_lowercase())
+        .filter(|tag| tag.starts_with(AGENT_TAG_PREFIX) && tag.len() > AGENT_TAG_PREFIX.len() && !ANY_MANAGED_AGENT_TAGS.contains(&tag.as_str()))
+        .collect();
+    named.sort();
+    named.dedup();
+    named
+}
+
 /// Minimal durable signal for a cold recovery. It intentionally carries no
 /// token, profile or file content; the controller resolves those only through
 /// the platform resume boundary after validating the checkpoint.
