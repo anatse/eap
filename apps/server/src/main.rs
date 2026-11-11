@@ -390,6 +390,18 @@ async fn serve(cfg: AppConfig, options: BootOptions) {
     }
 }
 
+/// The CORS policy of the API: any origin and method, no credentials (as `CorsLayer::permissive()` had it), but the request
+/// headers are named. The Fetch spec does not let a wildcard in `Access-Control-Allow-Headers` stand for `Authorization`, so
+/// a browser that follows it refuses every authorized call under `permissive()`. These are the headers the web client sends.
+fn cors_layer() -> tower_http::cors::CorsLayer {
+    use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+    tower_http::cors::CorsLayer::new()
+        .allow_origin(tower_http::cors::Any)
+        .allow_methods(tower_http::cors::Any)
+        .allow_headers([AUTHORIZATION, CONTENT_TYPE, ACCEPT])
+        .expose_headers(tower_http::cors::Any)
+}
+
 /// Builds the app's route table, separate from binding/serving, so it can
 /// be exercised in tests via `tower::ServiceExt::oneshot` (or a real bound
 /// socket + real `git` CLI, for the Smart HTTP tests) without depending on
@@ -434,15 +446,15 @@ fn build_app(state: AppState) -> Router {
         // UI-1a: the Web UI is a browser SPA on its own dev-server origin
         // (e.g. Vite on :5173) calling this API on a different origin
         // (:8080) -- without CORS headers the browser blocks every
-        // request before a handler ever sees it. `permissive()` (every
-        // origin/method/header, no credentials) is a real, deliberately
+        // request before a handler ever sees it. `cors_layer()` (every
+        // origin and method, named headers, no credentials) is a real, deliberately
         // dev-only scope limit, not an oversight: this API authenticates
         // via a Bearer header, never cookies, so `allow_credentials`
         // (the actually security-sensitive CORS knob) is never turned on
         // — but a real deployment still wants this locked to the UI's
         // own configured origin(s) rather than left permissive, tracked
         // as real follow-up scope in `tasks/ui-workstream-context.md`.
-        .layer(tower_http::cors::CorsLayer::permissive())
+        .layer(cors_layer())
         // Phase 5, P5-4: outermost, so a write reaches the primary
         // before any local handler (or the CORS/trace layers below,
         // which have nothing region-specific to do) ever sees it. A
