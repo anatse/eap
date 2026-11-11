@@ -186,6 +186,8 @@ pub mod knowledge_store;
 pub use model_catalog_service::ModelCatalogWriteService;
 pub mod conversation_acceptance;
 pub use conversation_acceptance::ConversationAcceptanceService;
+pub mod run_secrets;
+pub use run_secrets::RunSecretMasker;
 mod types;
 pub use types::*;
 mod gateway;
@@ -777,6 +779,8 @@ pub struct AgentGateway {
     context_packs: Arc<dyn ContextPackRepository>,
     checkpoints: Arc<dyn metadata::CheckpointRepository>,
     blob_store: Arc<dyn storage::BlobStore>,
+    /// Masks the evidence of one run before another run is shown it (`managed-retry-handoff` REQ-ACI-034). Required, never defaulted.
+    run_secret_masker: Arc<dyn RunSecretMasker>,
     /// NF-19: publishes a real domain event (landing in `audit_event` the
     /// same way `NF-18`'s events do) once per real tool call
     /// `record_provenance` already records — see that trait's own doc

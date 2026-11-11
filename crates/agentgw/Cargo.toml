@@ -49,6 +49,7 @@ futures = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query", "form"] }
 regex = "1"
 storage = { workspace = true }
+similar = "3"
 # Phase 9/9c-1: expose the platform's projected OpenSpec facts through the
 # same MCP gateway that already exposes repository/code intelligence tools.
 spec = { workspace = true }

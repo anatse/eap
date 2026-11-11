@@ -121,6 +121,13 @@ async fn referenced_secret(state: &AppState, org_id: Uuid, body: &Value) -> Resu
 /// What this run is known to hold, to be masked by value (REQ-ARJ-003): the grant it writes with, the key of its model, the key of the
 /// advisor its profile names, and the credentials of the registry its profile's image lives in.
 async fn known_secrets(state: &AppState, headers: &HeaderMap, run: &AgentRun, org_id: Uuid) -> Result<Vec<String>, Error> {
+    let mut secrets = request_secrets(headers);
+    secrets.extend(run_secrets(state, run, org_id).await?);
+    Ok(secrets)
+}
+
+/// The part of [`known_secrets`] that comes from the request being served: the credential it carries, in each form it may be printed.
+fn request_secrets(headers: &HeaderMap) -> Vec<String> {
     let mut secrets = Vec::new();
     if let Some(header) = headers.get(axum::http::header::AUTHORIZATION).and_then(|value| value.to_str().ok()) {
         secrets.push(header.to_owned());
@@ -133,6 +140,14 @@ async fn known_secrets(state: &AppState, headers: &HeaderMap, run: &AgentRun, or
             secrets.push(decoded);
         }
     }
+    secrets
+}
+
+/// The part of [`known_secrets`] that belongs to the run and not to the request: the key its model is called with, the key of its advisor
+/// and the credentials of its image's registry. Whoever asks, these are what the run holds, so evidence of the run is masked by them
+/// when another run is shown it (`managed-retry-handoff` REQ-ACI-034).
+async fn run_secrets(state: &AppState, run: &AgentRun, org_id: Uuid) -> Result<Vec<String>, Error> {
+    let mut secrets = Vec::new();
     // The key the run's model is called with, as the run pinned it.
     if run.model_secret_store.as_deref() == Some("platform")
         && let Some(name) = run.model_secret_name.as_deref()
@@ -163,6 +178,29 @@ async fn known_secrets(state: &AppState, headers: &HeaderMap, run: &AgentRun, or
         }
     }
     Ok(secrets)
+}
+
+/// The gateway's port to the masking of the journal: the same [`Masker`] with the same secrets of the run, so a handoff is masked by the
+/// function that masks the journal and not by a copy of its rules.
+pub(crate) struct ServerRunSecretMasker {
+    state: AppState,
+}
+
+impl ServerRunSecretMasker {
+    pub(crate) fn new(state: AppState) -> Self {
+        Self { state }
+    }
+}
+
+#[async_trait::async_trait]
+impl agentgw::RunSecretMasker for ServerRunSecretMasker {
+    async fn mask_for_run(&self, run_id: Uuid, value: &mut Value) -> Result<(), Error> {
+        let run = self.state.agent_runs.get(run_id).await?;
+        let org_id: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1").bind(run.repo_id.as_uuid()).fetch_optional(&self.state.db_pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        let Some((Some(org_id),)) = org_id else { return Err(Error::Conflict("the run's repository has no organization".into())) };
+        Masker::new(run_secrets(&self.state, &run, org_id).await?).mask_value(value);
+        Ok(())
+    }
 }
 
 /// The blob key of an entry: grouped by organization and run, so a run's journal is one prefix.

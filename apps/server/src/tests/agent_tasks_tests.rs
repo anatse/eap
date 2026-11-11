@@ -757,3 +757,85 @@ async fn managed_recovery_is_human_only_idempotent_and_waits_for_controller_conf
         let read = call(retry_grant, "get_context_pack", serde_json::json!({"repo_id": repo, "pack_id": pack["id"]})).await;
         assert_eq!(read["result"]["structuredContent"]["manifest"]["authoritative"]["previous_attempt"]["class"], "test_not_red", "{read}");
     }
+
+    /// A parent attempt of an operations task that took a checkpoint of `artifacts` (each `(path, bytes)`) on the head of the
+    /// repository, held `model_key` as its model's key, and stopped with `failure_data`. Returns the `previous_attempt` of the pack its
+    /// retry is given -- the platform's own answer, through the same tools a worker calls.
+    async fn previous_attempt_after_a_checkpointed_failure(fixture: &ProposalFixture, model_key: &str, artifacts: &[(&str, Vec<u8>)], failure_data: serde_json::Value) -> serde_json::Value {
+        let repo = fixture.repo_id.as_uuid();
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = fixture.app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let agent = fixture.agent_bearer.clone();
+        let change_id = output(&call(agent.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await)["repository_change_id"].as_str().unwrap().to_owned();
+        let task_id = output(&call(agent.clone(), "create_task", serde_json::json!({"repo_id": repo, "title": "name a web test", "repository_change_id": change_id})).await)["id"].as_str().unwrap().to_owned();
+        output(&call(agent.clone(), "claim_task", serde_json::json!({"repo_id": repo, "task_id": task_id})).await);
+        let parent = output(&call(agent.clone(), "create_agent_run", serde_json::json!({"repo_id": repo, "harness": "mrh-test", "repository_change_id": change_id, "agent_task_id": task_id})).await).clone();
+        let parent_id: Uuid = parent["id"].as_str().unwrap().parse().unwrap();
+        // The key of the parent's model is a value of the platform's secret store, in the shape a real key has: nothing a pattern could recognise.
+        let org_id: Uuid = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1").bind(repo).fetch_one(&fixture.pool).await.unwrap();
+        let secret_name = format!("model-key-{}", Uuid::new_v4().simple());
+        let secret_id = fixture.state.secret_store.put_secret(model_key.as_bytes()).await.unwrap();
+        sqlx::query("INSERT INTO catalog_secret (org_id, name, secret_id, version, created_by, updated_by) VALUES ($1, $2, $3, 1, 'test', 'test')")
+            .bind(org_id).bind(&secret_name).bind(secret_id.as_uuid()).execute(&fixture.pool).await.unwrap();
+        sqlx::query("UPDATE agent_run SET deployment_id = 'run-dep', deployment_version = 1, model_secret_store = 'platform', model_secret_name = $2, model_secret_version = 1 WHERE id = $1")
+            .bind(parent_id).bind(&secret_name).execute(&fixture.pool).await.unwrap();
+        let parent_grant = format!("Bearer {}", parent["grant_token"].as_str().unwrap());
+        output(&call(parent_grant.clone(), "transition_agent_run", serde_json::json!({"repo_id": repo, "run_id": parent_id, "status": "running"})).await);
+        let base = String::from_utf8(tokio::process::Command::new("git").args(["rev-parse", "main"]).current_dir(fixture.state.storage.repo_dir(fixture.repo_id)).output().await.unwrap().stdout).unwrap().trim().to_owned();
+        let artifacts: Vec<serde_json::Value> = artifacts.iter().map(|(path, bytes)| serde_json::json!({"path": path, "content_base64": base64::engine::general_purpose::STANDARD.encode(bytes), "required": true})).collect();
+        output(&call(parent_grant.clone(), "create_checkpoint", serde_json::json!({"repo_id": repo, "run_id": parent_id, "task_id": task_id, "schema_version": 1, "manifest": {"repository": {"source_sha": base}}, "artifacts": artifacts})).await);
+        output(&call(parent_grant, "transition_agent_run", serde_json::json!({"repo_id": repo, "run_id": parent_id, "status": "failed", "outcome": "failed", "failure": {"class": "test_not_red", "data": failure_data}})).await);
+        let retry = output(&call(agent, "create_agent_run", serde_json::json!({"repo_id": repo, "harness": "mrh-test", "repository_change_id": change_id, "agent_task_id": task_id, "parent_run_id": parent_id})).await).clone();
+        let retry_grant = format!("Bearer {}", retry["grant_token"].as_str().unwrap());
+        output(&call(retry_grant, "create_context_pack", serde_json::json!({"repo_id": repo, "run_id": retry["id"]})).await)["manifest"]["authoritative"]["previous_attempt"].clone()
+    }
+
+    /// `managed-retry-handoff` 1.2 (REQ-ACI-034): the retry is shown what the previous attempt left, measured by the platform from the last
+    /// checkpoint of that attempt -- the files the checkpoint holds with their status against its base, and the diff -- and not what the
+    /// worker says it did. The key of the parent's model, in a file it wrote and in its last reply, is masked by the function that
+    /// masks the run's journal.
+    #[tokio::test]
+    async fn the_handoff_lists_the_files_of_the_checkpoint_and_masks_the_key_of_the_parent() {
+        let fixture = proposal_fixture(false).await;
+        let model_key = format!("plain-model-key-{}", Uuid::new_v4().simple());
+        let artifacts = [
+            ("seed.txt", b"seed\nchanged\n".to_vec()),
+            ("web/x.test.ts", format!("const KEY = \"{model_key}\";\n").into_bytes()),
+        ];
+        let data = serde_json::json!({"stage": "write_test", "reason": "ghost.rs does not exist", "reply_tail": format!("I used {model_key}")});
+        let previous = previous_attempt_after_a_checkpointed_failure(&fixture, &model_key, &artifacts, data).await;
+        let handoff = &previous["handoff"];
+        assert!(handoff.is_object(), "{previous}");
+        // The files are the checkpoint's own: both of them, with the status each has against the base, and not the file the worker only named.
+        let files: Vec<(&str, &str)> = handoff["files"].as_array().unwrap().iter().map(|file| (file["path"].as_str().unwrap(), file["status"].as_str().unwrap())).collect();
+        assert_eq!(files, [("seed.txt", "M"), ("web/x.test.ts", "A")], "{handoff}");
+        assert!(!handoff["files"].to_string().contains("ghost.rs"), "a file named only in the failure data is not a file of the attempt: {handoff}");
+        assert_eq!((handoff["stage"].as_str(), handoff["reason"].as_str()), (Some("write_test"), Some("ghost.rs does not exist")), "{handoff}");
+        // The diff is computed from the stored content against git, not taken from the failure data.
+        let diff = handoff["diff"].as_str().unwrap();
+        assert!(diff.contains("--- a/seed.txt") && diff.contains("+changed") && diff.contains("--- /dev/null") && diff.contains("+++ b/web/x.test.ts"), "{diff}");
+        assert_eq!((handoff["truncated"]["diff"].as_bool(), handoff["truncated"]["files"].as_bool()), (Some(false), Some(false)), "{handoff}");
+        // The key is nowhere in what the retry is shown; the line it stood in is.
+        assert!(!previous.to_string().contains(&model_key), "the key of the parent's model reached the next attempt: {previous}");
+        assert!(diff.contains("+const KEY = \"***\";"), "{diff}");
+        assert_eq!(handoff["reply_tail"], "I used ***", "{handoff}");
+    }
+
+    #[tokio::test]
+    async fn a_diff_larger_than_the_handoff_keeps_is_cut_and_reports_its_size() {
+        let fixture = proposal_fixture(false).await;
+        let big: String = (0..800).map(|n| format!("line {n:04} of a file the attempt wrote\n")).collect();
+        let previous = previous_attempt_after_a_checkpointed_failure(&fixture, "unused-model-key-0001", &[("big.txt", big.clone().into_bytes())], serde_json::json!({"stage": "write_test"})).await;
+        let handoff = &previous["handoff"];
+        let diff = handoff["diff"].as_str().unwrap();
+        assert!(big.len() > 20 * 1024, "the file must make a diff larger than the cut");
+        assert_eq!(diff.len(), 8 * 1024, "{}", diff.len());
+        assert_eq!(handoff["truncated"]["diff"], true, "{handoff}");
+        assert!(handoff["truncated"]["original_bytes"].as_u64().unwrap() > big.len() as u64, "the size before the cut is reported: {handoff}");
+        assert!(diff.starts_with("--- /dev/null"), "the cut keeps the head of the diff: {diff}");
+    }

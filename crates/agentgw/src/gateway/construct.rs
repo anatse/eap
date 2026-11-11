@@ -35,6 +35,7 @@ impl AgentGateway {
         context_packs: Arc<dyn ContextPackRepository>,
         checkpoints: Arc<dyn metadata::CheckpointRepository>,
         blob_store: Arc<dyn storage::BlobStore>,
+        run_secret_masker: Arc<dyn RunSecretMasker>,
         mcp_audit: Arc<dyn McpAuditPublisher>,
         mcp_gateway_enabled: Arc<AtomicBool>,
     ) -> Self {
@@ -70,6 +71,7 @@ impl AgentGateway {
             context_packs,
             checkpoints,
             blob_store,
+            run_secret_masker,
             mcp_audit,
             mcp_gateway_enabled,
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
