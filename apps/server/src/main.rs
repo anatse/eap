@@ -390,6 +390,18 @@ async fn serve(cfg: AppConfig, options: BootOptions) {
     }
 }
 
+/// The CORS policy of the API: any origin and method, no credentials (as `CorsLayer::permissive()` had it), but the request
+/// headers are named. The Fetch spec does not let a wildcard in `Access-Control-Allow-Headers` stand for `Authorization`, so
+/// a browser that follows it refuses every authorized call under `permissive()`. These are the headers the web client sends.
+fn cors_layer() -> tower_http::cors::CorsLayer {
+    use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+    tower_http::cors::CorsLayer::new()
+        .allow_origin(tower_http::cors::Any)
+        .allow_methods(tower_http::cors::Any)
+        .allow_headers([AUTHORIZATION, CONTENT_TYPE, ACCEPT])
+        .expose_headers(tower_http::cors::Any)
+}
+
 /// Builds the app's route table, separate from binding/serving, so it can
 /// be exercised in tests via `tower::ServiceExt::oneshot` (or a real bound
 /// socket + real `git` CLI, for the Smart HTTP tests) without depending on
