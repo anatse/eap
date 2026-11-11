@@ -527,6 +527,38 @@ pub async fn reserve(
                 Ok(row) => row,
                 Err(error) => return error_response(Error::Other(error.to_string())),
             }
+        } else if task_status == "open"
+            && row.run_id.is_none()
+            && row.state == "pending"
+            && (row.profile_id != request.profile_id.trim() || row.profile_version != request.profile_version as i32)
+        {
+            // The intent was reserved for a profile that dispatch no longer selects (the catalog changed between the
+            // two selections) and nothing has started on it: no run, no Job, no live lease. Keep the intent and its
+            // operation key, move it to the profile of the current selection. Without this the controller finds the
+            // old profile on the intent, reports `profile_mismatch` (not retryable) and the task never starts.
+            match sqlx::query_as::<_, IntentRow>(
+                "UPDATE managed_job_intent
+                    SET profile_id = $2, profile_version = $3, selection_explanation = $4, process = $5,
+                        deployment_catalog_entity_id = $6, max_concurrency = $7, last_error = NULL, updated_at = now()
+                  WHERE id = $1 AND run_id IS NULL AND state = 'pending'
+                    AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= now())
+              RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
+                        profile_version, attempt, run_id, state, last_error, selection_explanation, process",
+            )
+            .bind(row.id)
+            .bind(request.profile_id.trim())
+            .bind(request.profile_version as i32)
+            .bind(&selection_explanation)
+            .bind(&request.process)
+            .bind(request.deployment_catalog_entity_id)
+            .bind(request.max_concurrency.and_then(|limit| i32::try_from(limit).ok()))
+            .fetch_optional(&mut *transaction)
+            .await
+            {
+                Ok(Some(moved)) => moved,
+                Ok(None) => row,
+                Err(error) => return error_response(Error::Other(error.to_string())),
+            }
         } else {
             row
         }

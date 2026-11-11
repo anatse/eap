@@ -499,6 +499,50 @@ use super::*;
     }
 
     #[tokio::test]
+    async fn an_unstarted_intent_follows_the_profile_of_the_current_selection() -> Result<(), Box<dyn std::error::Error>> {
+        let _sweep = GLOBAL_INTENT_SWEEP.lock().await;
+        let repo_root = tempfile::tempdir()?;
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        let org_slug = common::OrgSlug::new(format!("repin_{}", Uuid::new_v4().simple()))?;
+        state.organizations.create_organization(org_id, None, "Repin Org", org_slug).await?;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await?;
+        let repo_path = common::RepoPath::new(format!("repin-{}", Uuid::new_v4().simple()))?;
+        state.metadata.create_repository(repo_id, repo_path, Some(org_id.as_uuid()), "/tmp/unused").await?;
+        let task = state.agent_tasks.create(
+            Uuid::new_v4(), repo_id, "repin", "task text", metadata::AgentTaskPriority::Normal,
+            "controller", None, None, &[],
+        ).await?;
+        let controller = authenticated_as(&pool, "controller").await;
+        bind_and_invalidate(&state, org_id, "controller", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let app = build_app(state);
+        let base = format!("/repos/{repo_id}/managed-job-intents");
+        let reserve = |profile: &str, version: u32| serde_json::json!({
+            "dedup_key":"repin-task", "task_id":task.id, "profile_id":profile, "profile_version":version
+        });
+        let (status, first) = post_json_as(&app, Some(&controller), &base, reserve("experiment-profile", 3)).await;
+        assert!(status.is_success(), "{status} {first}");
+        // Nothing started and no lease: the catalog moved on, the next selection names another profile.
+        let (status, second) = post_json_as(&app, Some(&controller), &base, reserve("standard-profile", 67)).await;
+        assert!(status.is_success(), "{status} {second}");
+        assert_eq!(second["id"], first["id"], "the same intent is kept");
+        assert_eq!(second["operation_key"], first["operation_key"], "its operation key is kept");
+        assert_eq!(second["profile_id"], "standard-profile", "{second}");
+        assert_eq!(second["profile_version"], 67, "{second}");
+
+        // A live lease means a controller is working on the intent: its profile must not move under it.
+        let intent_id = Uuid::parse_str(second["id"].as_str().ok_or("reserve response has no intent id")?)?;
+        let (status, _) = post_json_as(&app, Some(&controller), &format!("{base}/{intent_id}/lease"), serde_json::json!({"lease_owner":Uuid::new_v4()})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, third) = post_json_as(&app, Some(&controller), &base, reserve("other-profile", 9)).await;
+        assert!(status.is_success(), "{status} {third}");
+        assert_eq!(third["profile_id"], "standard-profile", "a leased intent keeps its profile: {third}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_budget_wait_is_durable_and_becomes_due_only_at_its_retry_time() -> Result<(), Box<dyn std::error::Error>> {
         let _sweep = GLOBAL_INTENT_SWEEP.lock().await;
         let repo_root = tempfile::tempdir()?;
