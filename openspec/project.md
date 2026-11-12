@@ -67,7 +67,7 @@ P1, V0.
 Каталоги `openspec/changes/` на 2026-11-12, кроме `archive/` и самого `proof-driven-delivery`.
 Соответствие таблиц каталогу проверяется при каждой правке этого файла.
 
-**Продолжить (7)** — служат метрике или входят в план; состояние задач смотреть на платформе
+**Продолжить (6)** — служат метрике или входят в план; состояние задач смотреть на платформе
 (`list_change_tasks`), а не по флажкам `tasks.md`.
 
 | Change | Роль в курсе |
@@ -76,7 +76,6 @@ P1, V0.
 | `managed-agent-operability` | 6.10 — определение стоимости принятого результата; 2.2 — основа P4; 3.2 и 8.1 заморожены внутри change'а |
 | `managed-retry-handoff` | Сужен (PDD-D16): остаются 1.x, 2.1, 2.2, 3.1, 4.1, 5.x; REQ-ACI-039 уходит в P1 |
 | `write-test-stubs` | Построено; живой прогон переносится в P0, затем архив |
-| `agent-coding-iteration` | Расщепляется (задача 2.3): REQ-ACI-001…024 в архив, 6.1–6.4 заморожены, живые прогоны заменяет P0 |
 | `ai-product-lifecycle-workbench` | Каркас цикла, основа L0; внешние backend'ы (4.8, 5.2, 5.3) заморожены внутри change'а |
 | `mvp-ai-programming-path` | 7.1 — замер воронки L1; 4.5 — часть L0 |
 
@@ -88,7 +87,6 @@ P1, V0.
 | `repo-agent-run-action-budget` | 1.4 документация и сквозной тест (старт 2026-11-24) |
 | `agent-run-action-scoped-protection` | оставшаяся задача 3.1 |
 | `evidence-confirmation-without-row` | оставшаяся задача |
-| `write-test-visibility` | дельта REQ-ACI-033 идёт в `agent-coding-iteration`; архив после задачи 2.3 |
 
 **Заморожено (14)** — концепции не противоречит, но не сейчас. Открытые задачи отменены
 (`evidence/2.4-cancelled-tasks.md`). Возврат только по названному условию.
@@ -171,7 +169,7 @@ change самодостаточен. Порядок фиксируется в д
 |---|---|---|
 | `acceptance-scenario-execution` | 3 | ранее принятая capability |
 | `agent-branch-update` | 3 | архив `propose-onto-existing-branch` (2026-11-12) |
-| `agent-coding-iteration` | 6 | архив `model-limit-continuation` (REQ-ACI-025…030; остальное — в change `agent-coding-iteration`) |
+| `agent-coding-iteration` | 29 | архивы `model-limit-continuation` (REQ-ACI-025…030), `agent-coding-iteration` и `write-test-visibility` (2026-11-12); REQ-ACI-006 и 007 не построены и в спеку не слиты |
 | `agent-execution-policy` | 9 | архивы `monorepo-agent-path-policy` и `agent-task-orchestration` (2026-11-12) |
 | `agent-native-sdd` | 38 | архив (6 change'ов) |
 | `agent-observability` | 3 | ранее принятая capability |
@@ -217,7 +215,7 @@ change самодостаточен. Порядок фиксируется в д
 | `task-resource-binding` | 5 | архив `task-resource-binding` (REQ-TRB-001…005) |
 | `workspace-boundaries` | 2 | архив `model-gateway` (REQ-WSB-001…002) |
 
-Всего 281 требований в 47 capability в `openspec/specs/` (число считается по заголовкам
+Всего 304 требований в 47 capability в `openspec/specs/` (число считается по заголовкам
 `### Requirement`). Проверяется разбором собственным парсером платформы: стабильные
 идентификаторы, хотя бы один сценарий у каждого требования, непустой Purpose у каждой capability.
 

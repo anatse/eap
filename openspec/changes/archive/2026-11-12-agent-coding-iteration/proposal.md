@@ -1,3 +1,5 @@
+> **Архив с неполной сборкой, 2026-11-12** (proof-driven-delivery, задача 2.3). Дельта слита в `openspec/specs/agent-coding-iteration/spec.md` без REQ-ACI-006 и REQ-ACI-007; их текст и причина — в `unbuilt-requirements.md`. Задачи 6.1–6.4 заморожены, 7.1 и 8.7 заменены P0 `delivery-benchmark`.
+
 # Цикл разработки: не одна попытка, а ограниченная цепочка с уточнением
 
 ## Why
