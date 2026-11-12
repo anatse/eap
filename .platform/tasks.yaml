@@ -60,3 +60,12 @@ tasks:
   - id: delivery-benchmark-tool
     type: test
     command: ["python3", "-I", "-m", "unittest", "discover", "-s", "scripts/bench/delivery-benchmark", "-p", "*_test.py"]
+  - id: rust-workspace
+    type: test
+    # The proof command of a path-A task in the Rust code of this repository (scenario-evidence-contract SEC-D2, REQ-ACI-039).
+    paths: ["apps/**", "crates/**", "db/**"]
+    command: ["cargo", "test", "--locked"]
+    list: ["cargo", "test", "--locked", "--workspace", "--", "--list"]
+    filter:
+      argv: ["cargo", "test", "--locked", "--workspace", "--", "--exact", "{test}"]
+      name: identifier

@@ -66,3 +66,19 @@ fn a_registry_where_no_test_task_declares_paths_is_not_uncovered() {
     assert_eq!(resolution, EvidenceResolution::NoPaths, "a repository that declared no paths has not taken the contract");
     assert_eq!(evidence_command_record(&resolution, &"a".repeat(40))["state"], "no_paths");
 }
+
+/// scenario-evidence-contract 3.2: the real `.platform/tasks.yaml` of this repository, read from the checkout, gives a Rust path the
+/// workspace command with its `list` and `filter`, and leaves `web/**` uncovered (SEC-D6: the web task waits for 3.3).
+#[test]
+fn the_registry_of_this_repository_covers_rust_paths_with_list_and_filter_and_leaves_web_uncovered() {
+    let registry = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.platform/tasks.yaml")).unwrap();
+    let EvidenceResolution::Resolved(commands) = resolve_evidence_commands(Some(&registry), &paths(&["apps/agent-controller/src/worker.rs", "crates/spec/src/lib.rs", "db/changelogs/0229-agent-task-evidence-binding.sql"])) else { panic!("a Rust path is not covered") };
+    assert_eq!(commands.len(), 1, "one command covers apps, crates and db");
+    let command = &commands[0];
+    assert_eq!((command.task_id.as_str(), command.command.first().map(String::as_str)), ("rust-workspace", Some("cargo")));
+    assert!(command.list.ends_with(&["--".to_owned(), "--list".to_owned()]), "{:?}", command.list);
+    let filter = command.filter.as_ref().expect("the command narrows to one test");
+    assert!(filter.argv.iter().any(|part| part == "{test}") && matches!(filter.name, spec::TestNameFormat::Identifier));
+    let EvidenceResolution::Uncovered { paths: uncovered, .. } = resolve_evidence_commands(Some(&registry), &paths(&["web/src/x.tsx"])) else { panic!("web is covered") };
+    assert_eq!(uncovered, ["web/src/x.tsx"]);
+}
