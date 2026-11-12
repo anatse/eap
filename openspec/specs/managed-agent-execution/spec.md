@@ -1,9 +1,11 @@
+# managed-agent-execution Specification
+
 ## Purpose
 
 Автономно запускать разрешённые агентские задачи в опциональном управляемом пуле,
 изолированном от основного API и совместимом с внешними workers.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Управляемое исполнение является отдельным опциональным сервисом
 <!-- id: REQ-MAE-001 -->
@@ -15,16 +17,6 @@
 #### Scenario: Controller не развёрнут
 - **WHEN** репозиторий использует external mode
 - **THEN** внешний worker продолжает claim и run без managed service
-
-### Requirement: Режим диспетчеризации задаётся для области
-<!-- id: REQ-MAE-002 -->
-Уполномоченный администратор MUST выбирать external, managed или mixed для System/
-репозитория. Более узкая настройка MUST иметь определённый приоритет. В mixed
-только один исполнитель MUST получить владение задачей через общий атомарный claim.
-
-#### Scenario: Внешний и управляемый worker получили одно событие
-- **WHEN** оба одновременно захватывают задачу в mixed mode
-- **THEN** один получает владение, второй — конфликт без второго run исполнения
 
 ### Requirement: Controller выбирает только разрешённый готовый профиль
 <!-- id: REQ-MAE-003 -->
@@ -87,15 +79,3 @@ cancel и outcome в нормализованной версии схемы. П�
 #### Scenario: Adapter заменён другой библиотекой
 - **WHEN** новый adapter проходит один contract suite
 - **THEN** controller сохраняет тот же task/run/checkpoint lifecycle без миграции внутренней сессии
-
-### Requirement: Фоновая работа ограничена и наблюдаема в покое
-<!-- id: REQ-MAE-009 -->
-Controller MUST иметь bounded concurrency, rate limits, backoff/jitter, deadlines
-и постраничную reconciliation. Метрики MUST различать idle, waiting, throttled,
-running и unhealthy. Объём файлов репозиториев MUST NOT определять частоту полного
-переобхода при отсутствии событий.
-
-#### Scenario: Много репозиториев без доступных задач
-- **WHEN** система находится в покое
-- **THEN** controller не сканирует циклически все файлы и не создаёт новые runs
-- **AND** метрики объясняют оставшуюся фоновую активность

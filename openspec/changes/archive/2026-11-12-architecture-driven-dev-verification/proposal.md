@@ -1,3 +1,5 @@
+> **Архив с неполной сборкой, 2026-11-12** (proof-driven-delivery, задачи 2.1 и 2.2). Дельта слита в `openspec/specs/architecture-driven-dev-verification/spec.md` без непостроенных требований; их текст и причина — в `unbuilt-requirements.md`.
+
 # Проверка агентской реализации на Dev по архитектурной модели
 
 ## Why
