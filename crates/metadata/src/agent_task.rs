@@ -75,6 +75,9 @@ pub enum AgentTaskBlockedReason {
     /// A coding chain stopped because the task is too large for one attempt
     /// and must be split before anyone works on it again.
     Decomposition,
+    /// scenario-evidence-contract REQ-SEC-001: adoption could not resolve a scenario the task names, or the check
+    /// context of a scenario, into one task of `.platform/tasks.yaml`. Lifted by a repeated adoption that resolves it.
+    EvidenceUnresolved,
 }
 
 impl AgentTaskBlockedReason {
@@ -83,6 +86,7 @@ impl AgentTaskBlockedReason {
             AgentTaskBlockedReason::Dependencies => "dependencies",
             AgentTaskBlockedReason::Clarification => "clarification",
             AgentTaskBlockedReason::Decomposition => "decomposition",
+            AgentTaskBlockedReason::EvidenceUnresolved => "evidence_unresolved",
         }
     }
 
@@ -91,6 +95,7 @@ impl AgentTaskBlockedReason {
             "dependencies" => Ok(AgentTaskBlockedReason::Dependencies),
             "clarification" => Ok(AgentTaskBlockedReason::Clarification),
             "decomposition" => Ok(AgentTaskBlockedReason::Decomposition),
+            "evidence_unresolved" => Ok(AgentTaskBlockedReason::EvidenceUnresolved),
             other => Err(Error::Other(format!("unknown agent_task.blocked_reason {other:?} in a stored row"))),
         }
     }
@@ -167,6 +172,20 @@ pub struct AgentTask {
     /// scheduled-task-start (REQ-STS-001): the task may start no earlier than this. While it is ahead the task is not
     /// dispatched and `claim` refuses it. `None` -- start at once.
     pub start_not_before: Option<DateTime<Utc>>,
+    /// scenario-evidence-contract REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs
+    /// each check, or why a binding could not be resolved (`spec::EvidenceBinding` as JSON). `None` when adoption bound
+    /// nothing.
+    pub evidence_binding: Option<serde_json::Value>,
+}
+
+/// One adopted task's evidence binding as adoption resolved it (see [`AgentTaskRepository::apply_evidence_bindings`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvidenceBindingUpdate {
+    pub spec_change_task_id: Uuid,
+    /// `spec::EvidenceBinding` as JSON; `None` stores NULL (nothing to bind).
+    pub binding: Option<serde_json::Value>,
+    /// The binding has an entry that blocks the task.
+    pub blocking: bool,
 }
 
 /// How far ahead a start time may be set (REQ-STS-001): a typo in the year must not hide a task for good.
@@ -238,6 +257,13 @@ pub trait AgentTaskRepository: Send + Sync {
         author_subject: &str,
         spec_change_task_ids: &[Uuid],
     ) -> Result<Vec<AgentTask>>;
+
+    /// Stores what each adopted task of `repository_change_id` proves (REQ-SEC-001) and moves the task by it, without
+    /// touching a task that is under way. A blocking binding blocks an `open` task, or one blocked only by its
+    /// dependencies, with `evidence_unresolved`; a non-blocking binding lifts that block, back to `open` or, with an
+    /// unfinished blocker, to `dependencies`. A task blocked for clarification or decomposition, a claimed one and a done
+    /// one keep their state and only take the binding. Repeatable: a repeated adoption re-resolves.
+    async fn apply_evidence_bindings(&self, repository_change_id: Uuid, updates: &[EvidenceBindingUpdate]) -> Result<()>;
 
     async fn get(&self, id: Uuid) -> Result<AgentTask>;
 
@@ -486,6 +512,7 @@ struct Row {
     skill_tags: Vec<String>,
     blocked_reason: Option<String>,
     start_not_before: Option<DateTime<Utc>>,
+    evidence_binding: Option<serde_json::Value>,
 }
 
 fn row_to_task(row: Row) -> Result<AgentTask> {
@@ -510,11 +537,12 @@ fn row_to_task(row: Row) -> Result<AgentTask> {
         skill_tags: row.skill_tags,
         blocked_reason: row.blocked_reason.as_deref().map(AgentTaskBlockedReason::parse).transpose()?,
         start_not_before: row.start_not_before,
+        evidence_binding: row.evidence_binding,
     })
 }
 
 const TASK_COLUMNS: &str =
-    "id, revision, attempt_generation, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at, spec_change_task_id, repository_change_id, merge_request_id, skill_tags, blocked_reason, start_not_before";
+    "id, revision, attempt_generation, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at, spec_change_task_id, repository_change_id, merge_request_id, skill_tags, blocked_reason, start_not_before, evidence_binding";
 
 /// Qualifies every column with a table alias, so `TASK_COLUMNS` can be
 /// reused in the joined reads without `id`/`status`/`created_at` turning
@@ -852,6 +880,38 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
             .await
             .map_err(|e| Error::Other(format!("failed to read adopted OpenSpec tasks: {e}")))?;
         rows.into_iter().map(row_to_task).collect()
+    }
+
+    async fn apply_evidence_bindings(&self, repository_change_id: Uuid, updates: &[EvidenceBindingUpdate]) -> Result<()> {
+        let unblocked = unblocked_predicate();
+        for update in updates {
+            sqlx::query("UPDATE agent_task SET evidence_binding = $3, updated_at = now() WHERE spec_change_task_id = $1 AND repository_change_id = $2")
+                .bind(update.spec_change_task_id)
+                .bind(repository_change_id)
+                .bind(&update.binding)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| Error::Other(format!("failed to store the evidence binding of a task: {e}")))?;
+            let query = if update.blocking {
+                "UPDATE agent_task SET status = 'blocked', blocked_reason = 'evidence_unresolved', updated_at = now() \
+                 WHERE spec_change_task_id = $1 AND repository_change_id = $2 \
+                   AND (status = 'open' OR (status = 'blocked' AND blocked_reason = 'dependencies'))"
+                    .to_owned()
+            } else {
+                format!(
+                    "UPDATE agent_task SET status = CASE WHEN {unblocked} THEN 'open' ELSE 'blocked' END, \
+                            blocked_reason = CASE WHEN {unblocked} THEN NULL ELSE 'dependencies' END, updated_at = now() \
+                     WHERE spec_change_task_id = $1 AND repository_change_id = $2 AND status = 'blocked' AND blocked_reason = 'evidence_unresolved'"
+                )
+            };
+            sqlx::query(sqlx::AssertSqlSafe(query))
+                .bind(update.spec_change_task_id)
+                .bind(repository_change_id)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| Error::Other(format!("failed to move a task by its evidence binding: {e}")))?;
+        }
+        Ok(())
     }
 
     async fn get(&self, id: Uuid) -> Result<AgentTask> {
@@ -1379,6 +1439,62 @@ mod tests {
         assert_eq!(numbers(&none), vec!["1.1", "1.2"], "naming no line adds no line");
         let later = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "subset-change", "adopter", &ids[2..]).await.unwrap();
         assert_eq!(numbers(&later), vec!["1.1", "1.2", "2.1"], "a later call adds the line it names");
+    }
+
+    /// REQ-SEC-001: a blocking evidence binding blocks an `open` task and lifts again on a repeated adoption; a task blocked by
+    /// a dependency returns to `dependencies`, not `open`, while its blocker is unfinished; a task under way keeps its state.
+    #[tokio::test]
+    async fn an_evidence_binding_blocks_and_lifts_a_task_without_touching_work_under_way() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let implementation_repo = make_repo(&pool).await;
+        let spec_repo = make_repo(&pool).await;
+        let (system_id, spec_change_id, repository_change_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')").bind(system_id).bind(format!("evb-{system_id}")).bind(format!("evb_{}", &system_id.simple().to_string()[..16])).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'sha')").bind(spec_repo.as_uuid()).bind(system_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'evb-change', 'sha')").bind(spec_change_id).bind(system_id).bind(spec_repo.as_uuid()).execute(&pool).await.unwrap();
+        let mut ids = Vec::new();
+        for (position, (number, text)) in [("1.1", "First (Sonnet; REQ-X-001)"), ("1.2", "Second (Sonnet; зависит от 1.1; REQ-X-001)"), ("1.3", "Third (Sonnet; REQ-X-001)")].into_iter().enumerate() {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Plan', $3, $4, false, $5)").bind(id).bind(spec_change_id).bind(number).bind(text).bind(position as i32).execute(&pool).await.unwrap();
+            ids.push(id);
+        }
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(repository_change_id).bind(spec_change_id).bind(implementation_repo.as_uuid()).execute(&pool).await.unwrap();
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "evb-change", "adopter", &ids).await.unwrap();
+        let by_line = |line: Uuid| adopted.iter().find(|task| task.spec_change_task_id == Some(line)).unwrap().id;
+        let (first, second, third) = (by_line(ids[0]), by_line(ids[1]), by_line(ids[2]));
+        let state = |id: Uuid| { let tasks = &tasks; async move { let task = tasks.get(id).await.unwrap(); (task.status, task.blocked_reason, task.evidence_binding) } };
+        let update = |line: Uuid, blocking: bool| EvidenceBindingUpdate { spec_change_task_id: line, binding: Some(serde_json::json!({"unresolved": [{"blocking": blocking}]})), blocking };
+        assert_eq!(state(first).await.0, AgentTaskStatus::Open);
+        assert_eq!(state(second).await.1, Some(AgentTaskBlockedReason::Dependencies));
+
+        // Blocking: an open task and a dependency-blocked one both wait for evidence; the binding is kept.
+        tasks.apply_evidence_bindings(repository_change_id, &[update(ids[0], true), update(ids[1], true)]).await.unwrap();
+        let (status, reason, binding) = state(first).await;
+        assert_eq!((status, reason), (AgentTaskStatus::Blocked, Some(AgentTaskBlockedReason::EvidenceUnresolved)));
+        assert_eq!(binding, Some(serde_json::json!({"unresolved": [{"blocking": true}]})));
+        assert_eq!(state(second).await.1, Some(AgentTaskBlockedReason::EvidenceUnresolved));
+
+        // Lifting: the free task is open again; the one whose blocker is unfinished returns to its dependency, not to open.
+        tasks.apply_evidence_bindings(repository_change_id, &[update(ids[0], false), update(ids[1], false)]).await.unwrap();
+        assert_eq!(state(first).await.0, AgentTaskStatus::Open);
+        let (status, reason, binding) = state(second).await;
+        assert_eq!((status, reason), (AgentTaskStatus::Blocked, Some(AgentTaskBlockedReason::Dependencies)));
+        assert_eq!(binding, Some(serde_json::json!({"unresolved": [{"blocking": false}]})));
+
+        // Work under way is never moved, only annotated.
+        tasks.claim(third, "worker").await.unwrap();
+        tasks.apply_evidence_bindings(repository_change_id, &[update(ids[2], true)]).await.unwrap();
+        let (status, reason, binding) = state(third).await;
+        assert_eq!((status, reason), (AgentTaskStatus::InProgress, None));
+        assert!(binding.is_some());
+        // A task blocked for another reason keeps that reason.
+        tasks.claim(first, "worker").await.unwrap();
+        tasks.block_for_clarification(first).await.unwrap();
+        tasks.apply_evidence_bindings(repository_change_id, &[update(ids[0], true)]).await.unwrap();
+        assert_eq!(state(first).await.1, Some(AgentTaskBlockedReason::Clarification));
+        tasks.apply_evidence_bindings(repository_change_id, &[update(ids[0], false)]).await.unwrap();
+        assert_eq!(state(first).await.1, Some(AgentTaskBlockedReason::Clarification), "lifting touches only evidence_unresolved");
     }
 
     /// REQ-TRB-005: repositories are adopted one at a time (the REST route and the MCP tool take one), so the edge whose two

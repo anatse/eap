@@ -212,3 +212,25 @@ fn repository_binding_is_extracted_and_invalid_bindings_remain_visible() {
     assert_eq!(fields.model.as_deref(), Some("Sonnet"));
     assert!(!fields.description.contains("репозиторий:"));
 }
+
+/// scenario-evidence-contract 1.2 (REQ-SEC-001): the `сценарий:` segment, read by the real `parse_tasks` from a real
+/// `tasks.md` file, not from a string typed in the test.
+#[test]
+fn a_scenario_segment_names_requirement_and_scenario_and_a_broken_one_is_kept_as_an_error() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scenario-field/tasks.md");
+    let tasks = parse_tasks(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let line = |number: &str| tasks.iter().find(|task| task.number.as_deref() == Some(number)).unwrap_or_else(|| panic!("line {number}"));
+    let names = |number: &str| line(number).fields.scenarios.iter().map(|s| (s.requirement_id.as_str(), s.name.as_str())).collect::<Vec<_>>();
+
+    assert_eq!(names("1.1"), [("REQ-X-001", "Названный сценарий")]);
+    assert_eq!(line("1.1").fields.requirements, ["REQ-X-001"]);
+    assert_eq!(line("1.1").fields.proof.as_deref(), Some("тест"), "the field does not swallow its neighbours");
+    assert!(!line("1.1").fields.description.contains("сценарий"), "a recognised field leaves the description");
+    assert_eq!(names("1.2"), [("REQ-X-001", "Первый"), ("REQ-X-002", "Второй сценарий с пробелами")]);
+    assert_eq!(line("1.2").fields.depends_on, ["1.1"]);
+    assert!(names("1.3").is_empty() && line("1.3").fields.scenario_error.is_none());
+    for broken in ["1.4", "1.5"] {
+        assert!(names(broken).is_empty(), "{broken}: a malformed segment names no scenario");
+        assert!(line(broken).fields.scenario_error.as_deref().is_some_and(|e| e.starts_with("сценарий:")), "{broken}: kept as an error");
+    }
+}

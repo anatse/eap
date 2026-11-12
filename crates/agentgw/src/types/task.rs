@@ -35,7 +35,7 @@ pub struct AgentTaskOutput {
     /// task 2.1: free-text labels a harness interprets on its own. `[]`
     /// when untagged, always present.
     pub skill_tags: Vec<String>,
-    /// Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task
+    /// Why a `blocked` task waits: `dependencies`, `clarification`, `decomposition` or `evidence_unresolved`. A task
     /// blocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
@@ -50,6 +50,10 @@ pub struct AgentTaskOutput {
     /// waits for nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dispatch_wait: Option<DispatchWaitOutput>,
+    /// REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs each check, or why a binding
+    /// is unresolved (`blocked_reason` `evidence_unresolved`). Absent when adoption bound nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_binding: Option<serde_json::Value>,
 }
 
 /// What an open task waits for before an agent starts it (the same fact REST carries as `dispatch_wait`).

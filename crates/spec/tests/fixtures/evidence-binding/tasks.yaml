@@ -1,0 +1,13 @@
+tasks:
+  - id: unit
+    type: test
+    contexts: [ci/unit]
+    command: ["cargo", "test", "-p", "spec"]
+  - id: dup-one
+    type: test
+    contexts: [ci/dup]
+    command: ["cargo", "test", "-p", "one"]
+  - id: dup-two
+    type: test
+    contexts: [ci/dup]
+    command: ["cargo", "test", "-p", "two"]

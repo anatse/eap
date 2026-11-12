@@ -333,12 +333,80 @@ pub async fn apply_adoption(
     if tasks.is_empty() {
         return Err(Error::InvalidInput("the change has no tasks to adopt".to_owned()));
     }
+    let updates = evidence_binding_updates(source, repository_change.spec_change_id, &change.source_repo_id, slug, fence.pinned_commit.as_deref(), &tasks).await;
+    let tasks = if updates.is_empty() {
+        tasks
+    } else {
+        source.agent_tasks.apply_evidence_bindings(repository_change.id, &updates).await?;
+        let mut moved = Vec::with_capacity(tasks.len());
+        for task in &tasks {
+            moved.push(source.agent_tasks.get(task.id).await?);
+        }
+        moved
+    };
     let active = source.spec.mark_repository_change_in_progress(system_id, slug, repo_id).await?;
     Ok(AdoptionApplied {
         repository_change: active,
         tasks,
         identity: fence.identity,
     })
+}
+
+/// scenario-evidence-contract REQ-SEC-001: what each adopted task proves, resolved from the delta specs, the accepted specs and
+/// `.platform/tasks.yaml` at the pinned commit. Nothing that cannot be read fails the adoption: an unreadable source reads as
+/// absent, so a scenario a task names stays unresolved and blocks that task, never the whole change.
+async fn evidence_binding_updates(
+    source: &AdoptionSourceCtx<'_>,
+    spec_change_id: Uuid,
+    source_repo_id: &RepoId,
+    slug: &str,
+    pinned: Option<&str>,
+    tasks: &[metadata::AgentTask],
+) -> Vec<metadata::EvidenceBindingUpdate> {
+    let Some(pin_oid) = pinned.and_then(|commit| Oid::new(commit.to_owned()).ok()) else { return Vec::new() };
+    let read = |path: String| {
+        let oid = pin_oid.clone();
+        async move { source.git_backend.read_blob_at_path(*source_repo_id, oid, &path).await.ok().flatten() }
+    };
+    let Some(tasks_md) = read(format!("openspec/changes/{slug}/tasks.md")).await else { return Vec::new() };
+    let Ok(parsed) = spec::parse_tasks(&String::from_utf8_lossy(&tasks_md)) else { return Vec::new() };
+    let delta = read_capabilities(source, source_repo_id, &pin_oid, &format!("openspec/changes/{slug}/specs")).await;
+    let accepted = read_capabilities(source, source_repo_id, &pin_oid, "openspec/specs").await;
+    let task_graph = read(".platform/tasks.yaml".to_owned()).await;
+
+    let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, text FROM spec_change_task WHERE spec_change_id = $1")
+        .bind(spec_change_id)
+        .fetch_all(source.db_pool)
+        .await
+        .unwrap_or_default();
+    let mut updates = Vec::new();
+    for task in tasks {
+        let Some(task_id) = task.spec_change_task_id else { continue };
+        let Some((_, text)) = rows.iter().find(|(id, _)| *id == task_id) else { continue };
+        let Some(line) = parsed.iter().find(|line| line.text == *text) else { continue };
+        let binding = spec::bind_task_evidence(&line.fields, &delta, &accepted, task_graph.as_deref());
+        updates.push(metadata::EvidenceBindingUpdate {
+            spec_change_task_id: task_id,
+            blocking: binding.blocking_reason().is_some(),
+            binding: if binding.is_empty() { None } else { serde_json::to_value(&binding).ok() },
+        });
+    }
+    updates
+}
+
+/// Every `<dir>/<capability>/spec.md` that parses, at `commit`.
+async fn read_capabilities(source: &AdoptionSourceCtx<'_>, repo: &RepoId, commit: &Oid, dir: &str) -> Vec<spec::Capability> {
+    let Ok(Some(entries)) = source.git_backend.list_tree(*repo, commit.clone(), dir).await else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in entries.into_iter().filter(|entry| entry.is_dir) {
+        let path = format!("{dir}/{}/spec.md", entry.name);
+        if let Ok(Some(blob)) = source.git_backend.read_blob_at_path(*repo, commit.clone(), &path).await
+            && let Ok(capability) = spec::parse(&entry.name, &String::from_utf8_lossy(&blob))
+        {
+            out.push(capability);
+        }
+    }
+    out
 }
 
 fn unknown_line() -> String {

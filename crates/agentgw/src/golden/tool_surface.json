@@ -102,7 +102,7 @@
           "type": "string"
         },
         "blocked_reason": {
-          "description": "Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
+          "description": "Why a `blocked` task waits: `dependencies`, `clarification`, `decomposition` or `evidence_unresolved`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
           "type": [
             "string",
             "null"
@@ -146,6 +146,9 @@
             }
           ],
           "description": "REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it\nwaits for nothing."
+        },
+        "evidence_binding": {
+          "description": "REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs each check, or why a binding\nis unresolved (`blocked_reason` `evidence_unresolved`). Absent when adoption bound nothing."
         },
         "id": {
           "format": "uuid",
@@ -270,7 +273,7 @@
               "type": "string"
             },
             "blocked_reason": {
-              "description": "Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
+              "description": "Why a `blocked` task waits: `dependencies`, `clarification`, `decomposition` or `evidence_unresolved`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
               "type": [
                 "string",
                 "null"
@@ -314,6 +317,9 @@
                 }
               ],
               "description": "REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it\nwaits for nothing."
+            },
+            "evidence_binding": {
+              "description": "REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs each check, or why a binding\nis unresolved (`blocked_reason` `evidence_unresolved`). Absent when adoption bound nothing."
             },
             "id": {
               "format": "uuid",
@@ -925,7 +931,7 @@
           "type": "string"
         },
         "blocked_reason": {
-          "description": "Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
+          "description": "Why a `blocked` task waits: `dependencies`, `clarification`, `decomposition` or `evidence_unresolved`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
           "type": [
             "string",
             "null"
@@ -969,6 +975,9 @@
             }
           ],
           "description": "REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it\nwaits for nothing."
+        },
+        "evidence_binding": {
+          "description": "REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs each check, or why a binding\nis unresolved (`blocked_reason` `evidence_unresolved`). Absent when adoption bound nothing."
         },
         "id": {
           "format": "uuid",
@@ -1150,7 +1159,7 @@
           "type": "string"
         },
         "blocked_reason": {
-          "description": "Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
+          "description": "Why a `blocked` task waits: `dependencies`, `clarification`, `decomposition` or `evidence_unresolved`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
           "type": [
             "string",
             "null"
@@ -1194,6 +1203,9 @@
             }
           ],
           "description": "REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it\nwaits for nothing."
+        },
+        "evidence_binding": {
+          "description": "REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs each check, or why a binding\nis unresolved (`blocked_reason` `evidence_unresolved`). Absent when adoption bound nothing."
         },
         "id": {
           "format": "uuid",
@@ -1646,7 +1658,7 @@
           "type": "string"
         },
         "blocked_reason": {
-          "description": "Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
+          "description": "Why a `blocked` task waits: `dependencies`, `clarification`, `decomposition` or `evidence_unresolved`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
           "type": [
             "string",
             "null"
@@ -1690,6 +1702,9 @@
             }
           ],
           "description": "REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it\nwaits for nothing."
+        },
+        "evidence_binding": {
+          "description": "REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs each check, or why a binding\nis unresolved (`blocked_reason` `evidence_unresolved`). Absent when adoption bound nothing."
         },
         "id": {
           "format": "uuid",
@@ -2994,7 +3009,7 @@
           "type": "string"
         },
         "blocked_reason": {
-          "description": "Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
+          "description": "Why a `blocked` task waits: `dependencies`, `clarification`, `decomposition` or `evidence_unresolved`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
           "type": [
             "string",
             "null"
@@ -3038,6 +3053,9 @@
             }
           ],
           "description": "REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it\nwaits for nothing."
+        },
+        "evidence_binding": {
+          "description": "REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs each check, or why a binding\nis unresolved (`blocked_reason` `evidence_unresolved`). Absent when adoption bound nothing."
         },
         "id": {
           "format": "uuid",
@@ -4800,7 +4818,7 @@
               "type": "string"
             },
             "blocked_reason": {
-              "description": "Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
+              "description": "Why a `blocked` task waits: `dependencies`, `clarification`, `decomposition` or `evidence_unresolved`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
               "type": [
                 "string",
                 "null"
@@ -4844,6 +4862,9 @@
                 }
               ],
               "description": "REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it\nwaits for nothing."
+            },
+            "evidence_binding": {
+              "description": "REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs each check, or why a binding\nis unresolved (`blocked_reason` `evidence_unresolved`). Absent when adoption bound nothing."
             },
             "id": {
               "format": "uuid",
@@ -7039,6 +7060,22 @@
           ],
           "type": "object"
         },
+        "ScenarioRef": {
+          "description": "A scenario a task line names with `сценарий: REQ-X-001 «Scenario name»` (scenario-evidence-contract REQ-SEC-001).",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "requirement_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "requirement_id",
+            "name"
+          ],
+          "type": "object"
+        },
         "SpecChangeDeltaOutput": {
           "properties": {
             "capability_key": {
@@ -7135,6 +7172,20 @@
               },
               "type": "array"
             },
+            "scenario_error": {
+              "description": "A `сценарий:` segment that does not read as `REQ-ID «name»`; kept so adoption blocks the task instead of\nsilently proving something else.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scenarios": {
+              "description": "Scenarios the line names with `сценарий:`; empty when it names none (the task then proves the scenarios of\nits requirements that declare a check).",
+              "items": {
+                "$ref": "#/$defs/ScenarioRef"
+              },
+              "type": "array"
+            },
             "section": {
               "type": [
                 "string",
@@ -7157,7 +7208,8 @@
             "description",
             "requirements",
             "depends_on",
-            "evidence"
+            "evidence",
+            "scenarios"
           ],
           "type": "object"
         }
@@ -7290,6 +7342,50 @@
           "required": [
             "status",
             "events"
+          ],
+          "type": "object"
+        },
+        "DispatchEvaluationProjection": {
+          "properties": {
+            "excluded_candidates": {
+              "items": {
+                "$ref": "#/$defs/ExcludedCandidateCount"
+              },
+              "type": "array"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            },
+            "updated_at": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "reason",
+            "excluded_candidates",
+            "updated_at"
+          ],
+          "type": "object"
+        },
+        "ExcludedCandidateCount": {
+          "properties": {
+            "count": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reason",
+            "count"
           ],
           "type": "object"
         },
@@ -7438,6 +7534,17 @@
         "diagnostics": {
           "$ref": "#/$defs/DiagnosticProjection",
           "description": "`not_loaded` means another history page can still contain diagnostics."
+        },
+        "dispatch_evaluation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DispatchEvaluationProjection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Sanitized reason the dispatcher is still waiting, including only aggregate exclusion categories."
         },
         "events": {
           "items": {
@@ -8006,7 +8113,7 @@
               "type": "string"
             },
             "blocked_reason": {
-              "description": "Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
+              "description": "Why a `blocked` task waits: `dependencies`, `clarification`, `decomposition` or `evidence_unresolved`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
               "type": [
                 "string",
                 "null"
@@ -8050,6 +8157,9 @@
                 }
               ],
               "description": "REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it\nwaits for nothing."
+            },
+            "evidence_binding": {
+              "description": "REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs each check, or why a binding\nis unresolved (`blocked_reason` `evidence_unresolved`). Absent when adoption bound nothing."
             },
             "id": {
               "format": "uuid",
@@ -9641,7 +9751,7 @@
               "type": "string"
             },
             "blocked_reason": {
-              "description": "Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
+              "description": "Why a `blocked` task waits: `dependencies`, `clarification`, `decomposition` or `evidence_unresolved`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
               "type": [
                 "string",
                 "null"
@@ -9685,6 +9795,9 @@
                 }
               ],
               "description": "REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it\nwaits for nothing."
+            },
+            "evidence_binding": {
+              "description": "REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs each check, or why a binding\nis unresolved (`blocked_reason` `evidence_unresolved`). Absent when adoption bound nothing."
             },
             "fields": {
               "anyOf": [
@@ -9851,6 +9964,22 @@
           ],
           "type": "object"
         },
+        "ScenarioRef": {
+          "description": "A scenario a task line names with `сценарий: REQ-X-001 «Scenario name»` (scenario-evidence-contract REQ-SEC-001).",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "requirement_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "requirement_id",
+            "name"
+          ],
+          "type": "object"
+        },
         "TaskFields": {
           "description": "The fields read from one task line. `description` is the line with every\nrecognised part removed; everything else is what was removed.",
           "properties": {
@@ -9911,6 +10040,20 @@
               },
               "type": "array"
             },
+            "scenario_error": {
+              "description": "A `сценарий:` segment that does not read as `REQ-ID «name»`; kept so adoption blocks the task instead of\nsilently proving something else.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scenarios": {
+              "description": "Scenarios the line names with `сценарий:`; empty when it names none (the task then proves the scenarios of\nits requirements that declare a check).",
+              "items": {
+                "$ref": "#/$defs/ScenarioRef"
+              },
+              "type": "array"
+            },
             "trap": {
               "type": [
                 "string",
@@ -9922,7 +10065,8 @@
             "description",
             "requirements",
             "depends_on",
-            "evidence"
+            "evidence",
+            "scenarios"
           ],
           "type": "object"
         }
@@ -10553,7 +10697,7 @@
               "type": "string"
             },
             "blocked_reason": {
-              "description": "Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
+              "description": "Why a `blocked` task waits: `dependencies`, `clarification`, `decomposition` or `evidence_unresolved`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
               "type": [
                 "string",
                 "null"
@@ -10597,6 +10741,9 @@
                 }
               ],
               "description": "REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it\nwaits for nothing."
+            },
+            "evidence_binding": {
+              "description": "REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs each check, or why a binding\nis unresolved (`blocked_reason` `evidence_unresolved`). Absent when adoption bound nothing."
             },
             "id": {
               "format": "uuid",
@@ -11441,7 +11588,7 @@
               "type": "string"
             },
             "blocked_reason": {
-              "description": "Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
+              "description": "Why a `blocked` task waits: `dependencies`, `clarification`, `decomposition` or `evidence_unresolved`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
               "type": [
                 "string",
                 "null"
@@ -11485,6 +11632,9 @@
                 }
               ],
               "description": "REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it\nwaits for nothing."
+            },
+            "evidence_binding": {
+              "description": "REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs each check, or why a binding\nis unresolved (`blocked_reason` `evidence_unresolved`). Absent when adoption bound nothing."
             },
             "id": {
               "format": "uuid",
@@ -13448,7 +13598,7 @@
           "type": "string"
         },
         "blocked_reason": {
-          "description": "Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
+          "description": "Why a `blocked` task waits: `dependencies`, `clarification`, `decomposition` or `evidence_unresolved`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
           "type": [
             "string",
             "null"
@@ -13492,6 +13642,9 @@
             }
           ],
           "description": "REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it\nwaits for nothing."
+        },
+        "evidence_binding": {
+          "description": "REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs each check, or why a binding\nis unresolved (`blocked_reason` `evidence_unresolved`). Absent when adoption bound nothing."
         },
         "id": {
           "format": "uuid",
@@ -13678,7 +13831,7 @@
           "type": "string"
         },
         "blocked_reason": {
-          "description": "Why a `blocked` task waits: `dependencies`, `clarification` or `decomposition`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
+          "description": "Why a `blocked` task waits: `dependencies`, `clarification`, `decomposition` or `evidence_unresolved`. A task\nblocked for decomposition returns to the queue only by a person's action (REQ-ACI-017).",
           "type": [
             "string",
             "null"
@@ -13722,6 +13875,9 @@
             }
           ],
           "description": "REQ-STS-005: what an `open` task waits for: `scheduled` (its start time) or `queued` (with the reason); absent when it\nwaits for nothing."
+        },
+        "evidence_binding": {
+          "description": "REQ-SEC-001: the scenarios this task proves and the `.platform/tasks.yaml` task that runs each check, or why a binding\nis unresolved (`blocked_reason` `evidence_unresolved`). Absent when adoption bound nothing."
         },
         "id": {
           "format": "uuid",
