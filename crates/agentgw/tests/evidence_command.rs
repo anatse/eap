@@ -76,6 +76,8 @@ fn the_registry_of_this_repository_covers_rust_paths_with_list_and_filter_and_le
     assert_eq!(commands.len(), 1, "one command covers apps, crates and db");
     let command = &commands[0];
     assert_eq!((command.task_id.as_str(), command.command.first().map(String::as_str)), ("rust-workspace", Some("cargo")));
+    // The platform's validation runs every task of the registry; this one must only build, not run the whole suite.
+    assert!(command.command.iter().any(|part| part == "--no-run"), "{:?}", command.command);
     assert!(command.list.ends_with(&["--".to_owned(), "--list".to_owned()]), "{:?}", command.list);
     let filter = command.filter.as_ref().expect("the command narrows to one test");
     assert!(filter.argv.iter().any(|part| part == "{test}") && matches!(filter.name, spec::TestNameFormat::Identifier));
