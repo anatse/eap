@@ -7,11 +7,13 @@ runner.py is what these tests see (moved from context-ab-eval/evidence/3.1-runne
 """
 import importlib.util
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).parent
+sys.dont_write_bytecode = True  # no __pycache__ next to the tool in the checkout
 spec = importlib.util.spec_from_file_location("runner", HERE / "runner.py")
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
