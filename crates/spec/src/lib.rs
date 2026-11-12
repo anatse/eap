@@ -74,7 +74,7 @@ pub use product_process::{parse_product_process, validate_product_process, Parse
 pub use task_graph::{
     bind_scenario_tasks, declared_task_checks, parse_repository_task_graph, DeclaredCheckError, scenario_key, select_scenario_tasks, RepositoryTask,
     RepositoryTaskGraph, ScenarioTaskBinding, ScenarioTaskExecution, TaskBindingError,
-    TaskBindingStatus,
+    TaskBindingStatus, TestFilter, TestNameFormat, TEST_PLACEHOLDER,
 };
 pub use task_result::{canonical_context, persist_task_result, persist_task_result_for_contexts, RepositoryTaskArtifact, RepositoryTaskResult, RepositoryTaskResultError, MAX_LOGS_BYTES};
 pub use proposal_check::{check_proposal, check_proposal_with_scope, check_sources, requirement_ids_in, ProposalFiles, ProposalProblem, SourceLedger};

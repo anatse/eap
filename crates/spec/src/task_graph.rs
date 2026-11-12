@@ -25,7 +25,35 @@ pub struct RepositoryTask {
     pub network: Option<String>,
     pub cache: Option<String>,
     pub artifacts: Vec<String>,
+    /// scenario-evidence-contract REQ-SEC-002 (SEC-D2): the paths (globs) this test command covers.
+    pub paths: Vec<String>,
+    /// How to run this command for one test only; `None` when the task does not say.
+    pub filter: Option<TestFilter>,
+    /// An argv that prints the names of the command's tests; empty when the task does not say.
+    pub list: Vec<String>,
 }
+
+/// REQ-SEC-002: an argv template that narrows a test command to one test. `{test}` stands for the test's name, as a
+/// whole argument or inside one (`--grep={test}`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestFilter {
+    pub argv: Vec<String>,
+    pub name: TestNameFormat,
+}
+
+/// The form of the name put in place of `{test}`: the command declares it (MRH D7 option a, moved into the registry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TestNameFormat {
+    /// A path-like identifier such as `tests::a_b`.
+    Identifier,
+    /// Free text such as a test title.
+    Text,
+}
+
+/// The placeholder a `filter` argv must carry.
+pub const TEST_PLACEHOLDER: &str = "{test}";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryTaskGraph {
@@ -90,7 +118,10 @@ struct TaskFile {
     tasks: Vec<TaskRecord>,
 }
 
+/// An unknown task field is refused (scenario-evidence-contract 1.1, user decision 2026-11-12): before, serde dropped
+/// it silently, so a misspelt `filter` would have meant "no filter" without a word.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TaskRecord {
     id: String,
     #[serde(rename = "type")]
@@ -114,6 +145,12 @@ struct TaskRecord {
     cache: Option<String>,
     #[serde(default)]
     artifacts: Vec<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    filter: Option<TestFilter>,
+    #[serde(default)]
+    list: Vec<String>,
 }
 
 /// Parse the repository-owned task graph, checking its references and returning
@@ -160,6 +197,23 @@ pub fn parse_repository_task_graph(bytes: &[u8]) -> Result<RepositoryTaskGraph, 
                 "task {} declares an invalid check context",
                 task.id
             ));
+        }
+        if (!task.paths.is_empty() || task.filter.is_some() || !task.list.is_empty()) && task.task_type != "test" {
+            return Err(format!("task {} declares paths, filter or list, which only a test task may declare", task.id));
+        }
+        if task.paths.iter().any(|path| path.trim().is_empty()) {
+            return Err(format!("task {} declares an empty path", task.id));
+        }
+        if let Some(filter) = &task.filter {
+            if filter.argv.first().is_none_or(|program| program.is_empty()) {
+                return Err(format!("task {} filter argv must not be empty", task.id));
+            }
+            if !filter.argv.iter().any(|argument| argument.contains(TEST_PLACEHOLDER)) {
+                return Err(format!("task {} filter argv must carry {TEST_PLACEHOLDER} where the test name goes", task.id));
+            }
+        }
+        if task.list.first().is_some_and(String::is_empty) {
+            return Err(format!("task {} list command must not start with an empty program", task.id));
         }
         let mut services = BTreeSet::new();
         for service in &task.services {
@@ -225,6 +279,9 @@ pub fn parse_repository_task_graph(bytes: &[u8]) -> Result<RepositoryTaskGraph, 
             network: task.network,
             cache: task.cache,
             artifacts: task.artifacts,
+            paths: task.paths,
+            filter: task.filter,
+            list: task.list,
         })
         .collect();
     Ok(RepositoryTaskGraph { tasks })

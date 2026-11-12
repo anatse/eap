@@ -1,0 +1,5 @@
+tasks:
+  - id: unit
+    type: test
+    command: ["cargo", "test", "--locked", "-p", "spec"]
+    no_such_field: true
