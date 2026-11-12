@@ -3,6 +3,122 @@
 Единый вход для людей и агентов. Отсюда видно, что уже принято, что в работе,
 в каком порядке это делается и какие решения ждут человека.
 
+## Курс: доставка с доказательством
+
+Принят 2026-11-12, change [`proof-driven-delivery`](./changes/proof-driven-delivery/design.md)
+(решения PDD-D1…D18). Этот раздел — выжимка; нормативен `design.md`.
+
+**Тезис.** Платформа ведёт продуктовое изменение от намерения до развёртывания в контурах
+заказчика. Каждый переход разрешает детерминированное доказательство, а работу стадий выполняют
+слабые модели в закрытом контуре.
+
+**Метрика.** Сквозная: доля намерений, дошедших до развёртывания в целевом контуре без участия
+человека вне объявленных гейтов, и стоимость одного такого намерения. Для стадии `coding` — пара
+чисел на регресс-наборе: доля задач, дошедших до принятого результата без человека, и стоимость
+принятого результата (REQ-MAR-010). Базовой линии пока нет; её измеряет P0.
+
+**Не-цели.** Универсальный харнесс для сильных моделей; развитие git-хостинга (регион,
+отказоустойчивость); «кабина» ручного управления агентами; долгосрочная память и граф знаний;
+собственный движок развёртывания; внешние многоагентные backend'ы. Не-цель значит «не сейчас и не
+за счёт метрики»; вернуть её можно новым решением с фактом.
+
+**Правила.**
+
+- *Правило отсечения.* Change живёт, если двигает метрику или снимает названный блокер к ней.
+  Proposal называет, какое число двигает и как это измерят.
+- *Сначала нить, потом глубина.* Сквозной путь строится тонким; глубина — только в стадии,
+  которую воронка показала узким местом.
+- *Лимит.* Одновременно в работе не больше четырёх change'ей **плана** (P, L, V). Change'и
+  «достроить дыры» и «продолжить» из таблиц ниже в лимит не входят (решение пользователя
+  2026-11-12).
+- *Архивация без задержки.* Построенное поведение не живёт вне `openspec/specs/`.
+- *Измерение до и после.* Один живой прогон доказывает механику, а не пользу.
+- *Условие пересмотра.* Не сдвинулась метрика к сроку — пересматривается тезис, а не растёт число
+  change'ей.
+
+### План
+
+Три линии. P углубляет `coding` (сейчас узкое место), L встраивает процесс и тянет нить от
+намерения до развёртывания, V строит проверку и решение о продвижении. Первая четвёрка: P0, L0,
+P1, V0.
+
+| № | Change (рабочее имя) | Что даёт | Состояние |
+|---|---|---|---|
+| P0 | `delivery-benchmark` | Регресс-набор, база обоих чисел метрики | не создан (задача 3.1) |
+| P1 | `scenario-evidence-contract` | Доказательство задаёт задача, а не модель; проверка до первого вызова модели | не создан (3.2) |
+| P2 | `strong-model-upfront` | Одна консультация сильной модели в начале `write_test` | не создан, после P0–P1 |
+| P3 | `parallel-first-round` | Параллельные первые попытки, судья детерминирован | не создан, после P0–P1 |
+| P4 | `dispatch-explain` | Ответ «что выберется и почему не запустится» | не создан, после P0–P1 |
+| P5 | `replaceable-hosting` | SPI git-хостинга; сначала design и spike | не создан, после P0–P2 |
+| L0 | `process-as-spine` | Процесс — путь работы на всех трёх путях исполнения | не создан (3.3) |
+| L1 | `lifecycle-thread` | Сквозной прогон от намерения до приёмки | не создан, после L0 |
+| L2 | `contour-deployment` | Стадии развёртывания, контур — объявленный ресурс | не создан, после L1 |
+| V0 | `verification-crew` | Проверяющие агенты, допуск по набору с внесёнными дефектами | не создан (3.4) |
+| V1 | `promotion-gate` | Переход требует пакета и рекомендации группы | не создан, после V0 и L2 |
+
+Таблица честно пуста: пока Opus не создал change'и (задачи 3.1–3.4 курса), в работе по плану
+нет ни одного. Строки получают состояние, когда change появляется в `openspec/changes/`.
+
+Порядок: P0 и L0 параллельно и первыми; V0 сразу после P0; L2 после L1; V1 после V0 и L2.
+Гигиена рядом, не change плана: гейт архивации, генерация таблиц этого файла из платформы.
+
+### Change'и в работе
+
+Каталоги `openspec/changes/` на 2026-11-12, кроме `archive/` и самого `proof-driven-delivery`.
+Соответствие таблиц каталогу проверяется при каждой правке этого файла.
+
+**Продолжить (7)** — служат метрике или входят в план; состояние задач смотреть на платформе
+(`list_change_tasks`), а не по флажкам `tasks.md`.
+
+| Change | Роль в курсе |
+|---|---|
+| `context-ab-eval` | Стенд и оценщик метрики; основа P0 |
+| `managed-agent-operability` | 6.10 — определение стоимости принятого результата; 2.2 — основа P4; 3.2 и 8.1 заморожены внутри change'а |
+| `managed-retry-handoff` | Сужен (PDD-D16): остаются 1.x, 2.1, 2.2, 3.1, 4.1, 5.x; REQ-ACI-039 уходит в P1 |
+| `write-test-stubs` | Построено; живой прогон переносится в P0, затем архив |
+| `agent-coding-iteration` | Расщепляется (задача 2.3): REQ-ACI-001…024 в архив, 6.1–6.4 заморожены, живые прогоны заменяет P0 |
+| `ai-product-lifecycle-workbench` | Каркас цикла, основа L0; внешние backend'ы (4.8, 5.2, 5.3) заморожены внутри change'а |
+| `mvp-ai-programming-path` | 7.1 — замер воронки L1; 4.5 — часть L0 |
+
+**Достроить и заархивировать** — построено, кроме названной дыры. Вне лимита четырёх.
+
+| Change | Дыра |
+|---|---|
+| `model-deployment-token-budget` | 5.3 документация |
+| `repo-agent-run-action-budget` | 1.4 документация и сквозной тест (старт 2026-11-24) |
+| `agent-run-action-scoped-protection` | оставшаяся задача 3.1 |
+| `evidence-confirmation-without-row` | оставшаяся задача |
+| `write-test-visibility` | дельта REQ-ACI-033 идёт в `agent-coding-iteration`; архив после задачи 2.3 |
+
+**Заморожено (14)** — концепции не противоречит, но не сейчас. Открытые задачи отменены
+(`evidence/2.4-cancelled-tasks.md`). Возврат только по названному условию.
+
+| Change | Условие возврата |
+|---|---|
+| `intra-region-redundancy` | Требование заказчика к SLO хостинга (PDD-D2) |
+| `trustworthy-read-region` | То же |
+| `repository-home-region` | То же |
+| `intent-traceability` | В составе L1, когда нить дойдёт до связи намерения с результатом |
+| `durable-validation-runtime` | В составе V0, когда проверяющим понадобятся долгие прогоны |
+| `agent-profiles-and-access` | Пилот у заказчика |
+| `agent-authored-proposal` | Воронка L1 покажет стадию `specification` узким местом |
+| `propose-role-quality` | Вместе с `agent-authored-proposal` |
+| `model-provider-admin` | Допуск роли `propose` понадобится на пути «задача → MR» |
+| `explore-answer-quality` | Explore войдёт в путь метрики |
+| `explorer-answer-shows-model` | Малый; можно отдать слабой модели как задачу набора P0 |
+| `public-dialogs` | Диалоги войдут в путь метрики |
+| `task-webhooks` | Заказчику понадобятся исходящие события |
+| `build-log-console` | Журнал сборки станет блокером метрики |
+
+Заархивированы 2026-11-12 в рамках курса: `architecture-v2` (дорожная карта Ф6–Ф9 заменена
+планом, PDD-D17), `managed-agent-execution` и `architecture-driven-dev-verification` (без
+непостроенных REQ-MAE-002, REQ-MAE-009, REQ-ADV-007; см. `unbuilt-requirements.md` в архиве) и
+ещё 14 построенных change'ей. Отозваны и перенесены в архив без слияния дельты:
+`openrouter-propose-reliability`, `audit-improvements`, `conversation-full-log`,
+`build-identity-smoke`. Раньше, 2026-09-09/10, архивированы `align-openspec-with-upstream`
+(без слияния: менял конвенции), `add-working-agreement-tool`, `agent-writes-carry-their-trace` и
+другие; подробности — в `archive/`.
+
 ## Как здесь работают
 
 **Нормативная форма — capability
@@ -37,8 +153,8 @@
 | `openspec/changes/archive/` | Завершённые change'ы; их дельта слита в `specs/` |
 | `openspec/config.yaml` | `context` — инжектируется во все артефакты; `rules` — ограничения по типам артефактов |
 
-**Правило архивации:** change архивируется, когда его `tasks.md` отмечен
-полностью — дельта сливается в `openspec/specs/<capability>/spec.md`, каталог
+**Правило архивации:** change архивируется сразу, когда все его задачи на платформе
+закрыты с доказательством (флажки `tasks.md` не доказательство) — дельта сливается в `openspec/specs/<capability>/spec.md`, каталог
 переезжает в `archive/<дата>-<имя>/`. Пока change не заархивирован, его
 требования не являются принятой правдой.
 
@@ -53,84 +169,62 @@ change самодостаточен. Порядок фиксируется в д
 
 | Capability | Требований | Откуда |
 |---|---|---|
-| `agent-native-sdd` | 38 | архив (6 change'ов) |
-| `operational-resource-efficiency` | 9 | архив (2 change'а) |
-| `agent-working-agreement` | 10 | правила работы в нормативной форме |
-| `pilot-execution` | 6 | архив `pilot-ready-agent-control-plane` |
-| `code-review` | 6 | архив `mr-mergeability-status` |
-| `agent-execution-policy` | 1 | архив `monorepo-agent-path-policy` |
+| `acceptance-scenario-execution` | 3 | ранее принятая capability |
+| `agent-branch-update` | 3 | архив `propose-onto-existing-branch` (2026-11-12) |
 | `agent-coding-iteration` | 6 | архив `model-limit-continuation` (REQ-ACI-025…030; остальное — в change `agent-coding-iteration`) |
-| `scheduled-task-start` | 6 | архив `scheduled-task-start` (REQ-STS-001…006) |
+| `agent-execution-policy` | 9 | архивы `monorepo-agent-path-policy` и `agent-task-orchestration` (2026-11-12) |
+| `agent-native-sdd` | 38 | архив (6 change'ов) |
+| `agent-observability` | 3 | ранее принятая capability |
+| `agent-run-journal` | 7 | архив `agent-images-and-run-journal` (REQ-ARJ-001…006, 009) |
+| `agent-run-liveness` | 2 | архив `stale-created-runs` (REQ-SCR-001…002) |
+| `agent-runtime` | 3 | архив `agent-runtime` (REQ-ART-001…003) |
+| `agent-runtime-images` | 9 | архив `agent-images-and-run-journal` (REQ-ARI-001…007), `registry-pull-secret` (REQ-ARI-008), `registry-bearer-auth` (REQ-ARI-009) и `registry-auth-followups` (уточнения REQ-ARI-008 и 009) |
+| `agent-task-history` | 2 | архив `agent-images-and-run-journal` (REQ-ATH-001…002) |
+| `agent-tool-skills` | 5 | архив `agent-tool-skills` (2026-11-12) |
+| `agent-work-continuity` | 10 | архив `agent-work-continuity` (2026-11-12) |
+| `agent-working-agreement` | 10 | правила работы в нормативной форме |
+| `architecture-driven-dev-verification` | 7 | архив `architecture-driven-dev-verification` (2026-11-12); REQ-ADV-007 не построен и в спеку не слит |
 | `cancelled-task-reopen` | 3 | архив `reopen-cancelled-task` (REQ-RCT-001…003) |
+| `change-set-orchestration` | 4 | архив `multi-repo-orchestration` (REQ-MRO-001…004) |
+| `code-review` | 13 | архивы `mr-mergeability-status` и `review-work-items` (2026-11-12) |
+| `condition-to-requires` | 5 | архивы `condition-to-requires` (REQ-CTR-007…009) и `checks-by-check-runs` (REQ-CTR-010, 011; REQ-CTR-007 изменён) |
+| `context-fabric` | 6 | архивы `context-fabric` и `locate-economy` (2026-11-12) |
+| `conversation-dialogue` | 5 | архив `conversation-dialogue` (2026-11-12) |
+| `engineering-change` | 4 | архив `engineering-change` (REQ-ENC-001…004) |
+| `evidence-gated-transitions` | 3 | архив `evidence-gated-transitions` (REQ-EGT-001…003) |
+| `evidence-graph` | 5 | архив `evidence-graph` (REQ-EVG-001…005) |
+| `evidence-human-kinds` | 3 | ранее принятая capability |
+| `evidence-producers` | 4 | архив `evidence-producers` (REQ-EVP-001…004; REQ-EVP-003 изменён архивом `review-approval-covers-ancestors` 2026-10-30: одно одобрение головы MR закрывает `review_approved` и на её предках) |
+| `explore-nudge-after-failed-call` | 1 | архив `explore-nudge-after-failed-call` (2026-11-12) |
+| `explore-repeat-and-history-hygiene` | 2 | архив `explore-repeat-and-history-hygiene` (2026-11-12) |
+| `explore-small-model-resilience` | 3 | архив `explore-small-model-resilience` (2026-11-12) |
+| `harness-token-economy` | 5 | архив `harness-token-economy` (REQ-HTE-001…005) |
+| `lifecycle-test` | 3 | архив `lifecycle-test` (REQ-LCT-001…003) |
+| `managed-agent-execution` | 7 | архив `managed-agent-execution` (2026-11-12); REQ-MAE-002 и REQ-MAE-009 не построены и в спеку не слиты |
 | `model-catalog-lifecycle` | 4 | архив `model-catalog-cleanup` (REQ-MCC-001…004) |
 | `model-catalog-selfservice` | 6 | архив `model-catalog-selfservice` (REQ-MCS-001…006) |
-| `agent-run-liveness` | 2 | архив `stale-created-runs` (REQ-SCR-001…002) |
-| `repository-build-tasks` | 6 | архив `repository-native-build-tasks` (REQ-RBT-001…006) |
-| `agent-runtime-images` | 9 | архив `agent-images-and-run-journal` (REQ-ARI-001…007), `registry-pull-secret` (REQ-ARI-008), `registry-bearer-auth` (REQ-ARI-009) и `registry-auth-followups` (уточнения REQ-ARI-008 и 009) |
-| `agent-run-journal` | 7 | архив `agent-images-and-run-journal` (REQ-ARJ-001…006, 009) |
-| `agent-task-history` | 2 | архив `agent-images-and-run-journal` (REQ-ATH-001…002) |
-| `task-resource-binding` | 5 | архив `task-resource-binding` (REQ-TRB-001…005) |
-| `engineering-change` | 4 | архив `engineering-change` (REQ-ENC-001…004) |
-| `agent-runtime` | 3 | архив `agent-runtime` (REQ-ART-001…003) |
-| `change-set-orchestration` | 4 | архив `multi-repo-orchestration` (REQ-MRO-001…004) |
-| `context-fabric` | 5 | архив `context-fabric` (REQ-CFB-001…005) |
-| `harness-token-economy` | 5 | архив `harness-token-economy` (REQ-HTE-001…005) |
-| `evidence-graph` | 5 | архив `evidence-graph` (REQ-EVG-001…005) |
-| `evidence-gated-transitions` | 3 | архив `evidence-gated-transitions` (REQ-EGT-001…003) |
-| `evidence-producers` | 4 | архив `evidence-producers` (REQ-EVP-001…004; REQ-EVP-003 изменён архивом `review-approval-covers-ancestors` 2026-10-30: одно одобрение головы MR закрывает `review_approved` и на её предках) |
-| `lifecycle-test` | 3 | архив `lifecycle-test` (REQ-LCT-001…003) |
-| `condition-to-requires` | 5 | архивы `condition-to-requires` (REQ-CTR-007…009) и `checks-by-check-runs` (REQ-CTR-010, 011; REQ-CTR-007 изменён) |
-| `release-why-allowed` | 5 | архив `release-why-allowed` (REQ-RWA-001…005) |
-| `stats-dashboard` | 8 | архив `stats-dashboard` (REQ-SDB-001…008) |
 | `model-gateway` | 10 | архив `model-gateway` (REQ-MGW-001…010) |
+| `model-skill-binding` | 4 | архив `model-skill-binding` (2026-11-12) |
+| `operational-resource-efficiency` | 11 | архив (3 change'а) |
+| `pilot-execution` | 6 | архив `pilot-ready-agent-control-plane` |
+| `question-status` | 3 | архив `question-status` (2026-11-12) |
+| `release-why-allowed` | 5 | архив `release-why-allowed` (REQ-RWA-001…005) |
+| `repository-build-tasks` | 6 | архив `repository-native-build-tasks` (REQ-RBT-001…006) |
+| `scheduled-task-start` | 6 | архив `scheduled-task-start` (REQ-STS-001…006) |
+| `skill-sets` | 4 | архив `skill-sets` (2026-11-12) |
+| `spec-reading-view` | 8 | архив `spec-reading-view` (2026-11-12) |
+| `stats-dashboard` | 8 | архив `stats-dashboard` (REQ-SDB-001…008) |
+| `task-resource-binding` | 5 | архив `task-resource-binding` (REQ-TRB-001…005) |
 | `workspace-boundaries` | 2 | архив `model-gateway` (REQ-WSB-001…002) |
 
-Всего 202 требования в `openspec/specs/` (таблица выше перечисляет не все capability; число считается по заголовкам `### Requirement`). Проверяется разбором собственным парсером платформы:
-стабильные идентификаторы, хотя бы один сценарий у каждого требования,
-непустой Purpose у каждой capability.
+Всего 281 требований в 47 capability в `openspec/specs/` (число считается по заголовкам
+`### Requirement`). Проверяется разбором собственным парсером платформы: стабильные
+идентификаторы, хотя бы один сценарий у каждого требования, непустой Purpose у каждой capability.
 
-### Change'ы в работе
+### Реестр открытых решений ниже — исторический
 
-| Change | Задач | Состояние | Порядок |
-|---|---|---|---|
-| `intra-region-redundancy` | 0/11 | не начат | **первый по отдаче** |
-| `trustworthy-read-region` | 0/14 | не начат | параллельно первому |
-| `repository-home-region` | 0/12 | не начат | после обоих |
-| `spec-reading-view` | 9/9 — все задачи выполнены и влиты (1.1–5.1) | закрыт 2026-10-13, готов к архивации | отдельно от трёх выше |
-| `architecture-v2` | 10/11 (все, кроме отложенной 2.6) | направление принято 2026-10-15; реализация — change'ами фаз Ф0–Ф9; в архиве `model-gateway` (Ф0), `task-resource-binding` и `engineering-change` (Ф1), `agent-runtime` (Ф3), `multi-repo-orchestration` (Ф4), `context-fabric` (первый срез Ф5), `evidence-graph` (первый срез Ф2), `evidence-gated-transitions` (второй срез Ф2: `requires` у переходов, ответ «почему разрешено», приёмка на стенде 2026-10-27); `evidence-producers` (третий срез Ф2: `dev_verification.completed` и `review.submitted` пишутся в Evidence, виды `dev_verified` и `review_approved` у `requires`; приёмка на стенде 2026-10-28 подтвердила `review_approved`, а `dev_verified` на стенде не закрывался — нет Jenkins-binding и execution plan у `test-spec`, производитель доказан тестом); `lifecycle-test` (четвёртый срез Ф2: `xtask lifecycle-test` прогоняет сценарии рядом с определением кодом платформы, входит в `make lint` и CI, требует сценарии «разрешён» и «заблокирован» для перехода с `requires`; реальное определение сценариев не имеет, пока в нём нет `requires`; рядом закрыт MCP-инструмент `list_evidence`, проверен на стенде 2026-10-28); `condition-to-requires` (пятый срез Ф2: метка `checks_passed`/`dev_verified`/`review_resolved` у прямого перехода без согласованного `requires` отвергается при публикации; реальное определение объявляет `requires` у трёх переходов и имеет семь сценариев; стенд на сборке `a9eda381` показал `requires` 2026-10-28; запись `validation.completed` стадией `checks` проверена и опровергнута: `checks_passed` ждёт `check_passed` по контекстам `architecture/conformance` и `spec/traceability`, шестой срез `checks-by-check-runs`, стенд на `795ec983` 2026-10-28); `release-why-allowed` (седьмой срез Ф2: один ответ «почему change слит и разрешён» по REST, MCP `explain_change_release` и в карточке на странице change'а: слитые MR, коммиты с происхождением и Evidence, переходы закреплённого процесса; три изъяна первого вызова на стенде исправлены тем же change'ом, стенд на `7e216e98` 2026-10-29) | Ф0 параллельно MVP, Ф1–Ф2 после приёмки workbench 5.1 (AV2-D7) |
-
-Восемь готовых change'ов заархивированы 2026-09-09: дельты слиты в `specs/`,
-каталоги перенесены в `changes/archive/`. `align-openspec-with-upstream`
-архивирован без слияния — он объявлял `skip_specs: true`, потому что менял
-конвенции, а не поведение системы.
-
-`add-working-agreement-tool` заархивирован 2026-09-10: семь требований
-(REQ-AGENT-SDD-028…034) слиты в `agent-native-sdd` — инструмент
-`get_working_agreement`, обнаружимость через `InitializeResult.instructions`,
-раздел на странице настройки MCP, разрешение по уровням и двум каналам.
-
-`agent-writes-carry-their-trace` заархивирован 2026-09-10: четыре требования
-(REQ-AGENT-SDD-035…038) слиты в `agent-native-sdd`, REQ-AGENT-SDD-010 переписан
-(run открывает агент, риск-одобрение — человек). Агентская запись в репозиторий
-отклоняется без следа (Agent Run + адоптированная задача, настройка уровня репо,
-умолчание — требовать); ad-hoc работа цепляется к постоянному `operations`-change
-(`kind` на `repository_change`); порядок работы с петлёй доставляется на старте.
-Дельта прошла стеком из 4 MR; 20/22 задачи (2.4 — принятая оговорка: operations-MR
-не виден `get_change_trace`; репо-скоупная витрина — follow-up).
-
-### Порядок работ по трём незакрытым
-
-Зависимости — реальные, между задачами разных change'ов.
-
-**Шаг 1, параллельно, без зависимостей:** `intra` 1.2, 1.3, 1.5 · `trust` 1.1,
-1.2, 1.3, 1.4, 1.5 · `intra` 1.1 после решения **G1**
-**Шаг 2:** `trust` 1.6 (после `intra` 1.5) · `trust` 1.7 (после `trust` 1.1) ·
-`trust` 1.8 (после `trust` 1.2) · `intra` 1.6 (после `intra` 1.1) ·
-`intra` 1.4 (после **G2**)
-**Шаг 3:** `trust` 1.9 · `intra` 2.1, 2.3
-**Шаг 4:** `trust` 1.10 → `trust` 2.1 · `intra` 2.2 · `trust` 2.2
-**Шаг 5:** `repository-home-region` целиком: 1.1 → 1.2 → 1.3 → 1.4 (**G3**) → 1.5–1.8
-**Шаг 6:** учения и документация обоих change'ов
+Разделы до «Architecture v2» записаны до курса. Решения про зафризенные и заархивированные
+change'и остаются как история; действует то, что сказано в разделе «Курс».
 
 ## Реестр открытых решений
 
