@@ -172,6 +172,7 @@ pub mod change_trace;
 pub mod adoption;
 pub mod task_history;
 pub mod edit_scope;
+pub mod evidence_command;
 pub mod context_select;
 pub mod validation_services;
 pub mod model_catalog_service;

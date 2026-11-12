@@ -235,13 +235,27 @@ impl AgentGateway {
         let retrieval_results = Self::serialize_retrieval_results(retrieval_results)?.into_iter().filter(|item| item.pointer("/source/repository_id").and_then(serde_json::Value::as_str).and_then(|id| Uuid::parse_str(id).ok()).is_some_and(|id| visible_ids.contains(&id))).collect::<Vec<_>>();
         let change = self.change_material(system_id, spec_change_id, claims).await?;
         let edit_scope = match run_task_text { Some(text) => self.edit_scope(anchor_repo_id, &anchor_sha, &text, &change, claims).await?, None => Vec::new() };
+        // REQ-ACI-039: the command that proves the task, decided from the registry at the attempt's own base commit (never the
+        // branch head) and from the paths of the edit scope, before any model call. Only a run bound to a task has one.
+        let evidence_command = match run_task_id {
+            Some(_) => {
+                let scope_paths: Vec<String> = edit_scope.iter().filter_map(|entry| entry.get("path").and_then(serde_json::Value::as_str).map(str::to_owned)).collect();
+                let graph = match common::Oid::new(anchor_sha.clone()) {
+                    Ok(commit) => self.git_backend.read_blob_at_path(anchor_repo_id, commit, ".platform/tasks.yaml").await
+                        .map_err(|e| McpError::internal_error(format!("failed to read .platform/tasks.yaml: {e}"), None))?,
+                    Err(_) => None,
+                };
+                crate::evidence_command::evidence_command_record(&crate::evidence_command::resolve_evidence_commands(graph.as_deref(), &scope_paths), &anchor_sha)
+            }
+            None => serde_json::Value::Null,
+        };
         // REQ-ACI-011: the typed failure of the attempt this one continues, never the task's own text.
         let previous_attempt = if run_task_id.is_some() { self.previous_attempt(run_id, &edit_scope).await? } else { None };
         let mut scoped_repositories: Vec<_> = visible_ids.iter().copied().collect(); scoped_repositories.sort();
         let manifest = serde_json::json!({
             "schema_version": 2, "run_id": run_id,
             "repository": { "id": anchor_repo_id.as_uuid(), "source_ref": anchor_ref, "source_sha": anchor_sha },
-            "authoritative": { "repositories": entries, "change": change, "edit_scope": edit_scope, "previous_attempt": previous_attempt }, "retrieval_results": retrieval_results,
+            "authoritative": { "repositories": entries, "change": change, "edit_scope": edit_scope, "evidence_command": evidence_command, "previous_attempt": previous_attempt }, "retrieval_results": retrieval_results,
             "scope": { "kind": if workspace_id.is_some() { "workspace" } else { "system_change" }, "system_id": system_id, "spec_change_id": spec_change_id, "workspace_id": workspace_id, "repositories": scoped_repositories, "paths": claims.agent_scope.path_globs, "tools": claims.agent_scope.tool_allowlist },
         });
         let manifest_hash = Self::context_manifest_hash(&manifest)?;
