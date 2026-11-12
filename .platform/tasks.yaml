@@ -64,7 +64,8 @@ tasks:
     type: test
     # The proof command of a path-A task in the Rust code of this repository (scenario-evidence-contract SEC-D2, REQ-ACI-039).
     paths: ["apps/**", "crates/**", "db/**"]
-    command: ["cargo", "test", "--locked"]
+    # The platform's validation runs every task of this file, so the command only builds the tests; the worker proves one test by `filter`.
+    command: ["cargo", "test", "--locked", "--workspace", "--no-run"]
     list: ["cargo", "test", "--locked", "--workspace", "--", "--list"]
     filter:
       argv: ["cargo", "test", "--locked", "--workspace", "--", "--exact", "{test}"]
