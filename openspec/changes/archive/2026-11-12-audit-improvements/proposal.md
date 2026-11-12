@@ -1,3 +1,5 @@
+> **Отозван 2026-11-12** (proof-driven-delivery, инвентаризация, задача 2.4). Change не построен и не ведёт к цели метрики; дельта в `openspec/specs/` не слита, задач на платформе нет. Основание: `openspec/changes/proof-driven-delivery/inventory.md`, раздел «Отозвать».
+
 # Audit & Improvements — архитектурная целостность
 
 ## Why
