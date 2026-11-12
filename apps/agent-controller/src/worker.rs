@@ -33,6 +33,8 @@ mod skills;
 mod propose;
 #[path = "worker_context.rs"]
 mod context;
+#[path = "worker_evidence.rs"]
+mod evidence_tests;
 #[path = "worker_advisor.rs"]
 mod advisor;
 #[path = "worker_repo_settings.rs"]
@@ -954,6 +956,12 @@ pub enum HarnessEvent {
     PlanInvalid { problems: Vec<String> },
     EvidenceTestNamed { package: String, name: String },
     EvidenceRed { command: Vec<String>, failed: u64 },
+    /// REQ-SEC-003: a list command was run before or after the `write_test` stage; `tests` is the number of names it printed.
+    EvidenceTestsListed { command: Vec<String>, when: String, tests: usize },
+    /// REQ-SEC-003: the list command failed (a test that does not compile fails it); the attempt falls back to the name the model gave.
+    EvidenceListUnavailable { command: Vec<String>, exit_code: i32 },
+    /// REQ-SEC-003: the tests the `write_test` stage added, by the difference of the two lists; `hint_new` says whether the name the model gave is among them.
+    EvidenceTestsFound { names: Vec<String>, hint_new: Option<bool> },
     DeclaredCheck { context: String, verdict: String },
     Finished { outcome: String },
     /// One explore tool call with its arguments and how many sources it
@@ -2337,6 +2345,8 @@ pub struct Worker {
     scope_paths: Vec<String>,
     /// How the previous attempt of this task failed, filled with the context (REQ-ACI-011).
     previous_failure: Option<PreviousFailure>,
+    /// REQ-ACI-039: the platform's decision of the commands that prove a path-A task, read from the context pack; empty when the pack has none.
+    evidence_commands: Vec<evidence_tests::EvidenceCommand>,
     /// REQ-ACI-014: the highest rung of verification this attempt's workspace has passed -- inherited from
     /// the checkpoint it began from, raised by each check -- and the number of rungs. Stored in every
     /// checkpoint, so the platform can tell which state of a chain went furthest.
@@ -2387,6 +2397,7 @@ impl Worker {
             mcp,
             scope_paths: Vec::new(),
             previous_failure: None,
+            evidence_commands: Vec::new(),
             check_rank: std::sync::atomic::AtomicUsize::new(0),
             check_tiers: std::sync::atomic::AtomicUsize::new(0),
             advisor_consultations_used: 0,
@@ -3602,6 +3613,8 @@ struct CodingStages<'a> {
     signals: EditSignals,
     /// The task's evidence test, once the `write_test` stage named it (ACI28 path A).
     evidence: Option<EvidenceTest>,
+    /// REQ-SEC-003: the tests the `write_test` stage added, found by the difference of the lists; empty on the old path (the model's name).
+    evidence_tests: Vec<evidence_tests::NewTest>,
     /// `prove_red` saw the evidence test fail before any product code was edited (REQ-ACI-015).
     red_seen: bool,
     /// Rounds of the budget the running stage must leave unspent, for a turn that is not a tool round (the `write_test` stage keeps
@@ -3650,6 +3663,7 @@ impl<'a> CodingStages<'a> {
             verified: false,
             signals: EditSignals::default(),
             evidence: None,
+            evidence_tests: Vec::new(),
             red_seen: false,
             reserved_rounds: 0,
             writing_test: false,
@@ -3726,6 +3740,7 @@ impl CodingStages<'_> {
             self.worker.emit(HarnessEvent::StageSkipped { stage: "write_test".into(), reason: "the task declares its evidence check".into() });
             return Ok(StageFlow::Continue);
         }
+        let listed_before = self.list_evidence_tests("before").await?;
         self.messages.push(json!({ "role": "user", "content": WRITE_TEST_STAGE_INSTRUCTION }));
         self.writing_test = true;
         // One round of the budget is kept for the answer: a model that explores until the budget is gone would otherwise be cut
@@ -3745,7 +3760,35 @@ impl CodingStages<'_> {
         if exhausted && can_reserve {
             reply = self.write_test_naming_turn().await?;
         }
-        match parse_evidence_naming(&reply) {
+        let naming = parse_evidence_naming(&reply);
+        // REQ-SEC-003: with a list command the platform finds the tests itself; the name the model gave is a hint, not a condition.
+        if let Some(before) = listed_before
+            && let Some(after) = self.list_evidence_tests("after").await?
+        {
+            let hint = match &naming {
+                EvidenceNaming::Named(test) => Some(test.name.as_str()),
+                _ => None,
+            };
+            let mut found = Vec::new();
+            for (index, listed) in &after {
+                let empty = std::collections::BTreeSet::new();
+                let earlier = before.iter().find(|(known, _)| known == index).map_or(&empty, |(_, names)| names);
+                found.extend(evidence_tests::new_names(earlier, listed, hint).into_iter().map(|name| evidence_tests::NewTest { command: *index, name }));
+            }
+            if found.is_empty() {
+                return Err(AttemptFailure::new(
+                    "test_not_red",
+                    "test_not_red: the write_test stage added no test: the list of tests is the same as before it".to_owned(),
+                    json!({ "reason": "no_new_test", "tests_before": before.iter().map(|(_, names)| names.len()).sum::<usize>(), "reply_tail": tail(&reply, 500) }),
+                )
+                .into());
+            }
+            let hint_new = hint.map(|name| found.iter().any(|test| test.name == name || test.name.rsplit("::").next() == Some(name)));
+            self.worker.emit(HarnessEvent::EvidenceTestsFound { names: found.iter().map(|test| test.name.clone()).collect(), hint_new });
+            self.evidence_tests = found;
+            return Ok(StageFlow::Continue);
+        }
+        match naming {
             EvidenceNaming::Named(test) => {
                 self.worker.emit(HarnessEvent::EvidenceTestNamed { package: test.package.clone(), name: test.name.clone() });
                 self.evidence = Some(test);
@@ -3849,9 +3892,71 @@ impl CodingStages<'_> {
         Ok(StageFlow::Continue)
     }
 
+    /// REQ-SEC-003: the names each listing command prints now, `None` when the platform's decision has no list command or one of
+    /// them fails (a test that does not compile fails `--list`; the attempt then goes the old way and `prove_red` reports the compile error).
+    async fn list_evidence_tests(&mut self, when: &str) -> Result<Option<Vec<(usize, std::collections::BTreeSet<String>)>>> {
+        let commands = self.worker.evidence_commands.clone();
+        let mut listed = Vec::new();
+        for (index, command) in commands.iter().enumerate().filter(|(_, command)| !command.list.is_empty()) {
+            let (exit_code, output) = self.worker.run_check_stage(&command.list).await?;
+            if exit_code != 0 {
+                self.worker.emit(HarnessEvent::EvidenceListUnavailable { command: command.list.clone(), exit_code });
+                return Ok(None);
+            }
+            let names = evidence_tests::parse_test_names(&output);
+            self.worker.emit(HarnessEvent::EvidenceTestsListed { command: command.list.clone(), when: when.to_owned(), tests: names.len() });
+            listed.push((index, names));
+        }
+        Ok(if listed.is_empty() { None } else { Some(listed) })
+    }
+
+    /// The command that runs one test the `write_test` stage added, narrowed by the command's `filter`.
+    fn command_of_new_test(&self, test: &evidence_tests::NewTest) -> Result<Vec<String>> {
+        let Some(command) = self.worker.evidence_commands.get(test.command) else { bail!("the evidence command {} is not in the platform's decision", test.command) };
+        evidence_tests::narrowed(command, &test.name).map_err(|reason| {
+            AttemptFailure::new("test_not_red", format!("test_not_red: {reason}"), json!({ "reason": "unusable_test_name", "name": test.name })).into()
+        })
+    }
+
+    /// REQ-SEC-003: every test the `write_test` stage added must be seen failing before the edit, each by its own run of the command's `filter`.
+    async fn prove_listed_red(&mut self) -> Result<StageFlow> {
+        for test in self.evidence_tests.clone() {
+            let command = self.command_of_new_test(&test)?;
+            let (exit_code, output) = self.worker.run_check_stage(&command).await?;
+            match evidence_verdict(exit_code, &output) {
+                EvidenceVerdict::Red(tally) => self.worker.emit(HarnessEvent::EvidenceRed { command, failed: tally.failed }),
+                EvidenceVerdict::CompileError => {
+                    return Err(AttemptFailure::new(
+                        "compile_error",
+                        format!("compile_error: the evidence test {} does not compile", test.name),
+                        json!({ "stage": "prove_red", "test": test.name, "exit_code": exit_code, "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
+                    )
+                    .into())
+                }
+                verdict => {
+                    return Err(AttemptFailure::new(
+                        "test_not_red",
+                        format!("test_not_red: the evidence test {} was {} before the edit, not red", test.name, verdict.name()),
+                        json!({ "name": test.name, "verdict": verdict.name(), "tests_run": verdict.tests_run(), "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
+                    )
+                    .into())
+                }
+            }
+        }
+        self.red_seen = true;
+        let names: Vec<&str> = self.evidence_tests.iter().map(|test| test.name.as_str()).collect();
+        self.messages.push(json!({ "role": "user", "content": format!(
+            "The platform ran the evidence test(s) {} that this stage added: they fail on the current code, as they must. Now change the product code so that they pass. Do not weaken, rename or delete the test(s).",
+            names.join(", ")) }));
+        Ok(StageFlow::Continue)
+    }
+
     /// REQ-ACI-015: the evidence test must be seen failing before the edit. Only a run in which a
     /// test ran and failed counts; a compile error of the test is the test's `compile_error`.
     async fn prove_red(&mut self) -> Result<StageFlow> {
+        if !self.evidence_tests.is_empty() {
+            return self.prove_listed_red().await;
+        }
         if self.evidence.is_none() && !self.ensure_declared().await?.is_empty() {
             return self.prove_declared_red().await;
         }
@@ -3971,6 +4076,9 @@ impl CodingStages<'_> {
                 _ => None,
             };
             self.test_written = write_test["test_written"].as_bool() == Some(true);
+            self.evidence_tests = write_test["evidence_tests"].as_array().into_iter().flatten().filter_map(|test| {
+                Some(evidence_tests::NewTest { command: usize::try_from(test["command"].as_u64()?).ok()?, name: test["name"].as_str()?.to_owned() })
+            }).collect();
         }
         if let Some(red) = outputs.get("prove_red") {
             self.red_seen = red["red_seen"].as_bool() == Some(true);
@@ -4131,7 +4239,12 @@ impl CodingStages<'_> {
         let mut outputs = serde_json::Map::new();
         if finished("write_test") {
             let evidence = self.evidence.as_ref().map(|test| json!({ "package": test.package, "name": test.name }));
-            outputs.insert("write_test".into(), json!({ "evidence": evidence, "test_written": self.test_written }));
+            let tests: Vec<Value> = self.evidence_tests.iter().map(|test| json!({ "command": test.command, "name": test.name })).collect();
+            let mut written = json!({ "evidence": evidence, "test_written": self.test_written });
+            if !tests.is_empty() {
+                written["evidence_tests"] = json!(tests);
+            }
+            outputs.insert("write_test".into(), written);
         }
         if finished("prove_red") {
             outputs.insert("prove_red".into(), json!({ "red_seen": self.red_seen }));
@@ -4221,8 +4334,10 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
                         text: format!("usage={}", serde_json::to_string(&self.total_usage)?),
                     });
                 }
+                let listed_tests: Vec<Vec<Vec<String>>> = self.evidence_tests.iter().filter_map(|test| self.command_of_new_test(test).ok()).map(|command| vec![command]).collect();
                 let evidence: Vec<Vec<Vec<String>>> = match (self.declared.as_deref(), self.evidence.as_ref()) {
                     (Some(declared), _) if !declared.is_empty() => declared.iter().map(|check| check.commands.clone()).collect(),
+                    _ if !listed_tests.is_empty() => listed_tests,
                     (_, Some(test)) => vec![vec![evidence_command(&self.worker.config.evidence_test_command, test)]],
                     _ => Vec::new(),
                 };
@@ -4238,7 +4353,7 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
                     let edited = self.changed || (!self.test_written && self.worker.has_changes().await.unwrap_or(false));
                     let (class, mut data) = classify_failed_check(edited, &self.signals, check_exit, &check_output);
                     if let Some(verdict) = verdict {
-                        let named = self.evidence.as_ref().map(|test| format!("{}::{}", test.package, test.name));
+                        let named = self.evidence.as_ref().map(|test| format!("{}::{}", test.package, test.name)).or_else(|| self.evidence_tests.first().map(|test| test.name.clone()));
                         data["evidence_test"] = json!({ "name": named, "verdict": verdict.name(), "tests_run": verdict.tests_run() });
                     }
                     let text = match verdict {
@@ -6880,6 +6995,88 @@ mod tests {
                 }
             }
         }
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// scenario-evidence-contract 2.2 (REQ-SEC-003): the platform's decision of the proof command, as the context pack carries it.
+    fn listed_evidence_command() -> super::evidence_tests::EvidenceCommand {
+        use super::evidence_tests::{EvidenceCommand, EvidenceFilter};
+        let argv = |parts: &[&str]| parts.iter().map(|part| (*part).to_owned()).collect::<Vec<_>>();
+        EvidenceCommand {
+            task_id: "fixture".into(),
+            command: argv(&["cargo", "test", "-q"]),
+            list: argv(&["cargo", "test", "-q", "--", "--list"]),
+            filter: Some(EvidenceFilter { argv: argv(&["cargo", "test", "-q", "--", "--exact", "{test}"]), identifier: true }),
+        }
+    }
+
+    /// REQ-SEC-003: the model names the new test wrongly (`a b`), and writes `tests::answer_is_forty_two`. The platform finds the test by
+    /// the difference of the two lists of a real `cargo test -- --list`, and `prove_red` runs it by its real name and sees it red. The package
+    /// already has a test (`answer_is_positive`), which the difference must not count as new.
+    #[tokio::test]
+    async fn the_test_the_stage_added_is_found_by_the_lists_whatever_name_the_model_gave() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = cargo_fixture("listed-red", FIXTURE_LIB);
+        let (url, _) = mock_model(vec![
+            edit_call("t1", "    // evidence tests go here", EVIDENCE_TEST),
+            r#"{"test": {"package": "fixture", "name": "a b"}}"#.to_owned(),
+        ]).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        worker.evidence_commands = vec![listed_evidence_command()];
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"make answer() return 42"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[])]);
+
+        run_stages(&process, &mut host).await.unwrap();
+
+        assert_eq!(host.evidence_tests.iter().map(|test| test.name.as_str()).collect::<Vec<_>>(), ["tests::answer_is_forty_two"], "only the added test, not the old one");
+        assert!(host.red_seen, "prove_red ran the added test by its real name and saw it fail");
+        let seen = events.lock().unwrap().clone();
+        let found = seen.iter().find(|event| event["event"] == "evidence_tests_found").expect("the platform reports what it found");
+        assert!(found["hint_new"].is_null(), "a name that is not a test name is no hint: {found}");
+        assert!(seen.iter().any(|event| event["event"] == "evidence_red" && event["command"].to_string().contains("tests::answer_is_forty_two")), "{seen:?}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-SEC-003: the model adds nothing and names a test that already exists. The name is not accepted for that; the attempt ends
+    /// `test_not_red` with the reason `no_new_test`. The existing test is what the trap of the task says a lazy difference would count.
+    #[tokio::test]
+    async fn a_stage_that_adds_no_test_ends_with_no_new_test_even_when_the_model_names_an_old_one() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::Model};
+        let workspace = cargo_fixture("listed-none", FIXTURE_LIB);
+        let (url, _) = mock_model(vec![r#"{"test": {"package": "fixture", "name": "answer_is_positive"}}"#.to_owned()]).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        worker.evidence_commands = vec![listed_evidence_command()];
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"make answer() return 42"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"])]);
+
+        let agent_controller_core::stages::StageRunError::Host(error) = run_stages(&process, &mut host).await.unwrap_err() else { panic!("a host error was expected") };
+
+        let failure = attempt_failure_of(&error).expect("the attempt's own failure");
+        assert_eq!((failure.class, failure.data["reason"].as_str()), ("test_not_red", Some("no_new_test")), "{}", failure.data);
+        assert!(host.evidence_tests.is_empty() && !host.red_seen);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-SEC-003: `prove_red` runs the command once per added test; one test that already passes ends the attempt, and names that test.
+    #[tokio::test]
+    async fn every_added_test_must_be_red_and_the_green_one_is_named() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = cargo_fixture("listed-one-green", FIXTURE_LIB);
+        let two_tests = format!("{EVIDENCE_TEST}\n    #[test]\n    fn answer_is_not_zero() {{\n        assert_ne!(answer(), 0);\n    }}");
+        let (url, _) = mock_model(vec![edit_call("t1", "    // evidence tests go here", &two_tests), r#"{"test": {"package": "fixture", "name": "answer_is_forty_two"}}"#.to_owned()]).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        worker.evidence_commands = vec![listed_evidence_command()];
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"make answer() return 42"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[])]);
+
+        let agent_controller_core::stages::StageRunError::Host(error) = run_stages(&process, &mut host).await.unwrap_err() else { panic!("a host error was expected") };
+
+        let failure = attempt_failure_of(&error).expect("the attempt's own failure");
+        assert_eq!((failure.class, failure.data["name"].as_str(), failure.data["verdict"].as_str()), ("test_not_red", Some("tests::answer_is_not_zero"), Some("green")), "{}", failure.data);
+        assert_eq!(host.evidence_tests.len(), 2, "both added tests were found");
+        assert!(!host.red_seen);
         fs::remove_dir_all(workspace).unwrap();
     }
 
