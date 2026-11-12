@@ -51,6 +51,30 @@ pub struct TaskFields {
     pub proof: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trap: Option<String>,
+    /// Scenarios the line names with `сценарий:`; empty when it names none (the task then proves the scenarios of
+    /// its requirements that declare a check).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scenarios: Vec<ScenarioRef>,
+    /// A `сценарий:` segment that does not read as `REQ-ID «name»`; kept so adoption blocks the task instead of
+    /// silently proving something else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scenario_error: Option<String>,
+}
+
+/// A scenario a task line names with `сценарий: REQ-X-001 «Scenario name»` (scenario-evidence-contract REQ-SEC-001).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct ScenarioRef {
+    pub requirement_id: String,
+    pub name: String,
+}
+
+/// Reads the value of a `сценарий:` segment: one requirement id and the scenario name in guillemets.
+fn parse_scenario_ref(value: &str) -> Option<ScenarioRef> {
+    let value = value.trim();
+    let id = REQ_ID.find(value).filter(|m| m.start() == 0)?;
+    let rest = value[id.end()..].trim();
+    let name = rest.strip_prefix('«')?.strip_suffix('»')?.trim();
+    (!name.is_empty() && !name.contains(['«', '»'])).then(|| ScenarioRef { requirement_id: id.as_str().to_string(), name: name.to_string() })
 }
 
 /// A repository participating in the task's change scope. `path` is the
@@ -187,6 +211,7 @@ fn is_metadata_group(inner: &str) -> bool {
             "доказательство:",
             "ловушка:",
             "репозиторий:",
+            "сценарий:",
         ]
             .iter()
             .any(|m| lower.contains(m))
@@ -292,6 +317,21 @@ pub fn parse_task_line(text: &str) -> TaskFields {
                     }
                 }
                 open = Open::None;
+            } else if lower_starts(segment, "сценарий:") {
+                open = Open::None;
+                match parse_scenario_ref(&segment[segment.find(':').unwrap() + 1..]) {
+                    Some(reference) => {
+                        if !fields.scenarios.contains(&reference) {
+                            fields.scenarios.push(reference);
+                        }
+                    }
+                    None => {
+                        fields.scenario_error = Some(match fields.scenario_error.take() {
+                            Some(previous) => format!("{previous}; {segment}"),
+                            None => segment.to_string(),
+                        });
+                    }
+                }
             } else if lower_starts(segment, "доказательство:") {
                 fields.proof = Some(segment[segment.find(':').unwrap() + 1..].trim().to_string());
                 open = Open::Proof;

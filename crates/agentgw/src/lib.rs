@@ -254,7 +254,7 @@ pub fn backend_build_info() -> BackendBuildInfo {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or("unknown")
             .to_string(),
-        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0228"),
+        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0229"),
     }
 }
 
@@ -2515,6 +2515,7 @@ impl From<AgentTask> for AgentTaskOutput {
             model_limit_wait: None,
             start_not_before: t.start_not_before,
             dispatch_wait: None,
+            evidence_binding: t.evidence_binding,
         }
     }
 }

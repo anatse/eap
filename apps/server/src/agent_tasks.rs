@@ -211,6 +211,10 @@ pub struct AgentTaskResponse {
     /// the task waits for nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dispatch_wait: Option<DispatchWaitResponse>,
+    /// REQ-SEC-001: the scenarios this task proves and the check task of each, or why a binding is unresolved. Absent when
+    /// adoption bound nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_binding: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -322,6 +326,7 @@ impl From<AgentTask> for AgentTaskResponse {
             model_limit_wait: None,
             start_not_before: t.start_not_before,
             dispatch_wait: None,
+            evidence_binding: t.evidence_binding,
         }
     }
 }
