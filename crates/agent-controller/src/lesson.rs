@@ -78,11 +78,11 @@ pub fn previous_attempt_block(previous: &Value) -> Option<String> {
         None => head,
     };
     // A provider failure says nothing about the attempt's own work, so what it left is not a lesson.
-    if class != "provider_unavailable" {
-        if let Some(files) = handoff_block(&previous["handoff"]) {
-            block.push('\n');
-            block.push_str(&files);
-        }
+    if class != "provider_unavailable"
+        && let Some(files) = handoff_block(&previous["handoff"])
+    {
+        block.push('\n');
+        block.push_str(&files);
     }
     Some(block)
 }
