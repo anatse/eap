@@ -962,6 +962,8 @@ pub enum HarnessEvent {
     EvidenceListUnavailable { command: Vec<String>, exit_code: i32 },
     /// REQ-SEC-003: the tests the `write_test` stage added, by the difference of the two lists; `hint_new` says whether the name the model gave is among them.
     EvidenceTestsFound { names: Vec<String>, hint_new: Option<bool> },
+    /// REQ-SEC-004: the attempt cannot be proven; it ends before any model call.
+    EvidenceInvalid { reason: String },
     DeclaredCheck { context: String, verdict: String },
     Finished { outcome: String },
     /// One explore tool call with its arguments and how many sources it
@@ -2347,6 +2349,8 @@ pub struct Worker {
     previous_failure: Option<PreviousFailure>,
     /// REQ-ACI-039: the platform's decision of the commands that prove a path-A task, read from the context pack; empty when the pack has none.
     evidence_commands: Vec<evidence_tests::EvidenceCommand>,
+    /// REQ-SEC-004: what the platform decided about the proof command of the edit scope, from the context pack.
+    evidence_decision: Option<evidence_tests::Decision>,
     /// REQ-ACI-014: the highest rung of verification this attempt's workspace has passed -- inherited from
     /// the checkpoint it began from, raised by each check -- and the number of rungs. Stored in every
     /// checkpoint, so the platform can tell which state of a chain went furthest.
@@ -2398,6 +2402,7 @@ impl Worker {
             scope_paths: Vec::new(),
             previous_failure: None,
             evidence_commands: Vec::new(),
+            evidence_decision: None,
             check_rank: std::sync::atomic::AtomicUsize::new(0),
             check_tiers: std::sync::atomic::AtomicUsize::new(0),
             advisor_consultations_used: 0,
@@ -3615,6 +3620,8 @@ struct CodingStages<'a> {
     evidence: Option<EvidenceTest>,
     /// REQ-SEC-003: the tests the `write_test` stage added, found by the difference of the lists; empty on the old path (the model's name).
     evidence_tests: Vec<evidence_tests::NewTest>,
+    /// REQ-SEC-004: the checks before the first model call have run.
+    prechecked: bool,
     /// `prove_red` saw the evidence test fail before any product code was edited (REQ-ACI-015).
     red_seen: bool,
     /// Rounds of the budget the running stage must leave unspent, for a turn that is not a tool round (the `write_test` stage keeps
@@ -3664,6 +3671,7 @@ impl<'a> CodingStages<'a> {
             signals: EditSignals::default(),
             evidence: None,
             evidence_tests: Vec::new(),
+            prechecked: false,
             red_seen: false,
             reserved_rounds: 0,
             writing_test: false,
@@ -3842,6 +3850,28 @@ impl CodingStages<'_> {
         }
         self.messages.push(json!({ "role": "assistant", "content": turn.text.clone() }));
         Ok(turn.text)
+    }
+
+    /// REQ-SEC-004: before the first model call the attempt must be provable: the platform decided a command for the edit scope,
+    /// the worker may run its program, and the attempt has the tools of every stage. Otherwise it ends `evidence_invalid` with
+    /// one reason of the fixed list, the model never asked, and the chain stops for a person.
+    async fn precheck_evidence(&mut self) -> Result<()> {
+        let config = &self.worker.config;
+        let stages: Vec<(String, Vec<String>)> = self.worker.process().stages.iter()
+            .filter(|stage| stage.kind == agent_controller_core::ProcessStageKind::Model)
+            .map(|stage| (stage.name.clone(), stage.tools.clone()))
+            .collect();
+        let offered: std::collections::BTreeSet<String> = self.tools.iter().filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned)).collect();
+        let (fallback_command, allowed) = (config.evidence_test_command.clone(), config.allowed_commands.clone());
+        let decision = self.worker.evidence_decision.clone();
+        let mut verdict = evidence_tests::precheck(decision.as_ref(), &fallback_command, &allowed, &stages, &offered, true);
+        // A task that declares its own check (path B) is proven by the platform's run of it, not by a command of the worker.
+        if verdict.as_ref().is_err_and(evidence_tests::Invalid::is_about_the_path_a_command) && !self.ensure_declared().await?.is_empty() {
+            verdict = evidence_tests::precheck(decision.as_ref(), &fallback_command, &allowed, &stages, &offered, false);
+        }
+        let Err(invalid) = verdict else { return Ok(()) };
+        self.worker.emit(HarnessEvent::EvidenceInvalid { reason: invalid.reason().to_owned() });
+        Err(AttemptFailure::new("evidence_invalid", format!("evidence_invalid: {}", invalid.text()), invalid.data()).into())
     }
 
     /// ACI28 path B: asks the platform, once per attempt and before any model call, to run the
@@ -4386,6 +4416,10 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
         if self.skips(&stage.name) {
             self.worker.emit(HarnessEvent::StageResumed { stage: stage.name.clone() });
             return Ok(StageFlow::Continue);
+        }
+        if !self.prechecked {
+            self.prechecked = true;
+            self.precheck_evidence().await?;
         }
         // A catalog slug has no underscore (`valid_slug`), so a process document can only spell the
         // `write_test` skill `write-test`; both spellings name the same skill.
@@ -7077,6 +7111,92 @@ mod tests {
         assert_eq!((failure.class, failure.data["name"].as_str(), failure.data["verdict"].as_str()), ("test_not_red", Some("tests::answer_is_not_zero"), Some("green")), "{}", failure.data);
         assert_eq!(host.evidence_tests.len(), 2, "both added tests were found");
         assert!(!host.red_seen);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// The pack's record of the platform's decision about the proof command, as `evidence_command_record` writes it (REQ-ACI-039).
+    fn pack_with_decision(state: &str, commands: serde_json::Value, uncovered: &[&str]) -> serde_json::Value {
+        json!({ "manifest": { "authoritative": { "evidence_command": { "source_sha": "a".repeat(40), "state": state, "commands": commands, "uncovered_paths": uncovered, "error": null } } } })
+    }
+
+    /// REQ-SEC-004: an attempt the platform cannot prove ends before the first model call. The model here fails the test on any request.
+    async fn precheck_failure(pack: serde_json::Value, process: agent_controller_core::ProcessDefinition, allowed: &[&str]) -> (anyhow::Error, usize) {
+        use agent_controller_core::stages::run_stages;
+        let workspace = cargo_fixture("precheck", FIXTURE_LIB);
+        let (url, hits) = mock_model(vec!["the model must not be asked".to_owned()]).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        worker.config.allowed_commands = allowed.iter().map(|program| (*program).to_owned()).collect();
+        worker.config.process = Some(process.clone());
+        worker.evidence_decision = super::evidence_tests::decision_from_pack(&pack);
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"change web/src/x.tsx"})], Vec::new());
+        let agent_controller_core::stages::StageRunError::Host(error) = run_stages(&process, &mut host).await.unwrap_err() else { panic!("a host error was expected") };
+        fs::remove_dir_all(workspace).unwrap();
+        (error, hits.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// REQ-SEC-004 / REQ-ACI-039: the scope `web/src/x.tsx` is covered by no command; the attempt ends `evidence_invalid` with the
+    /// paths, asks a person, and the model is never asked. The trap: the check after `write_test` lets the model spend the attempt.
+    #[tokio::test]
+    async fn a_path_no_command_covers_stops_the_attempt_before_the_model() {
+        let (error, hits) = precheck_failure(pack_with_decision("uncovered", json!([]), &["web/src/x.tsx"]), full_process(), &["cargo", "git"]).await;
+        let failure = attempt_failure_of(&error).expect("the attempt's own failure");
+        assert_eq!((failure.class, failure.data["reason"].as_str(), failure.data["paths"].clone()), ("evidence_invalid", Some("no_evidence_command_for_path"), json!(["web/src/x.tsx"])), "{}", failure.data);
+        let (status, summary, outcome) = terminal_failure_report(&error, "run", None).unwrap();
+        assert_eq!((status, outcome), ("failed", "needs_clarification"));
+        assert!(summary.contains("web/src/x.tsx") && summary.contains(".platform/tasks.yaml"), "{summary}");
+        assert_eq!(hits, 0, "not one request to the model");
+    }
+
+    /// REQ-SEC-004: the command is `npx vitest`, the worker may run `cargo` and `git` only.
+    #[tokio::test]
+    async fn a_command_whose_program_the_worker_may_not_run_stops_the_attempt_before_the_model() {
+        let commands = json!([{ "task_id": "web", "command": ["npx", "vitest", "run"], "paths": ["web/**"], "list": [], "covers": ["web/src/x.tsx"], "filter": null }]);
+        let (error, hits) = precheck_failure(pack_with_decision("resolved", commands, &[]), full_process(), &["cargo", "git"]).await;
+        let failure = attempt_failure_of(&error).expect("the attempt's own failure");
+        assert_eq!((failure.class, failure.data["reason"].as_str(), failure.data["program"].as_str()), ("evidence_invalid", Some("program_not_allowed"), Some("npx")), "{}", failure.data);
+        assert_eq!(terminal_failure_report(&error, "run", None).map(|(_, _, outcome)| outcome), Some("needs_clarification"));
+        assert_eq!(hits, 0);
+    }
+
+    /// REQ-SEC-004: a stage names a tool the attempt's grant does not offer.
+    #[tokio::test]
+    async fn a_stage_tool_the_attempt_does_not_have_stops_the_attempt_before_the_model() {
+        use agent_controller_core::ProcessStageKind::{Model, Platform};
+        let mut write_test = stage_of("write_test", Model, &["write_test"]);
+        write_test.tools = vec!["mcp__search_code".to_owned()];
+        let process = process_of(vec![write_test, stage_of("prove_red", Platform, &[])]);
+        let (error, hits) = precheck_failure(pack_with_decision("no_scope", json!([]), &[]), process, &["cargo", "git"]).await;
+        let failure = attempt_failure_of(&error).expect("the attempt's own failure");
+        assert_eq!((failure.class, failure.data["reason"].as_str(), failure.data["tool"].as_str()), ("evidence_invalid", Some("missing_stage_tool"), Some("mcp__search_code")), "{}", failure.data);
+        assert_eq!(hits, 0);
+    }
+
+    /// REQ-SEC-004: a task that declares its own check (path B) is proven by the platform's run of it, so a scope no command of the
+    /// registry covers does not stop it; and a legitimate attempt (a covered scope, an allowed program) goes on to its stages.
+    #[tokio::test]
+    async fn a_declared_check_waives_the_path_command_and_a_covered_scope_goes_on() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let process = || process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[])]);
+        let workspace = cargo_fixture("precheck-b", FIXTURE_LIB);
+        let (url, hits) = mock_model(vec!["the model must not be asked".to_owned()]).await;
+        let mut worker = evidence_worker(workspace.clone(), &url);
+        worker.config.platform_url = mock_platform_answering(declared("red")).await.0;
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        worker.evidence_decision = super::evidence_tests::decision_from_pack(&pack_with_decision("uncovered", json!([]), &["web/src/x.tsx"]));
+        let mut host = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+        run_stages(&process(), &mut host).await.expect("a declared check is proven by the platform");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        fs::remove_dir_all(workspace).unwrap();
+
+        let commands = json!([{ "task_id": "controller", "command": ["cargo", "test"], "paths": ["src/**"], "list": ["cargo", "test", "--", "--list"], "covers": ["src/lib.rs"], "filter": null }]);
+        let workspace = cargo_fixture("precheck-ok", FIXTURE_LIB);
+        let (url, _) = mock_model(vec![r#"{"test": {"package": "fixture", "name": "answer_is_positive"}}"#.to_owned()]).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        worker.evidence_decision = super::evidence_tests::decision_from_pack(&pack_with_decision("resolved", commands, &[]));
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
+        // The model answered, so the checks let the attempt reach `write_test`; what it does next is not this test's concern.
+        let _ = run_stages(&process(), &mut host).await;
+        assert!(host.prechecked, "the checks ran and let the attempt reach the model");
         fs::remove_dir_all(workspace).unwrap();
     }
 

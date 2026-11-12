@@ -28,6 +28,9 @@ pub enum EvidenceResolution {
     NoRegistry,
     /// `.platform/tasks.yaml` does not parse; the reason is the parser's.
     InvalidRegistry(String),
+    /// The registry parses but no `test` task declares `paths`: the repository has not taken the contract yet, so the
+    /// command of its deployment still proves path A (REQ-SEC-004 stops an attempt only in a repository that declared paths).
+    NoPaths,
     /// Every path of the scope is covered; the commands are in registry order.
     Resolved(Vec<EvidenceCommand>),
     /// Some paths are covered by no `test` task that declares `paths`.
@@ -44,6 +47,9 @@ pub fn resolve_evidence_commands(task_graph: Option<&[u8]>, scope_paths: &[Strin
         Ok(graph) => graph,
         Err(error) => return EvidenceResolution::InvalidRegistry(error),
     };
+    if !graph.tasks.iter().any(|task| task.task_type == "test" && !task.paths.is_empty()) {
+        return EvidenceResolution::NoPaths;
+    }
     let mut commands: Vec<EvidenceCommand> = Vec::new();
     let mut uncovered = Vec::new();
     for path in scope_paths {
@@ -85,6 +91,7 @@ pub fn evidence_command_record(resolution: &EvidenceResolution, source_sha: &str
         EvidenceResolution::NoScope => ("no_scope", &[], &[], None),
         EvidenceResolution::NoRegistry => ("no_registry", &[], &[], None),
         EvidenceResolution::InvalidRegistry(error) => ("invalid_registry", &[], &[], Some(error)),
+        EvidenceResolution::NoPaths => ("no_paths", &[], &[], None),
         EvidenceResolution::Resolved(commands) => ("resolved", commands, &[], None),
         EvidenceResolution::Uncovered { commands, paths } => ("uncovered", commands, paths, None),
     };

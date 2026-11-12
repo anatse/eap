@@ -90,6 +90,108 @@ pub fn narrowed(command: &EvidenceCommand, test: &str) -> Result<Vec<String>, St
     Ok(filter.argv.iter().map(|part| part.replace("{test}", test)).collect())
 }
 
+/// What the platform decided about the proof command of the edit scope, as the context pack carries it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Decision {
+    /// `resolved`, `uncovered`, `no_scope`, `no_registry`, `invalid_registry` or `no_paths`.
+    pub state: String,
+    pub uncovered: Vec<String>,
+    pub commands: Vec<EvidenceCommand>,
+}
+
+/// The decision of the pack; `None` when the pack carries none (an older platform).
+pub fn decision_from_pack(pack: &Value) -> Option<Decision> {
+    let record = &pack["manifest"]["authoritative"]["evidence_command"];
+    let state = record["state"].as_str()?.to_owned();
+    Some(Decision { state, uncovered: strings(&record["uncovered_paths"]), commands: commands_from_pack(pack) })
+}
+
+/// Why a task cannot be proven; the reasons are the fixed list of REQ-SEC-004.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Invalid {
+    NoEvidenceCommandForPath { paths: Vec<String> },
+    ProgramNotAllowed { program: String, command: Vec<String> },
+    MissingStageTool { stage: String, tool: String },
+}
+
+impl Invalid {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::NoEvidenceCommandForPath { .. } => "no_evidence_command_for_path",
+            Self::ProgramNotAllowed { .. } => "program_not_allowed",
+            Self::MissingStageTool { .. } => "missing_stage_tool",
+        }
+    }
+
+    /// The reasons a declared check of the scenario (path B) answers for: the platform runs that check, not the worker.
+    pub fn is_about_the_path_a_command(&self) -> bool {
+        !matches!(self, Self::MissingStageTool { .. })
+    }
+
+    pub fn text(&self) -> String {
+        match self {
+            Self::NoEvidenceCommandForPath { paths } => format!(
+                "no_evidence_command_for_path: no test task of .platform/tasks.yaml declares `paths` that cover {}; add a task for them or change the task's scope",
+                paths.join(", ")
+            ),
+            Self::ProgramNotAllowed { program, command } => format!(
+                "program_not_allowed: the proof command `{}` starts `{program}`, which the worker profile does not allow; allow it in .platform/agent.yaml or change the command in .platform/tasks.yaml",
+                command.join(" ")
+            ),
+            Self::MissingStageTool { stage, tool } => format!("missing_stage_tool: the stage {stage} names the tool {tool}, which this attempt's grant does not offer"),
+        }
+    }
+
+    pub fn data(&self) -> Value {
+        match self {
+            Self::NoEvidenceCommandForPath { paths } => serde_json::json!({ "reason": self.reason(), "paths": paths }),
+            Self::ProgramNotAllowed { program, command } => serde_json::json!({ "reason": self.reason(), "program": program, "command": command }),
+            Self::MissingStageTool { stage, tool } => serde_json::json!({ "reason": self.reason(), "stage": stage, "tool": tool }),
+        }
+    }
+}
+
+/// REQ-SEC-004: the checks before the first model call. `fallback` is the command of the deployment, which proves path A when the
+/// platform decided no command of the registry; `stages` are the model stages with the tools they name; `offered` are the tools the
+/// attempt has. With `path_a` false the proof is a declared check of the scenario, run by the platform, and only the tools count.
+pub fn precheck(
+    decision: Option<&Decision>,
+    fallback: &[String],
+    allowed: &[String],
+    stages: &[(String, Vec<String>)],
+    offered: &BTreeSet<String>,
+    path_a: bool,
+) -> Result<(), Invalid> {
+    if path_a {
+        let mut commands: Vec<Vec<String>> = Vec::new();
+        match decision {
+            Some(decision) if decision.state == "uncovered" => return Err(Invalid::NoEvidenceCommandForPath { paths: decision.uncovered.clone() }),
+            Some(decision) if decision.state == "resolved" => {
+                for command in &decision.commands {
+                    commands.push(command.command.clone());
+                    commands.push(command.list.clone());
+                    commands.extend(command.filter.iter().map(|filter| filter.argv.clone()));
+                }
+            }
+            _ => commands.push(fallback.to_vec()),
+        }
+        for command in commands {
+            if let Some(program) = command.first()
+                && !allowed.iter().any(|known| known == program)
+            {
+                return Err(Invalid::ProgramNotAllowed { program: program.clone(), command });
+            }
+        }
+    }
+    for (stage, tools) in stages {
+        // `*` names every tool; the worker's own `workspace__*` tools are always there.
+        if let Some(tool) = tools.iter().find(|tool| tool.starts_with("mcp__") && !offered.contains(*tool)) {
+            return Err(Invalid::MissingStageTool { stage: stage.clone(), tool: tool.clone() });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
