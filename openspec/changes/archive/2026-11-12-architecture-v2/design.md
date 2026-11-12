@@ -1834,3 +1834,13 @@ design.md) и записываются как `decision_record` на MR, кот�
 | **DESIGN NOW / IMPLEMENT LATER** | Context Compiler v2; Engineering Knowledge Graph в Postgres; Knowledge Supply Chain и DMZ; workstation runner; GPU pool; подпись Evidence; episodic memory; RemoteRuntime |
 | **EXPERIMENT** | Rig как вторая `AgentRuntime`: условия выполнены (spike 2.5), реализация и eval-сравнение — Ф3; приёмочный прогон mistral.rs (раздел 10.3); фильтрованный recall pgvector на реальном корпусе; tree-sitter chunking; replay исторических changes как eval-набор; in-toto совместимость |
 | **DO NOT BUILD YET** | multi-agent чат и A2A (триггер: WorkGraph с ≥2 параллельными пакетами работает надёжно по Evidence); отдельная vector DB (триггер раздела 12); графовая БД (триггер раздела 12); ML training, Burn, Linfa (триггер: появилась задача обучения, которую нельзя решить промптом/выбором модели); сложный model routing (триггер: >3 классов моделей с разной стоимостью и измеренная экономия); автономные production-изменения (триггер: только с отдельным xDLC с human approval и runtime evidence, вне v2); in-house pipeline engine; Memvid |
+
+---
+
+## Пометка при архивации (2026-11-12)
+
+Change архивируется по решению PDD-D17 (`openspec/changes/proof-driven-delivery/design.md`):
+дорожная карта этого документа (раздел 24, фазы Ф1 и далее) заменена планом
+`proof-driven-delivery`. Решения AV2-D1…D12 остаются в силе. Задача 2.6 (приёмочный прогон
+mistral.rs на GPU) отложена пользователем 2026-10-15 и не выполнена. Дельты спецификаций у
+change'а нет, поэтому в `openspec/specs/` из него ничего не сливается.
