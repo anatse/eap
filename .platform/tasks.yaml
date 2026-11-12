@@ -59,4 +59,4 @@ tasks:
     command: ["sh", "scripts/verify-plw-breaker.sh"]
   - id: delivery-benchmark-tool
     type: test
-    command: ["python3", "-I", "scripts/bench/delivery-benchmark/runner_test.py"]
+    command: ["python3", "-I", "-m", "unittest", "discover", "-s", "scripts/bench/delivery-benchmark", "-p", "*_test.py"]

@@ -1,0 +1,53 @@
+{
+ "note": "Title and description of each task as the platform holds them (list_tasks, 2026-11-12), copied verbatim. The flag name_in_text of v1.json is computed from these texts.",
+ "tasks": {
+  "mar12": {
+   "description": "Adopted from OpenSpec change managed-agent-operability: Ввести подтверждённую org agent identity отдельно от subject/grant/Run и сохранить fixer identity при addressed (GPT-6; REQ-MAR-005; зависит от 1.1; доказательство: настоящие auth/metadata/REST/MCP отличают двух verified agents с shared subject/grant, новый Run того же агента не независим, legacy принимает человек; ловушка: label/profile/PID выдаётся за proof либо identity расширяет grant).",
+   "description_sha256": "6099574005601bd3d3426b10bcacb28cf005cfd564337f051a15b76756ebff86",
+   "task_id": "7f00463f-1336-4ba6-9315-8aedbe397434",
+   "title": "Implement OpenSpec task 1.2: Ввести подтверждённую org agent identity отдельно от subject/grant/Run и сохранить fixer identity при addressed (GPT-6; REQ-MAR-005; зависит от 1.1; доказательство: настоящие auth/"
+  },
+  "mar31": {
+   "description": "Adopted from OpenSpec change managed-agent-operability: Реализовать human recovery command с CAS/generation, freeze/revoke/cancel/lookup и подтверждённым requeue в existing controller (GPT-6; REQ-MAR-002; зависит от 2.1; доказательство: настоящий disposable Job и lost submit response показывают один recovery, отсутствие второго dispatch до stop, late callback не завершает новую попытку; ловушка: очистить claim при живом Job либо считать transport timeout подтверждением остановки).",
+   "description_sha256": "6edcce6496dd035393c32ab5ffedef86333d211059d5c0d8615439dca51421d5",
+   "task_id": "4b0daaa7-388c-405d-aa11-1a86ee2d60de",
+   "title": "Implement OpenSpec task 3.1: Реализовать human recovery command с CAS/generation, freeze/revoke/cancel/lookup и подтверждённым requeue в existing controller (GPT-6; REQ-MAR-002; зависит от 2.1; доказательство:"
+  },
+  "mar41": {
+   "description": "Adopted from OpenSpec change managed-agent-operability: Объединить REST/MCP adoption на immutable source с preview DAG/diff/blockers и pinned apply (GPT-6; REQ-MAR-003; без зависимостей; доказательство: реальный Git push/merge/delete branch и БД допускают только approved version, retry не создаёт дубли, changed preview/approval отвергаются; ловушка: mutable branch всё ещё authority или deleted branch обходится снятием human approval).",
+   "description_sha256": "73e6da2ed2b4bc6779ddf21ee519090fbe66bea0df391d9165b60360c97c78a8",
+   "task_id": "98aa994e-89f4-4d12-9970-b4b338db5466",
+   "title": "Implement OpenSpec task 4.1: Объединить REST/MCP adoption на immutable source с preview DAG/diff/blockers и pinned apply (GPT-6; REQ-MAR-003; без зависимостей; доказательство: реальный Git push/merge/delete br"
+  },
+  "mar69": {
+   "description": "Adopted from OpenSpec change managed-agent-operability: Довести учёт расхода до цены: одна нормализация usage в `model-core` для gateway и worker вместо двух копий, cache read/write из всех известных полей provider, reported cost из поля provider (`credit`) с источником `provider_usage`, стоимость run'а, который завершила платформа, — из receipts его запросов, чтение receipts по run'у через MCP (Sonnet; REQ-MAR-010; зависит от 6.5; доказательство: тест gateway на настоящем потоке с `prompt_cache_hit_tokens`, `prompt_cache_write_tokens` и `credit` видит их в normalized и reported cost ledger; run, завершённый в `submit_proposal` как `proposal_invalid`, показывает сумму receipts вместо пустого `input_tokens`; при возвращённой второй копии нормализации или пропущенном поле тест красный; ловушка: `credit` выдаётся за деньги в валюте, либо известное поле записывается как unknown).",
+   "description_sha256": "1dff4681904a60476a73db35c932745edbccc0fe74d1de0a444d42acc0c92b61",
+   "task_id": "844d08c5-4ec2-4fd2-8ac5-b5d62be2f1a0",
+   "title": "Implement OpenSpec task 6.9: Довести учёт расхода до цены: одна нормализация usage в `model-core` для gateway и worker вместо двух копий, cache read/write из всех известных полей provider, reported cost из пол"
+  },
+  "mar71": {
+   "description": "Adopted from OpenSpec change managed-agent-operability: Реализовать org connection catalogue, secret reference, tools discovery/health и operator permissions в REST/UI (GPT-6; REQ-MAR-007; без зависимостей; доказательство: настоящий disposable HTTP MCP server проходит negotiation/pagination/list, схема/health читается обратно, foreign org/endpoint/secrets проверены; ловушка: конфигурация существует без реального соединения или annotations подменяют policy).",
+   "description_sha256": "1d76861be020dd1f133d688b80e8e83d91e695a958272314557c7babfd065204",
+   "task_id": "0db5a721-5af2-4081-ad8b-3ea723f3c9c2",
+   "title": "Implement OpenSpec task 7.1: Реализовать org connection catalogue, secret reference, tools discovery/health и operator permissions в REST/UI (GPT-6; REQ-MAR-007; без зависимостей; доказательство: настоящий dis"
+  },
+  "mro12": {
+   "description": "Adopted from OpenSpec change multi-repo-orchestration: Чтение набора из следа через REST и read-only инструмент MCP, готовность одной общей функцией с набором из workspace (Sonnet; зависит от 1.1; REQ-MRO-001, REQ-MRO-002; доказательство: два набора с одинаковыми MR читаются одинаково, мутации состава и общей функции дают красные тесты; ловушка: вторая копия `change_set_readiness` для нового вида набора).",
+   "description_sha256": "e9501e1706c33c5115f43ac9ec0edc3d9eb7e8ff2ed21297b16d0fb24a67d001",
+   "task_id": "2faaecd8-66e5-4dfd-8109-02e37883755a",
+   "title": "Implement OpenSpec task 1.2: Чтение набора из следа через REST и read-only инструмент MCP, готовность одной общей функцией с набором из workspace (Sonnet; зависит от 1.1; REQ-MRO-001, REQ-MRO-002; доказательст"
+  },
+  "peb15": {
+   "description": "Adopted from OpenSpec change propose-onto-existing-branch: Дописывание публикует событие push: после `update_ref` режим `update_branch` записывает в outbox те же строки `RepositoryUpdated`, что `post-receive` и слияние MR через `outbox::record_push`, чтобы новый head получил `architecture/conformance` и остальные проверки, которые запускает push (Sonnet; зависит от 1.1; REQ-PEB-001; доказательство: тест на настоящем сервере и настоящем `propose_file_change_impl`: после дописывания в ветку открытого MR в outbox есть строка `RepositoryUpdated` с `old` = `expected_old_sha` и `new` = новым коммитом, а в репозитории с архитектурной моделью у нового head появляется отчёт `architecture/conformance` и Merge Gate не отвечает «required check(s) have not reported a result». Без записи в outbox тест красный. Дефект найден 2026-10-22 на MR `92c138ac`, head `91a3a579`: у дописанного head не было ни одной проверки, потому что `git update-ref` запускает только hook `reference-transaction`, а он outbox не пишет; ловушка: исправлен только `mark_dirty` для `architecture/conformance`, как при открытии MR через MCP, а остальные потребители `RepositoryUpdated` нового head по-прежнему не видят).",
+   "description_sha256": "0337ef4938eb1f329f4473a652da9684af4e96e720ebc37dcb8e092126ddee71",
+   "task_id": "68a403bf-253c-46af-8911-7c18bc0936fb",
+   "title": "Implement OpenSpec task 1.5: Дописывание публикует событие push: после `update_ref` режим `update_branch` записывает в outbox те же строки `RepositoryUpdated`, что `post-receive` и слияние MR через `outbox::re"
+  },
+  "peb21": {
+   "description": "Adopted from OpenSpec change propose-onto-existing-branch: Merge-коммит для разрешения конфликта слияния по D6–D11: `merge_parent` — SHA или ref, достижимый из цели своего открытого MR, — только с `update_branch`; коммит с родителями `[expected_old_sha, merge_parent]` на дереве `merge_trees`; `files` — ровно пути конфликта; отказ с путями и блоками маркеров; слитые пути не оцениваются политикой run'а; ответ с `resolved_paths`/`merged_paths`; колонка провенанса `merge_parent_sha`; соглашение, golden и руководство (Sonnet; зависит от 0.2, 1.1, 1.2, 1.3, 1.4; REQ-PEB-001, REQ-PEB-003; доказательство: тесты на настоящем MCP, БД и git backend по образцу `mcp_propose_file_change_appends_to_an_existing_branch_only_from_the_tip_it_expects`. (1) Обе стороны меняют одну строку, как `canSave` в `OrgModelsPage.tsx`, MR в `CONFLICT`. Вызов с `merge_parent` = tip цели и пустым `files` отказан, ответ называет путь и блок маркеров, ветка не сдвинута. Вызов с разрешением создаёт коммит с двумя родителями, mergeability MR после него `MERGEABLE`. (2) В `files` есть путь, который менял только `merge_parent`, — отказ «лишний путь», а после правильного вызова содержимое этого пути в ветке равно содержимому в `merge_parent`. (3) Разрешение с оставшимися маркерами-oid отказано, а фикстура со строкой `<<<<<<< ours` проходит. (4) Бинарный конфликт и конфликт «изменён/удалён» без записи в `files` отказаны. (5) Пять отказов, ветка не сдвинута: `merge_parent` не из истории цели, предок tip, потомок tip, несвязанная история, вместе с `new_branch`. (6) Чистое слияние с пустым `files` проходит. (7) Политика run'а с `allowed_path_globs` только на конфликтный путь пропускает слияние, которое приносит пути вне этих glob'ов. (8) `get_change_trace` показывает `previous_commit_sha` и `merge_parent_sha`. Инварианты: дерево коммита равно `write_tree_with_files(merge_trees(…).tree, files)`, первый родитель — `expected_old_sha`. Мутации, каждая на красном тесте: снять проверку покрытия, снять проверку маркеров, снять проверку достижимости D7, оставить родителем только tip, строить дерево от tip вместо дерева слияния; ловушка: `files` молча перекрывают чужие изменения второго родителя — закрыта правилом «ровно конфликтные пути», и тест (2) обязан быть красным при ослабленном правиле «конфликтные пути среди `files`»).",
+   "description_sha256": "2cbb4d9593a3ebc7a2178b88846962f993cbabac2a9c1d05657de3906d6ae92a",
+   "task_id": "1dda4bcf-0f64-44aa-9fcc-0585e393aecf",
+   "title": "Implement OpenSpec task 2.1: Merge-коммит для разрешения конфликта слияния по D6–D11: `merge_parent` — SHA или ref, достижимый из цели своего открытого MR, — только с `update_branch`; коммит с родителями `[exp"
+  }
+ }
+}

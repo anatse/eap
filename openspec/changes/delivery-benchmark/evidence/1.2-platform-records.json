@@ -1,0 +1,22 @@
+{
+ "note": "What the platform says about the run behind each reference MR, read on 2026-11-12 with get_task_history(task) and explain_commit(merge). list_agent_runs returns only the newest 200 runs (from 2026-10-26) and these runs are older, so it could not be used. Values are transcribed from those tool answers.",
+ "tasks": {
+  "mar12": {"mr_id": "807e11ae-5057-4d8c-9922-de02da61f277", "mr_branch": "agent/codex/managed-agent-1-2-identity-20261022",
+            "runs": [{"run_id": "308c41e3-1ee8-4ab5-92e2-7077247ab47c", "harness": "codex", "model_id": "gpt-6.1-sol", "role": "opened the MR"},
+                     {"run_id": "28c1f4f4-8090-4950-a9ed-454e6059b546", "harness": "codex", "model_id": "gpt-6.1-sol", "role": "acceptance and merge bookkeeping"}]},
+  "peb21": {"mr_id": "9627f450-8e75-41b2-a853-6ed72237442b", "mr_branch": "agent/claude/peb-2-1-merge-parent-impl",
+            "runs": [{"run_id": "586053a2-7cd1-4a47-a7d2-3511a76446b9", "harness": "claude", "model_id": "claude-sonnet-5-5", "role": "opened the MR"}]},
+  "mar31": {"mr_id": "a211305e-52bd-4293-8300-fa314af51c5a", "mr_branch": "agent/codex/managed-agent-operability-3-1-recovery-20261023-a7c9",
+            "runs": [{"run_id": "45fb2c85-d91e-4e27-8b52-61dd8b56b7fa", "harness": "codex", "model_id": "gpt-6.1-sol", "role": "opened the MR"}]},
+  "mro12": {"mr_id": "f9d4473f-5697-4751-9fa4-c7062ccbf8e4", "mr_branch": "agent/claude/mro-1-2-mcp-set",
+            "runs": [{"run_id": "0db123bd-6866-4f56-9b8b-d9d313227687", "harness": "claude", "model_id": "claude-sonnet-5-5", "role": "first run of the task"},
+                     {"run_id": "644fb5f9-7d68-47dc-b083-c04be2f15227", "harness": "claude", "model_id": "claude-sonnet-5-5", "role": "second run of the task"}]},
+  "mar41": {"mr_id": "9de6c2b9-6ac3-4098-8944-ab35eb6a212a", "mr_branch": "agent/glm/adopt-41-unified-rest-mcp-20261022",
+            "runs": [{"run_id": "881d4795-db4c-4a2b-8578-52cb80217f0d", "harness": "opencode", "model_id": "glm-5.3-flash-free", "role": "recorded after the task was completed; its summary names the MR"}]},
+  "mar71": {"mr_id": "a2c97d7e-484e-4018-bf52-6f624efdc2ea", "mr_branch": "agent/codex/mar-7-1-mcp-catalog-20261022", "runs": []},
+  "peb15": {"mr_id": "0f782956-86b5-45e6-82e5-9a3353a2550e", "mr_branch": "agent/claude/peb-1-5-push-event-v2",
+            "runs": [{"run_id": "5a2459ae-a4b6-4051-a00f-cded074a6ae5", "harness": "claude", "model_id": "claude-sonnet-5-5", "role": "opened MR bf017f0d (replaced)"},
+                     {"run_id": "b2286d59-7e7b-4fa5-a4c0-94f1f50812c2", "harness": "claude", "model_id": "claude-sonnet-5-5", "role": "opened the replacement MR 0f782956"}]},
+  "mar69": {"mr_id": "f0861ed6-f339-464b-a46d-72e9a4bbc539", "mr_branch": "agent/codex/managed-agent-6-9-usage-receipts-20261022", "runs": []}
+ }
+}
