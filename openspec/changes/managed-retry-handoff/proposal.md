@@ -1,3 +1,5 @@
+> **Сужение, 2026-11-12** (PDD-D16, `proof-driven-delivery`). REQ-ACI-039 и задачи 5.1–5.3 перенесены в change `scenario-evidence-contract`: команды теста по путям объявляются в `.platform/tasks.yaml`, а не в `.platform/agent.yaml`. REQ-ACI-002…024 теперь в принятой спеке `openspec/specs/agent-coding-iteration/` (кроме 006 и 007).
+
 # Повторная попытка управляемого агента использует итог предыдущей и советника
 
 ## Why
