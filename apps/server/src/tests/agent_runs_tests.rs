@@ -1061,3 +1061,110 @@ use super::*;
         assert!(previous["target"]["line_ranges"].is_array(), "{previous}");
         assert_eq!(description().await.unwrap(), text_before, "the lesson must not rewrite the task text");
     }
+
+    /// scenario-evidence-contract 2.1 (REQ-ACI-039): when an attempt's context pack is built, the platform decides the proof
+    /// command of a task without a declared scenario check from the registry and the paths of the edit scope -- at the
+    /// attempt's base commit, not at the branch head. Real database, real git, adoption and pack through the MCP tools.
+    #[tokio::test]
+    async fn the_pack_of_a_path_a_task_names_the_proof_command_of_its_paths_at_the_attempts_base() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Evidence Org", common::OrgSlug::new(format!("evc_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("evc-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let bare = state.storage.repo_dir(repo_id);
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().to_str().unwrap();
+        for args in [&["init", "--initial-branch=main"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "T"]] {
+            run_git(args, dir).await;
+        }
+        let write = |path: &str, text: &str| {
+            let full = work.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        let registry = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/agentgw/tests/fixtures/evidence-command/tasks.yaml")).unwrap();
+        let lines = [
+            ("1.1", "Web edit (edit `web/src/a.ts`; proof: web test; trap: none)"),
+            ("2.1", "Rust edit (edit `crates/spec/src/lib.rs`; proof: rust test; trap: none)"),
+            ("3.1", "Docs edit (edit `docs/guide.md`; proof: none; trap: none)"),
+            ("4.1", "Nothing named (proof: none; trap: none)"),
+        ];
+        let tasks_md: String = lines.iter().map(|(number, text)| format!("- [ ] {number} {text}\n")).collect();
+        write("openspec/changes/evc-change/proposal.md", "# Proposal\n");
+        write("openspec/changes/evc-change/tasks.md", &tasks_md);
+        write(".platform/tasks.yaml", &registry);
+        for path in ["web/src/a.ts", "crates/spec/src/lib.rs", "docs/guide.md"] {
+            write(path, "// file\n");
+        }
+        run_git(&["add", "."], dir).await;
+        run_git(&["commit", "-m", "the base of the attempts"], dir).await;
+        run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
+        let base_sha = String::from_utf8(tokio::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(dir).output().await.unwrap().stdout).unwrap().trim().to_owned();
+        // The branch head moves on: the registry no longer declares the web command.
+        write(".platform/tasks.yaml", &registry.replace("paths: [\"web/**\"]", "paths: [\"elsewhere/**\"]"));
+        run_git(&["add", "."], dir).await;
+        run_git(&["commit", "-m", "the registry changes after the base"], dir).await;
+        run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
+
+        let system_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')").bind(system_id).bind(format!("evc-system-{system_id}")).bind(format!("evc_sys_{}", &system_id.simple().to_string()[..16])).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)").bind(repo_id.as_uuid()).bind(system_id).bind(&base_sha).execute(&pool).await.unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'evc-change', $4)").bind(spec_change_id).bind(system_id).bind(repo_id.as_uuid()).bind(&base_sha).execute(&pool).await.unwrap();
+        for (position, (number, text)) in lines.iter().enumerate() {
+            sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Work', $3, $4, false, $5)").bind(Uuid::new_v4()).bind(spec_change_id).bind(number).bind(text).bind(position as i32).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(Uuid::new_v4()).bind(spec_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let proposal_mr = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) VALUES ($1, $2, 'main', $2, 'agent/proposal/x/evc-change', 'proposal', 'someone')").bind(proposal_mr).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_execution_plan (spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha) VALUES ($1, $2, 'i', 's', $3)").bind(spec_change_id).bind(proposal_mr).bind(&base_sha).execute(&pool).await.unwrap();
+        // The attempt's base: the commit the registry still declares the web command at.
+        sqlx::query("INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at) VALUES ($1, $2, $3, now())").bind(spec_change_id).bind(repo_id.as_uuid()).bind(&base_sha).execute(&pool).await.unwrap();
+
+        let subject = format!("evc-agent-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&state, org_id, &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, common::OrgId::new(system_id), &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let agent = format!("Bearer {}", auth::pat::create_agent(&pool, &subject, "evc agent", None).await.unwrap().token);
+        let app = build_app(state);
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let adopted = call(agent.clone(), "adopt_spec_change", serde_json::json!({"system_id": system_id, "slug": "evc-change", "repo_id": repo_id.as_uuid()})).await;
+        let repository_change_id = adopted["result"]["structuredContent"]["repository_change_id"].as_str().unwrap_or_else(|| panic!("adoption failed: {adopted}")).to_owned();
+        let pack_of = |number: &'static str| {
+            let (pool, agent, call) = (pool.clone(), agent.clone(), &call);
+            let repository_change_id = repository_change_id.clone();
+            async move {
+                let task: Uuid = sqlx::query_scalar("SELECT t.id FROM agent_task t JOIN spec_change_task s ON s.id = t.spec_change_task_id WHERE t.repo_id = $1 AND s.number = $2 AND s.spec_change_id = $3").bind(repo_id.as_uuid()).bind(number).bind(spec_change_id).fetch_one(&pool).await.unwrap();
+                let claimed = call(agent.clone(), "claim_task", serde_json::json!({"repo_id": repo_id.as_uuid(), "task_id": task})).await;
+                assert!(claimed["result"]["structuredContent"].is_object(), "{claimed}");
+                let created = call(agent.clone(), "create_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "evc-test", "repository_change_id": repository_change_id, "agent_task_id": task})).await;
+                let run = created["result"]["structuredContent"].clone();
+                let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("run must be created: {created}")));
+                let pack = call(grant, "create_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "run_id": run["id"]})).await;
+                pack["result"]["structuredContent"]["manifest"]["authoritative"]["evidence_command"].clone()
+            }
+        };
+
+        let web = pack_of("1.1").await;
+        assert_eq!((web["state"].as_str(), web["source_sha"].as_str()), (Some("resolved"), Some(base_sha.as_str())), "{web}");
+        assert_eq!(web["commands"][0]["task_id"], "web", "the base commit declares the web command; the head no longer does: {web}");
+        let rust = pack_of("2.1").await;
+        assert_eq!(rust["commands"][0]["task_id"], "controller", "{rust}");
+        assert_eq!(rust["commands"][0]["filter"]["name"], "identifier", "{rust}");
+        assert_eq!(rust["commands"][0]["list"].as_array().unwrap().last().unwrap(), "--list", "{rust}");
+        let docs = pack_of("3.1").await;
+        assert_eq!((docs["state"].as_str(), docs["uncovered_paths"].clone()), (Some("uncovered"), serde_json::json!(["docs/guide.md"])), "{docs}");
+        let none = pack_of("4.1").await;
+        assert_eq!(none["state"], "no_scope", "a task naming no file has nothing to resolve yet: {none}");
+    }
