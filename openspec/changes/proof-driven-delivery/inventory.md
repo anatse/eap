@@ -103,3 +103,64 @@ Explore, `1b1c9776` сведение дашборда). Они разбираю�
 
 После перехода в работе остаются семь change'ей из строки «продолжить» и новые change'и плана
 (design.md, раздел 8) в пределах лимита Q6.
+
+## Проверка перед архивацией (задача 2.1, 2026-11-12)
+
+Метод: `list_change_tasks` на платформе, коммиты master `b7af9dcb4`, код и тесты по каждому
+требованию дельты. Проверка статическая: тесты не запускались, стенд и живые прогоны не
+открывались. Флажки `tasks.md` не учитывались. REQ-ID в код не пишут, поэтому реализация
+искалась по поведению и символам.
+
+### Расхождения с вердиктом (решение пользователя 2026-11-12: «как рекомендуешь»)
+
+| Change | Был | Стал | Основание |
+|---|---|---|---|
+| `agent-tool-skills` | отозвать | архив | 8/8 `done`, REQ-ATS-001…005 в коде и тестах, `evidence/4.1-skills-ab.md` |
+| `agent-task-orchestration` | заморозить | архив | 18/18 `done`, change `MERGED`, REQ-AEP-004…009 в коде. Нет тестов на событие `review-requested` (AEP-006) и состав приглашения (AEP-009) |
+
+### Построено полностью — идут в волну архива (16)
+
+`agent-work-continuity`, `review-work-items`, `spec-reading-view`,
+`explore-nudge-after-failed-call`, `explore-repeat-and-history-hygiene`,
+`explore-small-model-resilience`, `skill-sets`, `model-skill-binding`, `conversation-dialogue`,
+`locate-economy`, `write-test-visibility`, `propose-onto-existing-branch`, `question-status`,
+`agent-tool-skills`, `agent-task-orchestration`, `architecture-v2` (с пометкой PDD-D17;
+задача 2.6 отложена, дельты нет).
+
+Оговорки, не мешающие архиву:
+
+- `skill-sets`, `model-skill-binding`, `conversation-dialogue`, `question-status`,
+  `agent-run-action-scoped-protection` (3.1): задачи закрыты на платформе пачкой 2026-11-11, но
+  код слит в сентябре отдельными коммитами.
+- `question-status`: нет REST-теста с состояниями и UI-теста. `skill-sets`: UI без автотестов.
+- `review-work-items`: нет теста на запоздалый дубликат повода и на атомарность merge gate.
+  В `openspec/specs/code-review/` только REQ-CR-001…006; REQ-CR-007…013 придут из дельты.
+- `propose-onto-existing-branch`: нет теста политики run'а при `merge_parent`.
+- `locate-economy`: замер 4.1 отрицательный («сток — ширина задачи»), вывод записан.
+- `conversation-dialogue`: REQ-CDM-005 — только opt-in тест.
+
+### Построено не полностью — в волну архива не идут (6)
+
+| Change | Чего нет |
+|---|---|
+| `architecture-driven-dev-verification` | REQ-ADV-007 (observability): коммит `a53170bc0` удалил `ObservabilityAdapter`, задача 2.6 закрыта на платформе |
+| `managed-agent-execution` | REQ-MAE-002: режим только флагом controller, без выбора на уровне System/репозитория. REQ-MAE-009: нет backoff с jitter и теста «покой не сканирует всё» |
+| `evidence-confirmation-without-row` | на платформе нет задач (change `PLANNED`); нет шага 2.1 (проверка на стенде) |
+| `agent-run-action-scoped-protection` | нет тестов REQ-AEP-011: «MEDIUM не сливает MR», «удаление незащищённой `agent/…` ветки», «расширенный список путей» |
+| `repo-agent-run-action-budget` | 1.1–1.3 построены; 1.4 (документация и сквозной тест) открыта, старт 2026-11-24 |
+| `model-deployment-token-budget` | 5.3 (документация) в работе |
+
+Судьба каждого — решение пользователя: закрыть дыру и архивировать, либо архивировать, убрав
+непостроенное требование из дельты, либо оставить в работе. Дельту непостроенного требования
+в `openspec/specs/` без решения не сливать.
+
+### Итог после проверки
+
+| Вердикт | Было | Стало |
+|---|---|---|
+| продолжить | 7 | 7 |
+| архив (волна 2.2) | 19 | 16 |
+| архив, ждёт закрытия дыры | — | 6 |
+| заморозить | 15 | 14 |
+| отозвать | 6 | 4 |
+| всего | 47 | 47 |
