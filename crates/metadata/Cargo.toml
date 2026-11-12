@@ -8,7 +8,7 @@ rust-version.workspace = true
 [dependencies]
 agent-controller-core = { workspace = true }
 async-trait = "0.1"
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 common = { workspace = true }
 # UI-8a: `reference_text` can contain characters a URL path segment
 # can't hold raw ("Fixes #42" has a `#` and a space) -- percent-encoding
