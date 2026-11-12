@@ -1,0 +1,7 @@
+tasks:
+  - id: controller
+    type: test
+    command: ["cargo", "test", "-p", "agent-controller"]
+    filter:
+      argv: ["cargo", "test", "--", "--exact", "{test}"]
+      name: regex

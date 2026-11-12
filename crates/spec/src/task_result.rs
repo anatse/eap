@@ -258,6 +258,9 @@ mod tests {
             network: None,
             cache: None,
             artifacts: Vec::new(),
+            paths: Vec::new(),
+            filter: None,
+            list: Vec::new(),
         }
     }
 

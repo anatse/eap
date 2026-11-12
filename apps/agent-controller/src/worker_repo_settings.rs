@@ -26,6 +26,8 @@ pub struct RepoAgentSettings {
     /// The programs the model may run (`workspace__run_command`).
     pub allowed_commands: Option<Vec<String>>,
     /// How the evidence test the attempt names is run; `{package}` and `{name}` are put in place.
+    /// Deprecated (scenario-evidence-contract SEC-D2): test commands belong in `.platform/tasks.yaml`; still applied
+    /// during the transition, with a warning (`deprecation_warnings`), and refused after it (task 4.2).
     pub evidence_test_command: Option<String>,
     /// The image the platform runs the task's declared checks in.
     pub validation_image: Option<String>,
@@ -46,7 +48,22 @@ impl RepoAgentSettings {
         }
         Ok(settings)
     }
+
+    /// What the file names that still works but is on its way out; each message says where the setting goes instead.
+    pub fn deprecation_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.evidence_test_command.is_some() {
+            warnings.push(format!(
+                "{SETTINGS_PATH}: evidence_test_command is deprecated; declare the test command in {TASKS_PATH} \
+                 (a test task with paths, filter and list). It is still applied during the transition and will be refused"
+            ));
+        }
+        warnings
+    }
 }
+
+/// The repository's one registry of test commands (REQ-SEC-002).
+pub const TASKS_PATH: &str = ".platform/tasks.yaml";
 
 impl Worker {
     /// Reads the repository's settings from the checkout and puts them over the controller's. Returns the names of the
@@ -62,6 +79,10 @@ impl Worker {
         let mut applied = Vec::new();
         if let Some(text) = text {
             let settings = RepoAgentSettings::parse(&text)?;
+            for warning in settings.deprecation_warnings() {
+                // Into the Job log, like the worker's other diagnostics; the attempt goes on.
+                eprintln!("{}", serde_json::json!({ "event": "repo_settings_deprecated", "path": SETTINGS_PATH, "warning": warning }));
+            }
             if let Some(command) = settings.check_command.as_deref().filter(|command| !command.trim().is_empty()) {
                 self.config.check_command = parse_command(command)?;
                 applied.push("check_command");
@@ -92,5 +113,35 @@ impl Worker {
         }
         self.emit(HarnessEvent::RepoSettingsApplied { path: SETTINGS_PATH.to_owned(), fields: applied.iter().map(|field| (*field).to_owned()).collect() });
         Ok(applied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The settings as the worker reads them: a real `.platform/agent.yaml` in a checkout directory, read from disk.
+    fn parse_file(name: &str, text: &str) -> Result<RepoAgentSettings> {
+        let checkout = std::env::temp_dir().join(format!("repo-settings-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(checkout.join(".platform"))?;
+        std::fs::write(checkout.join(SETTINGS_PATH), text)?;
+        let parsed = RepoAgentSettings::parse(&std::fs::read_to_string(checkout.join(SETTINGS_PATH))?);
+        std::fs::remove_dir_all(&checkout)?;
+        parsed
+    }
+
+    #[test]
+    fn evidence_test_command_still_applies_and_warns_with_a_pointer_to_the_task_registry() {
+        let settings = parse_file("deprecated", "check_command: cargo test\nevidence_test_command: cargo test -p {package} {name}\n").unwrap();
+        assert_eq!(settings.evidence_test_command.as_deref(), Some("cargo test -p {package} {name}"), "not an error yet: refused only in 4.2");
+        let warnings = settings.deprecation_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("evidence_test_command") && warnings[0].contains(".platform/tasks.yaml"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_file_without_evidence_test_command_has_no_warning() {
+        let settings = parse_file("clean", "check_command: cargo test\nallowed_commands: [cargo, git]\n").unwrap();
+        assert!(settings.deprecation_warnings().is_empty());
     }
 }
