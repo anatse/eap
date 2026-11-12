@@ -1,3 +1,5 @@
+> **Архив с неполной сборкой, 2026-11-12** (proof-driven-delivery, задачи 2.1 и 2.2). Дельта слита в `openspec/specs/managed-agent-execution/spec.md` без непостроенных требований; их текст и причина — в `unbuilt-requirements.md`.
+
 # Опциональный управляемый пул автономных агентов
 
 ## Why

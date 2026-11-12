@@ -76,17 +76,6 @@ MUST NOT подтверждать исходный MR. Check Run MUST ссыла
 - **WHEN** фактическая версия отличается во время теста
 - **THEN** успешный тест не считается evidence для исходной версии
 
-### Requirement: Логи и метрики читаются в ограниченном контексте
-<!-- id: REQ-ADV-007 -->
-Агент MUST получать observability data только через разрешённый adapter/MCP с
-environment/service/time/correlation scope, лимитами и redaction. Сырые ссылки
-и запрос MUST сохраняться; вывод агента MUST быть помечен как inference и MUST
-NOT заменять terminal status внешней системы.
-
-#### Scenario: Запрос захватывает другой стенд или секрет
-- **WHEN** данные выходят за разрешённый scope либо содержат secret pattern
-- **THEN** чужие данные не выдаются, секрет редактируется и факт фиксируется
-
 ### Requirement: Dev-сессия и блокеры видны одинаково человеку и агенту
 <!-- id: REQ-ADV-008 -->
 UI, REST и MCP MUST показывать holder/queue, desired и actual versions, внешний
