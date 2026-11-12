@@ -343,6 +343,7 @@ impl Worker {
                 return prompt;
             }
         };
+        self.evidence_decision = super::evidence_tests::decision_from_pack(&pack);
         // The platform chooses the items; an older platform has no compilation and the run keeps its own pack's rendering.
         let compiled = match self.mcp.call("mcp__compile_context_pack", json!({ "repo_id": self.config.repository_id, "agent_task_id": self.config.agent_task_id, "budget_tokens": COMPILE_BUDGET_TOKENS })).await {
             Ok(result) => Some(result["structuredContent"].clone()),
@@ -737,6 +738,24 @@ mod tests {
         assert_eq!((asked[0]["arguments"]["repo_id"].as_str(), asked[0]["arguments"]["run_id"].as_str()), (Some("repo-1"), Some("run-1")));
         assert!(prompt.contains("P-TEXT") && prompt.contains("APPROVED-PROPOSAL") && prompt.ends_with("Task:\nimplement 2.1"), "{prompt}");
         assert!(events.iter().any(|e| e.to_string().contains("ContextInjected") || e.to_string().contains("context_injected")), "{events:?}");
+    }
+
+    /// REQ-SEC-004: the platform's decision about the proof command reaches the worker through the pack of its own run.
+    #[tokio::test]
+    async fn the_decision_about_the_proof_command_is_read_from_the_pack_of_the_run() {
+        let mut with_decision = pack();
+        with_decision["manifest"]["authoritative"]["evidence_command"] = json!({ "source_sha": "a".repeat(40), "state": "uncovered", "commands": [], "uncovered_paths": ["web/src/x.tsx"], "error": null });
+        let (mcp, _) = platform(Ok(with_decision)).await;
+        let mut worker = Worker::new(config(mcp)).unwrap();
+        worker.mcp.initialize().await.unwrap();
+        worker.task_prompt_with_context().await;
+        let decision = worker.evidence_decision.clone().expect("the decision of the pack");
+        assert_eq!((decision.state.as_str(), decision.uncovered), ("uncovered", vec!["web/src/x.tsx".to_owned()]));
+        let (mcp, _) = platform(Ok(pack())).await;
+        let mut worker = Worker::new(config(mcp)).unwrap();
+        worker.mcp.initialize().await.unwrap();
+        worker.task_prompt_with_context().await;
+        assert!(worker.evidence_decision.is_none(), "a pack without the record is an older platform: no decision");
     }
 
     /// A platform that cannot supply the pack does not stop the run: the task is run as written,

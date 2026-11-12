@@ -58,3 +58,11 @@ fn the_record_names_the_state_the_base_commit_and_the_uncovered_paths() {
     assert_eq!(record["uncovered_paths"], serde_json::json!(["docs/x.md"]));
     assert_eq!(record["commands"][0]["task_id"], "web");
 }
+
+#[test]
+fn a_registry_where_no_test_task_declares_paths_is_not_uncovered() {
+    let registry = b"tasks:\n  - id: all\n    type: test\n    command: [\"cargo\", \"test\"]\n";
+    let resolution = resolve_evidence_commands(Some(registry), &paths(&["web/src/a.ts"]));
+    assert_eq!(resolution, EvidenceResolution::NoPaths, "a repository that declared no paths has not taken the contract");
+    assert_eq!(evidence_command_record(&resolution, &"a".repeat(40))["state"], "no_paths");
+}

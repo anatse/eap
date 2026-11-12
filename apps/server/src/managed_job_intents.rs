@@ -2021,6 +2021,31 @@ mod managed_retry_tests {
         assert_eq!(rows, 0);
     }
 
+    /// REQ-SEC-004: an attempt stopped before the model for one of the three reasons (`evidence_invalid` with the reason in its data) ends
+    /// the chain: no next attempt is reserved however many the profile allows, and the reason stays on the run for the person who answers.
+    #[tokio::test]
+    async fn an_attempt_stopped_before_the_model_reserves_no_next_attempt_and_keeps_its_reason() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let escalation = RetryEscalationProfile { profile_id: "profile-b".into(), profile_version: 7, max_attempts: 2 };
+        for (reason, data) in [
+            ("no_evidence_command_for_path", serde_json::json!({ "reason": "no_evidence_command_for_path", "paths": ["web/src/x.tsx"] })),
+            ("program_not_allowed", serde_json::json!({ "reason": "program_not_allowed", "program": "npx", "command": ["npx", "vitest"] })),
+            ("missing_stage_tool", serde_json::json!({ "reason": "missing_stage_tool", "stage": "write_test", "tool": "mcp__search_code" })),
+        ] {
+            let (repo_id, intent_id, root_run) = fixture(&pool).await;
+            sqlx::query("UPDATE agent_run SET outcome = 'needs_clarification' WHERE id = $1").bind(root_run).execute(&pool).await.unwrap();
+            PostgresAgentRunRepository::new(pool.clone()).record_failure(root_run, "controller", "evidence_invalid", &data).await.unwrap();
+
+            let result = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation), false).await.unwrap();
+
+            assert_eq!((result.decision.as_str(), result.retry.is_none()), ("not_retryable", true), "{reason}");
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_job_retry WHERE intent_id = $1").bind(intent_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(rows, 0, "{reason}");
+            let kept: serde_json::Value = sqlx::query_scalar("SELECT data FROM agent_run_failure WHERE run_id = $1").bind(root_run).fetch_one(&pool).await.unwrap();
+            assert_eq!(kept["reason"], reason, "{kept}");
+        }
+    }
+
     /// REQ-ACI-020: every retry of a chain reaches the controller with the process document the chain's
     /// intent was pinned to, however the catalog has moved since.
     #[tokio::test]
