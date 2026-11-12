@@ -1,3 +1,5 @@
+> **Архив, 2026-11-12** (proof-driven-delivery, задача 2.3). REQ-ACI-033 слит в `openspec/specs/agent-coding-iteration/spec.md` вместе с дельтой `agent-coding-iteration`.
+
 # Видимость существующего объявления на стадии write_test (write-test-visibility)
 
 ## Why
