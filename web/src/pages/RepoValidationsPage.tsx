@@ -4,22 +4,15 @@ import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
 import { cancelValidationExecution, getValidationExecution, listValidationExecutions, type ValidationExecutionDetail, type ValidationExecutionInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ValidationStatusBadge } from "@/components/ValidationStatusBadge";
 import { isTerminal, parseTaskResults } from "@/lib/validationLog";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 
 const REFRESH_MS = 10_000;
-
-function statusVariant(status: string): "default" | "secondary" | "destructive" | "outline" {
-  if (status === "succeeded") return "default";
-  if (status === "failed" || status === "timed_out") return "destructive";
-  if (status === "cancelled" || status === "cancelling") return "outline";
-  return "secondary";
-}
 
 function duration(info: ValidationExecutionInfo): string | null {
   if (!info.started_at) return null;
@@ -163,7 +156,7 @@ export function RepoValidationsPage() {
                   >
                     {open ? <ChevronDown className="size-4 shrink-0" /> : <ChevronRight className="size-4 shrink-0" />}
                     {isTerminal(execution.status) ? null : <LoaderCircle className="size-4 shrink-0 animate-spin text-muted-foreground" />}
-                    <Badge variant={statusVariant(execution.status)}>{t(`repo_validations_page.status.${execution.status}`, { defaultValue: execution.status })}</Badge>
+                    <ValidationStatusBadge status={execution.status} />
                     <span className="font-mono text-sm">{execution.implementation_sha.slice(0, 9)}</span>
                     <span className="text-xs text-muted-foreground">{execution.stage}</span>
                     <span className="ml-auto flex items-center gap-1 text-xs text-muted-foreground">

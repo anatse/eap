@@ -233,6 +233,7 @@ use super::*;
         RouteSpec { method: "GET", path: "/repos/{id}/validation-executions", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/validation-executions/{execution_id}", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/validation-executions/{execution_id}/cancel", body: Some("{}") },
+        RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/validation-executions", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs", body: Some(r#"{"harness":"codex"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/managed-job-intents", body: Some(r#"{"dedup_key":"managed:repo:task","task_id":"00000000-0000-0000-0000-000000000000","profile_id":"worker","profile_version":1}"#) },

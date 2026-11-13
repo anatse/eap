@@ -117,6 +117,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/repos/{id}/validation-executions", get(validation_executions::list))
         .route("/repos/{id}/validation-executions/{execution_id}", get(validation_executions::get))
         .route("/repos/{id}/validation-executions/{execution_id}/cancel", post(validation_executions::cancel))
+        .route("/repos/{id}/merge-requests/{mr_id}/validation-executions", get(validation_executions::list_for_merge_request))
         // NF-20: real MCP tool enumeration over plain REST (`agent_tools.rs`).
         .route("/agent-tools", get(agent_tools::list_agent_tools))
 }

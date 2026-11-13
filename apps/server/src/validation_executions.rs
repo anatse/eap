@@ -13,6 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use common::RepoId;
+use metadata::MergeRequest;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -97,6 +98,70 @@ pub async fn cancel(State(state): State<AppState>, headers: HeaderMap, Path((id,
         Err(error) => {
             tracing::error!(%error, %repo_id, %execution_id, "failed to cancel a validation execution");
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to cancel the validation execution").into_response()
+        }
+    }
+}
+
+/// The shas of the commits a merge request adds (`target..source`; for a merged one, the two parents of its merge commit), and the
+/// repositories whose executions can check them: the target, and the source when the merge request comes from a fork.
+async fn commits_of_merge_request(state: &AppState, mr: &MergeRequest) -> Result<(Vec<Uuid>, Vec<String>), common::Error> {
+    let (target_tip, source_tip) = crate::merge_requests::resolve_mr_diff_tips(state, mr.target_repo_id, mr, mr.id).await?;
+    let commits = state.git_backend.commit_log(mr.target_repo_id, Some(target_tip), source_tip).await?;
+    let mut repo_ids = vec![mr.target_repo_id.as_uuid()];
+    if mr.source_repo_id != mr.target_repo_id {
+        repo_ids.push(mr.source_repo_id.as_uuid());
+    }
+    Ok((repo_ids, commits.into_iter().map(|commit| commit.oid.to_string()).collect()))
+}
+
+/// `GET /repos/{id}/merge-requests/{mr_id}/validation-executions`: the validation executions that check the commits of this merge
+/// request, newest first. They belong to it: merging or closing it stops those that still run.
+pub async fn list_for_merge_request(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Some(response) = refusal(&state, &headers, repo_id).await {
+        return response;
+    }
+    let mr = match state.merge_requests.get(mr_id).await {
+        Ok(mr) if mr.target_repo_id == repo_id => mr,
+        Ok(_) | Err(common::Error::NotFound(_)) => return (StatusCode::NOT_FOUND, "merge request not found").into_response(),
+        Err(error) => {
+            tracing::error!(%error, %mr_id, "failed to load a merge request for its validation executions");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to load the merge request").into_response();
+        }
+    };
+    let result = async {
+        let (repo_ids, shas) = commits_of_merge_request(&state, &mr).await?;
+        metadata::PostgresValidationExecutionRepository::new(state.db_pool.clone()).list_for_commits(&repo_ids, &shas, DEFAULT_LIMIT).await
+    }
+    .await;
+    match result {
+        Ok(rows) => Json(rows.into_iter().map(validation_execution_item).collect::<Vec<_>>()).into_response(),
+        Err(error) => {
+            tracing::error!(%error, %mr_id, "failed to list the validation executions of a merge request");
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to list the validation executions").into_response()
+        }
+    }
+}
+
+/// Called after a merge request was merged or closed: its validations that still run are of no use, so they stop. Best effort: a failure is
+/// logged and never fails the merge or the close; an execution of a runner that cannot be stopped stays and is logged.
+pub async fn stop_validations_of_merge_request(state: &AppState, mr: &MergeRequest) {
+    let active = async {
+        let (repo_ids, shas) = commits_of_merge_request(state, mr).await?;
+        metadata::PostgresValidationExecutionRepository::new(state.db_pool.clone()).active_for_commits(&repo_ids, &shas).await
+    }
+    .await;
+    let active = match active {
+        Ok(active) => active,
+        Err(error) => {
+            tracing::warn!(%error, mr_id = %mr.id, "could not find the validation executions of a merge request to stop");
+            return;
+        }
+    };
+    for (execution_repo_id, execution_id) in active {
+        match agentgw::cancel_validation_execution(&state.db_pool, state.check_runs.as_ref(), RepoId::new(execution_repo_id), execution_id).await {
+            Ok(cancelled) => tracing::info!(mr_id = %mr.id, %execution_id, status = %cancelled.status, "validation execution stopped with its merge request"),
+            Err(error) => tracing::warn!(%error, mr_id = %mr.id, %execution_id, "could not stop a validation execution of a merge request"),
         }
     }
 }

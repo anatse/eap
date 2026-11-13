@@ -509,6 +509,38 @@ impl PostgresValidationExecutionRepository {
         Ok(status.as_deref() == Some("cancelling"))
     }
 
+    /// The executions of any of `repo_ids` that check one of `shas`, newest first, without logs (durable-validation-runtime 2.4: the
+    /// executions of a merge request are those that check its commits).
+    pub async fn list_for_commits(&self, repo_ids: &[Uuid], shas: &[String], limit: i64) -> Result<Vec<ValidationExecutionSummary>> {
+        if shas.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as::<_, ValidationExecutionSummary>(
+            "SELECT id, implementation_sha, agent_run_id, runner, status, stage, current_task_id, created_at, started_at, finished_at, deadline_at FROM validation_execution WHERE repo_id = ANY($1) AND implementation_sha = ANY($2) ORDER BY created_at DESC, id DESC LIMIT $3",
+        )
+        .bind(repo_ids)
+        .bind(shas)
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)
+    }
+
+    /// `(repo_id, id)` of the executions of any of `repo_ids` that check one of `shas` and have not ended.
+    pub async fn active_for_commits(&self, repo_ids: &[Uuid], shas: &[String]) -> Result<Vec<(Uuid, Uuid)>> {
+        if shas.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as(
+            "SELECT repo_id, id FROM validation_execution WHERE repo_id = ANY($1) AND implementation_sha = ANY($2) AND status IN ('queued', 'preparing', 'running') ORDER BY created_at, id",
+        )
+        .bind(repo_ids)
+        .bind(shas)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)
+    }
+
     /// The executions of `repo_id`, newest first, without logs.
     pub async fn list_in_repo(&self, repo_id: RepoId, limit: i64) -> Result<Vec<ValidationExecutionSummary>> {
         sqlx::query_as::<_, ValidationExecutionSummary>(
