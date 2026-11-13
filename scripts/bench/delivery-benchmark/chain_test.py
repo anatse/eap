@@ -37,7 +37,7 @@ def recorded(edit=None):
 class ChainReaderTest(unittest.TestCase):
     def test_the_fixture_is_a_recording_of_the_real_answers(self):
         index = json.loads((FIXTURE / "index.json").read_text())
-        self.assertEqual(len(index), 14)
+        self.assertEqual(len(index), 18)
         attempts = json.loads((FIXTURE / index[f"/repos/{REPO}/tasks/{TASK}/attempts"]).read_text())
         # the real shape: a list of chains, each a list of attempts with the keys the server gives
         self.assertEqual([len(c) for c in attempts["chains"]], [3, 1])

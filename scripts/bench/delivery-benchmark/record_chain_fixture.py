@@ -77,6 +77,7 @@ def main(argv=None):
     for chain in attempts["chains"]:
         for run in chain:
             rec.get(f"/repos/{repo}/agent-runs/{run['id']}")
+            rec.get(f"/repos/{repo}/agent-runs/{run['id']}/policy-evaluations")
             rec.pages(f"/repos/{repo}/agent-runs/{run['id']}/journal", "entries")
     (rec.out / "index.json").write_text(json.dumps(rec.index, indent=1) + "\n")
     print(f"recorded {len(rec.index)} responses into {rec.out}")

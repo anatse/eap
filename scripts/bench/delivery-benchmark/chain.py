@@ -45,11 +45,14 @@ def run_credit(get, repo, run):
 def run_summary(get, repo, attempt):
     run = get(f"/repos/{repo}/agent-runs/{attempt['id']}")
     credit, unknown, responses, with_credit = run_credit(get, repo, run)
+    # A policy evaluation with verdict `human_gate` means the run needed a human approval (DBM-D4).
+    verdicts = [evaluation.get("verdict") for evaluation in get(f"/repos/{repo}/agent-runs/{attempt['id']}/policy-evaluations")]
     failure = attempt.get("failure") or {}
     return {
         "id": run["id"], "parent_run_id": run.get("parent_run_id"), "status": run["status"], "outcome": attempt.get("outcome"),
         "failure_class": failure.get("class"), "summary": attempt.get("summary"), "model_id": run.get("model_id"),
         "profile_id": run.get("profile_id"), "created_at": run.get("created_at"), "finished_at": run.get("finished_at"),
+        "journal_incomplete": run.get("journal_incomplete") is True, "policy_verdicts": verdicts,
         "credit": credit, "credit_unknown": unknown, "model_responses": responses, "responses_with_credit": with_credit,
     }
 
