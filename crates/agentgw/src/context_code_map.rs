@@ -217,7 +217,7 @@ fn best_template(scored: &[Scored], identifiers: &[String]) -> Option<Template> 
 fn fit_sections(sections: Vec<String>, max_bytes: usize) -> String {
     let mut out = String::new();
     for section in sections {
-        if out.len() + section.len() + 1 <= max_bytes {
+        if out.len() + section.len() < max_bytes {
             out.push_str(&section);
             out.push('\n');
             continue;
