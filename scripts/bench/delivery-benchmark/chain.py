@@ -51,7 +51,7 @@ def run_summary(get, repo, attempt):
     return {
         "id": run["id"], "parent_run_id": run.get("parent_run_id"), "status": run["status"], "outcome": attempt.get("outcome"),
         "failure_class": failure.get("class"), "summary": attempt.get("summary"), "model_id": run.get("model_id"),
-        "profile_id": run.get("profile_id"), "created_at": run.get("created_at"), "finished_at": run.get("finished_at"),
+        "profile_id": run.get("profile_id"), "profile_version": run.get("profile_version"), "created_at": run.get("created_at"), "finished_at": run.get("finished_at"),
         "journal_incomplete": run.get("journal_incomplete") is True, "policy_verdicts": verdicts,
         "credit": credit, "credit_unknown": unknown, "model_responses": responses, "responses_with_credit": with_credit,
     }

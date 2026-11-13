@@ -1,0 +1,12 @@
+{
+ "deployment_id": "924e1634-31a1-4631-9d52-36cabf8fbdd9",
+ "deployment_version": 11,
+ "platform_snapshot_digest": "95b9f38f",
+ "process_definition_version": "weak-model-cycle@3",
+ "profile_id": "openai-compatible-coding-worker",
+ "profile_version": 67,
+ "set_version": "v1",
+ "tool_commit": "f5544503",
+ "tool_list_hash": "a1b2c3d4e5f6",
+ "worker_image_digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5"
+}
