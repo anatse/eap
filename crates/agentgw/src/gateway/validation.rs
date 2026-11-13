@@ -119,6 +119,33 @@ impl AgentGateway {
         })?;
 
         let jobs: Api<Job> = Api::namespaced(client.clone(), Self::VALIDATION_NAMESPACE);
+        let execution_repository = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone());
+        // A takeover after a restart: if the earlier dispatcher created the Job and it is gone now, end the execution as failed with a
+        // reason instead of creating a second Job that would hide the loss.
+        let recorded_job_name = execution_repository.recorded_job_name(execution_id).await
+            .map_err(|error| McpError::internal_error(format!("failed to read the recorded validation Job: {error}"), None))?;
+        if recorded_job_name.is_some() {
+            let existing = jobs.get_opt(&job_name).await
+                .map_err(|error| McpError::internal_error(format!("failed to look up the recorded validation Job: {error}"), None))?;
+            if job_lost_before_takeover(recorded_job_name.as_deref(), existing.is_some()) {
+                let logs = "[platform]\nThe Job of this execution existed before the server restarted and is gone now (removed from outside or cleaned up); no result exists and no second Job was created.".to_string();
+                if !execution_repository.finish(execution_id, lease_token, "failed", &logs).await
+                    .map_err(|error| McpError::internal_error(format!("failed to persist terminal validation diagnostics: {error}"), None))?
+                {
+                    return Err(McpError::invalid_request("validation dispatcher lease was lost before terminal persistence", None));
+                }
+                return Ok(ValidateProposedChangeOutput {
+                    succeeded: false,
+                    outcome: "job missing".to_string(),
+                    logs,
+                    sandbox_profile: sandbox_profile.to_string(),
+                    implementation_sha: None,
+                    check_context: None,
+                    evidence_url: None,
+                    task_id: None,
+                });
+            }
+        }
         let job_record = match jobs.create(&PostParams::default(), &job).await {
             Ok(created) => created,
             Err(create_error) => {
@@ -136,7 +163,6 @@ impl AgentGateway {
             }
         };
         let job_uid = job_record.metadata.uid;
-        let execution_repository = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone());
         if !execution_repository.record_job_identity(execution_id, lease_token, &job_name, job_uid.as_deref())
             .await
             .map_err(|error| McpError::internal_error(format!("failed to persist validation Job identity: {error}"), None))?

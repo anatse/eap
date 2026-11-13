@@ -365,6 +365,17 @@ impl PostgresValidationExecutionRepository {
         .map_err(db_error)
     }
 
+    /// The Job name an earlier dispatcher recorded for `id`, if it got as far as creating the Job. A dispatcher that takes over an
+    /// execution uses it to tell "the Job was never created" from "the Job existed and is gone".
+    pub async fn recorded_job_name(&self, id: Uuid) -> Result<Option<String>> {
+        sqlx::query_scalar::<_, Option<String>>("SELECT job_name FROM validation_execution WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| Error::NotFound(format!("validation execution {id}")))
+    }
+
     /// Store bounded diagnostics and renew the lease while a Job is active.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_progress(
@@ -1026,6 +1037,20 @@ mod tests {
         let view = repository.view_in_repo(repo_id, execution.id).await.unwrap();
         assert_eq!(view.summary.status, "cancelling");
         assert_eq!(view.logs, third);
+    }
+
+    /// REQ-VAL-004: a dispatcher that takes an execution over can tell whether the Job was ever created.
+    #[tokio::test]
+    async fn the_recorded_job_name_is_none_until_a_dispatcher_records_the_job() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repository = PostgresValidationExecutionRepository::new(pool.clone());
+        let repo_id = repo(&pool).await;
+        let execution = repository.reserve(input(repo_id, format!("job-{}", Uuid::new_v4()), "job", json!({"tasks":[]})), 1).await.unwrap().execution;
+        let lease = repository.claim(execution.id, 30).await.unwrap().unwrap();
+        assert_eq!(repository.recorded_job_name(execution.id).await.unwrap(), None);
+        assert!(repository.record_job_identity(execution.id, lease.lease_token, "agent-validate-x", Some("uid-1")).await.unwrap());
+        assert_eq!(repository.recorded_job_name(execution.id).await.unwrap().as_deref(), Some("agent-validate-x"));
+        assert!(matches!(repository.recorded_job_name(Uuid::new_v4()).await, Err(Error::NotFound(_))));
     }
 
     /// REQ-VAL-002: an execution of another repository is not found, so its id says nothing about it.
