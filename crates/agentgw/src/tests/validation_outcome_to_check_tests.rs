@@ -290,4 +290,13 @@ mod deadline_tests {
         assert!(!is_job_missing(&answer(500)));
         assert!(!is_job_missing(&answer(403)));
     }
+
+    /// A takeover creates the Job only when the earlier dispatcher never did.
+    #[test]
+    fn a_takeover_creates_no_second_job_when_the_recorded_one_is_gone() {
+        assert!(!job_lost_before_takeover(None, false), "never created: create it");
+        assert!(!job_lost_before_takeover(None, true));
+        assert!(!job_lost_before_takeover(Some("agent-validate-x"), true), "still there: resume it");
+        assert!(job_lost_before_takeover(Some("agent-validate-x"), false), "recorded and gone: fail, do not recreate");
+    }
 }

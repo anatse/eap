@@ -1221,6 +1221,13 @@ fn validation_deadline_passed(deadline_at: Option<chrono::DateTime<chrono::Utc>>
     deadline_at.is_some_and(|deadline| now >= deadline)
 }
 
+/// A dispatcher that takes over an execution must not create a second Job when the first one existed and is gone: the earlier
+/// dispatcher recorded the Job name only after creating it (durable-validation-runtime D4). No recorded name means the Job was
+/// never created, so creating it is right.
+fn job_lost_before_takeover(recorded_job_name: Option<&str>, job_exists: bool) -> bool {
+    recorded_job_name.is_some() && !job_exists
+}
+
 /// A Job the platform recorded and then could not find: removed from outside, or cleaned up by its TTL while the execution was
 /// still active. Not a test failure (REQ-VAL-004: an infrastructure failure with a reason).
 fn is_job_missing(error: &kube::Error) -> bool {
