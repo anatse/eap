@@ -21,6 +21,10 @@ pub(super) fn routes() -> Router<AppState> {
             get(rework_limit::get_limit).put(rework_limit::set_limit).delete(rework_limit::clear_limit),
         )
         .route(
+            "/repos/{id}/validation-autostart",
+            get(validation_autostart::get).put(validation_autostart::set).delete(validation_autostart::clear),
+        )
+        .route(
             "/repos/{id}/agent-run-action-budget",
             get(agent_run_action_budget::get_repo_overrides)
                 .put(agent_run_action_budget::set_repo_overrides)

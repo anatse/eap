@@ -27,6 +27,7 @@ pub mod model_limit_wait;
 pub mod agent_run;
 pub mod agent_run_path_policy;
 pub mod agent_run_action_budget;
+pub mod validation_autostart;
 pub mod validation_execution;
 pub use validation_execution::{validation_job_name, NewValidationExecution, PostgresValidationExecutionRepository, ValidationExecution, ValidationExecutionLease, ValidationExecutionReservation, CancelOutcome, ValidationExecutionSummary, ValidationExecutionView};
 pub mod agent_write_trace_policy;
@@ -76,6 +77,7 @@ pub use agent_run::{AgentRun, AgentRunFailure, AgentRunRepository, AgentRunStatu
 pub use agent_run::JournalEntryRow;
 pub use agent_run::{validate_failure, FAILURE_CLASSES, MAX_FAILURE_DATA_BYTES};
 pub use agent_run_feedback::{AgentRunFeedbackEvent, AgentRunFeedbackRepository, NewAgentRunFeedbackEvent, PostgresAgentRunFeedbackRepository};
+pub use validation_autostart::{PostgresValidationAutostartRepository, ValidationAutostart};
 pub use agent_run_action_budget::{AgentRunActionBudgetOverrides, AgentRunActionBudgetRepository, PostgresAgentRunActionBudgetRepository};
 pub use branch_protection::{
     matching_rule, BranchProtection, BranchProtectionRepository, InheritedBranchProtectionDefault,
