@@ -354,6 +354,34 @@ use super::*;
         assert_eq!(calls().len(), before, "a closed merge request was validated");
     }
 
+    struct RefusingStarter;
+
+    #[async_trait::async_trait]
+    impl crate::validation_autostart_trigger::AutomaticStarter for RefusingStarter {
+        async fn start(&self, _repo_id: RepoId, _sha: &str, _image: &str, _subject: &str, _key: &str) -> Result<agentgw::AutomaticValidationStart, crate::validation_autostart_trigger::StartFailure> {
+            Err(crate::validation_autostart_trigger::StartFailure { retryable: false, message: "image is not usable".to_owned() })
+        }
+    }
+
+    /// A push whose automatic validation is refused leaves a completed `neutral` `agent/validate` Check Run with the reason, not only a log
+    /// line; a retryable failure leaves none (it is retried), and a successful start leaves no refusal.
+    #[tokio::test]
+    async fn a_refused_automatic_validation_is_recorded_as_a_neutral_check_run_with_the_reason() {
+        let (state, repo_id, _author, _agent, _mr_id) = autostart_fixture(serde_json::json!([{"path": "a.txt", "content": "x\n"}])).await;
+        let tip = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "auto-branch").await.unwrap().to_string();
+        metadata::PostgresValidationAutostartRepository::new(state.db_pool.clone())
+            .set(repo_id, metadata::ValidationAutostart { enabled: true, image: Some("registry/rust:1".into()) }, "admin").await.unwrap();
+        let oid = common::Oid::new(tip.clone()).unwrap();
+
+        let outcome = crate::validation_autostart_trigger::handle(&state, &RefusingStarter, &push_event(repo_id, "refs/heads/auto-branch", &tip)).await;
+        assert!(matches!(outcome, crate::dlq::HandlerOutcome::Handled));
+        let runs = state.check_runs.list_check_runs(repo_id, &oid).await.unwrap();
+        let run = runs.iter().find(|run| run.context == "agent/validate").unwrap_or_else(|| panic!("a refused start left no Check Run: {runs:?}"));
+        assert_eq!(run.conclusion, Some(metadata::CheckConclusion::Neutral), "a refusal must never read as a pass");
+        assert_eq!(run.details["stage"], serde_json::json!("not_started"));
+        assert_eq!(run.details["reason"], serde_json::json!("image is not usable"));
+    }
+
     /// The same, through the real gateway: the push creates a durable execution of the pushed commit (and its queued Check Run) for the
     /// author; a redelivery finds it; a second push cancels the execution of the older commit and starts one for the new tip.
     #[tokio::test]

@@ -28,6 +28,7 @@ use crate::events::{self, RepositoryUpdated};
 use crate::state::AppState;
 use async_trait::async_trait;
 use common::RepoId;
+use metadata::{CheckConclusion, CheckStatus};
 use metadata::{MergeRequestStatus, PostgresValidationAutostartRepository};
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use uuid::Uuid;
@@ -135,7 +136,21 @@ pub(crate) async fn handle(state: &AppState, starter: &dyn AutomaticStarter, pay
         Err(failure) if failure.retryable => HandlerOutcome::Retry(format!("failed to start the automatic validation of {branch:?} in repo {repo_id}: {}", failure.message)),
         Err(failure) => {
             tracing::warn!(%repo_id, branch, sha = %event.new, reason = %failure.message, "automatic validation was refused; the push is not validated");
+            record_refusal(state, repo_id, &event.new, &failure.message).await;
             HandlerOutcome::Handled
         }
+    }
+}
+
+/// A refused start used to be a line in the server log. The commit now carries a completed `agent/validate` Check Run that says it was not
+/// started and why, so the merge request shows it. The conclusion is `neutral`, never `success`: nothing was validated, and a later
+/// required `agent/validate` context must not read this as a pass.
+async fn record_refusal(state: &AppState, repo_id: RepoId, sha: &str, reason: &str) {
+    let Ok(oid) = common::Oid::new(sha.to_owned()) else { return };
+    if let Err(error) = state.check_runs.upsert_check_run(
+        repo_id, &oid, "agent/validate", CheckStatus::Completed, Some(CheckConclusion::Neutral),
+        serde_json::json!({"stage": "not_started", "reason": reason}), None, &[],
+    ).await {
+        tracing::warn!(%error, %repo_id, sha, "failed to record the refusal of an automatic validation as a Check Run");
     }
 }
