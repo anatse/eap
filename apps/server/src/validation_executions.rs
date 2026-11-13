@@ -78,3 +78,25 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap, Path((id, ex
         }
     }
 }
+
+/// `POST /repos/{id}/validation-executions/{execution_id}/cancel`: stop an execution (durable-validation-runtime 2.4). Needs the Write
+/// right, like starting one. A queued execution ends at once; a running one is marked and its dispatcher deletes the Job.
+pub async fn cancel(State(state): State<AppState>, headers: HeaderMap, Path((id, execution_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await {
+        return authn::forbidden(error);
+    }
+    match agentgw::cancel_validation_execution(&state.db_pool, state.check_runs.as_ref(), repo_id, execution_id).await {
+        Ok(cancelled) => Json(serde_json::json!({ "execution_id": execution_id, "status": cancelled.status })).into_response(),
+        Err(common::Error::NotFound(_)) => (StatusCode::NOT_FOUND, "no such validation execution in this repository").into_response(),
+        Err(common::Error::InvalidInput(message)) => (StatusCode::CONFLICT, message).into_response(),
+        Err(error) => {
+            tracing::error!(%error, %repo_id, %execution_id, "failed to cancel a validation execution");
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to cancel the validation execution").into_response()
+        }
+    }
+}

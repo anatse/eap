@@ -81,3 +81,41 @@ test("a repository with no validation says so", async ({ page }) => {
 
   await expect(page.getByText("No validation has run in this repository yet.")).toBeVisible();
 });
+
+test("a running execution can be cancelled and the page shows it is stopping", async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem("access_token", "ui-test-token");
+    sessionStorage.setItem("access_token_expires_at", String(Date.now() + 60_000));
+  });
+  let status = "running";
+  const cancelCalls: string[] = [];
+  const fulfillApi = async (route: Route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    url.pathname = url.pathname.replace(/^\/api(?=\/)/, "");
+    if (url.pathname === `/repos/${repoId}/validation-executions/${runningId}/cancel` && request.method() === "POST") {
+      cancelCalls.push(url.pathname);
+      status = "cancelling";
+      await route.fulfill({ json: { execution_id: runningId, status } });
+    } else if (url.pathname === `/repos/${repoId}/validation-executions`) {
+      await route.fulfill({ json: [{ ...base, execution_id: runningId, status, stage: "running", created_at: "2026-11-13T09:00:00Z", started_at: "2026-11-13T09:00:01Z", finished_at: null }] });
+    } else if (url.pathname === `/repos/${repoId}/validation-executions/${runningId}`) {
+      await route.fulfill({ json: { ...base, execution_id: runningId, status, stage: "running", created_at: "2026-11-13T09:00:00Z", started_at: "2026-11-13T09:00:01Z", finished_at: null, logs: "", logs_truncated: false } });
+    } else if (url.pathname === "/users") {
+      await route.fulfill({ json: { items: [], has_more: false } });
+    } else if (url.pathname === `/repos/${repoId}`) {
+      await route.fulfill({ json: { id: repoId, path: "platform", name: "platform", default_branch: "master", visibility: "private" } });
+    } else {
+      await route.fulfill({ json: [] });
+    }
+  };
+  await page.route("**/api/**", fulfillApi);
+  await page.route("https://127.0.0.1:8080/**", fulfillApi);
+
+  await page.goto(`/repos/${repoId}/validations`);
+  await page.getByTestId("validation-row").getByRole("button").first().click();
+  await page.getByRole("button", { name: "Cancel" }).click();
+
+  await expect(page.getByRole("button", { name: "Stopping…" })).toBeDisabled();
+  expect(cancelCalls).toHaveLength(1);
+});

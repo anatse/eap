@@ -4374,3 +4374,9 @@ export async function getValidationExecution(repoId: string, executionId: string
   const res = await expectOk(await apiFetch(`/repos/${repoId}/validation-executions/${executionId}`), "GET validation execution");
   return (await res.json()) as ValidationExecutionDetail;
 }
+
+/// Stop a validation execution. `cancelled`: it ended now; `cancelling`: its dispatcher is deleting the Job.
+export async function cancelValidationExecution(repoId: string, executionId: string): Promise<{ execution_id: string; status: string }> {
+  const res = await expectOk(await apiMutate(`/repos/${repoId}/validation-executions/${executionId}/cancel`, "POST", {}), "POST cancel validation execution");
+  return (await res.json()) as { execution_id: string; status: string };
+}

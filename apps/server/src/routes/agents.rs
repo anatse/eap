@@ -116,6 +116,7 @@ pub(super) fn routes() -> Router<AppState> {
         // durable-validation-runtime REQ-VAL-002: the validation Jobs of a repository, readable by a person (`validation_executions.rs`).
         .route("/repos/{id}/validation-executions", get(validation_executions::list))
         .route("/repos/{id}/validation-executions/{execution_id}", get(validation_executions::get))
+        .route("/repos/{id}/validation-executions/{execution_id}/cancel", post(validation_executions::cancel))
         // NF-20: real MCP tool enumeration over plain REST (`agent_tools.rs`).
         .route("/agent-tools", get(agent_tools::list_agent_tools))
 }

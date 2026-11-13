@@ -238,6 +238,70 @@ use super::*;
         assert!(elsewhere["error"].is_object() || elsewhere["result"]["isError"] == serde_json::json!(true), "a run started a validation in a repository its grant does not cover: {elsewhere}");
     }
 
+    /// durable-validation-runtime 2.4 (cancel): a person stops a queued validation over REST. The execution ends `cancelled`, its
+    /// `agent/validate` Check Run ends `cancelled`, a reader cannot do it, and another repository
+    /// cannot see the execution. The MCP tool `cancel_validation` does the same through the same code.
+    #[tokio::test]
+    async fn a_queued_validation_is_cancelled_over_rest_and_over_mcp() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Cancel Org", common::OrgSlug::new(format!("cancel_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = create_repo_in_org(&state, org_id, &format!("cancel-{}", Uuid::new_v4().simple())).await;
+        let other_repo_id = create_repo_in_org(&state, org_id, &format!("cancel-other-{}", Uuid::new_v4().simple())).await;
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        let subject = format!("cancel-agent-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&state, org_id, &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let token = auth::pat::create_agent(&state.db_pool, &subject, "cancel agent", None).await.unwrap().token;
+        let agent = format!("Bearer {token}");
+        let basic = |token: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let reader_subject = format!("cancel-reader-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&state, org_id, &reader_subject, metadata::Role::Reader, metadata::Effect::Allow).await;
+        let reader = basic(&auth::pat::create(&state.db_pool, &reader_subject, "reader", None).await.unwrap().token);
+        let maintainer = basic(&token);
+        let pool = state.db_pool.clone();
+        let check_runs = state.check_runs.clone();
+        let app = build_app(state);
+        let args = |tag: &str| serde_json::json!({"repo_id": repo_id.as_uuid(), "ref": "main", "image": "any-image", "command": ["true", tag]});
+
+        // Nothing leases the execution here (no dispatcher runs in this state), so it stays queued.
+        let session = mcp_initialize(&app).await;
+        let started = mcp_call_tool(&app, &session, Some(&agent), "start_validation", args("one")).await;
+        let first = started["result"]["structuredContent"]["execution_id"].as_str().unwrap_or_else(|| panic!("{started}")).to_owned();
+        let sha = started["result"]["structuredContent"]["implementation_sha"].as_str().unwrap().to_owned();
+        let url = format!("/repos/{repo_id}/validation-executions/{first}/cancel");
+
+        let (status, _) = post_json_as(&app, Some(&reader), &url, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a reader must not cancel");
+        let (status, _) = post_json_as(&app, None, &url, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = post_json_as(&app, Some(&maintainer), &format!("/repos/{other_repo_id}/validation-executions/{first}/cancel"), serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "another repository must not reach the execution");
+
+        let (status, body) = post_json_as(&app, Some(&maintainer), &url, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "cancelled", "{body}");
+        let (status, one) = get_json_as(&app, Some(&maintainer), &format!("/repos/{repo_id}/validation-executions/{first}")).await;
+        assert_eq!((status, one["status"].clone()), (StatusCode::OK, serde_json::json!("cancelled")), "{one}");
+        let runs = check_runs.list_check_runs(repo_id, &common::Oid::new(sha.clone()).unwrap()).await.unwrap();
+        let validate = runs.iter().find(|run| run.context == "agent/validate").unwrap_or_else(|| panic!("no agent/validate check run: {runs:?}"));
+        assert_eq!(validate.conclusion.as_ref().map(|c| c.as_str()), Some("cancelled"), "the Check Run still says the validation is pending: {validate:?}");
+        let (again_status, again) = post_json_as(&app, Some(&maintainer), &url, serde_json::json!({})).await;
+        assert_eq!((again_status, again["status"].clone()), (StatusCode::OK, serde_json::json!("cancelled")), "a second cancel is the same answer: {again}");
+
+        // A second execution of the same principal starts, and the MCP tool stops it the same way. (The slot release itself is proved
+        // in `metadata`, where the quota limit is 1.)
+        let session = mcp_initialize(&app).await;
+        let second = mcp_call_tool(&app, &session, Some(&agent), "start_validation", args("two")).await;
+        let second_id = second["result"]["structuredContent"]["execution_id"].as_str().unwrap_or_else(|| panic!("the cancelled execution kept the quota: {second}")).to_owned();
+        let stopped = mcp_call_tool(&app, &session, Some(&agent), "cancel_validation", serde_json::json!({"repo_id": repo_id.as_uuid(), "execution_id": second_id})).await;
+        assert_eq!(stopped["result"]["structuredContent"]["status"], "cancelled", "{stopped}");
+        let (rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM validation_execution WHERE repo_id = $1 AND status = 'cancelled'").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 2);
+    }
+
     /// agent-coding-iteration ACI28 path B (task 3.7, REQ-ACI-015, REQ-ACI-022): the declared check
     /// of a task's requirement runs on the attempt's base in the validation Job, leaves its Check Run
     /// on that exact SHA, and its verdict is read from the Job's log: red, green, or no test at all.

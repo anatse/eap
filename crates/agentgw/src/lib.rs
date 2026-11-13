@@ -193,6 +193,7 @@ mod types;
 pub use types::*;
 mod gateway;
 mod tools;
+pub use tools::validation_cancel::{cancel_validation_execution, CancelledValidation};
 pub use tools::validation_read::{readable_validation_logs, validation_execution_item};
 #[cfg(test)]
 mod tool_surface_golden;
@@ -1405,6 +1406,7 @@ fn validation_outcome_to_check(outcome: &str) -> (CheckStatus, CheckConclusion) 
         "completed" => (CheckStatus::Completed, CheckConclusion::Success),
         "job failed" => (CheckStatus::Completed, CheckConclusion::Failure),
         "timed out" => (CheckStatus::Completed, CheckConclusion::TimedOut),
+        "cancelled" => (CheckStatus::Completed, CheckConclusion::Cancelled),
         // `"error: {e}"` (a tool-level failure, e.g. no reachable
         // cluster) and anything else this function doesn't otherwise
         // recognize both resolve to `ActionRequired` -- a human needs to
@@ -2234,6 +2236,8 @@ const SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT: i64 = 10;
 #[cfg(test)]
 const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     "cancel_task",
+    // Stopping a Job is a person's or an external agent's call, not a default power of a run.
+    "cancel_validation",
     // Scoped coding follow-up may restore these only when its pinned profile,
     // process tool union, and caller grant all name them explicitly.
     "get_merge_request", "get_merge_request_feedback", "get_diff", "list_comments", "list_replies",
@@ -3430,6 +3434,11 @@ impl AgentGateway {
     #[tool(name = "start_validation", description = "Start a validation like validate_proposed_change but return the execution id at once, without waiting for the Job. The platform runs the Job whatever the client does; read it with get_validation_execution or list_validation_executions. The same call in the same session or run returns the same execution")]
     async fn start_validation(&self, Parameters(params): Parameters<ValidateProposedChangeParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<StartValidationOutput>, McpError> {
         self.start_validation_impl(params, parts).await
+    }
+
+    #[tool(name = "cancel_validation", description = "Stop a validation execution. A queued one ends at once; a running one is marked cancelling and the platform deletes its Job. Needs the Write right. Read the result with get_validation_execution")]
+    async fn cancel_validation(&self, Parameters(params): Parameters<CancelValidationParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<CancelValidationOutput>, McpError> {
+        self.cancel_validation_impl(params, parts).await
     }
 
     #[tool(name = "list_validation_executions", description = "List the validation executions of a repository, newest first, with status, stage and current task. A run started by validate_proposed_change stays listed while it runs and after it ends, whatever the client did")]

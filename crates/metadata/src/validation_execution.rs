@@ -146,6 +146,17 @@ pub struct ValidationExecutionSummary {
     pub deadline_at: Option<DateTime<Utc>>,
 }
 
+/// What `request_cancel` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// It was queued: it is `cancelled` now.
+    Cancelled,
+    /// A dispatcher holds it: it stops the Job and finishes the execution.
+    Cancelling,
+    /// It had ended already, with this status; nothing changed.
+    AlreadyFinished(String),
+}
+
 /// One execution with the diagnostics stored so far (empty while it runs, the bounded log once it ended).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidationExecutionView {
@@ -374,7 +385,7 @@ impl PostgresValidationExecutionRepository {
             return Err(Error::InvalidInput("invalid validation progress update".into()));
         }
         sqlx::query(
-            "UPDATE validation_execution SET status = $3, stage = $4, current_task_id = $5, diagnostics = $6, \
+            "UPDATE validation_execution SET status = CASE WHEN status = 'cancelling' THEN 'cancelling' ELSE $3 END, stage = $4, current_task_id = $5, diagnostics = $6, \
              lease_expires_at = now() + ($7 * interval '1 second'), updated_at = now() \
              WHERE id = $1 AND lease_token = $2 AND status IN ('preparing', 'running', 'cancelling') AND lease_expires_at > now()",
         )
@@ -420,35 +431,7 @@ impl PostgresValidationExecutionRepository {
         .map_err(db_error)?;
 
         if let Some((subject, repo_id, implementation_sha, manifest_sha256)) = &terminal {
-            // evidence-graph REQ-EVG-002: every way out of the running states ends here, so the statement is written once for each, in the
-            // transaction of the terminal update. A call that finds the execution already terminal updates no row and writes nothing.
-            let repo_id = RepoId::new(*repo_id);
-            let (repository_change_id, agent_task_id) = evidence::links_of_commit(&mut *tx, repo_id, implementation_sha).await?;
-            evidence::record(
-                &mut *tx,
-                &evidence::NewEvidence {
-                    repo_id,
-                    subject_kind: evidence::SubjectKind::Commit,
-                    subject_ref: implementation_sha.clone(),
-                    predicate_type: "validation.completed".to_string(),
-                    predicate: serde_json::json!({ "status": status, "manifest_sha256": manifest_sha256 }),
-                    produced_by_kind: evidence::ProducerKind::Execution,
-                    produced_by_id: id.to_string(),
-                    repository_change_id,
-                    agent_task_id,
-                },
-            )
-            .await?;
-            let released = sqlx::query(
-                "UPDATE validation_execution_quota SET active_count = GREATEST(active_count - 1, 0), updated_at = now() WHERE principal_id = $1",
-            )
-            .bind(subject)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-            if released.rows_affected() != 1 {
-                return Err(Error::Other("validation execution quota row disappeared before terminal release".into()));
-            }
+            record_terminal(&mut tx, id, subject, *repo_id, implementation_sha, manifest_sha256, status).await?;
         }
         tx.commit().await.map_err(db_error)?;
         Ok(terminal.is_some())
@@ -473,6 +456,57 @@ impl PostgresValidationExecutionRepository {
             .await
             .map_err(db_error)?;
         Ok(ValidationExecutionView { summary, logs })
+    }
+
+    /// Ask for the end of an execution of `repo_id` (durable-validation-runtime 2.4). A queued one ends at once: nobody has leased it,
+    /// so there is no Job to stop. A running one is marked `cancelling`; its dispatcher sees the mark, deletes the Job and finishes it as
+    /// `cancelled`. Another repository's id is `NotFound`, like every read here.
+    pub async fn request_cancel(&self, repo_id: RepoId, id: Uuid) -> Result<CancelOutcome> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let row: Option<(String, String, String, String)> = sqlx::query_as(
+            "SELECT status, subject, implementation_sha, manifest_sha256 FROM validation_execution WHERE id = $1 AND repo_id = $2 FOR UPDATE",
+        )
+        .bind(id)
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        let Some((status, subject, implementation_sha, manifest_sha256)) = row else {
+            return Err(Error::NotFound(format!("validation execution {id}")));
+        };
+        let outcome = match status.as_str() {
+            "queued" => {
+                sqlx::query("UPDATE validation_execution SET status = 'cancelled', stage = 'terminal', finished_at = now(), updated_at = now() WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                record_terminal(&mut tx, id, &subject, repo_id.as_uuid(), &implementation_sha, &manifest_sha256, "cancelled").await?;
+                CancelOutcome::Cancelled
+            }
+            "preparing" | "running" => {
+                sqlx::query("UPDATE validation_execution SET status = 'cancelling', updated_at = now() WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                CancelOutcome::Cancelling
+            }
+            "cancelling" => CancelOutcome::Cancelling,
+            other => CancelOutcome::AlreadyFinished(other.to_owned()),
+        };
+        tx.commit().await.map_err(db_error)?;
+        Ok(outcome)
+    }
+
+    /// Whether a person asked to stop this execution; the dispatcher polls it while the Job runs.
+    pub async fn cancel_requested(&self, id: Uuid) -> Result<bool> {
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM validation_execution WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_error)?;
+        Ok(status.as_deref() == Some("cancelling"))
     }
 
     /// The executions of `repo_id`, newest first, without logs.
@@ -554,6 +588,49 @@ fn validate_input(input: &NewValidationExecution, max_active: i32) -> Result<()>
     }
     if !input.manifest.is_object() {
         return Err(Error::InvalidInput("validation manifest must be a JSON object".into()));
+    }
+    Ok(())
+}
+
+/// What every way out of the running states writes in the transaction of its terminal update: the statement of the execution
+/// (evidence-graph REQ-EVG-002) and the release of the principal's slot.
+async fn record_terminal(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+    subject: &str,
+    repo_id: Uuid,
+    implementation_sha: &str,
+    manifest_sha256: &str,
+    status: &str,
+) -> Result<()> {
+    // evidence-graph REQ-EVG-002: every way out of the running states ends here, so the statement is written once for each, in the
+    // transaction of the terminal update. A call that finds the execution already terminal updates no row and writes nothing.
+    let repo_id = RepoId::new(repo_id);
+    let (repository_change_id, agent_task_id) = evidence::links_of_commit(&mut **tx, repo_id, implementation_sha).await?;
+    evidence::record(
+        &mut **tx,
+        &evidence::NewEvidence {
+            repo_id,
+            subject_kind: evidence::SubjectKind::Commit,
+            subject_ref: implementation_sha.to_string(),
+            predicate_type: "validation.completed".to_string(),
+            predicate: serde_json::json!({ "status": status, "manifest_sha256": manifest_sha256 }),
+            produced_by_kind: evidence::ProducerKind::Execution,
+            produced_by_id: id.to_string(),
+            repository_change_id,
+            agent_task_id,
+        },
+    )
+    .await?;
+    let released = sqlx::query(
+        "UPDATE validation_execution_quota SET active_count = GREATEST(active_count - 1, 0), updated_at = now() WHERE principal_id = $1",
+    )
+    .bind(subject)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    if released.rows_affected() != 1 {
+        return Err(Error::Other("validation execution quota row disappeared before terminal release".into()));
     }
     Ok(())
 }
@@ -690,6 +767,49 @@ mod tests {
         let lease = repository.claim(execution.id, 30).await.unwrap().unwrap();
         assert!(repository.finish(execution.id, lease.lease_token, "failed", "boom").await.unwrap());
         assert_eq!(validation_evidence(&shared, repo_id, &"d".repeat(40)).await.len(), 1);
+    }
+
+    /// durable-validation-runtime 2.4 (cancel): a queued execution ends at once and frees the principal's slot; a running one is
+    /// marked `cancelling` and stays so (the dispatcher's next progress update does not revive it); a finished one and one of
+    /// another repository are not touched.
+    #[tokio::test]
+    async fn cancelling_ends_a_queued_execution_at_once_and_marks_a_running_one_for_its_dispatcher() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repository = PostgresValidationExecutionRepository::new(pool.clone());
+        let repo_id = repo(&pool).await;
+        let other_repo_id = repo(&pool).await;
+        let subject = format!("cancel-{}", Uuid::new_v4());
+
+        let mut queued = input(repo_id, subject.clone(), "queued", json!({"tasks":[]}));
+        queued.implementation_sha = "1".repeat(40);
+        let queued = repository.reserve(queued, 1).await.unwrap().execution;
+        assert!(repository.request_cancel(other_repo_id, queued.id).await.unwrap_err().to_string().contains("validation execution"), "another repository must see nothing");
+        assert_eq!(repository.request_cancel(repo_id, queued.id).await.unwrap(), CancelOutcome::Cancelled);
+        let view = repository.view_in_repo(repo_id, queued.id).await.unwrap();
+        assert_eq!((view.summary.status.as_str(), view.summary.stage.as_str()), ("cancelled", "terminal"));
+        assert!(view.summary.finished_at.is_some());
+        assert_eq!(validation_evidence(&pool, repo_id, &"1".repeat(40)).await.len(), 1, "the end of an execution leaves its statement");
+        assert!(repository.claim_next(30).await.unwrap().is_none_or(|lease| lease.id != queued.id), "a cancelled execution must not be dispatched");
+        assert_eq!(repository.request_cancel(repo_id, queued.id).await.unwrap(), CancelOutcome::AlreadyFinished("cancelled".into()));
+        // The slot is free again: the same principal can reserve another execution.
+        let mut next = input(repo_id, subject.clone(), "next", json!({"tasks":[{"id":"next"}]}));
+        next.implementation_sha = "2".repeat(40);
+        repository.reserve(next, 1).await.expect("the cancelled execution must have released the quota");
+
+        let mut running = input(repo_id, format!("cancel-running-{}", Uuid::new_v4()), "running", json!({"tasks":[{"id":"r"}]}));
+        running.implementation_sha = "3".repeat(40);
+        let running = repository.reserve(running, 1).await.unwrap().execution;
+        let lease = repository.claim(running.id, 30).await.unwrap().unwrap();
+        assert!(repository.update_progress(running.id, lease.lease_token, "running", "running", None, "", 30).await.unwrap());
+        assert!(!repository.cancel_requested(running.id).await.unwrap());
+        assert_eq!(repository.request_cancel(repo_id, running.id).await.unwrap(), CancelOutcome::Cancelling);
+        assert!(repository.cancel_requested(running.id).await.unwrap());
+        assert!(repository.update_progress(running.id, lease.lease_token, "running", "running", None, "", 30).await.unwrap());
+        assert_eq!(repository.view_in_repo(repo_id, running.id).await.unwrap().summary.status, "cancelling", "a progress update must not revive a cancelled execution");
+        assert_eq!(repository.request_cancel(repo_id, running.id).await.unwrap(), CancelOutcome::Cancelling, "asking twice is the same request");
+        assert!(validation_evidence(&pool, repo_id, &"3".repeat(40)).await.is_empty(), "nothing is said until the Job is really gone");
+        assert!(repository.finish(running.id, lease.lease_token, "cancelled", "stopped").await.unwrap());
+        assert_eq!(repository.view_in_repo(repo_id, running.id).await.unwrap().summary.status, "cancelled");
     }
 
     #[test]

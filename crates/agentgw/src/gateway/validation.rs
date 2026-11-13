@@ -144,6 +144,7 @@ impl AgentGateway {
             return Err(McpError::invalid_request("validation execution lease was lost after Job creation", None));
         }
         let mut last_lease_renewal = std::time::Instant::now();
+        let mut last_cancel_check = std::time::Instant::now();
 
         let startup_started = std::time::Instant::now();
         let mut service_preflight_ready = services.is_empty();
@@ -163,6 +164,16 @@ impl AgentGateway {
             }
             if status.failed.unwrap_or(0) > 0 {
                 break "job failed";
+            }
+            // durable-validation-runtime 2.4: a person asked to stop it. Everything after the loop (logs, terminal record, Job delete)
+            // runs as for any other end, so the Job is really gone before the execution says `cancelled`.
+            if last_cancel_check.elapsed() >= std::time::Duration::from_secs(2) {
+                last_cancel_check = std::time::Instant::now();
+                match execution_repository.cancel_requested(execution_id).await {
+                    Ok(true) => break "cancelled",
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(%error, %execution_id, "could not read the cancel mark of a validation execution; it is read again"),
+                }
             }
             if last_lease_renewal.elapsed() >= std::time::Duration::from_secs(15) {
                 let stage = if service_preflight_ready { "running" } else { "service_preflight" };
@@ -233,6 +244,7 @@ impl AgentGateway {
         let terminal_status = match outcome {
             "completed" => "succeeded",
             "timed out" | "service preflight timed out" => "timed_out",
+            "cancelled" => "cancelled",
             _ => "failed",
         };
         if !execution_repository.finish(execution_id, lease_token, terminal_status, &truncated_logs)
