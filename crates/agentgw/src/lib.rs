@@ -194,6 +194,7 @@ pub use types::*;
 mod gateway;
 mod tools;
 pub use tools::validation_cancel::{cancel_validation_execution, CancelledValidation};
+pub use tools::change_write::{AutomaticValidationStart, AUTOMATIC_VALIDATION_MAX_ACTIVE};
 pub use tools::validation_read::{readable_validation_logs, validation_execution_item};
 #[cfg(test)]
 mod tool_surface_golden;
@@ -257,7 +258,7 @@ pub fn backend_build_info() -> BackendBuildInfo {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or("unknown")
             .to_string(),
-        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0229"),
+        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0230"),
     }
 }
 

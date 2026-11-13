@@ -146,8 +146,17 @@ pub async fn list_for_merge_request(State(state): State<AppState>, headers: Head
 /// Called after a merge request was merged or closed: its validations that still run are of no use, so they stop. Best effort: a failure is
 /// logged and never fails the merge or the close; an execution of a runner that cannot be stopped stays and is logged.
 pub async fn stop_validations_of_merge_request(state: &AppState, mr: &MergeRequest) {
+    stop_validations_of_merge_request_except(state, mr, None).await;
+}
+
+/// Like [`stop_validations_of_merge_request`] but leaves the executions of `keep_sha` alone: a new push to the branch supersedes the
+/// validations of its older commits, and the validation of the new tip is the one that stays.
+pub async fn stop_validations_of_merge_request_except(state: &AppState, mr: &MergeRequest, keep_sha: Option<&str>) {
     let active = async {
-        let (repo_ids, shas) = commits_of_merge_request(state, mr).await?;
+        let (repo_ids, mut shas) = commits_of_merge_request(state, mr).await?;
+        if let Some(keep_sha) = keep_sha {
+            shas.retain(|sha| sha != keep_sha);
+        }
         metadata::PostgresValidationExecutionRepository::new(state.db_pool.clone()).active_for_commits(&repo_ids, &shas).await
     }
     .await;

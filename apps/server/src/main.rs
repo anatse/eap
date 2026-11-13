@@ -77,6 +77,7 @@ mod product_process_evidence;
 mod agent_run_path_policy;
 mod agent_run_action_budget;
 mod validation_autostart;
+mod validation_autostart_trigger;
 mod rework_limit;
 mod history;
 mod hooks;
