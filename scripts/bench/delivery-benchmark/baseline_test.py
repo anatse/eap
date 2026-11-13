@@ -97,7 +97,7 @@ class BaselineTest(unittest.TestCase):
         return directory
 
     def args(self, **over):
-        values = dict(tasks=["mar12", "peb21"], repeats=1, tags=["coding"], trial_deadline=600.0, poll=30.0, ledger=str(self.dir / "ledger.jsonl"),
+        values = dict(tasks=["mar12", "peb21"], repeats=1, tags=["coding"], trial_deadline=600.0, poll=30.0, grace=0.0, ledger=str(self.dir / "ledger.jsonl"),
                       config=str(self.dir / "config.json"), config_input=str(self.dir / "pin-input.json"),
                       changes={repo: "change-of-" + repo for repo in SANDBOXES.values()})
         values.update(over)
@@ -183,6 +183,27 @@ class BaselineTest(unittest.TestCase):
         finally:
             baseline.urllib.request.urlopen = original
         self.assertEqual((seen["Authorization"], session, answer["result"]), ("Bearer tok", "s-9", {"ok": True}))
+
+    def test_a_retry_scheduled_just_after_a_failure_is_waited_for(self):
+        """Seen live: run_finished at :32, retry_scheduled four seconds later; a chain settled at the first poll cut the retry off."""
+        finished = {"seq": 1, "kind": "run_finished", "run_id": "r1"}
+        scripted = [([finished], [{"id": "r1", "status": "failed", "created_at": "1"}]),
+                    ([finished, {"seq": 2, "kind": "retry_scheduled", "run_id": "r2"}], [{"id": "r1", "status": "failed", "created_at": "1"}, {"id": "r2", "status": "running", "created_at": "2"}]),
+                    ([finished, {"seq": 2, "kind": "retry_scheduled", "run_id": "r2"}, {"seq": 3, "kind": "run_finished", "run_id": "r2"}], [{"id": "r1", "status": "failed", "created_at": "1"}, {"id": "r2", "status": "completed", "created_at": "2"}])]
+
+        class Scripted(baseline.Platform):
+            polls = 0
+            def attempts(self, repo, task_id):
+                history, runs = scripted[min(self.polls, len(scripted) - 1)]
+                self.polls += 1
+                return history, runs, runs
+            def pod_digest(self, run_id):
+                return "d"
+
+        platform, clock = Scripted("http://unused", "x"), Clock()
+        done = baseline.await_chain(platform, str(self.dir / "l.jsonl"), "s|1", REPO, "t", 10000.0, 30.0, clock, clock.sleep, grace=60.0)
+        self.assertTrue(done)
+        self.assertEqual(platform.polls >= 5, True, platform.polls)  # r2 had to be seen settled and stay so for the grace, not r1 at the first poll
 
     # ---- slots, markers, settling
 

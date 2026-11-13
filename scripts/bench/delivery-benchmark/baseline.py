@@ -144,8 +144,11 @@ def ensure_task(platform, ledger, slot, repo, title, description, tags, change_i
     return task_id
 
 
-def await_chain(platform, ledger, slot, repo, task_id, deadline, poll, clock=time.monotonic, sleep=time.sleep):
-    """Poll until the chain settles or the deadline passes, snapshotting each run's image digest once while its pod may still exist."""
+def await_chain(platform, ledger, slot, repo, task_id, deadline, poll, clock=time.monotonic, sleep=time.sleep, grace=180.0):
+    """Poll until the chain settles or the deadline passes, snapshotting each run's image digest once while its pod may still exist.
+    A chain counts as settled only when the same last run has been seen settled for `grace` seconds: the retry is scheduled a few seconds
+    after the failure is recorded (seen live), so one look at the record cannot tell a final failure from one that is about to be retried."""
+    stable = None  # (run id, when it was first seen settled)
     taken = {e["run"] for e in read_ledger(ledger) if e["slot"] == slot and e["event"] == "digest"}
     while True:
         history, main, every = platform.attempts(repo, task_id)
@@ -154,7 +157,12 @@ def await_chain(platform, ledger, slot, repo, task_id, deadline, poll, clock=tim
                 append(ledger, {"slot": slot, "event": "digest", "run": run["id"], "digest": platform.pod_digest(run["id"])})
                 taken.add(run["id"])
         if main and settled(history, main[-1]):
-            return True
+            if stable is None or stable[0] != main[-1]["id"]:
+                stable = (main[-1]["id"], clock())
+            if clock() - stable[1] >= grace:
+                return True
+        else:
+            stable = None
         if clock() >= deadline:
             return False
         sleep(poll)
@@ -183,7 +191,7 @@ def run(args, platform, texts, set_doc, sandboxes, evaluate, clock=time.monotoni
         repo = sandboxes[code]
         title, description = trial_task(texts, code, slot)
         task_id = ensure_task(platform, args.ledger, slot, repo, title, description, args.tags, args.changes[repo])
-        done = await_chain(platform, args.ledger, slot, repo, task_id, clock() + args.trial_deadline, args.poll, clock, sleep)
+        done = await_chain(platform, args.ledger, slot, repo, task_id, clock() + args.trial_deadline, args.poll, clock, sleep, args.grace)
         final = {"slot": slot, "event": "final", "task_id": task_id, "terminal": done, "verdict": None}
         if done:
             history, main, _ = platform.attempts(repo, task_id)
@@ -241,6 +249,7 @@ def main(argv=None):
     parser.add_argument("--tags", type=lambda s: s.split(","), default=["coding"])
     parser.add_argument("--trial-deadline", type=float, default=5400.0)
     parser.add_argument("--poll", type=float, default=30.0)
+    parser.add_argument("--grace", type=float, default=180.0, help="seconds a settled chain must stay settled before the trial is final")
     parser.add_argument("--worktree", help="a spare worktree for evaluate.sh (run only)")
     parser.add_argument("--evaluation-out")
     args = parser.parse_args(argv)
