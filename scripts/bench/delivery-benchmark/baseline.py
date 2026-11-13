@@ -91,8 +91,10 @@ class Platform:
     def find_task(self, repo, marker):
         return next((task["id"] for task in self.get(f"/repos/{repo}/tasks") if marker in task.get("title", "")), None)
 
-    def create_task(self, repo, title, description, tags):
-        return self.call("POST", f"/repos/{repo}/tasks", {"title": title, "description": description, "skill_tags": tags})["id"]
+    def create_task(self, repo, title, description, tags, change_id):
+        """The managed controller refuses a task that carries no repository change, so the change is part of creating it."""
+        body = {"title": title, "description": description, "skill_tags": tags, "repository_change_id": change_id}
+        return self.call("POST", f"/repos/{repo}/tasks", body)["id"]
 
     def attempts(self, repo, task_id):
         """`(history, main chain of runs)` with no journal read: cheap enough to poll."""
@@ -110,12 +112,12 @@ def trial_task(texts, code, slot):
     return f"{marker_of(slot)} {entry['title']}", entry["description"]
 
 
-def ensure_task(platform, ledger, slot, repo, title, description, tags):
+def ensure_task(platform, ledger, slot, repo, title, description, tags, change_id):
     """The slot's task: the ledger's, else one found by its marker (a process died between the platform and the ledger), else a new one."""
     for event in read_ledger(ledger):
         if event["slot"] == slot and event["event"] == "task":
             return event["task_id"]
-    task_id = platform.find_task(repo, marker_of(slot)) or platform.create_task(repo, title, description, tags)
+    task_id = platform.find_task(repo, marker_of(slot)) or platform.create_task(repo, title, description, tags, change_id)
     append(ledger, {"slot": slot, "event": "task", "task_id": task_id, "repo": repo})
     return task_id
 
@@ -146,6 +148,10 @@ def run(args, platform, texts, set_doc, sandboxes, evaluate, clock=time.monotoni
     if missing:
         print(f"no sandbox or task text for: {', '.join(missing)}", file=sys.stderr)
         return EXIT_BAD_INPUT
+    unchanged = [code for code in codes if sandboxes[code] not in args.changes]
+    if unchanged:
+        print(f"no repository change for the sandbox of: {', '.join(unchanged)}", file=sys.stderr)
+        return EXIT_BAD_INPUT
     config.pin(args.config, json.loads(Path(args.config_input).read_text()))  # before the first slot, once
     for index, slot in enumerate(slots_of(codes, args.repeats), start=1):
         code = slot.split("|")[0]
@@ -154,7 +160,7 @@ def run(args, platform, texts, set_doc, sandboxes, evaluate, clock=time.monotoni
             continue
         repo = sandboxes[code]
         title, description = trial_task(texts, code, slot)
-        task_id = ensure_task(platform, args.ledger, slot, repo, title, description, args.tags)
+        task_id = ensure_task(platform, args.ledger, slot, repo, title, description, args.tags, args.changes[repo])
         done = await_chain(platform, args.ledger, slot, repo, task_id, clock() + args.trial_deadline, args.poll, clock, sleep)
         final = {"slot": slot, "event": "final", "task_id": task_id, "terminal": done, "verdict": None}
         if done:
@@ -222,7 +228,8 @@ def main(argv=None):
         return EXIT_BAD_INPUT
     platform = Platform(args.base_url, token, args.insecure)
     set_doc = json.loads(Path(args.set).read_text())
-    sandboxes = json.loads(Path(args.sandboxes).read_text())["sandboxes"]
+    sandboxes_doc = json.loads(Path(args.sandboxes).read_text())
+    sandboxes, args.changes = sandboxes_doc["sandboxes"], sandboxes_doc.get("changes", {})
     if args.command == "report":
         print(json.dumps(report(platform, args.ledger, set_doc, sandboxes, json.loads(Path(args.config).read_text())), ensure_ascii=False, indent=1))
         return EXIT_OK

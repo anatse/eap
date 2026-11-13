@@ -34,7 +34,7 @@ class FakePlatform(baseline.Platform):
     def __init__(self, edit=None, digests=None):
         super().__init__("http://unused", "x")
         self.served = chain_test.recorded(edit)
-        self.tasks, self.created, self.digest_calls = {}, 0, []
+        self.tasks, self.created, self.digest_calls, self.changes_seen = {}, 0, [], []
         self.digests = digests or {}
 
     def get(self, path):
@@ -42,8 +42,9 @@ class FakePlatform(baseline.Platform):
             return [{"id": task_id, "title": title} for title, task_id in self.tasks.items()]
         return self.served(path)
 
-    def create_task(self, repo, title, description, tags):
+    def create_task(self, repo, title, description, tags, change_id):
         self.created += 1
+        self.changes_seen.append((repo, change_id))
         self.tasks[title] = TASK  # every created task is the recorded one, so every read works on real answers
         return TASK
 
@@ -97,7 +98,8 @@ class BaselineTest(unittest.TestCase):
 
     def args(self, **over):
         values = dict(tasks=["mar12", "peb21"], repeats=1, tags=["coding"], trial_deadline=600.0, poll=30.0, ledger=str(self.dir / "ledger.jsonl"),
-                      config=str(self.dir / "config.json"), config_input=str(self.dir / "pin-input.json"))
+                      config=str(self.dir / "config.json"), config_input=str(self.dir / "pin-input.json"),
+                      changes={repo: "change-of-" + repo for repo in SANDBOXES.values()})
         values.update(over)
         return argparse.Namespace(**values)
 
@@ -108,6 +110,18 @@ class BaselineTest(unittest.TestCase):
     def go(self, platform, **over):
         clock = Clock()
         return baseline.run(self.args(**over), platform, TEXTS, SET, SANDBOXES, self.evaluate, clock, clock.sleep)
+
+    # ---- the managed controller refuses a task with no repository change trace (seen on the stand, 2026-11-13)
+
+    def test_every_task_is_created_with_the_change_of_its_sandbox(self):
+        platform = FakePlatform()
+        self.assertEqual(self.go(platform), baseline.EXIT_OK)
+        self.assertEqual(sorted(platform.changes_seen), sorted((SANDBOXES[c], "change-of-" + SANDBOXES[c]) for c in ("mar12", "peb21")))
+
+    def test_a_sandbox_without_a_change_stops_the_run_before_anything_is_created(self):
+        platform = FakePlatform()
+        self.assertEqual(self.go(platform, changes={}), baseline.EXIT_BAD_INPUT)
+        self.assertEqual(platform.created, 0)
 
     # ---- slots, markers, settling
 
