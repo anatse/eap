@@ -210,6 +210,8 @@ pub fn evaluate(facts: &RiskFacts) -> RiskDecision {
                 "commit_workspace_changes".to_string(),
                 "open_merge_request".to_string(),
                 "validate_proposed_change".to_string(),
+                // The same validation, started without waiting for the Job (durable-validation-runtime REQ-VAL-001).
+                "start_validation".to_string(),
                 // Required scenarios use the same isolated validation boundary.
                 "run_required_acceptance".to_string(),
                 // ACI28: the attempt's own task's declared checks, on its base, in the same Job.
@@ -282,7 +284,7 @@ mod tests {
             assert_eq!(decision.risk_class, expected_class);
             assert_eq!(decision.allow, allowed);
             assert_eq!(decision.human_gate_required, !allowed);
-            for tool in ["validate_proposed_change", "run_required_acceptance"] {
+            for tool in ["validate_proposed_change", "start_validation", "run_required_acceptance"] {
                 assert_eq!(
                     decision.allowed_tools.iter().any(|entry| entry == tool),
                     allowed,

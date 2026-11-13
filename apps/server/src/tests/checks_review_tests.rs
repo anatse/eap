@@ -202,6 +202,42 @@ use super::*;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
+    /// durable-validation-runtime REQ-VAL-001/002: an agent inside a run checks its branch itself. The run grant carries
+    /// `start_validation` and the two read tools, the run risk policy lets the start through, and a repository the grant does
+    /// not cover stays refused.
+    #[tokio::test]
+    async fn a_run_grant_starts_and_reads_a_validation_of_its_own_repository() {
+        let fixture = proposal_fixture(false).await;
+        let repo = fixture.repo_id.as_uuid();
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = fixture.app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let output = |answer: &serde_json::Value| answer["result"]["structuredContent"].clone();
+        let agent = fixture.agent_bearer.clone();
+        let operations = call(agent.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await;
+        let change_id = output(&operations)["repository_change_id"].as_str().unwrap_or_else(|| panic!("{operations}")).to_owned();
+        let created = call(agent.clone(), "create_task", serde_json::json!({"repo_id": repo, "title": "check my branch", "repository_change_id": change_id})).await;
+        let task_id: Uuid = output(&created)["id"].as_str().unwrap_or_else(|| panic!("{created}")).parse().unwrap();
+        output(&call(agent.clone(), "claim_task", serde_json::json!({"repo_id": repo, "task_id": task_id})).await);
+        let run = output(&call(agent.clone(), "create_agent_run", serde_json::json!({"repo_id": repo, "harness": "val-test", "repository_change_id": change_id, "agent_task_id": task_id})).await);
+        let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("{run}")));
+        let run_id = run["id"].as_str().unwrap().to_owned();
+
+        let started = call(grant.clone(), "start_validation", serde_json::json!({"repo_id": repo, "ref": "main", "image": "any-image", "command": ["true"], "agent_run_id": run_id})).await;
+        let execution_id = output(&started)["execution_id"].as_str().unwrap_or_else(|| panic!("a run could not start a validation: {started}")).to_owned();
+        let read = call(grant.clone(), "get_validation_execution", serde_json::json!({"repo_id": repo, "execution_id": execution_id})).await;
+        assert_eq!(output(&read)["execution_id"], serde_json::json!(execution_id), "{read}");
+        let listed = call(grant.clone(), "list_validation_executions", serde_json::json!({"repo_id": repo})).await;
+        assert_eq!(output(&listed)["executions"].as_array().map(Vec::len), Some(1), "{listed}");
+
+        let elsewhere = call(grant, "start_validation", serde_json::json!({"repo_id": Uuid::new_v4(), "ref": "main", "image": "any-image", "command": ["true"]})).await;
+        assert!(elsewhere["error"].is_object() || elsewhere["result"]["isError"] == serde_json::json!(true), "a run started a validation in a repository its grant does not cover: {elsewhere}");
+    }
+
     /// agent-coding-iteration ACI28 path B (task 3.7, REQ-ACI-015, REQ-ACI-022): the declared check
     /// of a task's requirement runs on the attempt's base in the validation Job, leaves its Check Run
     /// on that exact SHA, and its verdict is read from the Job's log: red, green, or no test at all.
