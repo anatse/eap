@@ -398,7 +398,7 @@ impl AgentGateway {
                 manifest,
                 idempotency_key,
                 runner: match runner { jenkins_runner::Runner::Local => "local".into(), jenkins_runner::Runner::Jenkins => "jenkins".into() },
-                deadline_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                deadline_at: Some(chrono::Utc::now() + chrono::Duration::seconds(validation_deadline_seconds(std::env::var("APP_VALIDATION_DEADLINE_SECONDS").ok().as_deref()))),
             },
             1,
         ).await.map_err(|error| McpError::internal_error(format!("failed to reserve validation execution: {error}"), None))?;

@@ -145,12 +145,21 @@ impl AgentGateway {
         }
         let mut last_lease_renewal = std::time::Instant::now();
         let mut last_cancel_check = std::time::Instant::now();
+        // The deadline the execution was reserved with; a failed read leaves it unenforced rather than ending a healthy run.
+        let deadline_at = match execution_repository.get(execution_id).await {
+            Ok(execution) => execution.deadline_at,
+            Err(error) => {
+                tracing::warn!(%error, %execution_id, "could not read the deadline of a validation execution; it is not enforced for this run");
+                None
+            }
+        };
 
         let startup_started = std::time::Instant::now();
         let mut service_preflight_ready = services.is_empty();
         let outcome = loop {
             let current = match jobs.get(&job_name).await {
                 Ok(j) => j,
+                Err(e) if is_job_missing(&e) => break "job missing",
                 Err(e) => {
                     return Err(McpError::internal_error(
                         format!("failed to poll validation Job {job_name}; durable identity is retained for reconciliation: {e}"),
@@ -174,6 +183,11 @@ impl AgentGateway {
                     Ok(false) => {}
                     Err(error) => tracing::warn!(%error, %execution_id, "could not read the cancel mark of a validation execution; it is read again"),
                 }
+            }
+            // durable-validation-runtime REQ-VAL-004: past its deadline the platform ends the run itself, the Job is deleted below and the
+            // outcome is `timed_out`, distinguishable from a test that failed.
+            if validation_deadline_passed(deadline_at, chrono::Utc::now()) {
+                break "timed out";
             }
             if last_lease_renewal.elapsed() >= std::time::Duration::from_secs(15) {
                 let stage = if service_preflight_ready { "running" } else { "service_preflight" };
@@ -249,7 +263,12 @@ impl AgentGateway {
             },
             Err(e) => (format!("(failed to list pods for this job: {e})"), "(pod status unavailable)".to_string()),
         };
-        let logs = format!("{logs}\n[pod-status]\n{pod_status}");
+        let reason = match outcome {
+            "timed out" => "\n[platform]\nThe execution passed its deadline; the platform stopped the Job.",
+            "job missing" => "\n[platform]\nThe Job disappeared while the execution was active (removed from outside or cleaned up); no result exists.",
+            _ => "",
+        };
+        let logs = format!("{logs}{reason}\n[pod-status]\n{pod_status}");
         let logs = logs.replace(pat_token, "[REDACTED]").replace(clone_url, "[REDACTED]");
         let truncated_logs = truncate_validation_logs(logs, Self::LOG_BYTE_LIMIT);
         let terminal_status = match outcome {
