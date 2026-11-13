@@ -36,6 +36,7 @@ import { AgentGuidePage } from "@/pages/AgentGuidePage";
 import { ManualPage } from "@/pages/ManualPage";
 import { AgentActivityPage } from "@/pages/AgentActivityPage";
 import { RepoApprovalsPage } from "@/pages/RepoApprovalsPage";
+import { RepoValidationsPage } from "@/pages/RepoValidationsPage";
 import { RepoConversationsPage } from "@/pages/RepoConversationsPage";
 import { RepoConversationPage } from "@/pages/RepoConversationPage";
 import { RepoChangeViewPage } from "@/pages/RepoChangeViewPage";
@@ -147,6 +148,7 @@ function App() {
           <Route path="/repos/:repoId/intents/new" element={<ProposalWorkbenchPage />} />
           <Route path="/repos/:repoId/agent-activity" element={<AgentActivityPage />} />
           <Route path="/repos/:repoId/approvals" element={<RepoApprovalsPage />} />
+          <Route path="/repos/:repoId/validations" element={<RepoValidationsPage />} />
           <Route path="/stats" element={<StatsPage />} />
           <Route path="/orgs" element={<OrgsPage />} />
           <Route path="/orgs/:orgId" element={<OrgDetailPage />} />

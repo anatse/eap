@@ -62,6 +62,7 @@ mod gc;
 mod git_http;
 mod gitlab_import;
 mod agent_activity;
+mod validation_executions;
 mod agent_runs;
 mod managed_job_intents;
 mod agent_checkpoints;

@@ -230,6 +230,8 @@ use super::*;
         RouteSpec { method: "DELETE", path: "/repos/{id}/mirrors/{mirror_id}", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/import/gitlab-metadata", body: Some(r#"{"gitlab_base_url":"https://gitlab.example","project_path":"group/project"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-activity", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/validation-executions", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/validation-executions/{execution_id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/agent-runs", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/agent-runs", body: Some(r#"{"harness":"codex"}"#) },
         RouteSpec { method: "POST", path: "/repos/{id}/managed-job-intents", body: Some(r#"{"dedup_key":"managed:repo:task","task_id":"00000000-0000-0000-0000-000000000000","profile_id":"worker","profile_version":1}"#) },

@@ -204,6 +204,7 @@
     "webhooks": "Webhooks",
     "agent_activity": "Agent activity",
     "approvals": "Approvals",
+    "validations": "Validations",
     "access": "Access",
     "branch_protection": "Branch protection",
     "default_reviewers": "Default reviewers",
@@ -495,6 +496,37 @@
   },
   "repo_branch_protection_page": {
     "description": "Rules that gate merges into matching branches -- required approvals, required human approvals, required CI checks, and who may push directly. This is the Merge Gate's own real configuration."
+  },
+  "repo_validations_page": {
+    "description": "Validation Jobs of this repository: each run of the checks in .platform/tasks.yaml, with its state and the stored log. A Job keeps running when the client that started it stops waiting.",
+    "empty": "No validation has run in this repository yet.",
+    "ref": "Commit",
+    "started": "Started",
+    "duration": "Duration",
+    "stage": "Stage",
+    "current_task": "Current task",
+    "progress_unreported": "The runtime does not report the running task yet.",
+    "tasks": "Tasks",
+    "logs": "Log",
+    "logs_truncated": "The log is cut: the start of the middle is not shown, the task results and the end are.",
+    "no_logs": "No log yet: it is stored when the Job ends.",
+    "refresh": "Refresh",
+    "open_run": "Open run",
+    "loading_log": "Loading the log…",
+    "task_success": "passed",
+    "task_failure": "failed",
+    "task_started": "no result",
+    "task_cancelled": "not reached",
+    "status": {
+      "queued": "Queued",
+      "preparing": "Preparing",
+      "running": "Running",
+      "cancelling": "Cancelling",
+      "succeeded": "Succeeded",
+      "failed": "Failed",
+      "cancelled": "Cancelled",
+      "timed_out": "Timed out"
+    }
   },
   "repo_approvals_page": {
     "description": "Agent Run actions currently blocked on a human decision -- approving one here unblocks the agent's retried action, the same effect the old DevTools fetch() had, now a real button.",

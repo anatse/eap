@@ -113,6 +113,9 @@ pub(super) fn routes() -> Router<AppState> {
         // REST (`agent_activity.rs`) — the same `agent_provenance` rows
         // `list_agent_activity` (MCP) reads, now visible from the web UI.
         .route("/repos/{id}/agent-activity", get(agent_activity::list_agent_activity))
+        // durable-validation-runtime REQ-VAL-002: the validation Jobs of a repository, readable by a person (`validation_executions.rs`).
+        .route("/repos/{id}/validation-executions", get(validation_executions::list))
+        .route("/repos/{id}/validation-executions/{execution_id}", get(validation_executions::get))
         // NF-20: real MCP tool enumeration over plain REST (`agent_tools.rs`).
         .route("/agent-tools", get(agent_tools::list_agent_tools))
 }
