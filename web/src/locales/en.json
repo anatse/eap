@@ -513,6 +513,8 @@
     "refresh": "Refresh",
     "open_run": "Open run",
     "loading_log": "Loading the log…",
+    "cancel": "Cancel",
+    "cancelling": "Stopping…",
     "task_success": "passed",
     "task_failure": "failed",
     "task_started": "no result",

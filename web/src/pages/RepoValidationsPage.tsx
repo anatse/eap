@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, LoaderCircle, RefreshCw, XCircle } from "lucide-react";
+import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, LoaderCircle, RefreshCw, Square, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
-import { getValidationExecution, listValidationExecutions, type ValidationExecutionDetail, type ValidationExecutionInfo } from "@/api";
+import { cancelValidationExecution, getValidationExecution, listValidationExecutions, type ValidationExecutionDetail, type ValidationExecutionInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -41,6 +41,7 @@ export function RepoValidationsPage() {
   const [openId, setOpenId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ValidationExecutionDetail | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -78,6 +79,18 @@ export function RepoValidationsPage() {
     };
     // The status is a dependency so the log is read again when the execution ends (the log is stored then).
   }, [repoId, openId, openStatus]);
+
+  async function cancel(executionId: string) {
+    setCancelling(executionId);
+    try {
+      await cancelValidationExecution(repoId, executionId);
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setCancelling(null);
+    }
+  }
 
   const taskIcon = (status: string) => {
     if (status === "success") return <CheckCircle2 className="size-4 shrink-0 text-emerald-600" />;
@@ -177,6 +190,19 @@ export function RepoValidationsPage() {
                           </>
                         )}
                       </dl>
+                      {!isTerminal(execution.status) && (
+                        <div>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={cancelling === execution.execution_id || execution.status === "cancelling"}
+                            onClick={() => void cancel(execution.execution_id)}
+                          >
+                            <Square className="size-4" />
+                            {execution.status === "cancelling" ? t("repo_validations_page.cancelling") : t("repo_validations_page.cancel")}
+                          </Button>
+                        </div>
+                      )}
                       {detailError && <p className="text-sm text-destructive">{detailError}</p>}
                       {!detail && !detailError && <Skeleton className="h-24 w-full" />}
                       {detail && (

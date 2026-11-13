@@ -65,3 +65,16 @@ pub struct StartValidationOutput {
     /// False when the same call in the same session or run found its execution already started.
     pub created: bool,
 }
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CancelValidationParams {
+    pub repo_id: Uuid,
+    pub execution_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct CancelValidationOutput {
+    pub execution_id: Uuid,
+    /// `cancelled`: it ended. `cancelling`: its dispatcher is stopping the Job. Any other value is the status it had already ended with.
+    pub status: String,
+}

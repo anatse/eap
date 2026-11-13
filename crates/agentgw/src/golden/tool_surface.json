@@ -1062,6 +1062,46 @@
     }
   },
   {
+    "description": "Stop a validation execution. A queued one ends at once; a running one is marked cancelling and the platform deletes its Job. Needs the Write right. Read the result with get_validation_execution",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "execution_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id",
+        "execution_id"
+      ],
+      "type": "object"
+    },
+    "name": "cancel_validation",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "execution_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "status": {
+          "description": "`cancelled`: it ended. `cancelling`: its dispatcher is stopping the Job. Any other value is the status it had already ended with.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "execution_id",
+        "status"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Atomically claim an open task -- fails if it's already claimed or no longer open",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

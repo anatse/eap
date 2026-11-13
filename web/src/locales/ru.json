@@ -527,6 +527,8 @@
     "refresh": "Обновить",
     "open_run": "Открыть run",
     "loading_log": "Загружаю лог…",
+    "cancel": "Отменить",
+    "cancelling": "Останавливается…",
     "task_success": "прошла",
     "task_failure": "упала",
     "task_started": "нет результата",
