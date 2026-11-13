@@ -497,6 +497,12 @@
   "repo_branch_protection_page": {
     "description": "Rules that gate merges into matching branches -- required approvals, required human approvals, required CI checks, and who may push directly. This is the Merge Gate's own real configuration."
   },
+  "mr_validations": {
+    "title": "Validation Jobs",
+    "description": "Executions of the platform's validation Job on the commits of this merge request. Merging or closing the merge request stops those that still run. They do not block a merge: only the checks branch protection requires do.",
+    "empty": "No validation checks the commits of this merge request.",
+    "open": "Open all validations"
+  },
   "repo_validations_page": {
     "description": "Validation Jobs of this repository: each run of the checks in .platform/tasks.yaml, with its state and the stored log. A Job keeps running when the client that started it stops waiting.",
     "empty": "No validation has run in this repository yet.",

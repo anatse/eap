@@ -1094,6 +1094,7 @@ pub async fn close_merge_request(State(state): State<AppState>, headers: HeaderM
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, "merge request closed");
             record_provenance_outcome(&state.db_pool, mr_id, "closed").await;
             reconcile_agent_runs_waiting_on(&state, mr_id).await;
+            crate::validation_executions::stop_validations_of_merge_request(&state, &mr).await;
             publish_mr_updated(&state, &mr).await;
             Json(MergeRequestResponse::from(mr)).into_response()
         }
@@ -1377,6 +1378,7 @@ pub(crate) async fn merge_one(state: &AppState, claims: &auth::Claims, target_re
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, repo_id = %target_repo_id, merge_commit = %new_commit, "merge request merged");
             record_provenance_outcome(&state.db_pool, mr_id, "merged").await;
             reconcile_agent_runs_waiting_on(state, mr_id).await;
+            crate::validation_executions::stop_validations_of_merge_request(state, &merged).await;
             publish_mr_updated(state, &merged).await;
             if let Err(error) = crate::proposal_adoption::reconcile_merged_proposal(state, mr_id).await {
                 tracing::warn!(%error, mr_id = %mr_id, "merge succeeded but approved proposal adoption is pending reconciliation");
@@ -1623,7 +1625,7 @@ const CODEOWNERS_LOCATIONS: &[&str] = &["CODEOWNERS", ".github/CODEOWNERS", "doc
 /// `get_mr_commits`, and `get_mr_comments` -- all four need exactly
 /// this, and diverging would risk disagreeing about which two commits
 /// an MR's diff is even between.
-async fn resolve_mr_diff_tips(state: &AppState, target_repo_id: RepoId, mr: &MergeRequest, mr_id: Uuid) -> Result<(Oid, Oid), Error> {
+pub(crate) async fn resolve_mr_diff_tips(state: &AppState, target_repo_id: RepoId, mr: &MergeRequest, mr_id: Uuid) -> Result<(Oid, Oid), Error> {
     if mr.status == MergeRequestStatus::Merged
         && let Some(merge_commit_oid) = &mr.merge_commit_oid
     {

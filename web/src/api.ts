@@ -4380,3 +4380,9 @@ export async function cancelValidationExecution(repoId: string, executionId: str
   const res = await expectOk(await apiMutate(`/repos/${repoId}/validation-executions/${executionId}/cancel`, "POST", {}), "POST cancel validation execution");
   return (await res.json()) as { execution_id: string; status: string };
 }
+
+/// The validation executions that check the commits of one merge request.
+export async function listMrValidationExecutions(repoId: string, mrId: string): Promise<ValidationExecutionInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/validation-executions`), "GET merge request validation executions");
+  return (await res.json()) as ValidationExecutionInfo[];
+}

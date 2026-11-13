@@ -282,14 +282,19 @@ use super::*;
 
         let (status, body) = post_json_as(&app, Some(&maintainer), &url, serde_json::json!({})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["status"], "cancelled", "{body}");
+        // The test process runs a real dispatcher against this database: within 2 s it may have leased the queued execution (no cluster
+        // here, so it never finishes it). Then the answer is `cancelling`, and the Check Run is not this call's to end.
+        let first_status = body["status"].as_str().unwrap_or_default().to_owned();
+        assert!(first_status == "cancelled" || first_status == "cancelling", "{body}");
         let (status, one) = get_json_as(&app, Some(&maintainer), &format!("/repos/{repo_id}/validation-executions/{first}")).await;
-        assert_eq!((status, one["status"].clone()), (StatusCode::OK, serde_json::json!("cancelled")), "{one}");
-        let runs = check_runs.list_check_runs(repo_id, &common::Oid::new(sha.clone()).unwrap()).await.unwrap();
-        let validate = runs.iter().find(|run| run.context == "agent/validate").unwrap_or_else(|| panic!("no agent/validate check run: {runs:?}"));
-        assert_eq!(validate.conclusion.as_ref().map(|c| c.as_str()), Some("cancelled"), "the Check Run still says the validation is pending: {validate:?}");
+        assert_eq!((status, one["status"].clone()), (StatusCode::OK, serde_json::json!(first_status)), "{one}");
+        if first_status == "cancelled" {
+            let runs = check_runs.list_check_runs(repo_id, &common::Oid::new(sha.clone()).unwrap()).await.unwrap();
+            let validate = runs.iter().find(|run| run.context == "agent/validate").unwrap_or_else(|| panic!("no agent/validate check run: {runs:?}"));
+            assert_eq!(validate.conclusion.as_ref().map(|c| c.as_str()), Some("cancelled"), "the Check Run still says the validation is pending: {validate:?}");
+        }
         let (again_status, again) = post_json_as(&app, Some(&maintainer), &url, serde_json::json!({})).await;
-        assert_eq!((again_status, again["status"].clone()), (StatusCode::OK, serde_json::json!("cancelled")), "a second cancel is the same answer: {again}");
+        assert_eq!((again_status, again["status"].clone()), (StatusCode::OK, serde_json::json!(first_status)), "a second cancel is the same answer: {again}");
 
         // A second execution of the same principal starts, and the MCP tool stops it the same way. (The slot release itself is proved
         // in `metadata`, where the quota limit is 1.)
@@ -297,9 +302,103 @@ use super::*;
         let second = mcp_call_tool(&app, &session, Some(&agent), "start_validation", args("two")).await;
         let second_id = second["result"]["structuredContent"]["execution_id"].as_str().unwrap_or_else(|| panic!("the cancelled execution kept the quota: {second}")).to_owned();
         let stopped = mcp_call_tool(&app, &session, Some(&agent), "cancel_validation", serde_json::json!({"repo_id": repo_id.as_uuid(), "execution_id": second_id})).await;
-        assert_eq!(stopped["result"]["structuredContent"]["status"], "cancelled", "{stopped}");
-        let (rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM validation_execution WHERE repo_id = $1 AND status = 'cancelled'").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+        let stopped_status = stopped["result"]["structuredContent"]["status"].as_str().unwrap_or_default();
+        assert!(stopped_status == "cancelled" || stopped_status == "cancelling", "{stopped}");
+        let (rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM validation_execution WHERE repo_id = $1 AND status IN ('cancelled', 'cancelling')").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
         assert_eq!(rows, 2);
+    }
+
+    /// durable-validation-runtime 2.4 (slice 2): a validation belongs to the merge request whose commits it checks. The open merge
+    /// request lists it; merging or closing the merge request stops it (queued: ends at once, with its Check Run); a validation of a
+    /// commit outside the merge request is left alone.
+    #[tokio::test]
+    async fn a_validation_of_a_merge_request_is_listed_with_it_and_stopped_when_it_is_merged_or_closed() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Bound Org", common::OrgSlug::new(format!("bound_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = create_repo_in_org(&state, org_id, &format!("bound-{}", Uuid::new_v4().simple())).await;
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        let subject = format!("bound-agent-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&state, org_id, &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let token = auth::pat::create_agent(&state.db_pool, &subject, "bound agent", None).await.unwrap().token;
+        let agent = format!("Bearer {token}");
+        let human_subject = format!("bound-human-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&state, org_id, &human_subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let human = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", auth::pat::create(&state.db_pool, &human_subject, "human", None).await.unwrap().token)));
+        let bystander_subject = format!("bound-bystander-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&state, org_id, &bystander_subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let bystander = format!("Bearer {}", auth::pat::create_agent(&state.db_pool, &bystander_subject, "bystander", None).await.unwrap().token);
+        // As on the real `main`: one required context, and a `agent/validate` Check Run is not it (with no required context the gate
+        // would count every reported check, and the pending validation itself would block the merge).
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "main", false, false, 0, 0, &["architecture/conformance".to_string()], &[]).await.unwrap();
+        let check_runs = state.check_runs.clone();
+        let app = build_app(state);
+        let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let session = mcp_initialize(&app).await;
+                mcp_call_tool(&app, &session, Some(&bearer), tool, args).await
+            }
+        };
+        let output = |answer: &serde_json::Value| answer["result"]["structuredContent"].clone();
+        let image = "any-image";
+
+        // A merge request with one commit of its own, and a validation of a commit that is not part of it.
+        let propose = |branch: &'static str| {
+            let agent = agent.clone();
+            async move {
+                let proposed = call(agent.clone(), "propose_file_change", serde_json::json!({
+                    "repo_id": repo_id.as_uuid(), "new_branch": branch, "files": [{"path": format!("{branch}.txt"), "content": "x\n"}], "message": branch,
+                    "author_name": "Bound Agent", "author_email": "bound@example.com",
+                })).await;
+                assert_eq!(output(&proposed)["branch"], serde_json::json!(branch), "{proposed}");
+                let opened = call(agent, "open_merge_request", serde_json::json!({"repo_id": repo_id.as_uuid(), "source_branch": branch, "target_branch": "main", "title": branch, "is_draft": false})).await;
+                output(&opened)["id"].as_str().unwrap_or_else(|| panic!("{opened}")).to_owned()
+            }
+        };
+        let mr_merge = propose("bound-merge").await;
+        let control = output(&call(bystander.clone(), "start_validation", serde_json::json!({"repo_id": repo_id.as_uuid(), "ref": "main", "image": image, "command": ["true"]})).await)["execution_id"].as_str().unwrap().to_owned();
+        let started = output(&call(agent.clone(), "start_validation", serde_json::json!({"repo_id": repo_id.as_uuid(), "ref": "bound-merge", "image": image, "command": ["true"]})).await);
+        let bound = started["execution_id"].as_str().unwrap_or_else(|| panic!("{started}")).to_owned();
+        let bound_sha = started["implementation_sha"].as_str().unwrap().to_owned();
+        check_runs.upsert_check_run(repo_id, &common::Oid::new(bound_sha.clone()).unwrap(), "architecture/conformance", metadata::CheckStatus::Completed, Some(metadata::CheckConclusion::Success), serde_json::json!({}), None, &[]).await.unwrap();
+
+        let (status, listed) = get_json_as(&app, Some(&human), &format!("/repos/{repo_id}/merge-requests/{mr_merge}/validation-executions")).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let ids: Vec<&str> = listed.as_array().unwrap_or_else(|| panic!("{listed}")).iter().filter_map(|row| row["execution_id"].as_str()).collect();
+        assert_eq!(ids, vec![bound.as_str()], "the merge request lists the validation of its own commit and not the one of main: {listed}");
+
+        let (status, merged) = post_json_as(&app, Some(&human), &format!("/repos/{repo_id}/merge-requests/{mr_merge}/merge"), serde_json::json!({})).await;
+        assert_eq!((status, merged["status"].clone()), (StatusCode::OK, serde_json::json!("merged")), "{merged}");
+        let status_of = |id: String| {
+            let app = app.clone();
+            let human = human.clone();
+            async move { get_json_as(&app, Some(&human), &format!("/repos/{repo_id}/validation-executions/{id}")).await.1["status"].clone() }
+        };
+        // The test process runs a real dispatcher against this database: within 2 s it may have leased a queued execution (no cluster
+        // here, so it never finishes it). A leased one is marked `cancelling`; a queued one ends `cancelled` with its Check Run.
+        let bound_status = status_of(bound.clone()).await;
+        assert!(bound_status == "cancelled" || bound_status == "cancelling", "the merge left its validation running: {bound_status}");
+        let control_status = status_of(control.clone()).await;
+        assert!(control_status == "queued" || control_status == "preparing", "a validation of a commit outside the merge request was touched: {control_status}");
+        if bound_status == "cancelled" {
+            let runs = check_runs.list_check_runs(repo_id, &common::Oid::new(bound_sha).unwrap()).await.unwrap();
+            assert_eq!(runs.iter().find(|run| run.context == "agent/validate").and_then(|run| run.conclusion.as_ref().map(|c| c.as_str())), Some("cancelled"), "{runs:?}");
+        }
+
+        // Closing stops it too.
+        let mr_close = propose("bound-close").await;
+        let started = output(&call(agent.clone(), "start_validation", serde_json::json!({"repo_id": repo_id.as_uuid(), "ref": "bound-close", "image": image, "command": ["true"]})).await);
+        let closing = started["execution_id"].as_str().unwrap_or_else(|| panic!("{started}")).to_owned();
+        let (status, closed) = post_json_as(&app, Some(&human), &format!("/repos/{repo_id}/merge-requests/{mr_close}/close"), serde_json::json!({})).await;
+        assert_eq!((status, closed["status"].clone()), (StatusCode::OK, serde_json::json!("closed")), "{closed}");
+        let closing_status = status_of(closing).await;
+        assert!(closing_status == "cancelled" || closing_status == "cancelling", "closing left its validation running: {closing_status}");
+        let control_status = status_of(control).await;
+        assert!(control_status == "queued" || control_status == "preparing", "{control_status}");
     }
 
     /// agent-coding-iteration ACI28 path B (task 3.7, REQ-ACI-015, REQ-ACI-022): the declared check

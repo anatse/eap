@@ -63,6 +63,7 @@ import { DiffView } from "@/components/DiffView";
 import { LinkedCommitMessage } from "@/components/LinkedCommitMessage";
 import { Markdown } from "@/components/Markdown";
 import { MrReviewersPanel } from "@/components/MrReviewersPanel";
+import { MrValidationsPanel } from "@/components/MrValidationsPanel";
 import { TaskHistoryBadge } from "@/components/TaskHistory";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -636,6 +637,7 @@ export function MergeRequestDetailPage() {
 
             <TabsContent value="builds">
               <CheckRunsPanel checkRuns={checkRuns} onRerun={() => rerunVerification()} />
+              <MrValidationsPanel repoId={repoId} mrId={mrId} />
             </TabsContent>
 
             <TabsContent value="tasks">

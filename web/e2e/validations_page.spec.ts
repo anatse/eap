@@ -119,3 +119,45 @@ test("a running execution can be cancelled and the page shows it is stopping", a
   await expect(page.getByRole("button", { name: "Stopping…" })).toBeDisabled();
   expect(cancelCalls).toHaveLength(1);
 });
+
+test("a merge request lists the validations of its own commits on its builds tab", async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem("access_token", "ui-test-token");
+    sessionStorage.setItem("access_token_expires_at", String(Date.now() + 60_000));
+  });
+  const mrId = "765e984b-6784-405e-821a-12b693f12136";
+  const sha = "84666d161ad351146527c6a0d131a170e9a38aff";
+  const fulfillApi = async (route: Route) => {
+    const url = new URL(route.request().url());
+    url.pathname = url.pathname.replace(/^\/api(?=\/)/, "");
+    if (url.pathname === `/repos/${repoId}/merge-requests/${mrId}/validation-executions`) {
+      await route.fulfill({ json: [{ ...base, implementation_sha: sha, execution_id: runningId, status: "cancelled", stage: "terminal", created_at: "2026-11-13T10:46:18Z", started_at: "2026-11-13T10:46:19Z", finished_at: "2026-11-13T10:50:13Z" }] });
+    } else if (url.pathname === `/repos/${repoId}/merge-requests/${mrId}`) {
+      await route.fulfill({ json: {
+        id: mrId, target_repo_id: repoId, target_branch: "master", source_repo_id: repoId, source_branch: "agent/claude/validation-cancel", title: "feat(validation): cancel", description: "",
+        author_subject: "alice", status: "merged", is_draft: false, created_at: "2026-11-13T10:46:12Z", updated_at: "2026-11-13T10:50:13Z", merged_at: "2026-11-13T10:50:13Z",
+        mergeability: { status: "UNKNOWN", conflicting_paths: [], gate_reasons: [], blocked_by_base: null }, stacked_on: null, children: [],
+      } });
+    } else if (url.pathname === `/repos/${repoId}/merge-requests/${mrId}/requested-reviewers`) {
+      await route.fulfill({ json: { subjects: [] } });
+    } else if (url.pathname === `/repos/${repoId}/merge-requests/${mrId}/diff`) {
+      await route.fulfill({ json: { target_oid: sha, source_oid: sha, files: [], truncated: false } });
+    } else if (url.pathname === "/users") {
+      await route.fulfill({ json: { items: [], has_more: false } });
+    } else if (url.pathname === `/repos/${repoId}`) {
+      await route.fulfill({ json: { id: repoId, path: "platform", name: "platform", default_branch: "master", visibility: "private" } });
+    } else {
+      await route.fulfill({ json: [] });
+    }
+  };
+  await page.route("**/api/**", fulfillApi);
+  await page.route("https://127.0.0.1:8080/**", fulfillApi);
+
+  await page.goto(`/repos/${repoId}/merge-requests/${mrId}`);
+  await page.getByRole("tab", { name: /Builds|Checks/ }).click();
+
+  const rows = page.getByTestId("mr-validation-row");
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText("Cancelled");
+  await expect(rows.first()).toContainText("84666d161");
+});
