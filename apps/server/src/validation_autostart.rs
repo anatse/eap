@@ -71,6 +71,14 @@ pub async fn set(
         Err(response) => return response,
     };
     let setting = ValidationAutostart { enabled: request.enabled, image: request.image.map(|image| image.trim().to_owned()).filter(|image| !image.is_empty()) };
+    // The same server-wide allowlist `start_validation` obeys: an image the platform would refuse at run time is refused here, not
+    // accepted now and found out at the first push. An empty allowlist allows every image.
+    if let Some(image) = &setting.image
+        && !state.validation_image_allowlist.is_empty()
+        && !state.validation_image_allowlist.iter().any(|allowed| allowed == image)
+    {
+        return (StatusCode::BAD_REQUEST, "the image is not on the validation image allowlist").into_response();
+    }
     if let Err(error) = PostgresValidationAutostartRepository::new(state.db_pool.clone()).set(RepoId::new(id), setting, &claims.subject).await {
         return error_response(error);
     }

@@ -209,7 +209,8 @@ use super::*;
         let repo_root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let mut state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        state.validation_image_allowlist = vec!["registry/rust:1".to_owned()];
         let org_id = common::OrgId::generate();
         state.organizations.create_organization(org_id, None, "Auto Org", common::OrgSlug::new(format!("auto_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
         let repo_id = create_repo_in_org(&state, org_id, &format!("auto-{}", Uuid::new_v4().simple())).await;
@@ -237,6 +238,8 @@ use super::*;
         let (status, body) = put_json_as(&app, Some(&owner), &uri, serde_json::json!({"enabled": true, "image": "two words"})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "a bad image was accepted: {body}");
 
+        let (status, body) = put_json_as(&app, Some(&owner), &uri, serde_json::json!({"enabled": true, "image": "registry/other:1"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "an image outside the allowlist was accepted: {body}");
         let (status, body) = put_json_as(&app, Some(&owner), &uri, serde_json::json!({"enabled": true, "image": " registry/rust:1 "})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!((body["enabled"].as_bool(), body["image"].as_str()), (Some(true), Some("registry/rust:1")), "{body}");
@@ -249,6 +252,153 @@ use super::*;
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (_, body) = get_json_as(&app, Some(&reader), &uri).await;
         assert_eq!(body["enabled"].as_bool(), Some(false), "cleared setting must be off: {body}");
+    }
+
+    /// A branch with one commit of its own and an open merge request, in a repository whose `main` is seeded. Returns the state, the repository,
+    /// the author's subject and the bearer the author calls MCP with.
+    async fn autostart_fixture(files: serde_json::Value) -> (AppState, RepoId, String, String, String) {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        std::mem::forget(repo_root);
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Autorun Org", common::OrgSlug::new(format!("autorun_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = create_repo_in_org(&state, org_id, &format!("autorun-{}", Uuid::new_v4().simple())).await;
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        let subject = format!("autorun-author-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&state, org_id, &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let token = auth::pat::create_agent(&state.db_pool, &subject, "autorun author", None).await.unwrap().token;
+        let agent = format!("Bearer {token}");
+        let app = build_app(state.clone());
+        let session = mcp_initialize(&app).await;
+        let proposed = mcp_call_tool(&app, &session, Some(&agent), "propose_file_change", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "new_branch": "auto-branch", "files": files, "message": "auto", "author_name": "A", "author_email": "a@example.com",
+        })).await;
+        assert_eq!(proposed["result"]["structuredContent"]["branch"], serde_json::json!("auto-branch"), "{proposed}");
+        // A draft: agent merge requests are drafts almost all their life, and the trigger must count them.
+        let opened = mcp_call_tool(&app, &session, Some(&agent), "open_merge_request", serde_json::json!({"repo_id": repo_id.as_uuid(), "source_branch": "auto-branch", "target_branch": "main", "title": "auto", "is_draft": true})).await;
+        let mr_id = opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("{opened}")).to_owned();
+        (state, repo_id, subject, agent, mr_id)
+    }
+
+    fn push_event(repo_id: RepoId, reference: &str, new: &str) -> Vec<u8> {
+        serde_json::to_vec(&crate::events::RepositoryUpdated { repo: repo_id.to_string(), r#ref: reference.to_owned(), old: "0".repeat(40), new: new.to_owned() }).unwrap()
+    }
+
+    #[derive(Default)]
+    struct RecordingStarter {
+        calls: std::sync::Mutex<Vec<(String, String, String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::validation_autostart_trigger::AutomaticStarter for RecordingStarter {
+        async fn start(&self, _repo_id: RepoId, sha: &str, image: &str, subject: &str, idempotency_key: &str) -> Result<agentgw::AutomaticValidationStart, crate::validation_autostart_trigger::StartFailure> {
+            self.calls.lock().unwrap().push((sha.to_owned(), image.to_owned(), subject.to_owned(), idempotency_key.to_owned()));
+            Ok(agentgw::AutomaticValidationStart { execution_id: Uuid::new_v4(), created: true })
+        }
+    }
+
+    /// durable-validation-runtime option B: a push starts a validation only when the repository turned it on, only for a branch with an
+    /// open merge request (a draft counts), and for a branch tip, not for a tag or a deleted branch. The run is started for the author of
+    /// the merge request with the image of the setting.
+    #[tokio::test]
+    async fn a_push_starts_a_validation_only_when_the_repository_turned_it_on_and_the_branch_has_an_open_merge_request() {
+        let (state, repo_id, author, _agent, mr_id) = autostart_fixture(serde_json::json!([{"path": "a.txt", "content": "x\n"}])).await;
+        let tip = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "auto-branch").await.unwrap().to_string();
+        let starter = RecordingStarter::default();
+        let handle = |reference: &'static str, new: String| {
+            let state = state.clone();
+            let starter = &starter;
+            async move { crate::validation_autostart_trigger::handle(&state, starter, &push_event(repo_id, reference, &new)).await }
+        };
+        let calls = || starter.calls.lock().unwrap().clone();
+        let settings = metadata::PostgresValidationAutostartRepository::new(state.db_pool.clone());
+
+        // Never configured: off.
+        assert!(matches!(handle("refs/heads/auto-branch", tip.clone()).await, crate::dlq::HandlerOutcome::Handled));
+        assert!(calls().is_empty(), "a repository that never opted in was validated");
+
+        // Configured but off: the image alone starts nothing.
+        settings.set(repo_id, metadata::ValidationAutostart { enabled: false, image: Some("registry/rust:1".into()) }, "admin").await.unwrap();
+        handle("refs/heads/auto-branch", tip.clone()).await;
+        assert!(calls().is_empty(), "a switched-off repository was validated");
+
+        // On: the draft merge request's branch is validated for its author.
+        settings.set(repo_id, metadata::ValidationAutostart { enabled: true, image: Some("registry/rust:1".into()) }, "admin").await.unwrap();
+        assert!(matches!(handle("refs/heads/auto-branch", tip.clone()).await, crate::dlq::HandlerOutcome::Handled));
+        assert_eq!(calls(), vec![(tip.clone(), "registry/rust:1".to_owned(), author.clone(), "autostart:auto-branch".to_owned())], "draft merge request {mr_id}");
+
+        // A redelivery asks again under the same key, so the reservation dedupes it.
+        handle("refs/heads/auto-branch", tip.clone()).await;
+        assert_eq!(calls().len(), 2);
+        assert_eq!(calls()[0].3, calls()[1].3, "a redelivery must carry the same idempotency key");
+
+        // Nothing for: a branch without a merge request, a tag, a deletion.
+        let before = calls().len();
+        handle("refs/heads/no-merge-request", tip.clone()).await;
+        handle("refs/tags/v1", tip.clone()).await;
+        handle("refs/heads/auto-branch", "0".repeat(40)).await;
+        assert_eq!(calls().len(), before, "a push with nobody to show the result to started a validation");
+
+        // A merge request from this repository into another one is a fork flow: the trigger does not run foreign branches for it.
+        let other: Uuid = sqlx::query_scalar("SELECT id FROM repository WHERE id <> $1 LIMIT 1").bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await.unwrap();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) VALUES ($1, $2, 'main', $3, 'fork-branch', 'fork', 'someone')")
+            .bind(Uuid::new_v4()).bind(other).bind(repo_id.as_uuid()).execute(&state.db_pool).await.unwrap();
+        handle("refs/heads/fork-branch", tip.clone()).await;
+        assert_eq!(calls().len(), before, "a merge request into another repository was validated");
+
+        // A closed merge request is not an audience.
+        state.merge_requests.close(mr_id.parse().unwrap()).await.unwrap();
+        handle("refs/heads/auto-branch", tip).await;
+        assert_eq!(calls().len(), before, "a closed merge request was validated");
+    }
+
+    /// The same, through the real gateway: the push creates a durable execution of the pushed commit (and its queued Check Run) for the
+    /// author; a redelivery finds it; a second push cancels the execution of the older commit and starts one for the new tip.
+    #[tokio::test]
+    async fn a_second_push_cancels_the_validation_of_the_older_commit_and_starts_one_for_the_new_tip() {
+        let tasks = "tasks:\n  - id: t\n    type: test\n    command: [\"true\"]\n";
+        let (state, repo_id, author, _agent, _mr_id) = autostart_fixture(serde_json::json!([{"path": ".platform/tasks.yaml", "content": tasks}])).await;
+        let settings = metadata::PostgresValidationAutostartRepository::new(state.db_pool.clone());
+        settings.set(repo_id, metadata::ValidationAutostart { enabled: true, image: Some("registry/rust:1".into()) }, "admin").await.unwrap();
+        let gateway = crate::background_tasks::plain_agent_gateway(&state);
+        let executions = metadata::PostgresValidationExecutionRepository::new(state.db_pool.clone());
+        let tip = |branch: &'static str| {
+            let state = state.clone();
+            async move { crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, branch).await.unwrap().to_string() }
+        };
+
+        let first = tip("auto-branch").await;
+        assert!(matches!(crate::validation_autostart_trigger::handle(&state, &gateway, &push_event(repo_id, "refs/heads/auto-branch", &first)).await, crate::dlq::HandlerOutcome::Handled));
+        let listed = executions.list_in_repo(repo_id, 10).await.unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].implementation_sha, first);
+        let first_id = listed[0].id;
+        let runs = state.check_runs.list_check_runs(repo_id, &common::Oid::new(first.clone()).unwrap()).await.unwrap();
+        assert!(runs.iter().any(|run| run.context == "agent/validate"), "no agent/validate Check Run for the pushed commit: {runs:?}");
+        let subject: String = sqlx::query_scalar("SELECT subject FROM validation_execution WHERE id = $1").bind(first_id).fetch_one(&state.db_pool).await.unwrap();
+        assert_eq!(subject, author, "the run must carry the standing of the merge request's author");
+
+        // Redelivery: the same execution, no second one.
+        crate::validation_autostart_trigger::handle(&state, &gateway, &push_event(repo_id, "refs/heads/auto-branch", &first)).await;
+        assert_eq!(executions.list_in_repo(repo_id, 10).await.unwrap().len(), 1, "a redelivered push started a second validation");
+
+        // A second push: one more commit on the branch.
+        let old_tip = common::Oid::new(first.clone()).unwrap();
+        let tree = state.git_backend.write_tree_with_files(repo_id, old_tip.clone(), &[git::FileOp::Write { path: "b.txt".into(), mode: git::FileMode::Regular, content: b"b\n".to_vec() }]).await.unwrap();
+        let new_commit = state.git_backend.create_commit(repo_id, tree, std::slice::from_ref(&old_tip), git::Signature { name: "A".into(), email: "a@example.com".into() }, "second").await.unwrap();
+        state.git_backend.update_ref(repo_id, "refs/heads/auto-branch", old_tip, new_commit.clone()).await.unwrap();
+        let second = new_commit.to_string();
+        crate::validation_autostart_trigger::handle(&state, &gateway, &push_event(repo_id, "refs/heads/auto-branch", &second)).await;
+
+        let listed = executions.list_in_repo(repo_id, 10).await.unwrap();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        let status_of = |id: Uuid| listed.iter().find(|row| row.id == id).map(|row| row.status.clone()).unwrap();
+        let old_status = status_of(first_id);
+        assert!(old_status == "cancelled" || old_status == "cancelling", "the older commit's validation kept running: {old_status}");
+        let newest = listed.iter().find(|row| row.implementation_sha == second).unwrap_or_else(|| panic!("no validation for the new tip: {listed:?}"));
+        assert!(["queued", "preparing", "running"].contains(&newest.status.as_str()), "the new tip's validation is not active: {}", newest.status);
     }
 
     /// durable-validation-runtime REQ-VAL-001/002: an agent inside a run checks its branch itself. The run grant carries

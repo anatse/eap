@@ -119,7 +119,7 @@ impl AgentGateway {
         let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), agent_run_id: params.agent_run_id, ..Default::default() };
         let check_context = "agent/validate";
         let reserved = self
-            .reserve_validation_execution(repo_id, &sha, &params.image, &params.command, &claims.subject, &meta, None, check_context, &None, false)
+            .reserve_validation_execution(repo_id, &sha, &params.image, &params.command, &claims.subject, &meta, None, check_context, &None, false, 1)
             .await?;
         let execution_id = reserved.reservation.execution.id;
         if reserved.reservation.created
@@ -138,6 +138,38 @@ impl AgentGateway {
             status: reserved.reservation.execution.status.clone(),
             created: reserved.reservation.created,
         }))
+    }
+
+    /// The start of a validation with no person or agent behind it: a push to a branch with an open merge request, in a repository
+    /// whose administrator turned automatic validation on. The same admission as `start_validation` (image allowlist, tasks of
+    /// `.platform/tasks.yaml`, durable reservation); nothing authenticates a caller, so the caller names the `subject` whose standing the
+    /// sandbox credential carries (the merge request's author, as `verify_trigger` does) and an `idempotency_key` that is the same for a
+    /// redelivered event, so a redelivery finds the execution it already started instead of starting a second one.
+    /// At most [`AUTOMATIC_VALIDATION_MAX_ACTIVE`] of those run at once for one subject.
+    pub async fn start_automatic_validation(
+        &self,
+        repo_id: RepoId,
+        sha: common::Oid,
+        image: &str,
+        subject: &str,
+        idempotency_key: &str,
+    ) -> Result<AutomaticValidationStart, McpError> {
+        let meta = ProvenanceMeta { session_id: Some(idempotency_key.to_owned()), ..Default::default() };
+        let check_context = "agent/validate";
+        let reserved = self
+            .reserve_validation_execution(repo_id, &sha, image, &[], subject, &meta, None, check_context, &None, false, AUTOMATIC_VALIDATION_MAX_ACTIVE)
+            .await?;
+        let execution_id = reserved.reservation.execution.id;
+        if reserved.reservation.created
+            && let Err(error) = self.check_runs.upsert_check_run(
+                repo_id, &sha, check_context, CheckStatus::Queued, None,
+                serde_json::json!({"execution_id": execution_id, "stage": "queued"}),
+                Some(&validation_target_url(repo_id, &sha)), &[],
+            ).await
+        {
+            tracing::warn!(%error, %execution_id, "failed to persist queued validation Check Run");
+        }
+        Ok(AutomaticValidationStart { execution_id, created: reserved.reservation.created })
     }
 
     pub(crate) async fn resolve_validation_commands(
@@ -307,6 +339,7 @@ impl AgentGateway {
         check_context: &str,
         acceptance: &Option<AcceptanceEvidence>,
         hold_slot: bool,
+        max_active_per_principal: i32,
     ) -> Result<ReservedValidation, McpError> {
         if !image_is_allowed(image, &self.image_allowlist) {
             return Err(McpError::invalid_request(format!("image {image:?} is not on the configured validation image allowlist"), None));
@@ -400,7 +433,7 @@ impl AgentGateway {
                 runner: match runner { jenkins_runner::Runner::Local => "local".into(), jenkins_runner::Runner::Jenkins => "jenkins".into() },
                 deadline_at: Some(chrono::Utc::now() + chrono::Duration::seconds(validation_deadline_seconds(std::env::var("APP_VALIDATION_DEADLINE_SECONDS").ok().as_deref()))),
             },
-            1,
+            max_active_per_principal,
         ).await.map_err(|error| McpError::internal_error(format!("failed to reserve validation execution: {error}"), None))?;
         Ok(ReservedValidation { validation_slot, sandbox_profile, clone_url, commands, runner, services, reservation, execution_repository })
     }
@@ -422,7 +455,7 @@ impl AgentGateway {
         acceptance: Option<AcceptanceEvidence>,
     ) -> Result<ValidateProposedChangeOutput, McpError> {
         let ReservedValidation { validation_slot: _validation_slot, sandbox_profile, clone_url, commands, runner, services, reservation, execution_repository } =
-            self.reserve_validation_execution(repo_id, &sha, image, command, subject, meta, selected_commands, check_context, &acceptance, true).await?;
+            self.reserve_validation_execution(repo_id, &sha, image, command, subject, meta, selected_commands, check_context, &acceptance, true, 1).await?;
         let execution_id = reservation.execution.id;
         let lease = execution_repository.claim(execution_id, 90).await
             .map_err(|error| McpError::internal_error(format!("failed to claim validation execution: {error}"), None))?
@@ -937,6 +970,16 @@ impl AgentGateway {
 }
 
 /// What `reserve_validation_execution` leaves behind: the durable reservation and what the Job will need.
+/// How many automatic validations one subject may have active at once. Manual starts stay at one.
+pub const AUTOMATIC_VALIDATION_MAX_ACTIVE: i32 = 3;
+
+/// What [`AgentGateway::start_automatic_validation`] started: the execution, and whether this call created it (false for a redelivery).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutomaticValidationStart {
+    pub execution_id: Uuid,
+    pub created: bool,
+}
+
 pub(crate) struct ReservedValidation {
     pub(crate) validation_slot: Option<InFlightGuard>,
     pub(crate) sandbox_profile: String,

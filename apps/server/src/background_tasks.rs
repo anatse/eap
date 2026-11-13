@@ -354,51 +354,18 @@ pub(crate) fn spawn_all(cfg: &AppConfig, state: &AppState) {
     // enforcement, not a second one. See `verify_trigger.rs`'s own
     // module doc for the trigger-identity and target-vs-source trust
     // boundary decisions.
+    let validation_trigger_gateway = plain_agent_gateway(state);
     verify_trigger::spawn_consumer(
         &cfg.kafka_brokers,
         "verify-trigger",
         state.git_backend.clone(),
         state.merge_requests.clone(),
         state.check_runs.clone(),
-        agentgw::AgentGateway::new(
-            state.db_pool.clone(),
-            state.authorizer.clone(),
-            state.metadata.clone(),
-            state.spec.clone(),
-            Arc::new(agentgw::ImpactAnalysis::new(state.authorizer.clone(), state.metadata.clone(), state.architecture.clone(), state.git_backend.clone())),
-            state.git_backend.clone(),
-            state.search_index.clone(),
-            state.merge_requests.clone(),
-            state.branch_protection.clone(),
-            state.mr_reviews.clone(),
-            state.commit_comments.clone(),
-            state.code_intel.clone(),
-            state.rationale_graph.clone(),
-            state.embedder.clone(),
-            state.vector_index.clone(),
-            state.organizations.clone(),
-            state.role_bindings.clone(),
-            state.system_repositories.clone(),
-            state.git_clone_base_url.clone(),
-            state.kata_runtime_class.clone(),
-            state.task_references.clone(),
-            state.task_tracker.clone(),
-            state.keycloak.clone(),
-            state.validation_image_allowlist.clone(),
-            state.check_runs.clone(),
-            state.agent_tasks.clone(),
-            state.agent_runs.clone(),
-            state.context_packs.clone(),
-            state.checkpoints.clone(),
-            state.blob_store.clone(),
-            std::sync::Arc::new(crate::agent_run_journal::ServerRunSecretMasker::new(state.clone())),
-            Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
-            state.mcp_gateway_enabled.clone(),
-        )
-        .with_rate_limit_config(state.mcp_rate_limit_config)
-        .with_agent_run_budget_config(state.agent_run_budget_config)
-        .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone()),
+        validation_trigger_gateway.clone(),
     );
+    // durable-validation-runtime option B: a push to a branch with an open merge request starts `agent/validate` by itself, in a
+    // repository whose administrator turned that on. Its own consumer and shared group: one run per push, never one per node.
+    validation_autostart_trigger::spawn_consumer(&cfg.kafka_brokers, state.clone(), validation_trigger_gateway);
     // Pilot Track PT-5: persist corrective reviews and failed checks against
     // the originating Agent Run, then move an active run to waiting_feedback.
     // The shared group makes this one logical consumer in a multi-node setup.
@@ -425,4 +392,47 @@ pub(crate) fn spawn_all(cfg: &AppConfig, state: &AppState) {
             dev_verification::sweep(&dev_verification_state).await;
         }
     });
+}
+
+/// The gateway the event-driven validation triggers call (`verify_trigger`, `validation_autostart_trigger`): the same construction as
+/// the `/mcp` route's own, so the image allowlist and the rest of the admission apply to them too. A function so a test can build it.
+pub(crate) fn plain_agent_gateway(state: &AppState) -> agentgw::AgentGateway {
+    agentgw::AgentGateway::new(
+        state.db_pool.clone(),
+        state.authorizer.clone(),
+        state.metadata.clone(),
+        state.spec.clone(),
+        Arc::new(agentgw::ImpactAnalysis::new(state.authorizer.clone(), state.metadata.clone(), state.architecture.clone(), state.git_backend.clone())),
+        state.git_backend.clone(),
+        state.search_index.clone(),
+        state.merge_requests.clone(),
+        state.branch_protection.clone(),
+        state.mr_reviews.clone(),
+        state.commit_comments.clone(),
+        state.code_intel.clone(),
+        state.rationale_graph.clone(),
+        state.embedder.clone(),
+        state.vector_index.clone(),
+        state.organizations.clone(),
+        state.role_bindings.clone(),
+        state.system_repositories.clone(),
+        state.git_clone_base_url.clone(),
+        state.kata_runtime_class.clone(),
+        state.task_references.clone(),
+        state.task_tracker.clone(),
+        state.keycloak.clone(),
+        state.validation_image_allowlist.clone(),
+        state.check_runs.clone(),
+        state.agent_tasks.clone(),
+        state.agent_runs.clone(),
+        state.context_packs.clone(),
+        state.checkpoints.clone(),
+        state.blob_store.clone(),
+        std::sync::Arc::new(crate::agent_run_journal::ServerRunSecretMasker::new(state.clone())),
+        Arc::new(mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
+        state.mcp_gateway_enabled.clone(),
+    )
+    .with_rate_limit_config(state.mcp_rate_limit_config)
+    .with_agent_run_budget_config(state.agent_run_budget_config)
+    .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone())
 }

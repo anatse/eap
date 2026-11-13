@@ -4,7 +4,7 @@ mod agent_run;
 mod agent_profile;
 mod model_catalog;
 mod model_catalog_write;
-mod change_write;
+pub(crate) mod change_write;
 mod code;
 mod conversation;
 mod evidence;
