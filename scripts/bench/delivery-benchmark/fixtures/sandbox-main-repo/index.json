@@ -1,0 +1,10 @@
+{
+ "/repos/b55623ed-10b1-414b-8985-3f8da06df039": "000.json",
+ "/repos/b55623ed-10b1-414b-8985-3f8da06df039/branches": "001.json",
+ "/repos/b55623ed-10b1-414b-8985-3f8da06df039/commits?ref=ba6ceba5940e8ae348d46c1057d0fc1446993dfd&limit=1": "002.json",
+ "/repos/b55623ed-10b1-414b-8985-3f8da06df039/commits/ba6ceba5940e8ae348d46c1057d0fc1446993dfd/diff": "003.json",
+ "/repos/b55623ed-10b1-414b-8985-3f8da06df039/tree?ref=ba6ceba5940e8ae348d46c1057d0fc1446993dfd&path=.platform": "004.json",
+ "/repos/b55623ed-10b1-414b-8985-3f8da06df039/commits?ref=master&limit=1": "005.json",
+ "/repos/b55623ed-10b1-414b-8985-3f8da06df039/commits/ea2d19e2bdf4b5a45264ce5d2b4a8033ecfc5ad1/diff": "006.json",
+ "/repos/b55623ed-10b1-414b-8985-3f8da06df039/tree?ref=ea2d19e2bdf4b5a45264ce5d2b4a8033ecfc5ad1&path=.platform": "007.json"
+}
