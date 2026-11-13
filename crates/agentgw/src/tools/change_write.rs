@@ -105,6 +105,41 @@ impl AgentGateway {
         self.run_validation(repo_id, sha, &params.image, &params.command, params.timeout_seconds, &claims.subject, kind, "validate_proposed_change", &meta).await.map(Json)
     }
 
+    /// The asynchronous start (durable-validation-runtime REQ-VAL-001/002): the same admission as `validate_proposed_change`, then the
+    /// durable reservation and nothing more. The dispatcher runs the Job; the caller reads it by id.
+    pub(crate) async fn start_validation_impl(&self, params: ValidateProposedChangeParams, parts: http::request::Parts) -> Result<Json<StartValidationOutput>, McpError> {
+        let (claims, _kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Write, "start_validation", None).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
+        if let Some(agent_run_id) = params.agent_run_id {
+            self.enforce_run_policy(agent_run_id, &claims.subject, "start_validation", &[], false, false, false).await?;
+        }
+        let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
+        let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), agent_run_id: params.agent_run_id, ..Default::default() };
+        let check_context = "agent/validate";
+        let reserved = self
+            .reserve_validation_execution(repo_id, &sha, &params.image, &params.command, &claims.subject, &meta, None, check_context, &None, false)
+            .await?;
+        let execution_id = reserved.reservation.execution.id;
+        if reserved.reservation.created
+            && let Err(error) = self.check_runs.upsert_check_run(
+                repo_id, &sha, check_context, CheckStatus::Queued, None,
+                serde_json::json!({"execution_id": execution_id, "stage": "queued"}),
+                Some(&validation_target_url(repo_id, &sha)), &[],
+            ).await
+        {
+            tracing::warn!(%error, %execution_id, "failed to persist queued validation Check Run");
+        }
+        Ok(Json(StartValidationOutput {
+            execution_id,
+            implementation_sha: sha.to_string(),
+            check_context: check_context.to_owned(),
+            status: reserved.reservation.execution.status.clone(),
+            created: reserved.reservation.created,
+        }))
+    }
+
     pub(crate) async fn resolve_validation_commands(
         &self,
         repo_id: RepoId,
@@ -256,22 +291,23 @@ impl AgentGateway {
         .await
     }
 
+    /// Everything a validation needs before any Job exists: the image and service admission, the commands, the manifest and the
+    /// durable reservation (REQ-VAL-001). Shared by the synchronous tools, which then run the Job inline, and by the asynchronous
+    /// start, which leaves a `queued` execution for the dispatcher.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn run_validation_with_commands(
+    pub(crate) async fn reserve_validation_execution(
         &self,
         repo_id: RepoId,
-        sha: common::Oid,
+        sha: &common::Oid,
         image: &str,
         command: &[String],
-        _timeout_seconds: Option<u64>,
         subject: &str,
-        kind: auth::pat::TokenKind,
-        action: &str,
         meta: &ProvenanceMeta,
         selected_commands: Option<Vec<ValidationCommand>>,
         check_context: &str,
-        acceptance: Option<AcceptanceEvidence>,
-    ) -> Result<ValidateProposedChangeOutput, McpError> {
+        acceptance: &Option<AcceptanceEvidence>,
+        hold_slot: bool,
+    ) -> Result<ReservedValidation, McpError> {
         if !image_is_allowed(image, &self.image_allowlist) {
             return Err(McpError::invalid_request(format!("image {image:?} is not on the configured validation image allowlist"), None));
         }
@@ -288,16 +324,18 @@ impl AgentGateway {
         } else {
             "isolated".to_string()
         };
-        // NF-1: refuse a second concurrent validation for this same
-        // principal before doing any real work (minting a credential) —
-        // held for the rest of this call via RAII, so it releases on
-        // every exit path, including an early `?` below.
-        let _validation_slot = try_acquire_validation_slot(&self.validation_in_flight, subject)
-            .ok_or_else(|| McpError::invalid_request("a validation is already running for this principal; wait for it to finish before starting another", None))?;
+        // NF-1: refuse a second concurrent validation for this same principal before doing any real work (minting a credential).
+        // Held by the caller for the rest of its call via RAII; the asynchronous start holds none, its limit is the durable quota.
+        let validation_slot = if hold_slot {
+            Some(try_acquire_validation_slot(&self.validation_in_flight, subject)
+                .ok_or_else(|| McpError::invalid_request("a validation is already running for this principal; wait for it to finish before starting another", None))?)
+        } else {
+            None
+        };
         let clone_url = self.git_clone_url(repo_id).await?;
         let commands = match selected_commands {
             Some(commands) => commands,
-            None => self.resolve_validation_commands(repo_id, &sha, command).await?,
+            None => self.resolve_validation_commands(repo_id, sha, command).await?,
         };
 
         // Resolve runner and service policy before any external side effect,
@@ -364,6 +402,27 @@ impl AgentGateway {
             },
             1,
         ).await.map_err(|error| McpError::internal_error(format!("failed to reserve validation execution: {error}"), None))?;
+        Ok(ReservedValidation { validation_slot, sandbox_profile, clone_url, commands, runner, services, reservation, execution_repository })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_validation_with_commands(
+        &self,
+        repo_id: RepoId,
+        sha: common::Oid,
+        image: &str,
+        command: &[String],
+        _timeout_seconds: Option<u64>,
+        subject: &str,
+        kind: auth::pat::TokenKind,
+        action: &str,
+        meta: &ProvenanceMeta,
+        selected_commands: Option<Vec<ValidationCommand>>,
+        check_context: &str,
+        acceptance: Option<AcceptanceEvidence>,
+    ) -> Result<ValidateProposedChangeOutput, McpError> {
+        let ReservedValidation { validation_slot: _validation_slot, sandbox_profile, clone_url, commands, runner, services, reservation, execution_repository } =
+            self.reserve_validation_execution(repo_id, &sha, image, command, subject, meta, selected_commands, check_context, &acceptance, true).await?;
         let execution_id = reservation.execution.id;
         let lease = execution_repository.claim(execution_id, 90).await
             .map_err(|error| McpError::internal_error(format!("failed to claim validation execution: {error}"), None))?
@@ -875,4 +934,16 @@ impl AgentGateway {
         ).await;
         Ok(())
     }
+}
+
+/// What `reserve_validation_execution` leaves behind: the durable reservation and what the Job will need.
+pub(crate) struct ReservedValidation {
+    pub(crate) validation_slot: Option<InFlightGuard>,
+    pub(crate) sandbox_profile: String,
+    pub(crate) clone_url: String,
+    pub(crate) commands: Vec<ValidationCommand>,
+    pub(crate) runner: jenkins_runner::Runner,
+    pub(crate) services: Vec<validation_services::ResolvedValidationService>,
+    pub(crate) reservation: metadata::ValidationExecutionReservation,
+    pub(crate) execution_repository: metadata::PostgresValidationExecutionRepository,
 }
