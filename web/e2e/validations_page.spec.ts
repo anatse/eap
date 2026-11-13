@@ -161,3 +161,38 @@ test("a merge request lists the validations of its own commits on its builds tab
   await expect(rows.first()).toContainText("Cancelled");
   await expect(rows.first()).toContainText("84666d161");
 });
+
+test("a running execution shows its current task and the log so far, and the log grows", async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem("access_token", "ui-test-token");
+    sessionStorage.setItem("access_token_expires_at", String(Date.now() + 60_000));
+  });
+  let reads = 0;
+  const fulfillApi = async (route: Route) => {
+    const url = new URL(route.request().url());
+    url.pathname = url.pathname.replace(/^\/api(?=\/)/, "");
+    const running = { ...base, execution_id: runningId, status: "running", stage: "running", current_task_id: "rust-workspace", created_at: "2026-11-13T09:00:00Z", started_at: "2026-11-13T09:00:01Z", finished_at: null };
+    if (url.pathname === `/repos/${repoId}/validation-executions`) {
+      await route.fulfill({ json: [running] });
+    } else if (url.pathname === `/repos/${repoId}/validation-executions/${runningId}`) {
+      reads += 1;
+      const logs = "TASK_RESULT id=acceptance-link type=test status=started ts=1\nTASK_RESULT id=acceptance-link type=test status=success ts=2\nTASK_RESULT id=rust-workspace type=test status=started ts=3\n" + (reads > 1 ? "compiling agentgw\n" : "compiling metadata\n");
+      await route.fulfill({ json: { ...running, logs, logs_truncated: false } });
+    } else if (url.pathname === "/users") {
+      await route.fulfill({ json: { items: [], has_more: false } });
+    } else if (url.pathname === `/repos/${repoId}`) {
+      await route.fulfill({ json: { id: repoId, path: "platform", name: "platform", default_branch: "master", visibility: "private" } });
+    } else {
+      await route.fulfill({ json: [] });
+    }
+  };
+  await page.route("**/api/**", fulfillApi);
+  await page.route("https://127.0.0.1:8080/**", fulfillApi);
+
+  await page.goto(`/repos/${repoId}/validations`);
+  await page.getByTestId("validation-row").getByRole("button").first().click();
+
+  await expect(page.getByText("rust-workspace").first()).toBeVisible();
+  await expect(page.getByTestId("validation-log")).toContainText("compiling metadata");
+  await expect(page.getByTestId("validation-log")).toContainText("compiling agentgw", { timeout: 15_000 });
+});

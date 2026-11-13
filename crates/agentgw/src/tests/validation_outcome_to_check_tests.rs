@@ -227,3 +227,31 @@ tasks:
             "an unrecognized outcome must fail toward 'a human needs to look', never toward a silent Success"
         );
     }
+
+#[cfg(test)]
+mod live_progress_tests {
+    use super::*;
+
+    const MARKERS: &str = "TASK_RESULT id=a type=test status=started ts=1\nTASK_RESULT id=a type=test status=success ts=2\nTASK_RESULT id=b type=test status=started ts=3\n";
+
+    #[test]
+    fn the_current_task_is_the_last_started_one_without_a_terminal_marker() {
+        assert_eq!(current_validation_task(MARKERS).as_deref(), Some("b"));
+        assert_eq!(current_validation_task("TASK_RESULT id=a type=test status=started ts=1\nTASK_RESULT id=a type=test status=failure ts=2\n"), None);
+        assert_eq!(current_validation_task("compiling...\n"), None);
+        assert_eq!(current_validation_task(&format!("{MARKERS}TASK_RESULT id=b type=test status=success ts=4\nTASK_RESULT id=c type=test status=started ts=5\n")).as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn a_live_log_is_masked_before_it_is_stored_and_keeps_its_markers_when_cut() {
+        let pat = "pat_0f0f0f0f-0000-0000-0000-000000000000_0123456789abcdef0123456789abcdef";
+        let clone_url = "https://git:SECRET@host/repo.git";
+        let raw = format!("fetch {clone_url} with {pat}\n{MARKERS}{}\nerror: the tail\n", "x".repeat(2 * VALIDATION_LOG_BYTE_LIMIT));
+        let (diagnostics, task) = live_validation_progress(raw, pat, clone_url);
+
+        assert!(!diagnostics.contains(pat) && !diagnostics.contains("SECRET"), "a credential was stored in a running log");
+        assert!(diagnostics.len() <= VALIDATION_LOG_BYTE_LIMIT);
+        assert!(diagnostics.contains("TASK_RESULT id=b type=test status=started") && diagnostics.ends_with("error: the tail\n"));
+        assert_eq!(task.as_deref(), Some("b"));
+    }
+}
