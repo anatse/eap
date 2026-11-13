@@ -255,3 +255,39 @@ mod live_progress_tests {
         assert_eq!(task.as_deref(), Some("b"));
     }
 }
+
+mod deadline_tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+
+    /// REQ-VAL-004: the platform ends a run that passed its deadline; one without a deadline, or before it, is left alone.
+    #[test]
+    fn an_execution_is_past_its_deadline_only_at_or_after_it() {
+        let now = Utc::now();
+        assert!(!validation_deadline_passed(None, now), "no deadline never expires");
+        assert!(!validation_deadline_passed(Some(now + Duration::seconds(1)), now));
+        assert!(validation_deadline_passed(Some(now), now), "the deadline instant itself is past");
+        assert!(validation_deadline_passed(Some(now - Duration::seconds(1)), now));
+    }
+
+    #[test]
+    fn the_deadline_setting_is_read_within_bounds_and_defaults_to_one_hour() {
+        assert_eq!(validation_deadline_seconds(None), 3600);
+        assert_eq!(validation_deadline_seconds(Some("90")), 90);
+        assert_eq!(validation_deadline_seconds(Some(" 600 ")), 600);
+        for bad in ["", "abc", "-5", "0", "29", "86401"] {
+            assert_eq!(validation_deadline_seconds(Some(bad)), 3600, "{bad:?} keeps the default");
+        }
+        assert_eq!(validation_deadline_seconds(Some("30")), 30);
+        assert_eq!(validation_deadline_seconds(Some("86400")), 86_400);
+    }
+
+    /// Only "the Job does not exist" is a missing Job; a failed request to the cluster is not.
+    #[test]
+    fn only_a_not_found_answer_means_the_job_is_missing() {
+        let answer = |code: u16| kube::Error::Api(Box::new(kube::core::Status::failure("test", "test").with_code(code)));
+        assert!(is_job_missing(&answer(404)));
+        assert!(!is_job_missing(&answer(500)));
+        assert!(!is_job_missing(&answer(403)));
+    }
+}

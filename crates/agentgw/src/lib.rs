@@ -1206,6 +1206,27 @@ fn parse_task_result_markers(logs: &str) -> Vec<TaskResultMarker> {
     logs.lines().filter_map(parse_task_result_line).collect()
 }
 
+/// How long an execution may run before the platform ends it as `timed_out` (durable-validation-runtime REQ-VAL-004). The operator
+/// sets it with `APP_VALIDATION_DEADLINE_SECONDS`; a missing, unreadable or out-of-range value keeps the one hour a full run fits in.
+const VALIDATION_DEADLINE_DEFAULT_SECONDS: i64 = 3600;
+fn validation_deadline_seconds(setting: Option<&str>) -> i64 {
+    setting
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|seconds| (30..=86_400).contains(seconds))
+        .unwrap_or(VALIDATION_DEADLINE_DEFAULT_SECONDS)
+}
+
+/// True once an execution with a deadline has run past it. No deadline never expires.
+fn validation_deadline_passed(deadline_at: Option<chrono::DateTime<chrono::Utc>>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    deadline_at.is_some_and(|deadline| now >= deadline)
+}
+
+/// A Job the platform recorded and then could not find: removed from outside, or cleaned up by its TTL while the execution was
+/// still active. Not a test failure (REQ-VAL-004: an infrastructure failure with a reason).
+fn is_job_missing(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(response) if response.code == 404)
+}
+
 /// The task a running validation is in now: the last one with a `started` marker and no terminal marker after it
 /// (durable-validation-runtime REQ-VAL-002). `None` before the first task starts and after the last one ends.
 fn current_validation_task(logs: &str) -> Option<String> {
