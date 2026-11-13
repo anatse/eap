@@ -4,6 +4,7 @@ The observed profile, deployment and runs come from `chain.read_chain` over the 
 recorded answer, the way the platform would have answered in it. The pin is built from the values the recording really holds.
 """
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -39,7 +40,9 @@ def run_of(trials, pinned=PINNED, image=same_image, version="v1"):
 
 class PinTest(unittest.TestCase):
     def path(self):
-        return Path(tempfile.mkdtemp(dir=Path(__file__).parent)) / "config.json"
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, True)
+        return directory / "config.json"
 
     def test_the_configuration_is_written_once_and_a_second_identical_pin_is_a_no_op(self):
         path = self.path()
