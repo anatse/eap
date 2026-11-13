@@ -7669,6 +7669,108 @@
     }
   },
   {
+    "description": "Read one validation execution: status, stage, current task, times and the stored log (bounded, credentials masked). Readable with the rights to read the repository; the log stays after the Job pod is deleted",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "execution_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id",
+        "execution_id"
+      ],
+      "type": "object"
+    },
+    "name": "get_validation_execution",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "agent_run_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "current_task_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deadline_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "execution_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "finished_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "implementation_sha": {
+          "type": "string"
+        },
+        "logs": {
+          "description": "The stored log, bounded and with credentials masked. Empty while the execution runs; present after it ends, also after the pod is gone.",
+          "type": "string"
+        },
+        "logs_truncated": {
+          "description": "True when the middle of the log was cut; the task markers of the cut part stay.",
+          "type": "boolean"
+        },
+        "runner": {
+          "type": "string"
+        },
+        "stage": {
+          "description": "`queued`, `checkout`, `service_preflight`, `running` or `terminal`.",
+          "type": "string"
+        },
+        "started_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "`queued`, `preparing`, `running`, `cancelling`, `succeeded`, `failed`, `cancelled` or `timed_out`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "execution_id",
+        "implementation_sha",
+        "runner",
+        "status",
+        "stage",
+        "created_at",
+        "logs",
+        "logs_truncated"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Read the whole graph of a System change in one compact answer: every package (a tasks.md line and its adopted task) of every repository you may read, with repository, status and a short summary, and the dependency edges between them, across repositories too. Prefer this to list_change_tasks when you need the shape of the change, not the full text of each task. Packages in repositories you cannot read are left out and counted in hidden_packages",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -11797,6 +11899,119 @@
       },
       "required": [
         "tasks"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "List the validation executions of a repository, newest first, with status, stage and current task. A run started by validate_proposed_change stays listed while it runs and after it ends, whatever the client did",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "limit": {
+          "default": null,
+          "description": "At most this many executions, newest first (default 20, at most 200).",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id"
+      ],
+      "type": "object"
+    },
+    "name": "list_validation_executions",
+    "outputSchema": {
+      "$defs": {
+        "ValidationExecutionItem": {
+          "description": "The state of one execution: what stage it is in, which task runs now, and when it started and ended. A client that stopped\nwaiting reads the same answer here; a timeout of the client is not a failure of the Job.",
+          "properties": {
+            "agent_run_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "created_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "current_task_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "deadline_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "execution_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "finished_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "implementation_sha": {
+              "type": "string"
+            },
+            "runner": {
+              "type": "string"
+            },
+            "stage": {
+              "description": "`queued`, `checkout`, `service_preflight`, `running` or `terminal`.",
+              "type": "string"
+            },
+            "started_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "description": "`queued`, `preparing`, `running`, `cancelling`, `succeeded`, `failed`, `cancelled` or `timed_out`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "execution_id",
+            "implementation_sha",
+            "runner",
+            "status",
+            "stage",
+            "created_at"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "executions": {
+          "items": {
+            "$ref": "#/$defs/ValidationExecutionItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "executions"
       ],
       "type": "object"
     }
