@@ -6,6 +6,8 @@ use crate::*;
 
 const DEFAULT_LIMIT: i64 = 20;
 const MAX_LIMIT: i64 = 200;
+/// What a reader gets by default: a whole stored log (64 KiB) is more than an MCP answer may carry.
+const DEFAULT_LOG_BYTES: usize = 16 * 1024;
 
 fn item(summary: metadata::ValidationExecutionSummary) -> ValidationExecutionItem {
     ValidationExecutionItem {
@@ -23,15 +25,17 @@ fn item(summary: metadata::ValidationExecutionSummary) -> ValidationExecutionIte
     }
 }
 
-/// The stored log as a reader gets it: credentials masked first, then cut to the one byte limit every validation log obeys.
-pub(crate) fn readable_validation_logs(stored: &str) -> (String, bool) {
+/// The stored log as a reader gets it: credentials masked first, then cut to `max_bytes` (never above the one limit every
+/// validation log obeys). The task markers of a cut part and the failure tail stay.
+pub(crate) fn readable_validation_logs(stored: &str, max_bytes: usize) -> (String, bool) {
     static CREDENTIAL: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"pat_[0-9A-Za-z-]+_[0-9a-f]{16,}|://[^/@\s]+@").expect("a valid credential pattern"));
     let masked = CREDENTIAL
         .replace_all(stored, |captures: &regex::Captures| if captures[0].starts_with("://") { "://[REDACTED]@".to_owned() } else { "[REDACTED]".to_owned() })
         .into_owned();
-    let truncated = masked.len() > VALIDATION_LOG_BYTE_LIMIT;
-    (truncate_validation_logs(masked, VALIDATION_LOG_BYTE_LIMIT), truncated)
+    // A log can already be cut at write time (the stored limit): its own marker says so.
+    let truncated = masked.len() > max_bytes || masked.contains("(middle truncated, ");
+    (truncate_validation_logs(masked, max_bytes), truncated)
 }
 
 impl AgentGateway {
@@ -65,7 +69,8 @@ impl AgentGateway {
                 common::Error::NotFound(_) => McpError::invalid_params("no such validation execution in this repository", None),
                 other => McpError::internal_error(format!("failed to read the validation execution: {other}"), None),
             })?;
-        let (logs, logs_truncated) = readable_validation_logs(&view.logs);
+        let max_bytes = params.max_bytes.map_or(DEFAULT_LOG_BYTES, |bytes| bytes.clamp(1_024, VALIDATION_LOG_BYTE_LIMIT));
+        let (logs, logs_truncated) = readable_validation_logs(&view.logs, max_bytes);
         Ok(Json(GetValidationExecutionOutput { execution: item(view.summary), logs, logs_truncated }))
     }
 }
@@ -77,7 +82,7 @@ mod tests {
     #[test]
     fn a_credential_in_a_stored_log_is_masked_when_the_log_is_read() {
         let stored = "fetch https://git:pat_0f0f0f0f-0000-0000-0000-000000000000_0123456789abcdef0123456789abcdef@host/repo.git\nTOKEN=pat_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee_deadbeefdeadbeefdeadbeef end";
-        let (logs, truncated) = readable_validation_logs(stored);
+        let (logs, truncated) = readable_validation_logs(stored, VALIDATION_LOG_BYTE_LIMIT);
 
         assert!(!logs.contains("pat_"), "a personal token stayed readable: {logs}");
         assert!(!logs.contains("git:"), "the userinfo of a clone URL stayed readable: {logs}");
@@ -88,9 +93,26 @@ mod tests {
     #[test]
     fn a_long_stored_log_is_cut_to_the_byte_limit_and_says_so() {
         let stored = format!("TASK_RESULT id=a type=test status=success exit_code=0 ts=1\n{}", "x".repeat(2 * VALIDATION_LOG_BYTE_LIMIT));
-        let (logs, truncated) = readable_validation_logs(&stored);
+        let (logs, truncated) = readable_validation_logs(&stored, VALIDATION_LOG_BYTE_LIMIT);
 
         assert!(truncated);
         assert!(logs.len() <= VALIDATION_LOG_BYTE_LIMIT);
+    }
+
+    #[test]
+    fn a_log_cut_when_it_was_stored_is_still_reported_as_cut() {
+        let stored = "head\n\n... (middle truncated, 100495 bytes total) ...\ntail";
+        let (_, truncated) = readable_validation_logs(stored, VALIDATION_LOG_BYTE_LIMIT);
+
+        assert!(truncated, "the stored log says its middle is gone; the answer must say so too");
+    }
+
+    #[test]
+    fn the_reader_can_ask_for_less_than_the_stored_limit_and_gets_the_markers_and_the_failure_tail() {
+        let stored = format!("TASK_RESULT id=a type=test status=success exit_code=0 ts=1\n{}\nerror: the failure", "x".repeat(60_000));
+        let (logs, truncated) = readable_validation_logs(&stored, 8_000);
+
+        assert!(truncated && logs.len() <= 8_000);
+        assert!(logs.contains("status=success") && logs.ends_with("error: the failure"));
     }
 }

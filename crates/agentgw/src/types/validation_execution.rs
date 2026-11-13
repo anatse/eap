@@ -14,6 +14,9 @@ pub struct ListValidationExecutionsParams {
 pub struct GetValidationExecutionParams {
     pub repo_id: Uuid,
     pub execution_id: Uuid,
+    /// At most this many bytes of the log (default 16384, from 1024 to 65536). The task markers of a cut part and the end of the log stay.
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
 }
 
 /// The state of one execution: what stage it is in, which task runs now, and when it started and ended. A client that stopped
