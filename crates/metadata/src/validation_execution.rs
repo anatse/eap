@@ -129,6 +129,30 @@ impl From<ExecutionRow> for ValidationExecution {
     }
 }
 
+/// What a reader sees of one execution (durable-validation-runtime REQ-VAL-002): its state and times, never the manifest, the
+/// Job identity or the clone URL.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct ValidationExecutionSummary {
+    pub id: Uuid,
+    pub implementation_sha: String,
+    pub agent_run_id: Option<Uuid>,
+    pub runner: String,
+    pub status: String,
+    pub stage: String,
+    pub current_task_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub deadline_at: Option<DateTime<Utc>>,
+}
+
+/// One execution with the diagnostics stored so far (empty while it runs, the bounded log once it ended).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidationExecutionView {
+    pub summary: ValidationExecutionSummary,
+    pub logs: String,
+}
+
 pub struct PostgresValidationExecutionRepository {
     pool: PgPool,
 }
@@ -428,6 +452,39 @@ impl PostgresValidationExecutionRepository {
         }
         tx.commit().await.map_err(db_error)?;
         Ok(terminal.is_some())
+    }
+
+    /// One execution of `repo_id` with its stored logs. An id that belongs to another repository is `NotFound`, so an id alone
+    /// reveals nothing about an execution the reader may not see.
+    pub async fn view_in_repo(&self, repo_id: RepoId, id: Uuid) -> Result<ValidationExecutionView> {
+        let summary = sqlx::query_as::<_, ValidationExecutionSummary>(
+            "SELECT id, implementation_sha, agent_run_id, runner, status, stage, current_task_id, created_at, started_at, finished_at, deadline_at FROM validation_execution WHERE id = $1 AND repo_id = $2",
+        )
+        .bind(id)
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| Error::NotFound(format!("validation execution {id}")))?;
+        let logs: String = sqlx::query_scalar("SELECT diagnostics FROM validation_execution WHERE id = $1 AND repo_id = $2")
+            .bind(id)
+            .bind(repo_id.as_uuid())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_error)?;
+        Ok(ValidationExecutionView { summary, logs })
+    }
+
+    /// The executions of `repo_id`, newest first, without logs.
+    pub async fn list_in_repo(&self, repo_id: RepoId, limit: i64) -> Result<Vec<ValidationExecutionSummary>> {
+        sqlx::query_as::<_, ValidationExecutionSummary>(
+            "SELECT id, implementation_sha, agent_run_id, runner, status, stage, current_task_id, created_at, started_at, finished_at, deadline_at FROM validation_execution WHERE repo_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)
     }
 
     pub async fn get(&self, id: Uuid) -> Result<ValidationExecution> {
@@ -763,5 +820,57 @@ mod tests {
         );
         assert_ne!(left.is_ok(), right.is_ok());
         assert!(matches!(left, Err(Error::Conflict(_))) || matches!(right, Err(Error::Conflict(_))));
+    }
+
+    /// durable-validation-runtime REQ-VAL-002: a client that stopped waiting still reads the same execution, running and after its end.
+    #[tokio::test]
+    async fn a_running_execution_is_readable_by_id_and_keeps_its_logs_after_the_end() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repository = PostgresValidationExecutionRepository::new(pool.clone());
+        let repo_id = repo(&pool).await;
+        let execution = repository.reserve(input(repo_id, format!("read-{}", Uuid::new_v4()), "read", json!({"tasks":[]})), 1).await.unwrap().execution;
+        let lease = repository.claim(execution.id, 30).await.unwrap().unwrap();
+        assert!(repository.update_progress(execution.id, lease.lease_token, "running", "running", Some("rust-workspace"), "", 30).await.unwrap());
+
+        let running = repository.view_in_repo(repo_id, execution.id).await.unwrap();
+        assert_eq!((running.summary.status.as_str(), running.summary.stage.as_str()), ("running", "running"));
+        assert_eq!(running.summary.current_task_id.as_deref(), Some("rust-workspace"));
+        assert!(running.summary.finished_at.is_none());
+
+        assert!(repository.finish(execution.id, lease.lease_token, "failed", "compile error E0432").await.unwrap());
+        let finished = repository.view_in_repo(repo_id, execution.id).await.unwrap();
+        assert_eq!(finished.summary.status, "failed");
+        assert_eq!(finished.logs, "compile error E0432");
+        assert!(finished.summary.finished_at.is_some());
+    }
+
+    /// REQ-VAL-002: an execution of another repository is not found, so its id says nothing about it.
+    #[tokio::test]
+    async fn an_execution_of_another_repository_is_not_found() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repository = PostgresValidationExecutionRepository::new(pool.clone());
+        let owner = repo(&pool).await;
+        let other = repo(&pool).await;
+        let execution = repository.reserve(input(owner, format!("foreign-{}", Uuid::new_v4()), "foreign", json!({"tasks":[]})), 1).await.unwrap().execution;
+
+        assert!(matches!(repository.view_in_repo(other, execution.id).await, Err(Error::NotFound(_))));
+        assert!(repository.list_in_repo(other, 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_executions_of_a_repository_are_listed_newest_first_within_the_limit() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repository = PostgresValidationExecutionRepository::new(pool.clone());
+        let repo_id = repo(&pool).await;
+        let subject = format!("list-{}", Uuid::new_v4());
+        let mut ids = Vec::new();
+        for key in ["one", "two", "three"] {
+            let execution = repository.reserve(input(repo_id, subject.clone(), key, json!({"tasks":[key]})), 3).await.unwrap().execution;
+            ids.push(execution.id);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let listed = repository.list_in_repo(repo_id, 2).await.unwrap();
+        assert_eq!(listed.iter().map(|row| row.id).collect::<Vec<_>>(), vec![ids[2], ids[1]]);
     }
 }

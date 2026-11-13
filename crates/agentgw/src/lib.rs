@@ -2233,6 +2233,9 @@ const SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT: i64 = 10;
 #[cfg(test)]
 const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     "cancel_task",
+    // Reading a validation execution is for a person or an external agent watching a Job; a managed run neither needs it
+    // nor should carry two more tool descriptions in every model request.
+    "list_validation_executions", "get_validation_execution",
     // Scoped coding follow-up may restore these only when its pinned profile,
     // process tool union, and caller grant all name them explicitly.
     "get_merge_request", "get_merge_request_feedback", "get_diff", "list_comments", "list_replies",
@@ -3421,6 +3424,16 @@ impl AgentGateway {
     #[tool(name = "list_evidence", description = "Read the Evidence of a repository, newest first: the statements about a commit (checks, validation, Dev verification, review) or a run, filtered by sha, change or predicate type. Each carries `satisfies`, the questions it closes with a yes; an empty list means a message that proves nothing, such as agent.reported")]
     async fn list_evidence(&self, Parameters(params): Parameters<ListEvidenceParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListEvidenceOutput>, McpError> {
         self.list_evidence_impl(params, parts).await
+    }
+
+    #[tool(name = "list_validation_executions", description = "List the validation executions of a repository, newest first, with status, stage and current task. A run started by validate_proposed_change stays listed while it runs and after it ends, whatever the client did")]
+    async fn list_validation_executions(&self, Parameters(params): Parameters<ListValidationExecutionsParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListValidationExecutionsOutput>, McpError> {
+        self.list_validation_executions_impl(params, parts).await
+    }
+
+    #[tool(name = "get_validation_execution", description = "Read one validation execution: status, stage, current task, times and the stored log (bounded, credentials masked). Readable with the rights to read the repository; the log stays after the Job pod is deleted")]
+    async fn get_validation_execution(&self, Parameters(params): Parameters<GetValidationExecutionParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<GetValidationExecutionOutput>, McpError> {
+        self.get_validation_execution_impl(params, parts).await
     }
 
     #[tool(name = "get_task_history", description = "Read the history of a task page by page: dispatch decisions and waits (with the reason), claims, every run with its outcome, retries, escalations, cancellations. Each run event says whether a detailed journal was written; the journal itself is read with get_agent_run_journal, which needs the rights to read the run")]
