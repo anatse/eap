@@ -52,3 +52,16 @@ pub struct GetValidationExecutionOutput {
     /// True when the middle of the log was cut; the task markers of the cut part stay.
     pub logs_truncated: bool,
 }
+
+/// The answer of `start_validation`: the execution exists and is durable before any Job does; read its progress with
+/// `get_validation_execution`.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct StartValidationOutput {
+    pub execution_id: Uuid,
+    pub implementation_sha: String,
+    pub check_context: String,
+    /// `queued` right after start; the dispatcher takes it from there, whatever the client does.
+    pub status: String,
+    /// False when the same call in the same session or run found its execution already started.
+    pub created: bool,
+}

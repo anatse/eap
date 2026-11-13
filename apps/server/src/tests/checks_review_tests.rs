@@ -115,6 +115,44 @@ use super::*;
         assert!(done["result"]["structuredContent"]["logs"].as_str().unwrap_or_default().contains("slow job done"), "{done}");
     }
 
+    /// durable-validation-runtime REQ-VAL-001/002: `start_validation` returns the execution at once, however long the Job will take, and
+    /// the same call repeated in the same MCP session finds the same execution instead of starting a second Job.
+    #[tokio::test]
+    async fn start_validation_returns_the_execution_at_once_and_a_repeat_finds_the_same_one() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Start Org", common::OrgSlug::new(format!("start_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = create_repo_in_org(&state, org_id, &format!("start-{}", Uuid::new_v4().simple())).await;
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        let subject = format!("start-agent-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&state, org_id, &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let agent = format!("Bearer {}", auth::pat::create_agent(&state.db_pool, &subject, "start agent", None).await.unwrap().token);
+        let args = serde_json::json!({"repo_id": repo_id.as_uuid(), "ref": "main", "image": "any-image", "command": ["true"]});
+        let pool = state.db_pool.clone();
+        let app = build_app(state);
+        let session = mcp_initialize(&app).await;
+
+        let started_at = std::time::Instant::now();
+        let first = mcp_call_tool(&app, &session, Some(&agent), "start_validation", args.clone()).await;
+        let out = &first["result"]["structuredContent"];
+        assert!(out["execution_id"].is_string(), "start_validation gave no execution id: {first}");
+        assert!(started_at.elapsed() < std::time::Duration::from_secs(5), "start_validation waited for the Job");
+        assert_eq!(out["created"], true, "{first}");
+
+        let again = mcp_call_tool(&app, &session, Some(&agent), "start_validation", args).await;
+        assert_eq!(again["result"]["structuredContent"]["execution_id"], out["execution_id"], "a repeat started a second execution: {again}");
+        assert_eq!(again["result"]["structuredContent"]["created"], false, "{again}");
+        let (rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM validation_execution WHERE repo_id = $1").bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 1);
+
+        // The execution is readable by id while it is not finished.
+        let read = mcp_call_tool(&app, &session, Some(&agent), "get_validation_execution", serde_json::json!({"repo_id": repo_id.as_uuid(), "execution_id": out["execution_id"]})).await;
+        assert_eq!(read["result"]["structuredContent"]["execution_id"], out["execution_id"], "{read}");
+    }
+
     /// agent-coding-iteration ACI28 path B (task 3.7, REQ-ACI-015, REQ-ACI-022): the declared check
     /// of a task's requirement runs on the attempt's base in the validation Job, leaves its Check Run
     /// on that exact SHA, and its verdict is read from the Job's log: red, green, or no test at all.

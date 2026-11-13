@@ -2235,7 +2235,7 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     "cancel_task",
     // Reading a validation execution is for a person or an external agent watching a Job; a managed run neither needs it
     // nor should carry two more tool descriptions in every model request.
-    "list_validation_executions", "get_validation_execution",
+    "list_validation_executions", "get_validation_execution", "start_validation",
     // Scoped coding follow-up may restore these only when its pinned profile,
     // process tool union, and caller grant all name them explicitly.
     "get_merge_request", "get_merge_request_feedback", "get_diff", "list_comments", "list_replies",
@@ -3424,6 +3424,11 @@ impl AgentGateway {
     #[tool(name = "list_evidence", description = "Read the Evidence of a repository, newest first: the statements about a commit (checks, validation, Dev verification, review) or a run, filtered by sha, change or predicate type. Each carries `satisfies`, the questions it closes with a yes; an empty list means a message that proves nothing, such as agent.reported")]
     async fn list_evidence(&self, Parameters(params): Parameters<ListEvidenceParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<ListEvidenceOutput>, McpError> {
         self.list_evidence_impl(params, parts).await
+    }
+
+    #[tool(name = "start_validation", description = "Start a validation like validate_proposed_change but return the execution id at once, without waiting for the Job. The platform runs the Job whatever the client does; read it with get_validation_execution or list_validation_executions. The same call in the same session or run returns the same execution")]
+    async fn start_validation(&self, Parameters(params): Parameters<ValidateProposedChangeParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<StartValidationOutput>, McpError> {
+        self.start_validation_impl(params, parts).await
     }
 
     #[tool(name = "list_validation_executions", description = "List the validation executions of a repository, newest first, with status, stage and current task. A run started by validate_proposed_change stays listed while it runs and after it ends, whatever the client did")]
