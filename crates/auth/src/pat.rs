@@ -423,6 +423,9 @@ pub struct EnsuredToken {
     pub minted: bool,
 }
 
+/// `subject, expires_at, revoked_at` of the token a service presents.
+type ServiceTokenRow = (String, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+
 /// Keeps a long-running service (the agent controller) supplied with a working PAT without a person issuing one by hand.
 ///
 /// * a token that verifies and stays valid longer than `renew_within` (or never expires) is returned unchanged;
@@ -444,7 +447,7 @@ pub async fn ensure_service_token(
     if let Some(presented) = current.filter(|token| !token.is_empty())
         && let Some((id, _)) = parse(presented)
     {
-        let row: Option<(String, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> =
+        let row: Option<ServiceTokenRow> =
             sqlx::query_as("SELECT subject, expires_at, revoked_at FROM personal_access_token WHERE id = $1")
                 .bind(id)
                 .fetch_optional(pool)
