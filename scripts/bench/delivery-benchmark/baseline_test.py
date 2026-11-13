@@ -123,6 +123,16 @@ class BaselineTest(unittest.TestCase):
         self.assertEqual(self.go(platform, changes={}), baseline.EXIT_BAD_INPUT)
         self.assertEqual(platform.created, 0)
 
+    def test_a_cancelled_task_with_the_marker_is_not_reused(self):
+        class Listing(baseline.Platform):
+            def get(self, path):
+                return [{"id": "dead", "title": "[dbm-x] t", "status": "cancelled"}, {"id": "live", "title": "[dbm-x] t", "status": "open"}]
+        self.assertEqual(Listing("http://unused", "x").find_task(REPO, "[dbm-x]"), "live")
+        class OnlyCancelled(baseline.Platform):
+            def get(self, path):
+                return [{"id": "dead", "title": "[dbm-x] t", "status": "cancelled"}]
+        self.assertIsNone(OnlyCancelled("http://unused", "x").find_task(REPO, "[dbm-x]"))
+
     # ---- slots, markers, settling
 
     def test_the_slots_put_the_repeat_outermost(self):

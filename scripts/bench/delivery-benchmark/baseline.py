@@ -89,7 +89,7 @@ class Platform:
         return self.call("GET", path)
 
     def find_task(self, repo, marker):
-        return next((task["id"] for task in self.get(f"/repos/{repo}/tasks") if marker in task.get("title", "")), None)
+        return next((task["id"] for task in self.get(f"/repos/{repo}/tasks") if marker in task.get("title", "") and task.get("status") != "cancelled"), None)
 
     def create_task(self, repo, title, description, tags, change_id):
         """The managed controller refuses a task that carries no repository change, so the change is part of creating it."""
