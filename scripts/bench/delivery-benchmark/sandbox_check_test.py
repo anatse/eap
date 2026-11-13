@@ -104,9 +104,25 @@ class SandboxCheckTest(unittest.TestCase):
         nested = sandbox_check.tree_entries(serve, REPO, CONFIG_COMMIT)
         self.assertEqual(nested, sorted(flat + [(".platform/scenarios/one.yaml", "b" * 40)]), "a file in a subdirectory of .platform/ was not read")
 
-    def test_another_branch_in_the_sandbox_is_refused_and_named(self):
-        result = sandbox_check.check_sandbox(recorded(only_default_branch=False), REPO, BASE, expected())
-        self.assertTrue(any(finding.startswith("кроме default есть ветки") for finding in result["findings"]), result)
+    def test_a_branch_with_commits_the_default_lacks_is_refused_and_named(self):
+        def later_history(path, body):
+            if path.endswith("/branches"):
+                body.append({"name": "refs/heads/later", "target": "c" * 40, "is_default": False, "ahead": 3, "behind": 0})
+            return body
+        result = sandbox_check.check_sandbox(recorded(edit=later_history), REPO, BASE, expected())
+        self.assertEqual(len(result["findings"]), 1)
+        self.assertIn("refs/heads/later", result["findings"][0])
+
+    def test_a_branch_at_or_behind_the_default_is_allowed(self):
+        """The real stand's `ab-*` sandboxes carry a second branch `master` on the same base commit (`ahead` 0). Here the recorded branch
+        list of the platform repository has `ahead` set to 0 on every branch: nothing a model could not already see."""
+        def nothing_ahead(path, body):
+            if path.endswith("/branches"):
+                for branch in body:
+                    branch["ahead"] = 0
+            return body
+        result = sandbox_check.check_sandbox(recorded(only_default_branch=False, edit=nothing_ahead), REPO, BASE, expected())
+        self.assertEqual(result["findings"], [], result)
 
     def test_a_task_without_a_sandbox_is_a_finding_not_a_skip(self):
         tasks = [{"code": "a", "base": BASE}, {"code": "b", "base": BASE}]

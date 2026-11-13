@@ -7,7 +7,8 @@ A sandbox of a trial is a repository whose default branch is the BASE commit of 
   1. the head of the default branch has exactly one parent and it is the base commit of the task;
   2. the diff of the head touches nothing outside `.platform/` (each file outside is named);
   3. `.platform/` at the head is the snapshot: the same digest of (path, blob) as `.platform/` at the snapshot reference;
-  4. the repository has no other branch (a later history would put the solution within reach of the model).
+  4. no other branch has a commit the default branch lacks (`ahead` > 0): such a history would put the solution within reach of the
+     model. A branch that is only at or behind the default branch shows nothing new and is allowed.
 
 The digest of the snapshot is printed, because it belongs to the pinned run configuration (DBM-D6).
 
@@ -65,9 +66,9 @@ def check_sandbox(get, repo, base, expected_digest):
     digest = snapshot_digest(get, repo, head["oid"])
     if digest != expected_digest:
         findings.append(f".platform/ на голове не равен снимку: {digest} вместо {expected_digest}")
-    others = [branch["name"] for branch in get(f"/repos/{repo}/branches") if not branch.get("is_default")]
-    if others:
-        findings.append("кроме default есть ветки: " + ", ".join(others))
+    ahead = [branch["name"] for branch in get(f"/repos/{repo}/branches") if not branch.get("is_default") and branch.get("ahead", 0) > 0]
+    if ahead:
+        findings.append("есть ветки с коммитами, которых нет в default: " + ", ".join(ahead))
     return {"head": head["oid"], "digest": digest, "findings": findings}
 
 
