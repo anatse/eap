@@ -9,7 +9,8 @@ const MAX_LIMIT: i64 = 200;
 /// What a reader gets by default: a whole stored log (64 KiB) is more than an MCP answer may carry.
 const DEFAULT_LOG_BYTES: usize = 16 * 1024;
 
-fn item(summary: metadata::ValidationExecutionSummary) -> ValidationExecutionItem {
+/// The same shape the MCP tools answer with; the REST routes of the web page serve it too.
+pub fn validation_execution_item(summary: metadata::ValidationExecutionSummary) -> ValidationExecutionItem {
     ValidationExecutionItem {
         execution_id: summary.id,
         implementation_sha: summary.implementation_sha,
@@ -27,7 +28,7 @@ fn item(summary: metadata::ValidationExecutionSummary) -> ValidationExecutionIte
 
 /// The stored log as a reader gets it: credentials masked first, then cut to `max_bytes` (never above the one limit every
 /// validation log obeys). The task markers of a cut part and the failure tail stay.
-pub(crate) fn readable_validation_logs(stored: &str, max_bytes: usize) -> (String, bool) {
+pub fn readable_validation_logs(stored: &str, max_bytes: usize) -> (String, bool) {
     static CREDENTIAL: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"pat_[0-9A-Za-z-]+_[0-9a-f]{16,}|://[^/@\s]+@").expect("a valid credential pattern"));
     let masked = CREDENTIAL
@@ -51,7 +52,7 @@ impl AgentGateway {
             .list_in_repo(repo_id, params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT))
             .await
             .map_err(|error| McpError::internal_error(format!("failed to list validation executions: {error}"), None))?;
-        Ok(Json(ListValidationExecutionsOutput { executions: rows.into_iter().map(item).collect() }))
+        Ok(Json(ListValidationExecutionsOutput { executions: rows.into_iter().map(validation_execution_item).collect() }))
     }
 
     pub(crate) async fn get_validation_execution_impl(
@@ -71,7 +72,7 @@ impl AgentGateway {
             })?;
         let max_bytes = params.max_bytes.map_or(DEFAULT_LOG_BYTES, |bytes| bytes.clamp(1_024, VALIDATION_LOG_BYTE_LIMIT));
         let (logs, logs_truncated) = readable_validation_logs(&view.logs, max_bytes);
-        Ok(Json(GetValidationExecutionOutput { execution: item(view.summary), logs, logs_truncated }))
+        Ok(Json(GetValidationExecutionOutput { execution: validation_execution_item(view.summary), logs, logs_truncated }))
     }
 }
 

@@ -193,6 +193,7 @@ mod types;
 pub use types::*;
 mod gateway;
 mod tools;
+pub use tools::validation_read::{readable_validation_logs, validation_execution_item};
 #[cfg(test)]
 mod tool_surface_golden;
 use auth::authz::{Action, Authorizer, Resource};
@@ -893,7 +894,7 @@ fn shell_join(command: &[String]) -> String {
 /// Shared with `jenkins_runner`'s own bounded result -- one real ceiling
 /// for "how much combined validation output ever comes back through MCP",
 /// whichever runner produced it.
-pub(crate) const VALIDATION_LOG_BYTE_LIMIT: usize = 64 * 1024;
+pub const VALIDATION_LOG_BYTE_LIMIT: usize = 64 * 1024;
 
 /// Keep both the beginning and the end of a validation result. The beginning
 /// identifies the command and checkout, while the end contains compiler

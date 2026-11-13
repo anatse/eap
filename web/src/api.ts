@@ -4341,3 +4341,36 @@ export async function getStatsEntities(scope: StatsScope, from: string, to: stri
   const res = await expectOk(await apiFetch(`/stats/entities?${statsQuery(scope, from, to)}&figure=${figure}`), "GET stats entities");
   return (await res.json()) as StatsEntitiesResponse;
 }
+
+/// durable-validation-runtime REQ-VAL-002: one validation Job of a repository, as the MCP tools `list_validation_executions` /
+/// `get_validation_execution` answer it. `current_task_id` is null while the runtime does not report progress.
+export interface ValidationExecutionInfo {
+  execution_id: string;
+  implementation_sha: string;
+  agent_run_id: string | null;
+  runner: string;
+  status: string;
+  stage: string;
+  current_task_id: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  deadline_at: string | null;
+}
+
+export interface ValidationExecutionDetail extends ValidationExecutionInfo {
+  /// Credentials masked; cut to the requested size, task markers of a cut part kept.
+  logs: string;
+  logs_truncated: boolean;
+}
+
+export async function listValidationExecutions(repoId: string, limit?: number): Promise<ValidationExecutionInfo[]> {
+  const query = limit !== undefined ? `?limit=${limit}` : "";
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/validation-executions${query}`), "GET validation executions");
+  return (await res.json()) as ValidationExecutionInfo[];
+}
+
+export async function getValidationExecution(repoId: string, executionId: string): Promise<ValidationExecutionDetail> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/validation-executions/${executionId}`), "GET validation execution");
+  return (await res.json()) as ValidationExecutionDetail;
+}

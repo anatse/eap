@@ -1,4 +1,4 @@
-import { Bot, GitFork, Lock, MoreHorizontal, RefreshCw, ScrollText, Settings, ShieldAlert, ShieldCheck, Webhook, Workflow } from "lucide-react";
+import { Bot, GitFork, ListChecks, Lock, MoreHorizontal, RefreshCw, ScrollText, Settings, ShieldAlert, ShieldCheck, Webhook, Workflow } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
@@ -49,6 +49,7 @@ const MORE_ITEMS: { labelKey: string; icon: typeof Lock; href: (repoId: string) 
   { labelKey: "repo_nav.mirrors", icon: RefreshCw, href: (id) => `/repos/${id}/mirrors` },
   { labelKey: "repo_nav.webhooks", icon: Webhook, href: (id) => `/repos/${id}/webhooks` },
   { labelKey: "repo_nav.approvals", icon: ShieldAlert, href: (id) => `/repos/${id}/approvals` },
+  { labelKey: "repo_nav.validations", icon: ListChecks, href: (id) => `/repos/${id}/validations` },
   { labelKey: "repo_nav.access", icon: ShieldCheck, href: (id) => `/repos/${id}/access` },
   { labelKey: "repo_nav.branch_protection", icon: Lock, href: (id) => `/repos/${id}/branch-protection` },
   { labelKey: "repo_nav.settings", icon: Settings, href: (id) => `/repos/${id}/settings` },

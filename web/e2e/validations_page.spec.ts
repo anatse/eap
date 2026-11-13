@@ -1,0 +1,83 @@
+import { test, expect, type Route } from "@playwright/test";
+
+const repoId = "b55623ed-10b1-414b-8985-3f8da06df039";
+const finishedId = "3535f990-c640-4b89-9e14-06b0ad7e331b";
+const runningId = "5a1c0d7e-2f4b-4c1e-9a55-0d7a3b6c9e11";
+
+const base = {
+  implementation_sha: "4ca7a24a0216c5da60767b03eb0e9806ac58f764",
+  agent_run_id: null,
+  runner: "local",
+  current_task_id: null,
+  deadline_at: null,
+};
+
+test("the validation page lists executions and opens a log with per-task results and no credential", async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem("access_token", "ui-test-token");
+    sessionStorage.setItem("access_token_expires_at", String(Date.now() + 60_000));
+  });
+  const fulfillApi = async (route: Route) => {
+    const url = new URL(route.request().url());
+    url.pathname = url.pathname.replace(/^\/api(?=\/)/, "");
+    if (url.pathname === `/repos/${repoId}/validation-executions`) {
+      await route.fulfill({ json: [
+        { ...base, execution_id: runningId, status: "running", stage: "running", created_at: "2026-11-13T09:00:00Z", started_at: "2026-11-13T09:00:01Z", finished_at: null },
+        { ...base, execution_id: finishedId, status: "failed", stage: "terminal", created_at: "2026-11-13T08:00:29Z", started_at: "2026-11-13T08:00:30Z", finished_at: "2026-11-13T08:19:28Z" },
+      ] });
+    } else if (url.pathname === `/repos/${repoId}/validation-executions/${finishedId}`) {
+      await route.fulfill({ json: {
+        ...base, execution_id: finishedId, status: "failed", stage: "terminal", created_at: "2026-11-13T08:00:29Z", started_at: "2026-11-13T08:00:30Z", finished_at: "2026-11-13T08:19:28Z",
+        logs: "fetch https://[REDACTED]@host/repo.git\nTASK_RESULT id=acceptance-link type=test status=started ts=1\nTASK_RESULT id=acceptance-link type=test status=success ts=2\nTASK_RESULT id=rust-workspace type=test status=started ts=2\nTASK_RESULT id=rust-workspace type=test status=failure ts=9\nerror: test failed\n",
+        logs_truncated: false,
+      } });
+    } else if (url.pathname === `/repos/${repoId}`) {
+      await route.fulfill({ json: { id: repoId, path: "platform", name: "platform", default_branch: "master", visibility: "private" } });
+    } else if (url.pathname === "/users") {
+      await route.fulfill({ json: { items: [], has_more: false } });
+    } else {
+      await route.fulfill({ json: [] });
+    }
+  };
+  await page.route("**/api/**", fulfillApi);
+  await page.route("https://127.0.0.1:8080/**", fulfillApi);
+
+  await page.goto(`/repos/${repoId}/validations`);
+
+  const rows = page.getByTestId("validation-row");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toContainText("Running");
+  await expect(rows.nth(1)).toContainText("Failed");
+
+  await rows.nth(1).getByRole("button").click();
+  const tasks = page.getByTestId("validation-task");
+  await expect(tasks).toHaveCount(2);
+  await expect(tasks.nth(0)).toContainText("acceptance-link");
+  await expect(tasks.nth(0)).toContainText("passed");
+  await expect(tasks.nth(1)).toContainText("rust-workspace");
+  await expect(tasks.nth(1)).toContainText("failed");
+  const log = page.getByTestId("validation-log");
+  await expect(log).toContainText("error: test failed");
+  await expect(log).not.toContainText("pat_");
+});
+
+test("a repository with no validation says so", async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem("access_token", "ui-test-token");
+    sessionStorage.setItem("access_token_expires_at", String(Date.now() + 60_000));
+  });
+  const fulfillApi = async (route: Route) => {
+    const url = new URL(route.request().url());
+    url.pathname = url.pathname.replace(/^\/api(?=\/)/, "");
+    if (url.pathname === `/repos/${repoId}/validation-executions`) await route.fulfill({ json: [] });
+    else if (url.pathname === "/users") await route.fulfill({ json: { items: [], has_more: false } });
+    else if (url.pathname === `/repos/${repoId}`) await route.fulfill({ json: { id: repoId, path: "platform", name: "platform", default_branch: "master", visibility: "private" } });
+    else await route.fulfill({ json: [] });
+  };
+  await page.route("**/api/**", fulfillApi);
+  await page.route("https://127.0.0.1:8080/**", fulfillApi);
+
+  await page.goto(`/repos/${repoId}/validations`);
+
+  await expect(page.getByText("No validation has run in this repository yet.")).toBeVisible();
+});

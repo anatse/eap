@@ -153,6 +153,55 @@ use super::*;
         assert_eq!(read["result"]["structuredContent"]["execution_id"], out["execution_id"], "{read}");
     }
 
+    /// durable-validation-runtime REQ-VAL-002: a person (REST, as the web page reads it) sees the executions of a repository and the
+    /// stored log of one, with the credential masked; an execution is not readable through another repository.
+    #[tokio::test]
+    async fn validation_executions_are_readable_over_rest_with_a_masked_log_and_only_through_their_own_repository() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Rest Org", common::OrgSlug::new(format!("rest_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = create_repo_in_org(&state, org_id, &format!("rest-{}", Uuid::new_v4().simple())).await;
+        let other_repo_id = create_repo_in_org(&state, org_id, &format!("rest-other-{}", Uuid::new_v4().simple())).await;
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        let subject = format!("rest-agent-{}", Uuid::new_v4().simple());
+        bind_and_invalidate(&state, org_id, &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let token = auth::pat::create_agent(&state.db_pool, &subject, "rest agent", None).await.unwrap().token;
+        let agent = format!("Bearer {token}");
+        let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let pool = state.db_pool.clone();
+        let app = build_app(state);
+        let session = mcp_initialize(&app).await;
+        let started = mcp_call_tool(&app, &session, Some(&agent), "start_validation", serde_json::json!({"repo_id": repo_id.as_uuid(), "ref": "main", "image": "any-image", "command": ["true"]})).await;
+        let execution_id = started["result"]["structuredContent"]["execution_id"].as_str().unwrap_or_else(|| panic!("no execution id: {started}")).to_owned();
+        let secret = format!("pat_0f0f0f0f-0000-0000-0000-000000000000_{}", "0123456789abcdef".repeat(2));
+        sqlx::query("UPDATE validation_execution SET diagnostics = $2 WHERE id = $1")
+            .bind(Uuid::parse_str(&execution_id).unwrap())
+            .bind(format!("fetch https://git:{secret}@host/repo.git\nTASK_RESULT id=a type=test status=success ts=1\n"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (status, list) = get_json_as(&app, Some(&basic), &format!("/repos/{repo_id}/validation-executions")).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let rows = list.as_array().unwrap_or_else(|| panic!("expected an array: {list}"));
+        assert_eq!(rows.len(), 1, "{list}");
+        assert_eq!(rows[0]["execution_id"], serde_json::json!(execution_id));
+        assert!(rows[0].get("logs").is_none(), "the list must not carry logs: {list}");
+
+        let (status, one) = get_json_as(&app, Some(&basic), &format!("/repos/{repo_id}/validation-executions/{execution_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{one}");
+        let logs = one["logs"].as_str().unwrap_or_else(|| panic!("no logs: {one}"));
+        assert!(logs.contains("TASK_RESULT id=a") && !logs.contains(&secret) && !logs.contains("git:"), "the credential stayed readable: {logs}");
+
+        let (status, _) = get_json_as(&app, Some(&basic), &format!("/repos/{other_repo_id}/validation-executions/{execution_id}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "an execution was readable through another repository");
+        let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/validation-executions")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
     /// agent-coding-iteration ACI28 path B (task 3.7, REQ-ACI-015, REQ-ACI-022): the declared check
     /// of a task's requirement runs on the attempt's base in the validation Job, leaves its Check Run
     /// on that exact SHA, and its verdict is read from the Job's log: red, green, or no test at all.
