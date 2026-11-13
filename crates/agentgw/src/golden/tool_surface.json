@@ -7677,6 +7677,16 @@
           "format": "uuid",
           "type": "string"
         },
+        "max_bytes": {
+          "default": null,
+          "description": "At most this many bytes of the log (default 16384, from 1024 to 65536). The task markers of a cut part and the end of the log stay.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "repo_id": {
           "format": "uuid",
           "type": "string"
