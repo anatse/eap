@@ -996,6 +996,38 @@ mod tests {
         assert!(finished.summary.finished_at.is_some());
     }
 
+    /// REQ-VAL-002: while a Job runs, each progress tick stores the log so far and the task running now, and a reader of the
+    /// execution (the page, `get_validation_execution`) sees both; a later tick replaces them, and a `cancelling` mark survives it.
+    #[tokio::test]
+    async fn a_progress_update_makes_the_log_so_far_and_the_current_task_readable() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repository = PostgresValidationExecutionRepository::new(pool.clone());
+        let repo_id = repo(&pool).await;
+        let execution = repository.reserve(input(repo_id, format!("live-{}", Uuid::new_v4()), "live", json!({"tasks":[]})), 1).await.unwrap().execution;
+        let lease = repository.claim(execution.id, 30).await.unwrap().unwrap();
+
+        let first = "TASK_RESULT id=a type=test status=started ts=1\ncompiling metadata\n";
+        assert!(repository.update_progress(execution.id, lease.lease_token, "running", "running", Some("a"), first, 30).await.unwrap());
+        let view = repository.view_in_repo(repo_id, execution.id).await.unwrap();
+        assert_eq!(view.logs, first);
+        assert_eq!(view.summary.current_task_id.as_deref(), Some("a"));
+        assert!(view.summary.finished_at.is_none());
+
+        let second = format!("{first}TASK_RESULT id=a type=test status=success ts=2\nTASK_RESULT id=b type=test status=started ts=3\n");
+        assert!(repository.update_progress(execution.id, lease.lease_token, "running", "running", Some("b"), &second, 30).await.unwrap());
+        let view = repository.view_in_repo(repo_id, execution.id).await.unwrap();
+        assert_eq!(view.logs, second);
+        assert_eq!(view.summary.current_task_id.as_deref(), Some("b"));
+
+        // A cancel request arrives; the next tick still stores the newest log and keeps the mark.
+        assert!(matches!(repository.request_cancel(repo_id, execution.id).await.unwrap(), CancelOutcome::Cancelling));
+        let third = format!("{second}compiling agentgw\n");
+        assert!(repository.update_progress(execution.id, lease.lease_token, "running", "running", Some("b"), &third, 30).await.unwrap());
+        let view = repository.view_in_repo(repo_id, execution.id).await.unwrap();
+        assert_eq!(view.summary.status, "cancelling");
+        assert_eq!(view.logs, third);
+    }
+
     /// REQ-VAL-002: an execution of another repository is not found, so its id says nothing about it.
     #[tokio::test]
     async fn an_execution_of_another_repository_is_not_found() {
