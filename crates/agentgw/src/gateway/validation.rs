@@ -178,8 +178,19 @@ impl AgentGateway {
             if last_lease_renewal.elapsed() >= std::time::Duration::from_secs(15) {
                 let stage = if service_preflight_ready { "running" } else { "service_preflight" };
                 let status = if service_preflight_ready { "running" } else { "preparing" };
+                // The log so far and the task that runs now, so a person watching the page sees the Job move. A failed read costs one
+                // tick of detail, never the lease.
+                let (diagnostics, current_task) = if service_preflight_ready {
+                    let pods: Api<Pod> = Api::namespaced(client.clone(), Self::VALIDATION_NAMESPACE);
+                    match live_validation_log(&pods, &job_name).await {
+                        Some(logs) => live_validation_progress(logs, pat_token, clone_url),
+                        None => (String::new(), None),
+                    }
+                } else {
+                    (String::new(), None)
+                };
                 let renewed = execution_repository.update_progress(
-                    execution_id, lease_token, status, stage, None, "", 90,
+                    execution_id, lease_token, status, stage, current_task.as_deref(), &diagnostics, 90,
                 ).await.map_err(|error| McpError::internal_error(format!("failed to renew validation dispatcher lease: {error}"), None))?;
                 if !renewed {
                     return Err(McpError::invalid_request("validation dispatcher lease was lost while the Job is active", None));
@@ -269,4 +280,11 @@ impl AgentGateway {
             task_id: None,
         })
     }
+}
+
+/// The log of the `validate` container of the Job's pod so far; `None` while there is no pod or no log to read yet.
+async fn live_validation_log(pods: &Api<Pod>, job_name: &str) -> Option<String> {
+    let list = pods.list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}"))).await.ok()?;
+    let pod_name = list.items.first()?.metadata.name.clone()?;
+    pods.logs(&pod_name, &LogParams { container: Some("validate".to_string()), previous: false, ..Default::default() }).await.ok()
 }

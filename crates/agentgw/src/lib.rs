@@ -1206,6 +1206,32 @@ fn parse_task_result_markers(logs: &str) -> Vec<TaskResultMarker> {
     logs.lines().filter_map(parse_task_result_line).collect()
 }
 
+/// The task a running validation is in now: the last one with a `started` marker and no terminal marker after it
+/// (durable-validation-runtime REQ-VAL-002). `None` before the first task starts and after the last one ends.
+fn current_validation_task(logs: &str) -> Option<String> {
+    let mut current: Option<String> = None;
+    for marker in parse_task_result_markers(logs) {
+        match marker.status {
+            TaskMarkerStatus::Started => current = Some(marker.id),
+            TaskMarkerStatus::Success | TaskMarkerStatus::Failure => {
+                if current.as_deref() == Some(marker.id.as_str()) {
+                    current = None;
+                }
+            }
+        }
+    }
+    current
+}
+
+/// What a dispatcher stores while the Job still runs: the log so far with the credentials of the Job masked (the end-of-run masking has
+/// not happened yet, so a live log must be masked here), cut to the one limit every validation log obeys with the task markers kept,
+/// and the task that is running now.
+fn live_validation_progress(logs: String, pat_token: &str, clone_url: &str) -> (String, Option<String>) {
+    let task = current_validation_task(&logs);
+    let masked = logs.replace(pat_token, "[REDACTED]").replace(clone_url, "[REDACTED]");
+    (truncate_validation_logs(masked, VALIDATION_LOG_BYTE_LIMIT), task)
+}
+
 /// The portion of the combined job log between a task's own `started`
 /// marker and its own terminal one (exclusive of both marker lines) --
 /// REQ-RBT-005's "ограниченные логи" scoped to the one task a stored

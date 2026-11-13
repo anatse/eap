@@ -70,8 +70,24 @@ export function RepoValidationsPage() {
     return () => {
       cancelled = true;
     };
-    // The status is a dependency so the log is read again when the execution ends (the log is stored then).
+    // The status is a dependency so the log is read again when the execution changes state.
   }, [repoId, openId, openStatus]);
+
+  // While the open execution runs, its log grows: read it again without clearing what is shown.
+  const openRunning = openId !== null && openStatus !== undefined && !isTerminal(openStatus);
+  useEffect(() => {
+    if (!openId || !openRunning) return;
+    let cancelled = false;
+    const timer = setInterval(() => {
+      getValidationExecution(repoId, openId)
+        .then((value) => !cancelled && setDetail(value))
+        .catch(() => undefined);
+    }, REFRESH_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [repoId, openId, openRunning]);
 
   async function cancel(executionId: string) {
     setCancelling(executionId);
