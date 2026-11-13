@@ -202,6 +202,55 @@ use super::*;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
+    /// durable-validation-runtime option B: the automatic start is a per-repository switch. Reading needs read access, changing it
+    /// needs administration of the repository, and it cannot be turned on without an image.
+    #[tokio::test]
+    async fn the_validation_autostart_setting_is_off_by_default_changed_only_by_an_administrator_and_needs_an_image() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Auto Org", common::OrgSlug::new(format!("auto_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = create_repo_in_org(&state, org_id, &format!("auto-{}", Uuid::new_v4().simple())).await;
+        let basic_for = |token: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+        let mut tokens = Vec::new();
+        for (name, role) in [("owner", metadata::Role::Owner), ("developer", metadata::Role::Developer), ("reader", metadata::Role::Reader)] {
+            let subject = format!("auto-{name}-{}", Uuid::new_v4().simple());
+            bind_and_invalidate(&state, org_id, &subject, role, metadata::Effect::Allow).await;
+            tokens.push(basic_for(&auth::pat::create_agent(&state.db_pool, &subject, name, None).await.unwrap().token));
+        }
+        let (owner, developer, reader) = (tokens[0].clone(), tokens[1].clone(), tokens[2].clone());
+        let app = build_app(state);
+        let uri = format!("/repos/{repo_id}/validation-autostart");
+
+        let (status, body) = get_json_as(&app, Some(&reader), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!((body["enabled"].as_bool(), body["image"].is_null()), (Some(false), true), "off by default: {body}");
+
+        let (status, _) = put_json_as(&app, Some(&developer), &uri, serde_json::json!({"enabled": true, "image": "registry/rust:1"})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a developer changed the setting");
+        let (status, _) = put_json_as(&app, None, &uri, serde_json::json!({"enabled": false})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, body) = put_json_as(&app, Some(&owner), &uri, serde_json::json!({"enabled": true})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "enabled without an image was accepted: {body}");
+        let (status, body) = put_json_as(&app, Some(&owner), &uri, serde_json::json!({"enabled": true, "image": "two words"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a bad image was accepted: {body}");
+
+        let (status, body) = put_json_as(&app, Some(&owner), &uri, serde_json::json!({"enabled": true, "image": " registry/rust:1 "})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!((body["enabled"].as_bool(), body["image"].as_str()), (Some(true), Some("registry/rust:1")), "{body}");
+        let (status, body) = get_json_as(&app, Some(&reader), &uri).await;
+        assert_eq!((status, body["enabled"].as_bool()), (StatusCode::OK, Some(true)), "{body}");
+
+        let (status, _) = delete_as(&app, Some(&developer), &uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = delete_as(&app, Some(&owner), &uri).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, body) = get_json_as(&app, Some(&reader), &uri).await;
+        assert_eq!(body["enabled"].as_bool(), Some(false), "cleared setting must be off: {body}");
+    }
+
     /// durable-validation-runtime REQ-VAL-001/002: an agent inside a run checks its branch itself. The run grant carries
     /// `start_validation` and the two read tools, the run risk policy lets the start through, and a repository the grant does
     /// not cover stays refused.

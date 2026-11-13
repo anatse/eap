@@ -2412,6 +2412,22 @@ export async function clearAgentRunActionBudget(repoId: string): Promise<void> {
   await expectOk(await apiMutate(`/repos/${repoId}/agent-run-action-budget`, "DELETE"), "DELETE agent run action budget");
 }
 
+export interface ValidationAutostart {
+  repo_id: string;
+  enabled: boolean;
+  image: string | null;
+}
+
+export async function getValidationAutostart(repoId: string): Promise<ValidationAutostart> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/validation-autostart`), "GET validation autostart");
+  return (await res.json()) as ValidationAutostart;
+}
+
+export async function setValidationAutostart(repoId: string, setting: { enabled: boolean; image: string | null }): Promise<ValidationAutostart> {
+  const res = await expectOk(await apiMutate(`/repos/${repoId}/validation-autostart`, "PUT", setting), "PUT validation autostart");
+  return (await res.json()) as ValidationAutostart;
+}
+
 export async function getAgentRunContextPack(repoId: string, runId: string): Promise<ContextPackInfo> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/context-pack`), "GET agent context pack");
   return (await res.json()) as ContextPackInfo;

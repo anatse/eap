@@ -9,10 +9,13 @@ import {
   getAgentRunActionBudget,
   getAgentRunPathPolicy,
   getRepo,
+  getValidationAutostart,
   setAgentRunActionBudget,
   setAgentRunPathPolicy,
+  setValidationAutostart,
   type AgentRunActionBudget,
   type AgentRunPathPolicy,
+  type ValidationAutostart,
 } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -129,6 +132,7 @@ export function RepoSettingsPage() {
         </Alert>
       )}
 
+      <ValidationAutostartSection repoId={repoId} />
       <AgentRunActionBudgetSection repoId={repoId} />
       <AgentRunPathPolicySection repoId={repoId} />
 
@@ -176,6 +180,108 @@ export function RepoSettingsPage() {
 /// `repo-agent-run-action-budget` task 1.3 (REQ-AEP-012): per-risk-class
 /// overrides on the existing repository settings page. Blank inputs inherit
 /// deployment values; zero disables only the budget-based denial.
+/// durable-validation-runtime option B: the per-repository switch for starting `agent/validate` on its own when a branch with
+/// an open merge request is pushed. Off until an administrator turns it on; it needs an image because `.platform/tasks.yaml`
+/// names the commands but not the image they run in.
+function ValidationAutostartSection({ repoId }: { repoId: string }) {
+  const { t } = useTranslation();
+  const [setting, setSetting] = useState<ValidationAutostart | null>(null);
+  const [enabled, setEnabled] = useState(false);
+  const [image, setImage] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setSetting(null);
+    setError(null);
+    getValidationAutostart(repoId)
+      .then((next) => {
+        if (cancelled) return;
+        setSetting(next);
+        setEnabled(next.enabled);
+        setImage(next.image ?? "");
+      })
+      .catch((e) => !cancelled && setError(String(e)));
+    return () => {
+      cancelled = true;
+    };
+  }, [repoId]);
+
+  const trimmed = image.trim();
+  const changed = setting !== null && (enabled !== setting.enabled || trimmed !== (setting.image ?? ""));
+  const missingImage = enabled && trimmed === "";
+
+  async function save() {
+    if (missingImage) return;
+    setError(null);
+    setSaving(true);
+    try {
+      const next = await setValidationAutostart(repoId, { enabled, image: trimmed === "" ? null : trimmed });
+      setSetting(next);
+      setEnabled(next.enabled);
+      setImage(next.image ?? "");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Card className="mb-4 p-4" data-testid="validation-autostart">
+      <div className="flex items-center gap-1.5 font-medium">
+        <Shield className="size-4 text-muted-foreground" />
+        {t("repo_settings_page.validation_autostart_title")}
+      </div>
+      <p className="mt-2 text-sm text-muted-foreground">{t("repo_settings_page.validation_autostart_desc")}</p>
+
+      {error && (
+        <Alert variant="destructive" className="mt-3">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {setting === null && !error ? (
+        <Skeleton className="mt-3 h-16 w-full rounded-lg" />
+      ) : setting && (
+        <>
+          <label className="mt-3 flex items-center gap-2 text-sm font-medium">
+            <input
+              type="checkbox"
+              checked={enabled}
+              onChange={(event) => setEnabled(event.target.checked)}
+              data-testid="validation-autostart-enabled"
+            />
+            {t("repo_settings_page.validation_autostart_enabled")}
+          </label>
+          <div className="mt-3 space-y-1.5">
+            <label htmlFor="validation-autostart-image" className="text-sm font-medium">
+              {t("repo_settings_page.validation_autostart_image")}
+            </label>
+            <Input
+              id="validation-autostart-image"
+              value={image}
+              placeholder="registry.example/rust-validation:1"
+              onChange={(event) => setImage(event.target.value)}
+            />
+            {missingImage && (
+              <p className="text-xs text-destructive" data-testid="validation-autostart-missing-image">
+                {t("repo_settings_page.validation_autostart_image_required")}
+              </p>
+            )}
+          </div>
+          <div className="mt-3">
+            <Button size="sm" disabled={saving || !changed || missingImage} onClick={() => void save()}>
+              {saving ? t("repo_settings_page.validation_autostart_saving") : t("repo_settings_page.validation_autostart_save")}
+            </Button>
+          </div>
+        </>
+      )}
+    </Card>
+  );
+}
+
 function AgentRunActionBudgetSection({ repoId }: { repoId: string }) {
   const { t } = useTranslation();
   const [budget, setBudget] = useState<AgentRunActionBudget | null>(null);

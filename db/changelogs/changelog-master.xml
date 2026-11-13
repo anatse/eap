@@ -248,4 +248,5 @@
     <include file="0227-agent-run-context-mode.sql" relativeToChangelogFile="true"/>
     <include file="0228-agent-run-reference-merge-request.sql" relativeToChangelogFile="true"/>
     <include file="0229-agent-task-evidence-binding.sql" relativeToChangelogFile="true"/>
+    <include file="0230-validation-autostart.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
