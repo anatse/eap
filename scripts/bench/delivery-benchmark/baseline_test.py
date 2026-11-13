@@ -133,6 +133,57 @@ class BaselineTest(unittest.TestCase):
                 return [{"id": "dead", "title": "[dbm-x] t", "status": "cancelled"}]
         self.assertIsNone(OnlyCancelled("http://unused", "x").find_task(REPO, "[dbm-x]"))
 
+    def test_a_task_is_created_over_mcp_with_its_change_and_one_session(self):
+        sent = []
+
+        class Mcp(baseline.Platform):
+            def mcp_post(self, body, session):
+                sent.append((body.get("method"), body.get("params"), session))
+                if body["method"] == "initialize":
+                    return "sess-1", {"result": {}}
+                if body["method"] == "tools/call":
+                    return session, {"result": {"content": [{"type": "text", "text": json.dumps({"id": f"task-{len(sent)}"})}]}}
+                return session, None
+
+        platform = Mcp("http://unused", "x")
+        first = platform.create_task(REPO, "t1", "d1", ["coding"], "change-1")
+        second = platform.create_task(REPO, "t2", "d2", ["coding"], "change-1")
+        self.assertEqual([m for m, _, _ in sent], ["initialize", "notifications/initialized", "tools/call", "tools/call"])
+        arguments = sent[2][1]["arguments"]
+        self.assertEqual((sent[2][1]["name"], arguments["repo_id"], arguments["repository_change_id"], arguments["skill_tags"], arguments["title"]),
+                         ("create_task", REPO, "change-1", ["coding"], "t1"))
+        self.assertEqual([s for _, _, s in sent[2:]], ["sess-1", "sess-1"])
+        self.assertNotEqual(first, second)
+
+    def test_an_mcp_error_is_not_a_task(self):
+        class Mcp(baseline.Platform):
+            def mcp_post(self, body, session):
+                return "s", {"result": {"isError": True, "content": [{"type": "text", "text": "repository_change_id is not a change in this repository"}]}} if body["method"] == "tools/call" else ("s", {"result": {}})
+        with self.assertRaises(RuntimeError) as caught:
+            Mcp("http://unused", "x").create_task(REPO, "t", "d", ["coding"], "c")
+        self.assertIn("not a change", str(caught.exception))
+
+    def test_the_mcp_request_carries_a_bearer_token_and_reads_the_event_stream_answer(self):
+        seen = {}
+
+        class Reply:
+            headers = {"mcp-session-id": "s-9"}
+            def __enter__(self): return self
+            def __exit__(self, *exc): return False
+            def read(self): return b'data: \n\nid: 0\n\ndata: {"jsonrpc":"2.0","id":2,"result":{"ok":true}}\n\n'
+
+        def urlopen(request, timeout, context):
+            seen.update(request.header_items())
+            return Reply()
+
+        original = baseline.urllib.request.urlopen
+        baseline.urllib.request.urlopen = urlopen
+        try:
+            session, answer = baseline.Platform("http://unused", "tok").mcp_post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, None)
+        finally:
+            baseline.urllib.request.urlopen = original
+        self.assertEqual((seen["Authorization"], session, answer["result"]), ("Bearer tok", "s-9", {"ok": True}))
+
     # ---- slots, markers, settling
 
     def test_the_slots_put_the_repeat_outermost(self):

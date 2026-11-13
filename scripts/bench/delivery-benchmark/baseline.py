@@ -75,7 +75,7 @@ def result_of(last_attempt):
 
 class Platform:
     def __init__(self, base, token, insecure=False):
-        self.base = base.rstrip("/")
+        self.base, self.token = base.rstrip("/"), token
         self.auth = "Basic " + base64.b64encode(f"git:{token}".encode()).decode()
         self.context = ssl._create_unverified_context() if insecure else None
 
@@ -91,10 +91,32 @@ class Platform:
     def find_task(self, repo, marker):
         return next((task["id"] for task in self.get(f"/repos/{repo}/tasks") if marker in task.get("title", "") and task.get("status") != "cancelled"), None)
 
+    def mcp_post(self, body, session):
+        """One JSON-RPC message to `/mcp`; `(session id, the answer message or None)`. The answer comes as one server-sent event."""
+        headers = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if session:
+            headers["mcp-session-id"] = session
+        request = urllib.request.Request(self.base + "/mcp", method="POST", data=json.dumps(body).encode(), headers=headers)
+        with urllib.request.urlopen(request, timeout=120, context=self.context) as response:
+            session = response.headers.get("mcp-session-id") or session
+            text = response.read().decode()
+        messages = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")]
+        return session, next((m for m in messages if m.get("id") == body.get("id")), None) if "id" in body else None
+
     def create_task(self, repo, title, description, tags, change_id):
-        """The managed controller refuses a task that carries no repository change, so the change is part of creating it."""
-        body = {"title": title, "description": description, "skill_tags": tags, "repository_change_id": change_id}
-        return self.call("POST", f"/repos/{repo}/tasks", body)["id"]
+        """REST cannot attach a repository change to a task and the managed controller refuses a task without one
+        (seen on the stand, 2026-11-13), so tasks are created through the MCP tool, which can."""
+        if getattr(self, "session", None) is None:
+            self.session, _ = self.mcp_post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "dbm-baseline", "version": "1"}}}, None)
+            self.mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, self.session)
+        arguments = {"repo_id": repo, "title": title, "description": description, "skill_tags": tags, "repository_change_id": change_id}
+        _, answer = self.mcp_post({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "create_task", "arguments": arguments}}, self.session)
+        result = (answer or {}).get("result") or {}
+        text = "".join(part.get("text", "") for part in result.get("content", []))
+        if result.get("isError") or not answer or "result" not in answer:
+            raise RuntimeError(f"create_task was refused: {text or answer}")
+        return json.loads(text)["id"]
 
     def attempts(self, repo, task_id):
         """`(history, main chain of runs)` with no journal read: cheap enough to poll."""
