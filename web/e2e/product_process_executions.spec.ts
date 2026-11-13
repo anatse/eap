@@ -109,6 +109,9 @@ test("starts a product process from a change and shows its pinned execution", as
       await route.fulfill({ status: 201, json: execution });
     } else if (url.pathname === `/repos/${repoId}/changes/${changeId}/product-process-executions`) {
       await route.fulfill({ json: execution ? [execution] : [] });
+    } else if (url.pathname === `/repos/${repoId}/changes/${changeId}/release-explanation`) {
+      // The "why this change is merged" block reads `executions`; an unmocked `[]` made the whole page throw.
+      await route.fulfill({ json: { repository_change_id: changeId, status: "IN_PROGRESS", merged: false, merge_requests: [], commits: [], executions: [] } });
     } else if (url.pathname === "/users") {
       await route.fulfill({ json: { items: [], has_more: false } });
     } else {
