@@ -2234,9 +2234,6 @@ const SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT: i64 = 10;
 #[cfg(test)]
 const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     "cancel_task",
-    // Reading a validation execution is for a person or an external agent watching a Job; a managed run neither needs it
-    // nor should carry two more tool descriptions in every model request.
-    "list_validation_executions", "get_validation_execution", "start_validation",
     // Scoped coding follow-up may restore these only when its pinned profile,
     // process tool union, and caller grant all name them explicitly.
     "get_merge_request", "get_merge_request_feedback", "get_diff", "list_comments", "list_replies",
@@ -2278,6 +2275,9 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "publish_explore_result", "get_explore_context", "get_tool_skills", "get_conversation_history",
     "request_clarification", "submit_proposal", "request_proposal_input",
     "validate_proposed_change", "run_required_acceptance", "prove_task_evidence", "resolve_task_references",
+    // A run checks its own branch without waiting for the Job (user decision 2026-11-13); the cost is three more tool descriptions
+    // in every request of a run that gets the default grant.
+    "start_validation", "list_validation_executions", "get_validation_execution",
     "find_task_references", "list_mr_reviews",
     "submit_review", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
     "claim_task", "release_task", "complete_task",
