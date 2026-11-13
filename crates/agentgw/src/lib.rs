@@ -905,15 +905,26 @@ fn truncate_validation_logs(logs: String, limit: usize) -> String {
         return logs;
     }
 
+    // The task markers are how a later step knows which declared tasks ran and how they ended; a marker that sat in the
+    // cut middle would read as "never reached" (stored `cancelled`). Keep the marker lines of the cut part, in order.
+    let kept_markers = |head_len: usize, tail_start: usize| -> String {
+        let bytes = logs.as_bytes();
+        let middle = String::from_utf8_lossy(&bytes[head_len.min(bytes.len())..tail_start.max(head_len).min(bytes.len())]);
+        let lines: Vec<&str> = middle.lines().filter(|line| parse_task_result_line(line).is_some()).collect();
+        if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) }
+    };
     let marker = format!("\n... (middle truncated, {} bytes total) ...\n", logs.len());
-    let available = limit.saturating_sub(marker.len());
+    // The reserve is sized from the markers of the whole log, which is never less than those of the cut part.
+    let reserve = kept_markers(0, logs.len()).len();
+    let available = limit.saturating_sub(marker.len() + reserve);
     let head_len = available / 2;
     let tail_len = available - head_len;
     let bytes = logs.as_bytes();
     let tail_start = bytes.len().saturating_sub(tail_len);
     let head = String::from_utf8_lossy(&bytes[..head_len.min(bytes.len())]);
     let tail = String::from_utf8_lossy(&bytes[tail_start..]);
-    format!("{head}{marker}{tail}")
+    let kept = kept_markers(head_len, tail_start);
+    format!("{head}{marker}{kept}{tail}")
 }
 
 /// Builds the validation container's bootstrap command. The repository URL

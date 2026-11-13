@@ -177,6 +177,30 @@ tasks:
         assert!(truncated.contains("middle truncated"));
     }
 
+    /// A long job log is cut in the middle before the task markers are read. A task whose markers sat in the cut
+    /// part then looked never reached and was stored as `cancelled`, although it ran and passed.
+    #[test]
+    fn task_markers_that_sit_in_the_cut_middle_of_a_long_log_survive_truncation() {
+        let filler = "compiling a crate\n".repeat(8 * 1024);
+        let mut logs = String::from("TASK_RESULT id=first type=test status=started ts=1\nTASK_RESULT id=first type=test status=success exit_code=0 ts=2\n");
+        for (id, ts) in [("middle-a", 10), ("middle-b", 20)] {
+            logs.push_str(&format!("TASK_RESULT id={id} type=test status=started ts={ts}\n{filler}TASK_RESULT id={id} type=test status=success exit_code=0 ts={}\n", ts + 1));
+        }
+        logs.push_str("TASK_RESULT id=last type=test status=started ts=90\nTASK_RESULT id=last type=test status=success exit_code=0 ts=91\n");
+        assert!(logs.len() > 2 * VALIDATION_LOG_BYTE_LIMIT, "the fixture must be cut");
+
+        let truncated = truncate_validation_logs(logs, VALIDATION_LOG_BYTE_LIMIT);
+        let markers = parse_task_result_markers(&truncated);
+
+        assert!(truncated.len() <= VALIDATION_LOG_BYTE_LIMIT);
+        for id in ["first", "middle-a", "middle-b", "last"] {
+            assert!(
+                markers.iter().any(|marker| marker.id == id && marker.status == TaskMarkerStatus::Success),
+                "the terminal marker of {id} was lost by truncation"
+            );
+        }
+    }
+
     #[test]
     fn validation_result_uses_the_stable_commit_route() {
         let repo_id = RepoId::new(Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap());
