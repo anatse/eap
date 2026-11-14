@@ -34,7 +34,7 @@ class FakePlatform(baseline.Platform):
     def __init__(self, edit=None, digests=None):
         super().__init__("http://unused", "x")
         self.served = chain_test.recorded(edit)
-        self.tasks, self.created, self.digest_calls = {}, 0, []
+        self.tasks, self.created, self.digest_calls, self.changes_seen = {}, 0, [], []
         self.digests = digests or {}
 
     def get(self, path):
@@ -42,8 +42,9 @@ class FakePlatform(baseline.Platform):
             return [{"id": task_id, "title": title} for title, task_id in self.tasks.items()]
         return self.served(path)
 
-    def create_task(self, repo, title, description, tags):
+    def create_task(self, repo, title, description, tags, change_id):
         self.created += 1
+        self.changes_seen.append((repo, change_id))
         self.tasks[title] = TASK  # every created task is the recorded one, so every read works on real answers
         return TASK
 
@@ -96,8 +97,9 @@ class BaselineTest(unittest.TestCase):
         return directory
 
     def args(self, **over):
-        values = dict(tasks=["mar12", "peb21"], repeats=1, tags=["coding"], trial_deadline=600.0, poll=30.0, ledger=str(self.dir / "ledger.jsonl"),
-                      config=str(self.dir / "config.json"), config_input=str(self.dir / "pin-input.json"))
+        values = dict(tasks=["mar12", "peb21"], repeats=1, tags=["coding"], trial_deadline=600.0, poll=30.0, grace=0.0, ledger=str(self.dir / "ledger.jsonl"),
+                      config=str(self.dir / "config.json"), config_input=str(self.dir / "pin-input.json"),
+                      changes={repo: "change-of-" + repo for repo in SANDBOXES.values()})
         values.update(over)
         return argparse.Namespace(**values)
 
@@ -108,6 +110,100 @@ class BaselineTest(unittest.TestCase):
     def go(self, platform, **over):
         clock = Clock()
         return baseline.run(self.args(**over), platform, TEXTS, SET, SANDBOXES, self.evaluate, clock, clock.sleep)
+
+    # ---- the managed controller refuses a task with no repository change trace (seen on the stand, 2026-11-13)
+
+    def test_every_task_is_created_with_the_change_of_its_sandbox(self):
+        platform = FakePlatform()
+        self.assertEqual(self.go(platform), baseline.EXIT_OK)
+        self.assertEqual(sorted(platform.changes_seen), sorted((SANDBOXES[c], "change-of-" + SANDBOXES[c]) for c in ("mar12", "peb21")))
+
+    def test_a_sandbox_without_a_change_stops_the_run_before_anything_is_created(self):
+        platform = FakePlatform()
+        self.assertEqual(self.go(platform, changes={}), baseline.EXIT_BAD_INPUT)
+        self.assertEqual(platform.created, 0)
+
+    def test_a_cancelled_task_with_the_marker_is_not_reused(self):
+        class Listing(baseline.Platform):
+            def get(self, path):
+                return [{"id": "dead", "title": "[dbm-x] t", "status": "cancelled"}, {"id": "live", "title": "[dbm-x] t", "status": "open"}]
+        self.assertEqual(Listing("http://unused", "x").find_task(REPO, "[dbm-x]"), "live")
+        class OnlyCancelled(baseline.Platform):
+            def get(self, path):
+                return [{"id": "dead", "title": "[dbm-x] t", "status": "cancelled"}]
+        self.assertIsNone(OnlyCancelled("http://unused", "x").find_task(REPO, "[dbm-x]"))
+
+    def test_a_task_is_created_over_mcp_with_its_change_and_one_session(self):
+        sent = []
+
+        class Mcp(baseline.Platform):
+            def mcp_post(self, body, session):
+                sent.append((body.get("method"), body.get("params"), session))
+                if body["method"] == "initialize":
+                    return "sess-1", {"result": {}}
+                if body["method"] == "tools/call":
+                    return session, {"result": {"content": [{"type": "text", "text": json.dumps({"id": f"task-{len(sent)}"})}]}}
+                return session, None
+
+        platform = Mcp("http://unused", "x")
+        first = platform.create_task(REPO, "t1", "d1", ["coding"], "change-1")
+        second = platform.create_task(REPO, "t2", "d2", ["coding"], "change-1")
+        self.assertEqual([m for m, _, _ in sent], ["initialize", "notifications/initialized", "tools/call", "tools/call"])
+        arguments = sent[2][1]["arguments"]
+        self.assertEqual((sent[2][1]["name"], arguments["repo_id"], arguments["repository_change_id"], arguments["skill_tags"], arguments["title"]),
+                         ("create_task", REPO, "change-1", ["coding"], "t1"))
+        self.assertEqual([s for _, _, s in sent[2:]], ["sess-1", "sess-1"])
+        self.assertNotEqual(first, second)
+
+    def test_an_mcp_error_is_not_a_task(self):
+        class Mcp(baseline.Platform):
+            def mcp_post(self, body, session):
+                return "s", {"result": {"isError": True, "content": [{"type": "text", "text": "repository_change_id is not a change in this repository"}]}} if body["method"] == "tools/call" else ("s", {"result": {}})
+        with self.assertRaises(RuntimeError) as caught:
+            Mcp("http://unused", "x").create_task(REPO, "t", "d", ["coding"], "c")
+        self.assertIn("not a change", str(caught.exception))
+
+    def test_the_mcp_request_carries_a_bearer_token_and_reads_the_event_stream_answer(self):
+        seen = {}
+
+        class Reply:
+            headers = {"mcp-session-id": "s-9"}
+            def __enter__(self): return self
+            def __exit__(self, *exc): return False
+            def read(self): return b'data: \n\nid: 0\n\ndata: {"jsonrpc":"2.0","id":2,"result":{"ok":true}}\n\n'
+
+        def urlopen(request, timeout, context):
+            seen.update(request.header_items())
+            return Reply()
+
+        original = baseline.urllib.request.urlopen
+        baseline.urllib.request.urlopen = urlopen
+        try:
+            session, answer = baseline.Platform("http://unused", "tok").mcp_post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, None)
+        finally:
+            baseline.urllib.request.urlopen = original
+        self.assertEqual((seen["Authorization"], session, answer["result"]), ("Bearer tok", "s-9", {"ok": True}))
+
+    def test_a_retry_scheduled_just_after_a_failure_is_waited_for(self):
+        """Seen live: run_finished at :32, retry_scheduled four seconds later; a chain settled at the first poll cut the retry off."""
+        finished = {"seq": 1, "kind": "run_finished", "run_id": "r1"}
+        scripted = [([finished], [{"id": "r1", "status": "failed", "created_at": "1"}]),
+                    ([finished, {"seq": 2, "kind": "retry_scheduled", "run_id": "r2"}], [{"id": "r1", "status": "failed", "created_at": "1"}, {"id": "r2", "status": "running", "created_at": "2"}]),
+                    ([finished, {"seq": 2, "kind": "retry_scheduled", "run_id": "r2"}, {"seq": 3, "kind": "run_finished", "run_id": "r2"}], [{"id": "r1", "status": "failed", "created_at": "1"}, {"id": "r2", "status": "completed", "created_at": "2"}])]
+
+        class Scripted(baseline.Platform):
+            polls = 0
+            def attempts(self, repo, task_id):
+                history, runs = scripted[min(self.polls, len(scripted) - 1)]
+                self.polls += 1
+                return history, runs, runs
+            def pod_digest(self, run_id):
+                return "d"
+
+        platform, clock = Scripted("http://unused", "x"), Clock()
+        done = baseline.await_chain(platform, str(self.dir / "l.jsonl"), "s|1", REPO, "t", 10000.0, 30.0, clock, clock.sleep, grace=60.0)
+        self.assertTrue(done)
+        self.assertEqual(platform.polls >= 5, True, platform.polls)  # r2 had to be seen settled and stay so for the grace, not r1 at the first poll
 
     # ---- slots, markers, settling
 

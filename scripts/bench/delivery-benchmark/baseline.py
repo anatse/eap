@@ -75,7 +75,7 @@ def result_of(last_attempt):
 
 class Platform:
     def __init__(self, base, token, insecure=False):
-        self.base = base.rstrip("/")
+        self.base, self.token = base.rstrip("/"), token
         self.auth = "Basic " + base64.b64encode(f"git:{token}".encode()).decode()
         self.context = ssl._create_unverified_context() if insecure else None
 
@@ -89,10 +89,34 @@ class Platform:
         return self.call("GET", path)
 
     def find_task(self, repo, marker):
-        return next((task["id"] for task in self.get(f"/repos/{repo}/tasks") if marker in task.get("title", "")), None)
+        return next((task["id"] for task in self.get(f"/repos/{repo}/tasks") if marker in task.get("title", "") and task.get("status") != "cancelled"), None)
 
-    def create_task(self, repo, title, description, tags):
-        return self.call("POST", f"/repos/{repo}/tasks", {"title": title, "description": description, "skill_tags": tags})["id"]
+    def mcp_post(self, body, session):
+        """One JSON-RPC message to `/mcp`; `(session id, the answer message or None)`. The answer comes as one server-sent event."""
+        headers = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if session:
+            headers["mcp-session-id"] = session
+        request = urllib.request.Request(self.base + "/mcp", method="POST", data=json.dumps(body).encode(), headers=headers)
+        with urllib.request.urlopen(request, timeout=120, context=self.context) as response:
+            session = response.headers.get("mcp-session-id") or session
+            text = response.read().decode()
+        messages = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")]
+        return session, next((m for m in messages if m.get("id") == body.get("id")), None) if "id" in body else None
+
+    def create_task(self, repo, title, description, tags, change_id):
+        """REST cannot attach a repository change to a task and the managed controller refuses a task without one
+        (seen on the stand, 2026-11-13), so tasks are created through the MCP tool, which can."""
+        if getattr(self, "session", None) is None:
+            self.session, _ = self.mcp_post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "dbm-baseline", "version": "1"}}}, None)
+            self.mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, self.session)
+        arguments = {"repo_id": repo, "title": title, "description": description, "skill_tags": tags, "repository_change_id": change_id}
+        _, answer = self.mcp_post({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "create_task", "arguments": arguments}}, self.session)
+        result = (answer or {}).get("result") or {}
+        text = "".join(part.get("text", "") for part in result.get("content", []))
+        if result.get("isError") or not answer or "result" not in answer:
+            raise RuntimeError(f"create_task was refused: {text or answer}")
+        return json.loads(text)["id"]
 
     def attempts(self, repo, task_id):
         """`(history, main chain of runs)` with no journal read: cheap enough to poll."""
@@ -110,18 +134,21 @@ def trial_task(texts, code, slot):
     return f"{marker_of(slot)} {entry['title']}", entry["description"]
 
 
-def ensure_task(platform, ledger, slot, repo, title, description, tags):
+def ensure_task(platform, ledger, slot, repo, title, description, tags, change_id):
     """The slot's task: the ledger's, else one found by its marker (a process died between the platform and the ledger), else a new one."""
     for event in read_ledger(ledger):
         if event["slot"] == slot and event["event"] == "task":
             return event["task_id"]
-    task_id = platform.find_task(repo, marker_of(slot)) or platform.create_task(repo, title, description, tags)
+    task_id = platform.find_task(repo, marker_of(slot)) or platform.create_task(repo, title, description, tags, change_id)
     append(ledger, {"slot": slot, "event": "task", "task_id": task_id, "repo": repo})
     return task_id
 
 
-def await_chain(platform, ledger, slot, repo, task_id, deadline, poll, clock=time.monotonic, sleep=time.sleep):
-    """Poll until the chain settles or the deadline passes, snapshotting each run's image digest once while its pod may still exist."""
+def await_chain(platform, ledger, slot, repo, task_id, deadline, poll, clock=time.monotonic, sleep=time.sleep, grace=180.0):
+    """Poll until the chain settles or the deadline passes, snapshotting each run's image digest once while its pod may still exist.
+    A chain counts as settled only when the same last run has been seen settled for `grace` seconds: the retry is scheduled a few seconds
+    after the failure is recorded (seen live), so one look at the record cannot tell a final failure from one that is about to be retried."""
+    stable = None  # (run id, when it was first seen settled)
     taken = {e["run"] for e in read_ledger(ledger) if e["slot"] == slot and e["event"] == "digest"}
     while True:
         history, main, every = platform.attempts(repo, task_id)
@@ -130,7 +157,12 @@ def await_chain(platform, ledger, slot, repo, task_id, deadline, poll, clock=tim
                 append(ledger, {"slot": slot, "event": "digest", "run": run["id"], "digest": platform.pod_digest(run["id"])})
                 taken.add(run["id"])
         if main and settled(history, main[-1]):
-            return True
+            if stable is None or stable[0] != main[-1]["id"]:
+                stable = (main[-1]["id"], clock())
+            if clock() - stable[1] >= grace:
+                return True
+        else:
+            stable = None
         if clock() >= deadline:
             return False
         sleep(poll)
@@ -146,6 +178,10 @@ def run(args, platform, texts, set_doc, sandboxes, evaluate, clock=time.monotoni
     if missing:
         print(f"no sandbox or task text for: {', '.join(missing)}", file=sys.stderr)
         return EXIT_BAD_INPUT
+    unchanged = [code for code in codes if sandboxes[code] not in args.changes]
+    if unchanged:
+        print(f"no repository change for the sandbox of: {', '.join(unchanged)}", file=sys.stderr)
+        return EXIT_BAD_INPUT
     config.pin(args.config, json.loads(Path(args.config_input).read_text()))  # before the first slot, once
     for index, slot in enumerate(slots_of(codes, args.repeats), start=1):
         code = slot.split("|")[0]
@@ -154,8 +190,8 @@ def run(args, platform, texts, set_doc, sandboxes, evaluate, clock=time.monotoni
             continue
         repo = sandboxes[code]
         title, description = trial_task(texts, code, slot)
-        task_id = ensure_task(platform, args.ledger, slot, repo, title, description, args.tags)
-        done = await_chain(platform, args.ledger, slot, repo, task_id, clock() + args.trial_deadline, args.poll, clock, sleep)
+        task_id = ensure_task(platform, args.ledger, slot, repo, title, description, args.tags, args.changes[repo])
+        done = await_chain(platform, args.ledger, slot, repo, task_id, clock() + args.trial_deadline, args.poll, clock, sleep, args.grace)
         final = {"slot": slot, "event": "final", "task_id": task_id, "terminal": done, "verdict": None}
         if done:
             history, main, _ = platform.attempts(repo, task_id)
@@ -213,6 +249,7 @@ def main(argv=None):
     parser.add_argument("--tags", type=lambda s: s.split(","), default=["coding"])
     parser.add_argument("--trial-deadline", type=float, default=5400.0)
     parser.add_argument("--poll", type=float, default=30.0)
+    parser.add_argument("--grace", type=float, default=180.0, help="seconds a settled chain must stay settled before the trial is final")
     parser.add_argument("--worktree", help="a spare worktree for evaluate.sh (run only)")
     parser.add_argument("--evaluation-out")
     args = parser.parse_args(argv)
@@ -222,7 +259,8 @@ def main(argv=None):
         return EXIT_BAD_INPUT
     platform = Platform(args.base_url, token, args.insecure)
     set_doc = json.loads(Path(args.set).read_text())
-    sandboxes = json.loads(Path(args.sandboxes).read_text())["sandboxes"]
+    sandboxes_doc = json.loads(Path(args.sandboxes).read_text())
+    sandboxes, args.changes = sandboxes_doc["sandboxes"], sandboxes_doc.get("changes", {})
     if args.command == "report":
         print(json.dumps(report(platform, args.ledger, set_doc, sandboxes, json.loads(Path(args.config).read_text())), ensure_ascii=False, indent=1))
         return EXIT_OK
