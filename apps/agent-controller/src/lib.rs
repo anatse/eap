@@ -1744,7 +1744,7 @@ mod product_process_profile_tests {
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
             deadline_seconds: 60, max_attempts: 1, escalation_depth: 0, advisor_consultations_per_attempt: 0,
             max_model_rounds: 32, max_tool_calls: 256,
-            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 30, max_model_limit_wait_seconds: 3600,
+            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 30, max_model_limit_wait_seconds: 3600, idle_seconds: 900, hard_ceiling_seconds: 14_400,
         };
         let runtime = |id: &str| agent_controller_core::ProfileRuntime {
             profile_id: id.into(), profile_version: 1, role: agent_controller_core::ProfileRole::Explore,
@@ -4860,7 +4860,7 @@ mod tests {
             id: id.into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: depth, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: depth, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800, idle_seconds: 900, hard_ceiling_seconds: 14_400,
         };
         let runtime = |id: &str, priority: i32| agent_controller_core::ProfileRuntime {
             profile_id: id.into(), profile_version: 1, role: agent_controller_core::ProfileRole::Coding,
@@ -5487,7 +5487,7 @@ mod tests {
         agent_controller_core::AgentProfile { unready_reason: None,
             id: "weak".into(), version: 1, ready: true, capabilities: vec![], allowed_tools: vec![], isolation: agent_controller_core::IsolationClass::Standard,
             image_digest: "x@sha256:y".into(), service_account: "sa".into(), cpu_limit: "1".into(), memory_limit: "1Gi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 1, max_model_rounds: 32, max_tool_calls: 256, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 1, max_model_rounds: 32, max_tool_calls: 256, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800, idle_seconds: 900, hard_ceiling_seconds: 14_400,
         }
     }
 
@@ -5734,7 +5734,7 @@ mod tests {
             id: "weak".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 1_800, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, process_ref: None, advisor_deployment: None, max_model_limit_wait_seconds: 172_800, provider_retry_delay_seconds: 900,
+            deadline_seconds: 1_800, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, process_ref: None, advisor_deployment: None, max_model_limit_wait_seconds: 172_800, idle_seconds: 900, hard_ceiling_seconds: 14_400, provider_retry_delay_seconds: 900,
         };
         let retry = ManagedJobRetry {
             id: "retry-1".into(), intent_id: "i".into(), repo_id: "r".into(), task_id: "t".into(), attempt: 2,
@@ -5834,7 +5834,7 @@ mod tests {
             advisor_consultations_per_attempt: 0,
             max_model_rounds: 32,
             max_tool_calls: 256,
-            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800, idle_seconds: 900, hard_ceiling_seconds: 14_400,
         };
         let selection = agent_controller_core::ProfileSelection {
             profile,
@@ -6203,7 +6203,7 @@ mod tests {
             id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, process_ref: process_ref.map(str::to_owned), advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, process_ref: process_ref.map(str::to_owned), advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800, idle_seconds: 900, hard_ceiling_seconds: 14_400,
         };
         let catalog = agent_controller_core::DispatchCatalog { processes: vec![weak_cycle.clone()], ..Default::default() };
         let spec = agent_controller_core::ManagedJobSpec {
@@ -6238,7 +6238,7 @@ mod tests {
             id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, process_ref: Some("weak-model-cycle".into()), advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: 0, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, process_ref: Some("weak-model-cycle".into()), advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800, idle_seconds: 900, hard_ceiling_seconds: 14_400,
         };
         // The chain began under version 1; the catalog now serves version 2.
         let catalog = agent_controller_core::DispatchCatalog { processes: vec![second.clone()], ..Default::default() };
@@ -6365,7 +6365,7 @@ mod tests {
                 advisor_consultations_per_attempt: 0,
                 max_model_rounds: 32,
                 max_tool_calls: 256,
-                process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+                process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800, idle_seconds: 900, hard_ceiling_seconds: 14_400,
             },
             excluded: Vec::new(),
             unmatched_optional_capabilities: Vec::new(),
@@ -6477,7 +6477,7 @@ mod tests {
                 advisor_consultations_per_attempt: 0,
                 max_model_rounds: 32,
                 max_tool_calls: 256,
-                process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+                process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800, idle_seconds: 900, hard_ceiling_seconds: 14_400,
             }],
             processes: Vec::new(),
             deployments: vec![agent_controller_core::ModelDeployment {
