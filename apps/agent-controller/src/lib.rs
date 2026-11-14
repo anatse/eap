@@ -7,6 +7,7 @@ pub use catalog_sync::{CatalogHandle, CatalogSource, CatalogStatus};
 mod external_http;
 pub use external_http::{ExternalHttpAdapter, ExternalHttpFault, ExternalHttpResponse, ExternalHttpSubmission};
 mod jenkins_adapter;
+mod job_outcome;
 pub use jenkins_adapter::JenkinsAgentExecutionAdapter;
 
 use agent_controller_core::ControllerConfig;
@@ -982,6 +983,7 @@ fn recovery_job_action(
 pub struct KubernetesJobClient {
     jobs: Api<DynamicObject>,
     secrets: Api<DynamicObject>,
+    pods: Api<DynamicObject>,
     namespace: String,
 }
 
@@ -994,12 +996,23 @@ impl KubernetesJobClient {
         let jobs = Api::namespaced_with(client.clone(), &namespace, &resource);
         let secret_resource =
             ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk("", "v1", "Secret"));
-        let secrets = Api::namespaced_with(client, &namespace, &secret_resource);
+        let secrets = Api::namespaced_with(client.clone(), &namespace, &secret_resource);
+        let pod_resource =
+            ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk("", "v1", "Pod"));
+        let pods = Api::namespaced_with(client, &namespace, &pod_resource);
         Ok(Self {
             jobs,
             secrets,
+            pods,
             namespace,
         })
+    }
+
+    /// The pods of one Job, as the cluster returns them; a failed list is an error the caller turns into "the pod is unknown", never into
+    /// a guess about the cause.
+    async fn job_pods(&self, job_name: &str) -> anyhow::Result<Vec<serde_json::Value>> {
+        let pods = self.pods.list(&ListParams::default().labels(&format!("job-name={job_name}"))).await?;
+        pods.items.iter().map(|pod| Ok(serde_json::to_value(pod)?)).collect()
     }
 
     pub async fn list_by_operation_key(
@@ -1264,6 +1277,7 @@ impl KubernetesJobClient {
             };
             let task_label = job.labels().get("platform.example/managed-task").cloned();
             let operation_key = job.annotations().get("platform.example/operation-key").cloned();
+            let job_status = serde_json::json!({"status": job.data.get("status").cloned().unwrap_or_default()});
             let phase = match observed_job(job) {
                 Ok(observed) => observed.phase,
                 Err(error) => {
@@ -1311,7 +1325,12 @@ impl KubernetesJobClient {
                 (agent_controller_core::JobPhase::Failed, status)
                     if !is_terminal_agent_run(status) =>
                 {
-                    if let Err(error) = client.transition_agent_run(&repo_id, &run_id, "failed", "managed Kubernetes Job failed", "job_failed").await {
+                    let pods = self.job_pods(&job_name).await.unwrap_or_else(|error| {
+                        tracing::warn!(job = %job_name, run_id = %run_id, %error, "pods of the failed managed Job could not be read; the outcome is recorded without them");
+                        Vec::new()
+                    });
+                    let ended = job_outcome::failed_job_outcome(&job_status, &pods);
+                    if let Err(error) = client.transition_agent_run(&repo_id, &run_id, "failed", ended.summary, ended.outcome).await {
                         if let Some(target) = target { target.report(client, StartDiagnosticCode::CallbackFailed).await; }
                         tracing::warn!(job = %job_name, repo_id = %repo_id, run_id = %run_id, %error, "managed Agent Run failure transition failed; continuing sweep");
                     } else if let Err(error) = self.delete_managed_secret_for_run(&run_id).await {
@@ -6689,7 +6708,7 @@ mod tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = kube::Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap();
         let api = |group: &str, kind: &str| Api::<DynamicObject>::namespaced_with(client.clone(), "ns", &ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(group, "v1", kind)));
-        (KubernetesJobClient { jobs: api("batch", "Job"), secrets: api("", "Secret"), namespace: "ns".into() }, cluster)
+        (KubernetesJobClient { jobs: api("batch", "Job"), secrets: api("", "Secret"), pods: api("", "Pod"), namespace: "ns".into() }, cluster)
     }
 
     include!("controller_quota_driver.rs");
@@ -6922,7 +6941,7 @@ mod tests {
             let _ = rustls::crypto::ring::default_provider().install_default();
             let client = kube::Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap();
             let api = |group: &str, kind: &str| Api::<DynamicObject>::namespaced_with(client.clone(), "ns", &ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(group, "v1", kind)));
-            let cluster = KubernetesJobClient { jobs: api("batch", "Job"), secrets: api("", "Secret"), namespace: "ns".into() };
+            let cluster = KubernetesJobClient { jobs: api("batch", "Job"), secrets: api("", "Secret"), pods: api("", "Pod"), namespace: "ns".into() };
             cluster.managed_jobs(&PlatformTaskClient::new(&base, "pat").unwrap()).await.unwrap();
             let recorded = facts.lock().unwrap();
             assert!(recorded.iter().any(|fact| fact["code"] == expected && fact["run_id"] == "run-1" && fact["operation_key"] == "managed:r:t"), "{recorded:?}");
@@ -6964,12 +6983,63 @@ mod tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = kube::Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap();
         let api = |group: &str, kind: &str| Api::<DynamicObject>::namespaced_with(client.clone(), "ns", &ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(group, "v1", kind)));
-        let cluster = KubernetesJobClient { jobs: api("batch", "Job"), secrets: api("", "Secret"), namespace: "ns".into() };
+        let cluster = KubernetesJobClient { jobs: api("batch", "Job"), secrets: api("", "Secret"), pods: api("", "Pod"), namespace: "ns".into() };
         // The run is read as `failed` above: the sweep must report nothing of the start to it.
         cluster.managed_jobs(&PlatformTaskClient::new(&base, "pat").unwrap()).await.unwrap();
         platform_server.abort(); kube_server.abort();
         let recorded = facts.lock().unwrap();
         assert!(recorded.is_empty(), "an ended run takes no start diagnostic: {recorded:?}");
+    }
+
+    /// run-time-limits 1.1 (REQ-RTL-004): the sweep closes the run of a failed managed Job under the outcome the cluster's records give:
+    /// a pod killed for memory is `job_oom`, a Job past its deadline is `job_deadline`, a worker that exits with an error is `job_failed`.
+    /// The Job and pod answered are the recorded ones (`tests/fixtures/failed-job-*.json`), through the real sweep and its HTTP calls.
+    #[tokio::test]
+    async fn the_sweep_closes_a_failed_job_under_the_outcome_its_records_give() {
+        use axum::{body::Bytes, http::{Method, Uri}};
+        type Recorded = Arc<Mutex<Vec<serde_json::Value>>>;
+        async fn platform(State(transitions): State<Recorded>, method: Method, uri: Uri, body: Bytes) -> axum::Json<serde_json::Value> {
+            if method == Method::POST && uri.path().ends_with("/transition") {
+                transitions.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+            }
+            if method == Method::GET { axum::Json(serde_json::json!({"status": "running", "agent_task_id": "t"})) } else { axum::Json(serde_json::json!({})) }
+        }
+        async fn kubernetes(State(recorded): State<serde_json::Value>, uri: Uri) -> axum::Json<serde_json::Value> {
+            let path = uri.path();
+            if path.ends_with("/jobs") {
+                axum::Json(serde_json::json!({"kind": "JobList", "apiVersion": "batch/v1", "metadata": {}, "items": [recorded["job"].clone()]}))
+            } else if path.ends_with("/pods") {
+                axum::Json(serde_json::json!({"kind": "PodList", "apiVersion": "v1", "metadata": {}, "items": recorded["pods"].clone()}))
+            } else {
+                axum::Json(serde_json::json!({"kind": "SecretList", "apiVersion": "v1", "metadata": {}, "items": []}))
+            }
+        }
+        let cases = [
+            (include_str!("../tests/fixtures/failed-job-oom.json"), "job_oom"),
+            (include_str!("../tests/fixtures/failed-job-deadline.json"), "job_deadline"),
+            (include_str!("../tests/fixtures/failed-job-exit1.json"), "job_failed"),
+        ];
+        for (text, expected) in cases {
+            let recorded: serde_json::Value = serde_json::from_str(text).unwrap();
+            let transitions: Recorded = Arc::new(Mutex::new(Vec::new()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new().fallback(platform).with_state(transitions.clone());
+            let platform_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = Router::new().fallback(kubernetes).with_state(recorded);
+            let kube_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let client = kube::Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap();
+            let api = |group: &str, kind: &str| Api::<DynamicObject>::namespaced_with(client.clone(), "ns", &ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(group, "v1", kind)));
+            let cluster = KubernetesJobClient { jobs: api("batch", "Job"), secrets: api("", "Secret"), pods: api("", "Pod"), namespace: "ns".into() };
+            cluster.managed_jobs(&PlatformTaskClient::new(&base, "pat").unwrap()).await.unwrap();
+            platform_server.abort(); kube_server.abort();
+            let seen = transitions.lock().unwrap();
+            assert_eq!(seen.len(), 1, "one closing transition: {seen:?}");
+            assert_eq!((seen[0]["status"].as_str(), seen[0]["outcome"].as_str()), (Some("failed"), Some(expected)), "{seen:?}");
+        }
     }
 
     /// REQ-STS-003: an open task without an intent goes through the same selection as the event that opened it. With no profile

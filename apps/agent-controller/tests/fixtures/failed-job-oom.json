@@ -1,0 +1,115 @@
+{
+ "job": {
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+   "name": "agent-managed-04289ae7-1551-45e2-8bb3-63a84be0-694a2c42a9a25e4e",
+   "labels": {
+    "app.kubernetes.io/name": "managed-agent",
+    "platform.example/managed-repo": "04289ae7-1551-45e2-8bb3-63a84be01995",
+    "platform.example/managed-run": "552d4bcd-da7e-406d-b0ab-c2bfa63ac340",
+    "platform.example/managed-task": "00defda1-4325-41a5-8bba-ff126ffa35fb",
+    "platform.example/operation-key": "managed-04289ae7-1551-45e2-8bb3-63a84be01995-0-fae061012c2c7d11"
+   }
+  },
+  "spec": {
+   "activeDeadlineSeconds": 1800,
+   "backoffLimit": 0
+  },
+  "status": {
+   "conditions": [
+    {
+     "lastProbeTime": "2026-11-14T00:53:05Z",
+     "lastTransitionTime": "2026-11-14T00:53:05Z",
+     "message": "Job has reached the specified backoff limit",
+     "reason": "BackoffLimitExceeded",
+     "status": "True",
+     "type": "FailureTarget"
+    },
+    {
+     "lastProbeTime": "2026-11-14T00:53:05Z",
+     "lastTransitionTime": "2026-11-14T00:53:05Z",
+     "message": "Job has reached the specified backoff limit",
+     "reason": "BackoffLimitExceeded",
+     "status": "True",
+     "type": "Failed"
+    }
+   ],
+   "failed": 1,
+   "ready": 0,
+   "startTime": "2026-11-14T00:28:28Z",
+   "terminating": 0,
+   "uncountedTerminatedPods": {}
+  }
+ },
+ "pods": [
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "name": "agent-managed-04289ae7-1551-45e2-8bb3-63a84be0-694a2c42a9ap75m9",
+    "labels": {
+     "app.kubernetes.io/name": "managed-agent",
+     "batch.kubernetes.io/controller-uid": "e920518f-ed45-4638-8bee-2513438624ca",
+     "batch.kubernetes.io/job-name": "agent-managed-04289ae7-1551-45e2-8bb3-63a84be0-694a2c42a9a25e4e",
+     "controller-uid": "e920518f-ed45-4638-8bee-2513438624ca",
+     "job-name": "agent-managed-04289ae7-1551-45e2-8bb3-63a84be0-694a2c42a9a25e4e",
+     "platform.example/managed-run": "552d4bcd-da7e-406d-b0ab-c2bfa63ac340"
+    }
+   },
+   "status": {
+    "phase": "Failed",
+    "containerStatuses": [
+     {
+      "allocatedResources": {
+       "cpu": "1",
+       "memory": "1Gi"
+      },
+      "containerID": "containerd://c3b2cc570f817532d07ecf59f5f3693fe9c5bec73a624382914dc56703d68258",
+      "image": "sha256:1e711fcf674dcf6dc129df81a6ba26c8f9d84c9ca6f1a4f55a95b8aaf74410dc",
+      "imageID": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097",
+      "lastState": {},
+      "name": "agent",
+      "ready": false,
+      "resources": {
+       "limits": {
+        "cpu": "1",
+        "memory": "1Gi"
+       },
+       "requests": {
+        "cpu": "1",
+        "memory": "1Gi"
+       }
+      },
+      "restartCount": 0,
+      "started": false,
+      "state": {
+       "terminated": {
+        "containerID": "containerd://c3b2cc570f817532d07ecf59f5f3693fe9c5bec73a624382914dc56703d68258",
+        "exitCode": 137,
+        "finishedAt": "2026-11-14T00:53:03Z",
+        "reason": "OOMKilled",
+        "startedAt": "2026-11-14T00:28:29Z"
+       }
+      },
+      "user": {
+       "linux": {
+        "gid": 996,
+        "supplementalGroups": [
+         996
+        ],
+        "uid": 65532
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/workspace",
+        "name": "workspace"
+       }
+      ]
+     }
+    ]
+   }
+  }
+ ]
+}

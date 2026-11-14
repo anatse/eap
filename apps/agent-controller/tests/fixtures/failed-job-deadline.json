@@ -1,0 +1,46 @@
+{
+ "job": {
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+   "name": "agent-managed-04289ae7-1551-45e2-8bb3-63a84be0-4ca6328064bd94b9",
+   "labels": {
+    "app.kubernetes.io/name": "managed-agent",
+    "platform.example/managed-repo": "04289ae7-1551-45e2-8bb3-63a84be01995",
+    "platform.example/managed-run": "e9af3b4b-c8cb-460e-8a5c-8162f7963067",
+    "platform.example/managed-task": "4039e26b-a632-439b-a717-ba22ab743fd6",
+    "platform.example/operation-key": "managed-04289ae7-1551-45e2-8bb3-63a84be01995-4-ee9009aa663d3203"
+   }
+  },
+  "spec": {
+   "activeDeadlineSeconds": 720,
+   "backoffLimit": 0
+  },
+  "status": {
+   "conditions": [
+    {
+     "lastProbeTime": "2026-11-13T20:48:01Z",
+     "lastTransitionTime": "2026-11-13T20:48:01Z",
+     "message": "Job was active longer than specified deadline",
+     "reason": "DeadlineExceeded",
+     "status": "True",
+     "type": "FailureTarget"
+    },
+    {
+     "lastProbeTime": "2026-11-13T20:48:15Z",
+     "lastTransitionTime": "2026-11-13T20:48:15Z",
+     "message": "Job was active longer than specified deadline",
+     "reason": "DeadlineExceeded",
+     "status": "True",
+     "type": "Failed"
+    }
+   ],
+   "failed": 1,
+   "ready": 0,
+   "startTime": "2026-11-13T20:36:01Z",
+   "terminating": 0,
+   "uncountedTerminatedPods": {}
+  }
+ },
+ "pods": []
+}
