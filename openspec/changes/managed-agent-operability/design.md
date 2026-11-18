@@ -110,6 +110,8 @@ Diagnostics содержат connection/version/tool, policy verdict, latency, b
 
 Stdio, arbitrary process execution в server, управление полным ресурсным пространством/prompts, wildcard tools по умолчанию и перенос private conversation в upstream не входят V1. Альтернатива — передать worker список URL/секретов и платформенный token: проще, но обходится control boundary и общий аудит; отвергнуто.
 
-## Решение по общему active-time budget
+## Решение по общему active-time budget (отменено 2026-11-18)
+
+**Отменено:** первый базовый прогон `delivery-benchmark` (2026-11-13) показал, что общий стенный бюджет цепочки урезает срок повтора до 171–868 с и убивает его посреди платного вызова; пользователь 2026-11-14 решил ограничивать цепочку только `max_attempts` (change `run-time-limits`, RTL-D3, REQ-RTL-003). Абзац ниже сохранён как история. Контроллер больше не шлёт `max_active_time_seconds`; серверный расчёт остаётся необязательным и не используется.
 
 Пользователь подтвердил: `deadline_seconds` корневого pinned profile — единый лимит активного времени всей managed retry chain. Для лимита суммируется только длительность каждого Agent Run от `started_at` до `finished_at`; пауза между Run, в том числе ожидание provider retry, не учитывается. Если timestamp любого Run в цепочке отсутствует, продолжение останавливается с durable диагностикой: неизвестное время не считается нулём. Cache не меняет этот лимит.

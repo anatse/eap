@@ -134,19 +134,12 @@ Deployment MUST объявлять режим prompt cache конкретног�
 
 ### Requirement: Worker останавливает бесполезное продолжение
 <!-- id: REQ-MAR-011 -->
-Worker MUST применять закреплённые profile limits по model rounds, tool calls и active time всей retry-цепочки и MUST останавливаться до следующего платного POST при повторах без изменения phase/source/evidence/publication. Retry MUST NOT обнулять накопленный расход цепочки; provider wait, допустимый reconcile и восстановление source MUST NOT считаться бесполезным повтором.
+Worker MUST применять закреплённые profile limits по model rounds и tool calls и MUST останавливаться до следующего платного POST при повторах без изменения phase/source/evidence/publication. Retry MUST NOT обнулять накопленный расход цепочки по rounds и tool calls; provider wait, допустимый reconcile и восстановление source MUST NOT считаться бесполезным повтором. Стенное время цепочки повторов MUST NOT быть причиной остановки или урезания срока повтора: срок повтора и его границы задаёт capability `run-time-limits` (REQ-RTL-001…003), цепочку ограничивает `max_attempts` профиля.
 
 #### Scenario: Повторения не меняют состояние работы
-- **WHEN** worker достигает закреплённого profile limit по rounds/calls/active time либо повторяет действия без прогресса phase/source/evidence/publication
+- **WHEN** worker достигает закреплённого profile limit по rounds/calls либо повторяет действия без прогресса phase/source/evidence/publication
 - **THEN** следующий платный POST останавливается с долговечной причиной, spent/remaining budget и допустимым next action
 - **AND** retry не обнуляет cumulative chain accounting, а provider wait, допустимый reconcile и восстановление source не объявляются автоматически бесполезным повтором
-
-#### Scenario: Общий active-time deadline учитывает всю retry-цепочку
-- **WHEN** сумма `finished_at - started_at` всех Run цепочки достигает закреплённого `deadline_seconds`
-- **THEN** worker останавливается до следующего model POST с долговечной диагностикой накопленного и оставшегося active time
-- **AND** ожидание provider между Run не входит в сумму, а неизвестные timestamps останавливают retry с диагностикой
-<!-- acceptance: required -->
-<!-- verify: context=ci/managed-retry-active-time; command=cargo test --locked -p server managed_retry_tests::active_time_ -- -->
 
 ### Requirement: Proposal исправляется точечно
 <!-- id: REQ-MAR-012 -->
