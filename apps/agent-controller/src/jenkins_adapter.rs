@@ -764,7 +764,7 @@ pipeline {
             runtime_class: None,
             cpu_limit: "100m".into(),
             memory_limit: "128Mi".into(),
-            deadline_seconds: 300,
+            deadline_seconds: 300, idle_seconds: 900,
         };
         let recovery = ResumedAgentRun {
             repo_id: "repo-live".into(),
