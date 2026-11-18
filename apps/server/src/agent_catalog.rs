@@ -387,6 +387,26 @@ mod tests {
         assert!(DispatchCatalog::from_json(&document).is_ok());
     }
 
+    /// run-time-limits 2.2 (REQ-RTL-001, REQ-RTL-002): the run limits are the profile's settings in the live catalog, the defaults
+    /// (900 s without progress, a 4 hour ceiling) when it names none, and the controller accepts the document.
+    #[test]
+    fn profile_run_limits_are_in_the_live_catalog_with_defaults() {
+        let before = catalog_after_a_profile_edit();
+        let mut after = before.clone();
+        let profile = after.iter_mut().find(|entity| entity.kind == CatalogKind::Profile).unwrap();
+        profile.version += 1;
+        profile.body["idle_seconds"] = json!(1_200);
+        profile.body["hard_ceiling_seconds"] = json!(21_600);
+
+        let old_catalog = build_test_catalog(&before, &HashSet::new());
+        let new_catalog = build_test_catalog(&after, &HashSet::new());
+
+        assert_eq!((old_catalog.profiles[0].idle_seconds, old_catalog.profiles[0].hard_ceiling_seconds), (900, 14_400));
+        assert_eq!((new_catalog.profiles[0].idle_seconds, new_catalog.profiles[0].hard_ceiling_seconds), (1_200, 21_600));
+        let parsed = DispatchCatalog::from_json(&serde_json::to_vec(&new_catalog).unwrap()).expect("the live controller accepts the limits");
+        assert_eq!((parsed.profiles[0].idle_seconds, parsed.profiles[0].hard_ceiling_seconds), (1_200, 21_600));
+    }
+
     #[test]
     fn profile_iteration_settings_are_in_the_live_catalog_and_change_its_etag() {
         let before = catalog_after_a_profile_edit();

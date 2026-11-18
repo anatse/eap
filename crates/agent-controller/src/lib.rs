@@ -263,6 +263,8 @@ fn profile_default_max_model_rounds() -> u32 { 32 }
 fn profile_default_max_tool_calls() -> u32 { 256 }
 fn profile_default_provider_retry_delay_seconds() -> u32 { 300 }
 fn profile_default_max_model_limit_wait_seconds() -> u32 { 172_800 }
+fn profile_default_idle_seconds() -> u64 { 900 }
+fn profile_default_hard_ceiling_seconds() -> u64 { 14_400 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -319,6 +321,13 @@ pub struct AgentProfile {
     /// REQ-ACI-025: the whole time the chain may wait on model limits (0 to 604800 s); zero: no wait.
     #[serde(default = "profile_default_max_model_limit_wait_seconds")]
     pub max_model_limit_wait_seconds: u32,
+    /// run-time-limits REQ-RTL-001: how long a run may show no sign of progress before it is stopped. Not a limit on how long it runs.
+    #[serde(default = "profile_default_idle_seconds")]
+    pub idle_seconds: u64,
+    /// run-time-limits REQ-RTL-002: the emergency ceiling of a Job (`activeDeadlineSeconds`), hours and not minutes; reaching it is a fault of
+    /// the stand, recorded as `job_deadline`, not an answer of the model.
+    #[serde(default = "profile_default_hard_ceiling_seconds")]
+    pub hard_ceiling_seconds: u64,
 }
 
 /// agent-coding-iteration REQ-ACI-018: a named, versioned sequence of
@@ -1285,7 +1294,7 @@ pub fn build_job_spec(
     if !profile.image_digest.contains("@sha256:") {
         return Err(ProfileError::InvalidImageDigest);
     }
-    if profile.deadline_seconds == 0 {
+    if profile.hard_ceiling_seconds == 0 {
         return Err(ProfileError::InvalidDeadline);
     }
     Ok(ManagedJobSpec {
@@ -1296,7 +1305,9 @@ pub fn build_job_spec(
         runtime_class: (profile.isolation == IsolationClass::Kata).then(|| "kata-qemu".into()),
         cpu_limit: profile.cpu_limit.clone(),
         memory_limit: profile.memory_limit.clone(),
-        deadline_seconds: profile.deadline_seconds,
+        // The Job's `activeDeadlineSeconds` is the emergency ceiling and nothing else (REQ-RTL-002); the profile's `deadline_seconds`
+        // stays what a run grant is bounded by.
+        deadline_seconds: profile.hard_ceiling_seconds,
     })
 }
 
@@ -1772,8 +1783,33 @@ mod tests {
             advisor_consultations_per_attempt: 1,
             max_model_rounds: 32,
             max_tool_calls: 256,
-            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800,
+            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800, idle_seconds: 900, hard_ceiling_seconds: 14_400,
         }
+    }
+
+    /// run-time-limits 2.2 (REQ-RTL-002): the Job's `activeDeadlineSeconds` is the profile's emergency ceiling, hours and not the 30 minutes
+    /// that killed 10 of the 24 trials of the first baseline run; a change of the profile's field changes the Job with no rebuild.
+    #[test]
+    fn a_job_deadline_is_the_hard_ceiling_of_its_profile() {
+        let mut selected = profile("coding", 1, true, IsolationClass::Standard);
+        selected.deadline_seconds = 1_800;
+        selected.hard_ceiling_seconds = 14_400;
+        let selection = |profile: AgentProfile| ProfileSelection { profile, excluded: Vec::new(), unmatched_optional_capabilities: Vec::new() };
+        assert_eq!(build_job_spec("op", &selection(selected.clone())).unwrap().deadline_seconds, 14_400);
+        selected.hard_ceiling_seconds = 5_000;
+        assert_eq!(build_job_spec("op", &selection(selected.clone())).unwrap().deadline_seconds, 5_000, "the field of the profile, not a constant");
+        selected.hard_ceiling_seconds = 0;
+        assert_eq!(build_job_spec("op", &selection(selected)).unwrap_err(), ProfileError::InvalidDeadline);
+    }
+
+    /// A profile that names no limits runs with the defaults the change recommends (900 s without progress, a 4 hour ceiling).
+    #[test]
+    fn a_profile_that_names_no_run_limits_gets_the_defaults() {
+        let mut value = serde_json::to_value(profile("coding", 3, true, IsolationClass::Standard)).unwrap();
+        value.as_object_mut().unwrap().remove("idle_seconds");
+        value.as_object_mut().unwrap().remove("hard_ceiling_seconds");
+        let parsed: AgentProfile = serde_json::from_value(value).unwrap();
+        assert_eq!((parsed.idle_seconds, parsed.hard_ceiling_seconds), (900, 14_400));
     }
 
     #[test]
