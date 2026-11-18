@@ -1162,6 +1162,8 @@ pub struct ManagedJobSpec {
     pub cpu_limit: String,
     pub memory_limit: String,
     pub deadline_seconds: u64,
+    /// run-time-limits REQ-RTL-001: how long the worker may see no progress of a command before it stops it.
+    pub idle_seconds: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1294,7 +1296,7 @@ pub fn build_job_spec(
     if !profile.image_digest.contains("@sha256:") {
         return Err(ProfileError::InvalidImageDigest);
     }
-    if profile.hard_ceiling_seconds == 0 {
+    if profile.hard_ceiling_seconds == 0 || profile.idle_seconds == 0 {
         return Err(ProfileError::InvalidDeadline);
     }
     Ok(ManagedJobSpec {
@@ -1308,6 +1310,7 @@ pub fn build_job_spec(
         // The Job's `activeDeadlineSeconds` is the emergency ceiling and nothing else (REQ-RTL-002); the profile's `deadline_seconds`
         // stays what a run grant is bounded by.
         deadline_seconds: profile.hard_ceiling_seconds,
+        idle_seconds: profile.idle_seconds,
     })
 }
 
@@ -1797,7 +1800,9 @@ mod tests {
         let selection = |profile: AgentProfile| ProfileSelection { profile, excluded: Vec::new(), unmatched_optional_capabilities: Vec::new() };
         assert_eq!(build_job_spec("op", &selection(selected.clone())).unwrap().deadline_seconds, 14_400);
         selected.hard_ceiling_seconds = 5_000;
-        assert_eq!(build_job_spec("op", &selection(selected.clone())).unwrap().deadline_seconds, 5_000, "the field of the profile, not a constant");
+        selected.idle_seconds = 1_234;
+        let built = build_job_spec("op", &selection(selected.clone())).unwrap();
+        assert_eq!((built.deadline_seconds, built.idle_seconds), (5_000, 1_234), "the fields of the profile, not constants");
         selected.hard_ceiling_seconds = 0;
         assert_eq!(build_job_spec("op", &selection(selected)).unwrap_err(), ProfileError::InvalidDeadline);
     }

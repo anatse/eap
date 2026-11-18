@@ -1168,6 +1168,7 @@ impl KubernetesJobClient {
         worker_config.stage_skillsets = resolved_skillsets
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(serde_json::Value::to_string);
+        apply_run_limits(&mut worker_config, &spec);
         worker_config.worker_mode = worker_mode_for(role).into();
         worker_config.max_model_rounds = max_model_rounds;
         worker_config.max_tool_calls = max_tool_calls;
@@ -1414,6 +1415,7 @@ impl KubernetesJobClient {
             worker_platform_base_url,
             Some(&recovery.task_prompt),
         )?;
+        apply_run_limits(&mut worker_config, spec);
         worker_config.max_model_rounds = recovery.max_model_rounds;
         worker_config.max_tool_calls = recovery.max_tool_calls;
         let task = PlatformTaskClient::task_details(platform, &recovery.repo_id, &recovery.task_id).await?;
@@ -3780,6 +3782,16 @@ fn retry_job_profile(base: agent_controller_core::ProfileSelection, _retry: &Man
     base
 }
 
+/// The limits of a run the worker enforces, from the Job spec the profile built (run-time-limits REQ-RTL-001, REQ-RTL-002): a command that
+/// shows no progress is stopped after the profile's `idle_seconds`, and a command that shows progress is not stopped by time at all before the
+/// Job's own ceiling. A hard cap the controller's deployment names stays as set.
+fn apply_run_limits(worker_config: &mut ManagedWorkerConfig, spec: &agent_controller_core::ManagedJobSpec) {
+    worker_config.command_timeout_seconds = spec.idle_seconds.to_string();
+    if worker_config.command_hard_cap_seconds.is_none() {
+        worker_config.command_hard_cap_seconds = Some(spec.deadline_seconds.to_string());
+    }
+}
+
 async fn reconcile_managed_retries(
     client: &PlatformTaskClient,
     adapter: &impl AgentExecutionAdapter,
@@ -5011,7 +5023,7 @@ mod tests {
             runtime_class: None,
             cpu_limit: "100m".into(),
             memory_limit: "256Mi".into(),
-            deadline_seconds: 60,
+            deadline_seconds: 60, idle_seconds: 900,
         };
         let env_with = |hard_cap: Option<&'static str>| {
             move |name: &str| if name == "APP_WORKER_COMMAND_HARD_CAP_SECONDS" { hard_cap.map(str::to_owned) } else { stale_env(name) }
@@ -5494,7 +5506,7 @@ mod tests {
     fn test_job_spec() -> agent_controller_core::ManagedJobSpec {
         agent_controller_core::ManagedJobSpec {
             name: "managed-job".into(), operation_key: "managed:repo:task".into(), image_digest: "registry.example/agent@sha256:abc".into(),
-            service_account: "agent-runner".into(), runtime_class: None, cpu_limit: "100m".into(), memory_limit: "256Mi".into(), deadline_seconds: 60,
+            service_account: "agent-runner".into(), runtime_class: None, cpu_limit: "100m".into(), memory_limit: "256Mi".into(), deadline_seconds: 60, idle_seconds: 900,
         }
     }
 
@@ -5749,6 +5761,28 @@ mod tests {
         assert_eq!(built.profile.deadline_seconds, 1_800);
     }
 
+    /// run-time-limits 2.3 (REQ-RTL-001): the worker of a Job stops a command after the profile's `idle_seconds` without progress and lets a
+    /// command that keeps making progress run until the Job's ceiling; the first run of 2026-11-13 had an hour's cap and a 300 s idle limit set
+    /// for every profile alike.
+    #[test]
+    fn a_job_worker_gets_the_idle_limit_of_the_profile_and_no_wall_cap_below_the_ceiling() {
+        let deployment = deployment_for_test("ollama-json-content-v1");
+        let mut spec = test_job_spec();
+        spec.idle_seconds = 1_200;
+        spec.deadline_seconds = 14_400;
+        let env_of = |hard_cap: Option<&'static str>, spec: &agent_controller_core::ManagedJobSpec| {
+            let env = move |name: &str| if name == "APP_WORKER_COMMAND_HARD_CAP_SECONDS" { hard_cap.map(str::to_owned) } else { None };
+            let mut config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment, &env).unwrap();
+            apply_run_limits(&mut config, spec);
+            (config.command_timeout_seconds, config.command_hard_cap_seconds)
+        };
+
+        assert_eq!(env_of(None, &spec), ("1200".to_owned(), Some("14400".to_owned())), "no cap of the deployment: the ceiling is the only wall");
+        assert_eq!(env_of(Some("7200"), &spec), ("1200".to_owned(), Some("7200".to_owned())), "a cap the controller's deployment names stays as set");
+        spec.idle_seconds = 300;
+        assert_eq!(env_of(None, &spec).0, "300", "the idle limit is the field of the profile");
+    }
+
     /// REQ-ACI-011: the profile's pause before a provider retry travels with the reservation, so the platform sets
     /// the retry's `not_before` from the profile the chain runs on.
     #[tokio::test]
@@ -5866,7 +5900,7 @@ mod tests {
             runtime_class: Some("kata-qemu".into()),
             cpu_limit: "1".into(),
             memory_limit: "512Mi".into(),
-            deadline_seconds: 60,
+            deadline_seconds: 60, idle_seconds: 900,
         };
         let manifest =
             serde_json::to_value(job_manifest_with_secret(&spec, "agent-recovery-run")).unwrap();
@@ -5894,7 +5928,7 @@ mod tests {
             runtime_class: None,
             cpu_limit: "100m".into(),
             memory_limit: "256Mi".into(),
-            deadline_seconds: 60,
+            deadline_seconds: 60, idle_seconds: 900,
         };
         let worker_config = ManagedWorkerConfig {
             platform_url: "https://platform.internal:8080".into(),
@@ -5996,7 +6030,7 @@ mod tests {
             runtime_class: None,
             cpu_limit: "100m".into(),
             memory_limit: "256Mi".into(),
-            deadline_seconds: 60,
+            deadline_seconds: 60, idle_seconds: 900,
         };
         let worker_config = ManagedWorkerConfig {
             platform_url: "https://platform.internal:8080".into(),
@@ -6063,7 +6097,7 @@ mod tests {
             runtime_class: None,
             cpu_limit: "100m".into(),
             memory_limit: "256Mi".into(),
-            deadline_seconds: 60,
+            deadline_seconds: 60, idle_seconds: 900,
         };
         let mut deployment = deployment_for_test("ollama-json-content-v1");
         deployment.skills = Some(agent_controller_core::SkillProfile { max_chars: 4000, form: agent_controller_core::SkillForm::JsonCall, tools: None, notes: Some("For requirements use the requirement search.".into()), write_deadline_rounds: None, file_page_chars: None });
@@ -6085,7 +6119,7 @@ mod tests {
             runtime_class: None,
             cpu_limit: "100m".into(),
             memory_limit: "256Mi".into(),
-            deadline_seconds: 60,
+            deadline_seconds: 60, idle_seconds: 900,
         };
         let env_names = |deployment: &agent_controller_core::ModelDeployment| {
             let mut config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), deployment, &stale_env).unwrap();
@@ -6116,7 +6150,7 @@ mod tests {
             runtime_class: None,
             cpu_limit: "100m".into(),
             memory_limit: "256Mi".into(),
-            deadline_seconds: 60,
+            deadline_seconds: 60, idle_seconds: 900,
         };
         let env = |deployment: &agent_controller_core::ModelDeployment| {
             let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), deployment, &stale_env).unwrap();
@@ -6145,7 +6179,7 @@ mod tests {
             runtime_class: None,
             cpu_limit: "100m".into(),
             memory_limit: "256Mi".into(),
-            deadline_seconds: 60,
+            deadline_seconds: 60, idle_seconds: 900,
         };
         let env = |deployment: &agent_controller_core::ModelDeployment| {
             let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), deployment, &stale_env).unwrap();
@@ -6174,7 +6208,7 @@ mod tests {
             runtime_class: None,
             cpu_limit: "100m".into(),
             memory_limit: "256Mi".into(),
-            deadline_seconds: 60,
+            deadline_seconds: 60, idle_seconds: 900,
         };
         let env = |deployment: &agent_controller_core::ModelDeployment| {
             let config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), deployment, &stale_env).unwrap();
@@ -6208,7 +6242,7 @@ mod tests {
         let catalog = agent_controller_core::DispatchCatalog { processes: vec![weak_cycle.clone()], ..Default::default() };
         let spec = agent_controller_core::ManagedJobSpec {
             name: "managed-job-process".into(), operation_key: "managed:repo:process".into(), image_digest: "registry.example/agent@sha256:abc".into(),
-            service_account: "agent-runner".into(), runtime_class: None, cpu_limit: "100m".into(), memory_limit: "256Mi".into(), deadline_seconds: 60,
+            service_account: "agent-runner".into(), runtime_class: None, cpu_limit: "100m".into(), memory_limit: "256Mi".into(), deadline_seconds: 60, idle_seconds: 900,
         };
         let variable = |process: Option<String>| {
             let mut config = ManagedWorkerConfig::for_deployment_with("https://p", Some("do it"), &deployment_for_test("ollama-json-content-v1"), &stale_env).unwrap();
@@ -6295,7 +6329,7 @@ mod tests {
             runtime_class: None,
             cpu_limit: "1".into(),
             memory_limit: "512Mi".into(),
-            deadline_seconds: 60,
+            deadline_seconds: 60, idle_seconds: 900,
         };
         let recovery: ResumedAgentRun = serde_json::from_value(serde_json::json!({
             "repo_id": "repo-1",
