@@ -178,6 +178,8 @@ up() {
         --from-literal=model-gateway-url="${APP_MODEL_GATEWAY_URL:-}" \
         --from-literal=worker-model-secret-key=api_key \
         --from-literal=worker-task-prompt="${APP_WORKER_TASK_PROMPT:-}" \
+        --from-literal=worker-test-postgres-repositories="${APP_WORKER_TEST_POSTGRES_REPOSITORIES:-}" \
+        --from-literal=worker-test-postgres-image="${APP_WORKER_TEST_POSTGRES_IMAGE:-}" \
         --from-literal=worker-check-command="$APP_WORKER_CHECK_COMMAND" \
         --from-literal=worker-allowed-commands="${APP_WORKER_ALLOWED_COMMANDS:-cargo,git}" \
         --from-literal=worker-command-timeout-seconds="${APP_WORKER_COMMAND_TIMEOUT_SECONDS:-300}" \

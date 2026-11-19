@@ -1971,6 +1971,20 @@ fn job_manifest_for_run(
         .as_array_mut()
         .expect("managed Job environment is an array")
         .retain(|entry| !(entry["value"].is_null() && matches!(entry["name"].as_str(), Some("AGENT_WORKER_VALIDATION_IMAGE" | "AGENT_WORKER_EVIDENCE_TEST_COMMAND" | "AGENT_WORKER_PROCESS"))));
+    if let (Ok(repositories), Ok(image)) = (
+        std::env::var("APP_WORKER_TEST_POSTGRES_REPOSITORIES"),
+        std::env::var("APP_WORKER_TEST_POSTGRES_IMAGE"),
+    ) {
+        if repositories.split(',').any(|id| id.trim() == repo_id) {
+            if image.rsplit_once("@sha256:").is_some_and(|(name, digest)| {
+                !name.is_empty() && digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }) {
+                add_test_postgres(&mut body.data["spec"]["template"]["spec"], &image);
+            } else {
+                tracing::error!("APP_WORKER_TEST_POSTGRES_IMAGE must be pinned by SHA-256 digest");
+            }
+        }
+    }
     if let Some(deployment) = &worker_config.deployment_trace {
         body.metadata
             .annotations
@@ -1985,6 +1999,36 @@ fn job_manifest_for_run(
             worker_config.skills.clone().unwrap_or_else(|| "none".into()),
         );
     body
+}
+
+fn add_test_postgres(pod: &mut serde_json::Value, image: &str) {
+    let security = serde_json::json!({
+        "runAsNonRoot": true, "runAsUser": 999, "runAsGroup": 999,
+        "allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
+        "capabilities": {"drop": ["ALL"]}
+    });
+    pod["securityContext"]["fsGroup"] = serde_json::json!(999);
+    pod["volumes"].as_array_mut().expect("managed Job volumes").push(serde_json::json!({
+        "name": "test-postgres", "emptyDir": {"sizeLimit": "2Gi"}
+    }));
+    pod["initContainers"] = serde_json::json!([
+        {
+            "name": "test-postgres", "image": image, "restartPolicy": "Always",
+            "securityContext": security,
+            "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"cpu": "1", "memory": "512Mi"}},
+            "volumeMounts": [{"name": "test-postgres", "mountPath": "/tmp"}],
+            "command": ["sh", "-ec", "if [ ! -s /tmp/data/PG_VERSION ]; then initdb -D /tmp/data -U validation --auth=trust --no-locale; fi; exec postgres -D /tmp/data -c listen_addresses=127.0.0.1 -c unix_socket_directories=/tmp"],
+            "startupProbe": {"exec": {"command": ["pg_isready", "-h", "127.0.0.1", "-U", "validation"]}, "periodSeconds": 2, "failureThreshold": 30}
+        },
+        {
+            "name": "test-postgres-preflight", "image": image, "securityContext": security,
+            "command": ["timeout", "15s", "psql", "-X", "-h", "127.0.0.1", "-U", "validation", "-d", "postgres", "-v", "ON_ERROR_STOP=1",
+                "-c", "BEGIN; CREATE EXTENSION vector; CREATE EXTENSION ltree; ROLLBACK;"]
+        }
+    ]);
+    pod["containers"][0]["env"].as_array_mut().expect("managed Job environment").push(serde_json::json!({
+        "name": "TEST_PG_MAINTENANCE_URL", "value": "postgres://validation@127.0.0.1:5432/postgres"
+    }));
 }
 
 fn job_manifest_with_secret(
