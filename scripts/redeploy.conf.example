@@ -19,6 +19,9 @@ redeploy_env() {
             export APP_MODEL_GATEWAY_URL=http://10.105.166.203:8081
             ;;
         agents | gateway)
+            # Optional disposable Postgres for managed workers in benchmark repositories.
+            # export APP_WORKER_TEST_POSTGRES_REPOSITORIES=repo-uuid-1,repo-uuid-2
+            # export APP_WORKER_TEST_POSTGRES_IMAGE=docker.io/pgvector/pgvector@sha256:<digest>
             export APP_AGENT_CONTROLLER_TOKEN APP_WORKER_MODEL_API_KEY
             APP_AGENT_CONTROLLER_TOKEN=$($K get secret agent-controller-token -o jsonpath='{.data.token}' | base64 -d)
             APP_WORKER_MODEL_API_KEY=$($K get secret agent-worker-model-credentials -o jsonpath='{.data.api_key}' | base64 -d)

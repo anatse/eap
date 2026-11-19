@@ -164,6 +164,18 @@ spec:
                 configMapKeyRef:
                   name: agent-controller-config
                   key: worker-task-prompt
+            - name: APP_WORKER_TEST_POSTGRES_REPOSITORIES
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-test-postgres-repositories
+                  optional: true
+            - name: APP_WORKER_TEST_POSTGRES_IMAGE
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-test-postgres-image
+                  optional: true
             - name: APP_WORKER_CHECK_COMMAND
               valueFrom:
                 configMapKeyRef:
