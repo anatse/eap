@@ -1,0 +1,468 @@
+{
+ "set_version": "v1",
+ "config": {
+  "deployment_id": "924e1634-31a1-4631-9d52-36cabf8fbdd9",
+  "deployment_version": 11,
+  "platform_snapshot_digest": "95b9f38f40626890f48548d69cca123d2285b058dd1b978fab7ebc5edbd35a80",
+  "process_definition_version": "unobserved",
+  "profile_id": "openai-compatible-coding-worker",
+  "profile_version": 70,
+  "set_version": "v1",
+  "tool_commit": "1f2ddbae8c8840639c938dad329aef018e9007d2",
+  "tool_list_hash": "unobserved",
+  "worker_image_digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd"
+ },
+ "overall": {
+  "trials": 24,
+  "accepted": 0,
+  "share": "0 из 24",
+  "total_credit": 276.72,
+  "unknown_credit_runs": [
+   "66b514ca-b901-4fef-863e-9c0944a6c530",
+   "087ab5ce-94e0-4af8-a7c0-6e7fac7347ef",
+   "bd96e06c-c23d-470c-99b1-312de35c0013",
+   "8fa958de-4e11-49de-a7cd-97e85740c815",
+   "f5c07f21-1243-429f-b7af-7f599996d951",
+   "42338930-4c61-4ea9-a7e4-78d0bad41bf3",
+   "eb13f52e-d542-4806-a7da-184f8f646f79",
+   "51b9afdc-66e2-449b-8106-03941f6aa2d0",
+   "7a633efe-7a13-4faa-a542-8a0f29c4623a",
+   "de7ab82a-c8f7-4a5d-8433-47a5875b2632",
+   "41238100-29ad-4eb8-ae64-a075beac7978",
+   "a03ce57b-eaa4-4c1f-a6d8-fea6dfeae9e3",
+   "d7405b33-c40e-4e5c-8b1b-82f9a98980b8",
+   "bcb79784-b922-4731-96c7-a269410bd4a3",
+   "a32b3cb8-9e4d-42d3-b314-0b030051313a",
+   "852d9cb4-a71a-4f0b-b76f-a974b447d161",
+   "7b2bda83-3c0a-4221-ae1f-c0edbd22369b",
+   "dbb58c31-68e2-4f0c-9296-d6ff9fe4b951",
+   "78651c37-29ab-40fc-9533-9e0d79549cf2",
+   "1f308490-19e1-4730-b8fd-ff025eed6a03",
+   "36d023ce-12af-47dd-a07d-aeecf0dbaed3",
+   "30a2841a-ff18-4618-9ee4-db383d3973b2",
+   "5dd40a5f-8570-4e62-8e82-67937acf06de",
+   "df90e117-c2e9-4ce9-81b7-0f90eea509b0",
+   "383b5a4b-5de3-4b34-8f88-8ab4bc1b7bcc",
+   "d42e037e-6e88-497a-bcec-af54b578432b",
+   "bc2ed546-b9e0-4c05-8df8-335dd0b320a3",
+   "d61b0d03-30b7-4eee-9ac0-805df3423366",
+   "2cf013b3-e869-445d-9be4-bf2e647eca7e",
+   "cff7e6ef-3613-4bc0-9969-be0ecb82cc5e"
+  ],
+  "cost_per_accepted": null,
+  "cost_is_lower_bound": true,
+  "trial_verdicts": [
+   {
+    "task_id": "14aada72-4acf-4a1a-a0d2-3d7f09de548f",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "dd31e27e-153e-4314-9367-ae5ace324b87",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "98435c2e-86d3-4089-b416-ff0f8f95fdbf",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "1f342701-4080-434f-886a-deeaf5a9380f",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "db8f0f0f-8fb8-4868-ab14-ee6e7a7e027e",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "0c1306a6-81a8-49ac-b028-2c59132aa474",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "0843617f-469f-443c-b736-f6e755b918aa",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "d230f685-1cf3-4cf6-ba2c-77c1b8f9d117",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "16c252cf-b441-49cd-b4d2-d838f2ca24b2",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "4b84e786-94da-476e-89ad-a88d4b00717b",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "321b62ec-3199-4bd2-b40c-64478e5bbd9c",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "059c321d-e354-4005-8741-dc7f27c01ea3",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "0fb7a042-4231-43f4-a810-0848fe562a0b",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "e9f68619-4475-444a-bf63-137b004297f4",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "425cb941-d5d8-4019-b797-657a250d4299",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "f679af03-1ac8-43cd-905c-f4380c6b7628",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "ed9838a9-d73c-4f8c-884a-10be2b58af54",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "e0b0b48c-8348-4b0a-87ca-1ee6796c6410",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "9bb9efee-f73f-4856-84d1-ba4ee94f614b",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "2722632b-bcc9-48f6-b782-3831483dfc05",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "b4f2e68f-ea9d-4815-b2ed-437a06cc9fac",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "01ff636e-a140-4393-9fe3-9458f90e74f6",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "66a7dcf6-9fbb-4e93-b098-27972db2267d",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "93c23e3d-ba56-4a9d-9514-527fc21905e3",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   }
+  ]
+ },
+ "groups": {
+  "поведение": {
+   "trials": 6,
+   "accepted": 0,
+   "share": "0 из 6",
+   "total_credit": 66.42,
+   "unknown_credit_runs": [
+    "66b514ca-b901-4fef-863e-9c0944a6c530",
+    "087ab5ce-94e0-4af8-a7c0-6e7fac7347ef",
+    "bd96e06c-c23d-470c-99b1-312de35c0013",
+    "8fa958de-4e11-49de-a7cd-97e85740c815",
+    "a03ce57b-eaa4-4c1f-a6d8-fea6dfeae9e3",
+    "d7405b33-c40e-4e5c-8b1b-82f9a98980b8",
+    "dbb58c31-68e2-4f0c-9296-d6ff9fe4b951",
+    "78651c37-29ab-40fc-9533-9e0d79549cf2",
+    "1f308490-19e1-4730-b8fd-ff025eed6a03"
+   ],
+   "cost_per_accepted": null,
+   "cost_is_lower_bound": true,
+   "trial_verdicts": [
+    {
+     "task_id": "14aada72-4acf-4a1a-a0d2-3d7f09de548f",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "dd31e27e-153e-4314-9367-ae5ace324b87",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "16c252cf-b441-49cd-b4d2-d838f2ca24b2",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "4b84e786-94da-476e-89ad-a88d4b00717b",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "ed9838a9-d73c-4f8c-884a-10be2b58af54",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "e0b0b48c-8348-4b0a-87ca-1ee6796c6410",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    }
+   ]
+  },
+  "имя названо": {
+   "trials": 0,
+   "accepted": 0,
+   "share": "0 из 0",
+   "total_credit": 0,
+   "unknown_credit_runs": [],
+   "cost_per_accepted": null,
+   "cost_is_lower_bound": false,
+   "trial_verdicts": []
+  },
+  "имя не названо": {
+   "trials": 18,
+   "accepted": 0,
+   "share": "0 из 18",
+   "total_credit": 210.3,
+   "unknown_credit_runs": [
+    "f5c07f21-1243-429f-b7af-7f599996d951",
+    "42338930-4c61-4ea9-a7e4-78d0bad41bf3",
+    "eb13f52e-d542-4806-a7da-184f8f646f79",
+    "51b9afdc-66e2-449b-8106-03941f6aa2d0",
+    "7a633efe-7a13-4faa-a542-8a0f29c4623a",
+    "de7ab82a-c8f7-4a5d-8433-47a5875b2632",
+    "41238100-29ad-4eb8-ae64-a075beac7978",
+    "bcb79784-b922-4731-96c7-a269410bd4a3",
+    "a32b3cb8-9e4d-42d3-b314-0b030051313a",
+    "852d9cb4-a71a-4f0b-b76f-a974b447d161",
+    "7b2bda83-3c0a-4221-ae1f-c0edbd22369b",
+    "36d023ce-12af-47dd-a07d-aeecf0dbaed3",
+    "30a2841a-ff18-4618-9ee4-db383d3973b2",
+    "5dd40a5f-8570-4e62-8e82-67937acf06de",
+    "df90e117-c2e9-4ce9-81b7-0f90eea509b0",
+    "383b5a4b-5de3-4b34-8f88-8ab4bc1b7bcc",
+    "d42e037e-6e88-497a-bcec-af54b578432b",
+    "bc2ed546-b9e0-4c05-8df8-335dd0b320a3",
+    "d61b0d03-30b7-4eee-9ac0-805df3423366",
+    "2cf013b3-e869-445d-9be4-bf2e647eca7e",
+    "cff7e6ef-3613-4bc0-9969-be0ecb82cc5e"
+   ],
+   "cost_per_accepted": null,
+   "cost_is_lower_bound": true,
+   "trial_verdicts": [
+    {
+     "task_id": "98435c2e-86d3-4089-b416-ff0f8f95fdbf",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "1f342701-4080-434f-886a-deeaf5a9380f",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "db8f0f0f-8fb8-4868-ab14-ee6e7a7e027e",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "0c1306a6-81a8-49ac-b028-2c59132aa474",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "0843617f-469f-443c-b736-f6e755b918aa",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "d230f685-1cf3-4cf6-ba2c-77c1b8f9d117",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "321b62ec-3199-4bd2-b40c-64478e5bbd9c",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "059c321d-e354-4005-8741-dc7f27c01ea3",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "0fb7a042-4231-43f4-a810-0848fe562a0b",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "e9f68619-4475-444a-bf63-137b004297f4",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "425cb941-d5d8-4019-b797-657a250d4299",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "f679af03-1ac8-43cd-905c-f4380c6b7628",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "9bb9efee-f73f-4856-84d1-ba4ee94f614b",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "2722632b-bcc9-48f6-b782-3831483dfc05",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "b4f2e68f-ea9d-4815-b2ed-437a06cc9fac",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "01ff636e-a140-4393-9fe3-9458f90e74f6",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "66a7dcf6-9fbb-4e93-b098-27972db2267d",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "93c23e3d-ba56-4a9d-9514-527fc21905e3",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    }
+   ]
+  }
+ },
+ "mixed": false,
+ "findings": [],
+ "unverified": [
+  "platform_snapshot_digest",
+  "process_definition_version",
+  "set_version",
+  "tool_commit",
+  "tool_list_hash"
+ ]
+}

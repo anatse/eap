@@ -58,6 +58,9 @@ def append(path, event):
         os.fsync(handle.fileno())
 
 
+WAITING_HUMAN = "waiting_human"
+
+
 def settled(history, last_run):
     """The chain of a trial is over when its last attempt is terminal and the history holds no retry scheduled after that run finished."""
     if last_run["status"] not in chain.TERMINAL:
@@ -161,6 +164,13 @@ def await_chain(platform, ledger, slot, repo, task_id, deadline, poll, clock=tim
                 stable = (main[-1]["id"], clock())
             if clock() - stable[1] >= grace:
                 return True
+        elif main and main[-1]["status"] == WAITING_HUMAN:
+            # The agent stopped and asked a person; nobody answers inside a baseline, so the trial is recorded "no terminal" (REQ-DBM-005)
+            # once the wait has outlived the grace, not after the whole trial deadline.
+            if stable is None or stable[0] != main[-1]["id"]:
+                stable = (main[-1]["id"], clock())
+            if clock() - stable[1] >= grace:
+                return False
         else:
             stable = None
         if clock() >= deadline:

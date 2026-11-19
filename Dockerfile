@@ -281,7 +281,7 @@ RUN for member in apps/*/ crates/*/; do \
       mkdir -p "$member/src" && : > "$member/src/lib.rs" && echo 'fn main() {}' > "$member/src/main.rs"; \
     done \
     && mkdir -p apps/agent-controller/src/bin && echo 'fn main() {}' > apps/agent-controller/src/bin/agent-worker.rs \
-    && cargo test -p agent-controller --no-run \
+    && cargo test -p agent-controller -p server --no-run \
     && rm -rf "$CARGO_TARGET_DIR/debug/incremental" \
     && chmod -R a+rwX "$CARGO_TARGET_DIR"
 

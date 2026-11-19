@@ -1,0 +1,162 @@
+{
+ "set_version": "v1",
+ "config": {
+  "deployment_id": "924e1634-31a1-4631-9d52-36cabf8fbdd9",
+  "deployment_version": 11,
+  "platform_snapshot_digest": "95b9f38f40626890f48548d69cca123d2285b058dd1b978fab7ebc5edbd35a80",
+  "process_definition_version": "unobserved",
+  "profile_id": "openai-compatible-coding-worker",
+  "profile_version": 69,
+  "set_version": "v1",
+  "tool_commit": "9530119c51dd5a2ab9d5f6d57b5e24e407697916",
+  "tool_list_hash": "unobserved",
+  "worker_image_digest": "localhost:5000/agents/managed-agent-worker@sha256:7a0f457816efbe6de4b32184a7f02a2634d77761209da11abcae487edd49d057"
+ },
+ "overall": {
+  "trials": 5,
+  "accepted": 0,
+  "share": "0 из 5",
+  "total_credit": 75.82,
+  "unknown_credit_runs": [
+   "27bdc783-8713-4dec-92c5-030533b0e834",
+   "844d56a1-b7a4-4fa1-a9b3-19b17c352852",
+   "8b24fb35-db2d-42df-ad40-80750cef326b",
+   "8eabe8ee-f191-45a6-bc1a-59d9e35aeed2",
+   "9b3e6845-1391-43a8-8ae0-2e6b36c10e29",
+   "67f279ce-2c8e-41c5-95cb-a96ef34631b9",
+   "881867a7-d5e0-41f1-bde6-73d44e930505",
+   "b45d8bf4-82e1-4443-9b14-f6dd6996c375",
+   "a6ebe347-d648-45d8-8831-7e634835847c",
+   "c7af246f-d948-42cc-a1cb-8f49e8b9299d"
+  ],
+  "cost_per_accepted": null,
+  "cost_is_lower_bound": true,
+  "trial_verdicts": [
+   {
+    "task_id": "f4106748-2337-4438-942d-0c18aadcc3df",
+    "accepted": false,
+    "reason": "нет терминала",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "3d3bc553-6bfc-4cb3-824d-287245c15f20",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "1ba2e858-375e-480c-aaef-c8c7470b4f23",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "fdc05940-b08a-47d1-ad90-763c043d98bc",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   },
+   {
+    "task_id": "511aa640-5963-49a0-878f-400f0d1d4f73",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   }
+  ]
+ },
+ "groups": {
+  "поведение": {
+   "trials": 2,
+   "accepted": 0,
+   "share": "0 из 2",
+   "total_credit": 23.73,
+   "unknown_credit_runs": [
+    "27bdc783-8713-4dec-92c5-030533b0e834",
+    "844d56a1-b7a4-4fa1-a9b3-19b17c352852"
+   ],
+   "cost_per_accepted": null,
+   "cost_is_lower_bound": true,
+   "trial_verdicts": [
+    {
+     "task_id": "f4106748-2337-4438-942d-0c18aadcc3df",
+     "accepted": false,
+     "reason": "нет терминала",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "3d3bc553-6bfc-4cb3-824d-287245c15f20",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    }
+   ]
+  },
+  "имя названо": {
+   "trials": 0,
+   "accepted": 0,
+   "share": "0 из 0",
+   "total_credit": 0,
+   "unknown_credit_runs": [],
+   "cost_per_accepted": null,
+   "cost_is_lower_bound": false,
+   "trial_verdicts": []
+  },
+  "имя не названо": {
+   "trials": 3,
+   "accepted": 0,
+   "share": "0 из 3",
+   "total_credit": 52.09,
+   "unknown_credit_runs": [
+    "8b24fb35-db2d-42df-ad40-80750cef326b",
+    "8eabe8ee-f191-45a6-bc1a-59d9e35aeed2",
+    "9b3e6845-1391-43a8-8ae0-2e6b36c10e29",
+    "67f279ce-2c8e-41c5-95cb-a96ef34631b9",
+    "881867a7-d5e0-41f1-bde6-73d44e930505",
+    "b45d8bf4-82e1-4443-9b14-f6dd6996c375",
+    "a6ebe347-d648-45d8-8831-7e634835847c",
+    "c7af246f-d948-42cc-a1cb-8f49e8b9299d"
+   ],
+   "cost_per_accepted": null,
+   "cost_is_lower_bound": true,
+   "trial_verdicts": [
+    {
+     "task_id": "1ba2e858-375e-480c-aaef-c8c7470b4f23",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "fdc05940-b08a-47d1-ad90-763c043d98bc",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    },
+    {
+     "task_id": "511aa640-5963-49a0-878f-400f0d1d4f73",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    }
+   ]
+  }
+ },
+ "mixed": false,
+ "findings": [],
+ "unverified": [
+  "platform_snapshot_digest",
+  "process_definition_version",
+  "set_version",
+  "tool_commit",
+  "tool_list_hash"
+ ]
+}

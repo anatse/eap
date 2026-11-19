@@ -205,6 +205,23 @@ class BaselineTest(unittest.TestCase):
         self.assertTrue(done)
         self.assertEqual(platform.polls >= 5, True, platform.polls)  # r2 had to be seen settled and stay so for the grace, not r1 at the first poll
 
+    def test_a_chain_waiting_for_a_person_is_recorded_no_terminal_after_the_grace_not_the_trial_deadline(self):
+        """Seen live 2026-11-18: the last run was waiting_human, nobody answers in a baseline, the runner waited out the whole trial deadline."""
+        runs = [{"id": "r1", "status": "failed", "created_at": "1"}, {"id": "r2", "status": "waiting_human", "created_at": "2"}]
+
+        class Waiting(baseline.Platform):
+            polls = 0
+            def attempts(self, repo, task_id):
+                self.polls += 1
+                return [{"seq": 1, "kind": "run_finished", "run_id": "r1"}], runs, runs
+            def pod_digest(self, run_id):
+                return "d"
+
+        platform, clock = Waiting("http://unused", "x"), Clock()
+        done = baseline.await_chain(platform, str(self.dir / "l.jsonl"), "s|1", REPO, "t", 100000.0, 30.0, clock, clock.sleep, grace=60.0)
+        self.assertFalse(done)
+        self.assertLess(platform.polls, 10, "it must not wait for the trial deadline")
+
     # ---- slots, markers, settling
 
     def test_the_slots_put_the_repeat_outermost(self):
