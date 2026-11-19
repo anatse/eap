@@ -3274,18 +3274,23 @@ impl Worker {
     }
 
     async fn run_check_stage(&self, command: &[String]) -> Result<(i32, String)> {
+        self.run_check_stage_output(command, false).await
+    }
+
+    async fn run_check_stage_output(&self, command: &[String], full_output: bool) -> Result<(i32, String)> {
         self.emit(HarnessEvent::CheckStarted {
             command: command.to_vec(),
         });
-        let result = self.run_sandbox_command(command).await?;
+        let result = self.run_sandbox_command_cut(command, str::to_owned).await?;
         let exit_code = result["exit_code"].as_i64().unwrap_or(-1) as i32;
-        let output = result["output"].as_str().unwrap_or_default().to_owned();
+        let output = result["output"].as_str().unwrap_or_default();
+        let logged_output = truncate(output);
         self.emit(HarnessEvent::CheckFinished {
             command: command.to_vec(),
             exit_code,
-            output: output.clone(),
+            output: logged_output.clone(),
         });
-        Ok((exit_code, output))
+        Ok((exit_code, if full_output { output.to_owned() } else { logged_output }))
     }
 
     async fn has_changes(&self) -> Result<bool> {
@@ -3928,7 +3933,8 @@ impl CodingStages<'_> {
         let commands = self.worker.evidence_commands.clone();
         let mut listed = Vec::new();
         for (index, command) in commands.iter().enumerate().filter(|(_, command)| !command.list.is_empty()) {
-            let (exit_code, output) = self.worker.run_check_stage(&command.list).await?;
+            // Compare the complete lists; the diagnostic log can omit later test names.
+            let (exit_code, output) = self.worker.run_check_stage_output(&command.list, true).await?;
             if exit_code != 0 {
                 self.worker.emit(HarnessEvent::EvidenceListUnavailable { command: command.list.clone(), exit_code });
                 return Ok(None);
@@ -7050,7 +7056,14 @@ mod tests {
     #[tokio::test]
     async fn the_test_the_stage_added_is_found_by_the_lists_whatever_name_the_model_gave() {
         use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
-        let workspace = cargo_fixture("listed-red", FIXTURE_LIB);
+        // Put the new test after the command log's byte limit in Cargo's sorted list.
+        let prefix = "a".repeat(512);
+        let mut preceding_tests = String::new();
+        for index in 0..160 {
+            preceding_tests.push_str(&format!("    #[test]\n    fn {prefix}_{index:03}() {{}}\n"));
+        }
+        let fixture = FIXTURE_LIB.replace("    // evidence tests go here", &(preceding_tests + "    // evidence tests go here"));
+        let workspace = cargo_fixture("listed-red", &fixture);
         let (url, _) = mock_model(vec![
             edit_call("t1", "    // evidence tests go here", EVIDENCE_TEST),
             r#"{"test": {"package": "fixture", "name": "a b"}}"#.to_owned(),
