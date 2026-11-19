@@ -5,6 +5,7 @@
 #   status    for each component: current, changed (code or settings) or never deployed. Changes nothing.
 #   up        pull master (--ff-only), then deploy every component that needs it, in the order server, agents, gateway.
 #             Stops at the first failure and records nothing for the failed component.
+#             If the stopped server hosts origin on loopback, a failed pull allows recovery from the local checkout.
 #   --force   deploy the named components (all by default) even when nothing changed.
 #   --dry-run say what would be deployed and why, and deploy nothing (no pull either).
 #   --no-pull do not pull before deploying.
@@ -128,6 +129,23 @@ server_alive() {
     [ -f "$server_dir/server.pid" ] && kill -0 "$(cat "$server_dir/server.pid")" 2>/dev/null
 }
 
+# The development server can host its own Git remote. A failed pull must
+# not prevent the same invocation from bringing that server back.
+can_recover_from_local_checkout() {
+    case " $* " in
+        *" server "*) ;;
+        *) return 1 ;;
+    esac
+    if server_alive; then
+        return 1
+    fi
+    case "$(git remote get-url origin)" in
+        ssh://*@127.0.0.1:*/*|ssh://*@localhost:*/*|ssh://*@\[::1\]:*/*)
+            git rev-parse --verify HEAD >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
+}
+
 # The signature of a component now: the hash of its code and the hash of its settings.
 signature_of() {
     printf '%s %s' "$(inputs_hash "$1")" "$(settings_hash "$1")"
@@ -212,7 +230,10 @@ cmd_up() {
 
     if [ "$DRY_RUN" -eq 0 ] && [ "$PULL" -eq 1 ]; then
         say "git: pull origin $BRANCH (ff-only)"
-        git pull --ff-only origin "$BRANCH" >>"$RUN_LOG" 2>&1 || die "git pull failed; see $RUN_LOG"
+        if ! git pull --ff-only origin "$BRANCH" >>"$RUN_LOG" 2>&1; then
+            can_recover_from_local_checkout "$@" || die "git pull failed; see $RUN_LOG"
+            say "git: local origin unavailable with server stopped; deploying checkout $(git rev-parse --short HEAD)"
+        fi
     fi
 
     summary=""
