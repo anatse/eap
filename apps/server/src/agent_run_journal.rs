@@ -126,6 +126,21 @@ async fn known_secrets(state: &AppState, headers: &HeaderMap, run: &AgentRun, or
     Ok(secrets)
 }
 
+/// Build the one run-secret masker shared by journal and live progress reads.
+/// Callers fail closed when catalog/secret storage cannot be read.
+pub(crate) async fn masker_for_run(state: &AppState, headers: &HeaderMap, run: &AgentRun, repo_id: Uuid) -> Result<Masker, Error> {
+    let org: Option<(Option<Uuid>,)> = sqlx::query_as("SELECT org_id FROM repository WHERE id = $1")
+        .bind(repo_id)
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|error| Error::Other(error.to_string()))?;
+    let secrets = match org.and_then(|(org_id,)| org_id) {
+        Some(org_id) => known_secrets(state, headers, run, org_id).await?,
+        None => Vec::new(),
+    };
+    Ok(Masker::new(secrets))
+}
+
 /// The part of [`known_secrets`] that comes from the request being served: the credential it carries, in each form it may be printed.
 fn request_secrets(headers: &HeaderMap) -> Vec<String> {
     let mut secrets = Vec::new();
@@ -411,6 +426,9 @@ mod tests {
             assert!(!masked.contains(leaked), "{leaked} leaked: {masked}");
         }
         assert!(masked.contains("short"), "a value shorter than the minimum is not masked by value: {masked}");
+        let mut argv = serde_json::json!({"command": ["cargo", "--token", "pat_live_secret_123456"]});
+        masker.mask_value(&mut argv);
+        assert!(!argv.to_string().contains("pat_live_secret_123456"), "argv secret leaked: {argv}");
         let pem = masker.mask_str("a\n-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----\nb");
         assert_eq!(pem, "a\n***\nb");
     }

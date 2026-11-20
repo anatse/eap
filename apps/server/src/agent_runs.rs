@@ -1576,7 +1576,7 @@ pub async fn take_advisor_consultation_handler(
 const STAGE_EVENTS: &[&str] = &[
     "started", "checkout_completed", "checkpoint_restored", "checkpoint_not_restored", "context_injected", "context_skipped",
     "context_unavailable", "stage_skipped", "skill_variant", "plan_accepted", "plan_invalid", "evidence_test_named", "evidence_red",
-    "declared_check", "check_finished", "advisor_consulted", "advisor_refused", "tool_history_trimmed", "committed",
+    "declared_check", "check_started", "command_waiting", "check_finished", "advisor_consulted", "advisor_refused", "tool_history_trimmed", "committed",
     "merge_request_opened", "no_op", "finished",
 ];
 
@@ -1588,6 +1588,92 @@ pub struct RunEventRequest {
     event: String,
     #[serde(default)]
     data: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentRunEventResponse {
+    pub seq: i32,
+    pub event: String,
+    pub data: serde_json::Value,
+    pub recorded_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn sensitive_command_name(name: &str) -> bool {
+    let name = name.trim_start_matches('-').split('=').next().unwrap_or(name).to_ascii_lowercase();
+    ["token", "password", "secret", "credential", "auth", "key"].iter().any(|part| name.contains(part))
+}
+
+fn mask_sensitive_command_args(command: &mut serde_json::Value) {
+    let Some(args) = command.as_array_mut() else { return };
+    for index in 0..args.len() {
+        let Some(argument) = args[index].as_str().map(str::to_owned) else { continue };
+        if let Some((name, value)) = argument.split_once('=') {
+            if !value.is_empty() && sensitive_command_name(name) {
+                args[index] = serde_json::json!(format!("{name}=***"));
+            }
+        } else if sensitive_command_name(&argument) && args.get(index + 1).and_then(serde_json::Value::as_str).is_some() {
+            args[index + 1] = serde_json::json!("***");
+        }
+    }
+}
+
+fn progress_event_data(
+    event: &str,
+    data: &serde_json::Value,
+    masker: &crate::agent_run_journal::Masker,
+) -> Option<serde_json::Value> {
+    let mut masked = data.clone();
+    masker.mask_value(&mut masked);
+    let mut command = masked.get("command").filter(|value| value.is_array()).cloned().unwrap_or_else(|| serde_json::json!([]));
+    mask_sensitive_command_args(&mut command);
+    match event {
+        "check_started" => Some(serde_json::json!({ "command": command })),
+        "command_waiting" => Some(serde_json::json!({
+            "command": command,
+            "waited_seconds": masked.get("waited_seconds").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            "last_progress": masked.get("last_progress").and_then(serde_json::Value::as_str).unwrap_or("unknown"),
+            "quiet_seconds": masked.get("quiet_seconds").and_then(serde_json::Value::as_u64).unwrap_or(0),
+        })),
+        "check_finished" => Some(serde_json::json!({
+            "command": command,
+            "exit_code": masked.get("exit_code").and_then(serde_json::Value::as_i64).unwrap_or(-1),
+        })),
+        _ => None,
+    }
+}
+
+/// `GET /repos/{id}/agent-runs/{run_id}/events` -- bounded, sanitized progress
+/// milestones for the run card. Command output is already clipped by the worker
+/// relay; this endpoint never reads the Kubernetes log stream.
+pub async fn list_run_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, run_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    let run = match get_owned(&state, repo_id, run_id).await {
+        Ok(run) => run,
+        Err(error) => return error_response(error),
+    };
+    let masker = match crate::agent_run_journal::masker_for_run(&state, &headers, &run, id).await {
+        Ok(masker) => masker,
+        Err(error) => return error_response(error),
+    };
+    match sqlx::query_as::<_, (i32, String, serde_json::Value, chrono::DateTime<chrono::Utc>)>(
+        "SELECT seq, event, data, recorded_at FROM agent_run_event WHERE run_id = $1 ORDER BY seq DESC LIMIT 200",
+    )
+    .bind(run_id)
+    .fetch_all(&state.db_pool)
+    .await
+    {
+        Ok(rows) => Json(rows.into_iter().rev().filter_map(|(seq, event, data, recorded_at)| {
+            progress_event_data(&event, &data, &masker).map(|data| AgentRunEventResponse { seq, event, data, recorded_at })
+        }).collect::<Vec<_>>()).into_response(),
+        Err(error) => error_response(Error::Other(error.to_string())),
+    }
 }
 
 /// `POST /repos/{id}/agent-runs/{run_id}/events` -- the worker records one milestone of its own attempt.
@@ -1621,6 +1707,12 @@ pub async fn record_run_event(
     if !matches!(run.status, AgentRunStatus::Created | AgentRunStatus::Running) {
         return error_response(Error::Conflict("the run is over; it records no more events".into()));
     }
+    let mut data = data;
+    let masker = match crate::agent_run_journal::masker_for_run(&state, &headers, &run, id).await {
+        Ok(masker) => masker,
+        Err(error) => return error_response(error),
+    };
+    masker.mask_value(&mut data);
     let recorded: Result<bool, sqlx::Error> = async {
         let mut tx = state.db_pool.begin().await?;
         sqlx::query("SELECT id FROM agent_run WHERE id = $1 FOR UPDATE").bind(run_id).fetch_one(&mut *tx).await?;
@@ -1682,4 +1774,33 @@ pub async fn delete_journals(State(state): State<AppState>, headers: HeaderMap, 
         .map_err(|error| crate::model_catalog::error_response(Error::Other(error.to_string())))?;
     crate::model_catalog::record(&state, org_id, None, "agent_run_journals_deleted", &claims.subject).await;
     Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+#[cfg(test)]
+mod progress_event_tests {
+    use super::progress_event_data;
+    use crate::agent_run_journal::Masker;
+    use serde_json::json;
+
+    #[test]
+    fn progress_projection_is_bounded_to_safe_fields_and_event_types() {
+        let masker = Masker::new(["pat_live_secret_123456".to_owned()]);
+        let waiting = progress_event_data("command_waiting", &json!({
+            "command": ["cargo", "--token", "arbitrary-secret", "--token", "-arbitrary-secret", "--api-key", "arbitrary", "API_TOKEN=another-secret", "--verbose"],
+            "waited_seconds": 7,
+            "last_progress": "cpu",
+            "quiet_seconds": 2,
+            "output": "must not be projected",
+        }), &masker).expect("waiting event is projected");
+        assert_eq!(waiting["waited_seconds"], 7);
+        assert!(waiting.get("output").is_none());
+        assert!(!waiting.to_string().contains("arbitrary-secret"));
+        assert!(!waiting.to_string().contains("-arbitrary-secret"));
+        assert!(!waiting.to_string().contains("arbitrary"));
+        assert!(!waiting.to_string().contains("another-secret"));
+        assert!(!waiting.to_string().contains("pat_live_secret_123456"));
+        assert!(progress_event_data("check_started", &json!({"command": ["cargo"], "secret": "x"}), &masker).is_some());
+        assert!(progress_event_data("check_finished", &json!({"command": ["cargo"], "exit_code": 0, "output": "x"}), &masker).is_some());
+        assert!(progress_event_data("started", &json!({"model": "x"}), &masker).is_none());
+    }
 }
