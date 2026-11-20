@@ -958,7 +958,7 @@ pub enum HarnessEvent {
     EvidenceRed { command: Vec<String>, failed: u64 },
     /// REQ-SEC-003: a list command was run before or after the `write_test` stage; `tests` is the number of names it printed.
     EvidenceTestsListed { command: Vec<String>, when: String, tests: usize },
-    /// REQ-SEC-003: the list command failed (a test that does not compile fails it); the attempt falls back to the name the model gave.
+    /// REQ-SEC-003: the list command failed. The worker can repair a compile error after writing the test.
     EvidenceListUnavailable { command: Vec<String>, exit_code: i32 },
     /// REQ-SEC-003: the tests the `write_test` stage added, by the difference of the two lists; `hint_new` says whether the name the model gave is among them.
     EvidenceTestsFound { names: Vec<String>, hint_new: Option<bool> },
@@ -3755,6 +3755,15 @@ impl CodingStages<'_> {
         }
         let listed_before = self.list_evidence_tests("before").await?;
         self.messages.push(json!({ "role": "user", "content": WRITE_TEST_STAGE_INSTRUCTION }));
+        loop {
+            match self.write_test_once(listed_before.as_deref()).await {
+                Ok(flow) => return Ok(flow),
+                Err(error) => self.request_test_compile_repair(error)?,
+            }
+        }
+    }
+
+    async fn write_test_once(&mut self, listed_before: Option<&[(usize, std::collections::BTreeSet<String>)]>) -> Result<StageFlow> {
         self.writing_test = true;
         // One round of the budget is kept for the answer: a model that explores until the budget is gone would otherwise be cut
         // off with its test written and no turn left to name it (defect dd7e7449).
@@ -3832,6 +3841,26 @@ impl CodingStages<'_> {
             )
             .into()),
         }
+    }
+
+    fn request_test_compile_repair(&mut self, error: anyhow::Error) -> Result<()> {
+        let Some(failure) = attempt_failure_of(&error).filter(|failure| failure.class == "compile_error") else {
+            return Err(error);
+        };
+        let spent = self.stage_rounds_used.values().fold(0usize, |sum, rounds| sum.saturating_add(*rounds));
+        let limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        let diagnostics = failure.data["output_tail"].as_str().unwrap_or(&failure.text);
+        if spent >= limit {
+            return Err(AttemptFailure::new(
+                "stuck",
+                "the pinned model-round budget is exhausted while repairing the evidence test".into(),
+                json!({ "budget": "rounds", "stage": "write_test", "spent": spent, "limit": limit, "output_tail": diagnostics }),
+            ).into());
+        }
+        self.messages.push(json!({ "role": "user", "content": format!(
+            "The evidence test did not compile in the current workspace. Fix the compiler errors in the existing test, preserving its name and assertions. Follow the write_test restrictions; do not implement the product change yet. Reply with the evidence test name again after the fix. Compiler output:\n{diagnostics}"
+        ) }));
+        Ok(())
     }
 
     /// The answer turn of the `write_test` stage once its tool rounds are spent. The tools stay in the request so that it matches the
@@ -3928,7 +3957,7 @@ impl CodingStages<'_> {
     }
 
     /// REQ-SEC-003: the names each listing command prints now, `None` when the platform's decision has no list command or one of
-    /// them fails (a test that does not compile fails `--list`; the attempt then goes the old way and `prove_red` reports the compile error).
+    /// them is unavailable. A compile error after writing the test goes back to the model without losing the baseline.
     async fn list_evidence_tests(&mut self, when: &str) -> Result<Option<Vec<(usize, std::collections::BTreeSet<String>)>>> {
         let commands = self.worker.evidence_commands.clone();
         let mut listed = Vec::new();
@@ -3937,6 +3966,13 @@ impl CodingStages<'_> {
             let (exit_code, output) = self.worker.run_check_stage_output(&command.list, true).await?;
             if exit_code != 0 {
                 self.worker.emit(HarnessEvent::EvidenceListUnavailable { command: command.list.clone(), exit_code });
+                if when == "after" && check_output_is_compile_error(&output) {
+                    return Err(AttemptFailure::new(
+                        "compile_error",
+                        "the test listing does not compile after writing the evidence test".into(),
+                        json!({ "stage": "write_test", "exit_code": exit_code, "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
+                    ).into());
+                }
                 return Ok(None);
             }
             let names = evidence_tests::parse_test_names(&output);
@@ -3958,7 +3994,7 @@ impl CodingStages<'_> {
     async fn prove_listed_red(&mut self) -> Result<StageFlow> {
         for test in self.evidence_tests.clone() {
             let command = self.command_of_new_test(&test)?;
-            let (exit_code, output) = self.worker.run_check_stage(&command).await?;
+            let (exit_code, output) = self.worker.run_check_stage_output(&command, true).await?;
             match evidence_verdict(exit_code, &output) {
                 EvidenceVerdict::Red(tally) => self.worker.emit(HarnessEvent::EvidenceRed { command, failed: tally.failed }),
                 EvidenceVerdict::CompileError => {
@@ -3990,6 +4026,33 @@ impl CodingStages<'_> {
     /// REQ-ACI-015: the evidence test must be seen failing before the edit. Only a run in which a
     /// test ran and failed counts; a compile error of the test is the test's `compile_error`.
     async fn prove_red(&mut self) -> Result<StageFlow> {
+        loop {
+            let error = match self.prove_red_once().await {
+                Ok(flow) => return Ok(flow),
+                Err(error) => error,
+            };
+            let process = self.worker.process();
+            let Some(stage) = process.stages.iter().find(|stage| {
+                stage.kind == agent_controller_core::ProcessStageKind::Model
+                    && stage.skills.iter().any(|skill| matches!(skill.as_str(), "write_test" | "write-test"))
+            }) else {
+                return Err(error);
+            };
+            self.request_test_compile_repair(error)?;
+            self.current_stage = Some(stage.name.clone());
+            self.stage_tools.clone_from(&stage.tools);
+            self.writing_test = true;
+            let repaired = self.tool_loop().await;
+            self.writing_test = false;
+            self.stage_tools.clear();
+            self.current_stage = None;
+            if repaired?.0 == StageFlow::Finish {
+                return Ok(StageFlow::Finish);
+            }
+        }
+    }
+
+    async fn prove_red_once(&mut self) -> Result<StageFlow> {
         if !self.evidence_tests.is_empty() {
             return self.prove_listed_red().await;
         }
@@ -4000,7 +4063,7 @@ impl CodingStages<'_> {
             return Err(AttemptFailure::new("test_not_red", "test_not_red: no evidence test was named before the edit".to_owned(), json!({ "reason": "no test named" })).into());
         };
         let command = evidence_command(&self.worker.config.evidence_test_command, &test);
-        let (exit_code, output) = self.worker.run_check_stage(&command).await?;
+        let (exit_code, output) = self.worker.run_check_stage_output(&command, true).await?;
         match evidence_verdict(exit_code, &output) {
             EvidenceVerdict::Red(tally) => {
                 self.worker.emit(HarnessEvent::EvidenceRed { command, failed: tally.failed });
@@ -7086,8 +7149,50 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
-    /// REQ-SEC-003: the model adds nothing and names a test that already exists. The name is not accepted for that; the attempt ends
-    /// `test_not_red` with the reason `no_new_test`. The existing test is what the trap of the task says a lazy difference would count.
+    #[tokio::test]
+    async fn a_test_that_does_not_compile_is_repaired_twice_before_proving_red() {
+        for listed in [true, false] {
+            assert_two_test_compile_repairs_then_red_and_green(listed).await;
+        }
+    }
+
+    async fn assert_two_test_compile_repairs_then_red_and_green(listed: bool) {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = cargo_fixture("repair-test-compile", FIXTURE_LIB);
+        let broken = EVIDENCE_TEST.replace("42", "missing_first");
+        let still_broken = EVIDENCE_TEST.replace("42", "missing_second");
+        let named = r#"{"test":{"package":"fixture","name":"tests::answer_is_forty_two"}}"#;
+        let (url, _) = mock_model(vec![
+            edit_call("t1", "    // evidence tests go here", &broken),
+            named.to_owned(),
+            edit_call("t2", &broken, &still_broken),
+            named.to_owned(),
+            edit_call("t3", &still_broken, EVIDENCE_TEST),
+            named.to_owned(),
+            edit_call("t4", "    41", "    42"),
+            "The product behavior now matches the test.".to_owned(),
+        ]).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        if listed {
+            worker.evidence_commands = vec![listed_evidence_command()];
+        }
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"make answer() return 42"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[])]);
+
+        run_stages(&process, &mut host).await.unwrap();
+
+        assert!(host.red_seen);
+        assert!(!host.changed, "compiling repairs belong to the test stage");
+        let messages = host.messages.iter().filter_map(|message| message["content"].as_str()).collect::<Vec<_>>();
+        assert!(messages.iter().any(|message| message.contains("cannot find value") && message.contains("missing_first")));
+        assert!(messages.iter().any(|message| message.contains("cannot find value") && message.contains("missing_second")));
+        let verify = process_of(vec![stage_of("edit", Model, &["edit"]), stage_of("verify", Platform, &[])]);
+        run_stages(&verify, &mut host).await.unwrap();
+        assert!(host.verified);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-SEC-003: an existing test named by the model is not a new test.
     #[tokio::test]
     async fn a_stage_that_adds_no_test_ends_with_no_new_test_even_when_the_model_names_an_old_one() {
         use agent_controller_core::{stages::run_stages, ProcessStageKind::Model};
@@ -7494,9 +7599,9 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
-    /// Without the widening the same test does not compile: `compile_error` from `prove_red`, the class whose lesson names the permission.
+    /// A failed compilation cannot advance the test to red even when the shared round budget has run out.
     #[tokio::test]
-    async fn a_test_over_a_closed_declaration_without_widening_is_compile_error() {
+    async fn a_test_compile_repair_stops_when_the_shared_round_budget_is_exhausted() {
         use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
         let workspace = cargo_fixture("visibility-missing", HIDDEN_LIB);
         let (url, _) = mock_model(vec![
@@ -7504,13 +7609,15 @@ mod tests {
             r#"{"test": {"package": "fixture", "name": "hidden_is_forty_two"}}"#.to_owned(),
         ]).await;
         let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        worker.config.max_model_rounds = 2;
         let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"make hidden() return 42"})], Vec::new());
         let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[])]);
 
         let agent_controller_core::stages::StageRunError::Host(error) = run_stages(&process, &mut host).await.unwrap_err() else { panic!("a host error was expected") };
 
         let failure = attempt_failure_of(&error).expect("the attempt's own failure");
-        assert_eq!((failure.class, failure.data["stage"].as_str()), ("compile_error", Some("prove_red")), "{}", failure.data);
+        assert_eq!((failure.class, failure.data["budget"].as_str()), ("stuck", Some("rounds")), "{}", failure.data);
+        assert!(!host.red_seen);
         fs::remove_dir_all(workspace).unwrap();
     }
 
