@@ -3755,22 +3755,36 @@ impl CodingStages<'_> {
         }
         let listed_before = self.list_evidence_tests("before").await?;
         self.messages.push(json!({ "role": "user", "content": WRITE_TEST_STAGE_INSTRUCTION }));
+        let mut drafting = true;
         loop {
-            match self.write_test_once(listed_before.as_deref()).await {
+            match self.write_test_once(listed_before.as_deref(), drafting).await {
                 Ok(flow) => return Ok(flow),
-                Err(error) => self.request_test_compile_repair(error)?,
+                Err(error) => {
+                    self.request_test_compile_repair(error)?;
+                    drafting = false;
+                }
             }
         }
     }
 
-    async fn write_test_once(&mut self, listed_before: Option<&[(usize, std::collections::BTreeSet<String>)]>) -> Result<StageFlow> {
+    async fn write_test_once(&mut self, listed_before: Option<&[(usize, std::collections::BTreeSet<String>)]>, drafting: bool) -> Result<StageFlow> {
         self.writing_test = true;
         // One round of the budget is kept for the answer: a model that explores until the budget is gone would otherwise be cut
         // off with its test written and no turn left to name it (defect dd7e7449).
         let chain_used = self.stage_rounds_used.values().fold(0usize, |sum, rounds| sum.saturating_add(*rounds));
         let round_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
-        let can_reserve = round_limit.saturating_sub(chain_used) >= 2;
-        self.reserved_rounds = usize::from(can_reserve);
+        let available = round_limit.saturating_sub(chain_used);
+        // Leave room for the first compiler result to be actionable. Repairs
+        // draw from the remaining shared budget without another reservation.
+        let followup_rounds = if drafting && available >= 8 { available / 4 } else { 0 };
+        let can_reserve = available >= 2;
+        self.reserved_rounds = followup_rounds + usize::from(can_reserve);
+        if followup_rounds > 0 {
+            self.messages.push(json!({ "role": "user", "content": format!(
+                "Write and name the first runnable draft in {} model rounds. The runner then checks it and keeps {followup_rounds} rounds for compiler feedback and follow-up work.",
+                available - followup_rounds
+            ) }));
+        }
         let looped = self.tool_loop().await;
         self.reserved_rounds = 0;
         self.writing_test = false;
@@ -3819,6 +3833,20 @@ impl CodingStages<'_> {
             EvidenceNaming::NotATest(reason) => {
                 Err(AttemptFailure::new("unclear_task", format!("unclear_task: the task's evidence is not an automated test: {reason}"), json!({ "reason": reason })).into())
             }
+            EvidenceNaming::Missing if exhausted && followup_rounds > 0 => Err(AttemptFailure::new(
+                "stuck",
+                "the initial evidence draft did not name a test before the compiler feedback boundary".into(),
+                json!({
+                    "reason": "the initial evidence draft did not name a test before the compiler feedback boundary",
+                    "stage": "write_test",
+                    "rounds_spent": self.signals.rounds_used,
+                    "rounds_limit": round_limit,
+                    "rounds_reserved": followup_rounds,
+                    "test_written": self.test_written,
+                    "reply_tail": tail(&reply, 500),
+                    "next_action": "give the test stage a narrower task or a more concrete starting point"
+                }),
+            ).into()),
             EvidenceNaming::Missing if exhausted => Err(AttemptFailure::new(
                 "stuck",
                 format!("stuck: the write_test stage spent its {} model rounds without naming an evidence test", self.signals.rounds_limit),
@@ -7519,6 +7547,43 @@ mod tests {
 
     /// The last round of the budget is kept for the answer: after the exploring rounds the model is told, in so many words, to reply
     /// with the JSON only, and the test it names then is used (defect dd7e7449).
+    #[tokio::test]
+    async fn drafting_cannot_spend_the_rounds_needed_to_compile_and_repair() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = cargo_fixture("reserve-compile-feedback", FIXTURE_LIB);
+        let broken = EVIDENCE_TEST.replace("42", "missing_expected");
+        let named = r#"{"test":{"package":"fixture","name":"tests::answer_is_forty_two"}}"#;
+        // The model would keep exploring past the initial drafting phase. The
+        // naming turn uses only its text; it does not execute the extra read.
+        let mut naming = serde_json::from_str::<Value>(&read_slice(11)).unwrap();
+        naming["content"] = json!(named);
+        let mut replies: Vec<_> = (1..=10).map(read_slice).collect();
+        replies.extend([
+            edit_call("t1", "    // evidence tests go here", &broken),
+            naming.to_string(),
+            edit_call("t2", &broken, EVIDENCE_TEST),
+            named.to_owned(),
+            edit_call("t3", "    41", "    42"),
+            "Done.".to_owned(),
+        ]);
+        let (url, _, bodies) = mock_model_recording(replies).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        worker.config.max_model_rounds = 16;
+        worker.evidence_commands = vec![listed_evidence_command()];
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"make answer() return 42"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[]),
+            stage_of("edit", Model, &["edit"]), stage_of("verify", Platform, &[])]);
+
+        run_stages(&process, &mut host).await.unwrap();
+
+        assert!(host.red_seen && host.verified);
+        let requests = bodies.lock().unwrap();
+        let repair = requests[12]["messages"].to_string();
+        assert!(repair.contains("cannot find value") && repair.contains("missing_expected"), "{repair}");
+        assert_eq!(requests.len(), 16, "the shared run budget is still enforced");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     #[tokio::test]
     async fn the_last_round_of_a_write_test_stage_is_kept_for_naming_the_test() {
         use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
