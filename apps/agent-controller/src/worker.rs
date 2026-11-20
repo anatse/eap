@@ -79,7 +79,7 @@ fn git_blob_sha(bytes: &[u8], workspace: &Path) -> Result<String> {
 const RELAYED_EVENTS: &[&str] = &[
     "started", "checkout_completed", "checkpoint_restored", "checkpoint_not_restored", "context_injected", "context_skipped",
     "context_unavailable", "stage_skipped", "skill_variant", "plan_accepted", "plan_invalid", "evidence_test_named", "evidence_red",
-    "declared_check", "check_finished", "advisor_consulted", "advisor_refused", "tool_history_trimmed", "committed",
+    "declared_check", "check_started", "command_waiting", "check_finished", "advisor_consulted", "advisor_refused", "tool_history_trimmed", "committed",
     "merge_request_opened", "no_op", "finished",
 ];
 

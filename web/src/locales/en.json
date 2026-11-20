@@ -1124,6 +1124,10 @@
     "timeline_run_finished": "Run finished",
     "timeline_feedback": "Feedback received",
     "timeline_policy": "Policy evaluation: {{verdict}} · risk {{risk}}",
+    "managed_progress_title": "Managed worker progress",
+    "managed_progress_elapsed": "Elapsed: {{seconds}}s",
+    "managed_progress_activity": "Last activity: {{activity}} · quiet {{quiet}}s · waited {{waited}}s",
+    "managed_progress_exit": "Exit code: {{code}}",
     "approve": "Approve",
     "approving": "Approving…",
     "statuses": {

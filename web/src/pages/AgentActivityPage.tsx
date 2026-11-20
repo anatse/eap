@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Bot, CheckCircle2, ChevronDown, CircleDot, Clock, ExternalLink, FileText, GitBranch, GitPullRequest, Lightbulb, LoaderCircle, Search, ShieldCheck, User, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
-import { approveAgentRunPolicy, getAgentRun, getCurrentUser, getSpecChange, getTask, listAgentActivity, listAgentRunFeedback, listAgentRunPolicyEvaluations, listAgentRuns, type AgentActivityEntry, type AgentRunFeedbackEvent, type AgentRunInfo, type AgentRunPolicyEvaluation, type AgentTaskInfo, type CurrentUser, type SpecChangeInfo, type UserInfo } from "@/api";
+import { approveAgentRunPolicy, getAgentRun, getCurrentUser, getSpecChange, getTask, listAgentActivity, listAgentRunEvents, listAgentRunFeedback, listAgentRunPolicyEvaluations, listAgentRuns, type AgentActivityEntry, type AgentRunEvent, type AgentRunFeedbackEvent, type AgentRunInfo, type AgentRunPolicyEvaluation, type AgentTaskInfo, type CurrentUser, type SpecChangeInfo, type UserInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -506,6 +506,7 @@ function RunDetail({
   const [contextOpen, setContextOpen] = useState(false);
   const [approvingPolicyId, setApprovingPolicyId] = useState<string | null>(null);
   const [approvalError, setApprovalError] = useState<string | null>(null);
+  const [runEvents, setRunEvents] = useState<AgentRunEvent[]>([]);
 
   async function loadEvidence() {
     try {
@@ -522,10 +523,16 @@ function RunDetail({
     setPolicyEvaluations(null);
     setEvidenceError(false);
     setDiagnosticRun(null);
+    setRunEvents([]);
     void loadEvidence();
     getAgentRun(repoId, run.id).then(setDiagnosticRun).catch(() => setDiagnosticRun(null));
+    let active = true;
+    const loadProgress = () => listAgentRunEvents(repoId, run.id).then((events) => { if (active) setRunEvents(events); }).catch(() => undefined);
+    void loadProgress();
+    const timer = window.setInterval(loadProgress, run.status === "running" || run.status === "created" ? 2000 : 10000);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [repoId, run.id]);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [repoId, run.id, run.status]);
 
   /// Approving a gate here should also update the run's own status in the
   /// left pane (`waiting_human` -> `running`, once the retried action
@@ -612,6 +619,7 @@ function RunDetail({
         </div>
       )}
       <RunContextDialog open={contextOpen} onOpenChange={setContextOpen} run={run} repoId={repoId} t={t} />
+      <ManagedProgress events={runEvents} run={run} t={t} />
       {diagnosticRun?.diagnostics && (
         <div className="mt-2 rounded-md border p-2 text-xs" data-testid="agent-run-diagnostics">
           <div className="font-medium">{t("task_history.diagnostics_title")}</div>
@@ -692,6 +700,30 @@ function RunDetail({
       <AgentRunTimeline run={run} entries={entries} feedback={feedback} policyEvaluations={policyEvaluations} error={evidenceError} t={t} repoId={repoId} />
     </Card>
   );
+}
+
+function ManagedProgress({ events, run, t }: { events: AgentRunEvent[]; run: AgentRunInfo; t: (key: string, options?: Record<string, unknown>) => string }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (run.status !== "running" && run.status !== "created") return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [run.status]);
+  const started = [...events].reverse().find((event) => event.event === "check_started");
+  const currentEvents = started ? events.filter((event) => event.seq >= started.seq) : events;
+  const latest = [...currentEvents].reverse().find((event) => event.event === "command_waiting" || event.event === "check_finished");
+  if (!started && !latest) return null;
+  const command = (latest?.data.command ?? started?.data.command) as string[] | undefined;
+  const waiting = latest?.event === "command_waiting" ? latest.data : undefined;
+  const finished = latest?.event === "check_finished" ? latest.data : undefined;
+  const elapsed = started ? Math.max(0, Math.floor((new Date(run.finished_at ?? (run.status === "running" || run.status === "created" ? now : latest?.recorded_at ?? new Date().toISOString())).getTime() - new Date(started.recorded_at).getTime()) / 1000)) : null;
+  return <div className="mt-3 rounded-md border border-sky-500/30 bg-sky-500/5 p-3 text-xs" data-testid="managed-run-progress">
+    <div className="font-medium">{t("agent_activity_page.managed_progress_title")}</div>
+    {command && <div className="mt-1 break-all font-mono text-muted-foreground">$ {command.join(" ")}</div>}
+    {elapsed !== null && <div className="mt-1 text-muted-foreground">{t("agent_activity_page.managed_progress_elapsed", { seconds: elapsed })}</div>}
+    {waiting && <div className="mt-1 text-muted-foreground">{t("agent_activity_page.managed_progress_activity", { activity: String(waiting.last_progress ?? t("agent_activity_page.external_operation_statuses.unknown")), quiet: String(waiting.quiet_seconds ?? 0), waited: String(waiting.waited_seconds ?? 0) })}</div>}
+    {finished && <div className="mt-1 font-medium">{t("agent_activity_page.managed_progress_exit", { code: String(finished.exit_code ?? t("agent_activity_page.external_operation_statuses.unknown")) })}</div>}
+  </div>;
 }
 
 type TimelineItem =

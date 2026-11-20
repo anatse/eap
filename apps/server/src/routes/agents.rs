@@ -108,7 +108,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/repos/{id}/agent-runs/{run_id}/policy-approvals", post(agent_runs::approve_agent_run_policy))
         .route("/repos/{id}/agent-runs/{run_id}/transition", post(agent_runs::transition_agent_run))
         .route("/repos/{id}/agent-runs/{run_id}/advisor-consultations", post(agent_runs::take_advisor_consultation_handler))
-        .route("/repos/{id}/agent-runs/{run_id}/events", post(agent_runs::record_run_event))
+        .route("/repos/{id}/agent-runs/{run_id}/events", get(agent_runs::list_run_events).post(agent_runs::record_run_event))
         .route("/repos/{id}/agent-runs/{run_id}/journal-state", put(agent_run_journal::put_gap))
         .route("/repos/{id}/agent-runs/{run_id}/journal", get(agent_run_journal::get_journal))
         .route("/repos/{id}/agent-runs/{run_id}/journal/{seq}", put(agent_run_journal::put_entry).layer(axum::extract::DefaultBodyLimit::max(agent_run_journal::MAX_REQUEST_BYTES)))

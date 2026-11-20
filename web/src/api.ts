@@ -2223,6 +2223,18 @@ export async function getAgentRun(repoId: string, runId: string): Promise<AgentR
   return (await res.json()) as AgentRunInfo;
 }
 
+export interface AgentRunEvent {
+  seq: number;
+  event: "check_started" | "command_waiting" | "check_finished" | string;
+  data: Record<string, unknown>;
+  recorded_at: string;
+}
+
+export async function listAgentRunEvents(repoId: string, runId: string): Promise<AgentRunEvent[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/events`), "GET agent run events");
+  return (await res.json()) as AgentRunEvent[];
+}
+
 export interface ChangeViewInfo {
   id: string;
   repo_id: string;
