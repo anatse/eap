@@ -4720,9 +4720,12 @@ impl CodingStages<'_> {
                 let tool_started = std::time::Instant::now();
                 let asked_arguments = call.arguments.clone();
                 let mut arguments = call.arguments;
+                // An early human wait would skip the platform-owned ProveRed/Verify stages.
+                // Treat it as a rejected tool call until the automated verification has passed.
                 let waiting_for_human = call.name == "mcp__transition_agent_run"
                     && arguments.get("status").and_then(Value::as_str)
-                        == Some("waiting_human");
+                        == Some("waiting_human")
+                    && self.verified;
                 let requesting_clarification = call.name == "mcp__request_clarification";
                 if waiting_for_human {
                     bind_wait_transition_identity(
@@ -4748,7 +4751,7 @@ impl CodingStages<'_> {
                 {
                     Err(anyhow!("MCP tool {} is outside the managed worker allowlist", call.name))
                 } else if call.name == "mcp__transition_agent_run" && !waiting_for_human {
-                    Err(anyhow!("managed workers may only transition a run to waiting_human"))
+                    Err(anyhow!("managed workers may only request waiting_human after automated verification succeeds; all other run transitions are platform-owned"))
                 } else if call.name.starts_with("mcp__") {
                     if call.name == "mcp__get_working_agreement" {
                         bind_working_agreement_identity(
