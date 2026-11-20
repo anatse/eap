@@ -604,7 +604,9 @@ function RunDetail({
                   </>
                 ) : (
                   <p className="mt-1 text-sm text-muted-foreground">
-                    {policyEvaluations === null ? t("agent_activity_page.human_action_loading") : t("agent_activity_page.human_action_no_policy")}
+                    {policyEvaluations === null
+                      ? t("agent_activity_page.human_action_loading")
+                      : run.summary || t("agent_activity_page.human_action_no_policy")}
                   </p>
                 )}
               </div>
@@ -718,9 +720,9 @@ function ManagedProgress({ events, run, t }: { events: AgentRunEvent[]; run: Age
   const finished = latest?.event === "check_finished" ? latest.data : undefined;
   const elapsed = started ? Math.max(0, Math.floor((new Date(run.finished_at ?? (run.status === "running" || run.status === "created" ? now : latest?.recorded_at ?? new Date().toISOString())).getTime() - new Date(started.recorded_at).getTime()) / 1000)) : null;
   return <div className="mt-3 rounded-md border border-sky-500/30 bg-sky-500/5 p-3 text-xs" data-testid="managed-run-progress">
-    <div className="font-medium">{t("agent_activity_page.managed_progress_title")}</div>
+    <div className="font-medium">{finished ? t("agent_activity_page.managed_progress_last_command") : t("agent_activity_page.managed_progress_title")}</div>
     {command && <div className="mt-1 break-all font-mono text-muted-foreground">$ {command.join(" ")}</div>}
-    {elapsed !== null && <div className="mt-1 text-muted-foreground">{t("agent_activity_page.managed_progress_elapsed", { seconds: elapsed })}</div>}
+    {elapsed !== null && <div className="mt-1 text-muted-foreground">{t(finished ? "agent_activity_page.managed_progress_duration" : "agent_activity_page.managed_progress_elapsed", { seconds: elapsed })}</div>}
     {waiting && <div className="mt-1 text-muted-foreground">{t("agent_activity_page.managed_progress_activity", { activity: String(waiting.last_progress ?? t("agent_activity_page.external_operation_statuses.unknown")), quiet: String(waiting.quiet_seconds ?? 0), waited: String(waiting.waited_seconds ?? 0) })}</div>}
     {finished && <div className="mt-1 font-medium">{t("agent_activity_page.managed_progress_exit", { code: String(finished.exit_code ?? t("agent_activity_page.external_operation_statuses.unknown")) })}</div>}
   </div>;
