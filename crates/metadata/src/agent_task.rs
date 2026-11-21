@@ -795,6 +795,23 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         author_subject: &str,
         spec_change_task_ids: &[Uuid],
     ) -> Result<Vec<AgentTask>> {
+        // A line whose task in this repository change was cancelled still names work that is
+        // ahead: a re-adopt gives the line a fresh task, and the cancelled task retires its
+        // line link instead of occupying the schema's one slot per line (the partial unique
+        // index on (spec_change_task_id, repository_change_id)). The cancellation itself is
+        // never undone -- the task keeps its status and history -- and a non-cancelled task of
+        // the same line in another repository's change is untouched (this update is scoped to
+        // this repository change).
+        sqlx::query(
+            "UPDATE agent_task SET spec_change_task_id = NULL, updated_at = now() \
+              WHERE repository_change_id = $1 AND spec_change_task_id = ANY($2) AND status = 'cancelled'",
+        )
+        .bind(repository_change_id)
+        .bind(spec_change_task_ids)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to retire cancelled tasks before adoption: {e}")))?;
+
         let insert = "INSERT INTO agent_task (id, repo_id, title, description, priority, status, completed_at, author_subject, spec_change_task_id, repository_change_id, graph_version) \
              SELECT gen_random_uuid(), $3, \
                     'Implement OpenSpec task ' || COALESCE(sct.number, 'item') || \
