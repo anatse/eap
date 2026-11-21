@@ -4187,6 +4187,7 @@ mod managed_retry_tests {
         assert_eq!(reused["operation_key"].as_str(), Some(format!("{kept}:attempt-4").as_str()), "a requeued task's existing row takes the next attempt beyond its chain's retries, not the key the chain's own retry Job still carries: {reused}");
         assert_eq!((reused["attempt"].as_i64(), reused["state"].as_str(), reused["run_id"].is_null()), (Some(4), Some("pending"), true), "the reused row resets to a fresh pending attempt: {reused}");
     }
+
     /// The sweep offers only the tasks of repositories the caller may write: the controller writes the evaluation and the intent
     /// of each, and a task it can never write was offered (and refused with 403) on every tick.
     #[tokio::test]

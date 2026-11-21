@@ -7001,6 +7001,7 @@ mod tests {
         assert!(second_sweep.iter().any(|request| request.ends_with("/confirmation")), "only the later lookup that sees absence confirms recovery");
         assert!(second_sweep.iter().any(|request| request.ends_with("/transition")), "the stopped old Run is terminal before the task can requeue");
     }
+
     /// reopen-operation-key-collision: a returned task's new attempt runs under a NEW operation key, and the completed Job
     /// of the old generation -- still in the cluster under the old key -- must not be mistaken for the new attempt's Job.
     /// This drives the real creation/lookup path against a disposable Kubernetes API: the old key's lookup finds the
@@ -7015,7 +7016,7 @@ mod tests {
             "apiVersion": "batch/v1", "kind": "Job",
             "metadata": {"name": old_job, "namespace": "ns",
                 "labels": {"platform.example/operation-key": label_value(old_key)},
-                "annotations": {"platform.example/operation-key": old_job}},
+                "annotations": {"platform.example/operation-key": old_key}},
             "status": {"succeeded": 1}
         }));
 
@@ -7045,7 +7046,6 @@ mod tests {
             name: fresh.name.clone(), operation_key: new_key, phase: agent_controller_core::JobPhase::Pending,
         }), "the next reconciliation adopts the attempt's own Job by its own key");
     }
-
 
     #[tokio::test]
     async fn start_diagnostics_observe_worker_failure_and_pending_through_kubernetes() {
