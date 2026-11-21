@@ -143,3 +143,35 @@ async fn a_row_with_a_cancelled_and_an_open_task_still_blocks() {
     change.import_at_new_commit(&["1.1"], &[second_repo]).await;
     assert!(change.preview_blockers().await.contains(&"source_out_of_sync".to_owned()), "a row with an open task is a real mismatch");
 }
+
+/// The third case the two above leave open: the line STAYS in `tasks.md` while its only adopted
+/// task was cancelled. The work the line names is still ahead, so this is not drift either, and
+/// a re-adopt gives the line a fresh task -- the cancelled task keeps its cancellation and
+/// retires its line link into plain history instead of blocking the one slot the schema allows
+/// (one task per line per repository change). Live scan of the platform: change
+/// `managed-agent-operability` carried two such lines (3.2, 8.1) from 2026-11-12 and had been
+/// un-re-adoptable since, with a blocker whose words ("is not what the change stored") named a
+/// drift that was not there.
+#[tokio::test]
+async fn a_line_that_stays_after_its_only_task_was_cancelled_is_not_drift_and_gets_a_fresh_task() {
+    let change = Change::imported(&["1.1", "1.2"]).await;
+    let adopted = change.adopt().await;
+    assert!(adopted["result"]["structuredContent"].is_object(), "the first adopt: {adopted}");
+    let cancelled_task = change.task_of("1.2").await;
+    change.cancel(cancelled_task).await;
+
+    let head = change.import_at_new_commit(&["1.1", "1.2"], &[]).await;
+    assert_eq!(change.store_rows().await, vec!["1.1", "1.2"], "the line stayed in the file (fixture at {head})");
+    assert_eq!(change.preview_blockers().await, Vec::<String>::new(), "a line whose only task was cancelled is work still ahead, not drift");
+
+    let again = change.adopt().await;
+    assert!(again["result"]["structuredContent"].is_object(), "re-adopt with the line still present: {again}");
+    let fresh_task = change.task_of("1.2").await;
+    assert_ne!(fresh_task, cancelled_task, "the line gets a fresh task; the cancelled one is never resurrected");
+    let fresh: (String, bool) = sqlx::query_as("SELECT status, spec_change_task_id IS NOT NULL FROM agent_task WHERE id = $1")
+        .bind(fresh_task).fetch_one(&change.pool).await.unwrap();
+    assert_eq!(fresh, ("open".to_owned(), true), "the fresh task of a still-open line starts open, carrying the line's trace");
+    let retired: (String, bool) = sqlx::query_as("SELECT status, spec_change_task_id IS NOT NULL FROM agent_task WHERE id = $1")
+        .bind(cancelled_task).fetch_one(&change.pool).await.unwrap();
+    assert_eq!(retired, ("cancelled".to_owned(), false), "the cancellation stays: the old task keeps its status with its line link retired");
+}

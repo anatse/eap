@@ -200,7 +200,15 @@ pub async fn preview_adoption(source: &AdoptionSourceCtx<'_>, system_id: Uuid, s
             // bound to checklist lines that vanished from the store are laid out separately
             // so a reconcile is a decision, never a silent drop.
             let adopted = adopted_into(source, repo_id, repository_change.id).await;
-            let adopted_line_ids: HashSet<Uuid> = adopted.iter().filter_map(|row| row.spec_change_task_id).collect();
+            // A cancelled task no longer holds its line: the line's work is still ahead, so it
+            // is a line this re-adopt materializes a fresh task for (`metadata`'s adopt detaches
+            // the cancelled link), not one already carried. A done or in-progress task keeps its
+            // line.
+            let adopted_line_ids: HashSet<Uuid> = adopted
+                .iter()
+                .filter(|row| row.status != metadata::AgentTaskStatus::Cancelled)
+                .filter_map(|row| row.spec_change_task_id)
+                .collect();
             let bound_set: HashSet<Uuid> = bound_ids.iter().copied().collect();
 
             let mut added = Vec::new();
@@ -605,12 +613,29 @@ async fn merge_artifacts_divergent(source: &AdoptionSourceCtx<'_>, source_repo_i
 /// fresh parse of the approved file against exactly these. A row whose every task is cancelled
 /// is left out: the projection keeps such a row for history after its line leaves `tasks.md`,
 /// and it is not a line the approved file still asks for. A row with any live task stays.
-async fn checklist_rows(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid) -> Vec<(Option<String>, String, bool)> {
+/// One stored checklist row with the flag that decides its place in the drift comparison: a row
+/// whose `agent_task` links are all cancelled is RETIRED. The work the line names is still
+/// ahead, so a retired row is invisible to the comparison in BOTH directions -- absent from
+/// `tasks.md` it is not a dropped line (the projection keeps it as history), present in
+/// `tasks.md` it is not drift either: a re-adopt gives the line a fresh task while the
+/// cancelled one retires its line link (`metadata`'s own adopt does the detaching). A row with
+/// any non-cancelled task stays visible in both directions.
+#[derive(sqlx::FromRow)]
+struct ChecklistRow {
+    section: Option<String>,
+    number: Option<String>,
+    text: String,
+    done: bool,
+    retired: bool,
+}
+
+async fn checklist_rows(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid) -> Vec<ChecklistRow> {
     sqlx::query_as(
-        "SELECT sct.number, sct.text, sct.done FROM spec_change_task sct \
+        "SELECT sct.section, sct.number, sct.text, sct.done, \
+                (EXISTS (SELECT 1 FROM agent_task at WHERE at.spec_change_task_id = sct.id) \
+                 AND NOT EXISTS (SELECT 1 FROM agent_task at WHERE at.spec_change_task_id = sct.id AND at.status <> 'cancelled')) AS retired \
+         FROM spec_change_task sct \
          WHERE sct.spec_change_id = $1 \
-           AND (NOT EXISTS (SELECT 1 FROM agent_task at WHERE at.spec_change_task_id = sct.id) \
-                OR EXISTS (SELECT 1 FROM agent_task at WHERE at.spec_change_task_id = sct.id AND at.status <> 'cancelled')) \
          ORDER BY sct.position",
     )
         .bind(spec_change_id)
@@ -661,14 +686,27 @@ async fn pin_content_blockers(source: &AdoptionSourceCtx<'_>, spec_change_id: Uu
             }];
         }
     };
-    // Every row of the store must be exactly what the approved file parses to; where they
-    // disagree, adopting would materialize content no approval ever covered.
+    // Every row of the store must be exactly what the approved file parses to, on both sides of
+    // the retirement rule: a retired row (all its tasks cancelled) is invisible in both
+    // directions, so a line that stays in the file is not drift, and a row the file dropped is
+    // not a dropped line either. Where the visible halves disagree, adopting would materialize
+    // content no approval ever covered.
     let rows = checklist_rows(source, spec_change_id).await;
-    let mismatch = parsed.len() != rows.len()
-        || parsed
+    let retired: HashSet<(Option<&str>, Option<&str>)> = rows
+        .iter()
+        .filter(|row| row.retired)
+        .map(|row| (row.section.as_deref(), row.number.as_deref()))
+        .collect();
+    let visible: Vec<_> = parsed
+        .iter()
+        .filter(|task| !retired.contains(&(task.section.as_deref(), task.number.as_deref())))
+        .collect();
+    let stored: Vec<_> = rows.iter().filter(|row| !row.retired).collect();
+    let mismatch = visible.len() != stored.len()
+        || visible
             .iter()
-            .zip(rows.iter())
-            .any(|(parsed, (row_number, row_text, row_done))| parsed.number.as_deref() != row_number.as_deref() || parsed.text != row_text[..] || parsed.done != *row_done);
+            .zip(stored.iter())
+            .any(|(task, row)| task.number.as_deref() != row.number.as_deref() || task.text != row.text[..] || task.done != row.done);
     if mismatch {
         return vec![AdoptionBlocker {
             code: "source_out_of_sync".to_owned(),
