@@ -7001,6 +7001,51 @@ mod tests {
         assert!(second_sweep.iter().any(|request| request.ends_with("/confirmation")), "only the later lookup that sees absence confirms recovery");
         assert!(second_sweep.iter().any(|request| request.ends_with("/transition")), "the stopped old Run is terminal before the task can requeue");
     }
+    /// reopen-operation-key-collision: a returned task's new attempt runs under a NEW operation key, and the completed Job
+    /// of the old generation -- still in the cluster under the old key -- must not be mistaken for the new attempt's Job.
+    /// This drives the real creation/lookup path against a disposable Kubernetes API: the old key's lookup finds the
+    /// completed Job and would wait on it forever (the live incident: `job_confirmed`, the run never started), the new
+    /// attempt's key finds nothing, creates its own Job, and the old Job is neither adopted, waited on, nor deleted.
+    #[tokio::test]
+    async fn a_reopened_attempt_creates_its_own_job_and_never_adopts_the_old_generations_completed_one() {
+        let (kubernetes, cluster) = fake_cluster_with_job_retention(false, true).await;
+        let old_key = "managed:repo-1:task-1";
+        let old_job = "agent-managed-repo-1-task-1";
+        cluster.jobs.lock().unwrap().insert(old_job.into(), serde_json::json!({
+            "apiVersion": "batch/v1", "kind": "Job",
+            "metadata": {"name": old_job, "namespace": "ns",
+                "labels": {"platform.example/operation-key": label_value(old_key)},
+                "annotations": {"platform.example/operation-key": old_job}},
+            "status": {"succeeded": 1}
+        }));
+
+        // The trap the reservation must not set: with the old generation's key, the controller's own lookup finds the
+        // completed Job and reports it as the attempt's environment instead of creating one.
+        let mut stale = test_job_spec();
+        stale.operation_key = old_key.into();
+        stale.name = old_job.into();
+        let observed = kubernetes.list_by_operation_key(old_key).await.unwrap();
+        assert_eq!(observed, vec![agent_controller_core::ObservedJob { name: old_job.into(), operation_key: old_key.into(), phase: agent_controller_core::JobPhase::Succeeded }]);
+        assert_eq!(kubernetes.reconcile(true, stale).await.unwrap(), agent_controller_core::ReconcileAction::Wait(old_job.into()), "the base key's completed Job is the old generation's: reconciling with it would wait forever and never create the attempt's Job");
+
+        // The fix's actual path: the new attempt's own key sees the old generation's Job as absent, creates a new Job,
+        // and adopts only the new Job on every later reconciliation.
+        let new_key = format!("{old_key}:attempt-2");
+        let mut fresh = test_job_spec();
+        fresh.operation_key = new_key.clone();
+        fresh.name = agent_controller_core::kubernetes_label_value(&format!("agent-{new_key}"));
+        assert!(kubernetes.list_by_operation_key(&new_key).await.unwrap().is_empty(), "the lookup by the new attempt's key rejects the old generation");
+        let action = kubernetes.reconcile(true, fresh.clone()).await.unwrap();
+        assert_eq!(action, agent_controller_core::ReconcileAction::Create(fresh.clone()), "a new attempt with its own key creates its Job: {action:?}");
+        let names: Vec<String> = cluster.jobs.lock().unwrap().keys().cloned().collect();
+        assert_eq!(names.len(), 2, "the old completed Job stays and the attempt's Job is created: {names:?}");
+        assert!(names.iter().any(|name| name == old_job) && names.iter().any(|name| name == &fresh.name), "both generations are distinct Jobs with distinct keys: {names:?}");
+        let adopted = kubernetes.reconcile(true, fresh.clone()).await.unwrap();
+        assert_eq!(adopted, agent_controller_core::ReconcileAction::Adopt(agent_controller_core::ObservedJob {
+            name: fresh.name.clone(), operation_key: new_key, phase: agent_controller_core::JobPhase::Pending,
+        }), "the next reconciliation adopts the attempt's own Job by its own key");
+    }
+
 
     #[tokio::test]
     async fn start_diagnostics_observe_worker_failure_and_pending_through_kubernetes() {

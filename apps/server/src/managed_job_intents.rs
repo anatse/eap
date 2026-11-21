@@ -326,6 +326,29 @@ async fn lease_one_intent(pool: &sqlx::PgPool, intent_id: Uuid, repo_id: RepoId,
 }
 
 // JSON Value reads return Null for absent keys; writes use constructed or validated objects.
+/// The next attempt number of a task that no generation of it has ever used -- the fence a
+/// reservation's operation key is built from. The fence is per task, not per row: a returned
+/// intent row keeps its attempt in history, and a finished chain leaves its retries there, so a
+/// new attempt must clear both before it can claim a key. One number above every attempt in
+/// either table is a key no completed Kubernetes Job of this task carries anymore.
+async fn next_task_attempt(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: RepoId,
+    task_id: Uuid,
+) -> Result<i32, Error> {
+    sqlx::query_scalar(
+        "SELECT GREATEST(
+                    COALESCE((SELECT MAX(attempt) FROM managed_job_intent WHERE repo_id = $1 AND task_id = $2), 0),
+                    COALESCE((SELECT MAX(attempt) FROM managed_job_retry WHERE repo_id = $1 AND task_id = $2), 0)
+                ) + 1",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(task_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|error| Error::Other(error.to_string()))
+}
+
 #[allow(clippy::indexing_slicing)]
 pub async fn reserve(
     State(state): State<AppState>,
@@ -426,15 +449,36 @@ pub async fn reserve(
     // table and race into a unique-constraint error. `ON CONFLICT DO NOTHING`
     // waits for the competing transaction, then the loser reads the committed
     // row under the same transaction lock below. No conflict target on purpose: the row
-    // has a second unique key (`operation_key`, equal to `dedup_key` here), and two
-    // replicas of the controller that reserve one task at the same instant violate
-    // either one; a target on one index answers the other with an error (seen live, HTTP 500).
+    // has a second unique key (`operation_key`, derived from the task's attempt fence
+    // here), and two replicas of the controller that reserve one task at the same
+    // instant violate either one; a target on one index answers the other with an
+    // error (seen live, HTTP 500). Both replicas derive the same next attempt from
+    // the fence, so the loser's insert conflicts on that derived key and falls through
+    // to the committed row below -- the same convergence as before.
+    // The operation key is per attempt, not per task: the first attempt of a task
+    // keeps the historical base key, every later attempt appends `:attempt-{N}` from
+    // the task's fence. A returned task's new reservation must never take a key an
+    // older generation spent: the completed Kubernetes Job of that generation keeps
+    // its key in the cluster, and the controller's lookup by the reused key finds
+    // it, records `job_confirmed` and creates nothing (seen live: a reopened task's
+    // run stayed `created` with `started_at` null). The fence clears everything the
+    // task ever ran -- its returned intent rows AND its finished chain's retries --
+    // because the chain's retry Jobs keep their own `:attempt-{N}` keys too.
     let inserted = match sqlx::query_as::<_, IntentRow>(
-        "INSERT INTO managed_job_intent
-            (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, selection_explanation, process, deployment_catalog_entity_id,
-             start_not_before, max_concurrency)
-         VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8,
-                 (SELECT start_not_before FROM agent_task WHERE id = $2), $9)
+        "WITH next_attempt AS (
+             SELECT GREATEST(
+                        COALESCE((SELECT MAX(attempt) FROM managed_job_intent WHERE repo_id = $1 AND task_id = $2), 0),
+                        COALESCE((SELECT MAX(attempt) FROM managed_job_retry WHERE repo_id = $1 AND task_id = $2), 0)
+                    ) + 1 AS attempt
+         )
+         INSERT INTO managed_job_intent
+             (repo_id, task_id, dedup_key, operation_key, attempt, profile_id, profile_version, selection_explanation, process, deployment_catalog_entity_id,
+              start_not_before, max_concurrency)
+         SELECT $1, $2, $3,
+                CASE WHEN next_attempt.attempt = 1 THEN $3 ELSE $3 || ':attempt-' || next_attempt.attempt END,
+                next_attempt.attempt, $4, $5, $6, $7, $8,
+                (SELECT start_not_before FROM agent_task WHERE id = $2), $9
+           FROM next_attempt
          ON CONFLICT DO NOTHING
          RETURNING id, repo_id, task_id, dedup_key, operation_key, profile_id,
                    profile_version, attempt, run_id, state, last_error, selection_explanation, process",
@@ -500,7 +544,14 @@ pub async fn reserve(
             matches!(status, "completed" | "failed" | "cancelled" | "timed_out")
         });
         if task_status == "open" && (old_run_is_terminal || row.state == "blocked") {
-            let attempt = row.attempt.saturating_add(1);
+            // The task's attempt fence, not `row.attempt + 1`: the chain of this very row may
+            // have spent `:attempt-2..N` keys on its retries, and handing the task the key of
+            // one of its own completed retry Jobs is the same false `job_confirmed` the
+            // returned-row path above guards against.
+            let attempt = match next_task_attempt(&mut transaction, repo_id, row.task_id).await {
+                Ok(attempt) => attempt,
+                Err(error) => return error_response(error),
+            };
             let operation_key = format!("{}:attempt-{attempt}", row.dedup_key);
             match sqlx::query_as::<_, IntentRow>(
                 "UPDATE managed_job_intent
@@ -4016,6 +4067,126 @@ mod managed_retry_tests {
         }
     }
 
+    /// reopen-operation-key-collision: the operation key is the reconciliation boundary with Kubernetes, and a completed
+    /// Job of an older generation keeps its key in the cluster forever. When a cancelled task returns to the queue, the
+    /// freed dedup key must not hand the new reservation an operation key an older generation already spent -- the
+    /// controller would find the completed Job, record `job_confirmed` and create nothing (seen live: a reopened task's
+    /// run stayed `created` with `started_at` null). The fresh reservation derives its attempt from everything this task
+    /// ever ran -- the returned intent rows AND the finished chain's retries -- so the new key clears both; and the
+    /// existing-row reuse path clears the chain's retries too, or it would hand back the very key the chain's own retry
+    /// Job still carries.
+    #[tokio::test]
+    async fn a_returned_task_reserves_an_operation_key_no_older_generation_used() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state_real_db(root.path()).await;
+        let pool = state.db_pool.clone();
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid()).bind(format!("reopen-key-{repo_id}")).bind(format!("/tmp/reopen-key-{repo_id}")).execute(&pool).await.unwrap();
+        let (app, basic, _bearer) = alice_app(&pool, &state, repo_id).await;
+        let new_task = |title: &'static str| {
+            let (app, basic, repo_id) = (app.clone(), basic.clone(), repo_id);
+            async move {
+                let (status, created) = rest(&app, &basic, "POST", format!("/repos/{repo_id}/tasks"), Some(serde_json::json!({"title": title}))).await;
+                assert_eq!(status, StatusCode::CREATED, "{created}");
+                created["id"].as_str().unwrap().parse::<Uuid>().unwrap()
+            }
+        };
+        let reserve = |task_id: Uuid, key: String| {
+            let (app, basic, repo_id) = (app.clone(), basic.clone(), repo_id);
+            async move {
+                rest(&app, &basic, "POST", format!("/repos/{repo_id}/managed-job-intents"), Some(serde_json::json!({
+                    "dedup_key": key, "task_id": task_id, "profile_id": "p", "profile_version": 1, "max_concurrency": 1
+                }))).await
+            }
+        };
+        let completed_run = |task_id: Uuid| {
+            let pool = pool.clone();
+            let repo_id = repo_id.as_uuid();
+            async move {
+                sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, subject, token_kind, harness, status) VALUES (gen_random_uuid(), $1, $2, 'controller', 'agent', 'managed', 'completed')")
+                    .bind(repo_id).bind(task_id).execute(&pool).await.unwrap();
+                sqlx::query_scalar::<_, Uuid>("SELECT id FROM agent_run WHERE repo_id = $1 AND agent_task_id = $2 ORDER BY created_at DESC LIMIT 1")
+                    .bind(repo_id).bind(task_id).fetch_one(&pool).await.unwrap()
+            }
+        };
+        let close_intent = |task_id: Uuid, run_id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query("UPDATE managed_job_intent SET run_id = $2, state = 'blocked' WHERE task_id = $1")
+                    .bind(task_id).bind(run_id).execute(&pool).await.unwrap();
+            }
+        };
+        let retry_of = |intent_id: Uuid, task_id: Uuid, attempt: i32, parent_run_id: Uuid, key: String| {
+            let pool = pool.clone();
+            let repo_id = repo_id.as_uuid();
+            async move {
+                let child = Uuid::new_v4();
+                sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, subject, token_kind, harness, status) VALUES ($1, $2, $3, 'controller', 'agent', 'managed', 'completed')")
+                    .bind(child).bind(repo_id).bind(task_id).execute(&pool).await.unwrap();
+                sqlx::query(
+                    "INSERT INTO managed_job_retry (intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key, profile_id, profile_version, root_profile_id, root_profile_version, state)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'p', 1, 'p', 1, 'exhausted')",
+                ).bind(intent_id).bind(repo_id).bind(task_id).bind(attempt).bind(parent_run_id).bind(child).bind(key).execute(&pool).await.unwrap();
+            }
+        };
+        let move_task = |task_id: Uuid| {
+            let (app, basic, repo_id) = (app.clone(), basic.clone(), repo_id);
+            async move {
+                let (status, moved) = rest(&app, &basic, "POST", format!("/repos/{repo_id}/tasks/{task_id}/cancel"), Some(serde_json::json!({}))).await;
+                assert_eq!(status, StatusCode::OK, "{moved}");
+                let (status, back) = rest(&app, &basic, "POST", format!("/repos/{repo_id}/tasks/{task_id}/reopen"), Some(serde_json::json!({}))).await;
+                assert_eq!(status, StatusCode::OK, "the task returns to the queue: {back}");
+                assert_eq!(back["status"], "open", "{back}");
+            }
+        };
+
+        // The incident at its minimum: one completed generation under the base key, then the task is returned.
+        let first = new_task("returned after one run").await;
+        let base = format!("managed:{repo_id}:{first}");
+        let (status, intent) = reserve(first, base.clone()).await;
+        assert!(status.is_success(), "{intent}");
+        assert_eq!((intent["operation_key"].as_str(), intent["attempt"].as_i64()), (Some(base.as_str()), Some(1)), "the first generation keeps the historical base key: {intent}");
+        let run = completed_run(first).await;
+        close_intent(first, run).await;
+        move_task(first).await;
+        let (status, again) = reserve(first, base.clone()).await;
+        assert!(status.is_success(), "{again}");
+        assert_eq!(again["operation_key"].as_str(), Some(format!("{base}:attempt-2").as_str()), "the returned task's new reservation is a NEW operation key, not the base key its completed Job still carries in the cluster: {again}");
+        assert_eq!(again["attempt"].as_i64(), Some(2), "{again}");
+        let (status, same) = reserve(first, base.clone()).await;
+        assert!((status.is_success() && same["id"] == again["id"] && same["operation_key"] == again["operation_key"]), "an idempotent re-reservation returns the same row without another bump: {same}");
+
+        // The freed key must clear the chain's retries as well: a retry Job keeps its own :attempt-N key in the cluster.
+        let second = new_task("returned after a retried chain").await;
+        let chain = format!("managed:{repo_id}:{second}");
+        let (status, intent) = reserve(second, chain.clone()).await;
+        assert!(status.is_success() && intent["operation_key"] == chain.as_str(), "{intent}");
+        let intent_id: Uuid = intent["id"].as_str().unwrap().parse().unwrap();
+        let parent = completed_run(second).await;
+        close_intent(second, parent).await;
+        retry_of(intent_id, second, 2, parent, format!("{chain}:attempt-2")).await;
+        retry_of(intent_id, second, 3, parent, format!("{chain}:attempt-3")).await;
+        move_task(second).await;
+        let (status, next) = reserve(second, chain.clone()).await;
+        assert!(status.is_success(), "{next}");
+        assert_eq!(next["operation_key"].as_str(), Some(format!("{chain}:attempt-4").as_str()), "the new reservation clears every key the chain spent, including its retries' :attempt-2 and :attempt-3: {next}");
+
+        // The reuse path (the row was never returned) must clear the chain's retries too.
+        let third = new_task("requeued after a retried chain").await;
+        let kept = format!("managed:{repo_id}:{third}");
+        let (status, intent) = reserve(third, kept.clone()).await;
+        assert!(status.is_success() && intent["operation_key"] == kept.as_str(), "{intent}");
+        let intent_id: Uuid = intent["id"].as_str().unwrap().parse().unwrap();
+        let parent = completed_run(third).await;
+        close_intent(third, parent).await;
+        retry_of(intent_id, third, 2, parent, format!("{kept}:attempt-2")).await;
+        retry_of(intent_id, third, 3, parent, format!("{kept}:attempt-3")).await;
+        let (status, reused) = reserve(third, kept.clone()).await;
+        assert!(status.is_success(), "{reused}");
+        assert_eq!(reused["operation_key"].as_str(), Some(format!("{kept}:attempt-4").as_str()), "a requeued task's existing row takes the next attempt beyond its chain's retries, not the key the chain's own retry Job still carries: {reused}");
+        assert_eq!((reused["attempt"].as_i64(), reused["state"].as_str(), reused["run_id"].is_null()), (Some(4), Some("pending"), true), "the reused row resets to a fresh pending attempt: {reused}");
+    }
     /// The sweep offers only the tasks of repositories the caller may write: the controller writes the evaluation and the intent
     /// of each, and a task it can never write was offered (and refused with 403) on every tick.
     #[tokio::test]
