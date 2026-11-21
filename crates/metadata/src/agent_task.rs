@@ -804,8 +804,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         // this repository change).
         sqlx::query(
             "UPDATE agent_task SET spec_change_task_id = NULL, updated_at = now() \
-              WHERE repository_change_id = $1 AND spec_change_task_id = ANY($2) AND status = 'cancelled'
-
+              WHERE repository_change_id = $1 AND spec_change_task_id = ANY($2) AND status = 'cancelled'",
         )
         .bind(repository_change_id)
         .bind(spec_change_task_ids)
