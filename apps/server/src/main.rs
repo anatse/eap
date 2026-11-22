@@ -93,6 +93,7 @@ mod mirrors;
 mod orgs;
 mod outbox;
 mod agent_run_grant_retention;
+mod agent_run_liveness_sweep;
 mod pats;
 mod policy_relay;
 mod rationale;
