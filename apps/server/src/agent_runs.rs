@@ -18,6 +18,7 @@ use base64::Engine;
 use common::{Error, Oid, RepoId};
 use metadata::{AgentRun, AgentRunFeedbackEvent, AgentRunStatus, CatalogKind, NewAgentRun, RiskFacts};
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 const DEFAULT_LIMIT: i64 = 50;
@@ -543,6 +544,13 @@ pub(crate) async fn get_owned(state: &AppState, repo_id: RepoId, run_id: Uuid) -
 /// auditor can follow Agent Run -> grant -> revoke event after the token is
 /// no longer usable.
 async fn record_grant_revocation(state: &AppState, repo_id: RepoId, subject: &str, token_kind: &str, run_id: Uuid, grant_id: Uuid) {
+    record_grant_revocation_in(&state.db_pool, repo_id, subject, token_kind, run_id, grant_id).await
+}
+
+/// The same attribution for a caller that has a pool and no request (`agent_run_liveness_sweep`): a terminal transition and
+/// a background sweep must leave the same `revoke_agent_run_grant` record, so an operator sees one kind of revocation, not
+/// two.
+pub(crate) async fn record_grant_revocation_in(pool: &PgPool, repo_id: RepoId, subject: &str, token_kind: &str, run_id: Uuid, grant_id: Uuid) {
     if let Err(error) = sqlx::query(
         "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, agent_run_id)
          VALUES ($1, $2, $3, 'revoke_agent_run_grant', $4, $5)",
@@ -552,7 +560,7 @@ async fn record_grant_revocation(state: &AppState, repo_id: RepoId, subject: &st
     .bind(token_kind)
     .bind(grant_id.to_string())
     .bind(run_id)
-    .execute(&state.db_pool)
+    .execute(pool)
     .await
     {
         tracing::warn!(%error, %run_id, %grant_id, "Agent Run grant was revoked but its provenance row could not be recorded");
@@ -1606,13 +1614,15 @@ fn sensitive_command_name(name: &str) -> bool {
 fn mask_sensitive_command_args(command: &mut serde_json::Value) {
     let Some(args) = command.as_array_mut() else { return };
     for index in 0..args.len() {
-        let Some(argument) = args[index].as_str().map(str::to_owned) else { continue };
+        let Some(argument) = args.get(index).and_then(serde_json::Value::as_str).map(str::to_owned) else { continue };
         if let Some((name, value)) = argument.split_once('=') {
-            if !value.is_empty() && sensitive_command_name(name) {
-                args[index] = serde_json::json!(format!("{name}=***"));
+            if !value.is_empty() && sensitive_command_name(name)
+                && let Some(slot) = args.get_mut(index) {
+                *slot = serde_json::json!(format!("{name}=***"));
             }
-        } else if sensitive_command_name(&argument) && args.get(index + 1).and_then(serde_json::Value::as_str).is_some() {
-            args[index + 1] = serde_json::json!("***");
+        } else if sensitive_command_name(&argument) && args.get(index + 1).and_then(serde_json::Value::as_str).is_some()
+            && let Some(slot) = args.get_mut(index + 1) {
+            *slot = serde_json::json!("***");
         }
     }
 }
@@ -1792,7 +1802,7 @@ mod progress_event_tests {
             "quiet_seconds": 2,
             "output": "must not be projected",
         }), &masker).expect("waiting event is projected");
-        assert_eq!(waiting["waited_seconds"], 7);
+        assert_eq!(waiting.get("waited_seconds"), Some(&serde_json::json!(7)));
         assert!(waiting.get("output").is_none());
         assert!(!waiting.to_string().contains("arbitrary-secret"));
         assert!(!waiting.to_string().contains("-arbitrary-secret"));

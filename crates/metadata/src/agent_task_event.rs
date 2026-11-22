@@ -286,6 +286,86 @@ mod tests {
         assert_eq!(active, successor, "late facts never replace the current attempt");
     }
 
+    /// managed-agent-operability 2.4 (REQ-MAR-001): a sweep that re-confirms the same live operation with the
+    /// same stage code and no new progress writes one event, not one per tick; a new stage code, a new attempt
+    /// or an updated last progress writes a new one, and the first fact of every attempt is always recorded.
+    /// Seen live: Run 3949c86e wrote `job_confirmed` on every sweep tick (seq 74/76/77 within ~20 seconds).
+    /// The trap the last assertion closes: a dedup that compares only code+stage would swallow the
+    /// `job_confirmed` -> `worker_start_pending` -> `worker_failed` transition.
+    #[tokio::test]
+    async fn repeated_confirmations_without_new_progress_are_one_event_not_one_per_tick() {
+        use agent_controller_core::start_diagnostics::{StartDiagnosticCode as Code, StartDiagnosticRequest};
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, '/tmp/unused')")
+            .bind(repo.as_uuid()).bind(format!("dedup-{repo}")).execute(&pool).await.unwrap();
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let task = tasks.create(Uuid::new_v4(), repo, "dedup", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let run = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness, agent_task_id, profile_id, profile_version) VALUES ($1, $2, 'controller', 'agent', 'managed', $3, 'coder', 7)")
+            .bind(run).bind(repo.as_uuid()).bind(task.id).execute(&pool).await.unwrap();
+        let confirm = |operation_key: &str, code| StartDiagnosticRequest {
+            operation_key: operation_key.into(), code, run_id: Some(run.to_string()),
+        };
+        sqlx::query("INSERT INTO managed_job_intent (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, run_id, state) VALUES ($1, $2, 'dedup-key', 'dedup-key', 'coder', 7, $3, 'job_created')")
+            .bind(repo.as_uuid()).bind(task.id).bind(run).execute(&pool).await.unwrap();
+        let diagnostics = || {
+            let pool = pool.clone();
+            let id = task.id;
+            async move {
+                list(&pool, id, 0, 500).await.unwrap()
+                    .into_iter().filter(|event| event.kind == "diagnostic").collect::<Vec<_>>()
+            }
+        };
+
+        // Ten sweeps confirm the same live Job with no progress: the first fact of the attempt, once.
+        for _ in 0..10 {
+            record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", None, &confirm("dedup-key", Code::JobConfirmed)).await.unwrap();
+        }
+        let so_far = diagnostics().await;
+        assert_eq!(so_far.len(), 1, "ten identical confirmations without progress are one event: {so_far:#?}");
+
+        // An updated last progress is a new fact, and repeats at that progress are still one.
+        sqlx::query("INSERT INTO agent_run_event (run_id, seq, event) VALUES ($1, 1, 'started')").bind(run).execute(&pool).await.unwrap();
+        record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", None, &confirm("dedup-key", Code::JobConfirmed)).await.unwrap();
+        let progressed = diagnostics().await;
+        assert_eq!(progressed.len(), 2, "an updated last progress writes a new event");
+        assert!(progressed[1].data["last_progress_at"].as_str().is_some());
+        for _ in 0..10 {
+            record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", None, &confirm("dedup-key", Code::JobConfirmed)).await.unwrap();
+        }
+        assert_eq!(diagnostics().await.len(), 2, "repeats at the same progress add nothing");
+
+        // A stage-code change is always a new fact: the worker_start transition is never swallowed.
+        record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", None, &confirm("dedup-key", Code::WorkerStartPending)).await.unwrap();
+        record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", None, &confirm("dedup-key", Code::WorkerStartFailed)).await.unwrap();
+        let transition = diagnostics().await;
+        assert_eq!(transition.len(), 4, "job_confirmed -> worker_start_pending -> worker_failed are three separate events");
+        assert_eq!(transition[2].data["code"], "worker_start_pending");
+        assert_eq!(transition[3].data["code"], "worker_failed", "a proven worker progress distinguishes work failure from startup failure");
+
+        // A new attempt spends a new operation key: its first fact is always recorded, and it dedups from there.
+        sqlx::query("UPDATE managed_job_intent SET operation_key = 'dedup-key:attempt-2' WHERE repo_id = $1 AND task_id = $2")
+            .bind(repo.as_uuid()).bind(task.id).execute(&pool).await.unwrap();
+        for _ in 0..10 {
+            record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", None, &confirm("dedup-key:attempt-2", Code::JobConfirmed)).await.unwrap();
+        }
+        let new_attempt = diagnostics().await;
+        assert_eq!(new_attempt.len(), 5, "the first fact of a new attempt is always recorded, once");
+        assert_eq!(new_attempt[4].data["operation_key"], "dedup-key:attempt-2");
+
+        // The pre-run boundary (no run yet, no intent) dedups the same way: a capacity wait ticked every
+        // sweep must not flood the history it is supposed to explain.
+        let fresh = tasks.create(Uuid::new_v4(), repo, "fresh", "", AgentTaskPriority::Normal, "alice", None, None, &[]).await.unwrap();
+        let waiting = StartDiagnosticRequest { operation_key: format!("managed:{repo}:{}", fresh.id), code: Code::LeaseUnavailable, run_id: None };
+        for _ in 0..10 {
+            record_start_diagnostic(&pool, repo.as_uuid(), fresh.id, "controller", None, &waiting).await.unwrap();
+        }
+        let waiting_events = list(&pool, fresh.id, 0, 500).await.unwrap()
+            .into_iter().filter(|event| event.kind == "diagnostic").collect::<Vec<_>>();
+        assert_eq!(waiting_events.len(), 1, "a pre-run capacity wait without progress is one event: {waiting_events:#?}");
+    }
+
     /// agent-task-history 2.6 (REQ-ATH-001): a task that is created, waits for an image of its stack, is dispatched, claimed, run, failed,
     /// retried and escalated, released, cancelled, reopened and completed has its history, in the order it happened, written by the platform
     /// whichever path changed it; a hundred polls of the same wait are one event; and the history does not depend on the journal setting.
