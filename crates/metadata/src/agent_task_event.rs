@@ -57,7 +57,10 @@ pub async fn record_start_diagnostic_in(
         "SELECT i.id, j.id, COALESCE(j.child_run_id, i.run_id),
                 jsonb_build_object('profile_id', COALESCE(j.profile_id, i.profile_id), 'profile_version', COALESCE(j.profile_version, i.profile_version),
                                    'deployment_id', i.selection_explanation->'selected'->'deployment_id',
-                                   'deployment_version', i.selection_explanation->'selected'->'deployment_version'),
+                                   'deployment_version', i.selection_explanation->'selected'->'deployment_version',
+                                   'max_model_rounds', i.selection_explanation->'selected'->'max_model_rounds',
+                                   'max_tool_calls', i.selection_explanation->'selected'->'max_tool_calls',
+                                   'budget_source', i.selection_explanation->'selected'->>'budget_source'),
                 COALESCE(j.not_before, i.budget_retry_at)
            FROM managed_job_intent i LEFT JOIN managed_job_retry j ON j.intent_id = i.id AND j.operation_key = $3
           WHERE i.repo_id = $1 AND i.task_id = $2 AND (i.operation_key = $3 OR j.operation_key = $3)",
@@ -87,9 +90,17 @@ pub async fn record_start_diagnostic_in(
     }
     let run = if let Some(id) = requested_run {
         sqlx::query_as::<_, (Uuid, Value)>(
-            "SELECT id, jsonb_build_object('profile_id', profile_id, 'profile_version', profile_version,
-                                          'deployment_id', deployment_id, 'deployment_version', deployment_version)
-               FROM agent_run WHERE id = $1 AND repo_id = $2 AND agent_task_id = $3 AND harness = 'managed'",
+            "SELECT r.id, jsonb_build_object('profile_id', r.profile_id, 'profile_version', r.profile_version,
+                                           'deployment_id', r.deployment_id, 'deployment_version', r.deployment_version,
+                                           'max_model_rounds', i.selected->'max_model_rounds',
+                                           'max_tool_calls', i.selected->'max_tool_calls',
+                                           'budget_source', i.selected->>'budget_source')
+              FROM agent_run r
+              LEFT JOIN LATERAL (SELECT selection_explanation->'selected' AS selected
+                                   FROM managed_job_intent
+                                  WHERE repo_id = $2 AND task_id = $3 AND run_id = r.id
+                                  ORDER BY attempt DESC LIMIT 1) i ON true
+             WHERE r.id = $1 AND r.repo_id = $2 AND r.agent_task_id = $3 AND r.harness = 'managed'",
         ).bind(id).bind(repo_id).bind(task_id).fetch_optional(&mut **tx).await.map_err(|e| Error::Other(e.to_string()))?
     } else { None };
     if let Some(id) = requested_run.filter(|_| run.is_none()) {

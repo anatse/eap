@@ -266,6 +266,20 @@ fn profile_default_max_model_limit_wait_seconds() -> u32 { 172_800 }
 fn profile_default_idle_seconds() -> u64 { 900 }
 fn profile_default_hard_ceiling_seconds() -> u64 { 14_400 }
 
+/// managed-agent-operability 6.11 (REQ-MAR-014): where a profile's effective round/tool budget came from.
+/// `Profile`: the body sets `max_model_rounds`/`max_tool_calls` explicitly, and a body without them is refused
+/// at save time. `LegacyDefault`: a profile stored before the field was required keeps the historical default
+/// (32 rounds, 256 calls) and is marked with this source wherever the budget is shown, instead of silently
+/// continuing -- the live incident's profile v70 ran a whole burned Run on exactly that silent default.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileBudgetSource {
+    Profile,
+    /// An old server's feed carries no source at all: an unread source is the legacy default, never a lie.
+    #[default]
+    LegacyDefault,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentProfile {
@@ -300,6 +314,11 @@ pub struct AgentProfile {
     /// Maximum tool calls for one managed task chain.
     #[serde(default = "profile_default_max_tool_calls")]
     pub max_tool_calls: u32,
+    /// managed-agent-operability 6.11 (REQ-MAR-014): whether the budget above was set by the profile's body
+    /// or is the legacy default a pre-requirement profile still runs on. The default keeps old feeds honest:
+    /// no source means the legacy default, never an unlabelled one.
+    #[serde(default)]
+    pub budget_source: ProfileBudgetSource,
     /// agent-coding-iteration REQ-ACI-018: the stage sequence this profile's
     /// cycle uses, by slug of a `ProcessDefinition` in the same
     /// `DispatchCatalog`. `None` means the built-in default sequence
@@ -1786,6 +1805,7 @@ mod tests {
             advisor_consultations_per_attempt: 1,
             max_model_rounds: 32,
             max_tool_calls: 256,
+            budget_source: ProfileBudgetSource::Profile,
             process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800, idle_seconds: 900, hard_ceiling_seconds: 14_400,
         }
     }
