@@ -2242,7 +2242,7 @@ mod tests {
         // A profile names an image of the catalog (D17), which names a registry of the organization.
         repo.create(org, CatalogKind::Registry, "corp-harbor", &json!({"display_name": "Corp Harbor", "url": "https://harbor.corp", "discovery": {}, "enabled": true}), "alice").await?;
         repo.create(org, CatalogKind::Image, "worker-image", &json!({"display_name": "Worker", "registry": "corp-harbor", "reference": format!("harbor.corp/agents/worker@sha256:{}", "0".repeat(64)), "roles": ["coding"]}), "alice").await?;
-        let mut profile_body = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60}),"max_model_rounds":32,"max_tool_calls":256;
+        let mut profile_body = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_model_rounds":32,"max_tool_calls":256});
         profile_body["process_ref"] = json!("weak-model-cycle");
         repo.create(org, CatalogKind::Profile, "worker", &profile_body, "alice").await?;
 
