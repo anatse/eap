@@ -10,7 +10,7 @@ async fn continuation_fixture(quota: &Quota, deployment: Uuid, platform: &str) -
     quota.state.model_catalog.create(quota.org_id.as_uuid(), metadata::CatalogKind::Profile, &profile, &serde_json::json!({
         "display_name": "Quota continuation", "purpose": "gateway integration proof", "ready": true,
         "capabilities": ["explore", "read-only"], "allowed_tools": tools, "isolation": "standard", "image": image,
-        "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 900
+        "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 900, "max_model_rounds": 32, "max_tool_calls": 256
     }), "test").await.unwrap();
     quota.state.model_catalog.create(quota.org_id.as_uuid(), metadata::CatalogKind::Runtime, &format!("runtime-{profile}"), &serde_json::json!({
         "profile_id": profile, "profile_version": 1, "role": "explore", "deployment": "gw-quota-shared",
@@ -31,7 +31,7 @@ async fn continuation_fixture(quota: &Quota, deployment: Uuid, platform: &str) -
     let catalog = serde_json::json!({
         "profiles": [{"id": profile, "version": 1, "ready": true, "capabilities": ["explore", "read-only"], "allowed_tools": tools,
             "isolation": "standard", "image_digest": format!("registry.test/worker@sha256:{}", "ab".repeat(32)),
-            "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 900}],
+            "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 900, "max_model_rounds": 32, "max_tool_calls": 256}],
         "deployments": [{"id": "gw-quota-shared", "version": 1, "provider": quota.provider_slug, "model_id": "test-model",
             "base_url": "http://unused-provider.invalid/v1", "compatibility_profile": "openai-chat-completions-v1",
             "credential_ref": {"store": "platform", "name": "quota-key", "version": 1}, "ready": true, "max_concurrency": 2}],

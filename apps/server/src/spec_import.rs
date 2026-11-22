@@ -996,7 +996,7 @@ mod tests {
             "service_account": "agent",
             "cpu_limit": "1",
             "memory_limit": "1Gi",
-            "deadline_seconds": 3600
+            "deadline_seconds": 3600, "max_model_rounds": 32, "max_tool_calls": 256
         });
         let profile = deps.model_catalog.create(org_id.as_uuid(), CatalogKind::Profile, "discovery-worker", &profile_body, "test").await.unwrap();
         deps.model_catalog.new_version(profile.id, 1, &profile_body, "test").await.unwrap();

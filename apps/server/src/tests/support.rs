@@ -621,7 +621,7 @@ use super::*;
             .unwrap();
         let profile_body = serde_json::json!({
             "ready": true, "capabilities": [], "allowed_tools": [], "isolation": "standard",
-            "image": format!("process-image-{suffix}"), "service_account": "agent", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600
+            "image": format!("process-image-{suffix}"), "service_account": "agent", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600, "max_model_rounds": 32, "max_tool_calls": 256
         });
         let skillset_body = serde_json::json!({"display_name": "Skill set", "notes": "Notes."});
 
