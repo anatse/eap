@@ -151,6 +151,14 @@ pub(crate) fn spawn_all(cfg: &AppConfig, state: &AppState) {
     );
     agent_run_grant_retention::spawn_scheduler(state.db_pool.clone(), std::time::Duration::from_secs(900));
     agent_run_journal_retention::spawn_scheduler(state, std::time::Duration::from_secs(900));
+    // managed-agent-operability 3.3 (REQ-MAR-013): a `created` Run that never started is closed and loses its grant once
+    // it outlives the abandonment threshold -- the limit REQ-SCR-001 already uses for "does not hold anything back", but
+    // until now nothing ended the Run or revoked what it kept. Hourly: the threshold is measured in days.
+    agent_run_liveness_sweep::spawn_scheduler(
+        state.db_pool.clone(),
+        state.agent_runs.clone(),
+        agent_run_liveness_sweep::DEFAULT_SWEEP_INTERVAL,
+    );
     // P3-7: periodic pull-mirror sync (real `git fetch`, deduped across
     // nodes via `lease::mirror_job_kind`). Five minutes is a real,
     // conservative default -- see `mirror_scheduler.rs`'s own module doc

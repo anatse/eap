@@ -514,8 +514,8 @@ pub async fn accept_change(
         if let Ok(events) = state.conversations.list_events(session_id, 0, 500).await
             && let Some(existing) = events.into_iter().find(|event| event.client_event_id == request.client_event_id) {
                 // The first attempt may have stopped after the event: the replay leaves the statement behind (REQ-EVK-002).
-                if existing.payload["action"] == "acceptance"
-                    && let (Some(accepted_change), Some(commit_sha)) = (existing.payload["repository_change_id"].as_str().and_then(|id| id.parse::<Uuid>().ok()), existing.payload["commit_sha"].as_str())
+                if existing.payload.get("action").and_then(serde_json::Value::as_str) == Some("acceptance")
+                    && let (Some(accepted_change), Some(commit_sha)) = (existing.payload.get("repository_change_id").and_then(serde_json::Value::as_str).and_then(|id| id.parse::<Uuid>().ok()), existing.payload.get("commit_sha").and_then(serde_json::Value::as_str))
                     && let Err(error) = record_human_accepted_after_event(&state, repo_id, accepted_change, commit_sha, &existing.actor_subject).await {
                     return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
                 }
