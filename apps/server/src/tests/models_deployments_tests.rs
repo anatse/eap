@@ -112,7 +112,7 @@ use super::*;
         let (profile_slug, provider_slug, deployment_slug, runtime_slug) = (format!("explore-worker-{s}"), format!("local-ollama-{s}"), format!("qwen-explorer-{s}"), format!("explore-{s}"));
         let make = |kind: &'static str, slug: &str, body: serde_json::Value| (kind, slug.to_owned(), body);
         let entities = [
-            make("profile", &profile_slug, serde_json::json!({"display_name": "Explore worker", "purpose": "Answer questions from the repository", "ready": true, "capabilities": ["explore", "read-only", "mvp"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900})),
+            make("profile", &profile_slug, serde_json::json!({"display_name": "Explore worker", "purpose": "Answer questions from the repository", "ready": true, "capabilities": ["explore", "read-only", "mvp"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900, "max_model_rounds": 32, "max_tool_calls": 256})),
             make("provider", &provider_slug, serde_json::json!({"display_name": "Local Ollama", "kind": "openai-compatible", "base_url": "http://qwen-ollama:11434/v1", "secret_ref": {"store": "kubernetes", "name": "agent-worker-model-credentials", "version": 1}, "external": false, "enabled": true})),
             make("deployment", &deployment_slug, serde_json::json!({"provider": provider_slug, "model_id": "qwen2.5-coder:1.5b-instruct", "compatibility_profile": "ollama-json-content-v1", "skills": {"max_chars": 4000, "form": "json-call", "notes": "For requirements use the requirement search."}, "history": {"max_chars": 6000}, "capabilities": ["tool_calling"], "max_concurrency": 1, "enabled": true})),
             make("runtime", &runtime_slug, serde_json::json!({"profile_id": profile_slug, "profile_version": 1, "role": "explore", "deployment": deployment_slug, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api", "model-endpoint"], "enabled": true})),
@@ -334,11 +334,11 @@ use super::*;
         // A profile the organization already has (made on the models page, on an image of the catalog).
         let image = seed_image(&state.model_catalog, org.as_uuid()).await;
         let existing = format!("made-by-hand-{s}");
-        state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Profile, &existing, &serde_json::json!({"display_name": "P", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60}), "test").await.unwrap();
+        state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Profile, &existing, &serde_json::json!({"display_name": "P", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "max_model_rounds": 32, "max_tool_calls": 256}), "test").await.unwrap();
         let catalog = state.model_catalog.clone();
         let app = build_app(state);
         let import_uri = format!("/orgs/{}/model-catalog/import", org.as_uuid());
-        let profile = |id: &str| serde_json::json!({"id": id, "version": 1, "ready": true, "capabilities": ["mvp"], "allowed_tools": [], "isolation": "standard", "image_digest": "localhost/registry/worker@sha256:aaa", "service_account": "managed-agent-worker", "cpu_limit": "2", "memory_limit": "8Gi", "deadline_seconds": 1800});
+        let profile = |id: &str| serde_json::json!({"id": id, "version": 1, "ready": true, "capabilities": ["mvp"], "allowed_tools": [], "isolation": "standard", "image_digest": "localhost/registry/worker@sha256:aaa", "service_account": "managed-agent-worker", "cpu_limit": "2", "memory_limit": "8Gi", "deadline_seconds": 1800, "max_model_rounds": 32, "max_tool_calls": 256});
         let runtime = |profile: &str| serde_json::json!({"profile_id": profile, "profile_version": 1, "role": "coding", "deployment_id": format!("qwen-coder-{s}"), "deployment_version": 1, "priority": 100, "max_concurrency": 1, "allowed_networks": ["platform-api"]});
         let stand = serde_json::json!({
             "profiles": [profile(&format!("stand-coding-worker-{s}")), profile(&existing)],
@@ -615,7 +615,7 @@ use super::*;
             }
         };
         make("provider", "adm-provider".into(), serde_json::json!({"display_name": "Mock", "kind": "openai-compatible", "base_url": model_url, "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})).await;
-        make("profile", format!("prop-p-{s}"), serde_json::json!({"display_name": "Propose worker", "purpose": "Write OpenSpec proposals", "ready": true, "capabilities": ["propose"], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        make("profile", format!("prop-p-{s}"), serde_json::json!({"display_name": "Propose worker", "purpose": "Write OpenSpec proposals", "ready": true, "capabilities": ["propose"], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "max_model_rounds": 32, "max_tool_calls": 256})).await;
         let created = make("deployment", "adm-dep".into(), deployment("qwen-a")).await;
         let entity_uri = format!("/model-catalog/{}", created["id"].as_str().unwrap());
         make("runtime", format!("rt-p-{s}"), serde_json::json!({"profile_id": format!("prop-p-{s}"), "profile_version": 1, "role": "propose", "deployment": "adm-dep", "priority": 100, "max_concurrency": 1, "allowed_networks": [], "enabled": true})).await;
@@ -728,7 +728,7 @@ use super::*;
         let uri = format!("/orgs/{}/model-catalog", org.as_uuid());
         let s = Uuid::new_v4().simple().to_string()[..6].to_owned();
         let (explore_profile, coding_profile) = (format!("explore-p-{s}"), format!("coding-p-{s}"));
-        let profile = |cap: &str| serde_json::json!({"display_name": format!("{cap} worker"), "purpose": format!("Run {cap} tasks"), "ready": true, "capabilities": [cap], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60});
+        let profile = |cap: &str| serde_json::json!({"display_name": format!("{cap} worker"), "purpose": format!("Run {cap} tasks"), "ready": true, "capabilities": [cap], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "max_model_rounds": 32, "max_tool_calls": 256});
         let provider_slug = format!("prov-{s}");
         let make = |kind: &'static str, slug: String, body: serde_json::Value| {
             let (app, admin, uri) = (app.clone(), admin.clone(), uri.clone());
@@ -757,7 +757,7 @@ use super::*;
                 assert_eq!(status, StatusCode::CREATED, "foreign {kind} {slug}: {created}");
             }
         };
-        make_other("profile", other_profile.clone(), serde_json::json!({"display_name": "Foreign explore worker", "purpose": "Run explore tasks", "ready": true, "capabilities": ["explore"], "isolation": "standard", "image": other_image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        make_other("profile", other_profile.clone(), serde_json::json!({"display_name": "Foreign explore worker", "purpose": "Run explore tasks", "ready": true, "capabilities": ["explore"], "isolation": "standard", "image": other_image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "max_model_rounds": 32, "max_tool_calls": 256})).await;
         make_other("provider", other_provider.clone(), serde_json::json!({"display_name": "p", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1", "secret_ref": {"store": "kubernetes", "name": "k"}, "external": false, "enabled": true})).await;
         make_other("deployment", format!("foreign-dep-{s}"), serde_json::json!({"provider": other_provider, "model_id": "m", "compatibility_profile": "ollama-json-content-v1", "capabilities": [], "max_concurrency": 1, "enabled": true})).await;
         make_other("runtime", format!("foreign-rt-{s}"), serde_json::json!({"profile_id": other_profile, "profile_version": 1, "role": "explore", "deployment": format!("foreign-dep-{s}"), "priority": 1000, "max_concurrency": 1, "allowed_networks": [], "enabled": true})).await;

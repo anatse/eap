@@ -44,7 +44,7 @@ use super::*;
 
         let provider = make("provider", slug("prov"), serde_json::json!({"display_name": "P", "kind": "openai-compatible", "base_url": "http://p/v1", "secret_ref": {"store": "kubernetes", "name": "model-credentials", "version": 1}, "external": false, "enabled": true})).await;
         let deployment = make("deployment", slug("dep"), serde_json::json!({"provider": slug("prov"), "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false})).await;
-        let profile = make("profile", slug("prof"), serde_json::json!({"display_name": "w", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        let profile = make("profile", slug("prof"), serde_json::json!({"display_name": "w", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "max_model_rounds": 32, "max_tool_calls": 256})).await;
         let runtime = make("runtime", slug("run"), serde_json::json!({"profile_id": slug("prof"), "profile_version": 1, "role": "coding", "deployment": slug("dep"), "priority": 1, "max_concurrency": 1, "enabled": false})).await;
         let assignment = make("assignment", slug("assign"), serde_json::json!({"profile_id": slug("prof"), "profile_version": 1, "scope": {"kind": "organization", "id": org.as_uuid().to_string()}, "effect": "allow", "enabled": false})).await;
 
@@ -78,7 +78,7 @@ use super::*;
         // A run under way on a profile or deployment refuses their deletion, though nothing in the catalog refers to them.
         let busy_provider = make("provider", slug("prov2"), serde_json::json!({"display_name": "P", "kind": "openai-compatible", "base_url": "http://p/v1", "secret_ref": {"store": "kubernetes", "name": "model-credentials", "version": 1}, "external": false, "enabled": true})).await;
         let busy_deployment = make("deployment", slug("dep2"), serde_json::json!({"provider": slug("prov2"), "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false})).await;
-        let busy_profile = make("profile", slug("prof2"), serde_json::json!({"display_name": "w", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        let busy_profile = make("profile", slug("prof2"), serde_json::json!({"display_name": "w", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "max_model_rounds": 32, "max_tool_calls": 256})).await;
         let repo_id = Uuid::new_v4();
         sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)").bind(repo_id).bind(format!("catalog-delete-{repo_id}")).bind(format!("/tmp/catalog-delete-{repo_id}")).execute(&pool).await.unwrap();
         let run_id = Uuid::new_v4();
@@ -315,7 +315,7 @@ use super::*;
         catalog(metadata::CatalogKind::Deployment, format!("adv-dep-{s}"), serde_json::json!({"provider": format!("adv-prov-{s}"), "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false})).await;
         catalog(metadata::CatalogKind::Registry, format!("reg-{s}"), serde_json::json!({"display_name": "R", "url": "http://127.0.0.1:9", "secret_ref": secret_ref(format!("registry-cred-{s}")), "enabled": true})).await;
         catalog(metadata::CatalogKind::Image, format!("img-{s}"), serde_json::json!({"display_name": "I", "registry": format!("reg-{s}"), "reference": format!("127.0.0.1:9/agents/rust@sha256:{}", "ab".repeat(32)), "roles": ["coding"]})).await;
-        catalog(metadata::CatalogKind::Profile, format!("prof-{s}"), serde_json::json!({"display_name": "P", "purpose": "p", "ready": false, "capabilities": [], "isolation": "standard", "image": format!("img-{s}"), "image": format!("img-{s}"), "advisor_deployment": format!("adv-dep-{s}"), "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        catalog(metadata::CatalogKind::Profile, format!("prof-{s}"), serde_json::json!({"display_name": "P", "purpose": "p", "ready": false, "capabilities": [], "isolation": "standard", "image": format!("img-{s}"), "image": format!("img-{s}"), "advisor_deployment": format!("adv-dep-{s}"), "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "max_model_rounds": 32, "max_tool_calls": 256})).await;
         sqlx::query("UPDATE agent_run SET deployment_id = 'run-dep', deployment_version = 1, model_secret_store = 'platform', model_secret_name = $2, model_secret_version = 1, profile_id = $3, profile_version = 1 WHERE id = $1")
             .bind(run_id).bind(format!("model-key-{s}")).bind(format!("prof-{s}")).execute(&pool).await.unwrap();
 
@@ -840,7 +840,7 @@ use super::*;
         let s = Uuid::new_v4().simple().to_string();
         let image = seed_image(&state.model_catalog, org.as_uuid()).await;
         let body = |image: Option<&str>| {
-            let mut body = serde_json::json!({"display_name": "P", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60});
+            let mut body = serde_json::json!({"display_name": "P", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "max_model_rounds": 32, "max_tool_calls": 256});
             if let Some(image) = image { body["image"] = serde_json::json!(image); }
             body
         };
@@ -903,7 +903,7 @@ use super::*;
         };
         make(metadata::CatalogKind::Registry, format!("reg-{s}"), serde_json::json!({"display_name": "R", "url": "http://127.0.0.1:9", "enabled": true})).await;
         make(metadata::CatalogKind::Image, format!("img-{s}"), serde_json::json!({"display_name": "I", "registry": format!("reg-{s}"), "reference": format!("127.0.0.1:9/agents/rust@sha256:{}", "ab".repeat(32)), "stack_tags": ["rust"], "tags": ["cargo-cache"], "roles": ["coding"]})).await;
-        make(metadata::CatalogKind::Profile, format!("prof-{s}"), serde_json::json!({"display_name": "P", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image": format!("img-{s}"), "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})).await;
+        make(metadata::CatalogKind::Profile, format!("prof-{s}"), serde_json::json!({"display_name": "P", "purpose": "p", "ready": true, "capabilities": ["coding"], "isolation": "standard", "image": format!("img-{s}"), "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "max_model_rounds": 32, "max_tool_calls": 256})).await;
         let app = build_app(state.clone());
 
         let fetch = || async {

@@ -40,3 +40,20 @@ minikube image ls | rg 'rust-validation'
 
 Если базовый образ уже загружен локально и сборка должна быть полностью
 офлайн, замените `--pull=missing` на `--pull=never`.
+
+## Почему образ обязан содержать Node
+
+Один validation job исполняет весь граф задач `.platform/tasks.yaml` в
+**одном** образе, поэтому в нём должны быть не только Rust-инструменты, но и
+Node 22 с зависимостями Chromium: задача `web-product-process-phase-result`
+выполняет `cd web && npm ci && npx playwright install chromium && npx
+playwright test`. Платформа не запускает отдельную задачу в отдельном образе —
+поле `image` в `tasks.yaml` только переносится в манифест и не выбирает образ
+исполнения.
+
+Признак устаревшего образа — `exit code 127` и `sh: 1: npm: not found` в журнале
+этой задачи. Копия в registry стенда могла быть собрана до появления стадии
+`node-runtime` в `Dockerfile.validation`; тогда её нужно пересобрать командой
+выше и загрузить в node, а не подтягивать из registry. Образ
+`mcr.microsoft.com/playwright:v1.62.1-noble` для этой задачи не подходит по той
+же причине: он не содержит Rust-toolchain, а граф исполняется одним образом.

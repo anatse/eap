@@ -98,7 +98,7 @@ use super::*;
             let profile_id = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Profile, &profile_slug, &serde_json::json!({
                 "ready": true, "capabilities": ["explore"], "isolation": "standard",
                 "image": image, "service_account": "agent",
-                "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
+                "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600, "max_model_rounds": 32, "max_tool_calls": 256,
             }), "alice").await.unwrap();
             state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Assignment, &format!("rg-assignment-{tag}"), &serde_json::json!({
                 "profile_id": profile_id.slug, "profile_version": 1,

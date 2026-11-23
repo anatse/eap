@@ -62,7 +62,7 @@ use super::*;
                 "display_name":"Admission worker", "purpose":"quota admission test", "ready":true,
                 "allowed_tools":[], "capabilities":["coding"], "isolation":"standard",
                 "image": image, "service_account":"managed-agent-worker",
-                "cpu_limit":"1", "memory_limit":"1Gi", "deadline_seconds":60
+                "cpu_limit":"1", "memory_limit":"1Gi", "deadline_seconds":60, "max_model_rounds": 32, "max_tool_calls": 256
             }),
             "test-admin",
         ).await?;
@@ -501,7 +501,7 @@ use super::*;
         // The image of the registry with the broken secret is written straight to the repository: the route that verifies it would refuse the secret too.
         state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Image, &format!("broken-img-{s}"), &serde_json::json!({"display_name": "b", "registry": format!("broken-{s}"), "reference": format!("{}/agents/rust@{open_digest}", open.host()), "roles": ["coding"], "stack_tags": [], "tags": []}), "test").await.unwrap();
         let profile = |image: Option<String>| {
-            let mut body = serde_json::json!({"display_name": "P", "purpose": "p", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60});
+            let mut body = serde_json::json!({"display_name": "P", "purpose": "p", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "service_account": "w", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "max_model_rounds": 32, "max_tool_calls": 256});
             if let Some(image) = image { body["image"] = serde_json::json!(image); }
             body
         };
@@ -758,7 +758,7 @@ use super::*;
         let runtime = format!("credential-runtime-{s}");
         let mut deployment_entity: Option<String> = None;
         for (kind, slug, body) in [
-            ("profile", profile.clone(), serde_json::json!({"display_name": "Credential test", "purpose": "test scoped model credential issuance", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60})),
+            ("profile", profile.clone(), serde_json::json!({"display_name": "Credential test", "purpose": "test scoped model credential issuance", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "max_model_rounds": 32, "max_tool_calls": 256})),
             ("provider", format!("held-{s}"), provider("platform", format!("key-{s}"))),
             ("provider", format!("outside-{s}"), provider("kubernetes", "elsewhere".into())),
             ("deployment", format!("dep-held-{s}"), deployment(&format!("held-{s}"))),
@@ -857,7 +857,7 @@ use super::*;
         let provider = |name: String| serde_json::json!({"display_name": "p", "kind": "openai-compatible", "base_url": "http://127.0.0.1:1/v1", "secret_ref": {"store": "platform", "name": name, "version": 1}, "external": false, "enabled": true});
         let deployment = |provider: &str| serde_json::json!({"provider": provider, "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": true});
         let profile_body = |advisor: Option<String>, consultations: u32| {
-            let mut body = serde_json::json!({"display_name": "Advisor test", "purpose": "advisor", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "advisor_consultations_per_attempt": consultations});
+            let mut body = serde_json::json!({"display_name": "Advisor test", "purpose": "advisor", "ready": true, "allowed_tools": ["get_working_agreement"], "capabilities": ["coding"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 60, "max_model_rounds": 32, "max_tool_calls": 256, "advisor_consultations_per_attempt": consultations});
             if let Some(advisor) = advisor { body["advisor_deployment"] = serde_json::json!(advisor); }
             body
         };
@@ -977,7 +977,7 @@ use super::*;
         bind_and_invalidate(&state, org, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
         bind_and_invalidate(&state, org, "bob", metadata::Role::Developer, metadata::Effect::Allow).await;
         let image = seed_image(&state.model_catalog, org.as_uuid()).await;
-        state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Profile, "explore-worker", &serde_json::json!({"ready": true, "capabilities": ["explore", "read-only"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900}), "alice").await.unwrap();
+        state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Profile, "explore-worker", &serde_json::json!({"ready": true, "capabilities": ["explore", "read-only"], "isolation": "standard", "image": image, "service_account": "managed-agent-worker", "cpu_limit": "1", "memory_limit": "4Gi", "deadline_seconds": 900, "max_model_rounds": 32, "max_tool_calls": 256}), "alice").await.unwrap();
         for path in ["acme-web", "acme-api"] {
             let repo = RepoId::generate();
             state.git_backend.create_repo(repo).await.unwrap();

@@ -266,6 +266,14 @@ pub fn build_catalog(
             max_attempts: number_or(&e.body, "max_attempts", 3) as u32,
             escalation_depth: number_or(&e.body, "escalation_depth", 1) as u32,
             advisor_consultations_per_attempt: number_or(&e.body, "advisor_consultations_per_attempt", 1) as u32,
+            // managed-agent-operability 6.11 (REQ-MAR-014): the budget is an explicit choice. A body that sets
+            // both fields declares its own; one saved before the field was required keeps the historical
+            // default and is MARKED with the legacy source rather than silently continuing -- the save path
+            // (`model_catalog::validate_body`) refuses a body without the fields, so this arm only ever
+            // matches a profile stored before that refusal existed.
+            budget_source: if e.body.get("max_model_rounds").is_some_and(Value::is_number)
+                && e.body.get("max_tool_calls").is_some_and(Value::is_number)
+            { agent_controller_core::ProfileBudgetSource::Profile } else { agent_controller_core::ProfileBudgetSource::LegacyDefault },
             max_model_rounds: number_or(&e.body, "max_model_rounds", 32) as u32,
             max_tool_calls: number_or(&e.body, "max_tool_calls", 256) as u32,
             provider_retry_delay_seconds: number_or(&e.body, "provider_retry_delay_seconds", 300) as u32,

@@ -272,7 +272,7 @@ use super::*;
         let profile_id = state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Profile, "openai-compatible-explore-worker", &serde_json::json!({
             "ready": true, "capabilities": ["explore"], "isolation": "standard",
             "image": image, "service_account": "agent",
-            "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
+            "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600, "max_model_rounds": 32, "max_tool_calls": 256,
         }), "alice").await.unwrap();
         state.model_catalog.create(org_id.as_uuid(), metadata::CatalogKind::Assignment, "git-discovery-assignment", &serde_json::json!({
             "profile_id": profile_id.slug, "profile_version": 1,
@@ -281,7 +281,7 @@ use super::*;
         let profile_body = serde_json::json!({
             "ready": true, "capabilities": ["explore"], "isolation": "standard",
             "image": image, "service_account": "agent",
-            "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
+            "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600, "max_model_rounds": 32, "max_tool_calls": 256,
         });
         for expected_version in 1..44 {
             state.model_catalog.new_version(profile_id.id, expected_version, &profile_body, "alice").await.unwrap();
@@ -462,7 +462,7 @@ use super::*;
         state.model_catalog.new_version(profile_id.id, 44, &serde_json::json!({
             "ready": true, "capabilities": ["explore"], "isolation": "standard",
             "image": image, "service_account": "agent",
-            "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
+            "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600, "max_model_rounds": 32, "max_tool_calls": 256,
         }), "alice").await.unwrap();
         let (after_update_status, after_update_retry) = post_json_as(&app, Some(&auth), &endpoint, retry_request).await;
         assert_eq!(after_update_status, StatusCode::OK);
@@ -737,7 +737,7 @@ use super::*;
         state.model_catalog.new_version(profile_id.id, 45, &serde_json::json!({
             "ready": false, "capabilities": ["explore"], "isolation": "standard",
             "image": image, "service_account": "agent",
-            "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600,
+            "cpu_limit": "1", "memory_limit": "1Gi", "deadline_seconds": 3600, "max_model_rounds": 32, "max_tool_calls": 256,
         }), "alice").await.unwrap();
         std::fs::write(work.path().join("openspec/processes/ai-product-lifecycle.yaml"), &process).unwrap();
         run_git(&["add", "-A"], &work_path).await;

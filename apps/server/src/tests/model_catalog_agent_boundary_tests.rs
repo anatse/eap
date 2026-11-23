@@ -380,7 +380,7 @@ async fn agent_cannot_delete_any_catalog_entity() {
         org_id.as_uuid(),
         metadata::CatalogKind::Profile,
         "boundary-delete-profile",
-        &serde_json::json!({"display_name":"Boundary profile","purpose":"test","ready":true,"capabilities":[],"isolation":"standard","image":"boundary-delete-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60}),
+        &serde_json::json!({"display_name":"Boundary profile","purpose":"test","ready":true,"capabilities":[],"isolation":"standard","image":"boundary-delete-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60, "max_model_rounds": 32, "max_tool_calls": 256}),
         "catalog-human",
     ).await.unwrap();
     let uri = format!("/model-catalog/{}", entity.id);

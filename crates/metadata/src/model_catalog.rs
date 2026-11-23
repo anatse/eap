@@ -426,8 +426,6 @@ struct ImageBody {
 fn default_profile_max_attempts() -> u32 { 3 }
 fn default_profile_escalation_depth() -> u32 { 1 }
 fn default_profile_advisor_consultations_per_attempt() -> u32 { 1 }
-fn default_profile_max_model_rounds() -> u32 { 32 }
-fn default_profile_max_tool_calls() -> u32 { 256 }
 fn default_profile_provider_retry_delay_seconds() -> u32 { 300 }
 fn default_profile_max_model_limit_wait_seconds() -> u32 { 172_800 }
 
@@ -470,10 +468,13 @@ struct ProfileBody {
     escalation_depth: u32,
     #[serde(default = "default_profile_advisor_consultations_per_attempt")]
     advisor_consultations_per_attempt: u32,
-    #[serde(default = "default_profile_max_model_rounds")]
-    max_model_rounds: u32,
-    #[serde(default = "default_profile_max_tool_calls")]
-    max_tool_calls: u32,
+    /// managed-agent-operability 6.11 (REQ-MAR-014): the round/tool budget is an explicit choice. Absent is
+    /// `None` (no serde default), and `validate_body` refuses it naming the field; the legacy worker default
+    /// is never silently applied to a newly saved profile again.
+    #[serde(default)]
+    max_model_rounds: Option<u32>,
+    #[serde(default)]
+    max_tool_calls: Option<u32>,
     /// REQ-ACI-018: the stage sequence this profile's cycle uses, by slug of
     /// a `Process` entity. Absent means the controller's built-in default
     /// sequence. Deliberately separate from `max_attempts`/`escalation_depth`/
@@ -859,10 +860,17 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             if body.max_attempts == 0 {
                 return Err(invalid("max_attempts must be greater than 0"));
             }
-            if !(1..=128).contains(&body.max_model_rounds) {
+            // managed-agent-operability 6.11 (REQ-MAR-014): a profile without an explicit budget is refused
+            // naming the field, not silently saved onto the worker's default -- the live incident's Run
+            // 3949c86e spent 1.4M input tokens on a budget nobody chose (profile v70 had no such field).
+            let max_model_rounds = body.max_model_rounds
+                .ok_or_else(|| invalid("configuration: max_model_rounds must be set explicitly in a profile -- the silent default is no longer accepted"))?;
+            let max_tool_calls = body.max_tool_calls
+                .ok_or_else(|| invalid("configuration: max_tool_calls must be set explicitly in a profile -- the silent default is no longer accepted"))?;
+            if !(1..=128).contains(&max_model_rounds) {
                 return Err(invalid("max_model_rounds must be between 1 and 128"));
             }
-            if !(1..=4096).contains(&body.max_tool_calls) {
+            if !(1..=4096).contains(&max_tool_calls) {
                 return Err(invalid("max_tool_calls must be between 1 and 4096"));
             }
             if body.max_provider_attempts.is_some_and(|limit| !(1..=100).contains(&limit)) {
@@ -2234,7 +2242,7 @@ mod tests {
         // A profile names an image of the catalog (D17), which names a registry of the organization.
         repo.create(org, CatalogKind::Registry, "corp-harbor", &json!({"display_name": "Corp Harbor", "url": "https://harbor.corp", "discovery": {}, "enabled": true}), "alice").await?;
         repo.create(org, CatalogKind::Image, "worker-image", &json!({"display_name": "Worker", "registry": "corp-harbor", "reference": format!("harbor.corp/agents/worker@sha256:{}", "0".repeat(64)), "roles": ["coding"]}), "alice").await?;
-        let mut profile_body = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        let mut profile_body = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_model_rounds":32,"max_tool_calls":256});
         profile_body["process_ref"] = json!("weak-model-cycle");
         repo.create(org, CatalogKind::Profile, "worker", &profile_body, "alice").await?;
 
@@ -2309,7 +2317,7 @@ mod role_tests {
     /// are rejected by the same pure validator used by catalog writes.
     #[test]
     fn profile_iteration_limits_are_validated() {
-        let valid = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_attempts":3,"escalation_depth":1,"advisor_consultations_per_attempt":1});
+        let valid = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_attempts":3,"escalation_depth":1,"advisor_consultations_per_attempt":1,"max_model_rounds":32,"max_tool_calls":256});
         assert!(validate_body(CatalogKind::Profile, &valid).is_ok());
 
         for (field, good, bad) in [("max_model_rounds", 128, 129), ("max_tool_calls", 4096, 4097)] {
@@ -2318,6 +2326,15 @@ mod role_tests {
             assert!(validate_body(CatalogKind::Profile, &bounded).is_ok(), "{field}={good}");
             bounded[field] = json!(bad);
             assert!(matches!(validate_body(CatalogKind::Profile, &bounded), Err(Error::InvalidInput(_))), "{field}={bad}");
+        }
+
+        // managed-agent-operability 6.11 (REQ-MAR-014): an absent budget is refused naming the field, never
+        // silently defaulted -- the live incident's profile v70 burned a whole Run on exactly that silent default.
+        for field in ["max_model_rounds", "max_tool_calls"] {
+            let mut without = valid.clone();
+            without.as_object_mut().unwrap().remove(field);
+            let refused = validate_body(CatalogKind::Profile, &without).unwrap_err();
+            assert!(refused.to_string().contains(field), "the refusal names {field}: {refused}");
         }
 
         let mut no_attempts = valid.clone();
@@ -2331,7 +2348,7 @@ mod role_tests {
 
     #[test]
     fn optional_provider_attempt_limit_is_bounded_and_legacy_profiles_remain_valid() {
-        let mut profile = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        let mut profile = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_model_rounds":32,"max_tool_calls":256});
         assert!(validate_body(CatalogKind::Profile, &profile).is_ok());
         profile["max_provider_attempts"] = Value::Null;
         assert!(validate_body(CatalogKind::Profile, &profile).is_ok());
@@ -2392,7 +2409,7 @@ mod role_tests {
     /// that asks for more is refused when it is saved, not silently cut at dispatch.
     #[test]
     fn a_profile_cannot_ask_for_a_provider_pause_longer_than_the_platform_allows() {
-        let base = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        let base = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_model_rounds":32,"max_tool_calls":256});
         assert!(validate_body(CatalogKind::Profile, &base).is_ok(), "the setting is optional");
         let mut at_cap = base.clone();
         at_cap["provider_retry_delay_seconds"] = json!(3600);
@@ -2416,7 +2433,7 @@ mod role_tests {
     /// `skills.set` already is, not as free text.
     #[test]
     fn profile_process_ref_is_validated_as_a_slug() {
-        let base = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        let base = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_model_rounds":32,"max_tool_calls":256});
         assert!(validate_body(CatalogKind::Profile, &base).is_ok(), "process_ref is optional");
 
         let mut with_ref = base.clone();
@@ -2430,7 +2447,7 @@ mod role_tests {
 
     #[test]
     fn profile_external_mcp_bindings_are_versioned_and_validated() {
-        let base = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        let base = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_model_rounds":32,"max_tool_calls":256});
         let mut bound = base.clone();
         bound["external_mcp"] = json!([{"alias":"notes","connection":"team-notes","version":2,"tools":["read_note"]}]);
         let refs = validate_body(CatalogKind::Profile, &bound).expect("a valid versioned proxy binding");
@@ -2682,7 +2699,7 @@ mod image_tests {
         repo.create(org, CatalogKind::Provider, "ollama", &provider_body(), "alice").await?;
         repo.create(org, CatalogKind::Deployment, "qwen", &json!({"provider": "ollama", "model_id": "m", "compatibility_profile": "openai-chat-completions-v1", "capabilities": [], "max_concurrency": 1, "enabled": false}), "alice").await?;
         let profile = |image: Option<&str>, digest: Option<&str>| {
-            let mut body = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+            let mut body = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_model_rounds":32,"max_tool_calls":256});
             if let Some(image) = image { body["image"] = json!(image); }
             if let Some(digest) = digest { body["image_digest"] = json!(digest); }
             body
@@ -2805,10 +2822,10 @@ mod image_tests {
         let repo = PostgresModelCatalogRepository::new(pool.clone());
         repo.create(org, CatalogKind::Registry, "corp-harbor", &registry("https://harbor.corp"), "alice").await?;
         repo.create(org, CatalogKind::Image, "coding-img", &image(&pinned()), "alice").await?;
-        let modern = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"coding-img","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        let modern = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"coding-img","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_model_rounds":32,"max_tool_calls":256});
         let stored = repo.create(org, CatalogKind::Profile, "worker", &modern, "alice").await?;
         // The row as it was written by the platform of before: the image string, no image.
-        let legacy = json!({"display_name":"Worker","purpose":"Coding","ready":true,"capabilities":[],"isolation":"standard","image_digest":"old@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        let legacy = json!({"display_name":"Worker","purpose":"Coding","ready":true,"capabilities":[],"isolation":"standard","image_digest":"old@sha256:abc","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_model_rounds":32,"max_tool_calls":256});
         sqlx::query("UPDATE catalog_entity_version SET body = $2 WHERE entity_id = $1 AND version = 1").bind(stored.id).bind(&legacy).execute(&pool).await.unwrap();
         assert_eq!(repo.get(stored.id).await?.body, legacy, "the old row is read as it is");
 
@@ -2842,7 +2859,7 @@ mod image_tests {
         repo.create(org, CatalogKind::Registry, "corp-harbor", &registry("https://harbor.corp"), "alice").await?;
         let created = repo.create(org, CatalogKind::Image, "rust-198", &image(&pinned()), "alice").await?;
 
-        let profile = |image: &str| json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image": image,"service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60});
+        let profile = |image: &str| json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image": image,"service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_model_rounds":32,"max_tool_calls":256});
         let dangling = repo.create(org, CatalogKind::Profile, "worker", &profile("no-such-image"), "alice").await.unwrap_err();
         assert!(matches!(dangling, Error::InvalidInput(_)), "a profile cannot point at an image that does not exist: {dangling:?}");
         let worker = repo.create(org, CatalogKind::Profile, "worker", &profile("rust-198"), "alice").await?;
