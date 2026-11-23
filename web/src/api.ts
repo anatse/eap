@@ -1400,6 +1400,47 @@ export async function listTaskAttempts(repoId: string, taskId: string): Promise<
   return ((await res.json()) as { chains: TaskAttempt[][] }).chains;
 }
 
+/// managed-agent-operability 2.2 (REQ-MAR-001): the task's whole current diagnostic picture in one
+/// answer -- the same projection the REST route and the get_task_diagnostics MCP tool serve, so
+/// what the browser shows cannot drift from what the API answers.
+export interface TaskDiagnostics {
+  task_id: string;
+  task_status: string;
+  chain: {
+    state: string;
+    last_error: string | null;
+    attempt: number;
+    profile_id: string | null;
+    profile_version: number | null;
+    escalation_level: number | null;
+    retry_at: string | null;
+  } | null;
+  facts: Array<{
+    seq: number;
+    run_id: string | null;
+    observed_at: string;
+    operation_key: string;
+    code: string;
+    stage: string;
+    retryable: boolean;
+    next_action: string;
+    last_progress_at: string | null;
+    retry_at: string | null;
+  }>;
+  runs: Array<{
+    id: string;
+    status: string;
+    harness: string;
+    manual: boolean;
+    created_at: string;
+    finished_at: string | null;
+  }>;
+}
+
+export async function getTaskDiagnostics(repoId: string, taskId: string): Promise<TaskDiagnostics> {
+  return (await expectOk(await apiFetch(`/repos/${repoId}/tasks/${taskId}/diagnostics`), "GET task diagnostics")).json() as Promise<TaskDiagnostics>;
+}
+
 export const claimTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "claim");
 export const releaseTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "release");
 export const completeTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "complete");
