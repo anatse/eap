@@ -4784,6 +4784,12 @@ mod tests {
                 let run = (state.mode == "submit").then_some("run-1");
                 return json(StatusCode::OK, serde_json::json!([{"id": "i", "repo_id": "r", "task_id": "t", "dedup_key": "managed:r:t", "operation_key": "managed:r:t", "profile_id": "weak", "profile_version": 1, "attempt": 1, "run_id": run, "state": "pending", "last_error": null, "lease_owner": "11111111-1111-4111-8111-111111111111"}]));
             }
+            if path == "/managed-task-recoveries/due" {
+                // The controller's reconcile lists recoveries next to its dispatch work (3.1,
+                // REQ-MAR-002); this test is about selection/reserve/budget refusals, so the
+                // stand-in answers the honest "no recovery work" list, not the catch-all map.
+                return json(StatusCode::OK, serde_json::json!([]));
+            }
             if path == "/repos/r/agent-runs/run-1" { return json(StatusCode::OK, serde_json::json!({"status": "created"})); }
             if path.ends_with("/registry-pull-credential") { return json(StatusCode::NO_CONTENT, serde_json::Value::Null); }
             if path == "/product-process-executions/cancelling-work" || path.ends_with("/product-process-executions/pausing") {
@@ -5612,7 +5618,9 @@ mod tests {
         // What image a Job would start with, asking for the capability that selects the profile.
         let job_image = |catalog: &agent_controller_core::DispatchCatalog, capability: &str| -> Option<String> {
             let selection = catalog.dispatch(&agent_controller_core::DispatchRequest {
-                repo_id: "r".into(), organization_id: None, role: agent_controller_core::ProfileRole::Explore,
+                // The catalog's runtimes carry the organization their entities belong to
+                // (04b2eb8a5), so a request without it is rejected as not_assigned.
+                repo_id: "r".into(), organization_id: Some(org.to_string()), role: agent_controller_core::ProfileRole::Explore,
                 requirements: agent_controller_core::TaskRequirements { required_capabilities: vec![capability.into()], optional_capabilities: vec![], minimum_isolation: agent_controller_core::IsolationClass::Standard },
                 in_flight: std::collections::BTreeMap::new(),
             }).ok()?;
