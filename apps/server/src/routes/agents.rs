@@ -61,6 +61,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/repos/{id}/tasks/{task_id}/blocked", get(agent_tasks::list_task_blocked))
         .route("/repos/{id}/tasks/{task_id}/attempts", get(agent_tasks::list_task_attempts))
         .route("/repos/{id}/tasks/{task_id}/history", get(agent_tasks::get_task_history))
+        .route("/repos/{id}/tasks/{task_id}/diagnostics", get(agent_tasks::get_task_diagnostics))
         .route("/repos/{id}/agent-runs", get(agent_runs::list_agent_runs).post(agent_runs::create_agent_run))
         .route("/repos/{id}/agent-runs/{run_id}/model-requests/admit", post(agent_runs::admit_deployment_model_request))
         .route("/agent-catalog", get(agent_catalog::get))

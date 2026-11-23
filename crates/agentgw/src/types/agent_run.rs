@@ -201,6 +201,14 @@ pub struct GetTaskHistoryParams {
     pub limit: Option<i64>,
 }
 
+/// `get_task_diagnostics`: the task's whole current diagnostic picture (REQ-MAR-001) -- the same
+/// projection the REST route serves.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetTaskDiagnosticsParams {
+    pub repo_id: Uuid,
+    pub task_id: Uuid,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetAgentRunJournalParams {
     pub repo_id: Uuid,

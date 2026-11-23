@@ -50,6 +50,123 @@ async fn managed_recovery_is_human_only_idempotent_and_waits_for_controller_conf
     assert_eq!((task_status.as_str(), claimant.as_deref()), ("in_progress", Some(fixture.subject.as_str())), "controller confirmation owns the release boundary");
 }
 
+/// managed-agent-operability 2.2 (REQ-MAR-001): one backend projection for REST, MCP and the UI.
+/// The task's whole current diagnostic picture in one answer: the chain's state with its honest
+/// last_error and retry time, the latest diagnostic fact of every operation (found without paging
+/// through the history), and every run of the task, a manual run marked as one. Traps: a `created`
+/// run stays `created` however old it is, a task that has no run yet still reads, and no catalog
+/// snapshot or other private detail travels with the safe facts.
+#[tokio::test]
+async fn the_task_diagnostics_projection_answers_rest_and_mcp_with_the_same_picture() {
+    let fixture = proposal_fixture(false).await;
+    let repo = fixture.repo_id.as_uuid();
+    let call = |token: String, name: &'static str, args: serde_json::Value| {
+        let app = fixture.app.clone();
+        async move {
+            let session = mcp_initialize(&app).await;
+            mcp_call_tool(&app, &session, Some(&token), name, args).await
+        }
+    };
+    let change_id = output(&call(fixture.agent_bearer.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await)
+        ["repository_change_id"].as_str().unwrap().to_owned();
+    let task = output(&call(fixture.agent_bearer.clone(), "create_task", serde_json::json!({"repo_id": repo, "title": "diagnostics projection", "repository_change_id": change_id})).await)
+        ["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    output(&call(fixture.agent_bearer.clone(), "claim_task", serde_json::json!({"repo_id": repo, "task_id": task})).await);
+
+    // A chain waiting for the model provider, with a reserved retry that has not come due yet.
+    let operation_key = format!("managed:{repo}:{task}");
+    // A managed run still in `created` -- two days old: its age must not be read as a failure.
+    let managed_run = Uuid::new_v4();
+    sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, subject, token_kind, harness, status, created_at) \
+                 VALUES ($1, $2, $3, 'controller', 'agent', 'managed', 'created', now() - interval '2 days')")
+        .bind(managed_run).bind(repo).bind(task).execute(&fixture.pool).await.unwrap();
+    let intent = Uuid::new_v4();
+    sqlx::query("INSERT INTO managed_job_intent (id, repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, attempt, state, run_id, last_error) \
+                 VALUES ($1, $2, $3, $4, $4, 'weak', 1, 1, 'blocked', $5, $6)")
+        .bind(intent).bind(repo).bind(task).bind(&operation_key).bind(managed_run)
+        .bind("the model provider's limit is reached; this attempt starts in 3600 seconds")
+        .execute(&fixture.pool).await.unwrap();
+    sqlx::query("INSERT INTO managed_job_retry (intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key, profile_id, profile_version, profile_attempt, escalation_level, root_profile_id, root_profile_version, state, not_before) \
+                 VALUES ($1, $2, $3, 2, $4, $5, $6, 'strong', 2, 1, 1, 'weak', 1, 'reserved', now() + interval '1 hour')")
+        .bind(intent).bind(repo).bind(task).bind(managed_run).bind(Uuid::new_v4()).bind(&operation_key)
+        .execute(&fixture.pool).await.unwrap();
+    // The honest fact of the attempt that stopped, through the real write path.
+    metadata::agent_task_event::record_start_diagnostic(
+        &fixture.pool, repo, task, "managed-controller", None,
+        &agent_controller_core::start_diagnostics::StartDiagnosticRequest {
+            operation_key: operation_key.clone(),
+            code: agent_controller_core::start_diagnostics::StartDiagnosticCode::JobSubmitUnknown,
+            run_id: None,
+        },
+    ).await.unwrap();
+    // A manual run beside the managed chain: visible, and marked as what it is.
+    let manual_run = Uuid::new_v4();
+    sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, subject, token_kind, harness, status) \
+                 VALUES ($1, $2, $3, 'a-person-session', 'human', 'opencode', 'failed')")
+        .bind(manual_run).bind(repo).bind(task).execute(&fixture.pool).await.unwrap();
+
+    let human = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!(
+        "git:{}", auth::pat::create(&fixture.pool, &fixture.subject, "diagnostics reader", None).await.unwrap().token
+    )));
+    let (status, body) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/tasks/{task}/diagnostics")).await;
+    assert_eq!(status, StatusCode::OK, "the REST projection answers: {body}");
+    assert_eq!(body["task_id"], task.to_string(), "{body}");
+    assert_eq!(body["task_status"], "in_progress", "{body}");
+    assert_eq!(body["chain"]["state"], "blocked", "{body}");
+    assert!(body["chain"]["last_error"].as_str().unwrap().contains("model provider"), "the honest reason travels: {body}");
+    assert!(body["chain"]["retry_at"].is_string(), "the reserved retry's time travels: {body}");
+    assert_eq!(body["chain"]["profile_id"], "strong", "the next attempt's profile: {body}");
+    let facts = body["facts"].as_array().unwrap();
+    assert_eq!(facts.len(), 1, "the latest fact per operation, no paging: {body}");
+    assert_eq!((facts[0]["code"].as_str(), facts[0]["stage"].as_str(), facts[0]["next_action"].as_str(), facts[0]["operation_key"].as_str()),
+        (Some("job_submit_unknown"), Some("job_submit"), Some("lookup_operation"), Some(operation_key.as_str())), "{body}");
+    assert_eq!(facts[0]["retryable"], serde_json::json!(false), "{body}");
+    assert!(facts[0]["observed_at"].is_string(), "when the fact was seen: {body}");
+    let runs = body["runs"].as_array().unwrap();
+    let managed = runs.iter().find(|run| run["id"] == managed_run.to_string()).expect("the managed run is listed");
+    let manual = runs.iter().find(|run| run["id"] == manual_run.to_string()).expect("the manual run is listed");
+    assert_eq!((managed["status"].as_str(), managed["manual"].as_bool()), (Some("created"), Some(false)), "a created run stays created, however old: {body}");
+    assert_eq!((manual["status"].as_str(), manual["manual"].as_bool()), (Some("failed"), Some(true)), "a manual run is visible and marked as manual: {body}");
+    assert!(!body.to_string().contains("catalog_snapshot"), "no catalog snapshot or other private detail travels: {body}");
+
+    // The MCP tool answers with the same picture through the same projection.
+    let answer = output(&call(fixture.agent_bearer.clone(), "get_task_diagnostics", serde_json::json!({"repo_id": repo, "task_id": task})).await);
+    assert_eq!(answer["chain"]["state"], body["chain"]["state"], "MCP and REST share one projection: {answer}");
+    assert_eq!(answer["chain"]["last_error"], body["chain"]["last_error"], "{answer}");
+    assert_eq!(answer["facts"], body["facts"], "the same facts: {answer}");
+    assert_eq!(answer["runs"], body["runs"], "the same runs, the manual one marked: {answer}");
+}
+
+/// managed-agent-operability 2.2: the projection reads a task that has no run yet -- the history
+/// is not hidden until a Run appears.
+#[tokio::test]
+async fn the_task_diagnostics_projection_reads_a_task_before_any_run_exists() {
+    let fixture = proposal_fixture(false).await;
+    let repo = fixture.repo_id.as_uuid();
+    let call = |token: String, name: &'static str, args: serde_json::Value| {
+        let app = fixture.app.clone();
+        async move {
+            let session = mcp_initialize(&app).await;
+            mcp_call_tool(&app, &session, Some(&token), name, args).await
+        }
+    };
+    let change_id = output(&call(fixture.agent_bearer.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await)
+        ["repository_change_id"].as_str().unwrap().to_owned();
+    let task = output(&call(fixture.agent_bearer.clone(), "create_task", serde_json::json!({"repo_id": repo, "title": "no runs yet", "repository_change_id": change_id})).await)
+        ["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    output(&call(fixture.agent_bearer.clone(), "claim_task", serde_json::json!({"repo_id": repo, "task_id": task})).await);
+
+    let human = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!(
+        "git:{}", auth::pat::create(&fixture.pool, &fixture.subject, "diagnostics reader", None).await.unwrap().token
+    )));
+    let (status, body) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/tasks/{task}/diagnostics")).await;
+    assert_eq!(status, StatusCode::OK, "a task with no run and no chain still reads: {body}");
+    assert_eq!(body["task_status"], "in_progress", "{body}");
+    assert!(body["chain"].is_null(), "no managed chain is honestly absent, not an error: {body}");
+    assert_eq!(body["facts"].as_array().unwrap().len(), 0, "{body}");
+    assert_eq!(body["runs"].as_array().unwrap().len(), 0, "{body}");
+}
+
     #[tokio::test]
     async fn repeated_initial_task_dispatch_publication_is_deduplicated() {
         let repo_root = tempfile::tempdir().unwrap();

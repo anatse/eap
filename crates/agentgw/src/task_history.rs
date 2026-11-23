@@ -265,10 +265,134 @@ pub async fn read_page(
     Ok(TaskHistoryPage { task_id, events, diagnostics: DiagnosticProjection { status, events: diagnostic_events }, dispatch_evaluation, next_after_seq })
 }
 
+/// managed-agent-operability 2.2 (REQ-MAR-001): the task's whole current diagnostic picture in one
+/// answer -- the chain's state with its honest `last_error` and retry time, the latest diagnostic
+/// fact of every operation (found without paging through the history), and every run of the task
+/// with a manual run marked as one. The same projection answers the REST route and the MCP tool,
+/// so the surfaces cannot drift. Safe by construction: the facts carry the bounded diagnostic
+/// fields only -- no catalog snapshot, no excluded-candidate detail (that stays behind the
+/// dispatch-evaluation read), nothing raw from the events.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct TaskDiagnostics {
+    pub task_id: Uuid,
+    pub task_status: String,
+    pub chain: Option<ChainState>,
+    pub facts: Vec<TaskStartDiagnostic>,
+    pub runs: Vec<RunDiagnosticSummary>,
+}
+
+/// The managed chain behind the task: what the durable intent says, and when the reserved retry
+/// comes due. `None` when the task has no managed chain -- honestly absent, not an error.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct ChainState {
+    pub state: String,
+    pub last_error: Option<String>,
+    pub attempt: i32,
+    pub profile_id: Option<String>,
+    pub profile_version: Option<i32>,
+    pub escalation_level: Option<i32>,
+    /// When the chain's newest reserved retry comes due; absent when nothing is waiting.
+    pub retry_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The newest diagnostic fact of one operation, as the run detail and the task history already
+/// project it, with the operation it describes.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct TaskStartDiagnostic {
+    pub seq: i32,
+    pub run_id: Option<Uuid>,
+    pub observed_at: chrono::DateTime<chrono::Utc>,
+    pub operation_key: String,
+    pub code: String,
+    pub stage: String,
+    pub retryable: bool,
+    pub next_action: String,
+    pub last_progress_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub retry_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// One run of the task. `manual` marks a run the platform did not manage -- visible beside the
+/// chain, never counted as its attempt. A `created` run stays `created` however old it is: age
+/// never turns into an outcome here.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct RunDiagnosticSummary {
+    pub id: Uuid,
+    pub status: String,
+    pub harness: String,
+    pub manual: bool,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The bound of facts a task's projection will ever assemble: the newest events are the current
+/// picture; older ones are the history's business (`get_task_history`), reached by paging.
+const MAX_TASK_FACTS: i64 = 256;
+
+/// The caller has already decided that the reader may read the task.
+pub async fn read_task_diagnostics(
+    pool: &sqlx::PgPool,
+    tasks: &dyn AgentTaskRepository,
+    repo_id: Uuid,
+    task_id: Uuid,
+) -> common::Result<TaskDiagnostics> {
+    let task = tasks.get(task_id).await?;
+    let chain = sqlx::query_as::<_, (String, Option<String>, i32, Option<String>, Option<i32>, Option<i32>, Option<chrono::DateTime<chrono::Utc>>)>(
+        "SELECT i.state, i.last_error, i.attempt, r.profile_id, r.profile_version, r.escalation_level, r.not_before \
+           FROM managed_job_intent i \
+           LEFT JOIN LATERAL (SELECT profile_id, profile_version, escalation_level, not_before \
+                                FROM managed_job_retry WHERE intent_id = i.id ORDER BY attempt DESC LIMIT 1) r ON true \
+          WHERE i.repo_id = $1 AND i.task_id = $2 \
+          ORDER BY i.attempt DESC LIMIT 1",
+    )
+    .bind(repo_id).bind(task_id).fetch_optional(pool).await
+    .map_err(|error| common::Error::Other(error.to_string()))?
+    .map(|(state, last_error, attempt, profile_id, profile_version, escalation_level, retry_at)| ChainState {
+        state, last_error, attempt, profile_id, profile_version, escalation_level, retry_at,
+    });
+    let rows = sqlx::query_as::<_, (i32, Option<Uuid>, chrono::DateTime<chrono::Utc>, Value)>(
+        "SELECT seq, run_id, recorded_at, data FROM agent_task_event \
+          WHERE task_id = $1 AND kind = 'diagnostic' ORDER BY seq DESC LIMIT $2",
+    )
+    .bind(task_id).bind(MAX_TASK_FACTS).fetch_all(pool).await
+    .map_err(|error| common::Error::Other(error.to_string()))?;
+    let mut newest_per_operation: BTreeMap<String, (i32, Option<Uuid>, chrono::DateTime<chrono::Utc>, Value)> = BTreeMap::new();
+    for (seq, run_id, recorded_at, data) in rows {
+        let operation = data.get("operation_key").and_then(Value::as_str).unwrap_or("").to_owned();
+        newest_per_operation.entry(operation).or_insert((seq, run_id, recorded_at, data));
+    }
+    let mut facts: Vec<TaskStartDiagnostic> = newest_per_operation.into_iter().filter_map(|(operation, (seq, run_id, observed_at, data))| {
+        Some(TaskStartDiagnostic {
+            seq,
+            run_id,
+            observed_at,
+            operation_key: operation,
+            code: data.get("code")?.as_str()?.to_owned(),
+            stage: data.get("stage")?.as_str()?.to_owned(),
+            retryable: data.get("retryable")?.as_bool()?,
+            next_action: data.get("next_action")?.as_str()?.to_owned(),
+            last_progress_at: timestamp(&data, "last_progress_at"),
+            retry_at: timestamp(&data, "retry_at"),
+        })
+    }).collect();
+    facts.sort_by_key(|fact| fact.seq);
+    let runs = sqlx::query_as::<_, (Uuid, String, String, chrono::DateTime<chrono::Utc>, Option<chrono::DateTime<chrono::Utc>>)>(
+        "SELECT id, status, harness, created_at, finished_at FROM agent_run \
+          WHERE repo_id = $1 AND agent_task_id = $2 ORDER BY created_at",
+    )
+    .bind(repo_id).bind(task_id).fetch_all(pool).await
+    .map_err(|error| common::Error::Other(error.to_string()))?
+    .into_iter().map(|(id, status, harness, created_at, finished_at)| RunDiagnosticSummary {
+        id, status: status.clone(), manual: harness != "managed", harness, created_at, finished_at,
+    }).collect();
+    Ok(TaskDiagnostics { task_id, task_status: task.status.as_str().to_owned(), chain, facts, runs })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod dispatch_projection_tests {
     use super::*;
+
+
 
     #[test]
     fn dispatch_projection_aggregates_categories_without_candidate_or_credential_details() {
