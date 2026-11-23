@@ -257,7 +257,13 @@ cmd_up() {
     # The managed worker reaches the host-networked server through the node
     # address, rather than the browser's localhost origin. Keep the MCP
     # DNS-rebinding guard enabled, but permit that deployed endpoint.
-    APP_REPO_ROOT="$RUNTIME_REPO_ROOT" \
+    # 2026-11-23: /tmp on the dev host is a usrquota'd tmpfs (a per-user hard quota, set by
+  # systemd-user-runtime-dir), and the platform's own repository writes died on
+  # "Disk quota exceeded" while unrelated projects legitimately filled /tmp. The
+  # server's temporaries -- gitoxide loose-object temps and friends -- belong on
+  # the runtime directory's real disk; an operator who exports TMPDIR keeps theirs.
+  mkdir -p "${TMPDIR:-$RUNTIME_DIR/tmp}"
+  APP_REPO_ROOT="$RUNTIME_REPO_ROOT" \
       APP_SSH_HOST_KEY_PATH="$RUNTIME_SSH_HOST_KEY_PATH" \
       APP_SEARCH_INDEX_DIR="$RUNTIME_SEARCH_INDEX_DIR" \
       APP_KEYCLOAK_JWKS_STATE_PATH="$RUNTIME_KEYCLOAK_JWKS_STATE_PATH" \
@@ -278,6 +284,7 @@ cmd_up() {
       MALLOC_CONF="${MALLOC_CONF:-background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000,narenas:16}" \
       APP_TLS_ENABLED="$TLS_ENABLED" \
       APP_GIT_CLONE_BASE_URL="${APP_GIT_CLONE_BASE_URL:-$SERVER_SCHEME://$LAN_ADDR:8080}" \
+      TMPDIR="${TMPDIR:-$RUNTIME_DIR/tmp}" \
       sh "$ROOT_DIR/scripts/with-model-gateway.sh" "$ROOT_DIR/target/release/server" >"$RUNTIME_DIR/server.log" 2>&1 &
     echo $! >"$RUNTIME_DIR/server.pid"
     echo "server pid $(cat "$RUNTIME_DIR/server.pid"), logging to $RUNTIME_DIR/server.log"
