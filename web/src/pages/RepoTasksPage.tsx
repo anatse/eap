@@ -9,11 +9,13 @@ import {
   type DependencyTaskInfo,
   type ModelLimitWait,
   type TaskAttempt,
+  type TaskDiagnostics,
   cancelTask,
   claimTask,
   completeTask,
   createTask,
   deleteTask,
+  getTaskDiagnostics,
   listTaskAttempts,
   listTaskBlocked,
   listTaskBlockers,
@@ -446,6 +448,7 @@ export function RepoTasksPage() {
                     <AgentRunBadge repoId={repoId} task={task} run={latestRunByTask.get(task.id)} />
                     {latestRunByTask.has(task.id) && <AttemptsBadge repoId={repoId} taskId={task.id} />}
                     <TaskHistoryBadge repoId={repoId} taskId={task.id} />
+                    <DiagnosticsBadge repoId={repoId} taskId={task.id} />
                   </div>
                   {task.description && <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{task.description}</p>}
                   {task.dispatch_wait && (
@@ -729,6 +732,103 @@ function AttemptsBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
               </ol>
             </div>
           ))}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+/// managed-agent-operability 2.2 (REQ-MAR-001): the task's whole current diagnostic picture --
+/// fetched lazily on open, like the attempts. The browser reads the same projection the REST
+/// route and the get_task_diagnostics MCP tool serve, so what a person sees here cannot drift
+/// from what the API answers. A manual run is marked as one; a `created` run stays `created`
+/// however old it is -- the projection never invents an outcome from age.
+function DiagnosticsBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<TaskDiagnostics | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open || diagnostics !== null || error !== null) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const result = await getTaskDiagnostics(repoId, taskId);
+        if (!cancelled) setDiagnostics(result);
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, diagnostics, error, repoId, taskId]);
+
+  const when = (value: string | null) => (value ? localStamp(value) : null);
+  const utc = (value: string | null) => (value ? utcClock(value) : null);
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Badge variant="outline" data-testid={`diagnostics-open-${taskId}`} className="cursor-pointer gap-1 text-xs">
+          <Activity className="size-3" />
+          {t("repo_tasks_page.diagnostics_badge")}
+        </Badge>
+      </PopoverTrigger>
+      <PopoverContent className="w-96" data-testid="task-diagnostics">
+        <p className="mb-2 text-xs font-medium text-muted-foreground">{t("repo_tasks_page.diagnostics_title")}</p>
+        {error && <p className="text-xs text-destructive">{t("repo_tasks_page.diagnostics_load_error")}</p>}
+        {!error && diagnostics === null && <p className="text-xs text-muted-foreground">{t("repo_tasks_page.diagnostics_loading")}</p>}
+        {diagnostics && (
+          <div className="flex flex-col gap-2">
+            <div className="text-xs" data-testid="diagnostics-chain">
+              <p className="font-medium">
+                {t("repo_tasks_page.diagnostics_chain")}
+                <Badge variant="outline" className="ml-1 font-mono">{diagnostics.chain ? diagnostics.chain.state : t("repo_tasks_page.diagnostics_no_chain")}</Badge>
+              </p>
+              {diagnostics.chain?.last_error && <p className="whitespace-pre-wrap text-muted-foreground">{diagnostics.chain.last_error}</p>}
+              {diagnostics.chain?.retry_at && (
+                <p className="text-muted-foreground">
+                  {t("repo_tasks_page.diagnostics_retry_at", { local: when(diagnostics.chain.retry_at) ?? "", utc: utc(diagnostics.chain.retry_at) ?? "" })}
+                </p>
+              )}
+              {diagnostics.chain?.profile_id && (
+                <p className="font-mono text-muted-foreground">{diagnostics.chain.profile_id}@{diagnostics.chain.profile_version}</p>
+              )}
+            </div>
+            <div className="text-xs">
+              <p className="font-medium">{t("repo_tasks_page.diagnostics_facts_title")}</p>
+              {diagnostics.facts.length === 0 && <p className="text-muted-foreground">{t("repo_tasks_page.diagnostics_facts_none")}</p>}
+              <ol className="flex flex-col gap-1">
+                {diagnostics.facts.map((fact) => (
+                  <li key={fact.seq} data-testid={`diagnostics-fact-${fact.seq}`} className="font-mono">
+                    <span className="font-medium">{fact.code}</span>
+                    <span className="text-muted-foreground"> · {fact.stage} · {fact.next_action}</span>
+                    <p className="text-muted-foreground">
+                      {t("repo_tasks_page.diagnostics_observed_at", { local: when(fact.observed_at) ?? "" })}
+                      {fact.retry_at && ` · ${t("repo_tasks_page.diagnostics_retry_at", { local: when(fact.retry_at) ?? "", utc: utc(fact.retry_at) ?? "" })}`}
+                    </p>
+                  </li>
+                ))}
+              </ol>
+            </div>
+            <div className="text-xs">
+              <p className="font-medium">{t("repo_tasks_page.diagnostics_runs_title")}</p>
+              {diagnostics.runs.length === 0 && <p className="text-muted-foreground">{t("repo_tasks_page.diagnostics_runs_none")}</p>}
+              <ol className="flex flex-col gap-1">
+                {diagnostics.runs.map((run) => (
+                  <li key={run.id} data-testid={`diagnostics-run-${run.id}`} className="flex flex-wrap items-center gap-1">
+                    <Badge variant={run.status === "failed" || run.status === "timed_out" ? "destructive" : "secondary"}>
+                      {t(`agent_activity_page.statuses.${run.status}`, run.status)}
+                    </Badge>
+                    <span className="text-muted-foreground">{when(run.created_at)}</span>
+                    {run.manual && <Badge variant="outline" data-testid={`diagnostics-manual-${run.id}`}>{t("repo_tasks_page.diagnostics_manual_run")}</Badge>}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </div>
+        )}
       </PopoverContent>
     </Popover>
   );
