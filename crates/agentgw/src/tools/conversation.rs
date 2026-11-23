@@ -143,8 +143,11 @@ impl AgentGateway {
             return Err(McpError::invalid_request("action must be clarification, approval, risk_approval, or acceptance", None));
         }
         // REQ-EVK-002: only a person accepts a change. An agent token is refused before any fact is read.
-        if params.action == "acceptance" && matches!(kind, auth::pat::TokenKind::Agent) {
-            return Err(McpError::invalid_request("only a person accepts a change; an agent token cannot submit an acceptance", None));
+        // REQ-AAP-009: the same boundary holds the approval of a version and a risk approval --
+        // on an agent-authored conversation the session's owner is the agent itself, so without
+        // this check it could record the approval the adoption fence reads as a person's.
+        if matches!(params.action.as_str(), "acceptance" | "approval" | "risk_approval") && matches!(kind, auth::pat::TokenKind::Agent) {
+            return Err(McpError::invalid_request("only a person approves a version, carries a risk approval, or accepts a change; an agent token cannot submit this action", None));
         }
         if session.subject != claims.subject {
             return Err(McpError::invalid_request("conversation session belongs to another subject", None));
@@ -179,7 +182,7 @@ impl AgentGateway {
             let changed_paths = object.get("changed_paths").and_then(serde_json::Value::as_array).map(|paths| paths.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect::<Vec<_>>()).unwrap_or_default();
             let impact = self.impact_analysis.analyze(&claims, repo_id, &changed_paths).await.map_err(|error| McpError::invalid_request(error.to_string(), None))?;
             let impact = serde_json::to_value(impact).map_err(|error| McpError::internal_error(format!("failed to serialize impact analysis: {error}"), None))?;
-            let (event, _, inserted) = conversations.approve_version(params.session_id, &params.intent_sha, &params.spec_sha, new_intent_sha, new_spec_sha, &claims.subject, &params.client_event_id, Some(clarification_event_id), &impact, &task_ids).await.map_err(Self::map_conversation_error)?;
+            let (event, _, inserted) = conversations.approve_version(params.session_id, &params.intent_sha, &params.spec_sha, new_intent_sha, new_spec_sha, &claims.subject, kind.as_str(), &params.client_event_id, Some(clarification_event_id), &impact, &task_ids).await.map_err(Self::map_conversation_error)?;
             if inserted { for task_id in &task_ids { self.agent_tasks.reopen_for_new_attempt(*task_id).await.map_err(|error| McpError::invalid_request(error.to_string(), None))?; } }
             return Ok(Json(event.into()));
         }

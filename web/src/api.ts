@@ -3641,6 +3641,14 @@ export interface ConversationSessionInfo {
   next_sequence: number;
   created_at: string;
   updated_at: string;
+  /// REQ-AAP-009: the durable approval of the current version pair, whatever its kind. Only
+  /// approved_kind "human" counts -- an approval an agent recorded for itself must not hide the
+  /// approval action from the person it belongs to.
+  version_approval?: {
+    approved_by: string;
+    approved_kind?: string | null;
+    created_at: string;
+  } | null;
 }
 
 export interface ConversationEventInfo {

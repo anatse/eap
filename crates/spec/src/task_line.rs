@@ -126,7 +126,10 @@ pub fn resolve_task_repository_bindings(
                 problems.push(TaskRepositoryBindingProblem {
                     line_number,
                     path: None,
-                    detail: "repository binding is required when the change has multiple repositories".into(),
+                    detail: format!(
+                        "repository binding is required when the change has multiple repositories -- name the line's repository by its path in the parenthesized group, e.g. 'репозиторий: <path>'; one of: {}",
+                        scope.iter().map(|repository| repository.path.as_str()).collect::<Vec<_>>().join(", ")
+                    ),
                 });
             } else if let Some(repository) = scope.first() {
                 bindings.push(TaskRepositoryBinding { task_index, line_number, repository_id: repository.repository_id });

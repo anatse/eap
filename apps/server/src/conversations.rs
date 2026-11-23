@@ -55,6 +55,19 @@ pub struct SessionResponse {
     pub next_sequence: i64,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+    /// REQ-AAP-009 (2026-11-23 client incident): the durable approval of the CURRENT version
+    /// pair, whatever its kind -- who approved, when, and whether it counts. The UI offers the
+    /// approval action whenever this is null or the kind is not `human`: an approval an agent
+    /// recorded for itself must not lock the change behind a person's back.
+    pub version_approval: Option<VersionApprovalResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VersionApprovalResponse {
+    pub approved_by: String,
+    /// `human` or `agent`; only a human approval counts.
+    pub approved_kind: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Serialize)]
@@ -71,7 +84,13 @@ pub struct EventResponse {
 
 impl From<ConversationSession> for SessionResponse {
     fn from(value: ConversationSession) -> Self {
-        Self { id: value.id, repo_id: value.repo_id.as_uuid(), subject: value.subject, title: value.title, mode: value.mode.as_str().to_owned(), visibility: value.visibility.as_str().to_owned(), intent_sha: value.intent_sha, spec_sha: value.spec_sha, status: value.status, next_sequence: value.next_sequence, created_at: value.created_at, updated_at: value.updated_at }
+        Self { id: value.id, repo_id: value.repo_id.as_uuid(), subject: value.subject, title: value.title, mode: value.mode.as_str().to_owned(), visibility: value.visibility.as_str().to_owned(), intent_sha: value.intent_sha, spec_sha: value.spec_sha, status: value.status, next_sequence: value.next_sequence, created_at: value.created_at, updated_at: value.updated_at, version_approval: None }
+    }
+}
+
+impl From<metadata::ConversationVersionApproval> for VersionApprovalResponse {
+    fn from(value: metadata::ConversationVersionApproval) -> Self {
+        Self { approved_by: value.approved_by, approved_kind: value.approved_kind, created_at: value.created_at }
     }
 }
 
@@ -203,7 +222,16 @@ pub async fn list_sessions(State(state): State<AppState>, Path(repo_id): Path<Uu
 pub async fn get_session(State(state): State<AppState>, Path((repo_id, session_id)): Path<(Uuid, Uuid)>, headers: HeaderMap) -> Result<Json<SessionResponse>, Response> {
     let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
     let session = visible_session(&state, RepoId::new(repo_id), session_id, &claims.subject).await?;
-    Ok(Json(session.into()))
+    let mut response = SessionResponse::from(session.clone());
+    if let (Some(intent_sha), Some(spec_sha)) = (session.intent_sha.as_deref(), session.spec_sha.as_deref()) {
+        response.version_approval = state
+            .conversations
+            .current_version_approval(session_id, intent_sha, spec_sha)
+            .await
+            .map_err(error_response)?
+            .map(VersionApprovalResponse::from);
+    }
+    Ok(Json(response))
 }
 
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
@@ -562,7 +590,7 @@ pub async fn create_proposal(
         _ => false,
     };
     if !approved {
-        return Err((StatusCode::CONFLICT, "proposal requires an explicit approval of the session's exact intent/spec version").into_response());
+        return Err((StatusCode::CONFLICT, "proposal requires an explicit approval of the session's exact intent/spec version by a person -- only a human approval counts, and an approval of an older version does not carry after edits").into_response());
     }
     if let Some(existing) = events.iter().find(|event| event.client_event_id == request.client_event_id) {
         if existing.kind == "provenance" && existing.payload.get("action").and_then(Value::as_str) == Some("proposal_created") {
@@ -607,6 +635,17 @@ pub async fn submit_action(
     }
     if request.client_event_id.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "client_event_id must not be empty").into_response());
+    }
+    let approver_kind = crate::agent_runs::token_kind(&state, &headers).await;
+    // REQ-AAP-009: a person approves the exact intent/spec version and a person carries the
+    // change to acceptance. An agent token is refused before any fact is read -- on an
+    // agent-authored conversation the session's owner is the agent itself, so without this
+    // check it could record the approval the adoption fence would read as a person's
+    // (live client incident 2026-11-23: an approval nobody pressed held the change hostage).
+    if matches!(request.action, ConversationAction::Approval | ConversationAction::RiskApproval | ConversationAction::Acceptance)
+        && approver_kind == "agent"
+    {
+        return Err((StatusCode::FORBIDDEN, "only a person approves a version, carries a risk approval, or accepts a change; an agent token cannot submit this action").into_response());
     }
     // A retried versioned approval may arrive after the session pointer has
     // advanced. Return the original durable event before applying the new
@@ -704,6 +743,7 @@ pub async fn submit_action(
             new_intent_sha,
             new_spec_sha,
             &claims.subject,
+            approver_kind,
             &request.client_event_id,
             Some(clarification_event_id),
             &impact,
@@ -725,6 +765,7 @@ pub async fn submit_action(
             &request.intent_sha,
             &request.spec_sha,
             &claims.subject,
+            approver_kind,
             &request.client_event_id,
             None,
             &serde_json::json!({}),

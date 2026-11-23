@@ -718,3 +718,65 @@ use super::*;
         let (status, wrong_repo) = get_json_as(&app, Some(&alice), &format!("/repos/{}/conversations/{session_id}", other_repo_id.as_uuid())).await;
         assert!(status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN, "a session must not resolve through another repository's path, got {status} {wrong_repo}");
     }
+
+/// REQ-AAP-009, paid for by a live client incident (2026-11-23): a version approval is a
+/// *person's* action. On an agent-authored conversation the session's owner is the agent's own
+/// subject, and nothing recorded the approver's token kind -- the agent could submit the
+/// approval itself, the durable row named it, the adoption fence read it as a person's, and the
+/// person found the approval button already gone. The boundary: an agent token cannot submit an
+/// approval (REST and MCP alike); the durable record carries the approver's kind; only a human
+/// approval counts, and a row written before the column existed counts as little as an agent's.
+#[tokio::test]
+async fn an_agent_token_cannot_approve_a_version_and_only_a_human_approval_counts() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+    let pool = state.db_pool.clone();
+    let org_id = common::OrgId::generate();
+    state.organizations.create_organization(org_id, None, "Approval boundary", common::OrgSlug::new(format!("approval_boundary_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+    let repo_id = RepoId::generate();
+    state.metadata.create_repository(repo_id, common::RepoPath::new(format!("approval-boundary-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+    // The session's owner is the AGENT's own subject: the agent-authored proposal shape.
+    let agent_subject = format!("authoring-agent-{}", Uuid::new_v4().simple());
+    bind_and_invalidate(&state, org_id, &agent_subject, metadata::Role::Owner, metadata::Effect::Allow).await;
+    let agent_token = auth::pat::create_agent(&pool, &agent_subject, "the authoring agent", None).await.unwrap();
+    let agent_bearer = format!("Bearer {}", agent_token.token);
+    let agent_basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
+    // A person's token on the SAME subject: the session is theirs too, only the kind differs.
+    let human_basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", auth::pat::create(&pool, &agent_subject, "the person behind the agent", None).await.unwrap().token)));
+    let app = build_app(state.clone());
+    let (_, created) = post_json_as(&app, Some(&agent_basic), &format!("/repos/{}/conversations", repo_id.as_uuid()), serde_json::json!({ "intent_sha": "intent-v1", "spec_sha": "spec-v1" })).await;
+    let session_id = created["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let actions_uri = format!("/repos/{}/conversations/{session_id}/actions", repo_id.as_uuid());
+
+    // The agent that owns the session still cannot approve the version.
+    let (status, refused) = post_json_as(&app, Some(&agent_basic), &actions_uri, serde_json::json!({ "client_event_id": "a-agent", "action": "approval", "intent_sha": "intent-v1", "spec_sha": "spec-v1" })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only a person approves a version: {refused}");
+    assert!(refused.to_string().contains("only a person"), "the refusal names the boundary: {refused}");
+    let approved: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM conversation_version_approval WHERE session_id = $1)")
+        .bind(session_id).fetch_one(&pool).await.unwrap();
+    assert!(!approved, "the refused call recorded nothing");
+
+    // The person's token on the same subject can, and the approval counts.
+    let (status, approved_event) = post_json_as(&app, Some(&human_basic), &actions_uri, serde_json::json!({ "client_event_id": "a-human", "action": "approval", "intent_sha": "intent-v1", "spec_sha": "spec-v1" })).await;
+    assert_eq!(status, StatusCode::CREATED, "the person's own approval lands: {approved_event}");
+    assert!(state.conversations.has_version_approval(session_id, "intent-v1", "spec-v1").await.unwrap(), "a human approval counts");
+
+    // The same boundary on the MCP surface.
+    let sid = mcp_initialize(&app).await;
+    let answer = mcp_call_tool(&app, &sid, Some(&agent_bearer), "submit_conversation_action", serde_json::json!({
+        "repo_id": repo_id.as_uuid(), "session_id": session_id, "client_event_id": "mcp-agent",
+        "action": "approval", "intent_sha": "intent-v1", "spec_sha": "spec-v1", "payload": {}
+    })).await;
+    assert!(answer["error"].is_object() || answer["result"]["isError"] == serde_json::json!(true), "the MCP surface refuses the agent token too: {answer}");
+    let refusal_text = answer.to_string();
+    assert!(refusal_text.contains("only a person"), "the refusal names the boundary: {refusal_text}");
+
+    // What the durable record says about the approver's kind is what the fence reads:
+    // an agent's own row does not count, and neither does a row from before the column existed.
+    state.conversations.approve_version(session_id, "intent-v1", "spec-v1", "intent-v2", "spec-v2", "self-approving-agent", "agent", "a-self", None, &serde_json::json!({}), &[]).await.unwrap();
+    assert!(!state.conversations.has_version_approval(session_id, "intent-v2", "spec-v2").await.unwrap(), "an approval the agent recorded for itself does not count");
+    sqlx::query("UPDATE conversation_version_approval SET approved_kind = NULL WHERE intent_sha = 'intent-v2'").execute(&pool).await.unwrap();
+    assert!(!state.conversations.has_version_approval(session_id, "intent-v2", "spec-v2").await.unwrap(), "a row from before the kind was recorded does not count either -- the approval returns to a person");
+}

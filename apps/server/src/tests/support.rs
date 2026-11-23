@@ -529,7 +529,7 @@ use super::*;
             .await
             .unwrap();
         if approve {
-            conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "approval-1", None, &serde_json::json!({}), &[]).await.unwrap();
+            conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "human", "approval-1", None, &serde_json::json!({}), &[]).await.unwrap();
         }
         let sid = mcp_initialize(&app).await;
         let created = mcp_call_tool(&app, &sid, Some(&bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "propose-test" })).await;

@@ -509,8 +509,22 @@ export function ConversationView({ repoId, sessionId, variant }: { repoId: strin
           repoId={repoId}
           session={session}
           enabled={canAct}
-          approvedAt={(events ?? []).find((e) => e.kind === "request" && (e.payload as { action?: string; intent_sha?: string; spec_sha?: string }).action === "approval" && (e.payload as { intent_sha?: string }).intent_sha === session.intent_sha && (e.payload as { spec_sha?: string }).spec_sha === session.spec_sha)?.created_at ?? null}
-          onSubmitted={(event) => setEvents((prev) => mergeEvent(prev ?? [], event))}
+          approvedAt={
+            // REQ-AAP-009: the durable approval of the current pair, not an event-scanning
+            // heuristic -- an approval an agent recorded for itself used to hide the button from
+            // the person it belongs to. Only a human approval counts.
+            session.version_approval && session.version_approval.approved_kind === "human"
+              ? session.version_approval.created_at
+              : null
+          }
+          onSubmitted={(event) => {
+            setEvents((prev) => mergeEvent(prev ?? [], event));
+            // An approval changes what the session itself says (version_approval), not only the
+            // event list: re-read it so the button's own state follows the durable answer.
+            if ((event.payload as { action?: string } | undefined)?.action === "approval") {
+              getConversationSession(repoId, sessionId).then(setSession).catch(() => undefined);
+            }
+          }}
         />
       )}
       {isIntent && session?.intent_sha && session.spec_sha && (
