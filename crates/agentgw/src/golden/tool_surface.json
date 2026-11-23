@@ -7399,6 +7399,41 @@
           ],
           "type": "object"
         },
+        "RecoverySummary": {
+          "description": "What a person asked to stop, why, and what the recovery ledger says about it -- `requested`,\n`stopping`, `unknown` or `confirmed`. The newest row, so a confirmed one stays visible as\nhistory after the task reopened; the state is always the ledger's own word, never an\ninvented outcome.",
+          "properties": {
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "requested_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "requester": {
+              "type": "string"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "status": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "run_id",
+            "status",
+            "reason",
+            "requester",
+            "requested_at"
+          ],
+          "type": "object"
+        },
         "RunDiagnosticSummary": {
           "description": "One run of the task. `manual` marks a run the platform did not manage -- visible beside the\nchain, never counted as its attempt. A `created` run stays `created` however old it is: age\nnever turns into an outcome here.",
           "properties": {
@@ -7513,6 +7548,17 @@
             "$ref": "#/$defs/TaskStartDiagnostic"
           },
           "type": "array"
+        },
+        "recovery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecoverySummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "managed-agent-operability 3.2 (REQ-MAR-002): the task's newest human recovery request,\nabsent when none was ever made. The UI controls that ask for a stop read the same answer."
         },
         "runs": {
           "items": {

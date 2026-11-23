@@ -140,8 +140,7 @@ async fn the_task_diagnostics_projection_answers_rest_and_mcp_with_the_same_pict
 /// managed-agent-operability 2.2: the projection reads a task that has no run yet -- the history
 /// is not hidden until a Run appears.
 #[tokio::test]
-async fn the_task_diagnostics_projection_reads_a_task_before_any_run_exists() {
-    let fixture = proposal_fixture(false).await;
+async fn the_task_diagnostics_projection_reads_a_task_before_any_run_exists() {    let fixture = proposal_fixture(false).await;
     let repo = fixture.repo_id.as_uuid();
     let call = |token: String, name: &'static str, args: serde_json::Value| {
         let app = fixture.app.clone();
@@ -165,6 +164,60 @@ async fn the_task_diagnostics_projection_reads_a_task_before_any_run_exists() {
     assert!(body["chain"].is_null(), "no managed chain is honestly absent, not an error: {body}");
     assert_eq!(body["facts"].as_array().unwrap().len(), 0, "{body}");
     assert_eq!(body["runs"].as_array().unwrap().len(), 0, "{body}");
+    assert!(body["recovery"].is_null(), "no recovery requested is honestly absent: {body}");
+}
+
+/// managed-agent-operability 3.2 (REQ-MAR-002): the projection carries the task's human recovery
+/// with its state, so a person sees stopping/unknown/confirmed where they already look -- the same
+/// answer the UI controls read. The projection never invents the state: it shows what the recovery
+/// ledger says, and the newest row, so a confirmed one stays visible as history after the reopen.
+#[tokio::test]
+async fn the_task_diagnostics_projection_carries_the_human_recovery_with_its_state() {
+    let fixture = proposal_fixture(false).await;
+    let repo = fixture.repo_id.as_uuid();
+    let call = |token: String, name: &'static str, args: serde_json::Value| {
+        let app = fixture.app.clone();
+        async move {
+            let session = mcp_initialize(&app).await;
+            mcp_call_tool(&app, &session, Some(&token), name, args).await
+        }
+    };
+    let change_id = output(&call(fixture.agent_bearer.clone(), "ensure_operations_change", serde_json::json!({"repo_id": repo})).await)
+        ["repository_change_id"].as_str().unwrap().to_owned();
+    let task = output(&call(fixture.agent_bearer.clone(), "create_task", serde_json::json!({"repo_id": repo, "title": "recovery picture", "repository_change_id": change_id})).await)
+        ["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    output(&call(fixture.agent_bearer.clone(), "claim_task", serde_json::json!({"repo_id": repo, "task_id": task})).await);
+    let run = Uuid::new_v4();
+    sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, subject, token_kind, harness, status) \
+                 VALUES ($1, $2, $3, 'controller', 'agent', 'managed', 'running')")
+        .bind(run).bind(repo).bind(task).execute(&fixture.pool).await.unwrap();
+    let operation_key = format!("managed:{repo}:{task}");
+    sqlx::query("INSERT INTO managed_job_intent (id, repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, attempt, state, run_id) \
+                 VALUES ($1, $2, $3, $4, $4, 'weak', 1, 1, 'run_created', $5)")
+        .bind(Uuid::new_v4()).bind(repo).bind(task).bind(&operation_key).bind(run)
+        .execute(&fixture.pool).await.unwrap();
+    // A person asked to stop the chain; the controller has not acknowledged the stop yet.
+    let recovery = Uuid::new_v4();
+    sqlx::query("INSERT INTO managed_task_recovery (id, repo_id, task_id, run_id, operation_key, expected_revision, attempt_generation, idempotency_key, requester, reason, status) \
+                 VALUES ($1, $2, $3, $4, $5, 1, 1, 'recovery-key-1', $6, 'lost submit response; stop before retry', 'stopping')")
+        .bind(recovery).bind(repo).bind(task).bind(run).bind(&operation_key)
+        .bind(fixture.subject.as_str())
+        .execute(&fixture.pool).await.unwrap();
+
+    let human = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!(
+        "git:{}", auth::pat::create(&fixture.pool, &fixture.subject, "recovery reader", None).await.unwrap().token
+    )));
+    let (status, body) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/tasks/{task}/diagnostics")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["recovery"]["id"], recovery.to_string(), "the newest recovery row travels: {body}");
+    assert_eq!(body["recovery"]["status"], "stopping", "the state is what the ledger says, not an invented outcome: {body}");
+    assert_eq!(body["recovery"]["run_id"], run.to_string(), "{body}");
+    assert!(body["recovery"]["reason"].as_str().unwrap().contains("lost submit response"), "the person's own reason travels: {body}");
+    assert_eq!(body["recovery"]["requester"], fixture.subject, "{body}");
+
+    // The MCP tool answers with the same picture through the same projection.
+    let answer = output(&call(fixture.agent_bearer.clone(), "get_task_diagnostics", serde_json::json!({"repo_id": repo, "task_id": task})).await);
+    assert_eq!(answer["recovery"], body["recovery"], "MCP and REST share one projection: {answer}");
 }
 
     #[tokio::test]

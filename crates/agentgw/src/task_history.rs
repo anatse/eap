@@ -279,6 +279,24 @@ pub struct TaskDiagnostics {
     pub chain: Option<ChainState>,
     pub facts: Vec<TaskStartDiagnostic>,
     pub runs: Vec<RunDiagnosticSummary>,
+    /// managed-agent-operability 3.2 (REQ-MAR-002): the task's newest human recovery request,
+    /// absent when none was ever made. The UI controls that ask for a stop read the same answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoverySummary>,
+}
+
+/// What a person asked to stop, why, and what the recovery ledger says about it -- `requested`,
+/// `stopping`, `unknown` or `confirmed`. The newest row, so a confirmed one stays visible as
+/// history after the task reopened; the state is always the ledger's own word, never an
+/// invented outcome.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct RecoverySummary {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub status: String,
+    pub reason: String,
+    pub requester: String,
+    pub requested_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// The managed chain behind the task: what the durable intent says, and when the reserved retry
@@ -384,7 +402,14 @@ pub async fn read_task_diagnostics(
     .into_iter().map(|(id, status, harness, created_at, finished_at)| RunDiagnosticSummary {
         id, status: status.clone(), manual: harness != "managed", harness, created_at, finished_at,
     }).collect();
-    Ok(TaskDiagnostics { task_id, task_status: task.status.as_str().to_owned(), chain, facts, runs })
+    let recovery = sqlx::query_as::<_, (Uuid, Uuid, String, String, String, chrono::DateTime<chrono::Utc>)>(
+        "SELECT id, run_id, status, reason, requester, created_at FROM managed_task_recovery \
+          WHERE repo_id = $1 AND task_id = $2 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(repo_id).bind(task_id).fetch_optional(pool).await
+    .map_err(|error| common::Error::Other(error.to_string()))?
+    .map(|(id, run_id, status, reason, requester, requested_at)| RecoverySummary { id, run_id, status, reason, requester, requested_at });
+    Ok(TaskDiagnostics { task_id, task_status: task.status.as_str().to_owned(), chain, facts, runs, recovery })
 }
 
 #[cfg(test)]

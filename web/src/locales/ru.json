@@ -321,7 +321,10 @@
     "version_line": "Версия из Git",
     "flow_title": "Путь от идеи до приёмки",
     "flow_hint": "Выберите этап, чтобы увидеть детали",
-    "track_hint": { "discovery": "что исследовать", "delivery": "как довести до результата" },
+    "track_hint": {
+      "discovery": "что исследовать",
+      "delivery": "как довести до результата"
+    },
     "rework_note": "Возврат: {{from}} → {{to}}",
     "group_who": "Кто выполняет",
     "group_io": "Что получает и отдаёт",
@@ -338,7 +341,10 @@
     "slug": "Идентификатор",
     "schema_version": "Версия схемы",
     "execution_mode": "Режим исполнения",
-    "execution_modes": { "observation": "Только наблюдение", "controller_driven": "Управляется контроллером" },
+    "execution_modes": {
+      "observation": "Только наблюдение",
+      "controller_driven": "Управляется контроллером"
+    },
     "source_sha": "Коммит источника",
     "content_sha": "Хеш документа",
     "entry_stage": "Начальный этап",
@@ -357,7 +363,10 @@
     "transitions": "Переходы",
     "condition": "Условие",
     "human_decision": "Решение человека",
-    "tracks": { "discovery": "Discovery", "delivery": "Delivery" },
+    "tracks": {
+      "discovery": "Discovery",
+      "delivery": "Delivery"
+    },
     "adapters": {
       "discussion_intent": "Обсуждение и intent",
       "approved_specification": "Согласованная спецификация",
@@ -377,8 +386,15 @@
       "human_acceptance": "Приёмка человеком",
       "archived": "Архивировано"
     },
-    "backends": { "kubernetes_job": "Kubernetes Job", "jenkins": "Jenkins", "external": "Внешняя система" },
-    "transition_kinds": { "forward": "Вперёд", "rework": "Возврат" },
+    "backends": {
+      "kubernetes_job": "Kubernetes Job",
+      "jenkins": "Jenkins",
+      "external": "Внешняя система"
+    },
+    "transition_kinds": {
+      "forward": "Вперёд",
+      "rework": "Возврат"
+    },
     "conditions": {
       "always": "Всегда",
       "specification_approved": "Спецификация согласована",
@@ -389,7 +405,10 @@
       "archived": "Архивировано",
       "rework_requested": "Запрошена доработка"
     },
-    "decisions": { "specification_rework": "Доработка спецификации", "review_rework": "Доработка после ревью" }
+    "decisions": {
+      "specification_rework": "Доработка спецификации",
+      "review_rework": "Доработка после ревью"
+    }
   },
   "repo_conversations_page": {
     "new_conversation": "Новый диалог",
@@ -760,7 +779,27 @@
     "select_all_shown": "Выбрать все показанные",
     "select_task": "Выбрать задачу",
     "cancel_selected": "Отменить выбранные ({{count}})",
-    "cancel_selected_confirm": "Отменить выбранные задачи ({{count}})? Отменённую задачу агент не возьмёт, вернуть её в очередь нельзя."
+    "cancel_selected_confirm": "Отменить выбранные задачи ({{count}})? Отменённую задачу агент не возьмёт, вернуть её в очередь нельзя.",
+    "recovery_title": "Восстановление",
+    "recovery_none": "Остановка не запрашивалась",
+    "recovery_open": "Остановить и перезапустить…",
+    "recovery_run": "Запуск, который останавливаем",
+    "recovery_reason": "Причина",
+    "recovery_reason_required": "Нужна причина",
+    "recovery_submit": "Запросить остановку",
+    "recovery_cancel": "Отмена",
+    "recovery_requester": "запросил {{who}}",
+    "recovery_status": {
+      "requested": "запрошено",
+      "stopping": "останавливается",
+      "unknown": "нет подтверждения",
+      "confirmed": "остановлено и перезапущено"
+    },
+    "recovery_explain": {
+      "requested": "Запрос записан; контроллер ещё не подтвердил остановку операции.",
+      "stopping": "Контроллер останавливает операцию — состояние подтвердится, когда остановка станет фактом.",
+      "unknown": "Инфраструктура ещё не подтвердила остановку; это не значит «остановлено»."
+    }
   },
   "proposal_workbench_page": {
     "breadcrumb": "Намерение",
@@ -2233,7 +2272,17 @@
     "delete": "Удалить",
     "delete_confirm": "Удалить {{kind}} «{{slug}}»? Она исчезнет из списков, версии и история останутся.",
     "delete_refused": "Нельзя удалить «{{slug}}»: {{reason}}",
-    "kinds": { "provider": "провайдера", "deployment": "deployment", "runtime": "Runtime", "profile": "профиль", "assignment": "назначение", "skillset": "набор навыков", "process": "процесс", "image": "образ", "registry": "registry" },
+    "kinds": {
+      "provider": "провайдера",
+      "deployment": "deployment",
+      "runtime": "Runtime",
+      "profile": "профиль",
+      "assignment": "назначение",
+      "skillset": "набор навыков",
+      "process": "процесс",
+      "image": "образ",
+      "registry": "registry"
+    },
     "scope_subtree": "Поддерево организации: {{name}}",
     "effect": "Действие",
     "new_assignment": "Новое правило доступности",
@@ -2508,22 +2557,22 @@
     "more": "Загрузить ещё",
     "profile": "профиль {{profile}}",
     "dispatch_reason": "Состояние назначения",
-    "dispatch_reasons": { "no_profile_for_stack": "Нет доступного профиля для стека", "no_eligible_profile": "Нет подходящего профиля", "selected": "Профиль выбран" },
-    "excluded_reasons": { "missing_catalog_entry": "Нет записи в каталоге", "role_mismatch": "Не совпадает роль", "not_assigned": "Профиль не назначен", "missing_capability": "Нет требуемой возможности", "insufficient_isolation": "Недостаточный уровень изоляции", "capacity": "Достигнут лимит или запуск отключён", "credential_configuration": "Проблема настройки credentials", "configuration": "Конфигурация не готова", "other": "Другая причина исключения" },
-    "diagnostics_title": "Диагностика managed-запуска",
-    "diagnostics_none": "Записей диагностики нет.",
-    "diagnostics_unavailable": "Данные диагностики неполны или некорректны.",
-    "diagnostics_not_loaded": "Диагностика может быть на следующих страницах. Загрузите историю дальше.",
-    "diagnostic_manual": "Запуск создан вручную, вне управления managed-агентом.",
-    "diagnostic_code": "Причина",
-    "diagnostic_stage": "Этап",
-    "diagnostic_progress": "Последний прогресс",
-    "diagnostic_next_action": "Следующее действие",
-    "diagnostic_retry_at": "Повторить после",
-    "diagnostic_retryable": "Можно повторить",
-    "diagnostic_unknown": "Неизвестно",
-    "yes": "Да",
-    "no": "Нет",
+    "dispatch_reasons": {
+      "no_profile_for_stack": "Нет доступного профиля для стека",
+      "no_eligible_profile": "Нет подходящего профиля",
+      "selected": "Профиль выбран"
+    },
+    "excluded_reasons": {
+      "missing_catalog_entry": "Нет записи в каталоге",
+      "role_mismatch": "Не совпадает роль",
+      "not_assigned": "Профиль не назначен",
+      "missing_capability": "Нет требуемой возможности",
+      "insufficient_isolation": "Недостаточный уровень изоляции",
+      "capacity": "Достигнут лимит или запуск отключён",
+      "credential_configuration": "Проблема настройки credentials",
+      "configuration": "Конфигурация не готова",
+      "other": "Другая причина исключения"
+    },
     "diagnostics_title": "Диагностика managed-запуска",
     "diagnostics_none": "Записей диагностики нет.",
     "diagnostics_unavailable": "Данные диагностики неполны или некорректны.",
@@ -2546,9 +2595,21 @@
     "journal_off": "Детальный журнал этого запуска не писался: в момент старта настройка была выключена.",
     "journal_gone": "Детального журнала этого запуска нет: он ничего не записал или журналы удалены.",
     "kinds": {
-      "created": "создана", "waiting": "ожидание", "dispatched": "выбран профиль", "claimed": "взята", "released": "возвращена",
-      "run_started": "запуск начат", "run_finished": "запуск завершён", "retry_scheduled": "назначен повтор", "escalated": "эскалация",
-      "cancelled": "отменена", "reopened": "возвращена в очередь", "completed": "завершена", "blocked": "заблокирована", "mr_linked": "связан merge request", "diagnostic": "диагностика"
+      "created": "создана",
+      "waiting": "ожидание",
+      "dispatched": "выбран профиль",
+      "claimed": "взята",
+      "released": "возвращена",
+      "run_started": "запуск начат",
+      "run_finished": "запуск завершён",
+      "retry_scheduled": "назначен повтор",
+      "escalated": "эскалация",
+      "cancelled": "отменена",
+      "reopened": "возвращена в очередь",
+      "completed": "завершена",
+      "blocked": "заблокирована",
+      "mr_linked": "связан merge request",
+      "diagnostic": "диагностика"
     }
   },
   "run_journal": {
