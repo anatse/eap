@@ -165,6 +165,31 @@ async fn mcp_list_model_catalog_projects_entities_and_hides_deleted_by_default()
         }),
         "catalog-human",
     ).await.unwrap();
+    // 3ec7101f5 made a runtime's profile reference validated on write, so the
+    // deleted runtime below can only be created against a profile that exists
+    // in this organization; the profile itself stays uninteresting to the
+    // listing assertions, which are about the deleted runtime.
+    let image = seed_image(&state.model_catalog, org_id.as_uuid()).await;
+    state.model_catalog.create(
+        org_id.as_uuid(),
+        metadata::CatalogKind::Profile,
+        "read-test-profile",
+        &serde_json::json!({
+            "display_name": "Read test profile",
+            "purpose": "The profile the deleted runtime references",
+            "ready": false,
+            "capabilities": [],
+            "isolation": "standard",
+            "image": image,
+            "service_account": "managed-agent-worker",
+            "cpu_limit": "1",
+            "memory_limit": "4Gi",
+            "deadline_seconds": 900,
+            "max_model_rounds": 32,
+            "max_tool_calls": 256
+        }),
+        "catalog-human",
+    ).await.unwrap();
     let deleted = state.model_catalog.create(
         org_id.as_uuid(),
         metadata::CatalogKind::Runtime,
