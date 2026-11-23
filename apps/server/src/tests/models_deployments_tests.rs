@@ -156,9 +156,12 @@ use super::*;
         let keys: Vec<&str> = document.as_object().unwrap().keys().map(String::as_str).collect();
         assert!(keys.iter().all(|k| ["profiles", "deployments", "runtimes", "assignments", "processes", "stack_dictionaries"].contains(k)), "the body must hold nothing DispatchCatalog denies, got {keys:?}");
         let catalog = DispatchCatalog::from_json(&bytes).expect("the controller's own parser must accept the feed");
+        // 04b2eb8a5 scoped feed runtimes to their owning organization, so a
+        // request without it is rejected as `not_assigned`; the feed belongs
+        // to org A's controller, and dispatch must name that organization.
         let request = || DispatchRequest {
             repo_id: "repo".into(),
-            organization_id: None,
+            organization_id: Some(org_a.as_uuid().to_string()),
             role: ProfileRole::Explore,
             requirements: TaskRequirements { required_capabilities: vec!["explore".into()], optional_capabilities: vec![], minimum_isolation: IsolationClass::Standard },
             in_flight: std::collections::BTreeMap::new(),
