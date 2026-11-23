@@ -1301,10 +1301,18 @@ async fn reserve_retry_paused_with_active_time(
     let remaining = (limit - waited_seconds).max(0);
     let waiting_for_provider = provider_failure.is_some() && limit > 0 && remaining > 0;
     let wait_spent = provider_failure.is_some() && limit > 0 && remaining == 0;
+    // REQ-MAR-016: the attempt spent its whole model-round budget without reaching a terminal result
+    // (`class = 'stuck'`, the worker's `data.budget = 'rounds'`). Retrying the same profile repeats the
+    // budget the attempt's own failure data says the chain will not repeat: the chain escalates at once
+    // when a stronger profile is offered, and ends honestly when one is not -- the one escalation the
+    // root profile's depth allows is spent by that escalation, so a second exhaustion ends the chain.
+    let rounds_exhausted: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM agent_run_failure WHERE run_id = $1 AND class = 'stuck' AND data->>'budget' = 'rounds'"
+    ).bind(expected_run_id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))? > 0;
     // Two refused plans in a row end this profile's share of the chain without spending the rest.
     let mut next = if waiting_for_provider {
         Some((current_profile_id, current_profile_version, profile_attempt, escalation_level))
-    } else if plan_invalid_in_a_row || wait_spent {
+    } else if rounds_exhausted || plan_invalid_in_a_row || wait_spent {
         escalation
     } else if profile_attempt < max_attempts as i32 {
         Some((current_profile_id, current_profile_version, profile_attempt + 1, escalation_level))
@@ -1335,6 +1343,9 @@ async fn reserve_retry_paused_with_active_time(
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         return Ok(ReserveManagedRetryResponse { decision: NEEDS_DECOMPOSITION.into(), retry: None, blocked_task: blocked.then_some(task_id) });
     }
+    // REQ-MAR-016: whether the reservation being built is the one escalation of an exhausted rounds
+    // budget -- captured before `next` is consumed by the reservation below.
+    let escalated_on_rounds = rounds_exhausted && next.as_ref().is_some_and(|(_, _, _, level)| *level > escalation_level);
     let Some((next_profile_id, next_profile_version, next_profile_attempt, next_escalation)) = next else {
         let exhausted = if let Some((count, limit)) = provider_limit_exhausted {
             format!("provider attempts exhausted ({count} of {limit})")
@@ -1342,6 +1353,8 @@ async fn reserve_retry_paused_with_active_time(
             format!("the model limit wait is spent: {waited_seconds} of {limit} seconds waited for the model provider")
         } else if provider_failure.is_some() {
             "the model provider was unavailable on the last attempt and the profile's attempt limits are exhausted".to_owned()
+        } else if rounds_exhausted {
+            "the model-round budget was exhausted without a terminal result and no stronger profile is offered; the chain does not repeat an exhausted budget".to_owned()
         } else {
             "managed retry profile attempt and escalation limits exhausted".to_owned()
         };
@@ -1368,6 +1381,15 @@ async fn reserve_retry_paused_with_active_time(
             .min(remaining)
     });
     let waiting = pause_seconds.map(|seconds| format!("the model provider's limit is reached; this attempt starts at {} (in {seconds} seconds), {waited_seconds} of {limit} seconds of the model limit wait spent", (chrono::Utc::now() + chrono::Duration::seconds(seconds)).format("%Y-%m-%d %H:%M UTC")));
+    // REQ-MAR-016: the escalated reservation says why the attempt before it stopped, so the history keeps
+    // the exhausted budget as a fact instead of presenting the escalation as a routine attempt.
+    let last_error = waiting.or_else(|| rounds_exhausted.then(|| {
+        if escalated_on_rounds {
+            "escalated once: the previous attempt spent its whole model-round budget without a terminal result".to_owned()
+        } else {
+            "the model-round budget was exhausted without a terminal result and no stronger profile is offered".to_owned()
+        }
+    }));
     let retry = sqlx::query_as::<_, RetryRow>(
         "INSERT INTO managed_job_retry
             (intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key,
@@ -1382,7 +1404,7 @@ async fn reserve_retry_paused_with_active_time(
     ).bind(intent_id).bind(repo_id.as_uuid()).bind(task_id)
         .bind(attempt).bind(expected_run_id).bind(child_run_id).bind(&operation_key).bind(next_profile_id)
         .bind(next_profile_version).bind(next_profile_attempt).bind(next_escalation).bind(root_profile_id)
-        .bind(root_profile_version).bind(pause_seconds).bind(waiting).bind(pause_seconds.map(|_| limit))
+        .bind(root_profile_version).bind(pause_seconds).bind(last_error).bind(pause_seconds.map(|_| limit))
         .bind(active_time_remaining_seconds_db).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
     // REQ-ACI-028 (design §6): a failure that named its reset time pauses the intent's deployment until then. A later
     // pause extends the current one; an earlier one never shortens it. A failure without a reset time pauses nothing.
@@ -2584,6 +2606,12 @@ mod managed_retry_tests {
     /// Materializes a reserved child as a failed run of the given class, as the controller and the
     /// worker do, and makes it the intent's latest run.
     async fn fail_reserved_child(pool: &PgPool, repo_id: RepoId, intent_id: Uuid, retry: &ManagedJobRetryResponse, class: &str) {
+        fail_reserved_child_with_data(pool, repo_id, intent_id, retry, class, &serde_json::json!({})).await;
+    }
+
+    /// The same shape as [`fail_reserved_child`] with the failure's own data -- the honest
+    /// record the reservation reads, e.g. the exhausted model-round budget (REQ-MAR-016).
+    async fn fail_reserved_child_with_data(pool: &PgPool, repo_id: RepoId, intent_id: Uuid, retry: &ManagedJobRetryResponse, class: &str, data: &serde_json::Value) {
         let runs = PostgresAgentRunRepository::new(pool.clone());
         runs.create(NewAgentRun {
             id: retry.child_run_id, repo_id, system_id: None, spec_change_id: None,
@@ -2596,7 +2624,7 @@ mod managed_retry_tests {
         }).await.unwrap();
         runs.transition(retry.child_run_id, "controller", AgentRunStatus::Failed,
             Some(&format!("{class}: fixture")), Some("failed"), &AgentRunUsageReport::default()).await.unwrap();
-        runs.record_failure(retry.child_run_id, "controller", class, &serde_json::json!({})).await.unwrap();
+        runs.record_failure(retry.child_run_id, "controller", class, data).await.unwrap();
         sqlx::query("UPDATE managed_job_intent SET run_id = $2, attempt = $3, state = 'blocked' WHERE id = $1")
             .bind(intent_id).bind(retry.child_run_id).bind(retry.attempt).execute(pool).await.unwrap();
         sqlx::query("UPDATE managed_job_retry SET state = 'job_created' WHERE id = $1").bind(retry.id).execute(pool).await.unwrap();
@@ -2649,6 +2677,82 @@ mod managed_retry_tests {
         assert_eq!(next.decision, "retry_reserved");
         let next = next.retry.unwrap();
         assert_eq!((next.profile_id.as_str(), next.profile_attempt, next.escalation_level), ("profile-b", 1, 1), "the third attempt of the weak profile is not spent");
+    }
+
+    /// REQ-MAR-016: an attempt that spent its whole model-round budget without a terminal result
+    /// does not spend the weak profile's remaining attempts on the same too-small budget -- the chain
+    /// escalates at once, once, to the profile the controller offered. The reservation says honestly
+    /// why the attempt stopped, and the child continues the chain (parent_run_id) so its best
+    /// checkpoint is the whole chain's (REQ-ACI-014's lineage walk through the retry ledger).
+    #[tokio::test]
+    async fn a_rounds_budget_exhausted_attempt_escalates_once_instead_of_spending_the_profiles_attempts() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        let spent_rounds = serde_json::json!({
+            "reason": "the pinned profile model-round budget is exhausted", "budget": "rounds",
+            "spent": 32, "limit": 32, "remaining": 0,
+            "next_action": "revise the task or its pinned limits; this retry chain will not repeat the exhausted budget"
+        });
+        PostgresAgentRunRepository::new(pool.clone()).record_failure(root_run, "controller", "stuck", &spent_rounds).await.unwrap();
+        let escalation = RetryEscalationProfile { profile_id: "profile-b".into(), profile_version: 7, max_attempts: 3 };
+
+        let next = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation), false).await.unwrap();
+
+        assert_eq!(next.decision, "retry_reserved", "the exhausted rounds budget escalates immediately");
+        let next = next.retry.unwrap();
+        assert_eq!((next.profile_id.as_str(), next.profile_attempt, next.escalation_level), ("profile-b", 1, 1),
+            "the weak profile's second and third attempts are not spent on the budget that just proved too small");
+        assert_eq!(next.parent_run_id, root_run, "the escalated attempt continues the chain, so its worker finds the chain's best checkpoint");
+        assert!(next.last_error.as_deref().unwrap_or_default().contains("model-round budget"), "the reservation keeps the honest reason: {}", next.last_error.unwrap_or_default());
+    }
+
+    /// REQ-MAR-016: the second rounds exhaustion -- on the escalated profile, with the one escalation
+    /// already spent -- ends the chain with the reason kept, instead of burning the escalated profile's
+    /// remaining attempts on its own exhausted budget.
+    #[tokio::test]
+    async fn a_second_rounds_budget_exhaustion_ends_the_chain_with_the_reason() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        let spent_rounds = serde_json::json!({
+            "reason": "the pinned profile model-round budget is exhausted", "budget": "rounds",
+            "spent": 32, "limit": 32, "remaining": 0
+        });
+        PostgresAgentRunRepository::new(pool.clone()).record_failure(root_run, "controller", "stuck", &spent_rounds).await.unwrap();
+        let escalation = RetryEscalationProfile { profile_id: "profile-b".into(), profile_version: 7, max_attempts: 3 };
+
+        let first = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 1, Some(&escalation), false).await.unwrap();
+        let first = first.retry.expect("the first exhaustion escalates once");
+        fail_reserved_child_with_data(&pool, repo_id, intent_id, &first, "stuck", &spent_rounds).await;
+
+        let second = reserve_retry_in_db(&pool, repo_id, intent_id, first.child_run_id, 3, 1, Some(&escalation), false).await.unwrap();
+
+        assert_eq!(second.decision, "exhausted", "the one escalation is spent: the chain ends, it does not repeat an exhausted budget");
+        assert!(second.retry.is_none());
+        let intent_error: String = sqlx::query_scalar("SELECT last_error FROM managed_job_intent WHERE id = $1")
+            .bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert!(intent_error.contains("model-round budget"), "the chain's end says the honest reason: {intent_error}");
+    }
+
+    /// REQ-MAR-016: a chain with no escalation configured ends at the first rounds exhaustion for the
+    /// same reason -- retrying the same profile on the budget that just ran out is repeating the
+    /// exhausted budget, which even the attempt's own failure data promises the chain will not do.
+    #[tokio::test]
+    async fn a_rounds_budget_exhaustion_without_an_escalation_ends_the_chain_at_once() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (repo_id, intent_id, root_run) = fixture(&pool).await;
+        let spent_rounds = serde_json::json!({
+            "reason": "the pinned profile model-round budget is exhausted", "budget": "rounds",
+            "spent": 32, "limit": 32, "remaining": 0
+        });
+        PostgresAgentRunRepository::new(pool.clone()).record_failure(root_run, "controller", "stuck", &spent_rounds).await.unwrap();
+
+        let next = reserve_retry_in_db(&pool, repo_id, intent_id, root_run, 3, 0, None, false).await.unwrap();
+
+        assert_eq!(next.decision, "exhausted", "no stronger profile to escalate to: the budget, not the attempts, stopped the chain");
+        assert!(next.retry.is_none(), "the weak profile's own attempts are not spent on its exhausted budget");
+        let intent_error: String = sqlx::query_scalar("SELECT last_error FROM managed_job_intent WHERE id = $1")
+            .bind(intent_id).fetch_one(&pool).await.unwrap();
+        assert!(intent_error.contains("model-round budget"), "the chain's end says the honest reason: {intent_error}");
     }
 
     /// On the last profile the same two refusals stop the chain: an outcome other than `exhausted`,
