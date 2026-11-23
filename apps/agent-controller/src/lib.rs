@@ -3818,6 +3818,21 @@ async fn escalation_candidate(
         (runtime.profile_id != retry.root_profile_id || runtime.profile_version != retry.root_profile_version)
             && (runtime.profile_id != retry.profile_id || runtime.profile_version != retry.profile_version)
     });
+    // REQ-MAR-016: an escalation is a stronger profile -- "more strong model and a raised budget". The
+    // model itself is the operator's configuration, not something the platform can measure; the budget
+    // is the checkable half, checked here: the candidate's pinned model-round budget is strictly higher
+    // than the exhausted profile's and its tool-call budget is not lower. Without this an escalation
+    // could repeat the same too-small budget under a new name.
+    if let Some(failed) = catalog.profiles.iter().find(|profile| profile.id == retry.profile_id && profile.version == retry.profile_version) {
+        eligible_catalog.runtimes.retain(|runtime| {
+            catalog.profiles.iter().any(|profile| {
+                profile.id == runtime.profile_id
+                    && profile.version == runtime.profile_version
+                    && profile.max_model_rounds > failed.max_model_rounds
+                    && profile.max_tool_calls >= failed.max_tool_calls
+            })
+        });
+    }
     let selected = eligible_catalog.dispatch(&agent_controller_core::DispatchRequest {
         repo_id: retry.repo_id.clone(),
         organization_id,
@@ -4931,11 +4946,11 @@ mod tests {
     /// every reservation, not only once the current profile's attempts are spent.
     #[tokio::test]
     async fn escalation_is_offered_before_the_profile_attempts_are_spent() {
-        let profile = |id: &str, depth: u32| agent_controller_core::AgentProfile { unready_reason: None,
+        let profile = |id: &str, depth: u32, rounds: u32, tool_calls: u32| agent_controller_core::AgentProfile { unready_reason: None,
             id: id.into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
             isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
-            deadline_seconds: 60, max_attempts: 3, escalation_depth: depth, advisor_consultations_per_attempt: 0, max_model_rounds: 32, max_tool_calls: 256, budget_source: agent_controller_core::ProfileBudgetSource::Profile, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800, idle_seconds: 900, hard_ceiling_seconds: 14_400,
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: depth, advisor_consultations_per_attempt: 0, max_model_rounds: rounds, max_tool_calls: tool_calls, budget_source: agent_controller_core::ProfileBudgetSource::Profile, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800, idle_seconds: 900, hard_ceiling_seconds: 14_400,
         };
         let runtime = |id: &str, priority: i32| agent_controller_core::ProfileRuntime {
             profile_id: id.into(), profile_version: 1, role: agent_controller_core::ProfileRole::Coding,
@@ -4944,7 +4959,7 @@ mod tests {
         };
         let catalog = agent_controller_core::DispatchCatalog {
             stack_dictionaries: Default::default(),
-            profiles: vec![profile("weak", 1), profile("strong", 0)],
+            profiles: vec![profile("weak", 1, 32, 256), profile("strong", 0, 64, 256)],
             processes: Vec::new(),
             deployments: vec![agent_controller_core::ModelDeployment {
                 id: "model".into(), version: 1, provider: "openai-compatible".into(), model_id: "model".into(),
@@ -4968,6 +4983,67 @@ mod tests {
         };
         let offered = escalation_candidate(&client, &catalog, &retry).await.unwrap();
         assert_eq!(offered.map(|(id, version, _)| (id, version)), Some(("strong".to_owned(), 1)));
+    }
+
+    /// REQ-MAR-016: an escalation MUST be a profile with a raised budget -- "more strong model and
+    /// a raised budget" is half operator configuration (the model is theirs to pick) and half a
+    /// checkable fact: the candidate's pinned model-round budget is strictly higher than the
+    /// exhausted profile's and its tool-call budget is not lower. A candidate with the same or a
+    /// smaller budget is not offered: escalating to it would repeat the exhausted budget under a
+    /// new name.
+    #[tokio::test]
+    async fn an_escalation_candidate_must_carry_a_raised_budget() {
+        let profile = |id: &str, depth: u32, rounds: u32, tool_calls: u32| agent_controller_core::AgentProfile { unready_reason: None,
+            id: id.into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
+            isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
+            deadline_seconds: 60, max_attempts: 3, escalation_depth: depth, advisor_consultations_per_attempt: 0, max_model_rounds: rounds, max_tool_calls: tool_calls, budget_source: agent_controller_core::ProfileBudgetSource::Profile, process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800, idle_seconds: 900, hard_ceiling_seconds: 14_400,
+        };
+        let runtime = |id: &str| agent_controller_core::ProfileRuntime {
+            profile_id: id.into(), profile_version: 1, role: agent_controller_core::ProfileRole::Coding,
+            organization_id: None,
+            deployment_id: "model".into(), deployment_version: 1, priority: 2, max_concurrency: 1, allowed_networks: Vec::new(),
+        };
+        let deployment = || agent_controller_core::ModelDeployment {
+            id: "model".into(), version: 1, provider: "openai-compatible".into(), model_id: "model".into(),
+            base_url: "https://model.internal/v1".into(), compatibility_profile: "openai-chat-completions-v1".into(),
+            credential_ref: agent_controller_core::SecretRef { store: "kubernetes".into(), name: "model-credentials".into(), version: Some(1) },
+            capabilities: vec!["streaming".into(), "tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1, skills: None, history: None, masking: None, input_budget: None, command_output: None,
+            request_timeout_seconds: None,
+        };
+        let catalog_of = |candidate: agent_controller_core::AgentProfile| {
+            let candidate_id = candidate.id.clone();
+            agent_controller_core::DispatchCatalog {
+            stack_dictionaries: Default::default(),
+            profiles: vec![profile("weak", 1, 32, 256), candidate],
+            processes: Vec::new(),
+            deployments: vec![deployment()],
+            runtimes: vec![runtime("weak"), runtime(candidate_id.as_str())],
+            assignments: Vec::new(),
+        }
+        };
+        let (base, _) = recording_platform(vec![
+            ("GET /repos/r/tasks/t", "200 OK", TASK_TAKEN),
+            ("GET /repos/r", "200 OK", r#"{"id":"r","org_id":null}"#),
+        ]).await;
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        let retry = ManagedJobRetry {
+            id: "retry-1".into(), intent_id: "i".into(), repo_id: "r".into(), task_id: "t".into(), attempt: 2,
+            parent_run_id: "run-1".into(), child_run_id: "run-2".into(), operation_key: "o".into(),
+            profile_id: "weak".into(), profile_version: 1, profile_attempt: 2, escalation_level: 0,
+            root_profile_id: "weak".into(), root_profile_version: 1, state: "job_created".into(), last_error: None, active_time_remaining_seconds: None, process: None,
+        };
+        for (label, candidate, expected) in [
+            ("the same rounds budget is not an escalation", profile("same-budget", 0, 32, 256), false),
+            ("a smaller budget is a demotion, not an escalation", profile("smaller", 0, 16, 128), false),
+            ("higher rounds but fewer tool calls is not an escalation", profile("thin-tools", 0, 64, 128), false),
+            ("strictly higher rounds with the same tool calls is", profile("strong", 0, 64, 256), true),
+            ("strictly higher rounds and tool calls is", profile("strong-both", 0, 64, 512), true),
+        ] {
+            let candidate_id = candidate.id.clone();
+            let offered = escalation_candidate(&client, &catalog_of(candidate), &retry).await.unwrap();
+            assert_eq!(offered.is_some(), expected, "{label} ({candidate_id}): {:?}", offered);
+        }
     }
 
     const INTENT: &str = r#"{"id":"i","repo_id":"r","task_id":"t","dedup_key":"d","operation_key":"o","profile_id":"p","profile_version":1,"attempt":1,"run_id":"run-1","state":"blocked","last_error":"x"}"#;
