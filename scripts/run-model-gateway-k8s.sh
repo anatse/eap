@@ -73,7 +73,14 @@ up() {
     fi
 
     (cd "$repo_root" && podman build --pull=never -f Dockerfile --target runtime-model-gateway -t "$gateway_image" .)
-    load_image "$gateway_image" /tmp/model-gateway.oci
+    # Same as scripts/run-agent-controller-k8s.sh: the save/import archive must
+    # not land on the usrquota'd /tmp tmpfs, whose per-user allowance unrelated
+    # files may already hold. Real disk instead: the runtime directory
+    # redeploy.sh exports, /var/tmp standalone, APP_IMAGE_ARCHIVE_DIR override.
+    # Pinned by tests/redeploy_archive_paths.sh.
+    archive_dir=${APP_IMAGE_ARCHIVE_DIR:-${APP_RUNTIME_DIR:-/var/tmp}}
+    mkdir -p "$archive_dir"
+    load_image "$gateway_image" "$archive_dir/model-gateway.oci"
 
     node_ip=$(kc get node -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
     # A Secret that is already there stays unless the caller says what to put in it.
