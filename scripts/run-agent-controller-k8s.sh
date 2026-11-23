@@ -64,8 +64,18 @@ up() {
     podman build --pull=never -f Dockerfile --target runtime-controller -t "$controller_image" .
     podman build --pull=never -f Dockerfile --target runtime-managed-agent-worker -t "$worker_image" .
 
-    load_image "$controller_image" /tmp/agent-controller.oci
-    load_image "$worker_image" /tmp/managed-agent-worker.oci
+    # The save/import archives are gigabyte-scale (the worker image carries its
+    # warm cargo target: 2.7G as an OCI archive) and /tmp on the dev host is a
+    # usrquota'd tmpfs -- systemd sets a per-user hard quota (12.1G here), so a
+    # deploy died with EDQUOT "disk quota exceeded" twice on 2026-11-23 while
+    # unrelated files legitimately held most of the allowance. Archives go to
+    # real disk instead: the runtime directory redeploy.sh always exports,
+    # /var/tmp for a standalone run, APP_IMAGE_ARCHIVE_DIR to override both.
+    # Pinned by tests/redeploy_archive_paths.sh.
+    archive_dir=${APP_IMAGE_ARCHIVE_DIR:-${APP_RUNTIME_DIR:-/var/tmp}}
+    mkdir -p "$archive_dir"
+    load_image "$controller_image" "$archive_dir/agent-controller.oci"
+    load_image "$worker_image" "$archive_dir/managed-agent-worker.oci"
 
     node_ip=$(kubectl get node -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
     worker_base_url=${APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL:-https://${node_ip}:8080}
