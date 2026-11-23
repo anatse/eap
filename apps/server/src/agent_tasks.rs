@@ -1095,6 +1095,25 @@ pub async fn get_task_history(State(state): State<AppState>, headers: HeaderMap,
     }
 }
 
+/// `GET /repos/{id}/tasks/{task_id}/diagnostics` -- `read` (REQ-MAR-001, task 2.2): the task's whole
+/// current diagnostic picture in one answer -- the chain's state with its honest last_error and
+/// retry time, the latest diagnostic fact of every operation, and every run with a manual one
+/// marked as one. The same projection answers the `get_task_diagnostics` MCP tool, so REST, MCP
+/// and the UI cannot drift apart.
+pub async fn get_task_diagnostics(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id)): Path<(Uuid, Uuid)>) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    if let Err(e) = get_owned(&state, repo_id, task_id).await {
+        return error_response(e);
+    }
+    match agentgw::task_history::read_task_diagnostics(&state.db_pool, state.agent_tasks.as_ref(), repo_id.as_uuid(), task_id).await {
+        Ok(diagnostics) => Json(diagnostics).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
 /// `GET /repos/{id}/tasks/{task_id}/blocked` -- `read`. What `task_id`
 /// is holding up -- the reverse direction, so a dependency is visible
 /// from both ends (task 1.3's own DoD), not only from the task that

@@ -210,6 +210,7 @@ use super::*;
         RouteSpec { method: "POST", path: "/repos/{id}/tasks", body: Some(r#"{"title":"x"}"#) },
         RouteSpec { method: "GET", path: "/repos/{id}/tasks/{task_id}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/tasks/{task_id}/history", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/tasks/{task_id}/diagnostics", body: None },
         RouteSpec { method: "PATCH", path: "/repos/{id}/tasks/{task_id}", body: Some(r#"{"title":"x"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/tasks/{task_id}", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/tasks/{task_id}/claim", body: Some("{}") },

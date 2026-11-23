@@ -2311,6 +2311,8 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     // The journal holds the prompts and answers of a run: for people and analysts, not for a worker's own use.
     "get_agent_run_journal",
     "get_task_history",
+    // The safe current picture of the task a run belongs to, like the history it summarizes.
+    "get_task_diagnostics",
     // Organization-admin catalog data is not available to run-scoped workers.
     "list_agent_profiles",
     "list_model_catalog",
@@ -3513,6 +3515,15 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<task_history::TaskHistoryPage>, McpError> {
         self.get_task_history_impl(params, parts).await
+    }
+
+    #[tool(name = "get_task_diagnostics", description = "Read the task's whole current diagnostic picture in one answer: the managed chain's state with its honest reason and retry time, the latest diagnostic fact of every operation (code, stage, next action, last progress), and every run of the task with a manual run marked as one. The same projection the REST diagnostics route serves, so the surfaces cannot drift")]
+    async fn get_task_diagnostics(
+        &self,
+        Parameters(params): Parameters<GetTaskDiagnosticsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<task_history::TaskDiagnostics>, McpError> {
+        self.get_task_diagnostics_impl(params, parts).await
     }
 
     #[tool(name = "get_agent_run_journal", description = "Read the detailed journal of one managed run page by page: the messages sent to the model, its answers, and each tool call with its arguments and result, secrets masked. Readable with the rights to read the run")]

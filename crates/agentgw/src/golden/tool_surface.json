@@ -7326,6 +7326,218 @@
     }
   },
   {
+    "description": "Read the task's whole current diagnostic picture in one answer: the managed chain's state with its honest reason and retry time, the latest diagnostic fact of every operation (code, stage, next action, last progress), and every run of the task with a manual run marked as one. The same projection the REST diagnostics route serves, so the surfaces cannot drift",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "task_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "name": "get_task_diagnostics",
+    "outputSchema": {
+      "$defs": {
+        "ChainState": {
+          "description": "The managed chain behind the task: what the durable intent says, and when the reserved retry\ncomes due. `None` when the task has no managed chain -- honestly absent, not an error.",
+          "properties": {
+            "attempt": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "escalation_level": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "last_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "profile_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "profile_version": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "retry_at": {
+              "description": "When the chain's newest reserved retry comes due; absent when nothing is waiting.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "attempt"
+          ],
+          "type": "object"
+        },
+        "RunDiagnosticSummary": {
+          "description": "One run of the task. `manual` marks a run the platform did not manage -- visible beside the\nchain, never counted as its attempt. A `created` run stays `created` however old it is: age\nnever turns into an outcome here.",
+          "properties": {
+            "created_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "finished_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "harness": {
+              "type": "string"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "manual": {
+              "type": "boolean"
+            },
+            "status": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "status",
+            "harness",
+            "manual",
+            "created_at"
+          ],
+          "type": "object"
+        },
+        "TaskStartDiagnostic": {
+          "description": "The newest diagnostic fact of one operation, as the run detail and the task history already\nproject it, with the operation it describes.",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "last_progress_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "next_action": {
+              "type": "string"
+            },
+            "observed_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "operation_key": {
+              "type": "string"
+            },
+            "retry_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "run_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "seq": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "stage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "seq",
+            "observed_at",
+            "operation_key",
+            "code",
+            "stage",
+            "retryable",
+            "next_action"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "chain": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChainState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "facts": {
+          "items": {
+            "$ref": "#/$defs/TaskStartDiagnostic"
+          },
+          "type": "array"
+        },
+        "runs": {
+          "items": {
+            "$ref": "#/$defs/RunDiagnosticSummary"
+          },
+          "type": "array"
+        },
+        "task_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "task_status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "task_status",
+        "facts",
+        "runs"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Read the history of a task page by page: dispatch decisions and waits (with the reason), claims, every run with its outcome, retries, escalations, cancellations. Each run event says whether a detailed journal was written; the journal itself is read with get_agent_run_journal, which needs the rights to read the run",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

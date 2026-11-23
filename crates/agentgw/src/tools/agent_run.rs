@@ -535,6 +535,20 @@ impl AgentGateway {
         Ok(Json(page))
     }
 
+    /// managed-agent-operability 2.2 (REQ-MAR-001): the task's whole current diagnostic picture,
+    /// through the same projection the REST route serves.
+    pub(crate) async fn get_task_diagnostics_impl(&self, params: GetTaskDiagnosticsParams, parts: http::request::Parts) -> Result<Json<task_history::TaskDiagnostics>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_task_diagnostics", path: None, resource_ref: "" }).await?;
+        let task = self.agent_tasks.get(params.task_id).await.map_err(Self::map_task_error)?;
+        if task.repo_id != repo_id {
+            return Err(McpError::invalid_request("task is not in this repository", None));
+        }
+        let diagnostics = task_history::read_task_diagnostics(&self.db_pool, self.agent_tasks.as_ref(), repo_id.as_uuid(), params.task_id).await.map_err(Self::map_task_error)?;
+        Ok(Json(diagnostics))
+    }
+
     pub(crate) async fn get_agent_run_journal_impl(&self, params: GetAgentRunJournalParams, parts: http::request::Parts) -> Result<Json<journal_read::JournalPage>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
