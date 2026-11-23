@@ -655,6 +655,11 @@ pub struct WorkerConfig {
     pub max_tool_calls: usize,
     pub task_prompt: String,
     pub check_command: Vec<String>,
+    /// REQ-MAR-015: the fixed compile check the coding model can call as `workspace__check_compilation`
+    /// and the worker itself runs after the stage's `check_every_n_edits` edits without one. Pinned by
+    /// `AGENT_WORKER_COMPILE_CHECK_COMMAND`, overridable per repository (`.platform/agent.yaml`); empty
+    /// means the profile pins none and the tool refuses saying so. The model never chooses any part of it.
+    pub compile_check_command: Vec<String>,
     /// agent-coding-iteration REQ-ACI-013: commands run in order before
     /// `check_command`, stopping at the first failure. `AGENT_WORKER_PROOF_STAGES`
     /// is one command per line; empty/unset means no staging (`check_command`
@@ -701,12 +706,15 @@ impl WorkerConfig {
         let mode = parse_worker_mode(&env::var("AGENT_WORKER_MODE").unwrap_or_default())?;
         // An explore run has no checkout and runs no commands, so the
         // coding-only settings are neither required nor read there.
-        let (check_command, proof_stages, evidence_test_command, allowed_commands) = if mode.is_read_only() {
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        let (check_command, compile_check_command, proof_stages, evidence_test_command, allowed_commands) = if mode.is_read_only() {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
         } else {
             // Not required: the repository may name its own (`.platform/agent.yaml`, read after the clone); a worker that
             // ends with none from either source stops before the model is asked.
             let check_command = parse_command(&env::var("AGENT_WORKER_CHECK_COMMAND").unwrap_or_default())?;
+            // REQ-MAR-015: also not required -- a profile that pins none refuses the compile-check tool
+            // with the reason instead of pretending to check anything.
+            let compile_check_command = parse_command(&env::var("AGENT_WORKER_COMPILE_CHECK_COMMAND").unwrap_or_default())?;
             let proof_stages = env::var("AGENT_WORKER_PROOF_STAGES")
                 .unwrap_or_default()
                 .lines()
@@ -727,7 +735,7 @@ impl WorkerConfig {
             let evidence_test_command = parse_command(
                 &env::var("AGENT_WORKER_EVIDENCE_TEST_COMMAND").unwrap_or_else(|_| DEFAULT_EVIDENCE_TEST_COMMAND.into()),
             )?;
-            (check_command, proof_stages, evidence_test_command, allowed_commands)
+            (check_command, compile_check_command, proof_stages, evidence_test_command, allowed_commands)
         };
         let coding_only = |name: &str| -> Result<String> {
             if mode.is_read_only() {
@@ -776,6 +784,7 @@ impl WorkerConfig {
             max_tool_calls,
             task_prompt: required("AGENT_WORKER_TASK_PROMPT")?,
             check_command,
+            compile_check_command,
             proof_stages,
             evidence_test_command,
             validation_image: env::var("AGENT_WORKER_VALIDATION_IMAGE").ok().filter(|image| !image.trim().is_empty()),
@@ -3115,6 +3124,17 @@ impl Worker {
                 let limit = self.config.command_output.unwrap_or_default().max_bytes;
                 self.run_sandbox_command_cut(&command, |output| truncate_command_output(output, limit)).await
             }
+            // REQ-MAR-015: the fixed, profile-pinned compile check. Nothing the model wrote takes part:
+            // a refusal of the pinned command by allowed_commands and a profile that pins none are
+            // both errors with the reason, which the tool loop journals and shows in the model's context.
+            "workspace__check_compilation" => {
+                let command = self.config.compile_check_command.clone();
+                if command.is_empty() {
+                    bail!("this profile pins no compile-check command; name one as AGENT_WORKER_COMPILE_CHECK_COMMAND (the controller passes its APP_WORKER_COMPILE_CHECK_COMMAND through) or `compile_check_command` in .platform/agent.yaml of the repository");
+                }
+                let limit = self.config.command_output.unwrap_or_default().max_bytes;
+                self.run_sandbox_command_cut(&command, |output| truncate_command_output(output, limit)).await
+            }
             _ => bail!("unknown worker tool {name}"),
         }
     }
@@ -3491,6 +3511,17 @@ fn local_tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "workspace__check_compilation",
+                "description": "Run this profile's pinned compile check in the ephemeral checkout and get its bounded output. No arguments: the command is fixed by the profile, no shell, nothing you choose. Call it while editing to see compiler errors before the final verification; the exit code and the last lines of the output are where the diagnosis stands.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        }),
     ]
 }
 
@@ -3636,6 +3667,11 @@ struct CodingStages<'a> {
     writing_test: bool,
     /// The `write_test` stage changed the workspace.
     test_written: bool,
+    /// REQ-MAR-015: successful edits since the last compile check -- the model's own
+    /// `workspace__check_compilation` call or the worker's platform-run one after the stage's
+    /// `check_every_n_edits` edits. Not checkpointed: a restart re-triggers the check, which is
+    /// exactly the feedback the pin wants, so the cadence only ever fires sooner.
+    edits_since_check: usize,
     /// ACI28 path B: the task's declared checks as the platform ran them on the base, once asked.
     /// Empty: the task declares none and the attempt proves itself (path A).
     declared: Option<Vec<DeclaredCheck>>,
@@ -3681,6 +3717,7 @@ impl<'a> CodingStages<'a> {
             reserved_rounds: 0,
             writing_test: false,
             test_written: false,
+            edits_since_check: 0,
             declared: None,
             stage_tools: Vec::new(),
             found_paths: Vec::new(),
@@ -4628,6 +4665,54 @@ impl CodingStages<'_> {
 
     /// The model's tool loop of a stage: turns until the model stops calling tools. Returns how the
     /// stage ended and the model's last text.
+    /// REQ-MAR-015: the stage's `check_every_n_edits` guarantee. A reminder the model may ignore
+    /// closed nothing (Run 3949c86e: 32 rounds, zero compilations), so the worker runs the pinned
+    /// compile check itself after N successful edits without one and puts the bounded output into
+    /// the model's context before the next request. Not a model round and not a model tool call:
+    /// platform-run feedback, journaled as its own entry with `initiated_by: worker`. A stage
+    /// without the pin, a profile without a pinned command, or a run that fails to start changes
+    /// nothing beyond the honest message the model sees.
+    async fn run_required_compile_check(&mut self, stage: &str) -> Result<()> {
+        let every = self.worker.process().stages.iter()
+            .find(|candidate| candidate.name == stage)
+            .and_then(|candidate| candidate.check_every_n_edits)
+            .unwrap_or(usize::MAX);
+        if every == usize::MAX || self.edits_since_check < every {
+            return Ok(());
+        }
+        let command = self.worker.config.compile_check_command.clone();
+        let edits = self.edits_since_check;
+        self.edits_since_check = 0;
+        if command.is_empty() {
+            self.worker.emit(HarnessEvent::StageSkipped { stage: stage.into(), reason: "the stage requires a compile check every N edits but the profile pins no command (APP_WORKER_COMPILE_CHECK_COMMAND / .platform/agent.yaml)".into() });
+            return Ok(());
+        }
+        let limit = self.worker.config.command_output.unwrap_or_default().max_bytes;
+        let started = std::time::Instant::now();
+        let result = self.worker.run_sandbox_command_cut(&command, |output| truncate_command_output(output, limit)).await;
+        let journal_error: Option<String> = result.as_ref().err().map(|error| error.to_string());
+        let note = match &result {
+            Ok(value) => format!(
+                "The stage requires a compile check every {every} edits; the worker ran the pinned command itself ({}):\n{}",
+                command.join(" "),
+                value["output"].as_str().unwrap_or_default()
+            ),
+            Err(error) => format!("The stage requires a compile check every {every} edits; the worker tried the pinned command itself ({}) and it could not run: {error:#}", command.join(" ")),
+        };
+        self.messages.push(json!({ "role": "user", "content": note }));
+        self.worker.journal_tool_call(
+            "workspace__check_compilation",
+            &format!("worker-check-every-{every}-edits"),
+            &json!({ "initiated_by": "worker", "edits": edits }),
+            match &result {
+                Ok(value) => Ok(value),
+                Err(_) => Err(journal_error.as_deref().unwrap_or("the pinned compile check could not run")),
+            },
+            started,
+        );
+        Ok(())
+    }
+
     async fn tool_loop(&mut self) -> Result<(StageFlow, String)> {
         let mut last_text = String::new();
         let mut ended = false;
@@ -4647,6 +4732,9 @@ impl CodingStages<'_> {
                         "Round budget: {left} model rounds left in this stage. Write the test with workspace__edit_file before they run out; the last round is kept for naming it.") }));
                 }
             }
+            // REQ-MAR-015: the stage's `check_every_n_edits` guarantee is platform-run, so it lands
+            // in the context before the next model request, not after the budget is already spent.
+            self.run_required_compile_check(&stage_key).await?;
             if self.tool_calls_used >= self.worker.config.max_tool_calls {
                 self.signals.tool_calls_exhausted = true;
                 self.signals.tool_calls_used = self.tool_calls_used;
@@ -4802,10 +4890,15 @@ impl CodingStages<'_> {
                         self.test_written |= ok;
                     } else if ok {
                         self.changed = true;
+                        // REQ-MAR-015: every successful edit brings the pinned compile check closer.
+                        self.edits_since_check += 1;
                     } else {
                         self.signals.refused_edit_calls += 1;
                         self.signals.last_refusal = error.clone();
                     }
+                }
+                if ok && call.name == "workspace__check_compilation" {
+                    self.edits_since_check = 0;
                 }
                 if ok && matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file" | "workspace__run_command") {
                     self.checkpoint(&format!("completed tool {}", call.name)).await?;
@@ -5055,6 +5148,7 @@ mod tests {
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
+            compile_check_command: Vec::new(),
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
@@ -5123,6 +5217,7 @@ mod tests {
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
+            compile_check_command: Vec::new(),
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
@@ -5206,6 +5301,7 @@ mod tests {
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command,
+            compile_check_command: Vec::new(),
             proof_stages,
             evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["sh".into()],
@@ -5350,7 +5446,7 @@ mod tests {
     }
 
     fn stage_of(name: &str, kind: agent_controller_core::ProcessStageKind, skills: &[&str]) -> agent_controller_core::ProcessStage {
-        agent_controller_core::ProcessStage { name: name.into(), kind, skills: skills.iter().map(|s| s.to_string()).collect(), tools: Vec::new(), variants: Default::default(), notes: Default::default() }
+        agent_controller_core::ProcessStage { name: name.into(), kind, skills: skills.iter().map(|s| s.to_string()).collect(), tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None }
     }
 
     #[tokio::test]
@@ -6070,6 +6166,132 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    /// REQ-MAR-015: the coding loop has a fixed, profile-pinned compile check the model can call as
+    /// `workspace__check_compilation` -- no shell, no model-chosen arguments, the same bounded cut as
+    /// any command output. The live incident this closes (Run 3949c86e, round 26): the model called
+    /// `bash -lc "cargo check"`, the worker refused `bash` in 0 ms, and 32 rounds passed with no
+    /// compilation at all, the production-edit plan born in rounds 31-32 of 32.
+    #[tokio::test]
+    async fn the_pinned_compile_check_reaches_the_model_bounded_like_any_command_output() {
+        let workspace = unique_workspace("compile-check-bounded");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut worker = worker_with_check_stages(workspace.clone(), Vec::new(), Vec::new());
+        worker.config.allowed_commands = vec!["sh".into()];
+        let script = "i=0; while [ $i -lt 5000 ]; do echo \"line $i of the build log with some filler text\"; i=$((i+1)); done; echo 'error[E0308]: COMPILE-CHECK-MARKER'";
+        worker.config.compile_check_command = vec!["sh".into(), "-c".into(), script.into()];
+
+        let result = worker.local_tool("workspace__check_compilation", json!({})).await.unwrap();
+
+        let output = result["output"].as_str().unwrap();
+        assert_eq!(result["exit_code"], 0);
+        assert!(output.contains("COMPILE-CHECK-MARKER"), "the end of the compiler output must reach the model: {}", &output[output.len().saturating_sub(200)..]);
+        assert!(output.contains("line 0 of the build log"), "the beginning stays too");
+        assert!(output.contains("bytes cut") && output.contains("5001 lines"), "the header says the output is cut and how long it was");
+        assert!(output.len() <= super::MAX_TOOL_OUTPUT + 512, "the cut output fits the existing byte limit: {}", output.len());
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-MAR-015: a refusal of the pinned command by `allowed_commands` is not a silent ok:false --
+    /// the journal records the tool with the command's name and the refusal text, and the model sees
+    /// the reason in its own context, so it can retry with an allowed program instead of guessing.
+    #[tokio::test]
+    async fn a_compile_check_refusal_is_journaled_and_shown_to_the_model() -> anyhow::Result<()> {
+        let workspace = unique_workspace("compile-check-refused");
+        fs::create_dir_all(&workspace).unwrap();
+        let call = json!({ "tool_calls": [{ "index": 0, "id": "refused-1", "type": "function", "function": { "name": "workspace__check_compilation", "arguments": "{}" } }] }).to_string();
+        let (model_url, _) = mock_model(vec![call, "done".into()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &model_url);
+        worker.config.allowed_commands = vec!["sh".into()];
+        worker.config.compile_check_command = vec!["ninja".into(), "build".into()];
+        let (journal, journal_entries) = super::journal::Journal::capture_for_test();
+        worker.journal = journal;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"compile it"})], Vec::new());
+        host.tool_loop().await?;
+
+        let entries = journal_entries.lock().unwrap();
+        let refusal = entries.iter().find(|entry| entry.body["name"] == "workspace__check_compilation")
+            .expect("the refused compile check is journaled by name");
+        assert_eq!(refusal.body["ok"], false, "the refusal is not a silent success: {:?}", refusal.body);
+        assert!(refusal.body["error"].as_str().unwrap().contains("command ninja is not allowed by the worker profile"), "the journal names the refused command: {:?}", refusal.body);
+        let seen = host.messages.iter().find(|message| message["role"] == "tool")
+            .expect("the model got the tool result");
+        assert!(seen["content"].as_str().unwrap().contains("command ninja is not allowed by the worker profile"), "the model context carries the reason: {seen}");
+        fs::remove_dir_all(workspace).unwrap();
+        Ok(())
+    }
+
+    /// REQ-MAR-015: a profile that pins no compile check refuses the tool with the reason and the two
+    /// places a command can be named, instead of pretending to check anything.
+    #[tokio::test]
+    async fn a_profile_without_a_pinned_compile_check_says_where_one_can_be_named() {
+        let workspace = unique_workspace("compile-check-unpinned");
+        fs::create_dir_all(&workspace).unwrap();
+        let worker = worker_with_check_stages(workspace.clone(), Vec::new(), Vec::new());
+
+        let error = worker.local_tool("workspace__check_compilation", json!({})).await.expect_err("no pinned command refuses");
+
+        let text = error.to_string();
+        assert!(text.contains("no compile-check command"), "{text}");
+        assert!(text.contains("AGENT_WORKER_COMPILE_CHECK_COMMAND"), "the controller's place for one is named: {text}");
+        assert!(text.contains(".platform/agent.yaml"), "the repository's place for one is named: {text}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-MAR-015, the MAY the user chose: a stage may require a compile check every N edits, and the
+    /// guarantee is platform-run -- after N successful edits without one the worker runs the pinned
+    /// command itself and puts its bounded output into the model's context before the next request.
+    #[tokio::test]
+    async fn the_worker_runs_the_pinned_compile_check_after_n_edits_without_one() -> anyhow::Result<()> {
+        let workspace = unique_workspace("compile-check-every-n");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("lib.txt"), "one\ntwo\n")?;
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&workspace).status()?.success());
+        }
+        let edit_call = |id: &str, old: &str, new: &str| json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": { "name": "workspace__edit_file", "arguments": json!({ "path": "lib.txt", "old_string": old, "new_string": new }).to_string() } }] }).to_string();
+        let (model_url, _, requests) = mock_model_recording(vec![
+            edit_call("e1", "one", "uno"),
+            edit_call("e2", "two", "dos"),
+            "done".into(),
+        ]).await;
+        let (platform, _calls) = mock_platform_answering(json!({})).await;
+        let mut worker = worker_talking_to(workspace.clone(), &model_url);
+        worker.config.platform_url = platform;
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        worker.config.allowed_commands = vec!["sh".into(), "git".into()];
+        worker.config.compile_check_command = vec!["sh".into(), "-c".into(), "echo COMPILE-INJECTED-MARKER; exit 1".into()];
+        worker.config.process = Some(process_of(vec![agent_controller_core::ProcessStage {
+            name: "edit".into(),
+            kind: agent_controller_core::ProcessStageKind::Model,
+            skills: vec!["edit".into()],
+            tools: Vec::new(),
+            variants: Default::default(),
+            notes: Default::default(),
+            check_every_n_edits: Some(2),
+        }]));
+        let (journal, journal_entries) = super::journal::Journal::capture_for_test();
+        worker.journal = journal;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"edit the file"})], Vec::new());
+        host.current_stage = Some("edit".into());
+        host.tool_loop().await?;
+
+        let bodies = test_lock(&requests).clone();
+        let third = bodies.last().expect("three model requests: two edits and the close");
+        let last_messages = third["messages"].as_array().unwrap();
+        assert!(
+            last_messages.iter().any(|message| message["role"] == "user"
+                && message["content"].as_str().unwrap().contains("COMPILE-INJECTED-MARKER")),
+            "the worker itself put the pinned compile check's output into the model's context after two edits: {third}"
+        );
+        let entries = journal_entries.lock().unwrap();
+        let injected = entries.iter().find(|entry| entry.body["name"] == "workspace__check_compilation" && entry.body["arguments"]["initiated_by"] == "worker")
+            .expect("the platform-run check is journaled as the worker's own");
+        assert_eq!(injected.body["arguments"]["edits"], 2, "the journal says which edit triggered it: {:?}", injected.body);
+        assert_eq!(injected.body["ok"], true, "the command ran: {:?}", injected.body);
+        fs::remove_dir_all(workspace).unwrap();
+        Ok(())
+    }
+
     /// A cut at a fixed byte count lands inside a multi-byte character for some text, and slicing there panics:
     /// a file in Russian or with `€` in it would end the whole attempt.
     #[test]
@@ -6210,7 +6432,7 @@ mod tests {
         assert!(full.contains("mcp__search_code") && full.contains("mcp__semantic_search_code") && full.contains("translate the task into English"), "the code searches are named and the model is told to describe in English: {full}");
         drop(without);
 
-        let stage = |name: &str, skill: &str| ProcessStage { name: name.into(), kind: Model, skills: vec![skill.into()], tools: Vec::new(), variants: Default::default(), notes: Default::default() };
+        let stage = |name: &str, skill: &str| ProcessStage { name: name.into(), kind: Model, skills: vec![skill.into()], tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None };
         let mut host = CodingStages::new(&mut worker, Vec::new(), vec![definition("workspace__search")]);
         run_stages(&process_of(vec![stage("edit", "edit")]), &mut host).await.unwrap();
         let handed = host.messages.iter().map(|m| m["content"].to_string()).collect::<Vec<_>>().join("\n");
@@ -6340,6 +6562,7 @@ mod tests {
             name: "edit".into(), kind: Model, skills: vec!["edit".into(), "edit-compiler".into(), "edit-tests".into()], tools: Vec::new(),
             variants: [("compile_error".to_owned(), "edit-compiler".to_owned()), ("test_failed".to_owned(), "edit-tests".to_owned())].into(),
             notes: [("edit-compiler", "COMPILER-NOTES"), ("edit-tests", "TEST-NOTES")].map(|(slug, notes)| (slug.to_owned(), notes.to_owned())).into(),
+            check_every_n_edits: None,
         };
         let tools = vec![json!({"type": "function", "function": {"name": "workspace__edit_file", "parameters": {}}})];
         let mut seen = Vec::new();
@@ -6378,6 +6601,7 @@ mod tests {
             name: "edit".into(), kind: Model, skills: vec!["edit".into(), "edit-compiler".into()], tools: Vec::new(),
             variants: [("compile_error".to_owned(), "edit-compiler".to_owned())].into(),
             notes: [("edit-compiler".to_owned(), "STAGE-LIST-VARIANT".to_owned())].into(),
+            check_every_n_edits: None,
         };
         let process = ProcessDefinition { id: "weak-model-cycle".into(), version: 4, stages: vec![edit] };
         let profile: agent_controller_core::AgentProfile = serde_json::from_value(json!({
@@ -6417,7 +6641,7 @@ mod tests {
         use agent_controller_core::{stages::run_stages, ProcessStage, ProcessStageKind::Model};
         let stage = |name: &str, skill: &str, tools: &[&str]| ProcessStage {
             name: name.into(), kind: Model, skills: vec![skill.into()], tools: tools.iter().map(|t| t.to_string()).collect(),
-            variants: Default::default(), notes: Default::default(),
+            variants: Default::default(), notes: Default::default(), check_every_n_edits: None,
         };
         let definition = |name: &str| json!({"type": "function", "function": {"name": name, "parameters": {}}});
         let tools = vec![definition("workspace__edit_file"), definition("mcp__get_file_content"), definition("mcp__find_code_references")];
@@ -6924,8 +7148,8 @@ mod tests {
         assert!(parse_process("not json").is_err());
         assert!(parse_process(r#"{"id":"empty","version":1,"stages":[]}"#).is_err(), "a process with no stage is refused");
         let given = ProcessDefinition { id: "weak-model-cycle".into(), version: 2, stages: vec![
-            ProcessStage { name: "second-look".into(), kind: Model, skills: vec!["review".into()], tools: Vec::new(), variants: Default::default(), notes: Default::default() },
-            ProcessStage { name: "verify".into(), kind: Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default() },
+            ProcessStage { name: "second-look".into(), kind: Model, skills: vec!["review".into()], tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
+            ProcessStage { name: "verify".into(), kind: Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
         ] };
         let text = serde_json::to_string(&given).unwrap();
         let parsed = parse_process(&text).unwrap().expect("a given process is used");
@@ -8157,15 +8381,16 @@ mod tests {
         assert_eq!(worker.config.check_command, ["cargo", "test"]);
 
         // A file naming some settings: those replace, the rest stay.
-        fs::write(workspace.join(SETTINGS_PATH), "check_command: pytest -q\nallowed_commands: [pytest, git]\nproof_stages:\n  - ruff check .\nvalidation_image: registry/py:3.12\n").unwrap();
+        fs::write(workspace.join(SETTINGS_PATH), "check_command: pytest -q\nallowed_commands: [pytest, git]\ncompile_check_command: ruff check .\nproof_stages:\n  - ruff check .\nvalidation_image: registry/py:3.12\n").unwrap();
         let applied = worker.apply_repo_settings().await.unwrap();
-        assert_eq!(applied, ["check_command", "proof_stages", "allowed_commands", "validation_image"]);
+        assert_eq!(applied, ["check_command", "proof_stages", "allowed_commands", "compile_check_command", "validation_image"]);
         assert_eq!(worker.config.check_command, ["pytest", "-q"]);
         assert_eq!(worker.config.proof_stages, vec![vec!["ruff".to_owned(), "check".into(), ".".into()]]);
         assert_eq!(worker.config.allowed_commands, ["pytest", "git"]);
+        assert_eq!(worker.config.compile_check_command, ["ruff", "check", "."], "REQ-MAR-015: the repository names its own compile check");
         assert_eq!(worker.config.validation_image.as_deref(), Some("registry/py:3.12"));
         assert_eq!(worker.config.evidence_test_command, ["cargo", "test", "-p", "{package}"], "a setting the file does not name stays as the controller gave it");
-        assert!(events.lock().unwrap().iter().any(|e| e["event"] == "repo_settings_applied" && e["fields"].as_array().is_some_and(|f| f.len() == 4)), "{:?}", events.lock().unwrap());
+        assert!(events.lock().unwrap().iter().any(|e| e["event"] == "repo_settings_applied" && e["fields"].as_array().is_some_and(|f| f.len() == 5)), "{:?}", events.lock().unwrap());
 
         // A broken file stops the worker with the file's name in the message.
         fs::write(workspace.join(SETTINGS_PATH), "check_command: [unclosed\n").unwrap();
@@ -8871,6 +9096,7 @@ mod tests {
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "change a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
+            compile_check_command: Vec::new(),
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,
@@ -8910,6 +9136,7 @@ mod tests {
             model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, command_hard_cap_seconds: 3600, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
+            compile_check_command: Vec::new(),
         };
         let turn = OpenAiCompatibleAdapter::new(&config).unwrap().stream_chat(&[], &[], None).await.unwrap();
         assert_eq!(turn.tool_calls.len(), 1);
@@ -8953,6 +9180,7 @@ mod tests {
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "read a file".into(),
             check_command: vec!["cargo".into(), "test".into()],
+            compile_check_command: Vec::new(),
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: vec!["cargo".into(), "git".into()],
             max_command_seconds: 300,

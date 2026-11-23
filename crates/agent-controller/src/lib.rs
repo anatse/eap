@@ -375,6 +375,13 @@ pub struct ProcessStage {
     pub skills: Vec<String>,
     #[serde(default)]
     pub tools: Vec<String>,
+    /// REQ-MAR-015: when set on a `model` stage, the worker guarantees a run of the pinned compile
+    /// check (`workspace__check_compilation`) after this many successful edits without one, putting
+    /// its bounded output into the model's context. A reminder the model may ignore closed nothing
+    /// (Run 3949c86e: 32 rounds, zero compilations), so the guarantee is platform-run, not asked.
+    /// Optional and off by default; the validator refuses it on `platform` stages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_every_n_edits: Option<usize>,
     /// REQ-ACI-003: which of the stage's skill variants a failure class of the previous attempt gets
     /// (class -> skill-set slug, the slug named in `skills`). A class not listed gets the stage's first
     /// skill when it carries notes, and no variant notes otherwise -- never the next one in turn.
@@ -424,15 +431,15 @@ impl ProcessDefinition {
             id: "built-in-default".into(),
             version: 0,
             stages: vec![
-                ProcessStage { name: "locate".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default() },
+                ProcessStage { name: "locate".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
                 // ACI28 path A: the attempt writes the task's evidence test and the platform sees it
                 // fail before any product code is edited (REQ-ACI-015).
-                ProcessStage { name: "write_test".into(), kind: ProcessStageKind::Model, skills: vec!["write_test".into()], tools: Vec::new(), variants: Default::default(), notes: Default::default() },
-                ProcessStage { name: "prove_red".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default() },
-                ProcessStage { name: "plan".into(), kind: ProcessStageKind::Model, skills: vec!["plan".into()], tools: Vec::new(), variants: Default::default(), notes: Default::default() },
-                ProcessStage { name: "edit".into(), kind: ProcessStageKind::Model, skills: vec!["edit".into()], tools: Vec::new(), variants: Default::default(), notes: Default::default() },
-                ProcessStage { name: "verify".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default() },
-                ProcessStage { name: "classify".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default() },
+                ProcessStage { name: "write_test".into(), kind: ProcessStageKind::Model, skills: vec!["write_test".into()], tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
+                ProcessStage { name: "prove_red".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
+                ProcessStage { name: "plan".into(), kind: ProcessStageKind::Model, skills: vec!["plan".into()], tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
+                ProcessStage { name: "edit".into(), kind: ProcessStageKind::Model, skills: vec!["edit".into()], tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
+                ProcessStage { name: "verify".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
+                ProcessStage { name: "classify".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
             ],
         }
     }
@@ -1611,6 +1618,7 @@ mod tests {
             skills: vec!["edit-plain".into(), "edit-compiler".into(), "edit-tests".into()], tools: Vec::new(),
             variants: [("compile_error".to_owned(), "edit-compiler".to_owned()), ("test_failed".to_owned(), "edit-tests".to_owned())].into(),
             notes: [("edit-plain", "plain"), ("edit-compiler", "read the compiler output"), ("edit-tests", "read the failing test")].map(|(slug, notes)| (slug.to_owned(), notes.to_owned())).into(),
+            check_every_n_edits: None,
         };
         assert_eq!(stage.variant_for(Some("compile_error")), Some(("edit-compiler", "read the compiler output")));
         assert_eq!(stage.variant_for(Some("test_failed")), Some(("edit-tests", "read the failing test")));
@@ -2533,7 +2541,7 @@ mod tests {
         let named = ProcessDefinition {
             id: "weak-model-cycle".into(),
             version: 3,
-            stages: vec![ProcessStage { name: "locate".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default() }],
+            stages: vec![ProcessStage { name: "locate".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None }],
         };
         let catalog = DispatchCatalog {
             stack_dictionaries: Default::default(),

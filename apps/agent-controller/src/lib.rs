@@ -345,6 +345,9 @@ struct ManagedWorkerConfig {
     model_secret_key: String,
     task_prompt: String,
     check_command: String,
+    /// REQ-MAR-015: the fixed compile check of the coding loop (`APP_WORKER_COMPILE_CHECK_COMMAND`);
+    /// raw like `check_command`, parsed by the worker, optional the same way.
+    compile_check_command: String,
     allowed_commands: String,
     command_timeout_seconds: String,
     /// `APP_WORKER_COMMAND_HARD_CAP_SECONDS`: the longest a command may run, however busy it is. None: the worker's own default (an hour).
@@ -641,6 +644,9 @@ impl ManagedWorkerConfig {
             task_prompt,
             // Not required: the repository may name its own check (`.platform/agent.yaml`, read by the worker after the clone).
             check_command: env("APP_WORKER_CHECK_COMMAND").unwrap_or_default(),
+            // REQ-MAR-015: the fixed compile check of the coding loop. Also optional -- the worker's
+            // `workspace__check_compilation` refuses with the reason when neither side names one.
+            compile_check_command: env("APP_WORKER_COMPILE_CHECK_COMMAND").unwrap_or_default(),
             allowed_commands: env("APP_WORKER_ALLOWED_COMMANDS").unwrap_or_else(|| "cargo,git".into()),
             command_timeout_seconds,
             command_hard_cap_seconds,
@@ -1168,7 +1174,7 @@ impl KubernetesJobClient {
         worker_config.stage_skillsets = resolved_skillsets
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(serde_json::Value::to_string);
-        apply_run_limits(&mut worker_config, &spec);
+        apply_run_limits(&mut worker_config, spec);
         worker_config.worker_mode = worker_mode_for(role).into();
         worker_config.max_model_rounds = max_model_rounds;
         worker_config.max_tool_calls = max_tool_calls;
@@ -1903,6 +1909,7 @@ fn job_manifest_for_run(
             },
             {"name": "AGENT_WORKER_TASK_PROMPT", "value": worker_config.task_prompt},
             {"name": "AGENT_WORKER_CHECK_COMMAND", "value": worker_config.check_command},
+            {"name": "AGENT_WORKER_COMPILE_CHECK_COMMAND", "value": worker_config.compile_check_command},
             {"name": "AGENT_WORKER_ALLOWED_COMMANDS", "value": worker_config.allowed_commands},
             {
                 "name": "AGENT_WORKER_COMMAND_TIMEOUT_SECONDS",
@@ -1981,15 +1988,14 @@ fn job_manifest_for_run(
     if let (Ok(repositories), Ok(image)) = (
         std::env::var("APP_WORKER_TEST_POSTGRES_REPOSITORIES"),
         std::env::var("APP_WORKER_TEST_POSTGRES_IMAGE"),
-    ) {
-        if repositories.split(',').any(|id| id.trim() == repo_id) {
-            if image.rsplit_once("@sha256:").is_some_and(|(name, digest)| {
-                !name.is_empty() && digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-            }) {
-                add_test_postgres(&mut body.data["spec"]["template"]["spec"], &image);
-            } else {
-                tracing::error!("APP_WORKER_TEST_POSTGRES_IMAGE must be pinned by SHA-256 digest");
-            }
+    ) && repositories.split(',').any(|id| id.trim() == repo_id)
+    {
+        if image.rsplit_once("@sha256:").is_some_and(|(name, digest)| {
+            !name.is_empty() && digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            add_test_postgres(&mut body.data["spec"]["template"]["spec"], &image);
+        } else {
+            tracing::error!("APP_WORKER_TEST_POSTGRES_IMAGE must be pinned by SHA-256 digest");
         }
     }
     if let Some(deployment) = &worker_config.deployment_trace {
@@ -5506,6 +5512,7 @@ mod tests {
             model_secret_key: "api_key".into(),
             task_prompt: recovery.task_prompt.clone(),
             check_command: "cargo test".into(),
+            compile_check_command: String::new(),
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             tls_insecure: "false".into(),
@@ -5567,6 +5574,7 @@ mod tests {
             base_ref: "master".into(), model_url: "https://model.internal/v1".into(), model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(), model_secret_key: "api_key".into(), task_prompt: "Implement the task".into(),
             check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
+            compile_check_command: String::new(),
             tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256, worker_mode: "coding".into(), skills: None,
             stage_skillsets: None,
             history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None, gateway_url: None, gateway_mode: None,
@@ -5992,6 +6000,7 @@ mod tests {
             model_secret_key: "api_key".into(),
             task_prompt: "Implement the task".into(),
             check_command: "cargo test".into(),
+            compile_check_command: "cargo check --workspace".into(),
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             tls_insecure: "false".into(),
@@ -6060,6 +6069,11 @@ mod tests {
         assert!(env.iter().any(|entry| {
             entry["name"] == "AGENT_WORKER_TASK_PROMPT" && entry["value"] == "Implement the task"
         }));
+        // REQ-MAR-015: the pinned compile check travels to the Job the same way the
+        // check command does; the worker refuses the tool with the reason when it is empty.
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "AGENT_WORKER_COMPILE_CHECK_COMMAND" && entry["value"] == "cargo check --workspace"
+        }));
         assert!(env.iter().any(|entry| {
             entry["name"] == "AGENT_WORKER_MODE" && entry["value"] == "coding"
         }));
@@ -6094,6 +6108,7 @@ mod tests {
             model_secret_key: "api_key".into(),
             task_prompt: "Explain the task".into(),
             check_command: "cargo test".into(),
+            compile_check_command: String::new(),
             allowed_commands: "cargo,git".into(),
             command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             tls_insecure: "false".into(),
@@ -6283,7 +6298,7 @@ mod tests {
     #[test]
     fn a_coding_job_gets_the_process_its_profile_names() {
         use agent_controller_core::{ProcessDefinition, ProcessStage, ProcessStageKind::{Model, Platform}, ProfileRole};
-        let stage = |name: &str, kind| ProcessStage { name: name.into(), kind, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default() };
+        let stage = |name: &str, kind| ProcessStage { name: name.into(), kind, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None };
         let weak_cycle = ProcessDefinition { id: "weak-model-cycle".into(), version: 3, stages: vec![stage("locate", Platform), stage("second-look", Model), stage("edit", Model)] };
         let profile = |process_ref: Option<&str>| agent_controller_core::AgentProfile { unready_reason: None,
             id: "coding".into(), version: 1, ready: true, capabilities: Vec::new(), allowed_tools: Vec::new(),
@@ -6316,7 +6331,7 @@ mod tests {
     #[test]
     fn a_pinned_chain_keeps_its_process_when_the_catalog_moves() {
         use agent_controller_core::{ProcessDefinition, ProcessStage, ProcessStageKind::{Model, Platform}, ProfileRole};
-        let stage = |name: &str, kind| ProcessStage { name: name.into(), kind, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default() };
+        let stage = |name: &str, kind| ProcessStage { name: name.into(), kind, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None };
         let version = |version, stages| ProcessDefinition { id: "weak-model-cycle".into(), version, stages };
         let first = version(1, vec![stage("locate", Platform), stage("edit", Model)]);
         let second = version(2, vec![stage("locate", Platform), stage("second-look", Model), stage("edit", Model)]);

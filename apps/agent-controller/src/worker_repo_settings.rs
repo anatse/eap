@@ -29,6 +29,10 @@ pub struct RepoAgentSettings {
     /// Deprecated (scenario-evidence-contract SEC-D2): test commands belong in `.platform/tasks.yaml`; still applied
     /// during the transition, with a warning (`deprecation_warnings`), and refused after it (task 4.2).
     pub evidence_test_command: Option<String>,
+    /// REQ-MAR-015: the fixed compile check the coding model calls as `workspace__check_compilation`
+    /// and the worker runs after the stage's `check_every_n_edits` edits without one. Optional like
+    /// every setting here: a repository that names none keeps the controller's value.
+    pub compile_check_command: Option<String>,
     /// The image the platform runs the task's declared checks in.
     pub validation_image: Option<String>,
     /// REQ-ACI-025: the most hours the chain may wait on model limits; the platform takes the smaller of this and the
@@ -99,6 +103,11 @@ impl Worker {
                 self.config.evidence_test_command = parse_command(command)?;
                 applied.push("evidence_test_command");
             }
+            if let Some(command) = settings.compile_check_command.as_deref().filter(|command| !command.trim().is_empty()) {
+                self.config.compile_check_command = parse_command(command)?;
+                applied.push("compile_check_command");
+            }
+
             if let Some(image) = settings.validation_image.filter(|image| !image.trim().is_empty()) {
                 self.config.validation_image = Some(image.trim().to_owned());
                 applied.push("validation_image");

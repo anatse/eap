@@ -414,6 +414,7 @@ ConfigMap/Secrets и перезапускает Deployment; новые знач�
 | `APP_PLATFORM_BASE_URL` | равен worker platform URL | URL платформы для controller API. |
 | `APP_PLATFORM_INSECURE_TLS` | manifest: `true` | Разрешить self-signed TLS; отключить вне локального dev-контура. |
 | `APP_WORKER_MODEL_SECRET_NAME` / `APP_WORKER_MODEL_SECRET_KEY` | `agent-worker-model-credentials` / `api_key` | Secret и ключ, из которого worker читает credential; helper настраивает их сам. |
+| `APP_WORKER_COMPILE_CHECK_COMMAND` | пустая | Фиксированная команда проверки компиляции для coding-цикла (REQ-MAR-015): доходит до Job как `AGENT_WORKER_COMPILE_CHECK_COMMAND`, переопределяется репозиторием (`compile_check_command` в `.platform/agent.yaml`). Модель зовёт её инструментом `workspace__check_compilation` без аргументов; пустое значение — воркер отказывает инструменту с причиной. Не зависит от `APP_WORKER_CHECK_COMMAND` (это полный прогон проверки, а не фидбек компиляции). |
 | `AGENT_CONTROLLER_NAMESPACE` | `platform-dev` | Namespace ресурсов скрипта. |
 | `AGENT_CONTROLLER_IMAGE` / `AGENT_WORKER_IMAGE` | локальные `:dev` образы | Теги образов для сборки и импорта в Kubernetes. |
 | `AGENT_WORKER_CAPABILITIES` | `mvp,managed-agent-execution` | Capability labels профиля, список через запятую. |
