@@ -787,7 +787,7 @@ use super::*;
         let owner = "human-owner";
         let session = fixture.state.conversations.create_session(metadata::NewConversationSession { repo_id: fixture.repo_id, subject: owner.to_string(), title: None, mode: metadata::ConversationMode::Intent, intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()) }).await.unwrap();
         fixture.state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: owner.to_string(), payload: serde_json::json!({ "text": "Show the model" }) }).await.unwrap();
-        fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
+        fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "human", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
 
         // The agent's run for an unrelated task may not write into the person's conversation.
@@ -842,7 +842,7 @@ use super::*;
         let owner = "human-owner";
         let session = fixture.state.conversations.create_session(metadata::NewConversationSession { repo_id: fixture.repo_id, subject: owner.to_string(), title: None, mode: metadata::ConversationMode::Intent, intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()) }).await.unwrap();
         fixture.state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: owner.to_string(), payload: serde_json::json!({ "text": "Show the model" }) }).await.unwrap();
-        fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
+        fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "human", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
         let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal", operations.id, None).await.unwrap();
         let sid = mcp_initialize(&fixture.app).await;
@@ -1030,7 +1030,7 @@ use super::*;
         let owner = "human-owner";
         let session = fixture.state.conversations.create_session(metadata::NewConversationSession { repo_id: fixture.repo_id, subject: owner.to_string(), title: None, mode: metadata::ConversationMode::Intent, intent_sha: Some("intent-v1".to_string()), spec_sha: Some("spec-v1".to_string()) }).await.unwrap();
         fixture.state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: owner.to_string(), payload: serde_json::json!({ "text": "Show the model under an answer" }) }).await.unwrap();
-        fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
+        fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "human", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
         let (task, _, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal for the model display", operations.id, None).await.unwrap();
         let sid = mcp_initialize(&fixture.app).await;
@@ -1138,7 +1138,7 @@ use super::*;
         let human = authenticated_as(&fixture.pool, &fixture.subject).await;
         let (first_intent_sha, first_spec_sha): (String, String) = sqlx::query_as("SELECT payload->>'intent_sha', payload->>'spec_sha' FROM conversation_event WHERE session_id = $1 AND kind = 'provenance' AND payload->>'merge_request_id' = $2 AND payload->>'action' = 'proposal_created' ORDER BY sequence DESC LIMIT 1")
             .bind(fixture.session_id).bind(mr_id.to_string()).fetch_one(&fixture.pool).await.unwrap();
-        fixture.state.conversations.approve_version(fixture.session_id, &first_intent_sha, &first_spec_sha, &first_intent_sha, &first_spec_sha, &fixture.subject, "approve-initial-proposal", None, &serde_json::json!({}), &[]).await.unwrap();
+        fixture.state.conversations.approve_version(fixture.session_id, &first_intent_sha, &first_spec_sha, &first_intent_sha, &first_spec_sha, &fixture.subject, "human", "approve-initial-proposal", None, &serde_json::json!({}), &[]).await.unwrap();
         let (system_id,): (Uuid,) = sqlx::query_as("SELECT system_id FROM system_repository WHERE repo_id = $1 LIMIT 1").bind(fixture.repo_id.as_uuid()).fetch_one(&fixture.pool).await.unwrap();
         sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
             .bind(fixture.repo_id.as_uuid()).bind(system_id).bind(&base_sha).execute(&fixture.pool).await.unwrap();
@@ -1220,7 +1220,7 @@ use super::*;
         assert_eq!(plan_count, 1, "an unapproved amendment draft cannot replace or append the execution plan");
         assert_eq!(tasks_after_publish, tasks_before, "publishing the amendment leaves every adopted task and pin intact");
 
-        fixture.state.conversations.approve_version(fixture.session_id, &intent_sha, &spec_sha, &intent_sha, &spec_sha, &fixture.subject, "approve-amendment", None, &serde_json::json!({}), &[]).await.unwrap();
+        fixture.state.conversations.approve_version(fixture.session_id, &intent_sha, &spec_sha, &intent_sha, &spec_sha, &fixture.subject, "human", "approve-amendment", None, &serde_json::json!({}), &[]).await.unwrap();
         let amendment_mr = Uuid::parse_str(publication["merge_request_id"].as_str().unwrap()).unwrap();
         let human = authenticated_as(&fixture.pool, &fixture.subject).await;
         let (ready_status, ready) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{}/merge-requests/{amendment_mr}/mark-ready", fixture.repo_id), serde_json::json!({})).await;
@@ -1411,7 +1411,7 @@ use super::*;
         let provenance = events.iter().find(|e| e.payload["action"] == "proposal_created").unwrap();
         assert_eq!((provenance.payload["intent_sha"].as_str(), provenance.payload["spec_sha"].as_str()), (Some(intent.as_str()), Some(spec.as_str())));
 
-        fixture.state.conversations.approve_version(fixture.session_id, &intent, &spec, &intent, &spec, "human-reviewer", "approval-agent-1", None, &serde_json::json!({}), &[]).await.unwrap();
+        fixture.state.conversations.approve_version(fixture.session_id, &intent, &spec, &intent, &spec, "human-reviewer", "human", "approval-agent-1", None, &serde_json::json!({}), &[]).await.unwrap();
         assert!(fixture.state.conversations.has_version_approval(fixture.session_id, &intent, &spec).await.unwrap());
 
         // A different proposal is a different version: the approval given does not carry over.
@@ -1537,7 +1537,7 @@ use super::*;
             mode: metadata::ConversationMode::Intent, intent_sha: Some(intent_sha.to_string()), spec_sha: Some(spec_sha.to_string()),
         }).await.unwrap();
         state.conversations.approve_version(
-            session.id, intent_sha, spec_sha, intent_sha, spec_sha, "human-reviewer", "approval-1", None,
+            session.id, intent_sha, spec_sha, intent_sha, spec_sha, "human-reviewer", "human", "approval-1", None,
             &serde_json::json!({}), &[],
         ).await.unwrap();
 

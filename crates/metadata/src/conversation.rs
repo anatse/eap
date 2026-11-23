@@ -108,6 +108,11 @@ pub struct ConversationVersionApproval {
     pub intent_sha: String,
     pub spec_sha: String,
     pub approved_by: String,
+    /// REQ-AAP-009: the approver's token kind at approval time. Only 'human' counts as the
+    /// approval the adoption fence and proposal gate read; an approval recorded by an agent
+    /// token does not. NULL on rows written before the column existed: they do not count
+    /// either, which re-arms the fence and returns the approval action to a person.
+    pub approved_kind: Option<String>,
     pub clarification_event_id: Option<Uuid>,
     pub impact: Value,
     pub applicable_task_ids: Vec<Uuid>,
@@ -530,6 +535,7 @@ pub trait ConversationRepository: Send + Sync {
         intent_sha: &str,
         spec_sha: &str,
         approved_by: &str,
+        approved_kind: &str,
         client_event_id: &str,
         clarification_event_id: Option<Uuid>,
         impact: &Value,
@@ -537,6 +543,9 @@ pub trait ConversationRepository: Send + Sync {
     ) -> Result<(ConversationEvent, ConversationVersionApproval, bool)>;
     /// Returns whether immutable human approval exists for this exact pair.
     async fn has_version_approval(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<bool>;
+    /// The approval row of one exact pair, whatever its kind -- the session read shows it to a
+    /// person: who approved, when, and whether it counts (`approved_kind`).
+    async fn current_version_approval(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<Option<ConversationVersionApproval>>;
     /// Names the version an agent's proposal put forward as the session's current one, without
     /// approving it (`agent-authored-proposal`): a person approves that exact pair afterwards, or
     /// nothing downstream (adoption) accepts it. A pair that differs from an approved one leaves the
@@ -608,6 +617,7 @@ struct ApprovalRow {
     intent_sha: String,
     spec_sha: String,
     approved_by: String,
+    approved_kind: Option<String>,
     clarification_event_id: Option<Uuid>,
     impact: Value,
     applicable_task_ids: Vec<Uuid>,
@@ -654,6 +664,7 @@ fn approval(row: ApprovalRow) -> ConversationVersionApproval {
         intent_sha: row.intent_sha,
         spec_sha: row.spec_sha,
         approved_by: row.approved_by,
+        approved_kind: row.approved_kind,
         clarification_event_id: row.clarification_event_id,
         impact: row.impact,
         applicable_task_ids: row.applicable_task_ids,
@@ -876,6 +887,7 @@ impl ConversationRepository for PostgresConversationRepository {
         intent_sha: &str,
         spec_sha: &str,
         approved_by: &str,
+        approved_kind: &str,
         client_event_id: &str,
         clarification_event_id: Option<Uuid>,
         impact: &Value,
@@ -910,7 +922,7 @@ impl ConversationRepository for PostgresConversationRepository {
                 return Err(Error::Conflict(format!("client_event_id {client_event_id:?} was already used for a different approval")));
             }
             let approval_row: ApprovalRow = sqlx::query_as(
-                "SELECT id, session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, clarification_event_id, impact, applicable_task_ids, created_at FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3",
+                "SELECT id, session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, approved_kind, clarification_event_id, impact, applicable_task_ids, created_at FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3",
             )
             .bind(session_id)
             .bind(intent_sha)
@@ -962,7 +974,7 @@ impl ConversationRepository for PostgresConversationRepository {
                 .await
                 .map_err(|e| Error::Other(format!("failed to advance conversation version: {e}")))?;
             let approval: ConversationVersionApproval = sqlx::query_as::<_, ApprovalRow>(
-                "INSERT INTO conversation_version_approval (session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, clarification_event_id, impact, applicable_task_ids) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, clarification_event_id, impact, applicable_task_ids, created_at",
+                "INSERT INTO conversation_version_approval (session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, approved_kind, clarification_event_id, impact, applicable_task_ids) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id, session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, approved_kind, clarification_event_id, impact, applicable_task_ids, created_at",
             )
             .bind(session_id)
             .bind(current_intent)
@@ -970,6 +982,7 @@ impl ConversationRepository for PostgresConversationRepository {
             .bind(intent_sha)
             .bind(spec_sha)
             .bind(approved_by)
+            .bind(approved_kind)
             .bind(clarification_event_id)
             .bind(impact)
             .bind(applicable_task_ids)
@@ -992,7 +1005,7 @@ impl ConversationRepository for PostgresConversationRepository {
             return Err(Error::Conflict(format!("client_event_id {client_event_id:?} was already used for a different approval")));
         }
         let approval_row: ApprovalRow = sqlx::query_as(
-            "SELECT id, session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, clarification_event_id, impact, applicable_task_ids, created_at FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3",
+            "SELECT id, session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, approved_kind, clarification_event_id, impact, applicable_task_ids, created_at FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3",
         )
         .bind(session_id)
         .bind(intent_sha)
@@ -1032,13 +1045,26 @@ impl ConversationRepository for PostgresConversationRepository {
     }
 
     async fn has_version_approval(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<bool> {
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3)")
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3 AND approved_kind = 'human')")
             .bind(session_id)
             .bind(intent_sha)
             .bind(spec_sha)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| Error::Other(format!("failed to check conversation version approval: {e}")))
+    }
+
+    async fn current_version_approval(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<Option<ConversationVersionApproval>> {
+        let row: Option<ApprovalRow> = sqlx::query_as(
+            "SELECT id, session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, approved_kind, clarification_event_id, impact, applicable_task_ids, created_at FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3",
+        )
+        .bind(session_id)
+        .bind(intent_sha)
+        .bind(spec_sha)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read conversation version approval: {e}")))?;
+        Ok(row.map(approval))
     }
     async fn create_explore_request(&self, session_id: Uuid, agent_task_id: Uuid, client_event_id: &str, requested_by: &str, question: &str) -> Result<(ExploreRequest, bool)> {
         let mut tx = self.pool.begin().await.map_err(|e| Error::Other(format!("failed to start explore request transaction: {e}")))?;
@@ -1274,6 +1300,7 @@ mod tests {
                 "intent-v2",
                 "spec-v2",
                 "human",
+                "human",
                 "approval-1",
                 Some(clarification.id),
                 &json!({"architecture":[],"submodules":[]}),
@@ -1292,6 +1319,7 @@ mod tests {
                 "spec-v1",
                 "intent-v2",
                 "spec-v2",
+                "human",
                 "human",
                 "approval-1",
                 Some(clarification.id),

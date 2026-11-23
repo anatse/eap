@@ -556,7 +556,7 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     if !approval_holds {
         blockers.push(AdoptionBlocker {
             code: "approval_missing".to_owned(),
-            detail: "the exact intent/spec pair has no current human approval".to_owned(),
+            detail: "the exact intent/spec pair has no current human approval -- a person approves the current version in the change's conversation; an approval an agent recorded does not count, and an approval of an older version does not carry after edits".to_owned(),
         });
     }
 

@@ -223,7 +223,7 @@ pub(super) async fn merged_change_of(lines: impl Fn(&str, &str, &str) -> Vec<Lin
         mode: metadata::ConversationMode::Intent, intent_sha: Some(intent_sha.to_string()), spec_sha: Some(spec_sha.to_string()),
     }).await.unwrap();
     state.conversations.approve_version(
-        session.id, intent_sha, spec_sha, intent_sha, spec_sha, "human-reviewer", "approval-1", None,
+        session.id, intent_sha, spec_sha, intent_sha, spec_sha, "human-reviewer", "human", "approval-1", None,
         &serde_json::json!({}), &[],
     ).await.unwrap();
 
