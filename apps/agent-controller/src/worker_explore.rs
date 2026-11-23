@@ -1225,6 +1225,7 @@ pub(super) mod tests {
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "where are conversation events stored?".into(),
             check_command: Vec::new(),
+            compile_check_command: Vec::new(),
             proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None,
             allowed_commands: Vec::new(),
             max_command_seconds: 60,

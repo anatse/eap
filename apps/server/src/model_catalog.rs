@@ -812,6 +812,18 @@ pub(crate) fn process_stage_problem(body: &Value, registered_tools: &[String]) -
                 agent_controller_core::KNOWN_PLATFORM_STAGE_NAMES.join(", ")
             ));
         }
+        // REQ-MAR-015: an edit's compile-check cadence is validated where the definition is
+        // published, not at a worker's start. A value below 1 pins nothing and a platform stage
+        // runs no model edits at all, so both are refused naming the stage.
+        if let Some(cadence) = stage.get("check_every_n_edits") {
+            let kind = stage.get("kind").and_then(Value::as_str).unwrap_or_default();
+            if kind != "model" {
+                return Some(format!("stage {name} names check_every_n_edits but a {kind} stage runs no model edits"));
+            }
+            if cadence.as_u64().is_none_or(|value| value == 0) {
+                return Some(format!("stage {name} names check_every_n_edits, which must be a whole number of edits of at least 1"));
+            }
+        }
         let Some(tools) = stage.get("tools").and_then(Value::as_array) else { continue };
         for tool in tools {
             let Some(tool_name) = tool.as_str() else {
@@ -1668,5 +1680,30 @@ mod skill_tool_tests {
 
         assert!(process_stage_problem(&json!({"model_id": "m"}), &registered()).is_none(), "not a process body at all");
         assert!(process_stage_problem(&json!({"stages": [{"name": "plan", "kind": "model", "skills": ["plan-v1"]}]}), &registered()).is_none(), "a model stage without tools is fine");
+    }
+
+    /// REQ-MAR-015: a model stage may require a compile check every N edits
+    /// (`check_every_n_edits`). The value is validated where the definition is
+    /// published, not at a worker's start: a value below 1 and a platform stage
+    /// carrying one (platform stages run no model edits) are refused naming the
+    /// stage, and a valid model stage keeps passing.
+    #[test]
+    fn an_edit_check_cadence_is_validated_where_the_definition_is_published() {
+        let ok = json!({"stages": [{"name": "edit", "kind": "model", "skills": ["edit-v1"], "check_every_n_edits": 4}]});
+        assert!(process_stage_problem(&ok, &registered()).is_none(), "a positive cadence on a model stage is accepted");
+
+        let zero = json!({"stages": [{"name": "edit", "kind": "model", "skills": ["edit-v1"], "check_every_n_edits": 0}]});
+        let problem = process_stage_problem(&zero, &registered()).expect("a cadence below one must be refused");
+        assert!(problem.contains("edit") && problem.contains("check_every_n_edits"), "{problem}");
+
+        let not_a_number = json!({"stages": [{"name": "edit", "kind": "model", "skills": ["edit-v1"], "check_every_n_edits": "often"}]});
+        assert!(process_stage_problem(&not_a_number, &registered()).is_some(), "a cadence that is not a number is refused");
+
+        let platform_stage = json!({"stages": [{"name": "verify", "kind": "platform", "check_every_n_edits": 2}]});
+        let problem = process_stage_problem(&platform_stage, &registered()).expect("a platform stage runs no model edits");
+        assert!(problem.contains("verify") && problem.contains("check_every_n_edits"), "{problem}");
+
+        let absent = json!({"stages": [{"name": "edit", "kind": "model", "skills": ["edit-v1"]}]});
+        assert!(process_stage_problem(&absent, &registered()).is_none(), "a stage without a cadence is unchanged behaviour");
     }
 }
