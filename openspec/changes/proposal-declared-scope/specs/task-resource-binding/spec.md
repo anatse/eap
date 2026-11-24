@@ -16,7 +16,7 @@
 - **WHEN** агент записывает proposal со scope из двух репозиториев системы, а строка 1.2 без привязки
 - **THEN** проверка при записи proposal'а отвергает строку 1.2, называет её номер и не пишет proposal
 <!-- acceptance: required -->
-<!-- verify: context=ci/proposal-declared-scope; command=cargo test --locked -p server proposals_tests::a_multi_repository_proposal_refuses_a_line_without_its_repository_binding -- --nocapture -->
+<!-- verify: context=ci/proposal-declared-scope; command=cargo test --locked -p server proposals_tests::proposal_scope_ -- --nocapture -->
 
 ## ADDED Requirements
 

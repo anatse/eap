@@ -1677,7 +1677,7 @@ use super::*;
     /// the workaround was to edit the file in Git after approval, which left
     /// the approval pin on an older commit.
     #[tokio::test]
-    async fn a_proposal_declares_every_repository_of_its_systems_scope() {
+    async fn proposal_scope_declares_every_repository_of_a_system() {
         let fixture = proposal_fixture(true).await;
         the_run_reads_seed_txt(&fixture).await;
         let (system_id, org_id, own_path) = proposal_scope_context(&fixture).await;
@@ -1705,7 +1705,7 @@ use super::*;
     /// repair may replace the scope together with its patches — otherwise a
     /// wrong scope would force a whole new run.
     #[tokio::test]
-    async fn a_proposal_repairs_a_scope_repository_outside_its_system() {
+    async fn proposal_scope_repair_drops_a_repository_outside_the_system() {
         let fixture = proposal_fixture(true).await;
         the_run_reads_seed_txt(&fixture).await;
         let (_, org_id, _) = proposal_scope_context(&fixture).await;
@@ -1731,7 +1731,7 @@ use super::*;
     /// A repository listed twice would make one tasks.md line's position
     /// ambiguous; the scope is refused instead of silently de-duplicated.
     #[tokio::test]
-    async fn a_proposal_refuses_a_repository_declared_twice_in_its_scope() {
+    async fn proposal_scope_refuses_a_repository_declared_twice() {
         let fixture = proposal_fixture(true).await;
         let mut proposal = a_real_proposal(&fixture.ids);
         proposal["repositories"] = serde_json::json!([fixture.repo_id.as_uuid(), fixture.repo_id.as_uuid()]);
@@ -1744,7 +1744,7 @@ use super::*;
     /// be written: a line that names no repository fails here with its line
     /// number, instead of surfacing only when adoption cannot place it.
     #[tokio::test]
-    async fn a_multi_repository_proposal_refuses_a_line_without_its_repository_binding() {
+    async fn proposal_scope_refuses_a_line_without_its_repository_binding() {
         let fixture = proposal_fixture(true).await;
         let (system_id, org_id, _) = proposal_scope_context(&fixture).await;
         let other_path = format!("impl-{}", Uuid::new_v4().simple());
