@@ -31,6 +31,7 @@ export function NoSearchMatches({ query }: { query: string }) {
 /// same changes the tree does -- code or title, active/archived, task progress.
 export function SpecChangeHistory({
   systemId,
+  emptyReason = "not_in_system",
   changes,
   agentActivity,
   error,
@@ -40,6 +41,11 @@ export function SpecChangeHistory({
   loadDetail,
 }: {
   systemId: string | null;
+  /// Why there is no `systemId` to read history for. `"system_without_spec"`
+  /// is the fallback from `REQ-AGENT-SDD-021`: the repository does belong to
+  /// a System, but that System has no imported specification yet -- saying
+  /// "not attached to a System" there would be plainly false.
+  emptyReason?: "not_in_system" | "system_without_spec";
   changes: SpecChangeSummaryInfo[] | null;
   agentActivity: AgentActivityEntry[];
   error: string | null;
@@ -62,7 +68,9 @@ export function SpecChangeHistory({
         </div>
       </div>
       {!systemId ? (
-        <Card className="px-4 py-5 text-sm text-muted-foreground">{t("repo_spec_page.no_system_history")}</Card>
+        <Card className="px-4 py-5 text-sm text-muted-foreground">
+          {emptyReason === "system_without_spec" ? t("repo_spec_page.no_system_history_without_spec") : t("repo_spec_page.no_system_history")}
+        </Card>
       ) : error ? (
         <Alert variant="destructive">
           <AlertDescription>{error}</AlertDescription>

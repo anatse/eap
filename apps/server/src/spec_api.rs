@@ -132,6 +132,17 @@ pub struct SpecResponse {
     pub parse_error: Option<String>,
     pub scope: &'static str,
     pub system_id: Option<Uuid>,
+    /// The repository whose `openspec/specs/` this projection was read from.
+    /// For an implementation repository inside a System this is the System's
+    /// `SPEC` repository, not the requested one (REQ-AGENT-SDD-021); the UI
+    /// must name it rather than imply the local tree is on screen.
+    pub source_repo_id: Uuid,
+    /// `"own"`, `"system"`, or `"own_system_has_no_spec"` -- see
+    /// `spec::SpecResolution`.
+    pub resolution: &'static str,
+    /// The System whose projection was requested or whose specification is
+    /// still missing. `None` when `resolution` is `"own"`.
+    pub resolution_system_id: Option<Uuid>,
     /// User-reported (2026-09-10): `system_id`/`scope` are a snapshot from
     /// the last successful push, not a live join -- see
     /// `spec::StoredSpecs::system_registration_out_of_date`'s own doc for
@@ -746,6 +757,9 @@ pub async fn get_spec(State(state): State<AppState>, headers: HeaderMap, Path(id
         parse_error: stored.parse_error,
         scope: scope_str(stored.scope),
         system_id: stored.system_id,
+        source_repo_id: stored.source_repo_id.as_uuid(),
+        resolution: stored.resolution.as_str(),
+        resolution_system_id: stored.resolution.system_id(),
         system_registration_out_of_date: stored.system_registration_out_of_date,
         capabilities,
         findings,

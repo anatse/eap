@@ -86,5 +86,5 @@ pub use store::{
     CommitAncestry,
     ProductProcessArtifactEvidence, ProductProcessAttemptEvidence, ProductProcessCheckEvidence, ProductProcessCheckpointEvidence, ProductProcessDevEvidence, ProductProcessTaskEvidence,
     EvidenceRowRef, RequirementExplanation, TransitionExplanation, StoredChange, StoredChangeSnapshot, StoredChangeSummary, StoredExecutionPlan, StoredProcessDefinition, StoredProductProcessDeliveryStage, StoredProductProcessExecution,
-    StoredProductProcessStageVisit, StoredRepositoryChange, StoredSpecs, DEFAULT_ALLOCATION_COUNT, MAX_ALLOCATION_COUNT, MAX_ALLOCATION_PREFIX_LEN,
+    StoredProductProcessStageVisit, StoredRepositoryChange, StoredSpecs, SpecResolution, DEFAULT_ALLOCATION_COUNT, MAX_ALLOCATION_COUNT, MAX_ALLOCATION_PREFIX_LEN,
 };
