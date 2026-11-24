@@ -188,7 +188,7 @@ async fn scoped(
 pub async fn preview_adoption(source: &AdoptionSourceCtx<'_>, system_id: Uuid, slug: &str, repo_id: RepoId) -> Result<AdoptionPreview, Error> {
     let (change, repository_change) = scoped(source, system_id, slug, repo_id).await?;
     let (fence, mut blockers) = resolve_fence(source, &change, repository_change.spec_change_id).await;
-    blockers.extend(content_blockers(source, repository_change.spec_change_id, &change.source_repo_id, &change.slug, &fence).await);
+    blockers.extend(content_blockers(source, system_id, repository_change.spec_change_id, &change.source_repo_id, &change.slug, repo_id, &fence).await);
 
     match source.spec.tasks_bound_to_repository_change(source.metadata, system_id, slug, repository_change.id).await {
         Ok(bound_ids) if bound_ids.is_empty() => blockers.push(AdoptionBlocker {
@@ -297,7 +297,7 @@ pub async fn apply_adoption(
 ) -> Result<AdoptionApplied, Error> {
     let (change, repository_change) = scoped(source, system_id, slug, repo_id).await?;
     let (fence, mut blockers) = resolve_fence(source, &change, repository_change.spec_change_id).await;
-    blockers.extend(content_blockers(source, repository_change.spec_change_id, &change.source_repo_id, &change.slug, &fence).await);
+    blockers.extend(content_blockers(source, system_id, repository_change.spec_change_id, &change.source_repo_id, &change.slug, repo_id, &fence).await);
     if !blockers.is_empty() {
         let detail = blockers
             .iter()
@@ -644,14 +644,97 @@ async fn checklist_rows(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid) ->
         .unwrap_or_default()
 }
 
-async fn content_blockers(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid, source_repo_id: &RepoId, slug: &str, fence: &Fence) -> Vec<AdoptionBlocker> {
+async fn content_blockers(source: &AdoptionSourceCtx<'_>, system_id: Uuid, spec_change_id: Uuid, source_repo_id: &RepoId, slug: &str, repo_id: RepoId, fence: &Fence) -> Vec<AdoptionBlocker> {
     let Some(pinned) = fence.pinned_commit.clone() else {
         return vec![AdoptionBlocker {
             code: "source_content_unavailable".to_owned(),
             detail: "the change carries no pinned commit to verify against".to_owned(),
         }];
     };
-    pin_content_blockers(source, spec_change_id, source_repo_id, slug, &pinned).await
+    let mut blockers = pin_content_blockers(source, spec_change_id, source_repo_id, slug, &pinned).await;
+    blockers.extend(scope_blockers(source, system_id, source_repo_id, slug, repo_id, &pinned).await);
+    blockers
+}
+
+/// The other half of the approval fence: `scope.yaml` at the pinned commit is
+/// what the approved proposal declared, while the importer keeps moving the
+/// repository rows to the current default branch. Without this check a
+/// repository added to the scope after approval becomes adoptable although no
+/// approved artifact ever named it.
+async fn scope_blockers(source: &AdoptionSourceCtx<'_>, system_id: Uuid, source_repo_id: &RepoId, slug: &str, repo_id: RepoId, pinned: &str) -> Vec<AdoptionBlocker> {
+    let path = format!("openspec/changes/{slug}/scope.yaml");
+    let Ok(pin_oid) = Oid::new(pinned.to_owned()) else {
+        return Vec::new(); // an invalid pin is already `source_content_unavailable`
+    };
+    let blob = match source.git_backend.read_blob_at_path(*source_repo_id, pin_oid, &path).await {
+        Ok(Some(blob)) => blob,
+        Ok(None) => return Vec::new(), // legacy change: no declared scope at the approved commit
+        Err(e) => {
+            return vec![AdoptionBlocker {
+                code: "scope_content_unavailable".to_owned(),
+                detail: format!("{path} at the pinned commit {pinned} cannot be read: {e}"),
+            }];
+        }
+    };
+    let pinned_scope = match spec::parse_scope_file(&String::from_utf8_lossy(&blob)) {
+        Ok(ids) => ids,
+        Err(e) => {
+            return vec![AdoptionBlocker {
+                code: "scope_content_unavailable".to_owned(),
+                detail: format!("{path} at the pinned commit {pinned} does not parse: {e}"),
+            }];
+        }
+    };
+    let imported_scope = match source.spec.change_scope(system_id, slug).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            return vec![AdoptionBlocker {
+                code: "scope_content_unavailable".to_owned(),
+                detail: format!("the imported scope of {slug} cannot be read: {e}"),
+            }];
+        }
+    };
+    let imported_ids: Vec<Uuid> = imported_scope.iter().map(|repo| repo.as_uuid()).collect();
+    let mut blockers = Vec::new();
+    if pinned_scope != imported_ids {
+        let pinned_set: HashSet<Uuid> = pinned_scope.iter().copied().collect();
+        let imported_set: HashSet<Uuid> = imported_ids.iter().copied().collect();
+        let mut added = Vec::new();
+        for id in imported_ids.iter().filter(|id| !pinned_set.contains(id)) {
+            added.push(repository_label(source, *id).await);
+        }
+        let mut removed = Vec::new();
+        for id in pinned_scope.iter().filter(|id| !imported_set.contains(id)) {
+            removed.push(repository_label(source, *id).await);
+        }
+        let detail = if added.is_empty() && removed.is_empty() {
+            format!("{path} at the pinned commit {pinned} declares the same repositories in a different order than the imported change")
+        } else {
+            let mut parts = Vec::new();
+            if !added.is_empty() {
+                parts.push(format!("added after approval: {}", added.join(", ")));
+            }
+            if !removed.is_empty() {
+                parts.push(format!("removed after approval: {}", removed.join(", ")));
+            }
+            format!("{path} at the pinned commit {pinned} disagrees with the imported change ({}); the approved proposal named only [{}]", parts.join("; "), pinned_scope.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", "))
+        };
+        blockers.push(AdoptionBlocker { code: "scope_out_of_sync".to_owned(), detail });
+    }
+    if !pinned_scope.contains(&repo_id.as_uuid()) {
+        blockers.push(AdoptionBlocker {
+            code: "repository_outside_approved_scope".to_owned(),
+            detail: format!("repository {} is not named by {path} at the pinned commit {pinned}; the import added it after approval, so no approved proposal covers adopting work into it", repository_label(source, repo_id.as_uuid()).await),
+        });
+    }
+    blockers
+}
+
+async fn repository_label(source: &AdoptionSourceCtx<'_>, id: Uuid) -> String {
+    match source.metadata.get_repository(RepoId::new(id)).await {
+        Ok(repository) => format!("{} ({id})", repository.path.as_str()),
+        Err(_) => id.to_string(),
+    }
 }
 
 async fn pin_content_blockers(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid, source_repo_id: &RepoId, slug: &str, pinned: &str) -> Vec<AdoptionBlocker> {

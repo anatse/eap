@@ -93,7 +93,13 @@ async fn fenced_change_from(tasks_md: String, extra_files: Vec<(String, Vec<u8>)
         (format!("openspec/changes/{slug}/tasks.md"), tasks_md.into_bytes()),
         (format!("openspec/changes/{slug}/proposal.md"), proposal_md.into_bytes()),
     ];
-    files.extend(extra_files.into_iter().map(|(path, content)| (path.replace("{slug}", &slug), content)));
+    let repo_uuid = repo.as_uuid().to_string();
+    files.extend(extra_files.into_iter().map(|(path, content)| {
+        (
+            path.replace("{slug}", &slug).replace("{repo}", &repo_uuid),
+            String::from_utf8_lossy(&content).replace("{repo}", &repo_uuid).into_bytes(),
+        )
+    }));
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut ops: Vec<git::FileOp> = Vec::new();
     for (path, content) in &files {
@@ -369,4 +375,65 @@ async fn adoption_binds_scenarios_and_blocks_only_the_task_whose_scenario_is_unr
     let (again, again_body) = change.adopt(serde_json::json!({})).await;
     assert_eq!(again, StatusCode::OK, "{again_body}");
     assert_eq!(change.adopted_task_count().await, 3, "a repeated adoption adds nothing");
+}
+
+/// Client defect: a repository added to `scope.yaml` in Git after the proposal
+/// was approved appeared in the imported change and was adoptable, although no
+/// approved artifact named it. The fence now compares the pinned file with the
+/// imported scope and names the difference before anything is created.
+#[tokio::test]
+async fn the_preview_and_the_apply_refuse_a_scope_that_gained_a_repository_after_approval() {
+    let change = fenced_change_from(
+        checklist(&[("1.1", "Write the gateway")]),
+        vec![("openspec/changes/{slug}/scope.yaml".to_string(), b"repositories:\n  - repo_id: {repo}\n".to_vec())],
+    )
+    .await;
+    let extra_path = format!("impl-{}", Uuid::new_v4().simple());
+    let extra = create_repo_in_org(&change.state, change.system_id, &extra_path).await;
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("A change adopted over preview".to_string()),
+        proposal: Some("Adopted from the pinned commit".to_string()),
+        created_from_sha: change.approved_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid(), extra.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&checklist(&[("1.1", "Write the gateway")])).unwrap(),
+    }]).await.unwrap();
+
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let blockers = preview["blockers"].as_array().unwrap();
+    let scope = blockers.iter().find(|blocker| blocker["code"] == "scope_out_of_sync").unwrap_or_else(|| panic!("the scope drift must be named: {preview}"));
+    let detail = scope["detail"].as_str().unwrap();
+    assert!(detail.contains(&extra_path), "the blocker names the repository that appeared after approval: {detail}");
+    assert!(detail.contains("added after approval"), "{detail}");
+
+    let (apply_status, body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(apply_status, StatusCode::CONFLICT, "a drifted scope must not adopt: {body}");
+    assert!(body.to_string().contains("scope_out_of_sync"), "{body}");
+    assert_eq!(change.adopted_task_count().await, 0, "nothing was adopted under a scope no approval covered");
+}
+
+/// The stronger half of the same rule: even when the imported scope is the
+/// only source that names the adopting repository, the pinned `scope.yaml`
+/// must name it too. An empty approved scope covers no repository at all.
+#[tokio::test]
+async fn the_preview_and_the_apply_refuse_a_repository_outside_the_approved_scope() {
+    let change = fenced_change_from(
+        checklist(&[("1.1", "Write the gateway")]),
+        vec![("openspec/changes/{slug}/scope.yaml".to_string(), b"repositories: []\n".to_vec())],
+    )
+    .await;
+
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let codes: Vec<&str> = preview["blockers"].as_array().unwrap().iter().filter_map(|blocker| blocker["code"].as_str()).collect();
+    assert!(codes.contains(&"scope_out_of_sync"), "{preview}");
+    assert!(codes.contains(&"repository_outside_approved_scope"), "{preview}");
+
+    let (apply_status, body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(apply_status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("repository_outside_approved_scope"), "{body}");
+    assert_eq!(change.adopted_task_count().await, 0);
 }

@@ -48,6 +48,11 @@ tasks:
     contexts: [ci/spec-projection-resolution]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "tests::spec_resolution_tests::", "--", "--nocapture"]
+  - id: proposal-declared-scope
+    type: test
+    contexts: [ci/proposal-declared-scope]
+    services: [postgres-vector]
+    command: ["sh", "-lc", "cargo test --locked -p server proposals_tests::proposal_scope_ -- --nocapture && cargo test --locked -p server spec_adoption_preview_tests::the_preview_and_the_apply_refuse_a_ -- --nocapture"]
   - id: managed-agent-controller-active-time-build
     type: test
     contexts: [build-task/managed-agent-controller-active-time]

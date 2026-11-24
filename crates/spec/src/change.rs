@@ -55,7 +55,8 @@
 use crate::parser::{self, Finding, ParseError, Requirement};
 use crate::task_line::{parse_task_line, TaskFields};
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use std::sync::LazyLock;
 
 /// Same order-of-magnitude tripwire as [`crate::parser::MAX_FILE_BYTES`] —
@@ -238,6 +239,51 @@ pub fn parse_proposal(content: &str) -> Result<ParsedProposal, ChangeParseError>
     check_size(content, MAX_PROPOSAL_BYTES)?;
     let title = content.lines().map(str::trim).find(|l| !l.is_empty()).and_then(|l| l.strip_prefix("# ")).map(|s| s.trim().to_string());
     Ok(ParsedProposal { title, raw: content.to_string() })
+}
+
+/// The platform-owned `scope.yaml` of a change (`repositories: [{repo_id}]`),
+/// in the order it declares. Kept in one place so the importer, the proposal
+/// submission and the adoption fence agree on what the file means.
+///
+/// An absent file (`None` from Git) is a change with no declared scope, not
+/// an invalid one: the importer keeps that valid so a draft can be projected
+/// before planning is complete.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeScopeFile {
+    #[serde(default)]
+    repositories: Vec<ChangeScopeRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeScopeRepository {
+    repo_id: Uuid,
+}
+
+/// Parses `scope.yaml`. Refuses unknown keys (the importer used to) and a
+/// repository listed twice -- the latter would make one tasks.md line's
+/// position ambiguous.
+pub fn parse_scope_file(content: &str) -> Result<Vec<Uuid>, String> {
+    let parsed: ChangeScopeFile = serde_yaml::from_str(content).map_err(|error| error.to_string())?;
+    let mut repository_ids = Vec::with_capacity(parsed.repositories.len());
+    for repository in parsed.repositories {
+        if repository_ids.contains(&repository.repo_id) {
+            return Err(format!("scope.yaml lists repository {} more than once", repository.repo_id));
+        }
+        repository_ids.push(repository.repo_id);
+    }
+    Ok(repository_ids)
+}
+
+/// Renders the `scope.yaml` a proposal writes, one repository per declared
+/// position.
+pub fn render_scope_file(repositories: &[Uuid]) -> String {
+    let mut out = String::from("repositories:\n");
+    for repo_id in repositories {
+        out.push_str(&format!("  - repo_id: {repo_id}\n"));
+    }
+    out
 }
 
 /// One `openspec/changes/<slug>/specs/<capability_key>/spec.md` — the

@@ -34,6 +34,15 @@ pub struct SubmitProposalParams {
     pub tasks: Option<String>,
     #[serde(default)]
     pub specs: Option<Vec<ProposalSpecFileParam>>,
+    /// The repositories this change's `scope.yaml` declares, in order. Empty
+    /// means just `repo_id`, the behaviour every existing proposal had. Each
+    /// repository must belong to the same System as `repo_id`; in a scope of
+    /// several repositories every `tasks.md` line
+    /// must name its repository by path in the parenthesized group
+    /// (`...; репозиторий: <repository.path>; ...`). A repair may replace this
+    /// list together with its patches.
+    #[serde(default)]
+    pub repositories: Vec<Uuid>,
     /// A bounded repair of the durable candidate returned by a prior `repair` response.
     #[serde(default)]
     pub repair: Option<ProposalRepairParam>,
@@ -121,6 +130,10 @@ pub struct SubmitProposalOutput {
     pub branch: Option<String>,
     pub commit: Option<String>,
     pub merge_request_id: Option<Uuid>,
+    /// The scope this proposal wrote (or will write), in declared order. A
+    /// person or agent can see that a multi-repository change declared every
+    /// repository instead of discovering it at adoption time.
+    pub repositories: Vec<Uuid>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]

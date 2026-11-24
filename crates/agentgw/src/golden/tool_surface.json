@@ -16146,6 +16146,15 @@
           "format": "uuid",
           "type": "string"
         },
+        "repositories": {
+          "default": [],
+          "description": "The repositories this change's `scope.yaml` declares, in order. Empty\nmeans just `repo_id`, the behaviour every existing proposal had. Each\nrepository must belong to the same System as `repo_id`; in a scope of\nseveral repositories every `tasks.md` line\nmust name its repository by path in the parenthesized group\n(`...; репозиторий: <repository.path>; ...`). A repair may replace this\nlist together with its patches.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
         "repository_change_id": {
           "default": null,
           "format": "uuid",
@@ -16309,13 +16318,22 @@
             "$ref": "#/$defs/ProposalProblemOutput"
           },
           "type": "array"
+        },
+        "repositories": {
+          "description": "The scope this proposal wrote (or will write), in declared order. A\nperson or agent can see that a multi-repository change declared every\nrepository instead of discovering it at adoption time.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
         "outcome",
         "attempt",
         "problems",
-        "missing_sources"
+        "missing_sources",
+        "repositories"
       ],
       "type": "object"
     }
