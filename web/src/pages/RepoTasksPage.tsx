@@ -16,6 +16,7 @@ import {
   createTask,
   deleteTask,
   getTaskDiagnostics,
+  requestRecovery,
   listTaskAttempts,
   listTaskBlocked,
   listTaskBlockers,
@@ -448,7 +449,7 @@ export function RepoTasksPage() {
                     <AgentRunBadge repoId={repoId} task={task} run={latestRunByTask.get(task.id)} />
                     {latestRunByTask.has(task.id) && <AttemptsBadge repoId={repoId} taskId={task.id} />}
                     <TaskHistoryBadge repoId={repoId} taskId={task.id} />
-                    <DiagnosticsBadge repoId={repoId} taskId={task.id} />
+                    <DiagnosticsBadge repoId={repoId} task={task} />
                   </div>
                   {task.description && <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{task.description}</p>}
                   {task.dispatch_wait && (
@@ -742,11 +743,18 @@ function AttemptsBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
 /// route and the get_task_diagnostics MCP tool serve, so what a person sees here cannot drift
 /// from what the API answers. A manual run is marked as one; a `created` run stays `created`
 /// however old it is -- the projection never invents an outcome from age.
-function DiagnosticsBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
+function DiagnosticsBadge({ repoId, task }: { repoId: string; task: AgentTaskInfo }) {
+  const taskId = task.id;
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [diagnostics, setDiagnostics] = useState<TaskDiagnostics | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // managed-agent-operability 3.2 (REQ-MAR-002): the stop-and-requeue form. Its idempotency key is
+  // made once when the form opens, so a repeated click -- a lost response, a nervous hand -- is the
+  // same request to the server; a new form is a new decision.
+  const [recoveryForm, setRecoveryForm] = useState<{ runId: string; reason: string; key: string } | null>(null);
+  const [recoveryPending, setRecoveryPending] = useState(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open || diagnostics !== null || error !== null) return;
@@ -827,10 +835,137 @@ function DiagnosticsBadge({ repoId, taskId }: { repoId: string; taskId: string }
                 ))}
               </ol>
             </div>
+            <RecoverySection
+              repoId={repoId}
+              task={task}
+              diagnostics={diagnostics}
+              form={recoveryForm}
+              setForm={setRecoveryForm}
+              pending={recoveryPending}
+              setPending={setRecoveryPending}
+              error={recoveryError}
+              setError={setRecoveryError}
+              onRefetch={() => {
+                setDiagnostics(null);
+                setError(null);
+              }}
+              when={when}
+            />
           </div>
         )}
       </PopoverContent>
     </Popover>
+  );
+}
+
+/// managed-agent-operability 3.2 (REQ-MAR-002): explainable stop-and-requeue. The state the person
+/// sees is the recovery ledger's own word -- `requested` (the ask landed), `stopping` (the controller
+/// is stopping the operation), `unknown` (no infrastructure confirmation yet -- never shown as
+/// stopped), `confirmed` (stopped and requeued). The action is a person's: the server refuses an
+/// agent token. A conflict with the task's own revision is shown with the API's message, not
+/// papered over -- the UI never switches the status itself.
+function RecoverySection({ repoId, task, diagnostics, form, setForm, pending, setPending, error, setError, onRefetch, when }: {
+  repoId: string;
+  task: AgentTaskInfo;
+  diagnostics: TaskDiagnostics;
+  form: { runId: string; reason: string; key: string } | null;
+  setForm: (form: { runId: string; reason: string; key: string } | null) => void;
+  pending: boolean;
+  setPending: (pending: boolean) => void;
+  error: string | null;
+  setError: (error: string | null) => void;
+  onRefetch: () => void;
+  when: (value: string | null) => string | null;
+}) {
+  const { t } = useTranslation();
+  const active = diagnostics.recovery && diagnostics.recovery.status !== "confirmed" ? diagnostics.recovery : null;
+  const managedRuns = diagnostics.runs.filter((run) => !run.manual && ["created", "running", "waiting_human", "waiting_feedback", "waiting_external"].includes(run.status));
+
+  async function submit() {
+    if (!form || pending) return;
+    if (!form.reason.trim()) {
+      setError(t("repo_tasks_page.recovery_reason_required"));
+      return;
+    }
+    setPending(true);
+    setError(null);
+    try {
+      await requestRecovery(repoId, task.id, {
+        expected_revision: task.revision,
+        run_id: form.runId,
+        idempotency_key: form.key,
+        reason: form.reason.trim(),
+      });
+      setForm(null);
+      onRefetch();
+    } catch (e) {
+      // The API's own words: a 409 names the moved revision, a refusal names the boundary.
+      setError(String(e));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <div className="text-xs" data-testid="task-recovery">
+      <p className="font-medium">{t("repo_tasks_page.recovery_title")}</p>
+      {diagnostics.recovery ? (
+        <div data-testid="recovery-state" className="flex flex-col gap-1">
+          <div className="flex flex-wrap items-center gap-1">
+            <Badge variant={diagnostics.recovery.status === "confirmed" ? "secondary" : "outline"} data-testid="recovery-status">
+              {t(`repo_tasks_page.recovery_status.${diagnostics.recovery.status}`, diagnostics.recovery.status)}
+            </Badge>
+            <span className="text-muted-foreground">{when(diagnostics.recovery.requested_at)}</span>
+          </div>
+          <p className="whitespace-pre-wrap text-muted-foreground">{diagnostics.recovery.reason}</p>
+          <p className="text-muted-foreground">{t("repo_tasks_page.recovery_requester", { who: diagnostics.recovery.requester })}</p>
+          {active && <p className="text-muted-foreground">{t(`repo_tasks_page.recovery_explain.${diagnostics.recovery.status}`, "")}</p>}
+        </div>
+      ) : (
+        <p className="text-muted-foreground" data-testid="recovery-none">{t("repo_tasks_page.recovery_none")}</p>
+      )}
+      {!active && managedRuns.length > 0 && !form && (
+        <Button
+          size="sm"
+          variant="outline"
+          className="mt-1"
+          data-testid="recovery-open"
+          onClick={() => setForm({ runId: managedRuns[managedRuns.length - 1].id, reason: "", key: crypto.randomUUID() })}
+        >
+          {t("repo_tasks_page.recovery_open")}
+        </Button>
+      )}
+      {form && (
+        <div className="mt-1 flex flex-col gap-1" data-testid="recovery-form">
+          <label className="text-muted-foreground">{t("repo_tasks_page.recovery_run")}</label>
+          <select
+            className="rounded-md border bg-background px-2 py-1"
+            value={form.runId}
+            onChange={(event) => setForm({ ...form, runId: event.target.value })}
+          >
+            {managedRuns.map((run) => (
+              <option key={run.id} value={run.id}>{run.id.slice(0, 8)} · {run.status}</option>
+            ))}
+          </select>
+          <label className="text-muted-foreground">{t("repo_tasks_page.recovery_reason")}</label>
+          <textarea
+            className="rounded-md border bg-background px-2 py-1"
+            rows={2}
+            value={form.reason}
+            onChange={(event) => setForm({ ...form, reason: event.target.value })}
+          />
+          <div className="flex gap-1">
+            <Button size="sm" disabled={pending} data-testid="recovery-submit" onClick={() => void submit()}>
+              {t("repo_tasks_page.recovery_submit")}
+            </Button>
+            <Button size="sm" variant="ghost" disabled={pending} onClick={() => { setForm(null); setError(null); }}>
+              {t("repo_tasks_page.recovery_cancel")}
+            </Button>
+          </div>
+        </div>
+      )}
+      {error && <p className="mt-1 text-destructive" data-testid="recovery-error">{error}</p>}
+    </div>
   );
 }
 

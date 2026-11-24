@@ -307,7 +307,10 @@
     "version_line": "Version from Git",
     "flow_title": "From idea to acceptance",
     "flow_hint": "Pick a stage to see its details",
-    "track_hint": { "discovery": "what to find out", "delivery": "how to get it done" },
+    "track_hint": {
+      "discovery": "what to find out",
+      "delivery": "how to get it done"
+    },
     "rework_note": "Rework: {{from}} → {{to}}",
     "group_who": "Who does it",
     "group_io": "What it takes and gives",
@@ -324,7 +327,10 @@
     "slug": "Slug",
     "schema_version": "Schema version",
     "execution_mode": "Execution mode",
-    "execution_modes": { "observation": "Observation only", "controller_driven": "Controller-driven" },
+    "execution_modes": {
+      "observation": "Observation only",
+      "controller_driven": "Controller-driven"
+    },
     "source_sha": "Source commit",
     "content_sha": "Document hash",
     "entry_stage": "Entry stage",
@@ -343,7 +349,10 @@
     "transitions": "Transitions",
     "condition": "Condition",
     "human_decision": "Human decision",
-    "tracks": { "discovery": "Discovery", "delivery": "Delivery" },
+    "tracks": {
+      "discovery": "Discovery",
+      "delivery": "Delivery"
+    },
     "adapters": {
       "discussion_intent": "Discussion and intent",
       "approved_specification": "Approved specification",
@@ -363,8 +372,15 @@
       "human_acceptance": "Human acceptance",
       "archived": "Archived"
     },
-    "backends": { "kubernetes_job": "Kubernetes Job", "jenkins": "Jenkins", "external": "External system" },
-    "transition_kinds": { "forward": "Forward", "rework": "Rework" },
+    "backends": {
+      "kubernetes_job": "Kubernetes Job",
+      "jenkins": "Jenkins",
+      "external": "External system"
+    },
+    "transition_kinds": {
+      "forward": "Forward",
+      "rework": "Rework"
+    },
     "conditions": {
       "always": "Always",
       "specification_approved": "Specification approved",
@@ -375,7 +391,10 @@
       "archived": "Archived",
       "rework_requested": "Rework requested"
     },
-    "decisions": { "specification_rework": "Specification rework", "review_rework": "Review rework" }
+    "decisions": {
+      "specification_rework": "Specification rework",
+      "review_rework": "Review rework"
+    }
   },
   "repo_conversations_page": {
     "new_conversation": "New conversation",
@@ -746,7 +765,27 @@
     "select_all_shown": "Select all shown",
     "select_task": "Select task",
     "cancel_selected": "Cancel selected ({{count}})",
-    "cancel_selected_confirm": "Cancel the selected tasks ({{count}})? An agent will not pick up a cancelled task, and it cannot be put back in the queue."
+    "cancel_selected_confirm": "Cancel the selected tasks ({{count}})? An agent will not pick up a cancelled task, and it cannot be put back in the queue.",
+    "recovery_title": "Recovery",
+    "recovery_none": "No stop was requested",
+    "recovery_open": "Stop and requeue…",
+    "recovery_run": "The run to stop",
+    "recovery_reason": "Reason",
+    "recovery_reason_required": "A reason is required",
+    "recovery_submit": "Request the stop",
+    "recovery_cancel": "Cancel",
+    "recovery_requester": "requested by {{who}}",
+    "recovery_status": {
+      "requested": "requested",
+      "stopping": "stopping",
+      "unknown": "not confirmed",
+      "confirmed": "stopped and requeued"
+    },
+    "recovery_explain": {
+      "requested": "The request is recorded; the controller has not confirmed the operation stopped yet.",
+      "stopping": "The controller is stopping the operation -- confirmed when the stop is a fact.",
+      "unknown": "The infrastructure has not confirmed the stop; this is not 'stopped'."
+    }
   },
   "proposal_workbench_page": {
     "breadcrumb": "Intent",
@@ -2183,7 +2222,17 @@
     "delete": "Delete",
     "delete_confirm": "Delete the {{kind}} \"{{slug}}\"? It leaves the lists; its versions and history stay.",
     "delete_refused": "\"{{slug}}\" cannot be deleted: {{reason}}",
-    "kinds": { "provider": "provider", "deployment": "deployment", "runtime": "runtime", "profile": "profile", "assignment": "assignment", "skillset": "skill set", "process": "process", "image": "image", "registry": "registry" },
+    "kinds": {
+      "provider": "provider",
+      "deployment": "deployment",
+      "runtime": "runtime",
+      "profile": "profile",
+      "assignment": "assignment",
+      "skillset": "skill set",
+      "process": "process",
+      "image": "image",
+      "registry": "registry"
+    },
     "scope_subtree": "Organization subtree: {{name}}",
     "effect": "Effect",
     "new_assignment": "New availability rule",
@@ -2442,22 +2491,22 @@
     "more": "Load more",
     "profile": "profile {{profile}}",
     "dispatch_reason": "Dispatch status",
-    "dispatch_reasons": { "no_profile_for_stack": "No profile is available for this stack", "no_eligible_profile": "No eligible profile is available", "selected": "A profile was selected" },
-    "excluded_reasons": { "missing_catalog_entry": "Catalog entry is missing", "role_mismatch": "Role mismatch", "not_assigned": "Not assigned", "missing_capability": "Missing required capability", "insufficient_isolation": "Insufficient isolation", "capacity": "At capacity or disabled", "credential_configuration": "Credential configuration", "configuration": "Configuration is not ready", "other": "Other exclusion" },
-    "diagnostics_title": "Managed start diagnostics",
-    "diagnostics_none": "No diagnostic events were recorded.",
-    "diagnostics_unavailable": "Diagnostic data is incomplete or invalid.",
-    "diagnostics_not_loaded": "More history may contain diagnostics. Load more to check.",
-    "diagnostic_manual": "This run was started manually, outside managed-agent control.",
-    "diagnostic_code": "Reason",
-    "diagnostic_stage": "Stage",
-    "diagnostic_progress": "Last progress",
-    "diagnostic_next_action": "Next action",
-    "diagnostic_retry_at": "Retry at",
-    "diagnostic_retryable": "Can retry",
-    "diagnostic_unknown": "Unknown",
-    "yes": "Yes",
-    "no": "No",
+    "dispatch_reasons": {
+      "no_profile_for_stack": "No profile is available for this stack",
+      "no_eligible_profile": "No eligible profile is available",
+      "selected": "A profile was selected"
+    },
+    "excluded_reasons": {
+      "missing_catalog_entry": "Catalog entry is missing",
+      "role_mismatch": "Role mismatch",
+      "not_assigned": "Not assigned",
+      "missing_capability": "Missing required capability",
+      "insufficient_isolation": "Insufficient isolation",
+      "capacity": "At capacity or disabled",
+      "credential_configuration": "Credential configuration",
+      "configuration": "Configuration is not ready",
+      "other": "Other exclusion"
+    },
     "diagnostics_title": "Managed start diagnostics",
     "diagnostics_none": "No diagnostic events were recorded.",
     "diagnostics_unavailable": "Diagnostic data is incomplete or invalid.",
@@ -2478,9 +2527,21 @@
     "journal_off": "No detailed journal was written for this run: the setting was off when it started.",
     "journal_gone": "No detailed journal is kept for this run: it wrote none, or the journals were deleted.",
     "kinds": {
-      "created": "created", "waiting": "waiting", "dispatched": "dispatched", "claimed": "claimed", "released": "released",
-      "run_started": "run started", "run_finished": "run finished", "retry_scheduled": "retry scheduled", "escalated": "escalated",
-      "cancelled": "cancelled", "reopened": "reopened", "completed": "completed", "blocked": "blocked", "mr_linked": "merge request linked", "diagnostic": "diagnostic"
+      "created": "created",
+      "waiting": "waiting",
+      "dispatched": "dispatched",
+      "claimed": "claimed",
+      "released": "released",
+      "run_started": "run started",
+      "run_finished": "run finished",
+      "retry_scheduled": "retry scheduled",
+      "escalated": "escalated",
+      "cancelled": "cancelled",
+      "reopened": "reopened",
+      "completed": "completed",
+      "blocked": "blocked",
+      "mr_linked": "merge request linked",
+      "diagnostic": "diagnostic"
     }
   },
   "run_journal": {

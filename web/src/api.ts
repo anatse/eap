@@ -1231,6 +1231,10 @@ export async function getReleaseAssetRaw(repoId: string, releaseId: string, asse
 /// complete_task/create_task MCP tools -- same backing store either way.
 export interface AgentTaskInfo {
   id: string;
+  /// Monotonic CAS token for human task-control commands (recovery, 3.1): the recovery request
+  /// names it and a stale revision is refused instead of applied.
+  revision: number;
+  attempt_generation: number;
   repo_id: string;
   title: string;
   description: string;
@@ -1435,6 +1439,38 @@ export interface TaskDiagnostics {
     created_at: string;
     finished_at: string | null;
   }>;
+  /// managed-agent-operability 3.2 (REQ-MAR-002): the task's newest human recovery request,
+  /// absent when none was ever made. Its state is the ledger's own word -- the UI shows it, it
+  /// never invents one.
+  recovery?: {
+    id: string;
+    run_id: string;
+    status: "requested" | "stopping" | "unknown" | "confirmed" | string;
+    reason: string;
+    requester: string;
+    requested_at: string;
+  } | null;
+}
+
+/// managed-agent-operability 3.2 (REQ-MAR-002): a person asks to stop the chain and start a new
+/// generation. The CAS revision names the task state the person saw; the idempotency key makes a
+/// repeated click the same request. Only a person may: an agent token is refused by the server.
+export interface RecoveryWork {
+  id: string;
+  repo_id: string;
+  task_id: string;
+  run_id: string;
+  operation_key: string;
+  expected_revision: number;
+  attempt_generation: number;
+  idempotency_key: string;
+  requester: string;
+  reason: string;
+  status: string;
+}
+
+export async function requestRecovery(repoId: string, taskId: string, body: { expected_revision: number; run_id: string; idempotency_key: string; reason: string }): Promise<RecoveryWork> {
+  return (await expectOk(await apiMutate(`/repos/${repoId}/tasks/${taskId}/recoveries`, "POST", body), "POST task recovery")).json() as Promise<RecoveryWork>;
 }
 
 export async function getTaskDiagnostics(repoId: string, taskId: string): Promise<TaskDiagnostics> {
