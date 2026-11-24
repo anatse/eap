@@ -196,11 +196,16 @@ mod tests {
     use common::RepoId;
     use serde_json::json;
 
+    /// One test executes migration 0210's rollback and re-applies it, which changes the schema every test in this binary shares. The
+    /// rest must not run while that window is open, so the module's tests take turns.
+    static SCHEMA_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// Every kind a migration has ever added to the vocabulary of a task's history is still accepted at the head of the schema.
     /// Migration 0222 once recreated the constraint without `definition_changed` (added by 0216), so a database holding such
     /// rows could not migrate past it.
     #[tokio::test]
     async fn the_history_vocabulary_at_the_head_of_the_schema_holds_every_kind_a_migration_added() {
+        let _turn = SCHEMA_SERIAL.lock().await;
         let pool = test_support::ephemeral_db_pool().await;
         let repo = RepoId::generate();
         sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, '/tmp/unused')").bind(repo.as_uuid()).bind(format!("vocabulary-{repo}")).execute(&pool).await.unwrap();
@@ -222,6 +227,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_diagnostics_preserve_operation_identity_progress_and_rollback_evidence() {
+        let _turn = SCHEMA_SERIAL.lock().await;
         use agent_controller_core::start_diagnostics::{StartDiagnosticCode as Code, StartDiagnosticRequest};
         let pool = test_support::ephemeral_db_pool().await;
         let repo = RepoId::generate();
@@ -268,6 +274,16 @@ mod tests {
         tasks.claim(task.id, "controller").await.unwrap();
         assert_eq!(list(&pool, task.id, 0, 500).await.unwrap().last().unwrap().kind, "claimed");
         sqlx::raw_sql(sqlx::AssertSqlSafe(test_support::extract_changeset(migration, "ai-author:0210-managed-start-diagnostics"))).execute(&pool).await.unwrap();
+        // Re-applying 0210 alone would leave the head schema's kind constraint at the 0210 vocabulary; restore the head's own list so
+        // tests that run after this one in the same binary still see every kind 0216 and 0222 added.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(
+            "ALTER TABLE agent_task_event DROP CONSTRAINT agent_task_event_kind_check; \
+             ALTER TABLE agent_task_event ADD CONSTRAINT agent_task_event_kind_check CHECK (kind IN ( \
+                 'created', 'claimed', 'released', 'blocked', 'reopened', 'completed', 'cancelled', \
+                 'dispatched', 'waiting', 'run_started', 'run_finished', 'retry_scheduled', 'escalated', 'mr_linked', 'diagnostic', \
+                 'definition_changed', 'recovery_requested', 'recovery_confirmed' \
+             ));",
+        )).execute(&pool).await.unwrap();
         record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", None, &fact(Code::WorkerStartPending)).await.unwrap();
         assert_eq!(list(&pool, task.id, 0, 500).await.unwrap().last().unwrap().data["code"], "worker_start_pending");
         record_start_diagnostic(&pool, repo.as_uuid(), task.id, "controller", None, &fact(Code::WorkerStartFailed)).await.unwrap();
@@ -294,6 +310,7 @@ mod tests {
     /// `job_confirmed` -> `worker_start_pending` -> `worker_failed` transition.
     #[tokio::test]
     async fn repeated_confirmations_without_new_progress_are_one_event_not_one_per_tick() {
+        let _turn = SCHEMA_SERIAL.lock().await;
         use agent_controller_core::start_diagnostics::{StartDiagnosticCode as Code, StartDiagnosticRequest};
         let pool = test_support::ephemeral_db_pool().await;
         let repo = RepoId::generate();
@@ -371,6 +388,7 @@ mod tests {
     /// whichever path changed it; a hundred polls of the same wait are one event; and the history does not depend on the journal setting.
     #[tokio::test]
     async fn a_task_has_its_history_whichever_path_changed_it() {
+        let _turn = SCHEMA_SERIAL.lock().await;
         let pool = test_support::ephemeral_db_pool().await;
         let repo_id = RepoId::generate();
         sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)").bind(repo_id.as_uuid()).bind(format!("task-history-{repo_id}")).bind("/tmp/unused").execute(&pool).await.unwrap();
@@ -422,12 +440,14 @@ mod tests {
         sqlx::query("UPDATE agent_run SET status = 'failed', summary = 'again' WHERE id = $1").bind(run_id).execute(&pool).await.unwrap();
         let intent_id: Uuid = sqlx::query_scalar(
             "INSERT INTO managed_job_intent (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, run_id, state)
-             VALUES ($1, $2, 'k', 'o', 'kotlin-worker', 1, $3, 'job_created') RETURNING id").bind(repo_id.as_uuid()).bind(task.id).bind(run_id).fetch_one(&pool).await.unwrap_or_else(|e| panic!("intent: {e}"));
+             VALUES ($1, $2, $3, $4, 'kotlin-worker', 1, $5, 'job_created') RETURNING id")
+            .bind(repo_id.as_uuid()).bind(task.id).bind(format!("k-{}", task.id)).bind(format!("o-{}", task.id)).bind(run_id)
+            .fetch_one(&pool).await.unwrap_or_else(|e| panic!("intent: {e}"));
         let child = Uuid::new_v4();
         sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness, agent_task_id) VALUES ($1, $2, 'agent-1', 'agent', 'managed', $3)").bind(child).bind(repo_id.as_uuid()).bind(task.id).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO managed_job_retry (intent_id, repo_id, task_id, attempt, parent_run_id, child_run_id, operation_key, profile_id, profile_version, escalation_level, root_profile_id, root_profile_version, profile_attempt)
-                     VALUES ($1, $2, $3, 2, $4, $5, 'retry-op', 'strong-worker', 1, 1, 'kotlin-worker', 1, 1)")
-            .bind(intent_id).bind(repo_id.as_uuid()).bind(task.id).bind(run_id).bind(child).execute(&pool).await.unwrap();
+                     VALUES ($1, $2, $3, 2, $4, $5, $6, 'strong-worker', 1, 1, 'kotlin-worker', 1, 1)")
+            .bind(intent_id).bind(repo_id.as_uuid()).bind(task.id).bind(run_id).bind(child).bind(format!("retry-{}", task.id)).execute(&pool).await.unwrap();
 
         // The task goes back, is cancelled, returns, is claimed again and completed -- by the repository, as every caller does.
         tasks.release(task.id, "agent-1").await.unwrap();

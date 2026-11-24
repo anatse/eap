@@ -1228,7 +1228,12 @@ fn hash_subject(deployment: &Value, provider: &Value, secret_ref: Value) -> Stri
     if let Some(cache) = deployment.get("prompt_cache").filter(|cache| cache["mode"] != "unknown") {
         subject["prompt_cache"] = cache.clone();
     }
-    let digest = sha2::Sha256::digest(subject.to_string().as_bytes());
+    // Canonical, not `to_string`: `serde_json/preserve_order` is enabled in
+    // this workspace, so a plain serialization would hash keys in insertion
+    // order -- and Postgres `jsonb` hands the same body back in a different
+    // order. The hash must identify the configuration, not how it happened to
+    // be built (`rehash_standing_checks` compares hashes computed from DB rows).
+    let digest = sha2::Sha256::digest(crate::checkpoint::canonical_json_bytes(&subject));
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
