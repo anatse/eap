@@ -488,6 +488,7 @@ request того же репозитория, выводя целевую вет
   входящего в систему не в роли `SPEC`
 - **THEN** платформа отвечает из проекции SPEC-репозитория этой системы
 - **AND** агенту не требуется указывать идентификатор репозитория спецификации
+<!-- acceptance: required -->
 <!-- verify: context=ci/spec-projection-resolution; command=cargo test --locked -p server tests::spec_resolution_tests:: -- --nocapture -->
 
 #### Scenario: Контекст рабочего пространства несёт реализуемые требования
