@@ -1642,3 +1642,120 @@ use super::*;
         assert_eq!(task_count, 1, "reconciliation must adopt the checklist item once");
         assert_eq!(dispatch_count, 1, "reconciliation must publish one claimable-task dispatch event");
     }
+
+    /// The proposal repository's System, its owning org, and its path — what a
+    /// multi-repository scope test needs before it can add a second member.
+    async fn proposal_scope_context(fixture: &ProposalFixture) -> (Uuid, common::OrgId, String) {
+        let (system_id, org_id, path): (Uuid, Uuid, String) = sqlx::query_as(
+            "SELECT sr.system_id, r.org_id, r.path FROM system_repository sr JOIN repository r ON r.id = sr.repo_id WHERE sr.repo_id = $1 LIMIT 1",
+        )
+        .bind(fixture.repo_id.as_uuid())
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        (system_id, common::OrgId::new(org_id), path)
+    }
+
+    /// One checklist line per repository, each naming its path in the group.
+    fn tasks_bound_to(ids: &[String], paths: &[&str]) -> String {
+        let mut out = String::from("## 1. Реализация\n\n");
+        for (index, path) in paths.iter().enumerate() {
+            out.push_str(&format!(
+                "- [ ] 1.{} Показать модель под ответом explorer'а для части {} в этом репозитории (Sonnet; {}; репозиторий: {}; доказательство: тест проверяет; ловушка: нет)\n",
+                index + 1,
+                index + 1,
+                ids[0],
+                path
+            ));
+        }
+        out
+    }
+
+    /// Client defect: `submit_proposal` always wrote `scope.yaml` with only the
+    /// proposal repository. A change that spans several implementation
+    /// repositories could not be created through the supported flow at all —
+    /// the workaround was to edit the file in Git after approval, which left
+    /// the approval pin on an older commit.
+    #[tokio::test]
+    async fn a_proposal_declares_every_repository_of_its_systems_scope() {
+        let fixture = proposal_fixture(true).await;
+        the_run_reads_seed_txt(&fixture).await;
+        let (system_id, org_id, own_path) = proposal_scope_context(&fixture).await;
+        let other_path = format!("impl-{}", Uuid::new_v4().simple());
+        let other = create_repo_in_org(&fixture.state, org_id, &other_path).await;
+        fixture.state.system_repositories.add(common::OrgId::new(system_id), other, metadata::SystemRepositoryRole::Implementation).await.unwrap();
+
+        let mut proposal = a_real_proposal(&fixture.ids);
+        proposal["tasks"] = serde_json::json!(tasks_bound_to(&fixture.ids, &[&own_path, &other_path]));
+        proposal["repositories"] = serde_json::json!([fixture.repo_id.as_uuid(), other.as_uuid()]);
+
+        let written = output(&submit(&fixture, "proposal-scope", proposal.clone()).await);
+        assert_eq!(written["outcome"], "created", "{written}");
+        assert_eq!(written["repositories"], serde_json::json!([fixture.repo_id.as_uuid(), other.as_uuid()]), "{written}");
+
+        let commit = common::Oid::new(written["commit"].as_str().unwrap().to_owned()).unwrap();
+        let blob = fixture.git_backend.read_blob_at_path(fixture.repo_id, commit, "openspec/changes/show-model/scope.yaml").await.unwrap().expect("the proposal carries scope.yaml");
+        assert_eq!(spec::parse_scope_file(&String::from_utf8_lossy(&blob)).unwrap(), vec![fixture.repo_id.as_uuid(), other.as_uuid()], "scope.yaml names both repositories, in the declared order");
+
+        let retry = output(&submit(&fixture, "proposal-scope", proposal).await);
+        assert_eq!(retry["repositories"], written["repositories"], "a lost-response retry reports the same scope");
+    }
+
+    /// Naming a repository the System does not own is a repair problem, and a
+    /// repair may replace the scope together with its patches — otherwise a
+    /// wrong scope would force a whole new run.
+    #[tokio::test]
+    async fn a_proposal_repairs_a_scope_repository_outside_its_system() {
+        let fixture = proposal_fixture(true).await;
+        the_run_reads_seed_txt(&fixture).await;
+        let (_, org_id, _) = proposal_scope_context(&fixture).await;
+        let stray_path = format!("stray-{}", Uuid::new_v4().simple());
+        let stray = create_repo_in_org(&fixture.state, org_id, &stray_path).await; // exists, but is in no System
+
+        let mut proposal = a_real_proposal(&fixture.ids);
+        proposal["repositories"] = serde_json::json!([fixture.repo_id.as_uuid(), stray.as_uuid()]);
+        let first = output(&submit(&fixture, "proposal-stray", proposal).await);
+        assert_eq!(first["outcome"], "repair", "{first}");
+        assert!(first["problems"].as_array().unwrap().iter().any(|problem| problem["code"] == "repository_scope_outside_system" && problem["subject"] == stray_path), "{first}");
+
+        let second = output(&call_as_run(&fixture, "submit_proposal", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id, "agent_run_id": fixture.run_id,
+            "client_event_id": "proposal-stray-repair",
+            "repositories": [fixture.repo_id.as_uuid()],
+            "repair": { "expected_candidate_hash": first["candidate_hash"], "patches": [] }
+        })).await);
+        assert_eq!(second["outcome"], "created", "{second}");
+        assert_eq!(second["repositories"], serde_json::json!([fixture.repo_id.as_uuid()]), "the repair wrote the corrected scope");
+    }
+
+    /// A repository listed twice would make one tasks.md line's position
+    /// ambiguous; the scope is refused instead of silently de-duplicated.
+    #[tokio::test]
+    async fn a_proposal_refuses_a_repository_declared_twice_in_its_scope() {
+        let fixture = proposal_fixture(true).await;
+        let mut proposal = a_real_proposal(&fixture.ids);
+        proposal["repositories"] = serde_json::json!([fixture.repo_id.as_uuid(), fixture.repo_id.as_uuid()]);
+        let first = output(&submit(&fixture, "proposal-duplicate", proposal).await);
+        assert_eq!(first["outcome"], "repair", "{first}");
+        assert!(first["problems"].as_array().unwrap().iter().any(|problem| problem["code"] == "repository_scope_duplicate"), "{first}");
+    }
+
+    /// The binding check now runs at submit time, against the scope that will
+    /// be written: a line that names no repository fails here with its line
+    /// number, instead of surfacing only when adoption cannot place it.
+    #[tokio::test]
+    async fn a_multi_repository_proposal_refuses_a_line_without_its_repository_binding() {
+        let fixture = proposal_fixture(true).await;
+        let (system_id, org_id, _) = proposal_scope_context(&fixture).await;
+        let other_path = format!("impl-{}", Uuid::new_v4().simple());
+        let other = create_repo_in_org(&fixture.state, org_id, &other_path).await;
+        fixture.state.system_repositories.add(common::OrgId::new(system_id), other, metadata::SystemRepositoryRole::Implementation).await.unwrap();
+
+        let mut proposal = a_real_proposal(&fixture.ids);
+        proposal["repositories"] = serde_json::json!([fixture.repo_id.as_uuid(), other.as_uuid()]);
+        let first = output(&submit(&fixture, "proposal-unbound", proposal).await);
+        assert_eq!(first["outcome"], "repair", "{first}");
+        let binding = first["problems"].as_array().unwrap().iter().find(|problem| problem["code"] == "task_repository_binding").unwrap_or_else(|| panic!("{first}"));
+        assert_eq!(binding["subject"], "tasks.md:3");
+        assert!(binding["detail"].as_str().unwrap().contains("repository binding is required"), "{first}");
+    }

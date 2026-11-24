@@ -43,6 +43,11 @@ tasks:
     services: [postgres-vector]
     depends_on: [managed-proposal-repair-worker]
     command: ["cargo", "test", "--locked", "-p", "server", "tests::proposals_tests::proposal_repair_", "--", "--nocapture"]
+  - id: proposal-declared-scope
+    type: test
+    contexts: [ci/proposal-declared-scope]
+    services: [postgres-vector]
+    command: ["sh", "-lc", "cargo test --locked -p server proposals_tests::a_proposal_ -- --nocapture && cargo test --locked -p server spec_adoption_preview_tests::the_preview_and_the_apply_refuse_a_scope -- --nocapture"]
   - id: managed-agent-controller-active-time-build
     type: test
     contexts: [build-task/managed-agent-controller-active-time]
