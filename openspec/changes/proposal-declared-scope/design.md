@@ -60,12 +60,23 @@ Scope лежит в candidate, поэтому repair без `repositories` со�
 fence. Отсутствие файла в закреплённом коммите — legacy-change без объявленного
 scope: сравнение пропускается, поведение прежнее.
 
-### D6. Pin не двигается
+### D6. Pin двигает только amendment с новым одобрением
 
 `source_out_of_sync` и `scope_out_of_sync` — блокеры, а не повод переписать pin.
-Обновление pin после мержа требует новой одобренной версии и остаётся отдельным
-change'ем: платформа не должна принимать решение «этот новый коммит всё ещё
-покрыт старым одобрением» без человека.
+Поддерживаемый путь обновления уже существует в `managed-agent-operability` 5.2:
+amendment слитого change'а открывает отдельный MR поверх актуального default
+branch, человек одобряет новую пару intent/spec, после мержа reconcile
+добавляет новую immutable версию execution plan, а adoption читает pin из
+последнего `proposal_created/updated` provenance-события. Этот change не вводит
+второй механизм и не двигает pin автоматически.
+
+### D7. Amendment наследует текущий scope
+
+Пустой `repositories` у amendment'а означает не `[repo_id]`, а текущий
+импортированный scope change'а (`SpecStore::change_scope`); `[repo_id]` — только
+когда scope ещё пуст. Иначе amendment многопозиционного change'а молча сузил бы
+`scope.yaml` до репозитория proposal'а и снова создал бы scope drift. Явный список
+по-прежнему заменяет scope — расширение и есть то, что покрывает новое одобрение.
 
 ## Совместимость
 
