@@ -3156,6 +3156,25 @@ impl SpecStore {
         Ok(())
     }
 
+    /// The repository ids of a change's imported `scope.yaml`, in the order
+    /// the file declared them (`position`), not sorted by UUID: that order is
+    /// the merge plan's own order, and an adoption fence compares it with the
+    /// pinned commit's file exactly.
+    pub async fn change_scope(&self, system_id: Uuid, slug: &str) -> Result<Vec<RepoId>> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT rc.repo_id FROM repository_change rc \
+             JOIN spec_change c ON c.id = rc.spec_change_id \
+             WHERE c.system_id = $1 AND c.slug = $2 \
+             ORDER BY rc.position, rc.repo_id",
+        )
+        .bind(system_id)
+        .bind(slug)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read the change's scope: {e}")))?;
+        Ok(ids.into_iter().map(RepoId::new).collect())
+    }
+
     /// Lists the mutable execution rows for one change. Scope is ordered by
     /// repository UUID to keep agent reads deterministic; status is never
     /// inferred from the spec tree.

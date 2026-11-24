@@ -421,7 +421,7 @@ fn proposal_files(session: &ConversationSession, events: &[ConversationEvent], s
         (format!("openspec/changes/{slug}/design.md"), design.into_bytes()),
         (format!("openspec/changes/{slug}/tasks.md"), tasks.into_bytes()),
         (format!("openspec/changes/{slug}/specs/{slug}/spec.md"), spec.into_bytes()),
-        (format!("openspec/changes/{slug}/scope.yaml"), agentgw::change_scope_file(session.repo_id).into_bytes()),
+        (format!("openspec/changes/{slug}/scope.yaml"), agentgw::change_scope_file(&[session.repo_id]).into_bytes()),
     ]
 }
 

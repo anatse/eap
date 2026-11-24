@@ -13,6 +13,11 @@ struct StoredProposalCandidate {
     design: String,
     tasks: String,
     specs: Vec<ProposalSpecFileParam>,
+    /// The change's `scope.yaml`, in declared order. Part of the durable
+    /// candidate so a repair keeps (or deliberately replaces) it instead of
+    /// silently falling back to the proposal repository.
+    #[serde(default)]
+    repositories: Vec<Uuid>,
 }
 
 impl StoredProposalCandidate {
@@ -76,6 +81,75 @@ fn missing_sources(problems: &[spec::ProposalProblem]) -> Vec<ProposalMissingSou
 }
 
 impl AgentGateway {
+    /// Resolves the repositories a proposal's `scope.yaml` declares into the
+    /// paths the task-binding check needs, and refuses a scope the System does
+    /// not own. The proposal repository itself needs no membership check: a
+    /// change may be drafted there before the System knows its role.
+    async fn proposal_scope(
+        &self,
+        _claims: &Claims,
+        proposal_repo: RepoId,
+        declared: &[Uuid],
+        system_ids: &std::collections::BTreeSet<Uuid>,
+    ) -> Result<(Vec<spec::TaskRepositoryScope>, Vec<spec::ProposalProblem>), McpError> {
+        if declared.len() > 100 {
+            return Err(McpError::invalid_request("a proposal may declare at most 100 repositories in its scope", None));
+        }
+        let mut problems = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut scope = Vec::with_capacity(declared.len());
+        for raw in declared {
+            let repository_id = RepoId::new(*raw);
+            if !seen.insert(*raw) {
+                problems.push(spec::ProposalProblem {
+                    code: "repository_scope_duplicate",
+                    subject: raw.to_string(),
+                    detail: format!("repository {raw} is declared more than once in the proposal scope; scope.yaml may name a repository only once"),
+                });
+                continue;
+            }
+            // Deliberately no per-repository read check here. A proposal run's
+            // grant is scoped to the repository it writes the proposal in, but
+            // the change is about the System: the author must be able to name
+            // the implementation repositories it is planning work for. Naming
+            // one grants nothing -- adoption still needs rights in that
+            // repository, and a person reviews the scope before it is approved.
+            // What must hold is that the repository exists and belongs to this
+            // proposal's System.
+            let repository = match self.metadata.get_repository(repository_id).await {
+                Ok(repository) => repository,
+                Err(_) => {
+                    problems.push(spec::ProposalProblem {
+                        code: "repository_scope_unknown",
+                        subject: raw.to_string(),
+                        detail: format!("repository {raw} is not a repository this platform knows"),
+                    });
+                    continue;
+                }
+            };
+            if repository_id != proposal_repo {
+                let memberships = self
+                    .system_repositories
+                    .list_for_repo(repository_id)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to resolve the scope repository's Systems: {e}"), None))?;
+                if !memberships.iter().any(|membership| system_ids.contains(&membership.system_id.as_uuid())) {
+                    problems.push(spec::ProposalProblem {
+                        code: "repository_scope_outside_system",
+                        subject: repository.path.to_string(),
+                        detail: format!(
+                            "repository {:?} is not part of this proposal's System; a change's scope may only name repositories of the System it belongs to",
+                            repository.path.as_str()
+                        ),
+                    });
+                    continue;
+                }
+            }
+            scope.push(spec::TaskRepositoryScope { repository_id: *raw, path: repository.path.to_string() });
+        }
+        Ok((scope, problems))
+    }
+
     /// The exact proposal and compare-and-swap base this task is allowed to revise.
     /// Review follow-ups keep their existing behavior and have no user-selected base.
     async fn followed_proposal(&self, run_id: Uuid) -> Result<Option<(String, Uuid, Option<String>, bool, bool)>, McpError> {
@@ -149,6 +223,7 @@ impl AgentGateway {
                 "merge_request_id": event.get("merge_request_id"),
                 "intent_sha": event.get("intent_sha"),
                 "spec_sha": event.get("spec_sha"),
+                "repositories": event.get("repositories"),
             }));
         let checkpoint_id: Option<Uuid> = sqlx::query_scalar(
             "WITH RECURSIVE lineage AS (
@@ -280,6 +355,9 @@ impl AgentGateway {
                     branch: text("branch"),
                     commit: text("commit"),
                     merge_request_id: text("merge_request_id").and_then(|v| v.parse().ok()),
+                    repositories: existing.payload.get("repositories").and_then(serde_json::Value::as_array)
+                        .map(|ids| ids.iter().filter_map(serde_json::Value::as_str).filter_map(|id| id.parse().ok()).collect())
+                        .unwrap_or_default(),
                 }));
             }
             return Err(McpError::invalid_request("client_event_id was already used for another event", None));
@@ -314,8 +392,17 @@ impl AgentGateway {
                 design: params.design.clone().ok_or_else(|| McpError::invalid_request("design is required for a new proposal", None))?,
                 tasks: params.tasks.clone().ok_or_else(|| McpError::invalid_request("tasks is required for a new proposal", None))?,
                 specs: params.specs.clone().ok_or_else(|| McpError::invalid_request("specs is required for a new proposal", None))?,
+                repositories: params.repositories.clone(),
             }
         };
+        // The scope is part of the candidate, so a repair keeps it. A repair
+        // that does want to change it supplies the new list with its patches.
+        if !params.repositories.is_empty() {
+            candidate.repositories = params.repositories.clone();
+        }
+        if candidate.repositories.is_empty() {
+            candidate.repositories.push(repo_id.as_uuid());
+        }
         candidate.specs.sort_by(|left, right| left.capability.cmp(&right.capability));
         if serde_json::to_vec(&candidate).map_or(true, |bytes| bytes.len() > 256 * 1024) {
             return Err(McpError::invalid_request("a proposal candidate may not exceed 256 KiB", None));
@@ -367,14 +454,13 @@ impl AgentGateway {
         // Ids the platform stands behind, looked up before the synchronous check.
         let specs: Vec<(&str, &str)> = candidate.specs.iter().map(|file| (file.capability.as_str(), file.content.as_str())).collect();
         let everything = [candidate.intent.as_str(), candidate.proposal.as_str(), candidate.design.as_str(), candidate.tasks.as_str()].into_iter().chain(specs.iter().map(|(_, content)| *content)).collect::<Vec<_>>().join("\n");
-        let system_id = self
+        let memberships = self
             .system_repositories
             .list_for_repo(repo_id)
             .await
-            .map_err(|e| McpError::internal_error(format!("failed to resolve the repository's System: {e}"), None))?
-            .into_iter()
-            .next()
-            .map(|membership| membership.system_id.as_uuid());
+            .map_err(|e| McpError::internal_error(format!("failed to resolve the repository's System: {e}"), None))?;
+        let system_ids: std::collections::BTreeSet<Uuid> = memberships.iter().map(|membership| membership.system_id.as_uuid()).collect();
+        let system_id = system_ids.iter().next().copied();
         let mut issued: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         if let Some(system_id) = system_id {
             let candidates = spec::requirement_ids_in(&everything);
@@ -394,10 +480,13 @@ impl AgentGateway {
             message_sequences: events.iter().filter(|event| event.kind == "message").map(|event| event.sequence).collect(),
             seen: seen_rows.into_iter().map(|(kind, reference)| format!("{kind}:{reference}")).collect(),
         };
-        let repository = self.metadata.get_repository(repo_id).await.map_err(|error| McpError::internal_error(format!("failed to resolve repository scope: {error}"), None))?;
-        let repository_scope = [spec::TaskRepositoryScope { repository_id: repo_id.as_uuid(), path: repository.path.to_string() }];
+        let (repository_scope, mut problems) = self.proposal_scope(&claims, repo_id, &candidate.repositories, &system_ids).await?;
         let proposal_files = spec::ProposalFiles { intent: &candidate.intent, proposal: &candidate.proposal, design: &candidate.design, tasks: &candidate.tasks, specs: &specs };
-        let mut problems = spec::check_proposal_with_scope(&proposal_files, &repository_scope, &|id| issued.contains(id));
+        // A scope problem makes the task-binding check meaningless (its
+        // subject is the very scope that is wrong); report the scope itself.
+        if problems.is_empty() {
+            problems.extend(spec::check_proposal_with_scope(&proposal_files, &repository_scope, &|id| issued.contains(id)));
+        }
         problems.extend(spec::check_sources(&proposal_files, &ledger));
 
         // A review follow-up answers every open issue of the merge request it revises: the
@@ -456,6 +545,7 @@ impl AgentGateway {
                 branch: None,
                 commit: None,
                 merge_request_id: None,
+                repositories: candidate.repositories.clone(),
             };
             if attempt < 2 {
                 return Ok(Json(out("repair")));
@@ -486,7 +576,8 @@ impl AgentGateway {
         for file in &candidate.specs {
             files.push((format!("openspec/changes/{slug}/specs/{}/spec.md", file.capability), file.content.clone().into_bytes()));
         }
-        files.push((format!("openspec/changes/{slug}/scope.yaml"), change_scope_file(repo_id).into_bytes()));
+        let scope_repositories: Vec<RepoId> = candidate.repositories.iter().copied().map(RepoId::new).collect();
+        files.push((format!("openspec/changes/{slug}/scope.yaml"), change_scope_file(&scope_repositories).into_bytes()));
         let operations: Vec<git::FileOp> = files.iter().map(|(path, content)| git::FileOp::Write { path: path.clone(), mode: git::FileMode::Regular, content: content.clone() }).collect();
         let branch = if amendment {
             let task_id = self.agent_runs.get(params.agent_run_id).await.map_err(Self::map_agent_run_error)?.agent_task_id
@@ -661,13 +752,14 @@ impl AgentGateway {
                 "action": action, "authored": "agent-authored", "agent_run_id": run, "session_id": params.session_id,
                 "attempt": attempt,
                 "branch": branch, "change_slug": slug, "commit": commit.to_string(), "merge_request_id": mr_id, "intent_sha": intent_sha, "spec_sha": spec_sha,
+                "repositories": candidate.repositories.clone(),
                 "artifact_paths": files.iter().map(|(path, _)| path).collect::<Vec<_>>(),
                 "sources": ledger.seen.iter().collect::<Vec<_>>(),
             }),
         )
         .await?;
         let outcome = if existing_merge_request_id.is_some() { "updated" } else { "created" };
-        Ok(Json(SubmitProposalOutput { outcome: outcome.into(), attempt, problems: Vec::new(), candidate_hash: None, missing_sources: Vec::new(), branch: Some(branch), commit: Some(commit.to_string()), merge_request_id: Some(mr_id) }))
+        Ok(Json(SubmitProposalOutput { outcome: outcome.into(), attempt, problems: Vec::new(), candidate_hash: None, missing_sources: Vec::new(), branch: Some(branch), commit: Some(commit.to_string()), merge_request_id: Some(mr_id), repositories: candidate.repositories.clone() }))
     }
 
     pub(crate) async fn request_proposal_input_impl(&self, params: RequestProposalInputParams, parts: http::request::Parts) -> Result<Json<RequestProposalInputOutput>, McpError> {

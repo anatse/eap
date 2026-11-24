@@ -1941,11 +1941,12 @@ const PROPOSE_RUN_TOOLS: &[&str] = &[
     "submit_proposal", "request_proposal_input", "transition_agent_run", "record_agent_run_usage", "get_agent_run", "create_checkpoint",
 ];
 
-/// The `scope.yaml` of a change a conversation's proposal creates: the repository the conversation belongs
-/// to is the repository the change is implemented in. Without it the merged change names no repository and
-/// the adoption of its tasks is blocked ("change has no repository scope").
-pub fn change_scope_file(repo_id: RepoId) -> String {
-    format!("repositories:\n  - repo_id: {}\n", repo_id.as_uuid())
+/// The `scope.yaml` of a change a conversation's proposal creates: every repository the change is
+/// implemented in, in the order the caller declared them. Without it the merged change names no
+/// repository and the adoption of its tasks is blocked ("change has no repository scope"). The
+/// parser that reads this back is `spec::parse_scope_file`.
+pub fn change_scope_file(repositories: &[RepoId]) -> String {
+    spec::render_scope_file(&repositories.iter().map(|repo_id| repo_id.as_uuid()).collect::<Vec<_>>())
 }
 
 pub fn pilot_proposal_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {

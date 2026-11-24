@@ -64,7 +64,7 @@ pub use work_graph::{WorkGraph, WorkGraphEdge, WorkPackageNode, WORK_PACKAGE_SUM
 pub use archive::{apply_change_delta, SyncError};
 pub use config::{parse_config, resolve_agreement, resolve_agreement_layered, AgreementChannel, AgreementLayer, AgreementLevel, AgreementProvenance, AvailableArtifactType, ConfigParseError, ResolvedAgreement, ResolvedRule, WorkingAgreementConfig, MAX_CONFIG_BYTES, NO_AGREEMENT_DECLARED};
 pub use change::{
-    is_valid_slug, parse_archived_dir_name, parse_delta_file, parse_proposal, parse_tasks, ChangeDelta, ChangeOperation, ChangeParseError, ChangeTask,
+    is_valid_slug, parse_archived_dir_name, parse_delta_file, parse_proposal, parse_scope_file, parse_tasks, render_scope_file, ChangeDelta, ChangeOperation, ChangeParseError, ChangeTask,
     ParsedProposal, MAX_PROPOSAL_BYTES, MAX_TASKS, MAX_TASKS_BYTES,
 };
 pub use parser::{
