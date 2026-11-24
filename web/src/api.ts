@@ -2909,6 +2909,19 @@ export interface SpecInfo {
   parse_error: string | null;
   scope: "SYSTEM" | "REPOSITORY";
   system_id: string | null;
+  /// Which repository's `openspec/specs/` this projection was read from.
+  /// For an implementation repository inside a System this is the System's
+  /// SPEC repository, not the requested one (REQ-AGENT-SDD-021). Optional
+  /// so the page still works against a server from before this field
+  /// existed (a rolling deployment): absent means "own tree".
+  source_repo_id?: string;
+  /// `"own"`, `"system"`, or `"own_system_has_no_spec"` -- see
+  /// `spec::SpecResolution`. The last one means the repository's own tree is
+  /// a temporary fallback because the System has no imported projection yet.
+  resolution?: "own" | "system" | "own_system_has_no_spec";
+  /// The System involved in the choice: whose projection is shown, or whose
+  /// specification is still missing. Absent when `resolution` is `"own"`.
+  resolution_system_id?: string | null;
   /// system_id/scope are a snapshot from the last successful push, not a
   /// live join -- true means this repository's System registration has
   /// changed since then and a fresh push would report a different
