@@ -460,7 +460,8 @@ impl AgentGateway {
             .await
             .map_err(|e| McpError::internal_error(format!("failed to resolve the repository's System: {e}"), None))?;
         let system_ids: std::collections::BTreeSet<Uuid> = memberships.iter().map(|membership| membership.system_id.as_uuid()).collect();
-        let system_id = system_ids.iter().next().copied();
+        // Requirement ids are checked against the same first membership as before.
+        let system_id = memberships.first().map(|membership| membership.system_id.as_uuid());
         let mut issued: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         if let Some(system_id) = system_id {
             let candidates = spec::requirement_ids_in(&everything);
