@@ -33,8 +33,11 @@ the change scope».
 - Preview и apply читают `scope.yaml` закреплённого коммита и сравнивают состав с
   импортированным: блокеры `scope_out_of_sync` и
   `repository_outside_approved_scope`.
-- Approval pin не двигается автоматически. Revision после мержа — отдельный
-  change; pin по-прежнему ставится только на коммит, который человек одобрил.
+- Approval pin не двигается автоматически. Поддерживаемый revision после мержа —
+  amendment слитого change'а (5.2): новый MR, новое human approval, новая версия
+  execution plan; pin по-прежнему ставится только на коммит, который человек
+  одобрил. Amendment без явного списка наследует текущий scope change'а, а не
+  сужает его до репозитория proposal'а.
 
 ## Чего это не делает
 

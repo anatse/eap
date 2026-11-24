@@ -52,7 +52,7 @@ tasks:
     type: test
     contexts: [ci/proposal-declared-scope]
     services: [postgres-vector]
-    command: ["sh", "-lc", "cargo test --locked -p server proposals_tests::proposal_scope_ -- --nocapture && cargo test --locked -p server spec_adoption_preview_tests::the_preview_and_the_apply_refuse_a_ -- --nocapture"]
+    command: ["sh", "-lc", "cargo test --locked -p server proposals_tests::proposal_scope_ -- --nocapture && cargo test --locked -p server proposals_tests::an_amendment_without_a_scope_ -- --nocapture && cargo test --locked -p server spec_adoption_preview_tests::the_preview_and_the_apply_refuse_a_ -- --nocapture"]
   - id: managed-agent-controller-active-time-build
     type: test
     contexts: [build-task/managed-agent-controller-active-time]

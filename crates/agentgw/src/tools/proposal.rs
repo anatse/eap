@@ -400,14 +400,10 @@ impl AgentGateway {
         if !params.repositories.is_empty() {
             candidate.repositories = params.repositories.clone();
         }
-        if candidate.repositories.is_empty() {
-            candidate.repositories.push(repo_id.as_uuid());
-        }
         candidate.specs.sort_by(|left, right| left.capability.cmp(&right.capability));
         if serde_json::to_vec(&candidate).map_or(true, |bytes| bytes.len() > 256 * 1024) {
             return Err(McpError::invalid_request("a proposal candidate may not exceed 256 KiB", None));
         }
-        let candidate_hash = candidate.hash();
         let slug = candidate.slug.trim().to_owned();
         let title = candidate.title.trim().to_owned();
         if title.is_empty() || !spec::is_valid_slug(&slug) || slug.len() > 64 {
@@ -434,6 +430,33 @@ impl AgentGateway {
                 None,
             ));
         }
+        // An amendment inherits the change's current imported scope when it does not declare a new
+        // one. Defaulting it to `[repo_id]` would silently narrow a multi-repository change to the
+        // proposal repository and turn a legitimate amendment into scope drift. An explicit list
+        // still replaces the scope; expanding it is exactly what the new approval covers.
+        if candidate.repositories.is_empty() && amendment {
+            let system_id = self
+                .system_repositories
+                .list_for_repo(repo_id)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to resolve the repository's System: {e}"), None))?
+                .first()
+                .map(|membership| membership.system_id.as_uuid());
+            if let Some(system_id) = system_id {
+                candidate.repositories = self
+                    .spec
+                    .change_scope(system_id, &slug)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to read the change's current scope: {e}"), None))?
+                    .into_iter()
+                    .map(|repository| repository.as_uuid())
+                    .collect();
+            }
+        }
+        if candidate.repositories.is_empty() {
+            candidate.repositories.push(repo_id.as_uuid());
+        }
+        let candidate_hash = candidate.hash();
         // The version this proposal puts forward: hashes of what the agent wrote. A person approves
         // exactly this pair afterwards; adoption accepts nothing else.
         let (intent_sha, spec_sha) = {

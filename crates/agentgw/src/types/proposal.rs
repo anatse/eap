@@ -35,9 +35,11 @@ pub struct SubmitProposalParams {
     #[serde(default)]
     pub specs: Option<Vec<ProposalSpecFileParam>>,
     /// The repositories this change's `scope.yaml` declares, in order. Empty
-    /// means just `repo_id`, the behaviour every existing proposal had. Each
-    /// repository must belong to the same System as `repo_id`; in a scope of
-    /// several repositories every `tasks.md` line
+    /// means `repo_id` for a new proposal, and the change's current imported
+    /// scope for an amendment of a merged change (so an amendment never
+    /// silently narrows a multi-repository change). Each repository must
+    /// belong to the same System as `repo_id`; in a scope of several
+    /// repositories every `tasks.md` line
     /// must name its repository by path in the parenthesized group
     /// (`...; репозиторий: <repository.path>; ...`). A repair may replace this
     /// list together with its patches.

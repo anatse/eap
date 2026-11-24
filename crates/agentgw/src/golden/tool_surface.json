@@ -16148,7 +16148,7 @@
         },
         "repositories": {
           "default": [],
-          "description": "The repositories this change's `scope.yaml` declares, in order. Empty\nmeans just `repo_id`, the behaviour every existing proposal had. Each\nrepository must belong to the same System as `repo_id`; in a scope of\nseveral repositories every `tasks.md` line\nmust name its repository by path in the parenthesized group\n(`...; репозиторий: <repository.path>; ...`). A repair may replace this\nlist together with its patches.",
+          "description": "The repositories this change's `scope.yaml` declares, in order. Empty\nmeans `repo_id` for a new proposal, and the change's current imported\nscope for an amendment of a merged change (so an amendment never\nsilently narrows a multi-repository change). Each repository must\nbelong to the same System as `repo_id`; in a scope of several\nrepositories every `tasks.md` line\nmust name its repository by path in the parenthesized group\n(`...; репозиторий: <repository.path>; ...`). A repair may replace this\nlist together with its patches.",
           "items": {
             "format": "uuid",
             "type": "string"

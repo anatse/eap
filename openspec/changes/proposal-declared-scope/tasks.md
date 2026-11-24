@@ -4,6 +4,7 @@
 - [x] 1.2 Scope входит в durable candidate: repair сохраняет его или заменяет вместе с патчами; `SubmitProposalOutput.repositories` и событие provenance несут список.
 - [x] 1.3 Проверка при записи идёт по объявленному scope: строка без привязки в change'е с несколькими репозиториями отвергается с номером строки.
 - [x] 1.4 Общий `spec::parse_scope_file`/`render_scope_file`; импортёр больше не держит вторую копию парсера.
+- [x] 1.5 Amendment слитого change'а без явного `repositories` наследует текущий импортированный scope (иначе молча сужает многопозиционный change); явный список по-прежнему заменяет scope.
 
 ## 2. Fence по одобренному scope
 
@@ -14,3 +15,4 @@
 
 - [x] 3.1 Серверные тесты: multi-repo proposal и его `scope.yaml`; repair чужого репозитория и дубликата; непривязанная строка; scope drift и репозиторий вне одобренного scope — оба блокера до создания задач.
 - [x] 3.2 `cargo test -p spec --lib`, `cargo test -p agentgw --lib`, `cargo test -p server proposals_tests::`, `cargo test -p server spec_adoption_preview_tests::` — зелёные; golden MCP перегенерирован.
+- [x] 3.3 Тест amendment'а: импортированный scope из двух репозиториев, submit без `repositories` — `scope.yaml` и ответ содержат оба; проверен красным без наследования.

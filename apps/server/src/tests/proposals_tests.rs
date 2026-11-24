@@ -1759,3 +1759,79 @@ use super::*;
         assert_eq!(binding["subject"], "tasks.md:3");
         assert!(binding["detail"].as_str().unwrap().contains("repository binding is required"), "{first}");
     }
+
+    /// Client defect, part two: an amendment of a merged multi-repository change
+    /// must not silently narrow `scope.yaml` to the proposal repository. The
+    /// amendment's own approval is what covers an explicit new scope; omitting
+    /// the list means "keep what the change already has".
+    #[tokio::test]
+    async fn an_amendment_without_a_scope_keeps_the_changes_current_repositories() {
+        let fixture = proposal_fixture(true).await;
+        the_run_reads_seed_txt(&fixture).await;
+        let first = output(&submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await);
+        assert_eq!(first["outcome"], "created", "{first}");
+        let mr_id = Uuid::parse_str(first["merge_request_id"].as_str().unwrap()).unwrap();
+        let base_sha = first["commit"].as_str().unwrap().to_owned();
+
+        // The change is now imported with two repositories and its tasks name both.
+        let (system_id, org_id, own_path) = proposal_scope_context(&fixture).await;
+        let other_path = format!("impl-{}", Uuid::new_v4().simple());
+        let other = create_repo_in_org(&fixture.state, org_id, &other_path).await;
+        fixture.state.system_repositories.add(common::OrgId::new(system_id), other, metadata::SystemRepositoryRole::Implementation).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+            .bind(fixture.repo_id.as_uuid()).bind(system_id).bind(&base_sha).execute(&fixture.pool).await.unwrap();
+        fixture.state.spec.replace_changes(fixture.repo_id, system_id, &[spec::ParsedChangeInput {
+            slug: "show-model".to_string(),
+            title: Some("Показывать модель ответа".to_string()),
+            proposal: Some("Показывать модель ответа под сообщением".to_string()),
+            created_from_sha: base_sha.clone(),
+            archived_at: None,
+            repository_ids: vec![fixture.repo_id.as_uuid(), other.as_uuid()],
+            deltas: vec![],
+            tasks: spec::parse_tasks(&tasks_bound_to(&fixture.ids, &[&own_path, &other_path])).unwrap(),
+        }]).await.unwrap();
+
+        // The merged state is the amendment request's precondition; the merge itself
+        // is covered by the full amendment test above.
+        sqlx::query("UPDATE merge_request SET status = 'merged', merge_commit_oid = $2 WHERE id = $1")
+            .bind(mr_id).bind(&base_sha).execute(&fixture.pool).await.unwrap();
+
+        let human = authenticated_as(&fixture.pool, &fixture.subject).await;
+        let (status, amendment) = post_json_as(
+            &fixture.app,
+            Some(&human),
+            &format!("/repos/{}/conversations/{}/proposal-request", fixture.repo_id, fixture.session_id),
+            serde_json::json!({
+                "client_event_id": "amendment-scope-1",
+                "instruction": "Expand the accepted plan to the second implementation repository",
+                "amendment_target": {"merge_request_id": mr_id, "expected_base_sha": base_sha}
+            }),
+        ).await;
+        assert_eq!(status, StatusCode::CREATED, "{amendment}");
+        assert_eq!(amendment["request_mode"], "amendment");
+        let amendment_task = Uuid::parse_str(amendment["task_id"].as_str().unwrap()).unwrap();
+
+        let sid = mcp_initialize(&fixture.app).await;
+        let claimed = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "claim_task", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "task_id": amendment_task })).await;
+        assert!(claimed["result"]["structuredContent"].is_object(), "{claimed}");
+        let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
+        let made = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({
+            "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": amendment_task, "repository_change_id": operations.id
+        })).await;
+        let run = &made["result"]["structuredContent"];
+        let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap_or_else(|| panic!("the amendment run is created: {made}")));
+        let run_id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
+        read_seed_txt_for_run(&fixture, run_id, &grant).await;
+
+        let mut amended = a_real_proposal(&fixture.ids);
+        amended["tasks"] = serde_json::json!(tasks_bound_to(&fixture.ids, &[&own_path, &other_path]));
+        amended["proposal"] = serde_json::json!("# Why\nThe accepted plan now covers both implementation repositories.");
+        // Deliberately no `repositories`: an amendment keeps the change's current scope.
+        let publication = output(&submit_for_run(&fixture, run_id, &grant, "amendment-scope-publish-1", amended).await);
+        assert_eq!(publication["outcome"], "created", "{publication}");
+        assert_eq!(publication["repositories"], serde_json::json!([fixture.repo_id.as_uuid(), other.as_uuid()]), "the amendment inherited the change's scope: {publication}");
+
+        let commit = common::Oid::new(publication["commit"].as_str().unwrap().to_owned()).unwrap();
+        let blob = fixture.git_backend.read_blob_at_path(fixture.repo_id, commit, "openspec/changes/show-model/scope.yaml").await.unwrap().expect("the amendment carries scope.yaml");
+        assert_eq!(spec::parse_scope_file(&String::from_utf8_lossy(&blob)).unwrap(), vec![fixture.repo_id.as_uuid(), other.as_uuid()], "an inherited scope is not narrowed by the amendment");
+    }
