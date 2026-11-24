@@ -208,11 +208,15 @@ pub async fn get(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, Response> {
+    // Authenticate before the lookup: a gated route must answer 401 to a
+    // credential-less caller, not 404 for an id it has not been authorized to
+    // ask about (`every_gated_route_rejects_an_unauthenticated_request`).
+    let claims = authn::authenticate(&state, &headers).await?;
     let mut entity = state.model_catalog.get(id).await.map_err(error)?;
     if entity.kind != CatalogKind::McpConnection {
         return Err(error(Error::NotFound(format!("MCP connection {id}"))));
     }
-    admin(&state, &headers, entity.org_id, Some(&entity)).await?;
+    model_catalog::require_admin(&state, claims, entity.org_id, Some(&entity)).await?;
     if crate::agent_runs::token_kind(&state, &headers).await == "agent" {
         agentgw::model_catalog_service::project_catalog_entity_for_agent(&mut entity);
     }
@@ -375,11 +379,15 @@ pub async fn probe(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, Response> {
+    // Same order as `get`: the auth boundary comes before any lookup, so an
+    // unauthenticated probe is 401 rather than a 404 that reports whether the
+    // connection exists.
+    let claims = authn::authenticate(&state, &headers).await?;
     let entity = state.model_catalog.get(id).await.map_err(error)?;
     if entity.kind != CatalogKind::McpConnection {
         return Err(error(Error::NotFound(format!("MCP connection {id}"))));
     }
-    let claims = admin(&state, &headers, entity.org_id, Some(&entity)).await?;
+    model_catalog::require_admin(&state, claims.clone(), entity.org_id, Some(&entity)).await?;
     let bearer = if let Some(reference) = entity
         .body
         .get("secret_ref")
