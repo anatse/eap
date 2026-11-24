@@ -6,6 +6,8 @@
         let system_id = Uuid::new_v4();
         let output = ListCapabilitiesOutput {
             system_id: Some(system_id),
+            source_repo_id: Uuid::new_v4(),
+            resolution: "system".to_string(),
             source_sha: "deadbeef".to_string(),
             last_good_sha: None,
             parse_error: None,

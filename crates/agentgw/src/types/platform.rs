@@ -83,6 +83,15 @@ pub struct CapabilitySummary {
 pub struct ListCapabilitiesOutput {
     /// System that owns the projected specification, when the repository is registered into one.
     pub system_id: Option<Uuid>,
+    /// The repository whose `openspec/specs/` these capabilities were read
+    /// from. For an implementation repository inside a System this is the
+    /// System's `SPEC` repository, not `repo_id` (REQ-AGENT-SDD-021).
+    pub source_repo_id: Uuid,
+    /// `"own"`, `"system"`, or `"own_system_has_no_spec"` -- see
+    /// `spec::SpecResolution`. `"own_system_has_no_spec"` means the
+    /// repository's own tree is a temporary fallback, not the System's
+    /// specification.
+    pub resolution: String,
     pub source_sha: String,
     pub last_good_sha: Option<String>,
     pub parse_error: Option<String>,
