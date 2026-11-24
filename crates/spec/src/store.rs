@@ -599,6 +599,50 @@ pub struct ProductProcessDevEvidence {
     pub evidence: serde_json::Value,
 }
 
+/// Why [`SpecStore::resolve_specs_for`] answered with the projection it did.
+///
+/// `REQ-AGENT-SDD-021`: a System has exactly one specification, and it lives
+/// in the System's `role = 'SPEC'` repository. A repository that merely
+/// implements the System reads that projection even when its own
+/// `openspec/specs/` tree is still in its working copy -- the local tree is a
+/// leftover, not a second authority. This enum is what makes that decision
+/// visible to both the REST route and the MCP tool instead of leaving them to
+/// guess from `scope`/`system_id` (which describe the projection's own
+/// snapshot, not how it was chosen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecResolution {
+    /// The requested repository's own `openspec/specs/`: it is outside every
+    /// System, or it is itself the `SPEC` member of its System(s).
+    Own,
+    /// The projection of the `SPEC` repository of the single System this
+    /// repository belongs to.
+    System { system_id: Uuid },
+    /// This repository belongs to one System, but that System's `SPEC`
+    /// member has no projection yet (not registered, or no push imported
+    /// since registration). Its own tree is shown as a fallback until the
+    /// System's specification exists.
+    OwnFallback { system_id: Uuid },
+}
+
+impl SpecResolution {
+    /// The stable string both the REST response and the MCP output carry.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Own => "own",
+            Self::System { .. } => "system",
+            Self::OwnFallback { .. } => "own_system_has_no_spec",
+        }
+    }
+
+    /// The System involved in the decision, when there is one.
+    pub fn system_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Own => None,
+            Self::System { system_id } | Self::OwnFallback { system_id } => Some(*system_id),
+        }
+    }
+}
+
 /// The full stored projection for one repo's spec tree, as
 /// [`SpecStore::get_specs`] read it back — `spec_source`'s own metadata
 /// plus the reconstructed capabilities and findings. A caller (9a-5's own
@@ -618,6 +662,16 @@ pub struct StoredSpecs {
     pub source_sha: String,
     pub last_good_sha: Option<String>,
     pub parse_error: Option<String>,
+    /// Which repository's rows this projection was read from. Equal to the
+    /// requested repository for a direct [`SpecStore::get_specs`] read;
+    /// equal to the System's `SPEC` member when
+    /// [`SpecStore::resolve_specs_for`] answered from another repository.
+    /// A caller that shows this projection must name this repository, so a
+    /// person is never told the wrong tree is on screen.
+    pub source_repo_id: RepoId,
+    /// Why [`SpecStore::resolve_specs_for`] answered with this projection.
+    /// [`SpecStore::get_specs`] always reports [`SpecResolution::Own`].
+    pub resolution: SpecResolution,
     pub capabilities: Vec<Capability>,
     pub findings: Vec<Finding>,
     /// User-reported (2026-09-10): `system_id`/`scope` above are a
@@ -2829,8 +2883,26 @@ impl SpecStore {
     /// second copy is how one of them quietly starts answering a different
     /// question.
     pub async fn resolve_specs_for(&self, repo_id: RepoId) -> Result<Option<StoredSpecs>> {
-        if let Some(own) = self.get_specs(repo_id).await? {
-            return Ok(Some(own));
+        // REQ-AGENT-SDD-021: a System has exactly one specification, and it
+        // lives in the System's `role = 'SPEC'` repository. A repository that
+        // implements the System reads that projection even when its own
+        // `openspec/specs/` tree still exists -- the local tree is a leftover,
+        // not a second authority. The previous order ("own projection first")
+        // is exactly how five implementation repositories ended up showing
+        // their own specs and telling the person "not attached to a System".
+        //
+        // A `SPEC` member answers from its own projection: it *is* the
+        // authority. A repository outside every System keeps its own tree.
+        let own = self.get_specs(repo_id).await?;
+        let owns_a_system_spec: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM system_repository WHERE repo_id = $1 AND role = 'SPEC')",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to check whether this repository holds a System's specification: {e}")))?;
+        if owns_a_system_spec {
+            return Ok(own);
         }
 
         let systems: Vec<Uuid> = sqlx::query_scalar("SELECT system_id FROM system_repository WHERE repo_id = $1 AND role <> 'SPEC' ORDER BY system_id")
@@ -2839,7 +2911,7 @@ impl SpecStore {
             .await
             .map_err(|e| Error::Other(format!("failed to resolve this repository's Systems: {e}")))?;
         let system_id = match systems.as_slice() {
-            [] => return Ok(None),
+            [] => return Ok(own),
             [only] => *only,
             several => {
                 return Err(Error::Conflict(format!(
@@ -2850,14 +2922,30 @@ impl SpecStore {
             }
         };
 
-        let spec_repo: Option<Uuid> = sqlx::query_scalar("SELECT repo_id FROM system_repository WHERE system_id = $1 AND role = 'SPEC'")
-            .bind(system_id)
-            .fetch_optional(&self.db_pool)
-            .await
-            .map_err(|e| Error::Other(format!("failed to resolve the System's specification repository: {e}")))?;
-        match spec_repo {
-            Some(spec_repo_id) => self.get_specs(RepoId::new(spec_repo_id)).await,
-            None => Ok(None),
+        let spec_repo: Option<Uuid> = sqlx::query_scalar(
+            "SELECT repo_id FROM system_repository WHERE system_id = $1 AND role = 'SPEC' ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(system_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to resolve the System's specification repository: {e}")))?;
+        let system_specs = match spec_repo {
+            Some(spec_repo_id) => self.get_specs(RepoId::new(spec_repo_id)).await?,
+            None => None,
+        };
+        match system_specs {
+            Some(mut specs) => {
+                specs.resolution = SpecResolution::System { system_id };
+                Ok(Some(specs))
+            }
+            // The System is declared but has no projection yet (the SPEC
+            // repository was added but never pushed, or has not been imported
+            // since). Showing the local tree beats showing nothing, but the
+            // caller must say that it is a fallback (`resolution`).
+            None => Ok(own.map(|mut specs| {
+                specs.resolution = SpecResolution::OwnFallback { system_id };
+                specs
+            })),
         }
     }
 
@@ -2972,7 +3060,18 @@ impl SpecStore {
         .map_err(|e| Error::Other(format!("failed to check this repository's current System registration: {e}")))?;
         let system_registration_out_of_date = system_id != current_spec_system_id;
 
-        Ok(Some(StoredSpecs { system_id, scope, source_sha, last_good_sha, parse_error, capabilities, findings, system_registration_out_of_date }))
+        Ok(Some(StoredSpecs {
+            system_id,
+            scope,
+            source_sha,
+            last_good_sha,
+            parse_error,
+            source_repo_id: repo_id,
+            resolution: SpecResolution::Own,
+            capabilities,
+            findings,
+            system_registration_out_of_date,
+        }))
     }
 
     // -------------------------------------------------------------------
@@ -4798,5 +4897,154 @@ mod tests {
         let open = detail.tasks.iter().find(|t| t.id == Some(open_task_id)).unwrap();
         assert!(done.done, "the done adopted task must report done=true even though its own spec_change_task.done row is false");
         assert!(!open.done, "the in_progress adopted task must not report done=true");
+    }
+
+    // -------------------------------------------------------------------
+    // `resolve_specs_for`: which tree answers a repository inside a System
+    // (REQ-AGENT-SDD-021). Client incident: five implementation
+    // repositories each kept their own `openspec/specs/`, so the old
+    // "own projection first" order hid the System's specification and the
+    // UI said "not attached to a System".
+    // -------------------------------------------------------------------
+
+    async fn resolution_repo(pool: &PgPool) -> RepoId {
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid())
+            .bind(format!("repo-{repo_id}"))
+            .bind(format!("/tmp/{repo_id}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        repo_id
+    }
+
+    async fn resolution_register(pool: &PgPool, system_id: Uuid, repo_id: RepoId, role: &str) {
+        sqlx::query("INSERT INTO system_repository (system_id, repo_id, role, created_at) VALUES ($1, $2, $3, now())")
+            .bind(system_id)
+            .bind(repo_id.as_uuid())
+            .bind(role)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    fn resolution_capability(id: &str) -> Capability {
+        Capability { id: id.to_string(), title: None, purpose: None, requirements: Vec::new(), findings: Vec::new() }
+    }
+
+    async fn resolution_capability_ids(store: &SpecStore, repo_id: RepoId) -> Vec<String> {
+        let resolved = store.resolve_specs_for(repo_id).await.unwrap().expect("a projection should resolve");
+        resolved.capabilities.into_iter().map(|capability| capability.id).collect()
+    }
+
+    #[tokio::test]
+    async fn resolve_prefers_the_systems_specification_over_an_implementations_own_tree() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let store = SpecStore::new(pool.clone());
+        let system_id = make_system(&pool).await;
+        let spec_repo = resolution_repo(&pool).await;
+        let implementation_repo = resolution_repo(&pool).await;
+        resolution_register(&pool, system_id, spec_repo, "SPEC").await;
+        resolution_register(&pool, system_id, implementation_repo, "IMPLEMENTATION").await;
+
+        store.replace_specs(spec_repo, Some(system_id), SpecScope::System, "system-sha", &[resolution_capability("system-wide")]).await.unwrap();
+        store.replace_specs(implementation_repo, None, SpecScope::Repository, "local-sha", &[resolution_capability("local-only")]).await.unwrap();
+
+        let resolved = store.resolve_specs_for(implementation_repo).await.unwrap().unwrap();
+        assert_eq!(resolved.source_repo_id, spec_repo, "the System's SPEC repository is the source, not the implementation's leftover tree");
+        assert_eq!(resolved.resolution, SpecResolution::System { system_id });
+        assert_eq!(resolved.source_sha, "system-sha");
+        assert_eq!(resolved.capabilities.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["system-wide"]);
+        assert_eq!(resolved.system_id, Some(system_id));
+        assert_eq!(resolved.scope, SpecScope::System);
+    }
+
+    #[tokio::test]
+    async fn resolve_answers_the_spec_repository_from_its_own_tree() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let store = SpecStore::new(pool.clone());
+        let system_id = make_system(&pool).await;
+        let spec_repo = resolution_repo(&pool).await;
+        resolution_register(&pool, system_id, spec_repo, "SPEC").await;
+        store.replace_specs(spec_repo, Some(system_id), SpecScope::System, "own-sha", &[resolution_capability("own")]).await.unwrap();
+
+        let resolved = store.resolve_specs_for(spec_repo).await.unwrap().unwrap();
+        assert_eq!(resolved.source_repo_id, spec_repo);
+        assert_eq!(resolved.resolution, SpecResolution::Own, "the SPEC repository is the authority; it must not redirect to itself as a System lookup");
+        assert_eq!(resolved.source_sha, "own-sha");
+    }
+
+    #[tokio::test]
+    async fn resolve_falls_back_to_an_implementations_own_tree_while_the_system_has_no_specification() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let store = SpecStore::new(pool.clone());
+        let system_id = make_system(&pool).await;
+        let implementation_repo = resolution_repo(&pool).await;
+        resolution_register(&pool, system_id, implementation_repo, "IMPLEMENTATION").await;
+        store.replace_specs(implementation_repo, None, SpecScope::Repository, "local-sha", &[resolution_capability("local-only")]).await.unwrap();
+
+        // No `SPEC` member at all.
+        assert_eq!(resolution_capability_ids(&store, implementation_repo).await, vec!["local-only"]);
+        let resolved = store.resolve_specs_for(implementation_repo).await.unwrap().unwrap();
+        assert_eq!(resolved.source_repo_id, implementation_repo);
+        assert_eq!(resolved.resolution, SpecResolution::OwnFallback { system_id });
+
+        // A `SPEC` member exists but has never been pushed/imported: still a
+        // fallback, never "nothing to show".
+        let spec_repo = resolution_repo(&pool).await;
+        resolution_register(&pool, system_id, spec_repo, "SPEC").await;
+        let resolved = store.resolve_specs_for(implementation_repo).await.unwrap().unwrap();
+        assert_eq!(resolved.source_repo_id, implementation_repo);
+        assert_eq!(resolved.resolution, SpecResolution::OwnFallback { system_id });
+    }
+
+    #[tokio::test]
+    async fn resolve_keeps_its_own_tree_for_a_repository_outside_every_system() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let store = SpecStore::new(pool.clone());
+        let repo_id = resolution_repo(&pool).await;
+        store.replace_specs(repo_id, None, SpecScope::Repository, "local-sha", &[resolution_capability("local-only")]).await.unwrap();
+
+        let resolved = store.resolve_specs_for(repo_id).await.unwrap().unwrap();
+        assert_eq!(resolved.source_repo_id, repo_id);
+        assert_eq!(resolved.resolution, SpecResolution::Own);
+        assert_eq!(resolved.capabilities.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["local-only"]);
+    }
+
+    #[tokio::test]
+    async fn resolve_refuses_to_guess_between_several_systems_even_when_an_own_tree_exists() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let store = SpecStore::new(pool.clone());
+        let first = make_system(&pool).await;
+        let second = make_system(&pool).await;
+        let repository = resolution_repo(&pool).await;
+        resolution_register(&pool, first, repository, "IMPLEMENTATION").await;
+        resolution_register(&pool, second, repository, "IMPLEMENTATION").await;
+        store.replace_specs(repository, None, SpecScope::Repository, "local-sha", &[resolution_capability("local-only")]).await.unwrap();
+
+        let error = store.resolve_specs_for(repository).await.expect_err("two Systems with different specifications cannot be resolved without being named");
+        assert!(matches!(error, Error::Conflict(_)), "expected a conflict, got {error:?}");
+    }
+
+    #[tokio::test]
+    async fn resolve_uses_the_system_for_an_implementation_that_has_no_own_tree() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let store = SpecStore::new(pool.clone());
+        let system_id = make_system(&pool).await;
+        let spec_repo = resolution_repo(&pool).await;
+        let implementation_repo = resolution_repo(&pool).await;
+        resolution_register(&pool, system_id, spec_repo, "SPEC").await;
+        resolution_register(&pool, system_id, implementation_repo, "IMPLEMENTATION").await;
+        store.replace_specs(spec_repo, Some(system_id), SpecScope::System, "system-sha", &[resolution_capability("system-wide")]).await.unwrap();
+
+        let resolved = store.resolve_specs_for(implementation_repo).await.unwrap().unwrap();
+        assert_eq!(resolved.source_repo_id, spec_repo);
+        assert_eq!(resolved.resolution, SpecResolution::System { system_id });
+
+        // Neither tree exists at all: an honest `None`, not an empty
+        // projection invented from an unrelated System.
+        let unrelated = resolution_repo(&pool).await;
+        assert!(store.resolve_specs_for(unrelated).await.unwrap().is_none());
     }
 }

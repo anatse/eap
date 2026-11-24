@@ -1,10 +1,50 @@
 import { AlertTriangle, FileWarning, ScrollText } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router";
 import type { SpecFindingInfo, SpecInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
+import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 import { shortSha } from "./format";
+
+/// Client incident: five implementation repositories inside one System each
+/// still carried their own `openspec/specs/`, and the page showed that tree
+/// as if it were the System's. `REQ-AGENT-SDD-021` says the System's SPEC
+/// repository answers instead; this banner is the part a person needs --
+/// whose tree is on screen, and what happens to the local one.
+export function ProjectionSourceBanner({ spec }: { spec: SpecInfo }) {
+  // Optional/absent on a server from before this field existed; by then the
+  // projection really was the repository's own.
+  if ((spec.resolution ?? "own") === "own") return null;
+  return <NonOwnProjectionBanner spec={spec} />;
+}
+
+function NonOwnProjectionBanner({ spec }: { spec: SpecInfo }) {
+  const { t } = useTranslation();
+  const sourceRepoId = spec.source_repo_id ?? "";
+  const sourceRepoName = useRepoDisplayName(sourceRepoId);
+  const showsSystem = spec.resolution === "system";
+
+  return (
+    <Alert data-testid="spec-projection-source">
+      <ScrollText />
+      <AlertTitle>{showsSystem ? t("repo_spec_page.system_spec_title") : t("repo_spec_page.system_spec_missing_title")}</AlertTitle>
+      <AlertDescription>
+        <p>
+          {showsSystem
+            ? t("repo_spec_page.system_spec_desc", { repo: sourceRepoName })
+            : t("repo_spec_page.system_spec_missing_desc")}
+        </p>
+        {showsSystem && sourceRepoId && (
+          <Link className="text-primary hover:underline" to={`/repos/${sourceRepoId}/spec`}>
+            {t("repo_spec_page.system_spec_open_source")}
+          </Link>
+        )}
+      </AlertDescription>
+    </Alert>
+  );
+}
 
 /// Task 9a-8 follow-up (user-reported, 2026-09-08): an external agent hit
 /// this exact empty state via MCP and had no way to tell what a spec even

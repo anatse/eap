@@ -7,7 +7,7 @@ import { Card } from "@/components/ui/card";
 import { CapabilityCard } from "./CapabilityCard";
 import { SpecChangeHistory, NoSearchMatches } from "./ChangeHistory";
 import { ChangeView } from "./ChangeView";
-import { FindingsSection, HealthBanner } from "./SpecHealth";
+import { FindingsSection, HealthBanner, ProjectionSourceBanner } from "./SpecHealth";
 import { SpecBreadcrumbs, type ExecutionCrumb } from "./SpecBreadcrumbs";
 import { SpecNavigator } from "./SpecNavigator";
 import { Inspector } from "./Inspector";
@@ -45,48 +45,51 @@ export function SpecProjection({ repoId, repoName, spec }: { repoId: string; rep
       inspector={inspectTarget && spec.system_id ? <Inspector systemId={spec.system_id} target={inspectTarget} /> : null}
       navigator={(closeDrawer) => <SpecNavigator tree={tree} filter={filter} selected={item} changes={changeList} loadDetail={load} onNavigate={closeDrawer} />}
     >
-      {item.kind === "overview" && (
-        <Overview
-          repoId={repoId}
-          spec={spec}
-          filter={filter}
-          changes={changes}
-          changesError={changesError}
-          agentActivity={agentActivity}
-          details={details}
-          detailErrors={errors}
-          loadDetail={load}
-        />
-      )}
-
-      {item.kind === "capability" &&
-        (() => {
-          const summary = spec.capabilities.find((c) => c.key === item.key);
-          if (!summary) {
-            return <NotInProjection text={t("repo_spec_page.nav.unknown_capability", { item: item.key })} />;
-          }
-          return <CapabilityCard key={summary.key} repoId={repoId} summary={summary} query="" startExpanded />;
-        })()}
-
-      {selectedChangeSlug && spec.system_id && (() => {
-        if (changes === null && !changesError) return null;
-        const change = changeList.find((c) => c.slug === selectedChangeSlug);
-        if (!change) {
-          return <NotInProjection text={t("repo_spec_page.nav.unknown_change", { item: selectedChangeSlug })} />;
-        }
-        if (item.kind === "overview" || item.kind === "capability") return null;
-        return (
-          <ChangeView
-            key={`${item.kind}:${selectedChangeSlug}`}
-            systemId={spec.system_id}
-            change={change}
-            item={item}
-            detail={selectedChangeDetail}
-            error={errors.get(selectedChangeSlug) ?? null}
+      <div className="flex min-w-0 flex-col gap-4">
+        <ProjectionSourceBanner spec={spec} />
+        {item.kind === "overview" && (
+          <Overview
+            repoId={repoId}
+            spec={spec}
+            filter={filter}
+            changes={changes}
+            changesError={changesError}
             agentActivity={agentActivity}
+            details={details}
+            detailErrors={errors}
+            loadDetail={load}
           />
-        );
-      })()}
+        )}
+
+        {item.kind === "capability" &&
+          (() => {
+            const summary = spec.capabilities.find((c) => c.key === item.key);
+            if (!summary) {
+              return <NotInProjection text={t("repo_spec_page.nav.unknown_capability", { item: item.key })} />;
+            }
+            return <CapabilityCard key={summary.key} repoId={repoId} summary={summary} query="" startExpanded />;
+          })()}
+
+        {selectedChangeSlug && spec.system_id && (() => {
+          if (changes === null && !changesError) return null;
+          const change = changeList.find((c) => c.slug === selectedChangeSlug);
+          if (!change) {
+            return <NotInProjection text={t("repo_spec_page.nav.unknown_change", { item: selectedChangeSlug })} />;
+          }
+          if (item.kind === "overview" || item.kind === "capability") return null;
+          return (
+            <ChangeView
+              key={`${item.kind}:${selectedChangeSlug}`}
+              systemId={spec.system_id}
+              change={change}
+              item={item}
+              detail={selectedChangeDetail}
+              error={errors.get(selectedChangeSlug) ?? null}
+              agentActivity={agentActivity}
+            />
+          );
+        })()}
+      </div>
     </SpecShell>
   );
 }
@@ -185,6 +188,7 @@ function Overview({
 
       <SpecChangeHistory
         systemId={spec.system_id}
+        emptyReason={spec.resolution === "own_system_has_no_spec" ? "system_without_spec" : "not_in_system"}
         changes={changes}
         agentActivity={agentActivity}
         error={changesError}

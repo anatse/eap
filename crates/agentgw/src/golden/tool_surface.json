@@ -10080,6 +10080,15 @@
             "null"
           ]
         },
+        "resolution": {
+          "description": "`\"own\"`, `\"system\"`, or `\"own_system_has_no_spec\"` -- see\n`spec::SpecResolution`. `\"own_system_has_no_spec\"` means the\nrepository's own tree is a temporary fallback, not the System's\nspecification.",
+          "type": "string"
+        },
+        "source_repo_id": {
+          "description": "The repository whose `openspec/specs/` these capabilities were read\nfrom. For an implementation repository inside a System this is the\nSystem's `SPEC` repository, not `repo_id` (REQ-AGENT-SDD-021).",
+          "format": "uuid",
+          "type": "string"
+        },
         "source_sha": {
           "type": "string"
         },
@@ -10097,6 +10106,8 @@
         }
       },
       "required": [
+        "source_repo_id",
+        "resolution",
         "source_sha",
         "system_registration_out_of_date",
         "capabilities"
