@@ -27,6 +27,59 @@ use metadata::stats::{self, Breakdown, CostSummary, DurationSummary, Entity, Fig
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+// The handlers parse their own query from an infallible map: extracting
+// `Query<StatsQuery>` as an argument would answer 400 before the auth boundary
+// ever runs, and `every_gated_route_rejects_an_unauthenticated_request`
+// requires 401 first.
+
+fn query_error(message: String) -> Response {
+    error_response(Error::InvalidInput(message))
+}
+
+fn query_timestamp(params: &std::collections::HashMap<String, String>, key: &str) -> Result<DateTime<Utc>, Response> {
+    let value = params.get(key).ok_or_else(|| query_error(format!("`{key}` is required")))?;
+    DateTime::parse_from_rfc3339(value)
+        .map(|value| value.with_timezone(&Utc))
+        .map_err(|_| query_error(format!("`{key}` must be an ISO-8601 timestamp")))
+}
+
+fn query_uuid(params: &std::collections::HashMap<String, String>, key: &str) -> Result<Option<Uuid>, Response> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(value) => Uuid::parse_str(value).map(Some).map_err(|_| query_error(format!("`{key}` must be a UUID"))),
+    }
+}
+
+fn stats_query(params: &std::collections::HashMap<String, String>) -> Result<StatsQuery, Response> {
+    Ok(StatsQuery {
+        org_id: query_uuid(params, "org_id")?,
+        repo_id: query_uuid(params, "repo_id")?,
+        from: query_timestamp(params, "from")?,
+        to: query_timestamp(params, "to")?,
+    })
+}
+
+fn compare_query(params: &std::collections::HashMap<String, String>) -> Result<CompareQuery, Response> {
+    Ok(CompareQuery {
+        org_id: query_uuid(params, "org_id")?.ok_or_else(|| query_error("`org_id` is required".to_owned()))?,
+        from: query_timestamp(params, "from")?,
+        to: query_timestamp(params, "to")?,
+    })
+}
+
+fn entities_query(params: &std::collections::HashMap<String, String>) -> Result<EntitiesQuery, Response> {
+    let figure = params.get("figure").ok_or_else(|| query_error("`figure` is required".to_owned()))?;
+    let figure: Figure = serde_json::from_value(serde_json::Value::String(figure.clone()))
+        .map_err(|_| query_error("`figure` is not a known figure".to_owned()))?;
+    Ok(EntitiesQuery {
+        org_id: query_uuid(params, "org_id")?,
+        repo_id: query_uuid(params, "repo_id")?,
+        from: query_timestamp(params, "from")?,
+        to: query_timestamp(params, "to")?,
+        figure,
+    })
+}
+
 #[derive(Debug, Deserialize)]
 pub struct StatsQuery {
     pub org_id: Option<Uuid>,
@@ -116,9 +169,15 @@ async fn resolve_scope(
     }
 }
 
-pub async fn get_stats(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<StatsQuery>) -> Response {
+pub async fn get_stats(State(state): State<AppState>, headers: HeaderMap, Query(params): Query<std::collections::HashMap<String, String>>) -> Response {
+    // The auth boundary runs before query parsing: an unauthenticated caller
+    // gets 401, never a 400 that describes the expected parameters.
     let claims = match authn::authenticate(&state, &headers).await {
         Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let query = match stats_query(&params) {
+        Ok(query) => query,
         Err(response) => return response,
     };
     if query.from >= query.to {
@@ -219,9 +278,13 @@ pub struct CompareQuery {
 
 /// REQ-SDB-007: the children of one node side by side, each with the numbers of its own subtree, and a leader per metric among those
 /// with enough done tasks. Each child is counted over the repositories of its subtree the caller may read, like `get_stats` does.
-pub async fn compare_children(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<CompareQuery>) -> Response {
+pub async fn compare_children(State(state): State<AppState>, headers: HeaderMap, Query(params): Query<std::collections::HashMap<String, String>>) -> Response {
     let claims = match authn::authenticate(&state, &headers).await {
         Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let query = match compare_query(&params) {
+        Ok(query) => query,
         Err(response) => return response,
     };
     if query.from >= query.to {
@@ -332,9 +395,13 @@ pub struct EntitiesResponse {
 
 /// REQ-SDB-008: the entities one number of `GET /stats` is made of. The scope is cut as `get_stats` cuts it (the readable repositories of
 /// the node or the repository), so the list has exactly as many entries as the number, never entities of a repository the number leaves out.
-pub async fn get_entities(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<EntitiesQuery>) -> Response {
+pub async fn get_entities(State(state): State<AppState>, headers: HeaderMap, Query(params): Query<std::collections::HashMap<String, String>>) -> Response {
     let claims = match authn::authenticate(&state, &headers).await {
         Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let query = match entities_query(&params) {
+        Ok(query) => query,
         Err(response) => return response,
     };
     if query.from >= query.to {
