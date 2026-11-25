@@ -201,8 +201,8 @@ def run(args, platform, texts, set_doc, sandboxes, evaluate, clock=time.monotoni
         if any(e["slot"] == slot and e["event"] == "final" for e in events):
             continue
         repo = sandboxes[code]
-        title, description = trial_task(texts, code, slot)
-        task_id = ensure_task(platform, args.ledger, slot, repo, title, description, args.tags, args.changes[repo])
+        title, description = trial_task(texts, code, slot, getattr(args, "marker_prefix", "dbm"))
+        task_id = ensure_task(platform, args.ledger, slot, repo, title, description, args.tags, args.changes[repo], getattr(args, "marker_prefix", "dbm"))
         done = await_chain(platform, args.ledger, slot, repo, task_id, clock() + args.trial_deadline, args.poll, clock, sleep, args.grace)
         final = {"slot": slot, "event": "final", "task_id": task_id, "terminal": done, "verdict": None}
         if done:
