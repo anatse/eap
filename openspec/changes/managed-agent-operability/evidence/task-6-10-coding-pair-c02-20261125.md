@@ -97,7 +97,55 @@ provider-reported cost с currency/price version либо unknown. `baseline.py`
 `lower_bound: true` и `unknown_runs`, а не 0. При accepted=0 cost per accepted
 не вычисляется; деньги unknown без currency и price version.
 
-## Состояние на момент коммита
+## Результаты
 
-Протокол, rubric и правка `--marker-prefix` закоммичены до запросов зачётной
-пары. Результаты добавляются после прогона обеих рук.
+Обе руки прогнаны после коммита протокола и правки harness. Ручных retries нет;
+автоматические retry контроллера вошли в цепочку. Ни одна рука не опубликовала
+MR, поэтому `evaluate.sh` не вызывался: `verdict: null` в ledger.
+
+| Рука | Задача / Run | Requests / tool calls | Input / output | Cache read | Active latency | Outcome | MR | Accepted |
+|---|---|---|---:|---:|---:|---|---|---:|
+| compiled, попытка 1 | `e7388048-57af-4b97-839e-afe90cf93c85` / `80463bd9-208a-4886-bfa4-a38691d3e2c6` | 33 / 43 | 1,922,555 / 47,248 | 1,836,544 | 670.6 s | failed, `plan_invalid`: `crates/model-core/src/usage.rs` и `lib.rs` вне найденной области | — | 0 |
+| compiled, попытка 2 | то же / `53882143-ba70-4a48-9f88-1699d48a2bfa` | 32 / 45 | 1,654,355 / 48,711 | 1,561,600 | 580.1 s | failed, `no_progress`: исчерпан бюджет model rounds | — | 0 |
+| legacy, попытка 1 | `a051cc6b-13e9-4431-b015-38c0d60960f2` / `631ac345-3b4e-4b5f-8e03-2bca57d1613e` | 29 / 40 | 1,189,514 / 37,406 | 1,120,000 | 515.6 s | failed, `plan_invalid`: `crates/model-core/src/lib.rs` вне найденной области | — | 0 |
+| legacy, попытка 2 | то же / `e8dac28d-3642-4141-a529-42919a2b65c2` | 26 / 62 | 1,914,265 / 63,917 | 1,802,240 | 854.9 s | failed, `needs_decomposition`: две попытки не составили план | — | 0 |
+| Cohort | — | 120 / 190 | 6,681,689 / 197,282 | 6,320,384 | 2,621.2 s | 4 failed runs | 0 | **0 из 2** |
+
+Отчёты `baseline.py report` (приложены JSON):
+
+- compiled: `accepted 0/1`, `total_credit 0` при двух `unknown_credit_runs`,
+  `cost_per_accepted: null`, `cost_is_lower_bound: true`, `mixed: false`;
+- legacy: те же значения, `mixed: false`;
+- наблюдаемые profile/deployment/image совпали с pin у всех четырёх Run,
+  image digest подтверждён Job'ами (см. ledger и pin выше).
+
+## Вывод пары
+
+Обе руки дали accepted=0 и одинаковый класс провала: сначала
+`plan_invalid` — планировщик предлагает файлы `crates/model-core/src/*`,
+которые стадия locate объявила вне области задачи, затем вторая попытка
+упирается в бюджет раундов или уходит в декомпозицию. Ни одна рука не дошла до
+правки, поэтому различие `context_mode=compiled`/`legacy` не проявилось и
+причинного вывода о нём нет. Это согласуется с baseline v1 (0 из 24 на
+`deepseek-v4-flash`) и с парой C-context-01.
+
+Отдельное наблюдение: `plan_invalid` с «файл вне найденной области» повторился
+на обеих руках и на обеих задачах (mar12, mar69). Это похоже на системную
+проблему стадии locate/area, а не на свойство задачи; вынесено отдельным
+дефектом.
+
+Учёт: во всех четырёх Run нет `reported_cost`; `total_credit 0` — это нижняя
+граница при неизвестной стоимости, а не бесплатный прогон. Деньги unknown,
+`cost_per_accepted` при accepted=0 не вычисляется. В provider units: 120
+requests, 6,681,689 input, 197,282 output, 6,320,384 cache read на 0 принятых.
+
+## Ограничения
+
+- Одна задача × один повтор на руку; статистического вывода нет.
+- Руки на разных images (`mwa-loc` vs `mwa-make4`) — confound, заявленный
+  до запуска.
+- `process_definition_version`, `tool_list_hash`, `platform_snapshot_digest`,
+  `set_version`, `tool_commit` платформа не отдаёт per-run: отчёт помечает их
+  `unverified`, а не совпавшими.
+- 6.10 этой парой не закрывается: coding-срез снова отрицательный,
+  advisor/compaction/cache не выполнялись.
