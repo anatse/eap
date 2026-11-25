@@ -143,6 +143,10 @@ pub struct SpecResponse {
     /// The System whose projection was requested or whose specification is
     /// still missing. `None` when `resolution` is `"own"`.
     pub resolution_system_id: Option<Uuid>,
+    /// The requested repository still has its own `openspec/specs/`
+    /// projection, but the answer came from its System's SPEC repository.
+    /// The page may only say "the local tree is not used" when this is true.
+    pub requested_repo_has_own_projection: bool,
     /// User-reported (2026-09-10): `system_id`/`scope` are a snapshot from
     /// the last successful push, not a live join -- see
     /// `spec::StoredSpecs::system_registration_out_of_date`'s own doc for
@@ -760,6 +764,7 @@ pub async fn get_spec(State(state): State<AppState>, headers: HeaderMap, Path(id
         source_repo_id: stored.source_repo_id.as_uuid(),
         resolution: stored.resolution.as_str(),
         resolution_system_id: stored.resolution.system_id(),
+        requested_repo_has_own_projection: stored.requested_repo_has_own_projection,
         system_registration_out_of_date: stored.system_registration_out_of_date,
         capabilities,
         findings,

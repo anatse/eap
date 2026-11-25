@@ -672,6 +672,13 @@ pub struct StoredSpecs {
     /// Why [`SpecStore::resolve_specs_for`] answered with this projection.
     /// [`SpecStore::get_specs`] always reports [`SpecResolution::Own`].
     pub resolution: SpecResolution,
+    /// The requested repository still has its own `openspec/specs/`
+    /// projection, but this answer came from its System's SPEC repository.
+    /// The local tree is not the System's specification; a page must only
+    /// claim it exists when this is true. Always `false` for
+    /// [`SpecStore::get_specs`], for an own projection that is on screen, and
+    /// for a repository outside every System.
+    pub requested_repo_has_own_projection: bool,
     pub capabilities: Vec<Capability>,
     pub findings: Vec<Finding>,
     /// User-reported (2026-09-10): `system_id`/`scope` above are a
@@ -2936,6 +2943,7 @@ impl SpecStore {
         match system_specs {
             Some(mut specs) => {
                 specs.resolution = SpecResolution::System { system_id };
+                specs.requested_repo_has_own_projection = own.is_some();
                 Ok(Some(specs))
             }
             // The System is declared but has no projection yet (the SPEC
@@ -3068,6 +3076,7 @@ impl SpecStore {
             parse_error,
             source_repo_id: repo_id,
             resolution: SpecResolution::Own,
+            requested_repo_has_own_projection: false,
             capabilities,
             findings,
             system_registration_out_of_date,
@@ -4954,6 +4963,7 @@ mod tests {
         let resolved = store.resolve_specs_for(implementation_repo).await.unwrap().unwrap();
         assert_eq!(resolved.source_repo_id, spec_repo, "the System's SPEC repository is the source, not the implementation's leftover tree");
         assert_eq!(resolved.resolution, SpecResolution::System { system_id });
+        assert!(resolved.requested_repo_has_own_projection, "the page may only claim the local tree exists when it does");
         assert_eq!(resolved.source_sha, "system-sha");
         assert_eq!(resolved.capabilities.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["system-wide"]);
         assert_eq!(resolved.system_id, Some(system_id));
@@ -5009,6 +5019,7 @@ mod tests {
         let resolved = store.resolve_specs_for(repo_id).await.unwrap().unwrap();
         assert_eq!(resolved.source_repo_id, repo_id);
         assert_eq!(resolved.resolution, SpecResolution::Own);
+        assert!(!resolved.requested_repo_has_own_projection, "the shown tree is the request's own, not an ignored one");
         assert_eq!(resolved.capabilities.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["local-only"]);
     }
 
@@ -5041,6 +5052,7 @@ mod tests {
         let resolved = store.resolve_specs_for(implementation_repo).await.unwrap().unwrap();
         assert_eq!(resolved.source_repo_id, spec_repo);
         assert_eq!(resolved.resolution, SpecResolution::System { system_id });
+        assert!(!resolved.requested_repo_has_own_projection, "this implementation never had a local tree");
 
         // Neither tree exists at all: an honest `None`, not an empty
         // projection invented from an unrelated System.

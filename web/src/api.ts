@@ -2922,6 +2922,10 @@ export interface SpecInfo {
   /// The System involved in the choice: whose projection is shown, or whose
   /// specification is still missing. Absent when `resolution` is `"own"`.
   resolution_system_id?: string | null;
+  /// True when this repository still has its own `openspec/specs/` but the
+  /// answer came from the System's SPEC repository. Only then may the page
+  /// say the local tree is not used. Absent on an older server.
+  requested_repo_has_own_projection?: boolean;
   /// system_id/scope are a snapshot from the last successful push, not a
   /// live join -- true means this repository's System registration has
   /// changed since then and a fresh push would report a different

@@ -33,7 +33,7 @@ function NonOwnProjectionBanner({ spec }: { spec: SpecInfo }) {
       <AlertDescription>
         <p>
           {showsSystem
-            ? t("repo_spec_page.system_spec_desc", { repo: sourceRepoName })
+            ? t(spec.requested_repo_has_own_projection ? "repo_spec_page.system_spec_desc_with_own" : "repo_spec_page.system_spec_desc", { repo: sourceRepoName })
             : t("repo_spec_page.system_spec_missing_desc")}
         </p>
         {showsSystem && sourceRepoId && (

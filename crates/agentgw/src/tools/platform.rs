@@ -75,6 +75,7 @@ impl AgentGateway {
             system_id: stored.system_id,
             source_repo_id: stored.source_repo_id.as_uuid(),
             resolution: stored.resolution.as_str().to_string(),
+            requested_repo_has_own_projection: stored.requested_repo_has_own_projection,
             source_sha: stored.source_sha,
             last_good_sha: stored.last_good_sha,
             parse_error: stored.parse_error,

@@ -92,6 +92,10 @@ pub struct ListCapabilitiesOutput {
     /// repository's own tree is a temporary fallback, not the System's
     /// specification.
     pub resolution: String,
+    /// The requested repository still has its own `openspec/specs/`
+    /// projection, but these capabilities came from the System's SPEC
+    /// repository. The local tree is not the System's specification.
+    pub requested_repo_has_own_projection: bool,
     pub source_sha: String,
     pub last_good_sha: Option<String>,
     pub parse_error: Option<String>,
