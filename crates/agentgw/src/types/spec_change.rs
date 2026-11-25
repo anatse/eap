@@ -346,6 +346,32 @@ pub struct EnsureSystemForRepositoryOutput {
     pub authoring_notes: String,
 }
 
+/// spec-consolidation REQ-SCN-002: generate a draft change in the System's
+/// SPEC repository from a participant's own spec tree. A human action only.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct StartSpecConsolidationParams {
+    pub repo_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SpecConsolidationAllocation {
+    pub capability_key: String,
+    pub from_key: String,
+    pub to_key: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct StartSpecConsolidationOutput {
+    pub system_id: Uuid,
+    pub change_slug: String,
+    pub branch: String,
+    pub commit: String,
+    pub merge_request_id: Uuid,
+    pub allocations: Vec<SpecConsolidationAllocation>,
+    pub added_capabilities: Vec<String>,
+    pub added_requirements: usize,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AllocateRequirementIdsParams {
     /// The System to allocate in. Either this or `repo_id`.

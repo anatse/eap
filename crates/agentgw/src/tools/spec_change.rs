@@ -56,6 +56,232 @@ impl AgentGateway {
         Ok(Json(AllocateRequirementIdsOutput { ids }))
     }
 
+    /// spec-consolidation REQ-SCN-002: generate a draft change in the System's
+    /// SPEC repository from the participant's own spec tree. A human action:
+    /// the generated MR is a normal reviewable OpenSpec change, and the person
+    /// who merges it is the one approving the new System requirement text.
+    ///
+    /// Collisions block generation: the platform does not decide which wording
+    /// becomes the System's. Identical requirements are skipped, requirements
+    /// without an allocated id get one in this System.
+    pub(crate) async fn start_spec_consolidation_impl(&self, params: StartSpecConsolidationParams, parts: http::request::Parts) -> Result<Json<StartSpecConsolidationOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        if kind != auth::pat::TokenKind::Human {
+            return Err(McpError::invalid_request("spec consolidation is a human action: the generated change and its review are a person's call", None));
+        }
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "start_spec_consolidation", path: None, resource_ref: "" }).await?;
+        let memberships = self
+            .system_repositories
+            .list_for_repo(repo_id)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to resolve this repository's Systems: {e}"), None))?;
+        if memberships.iter().any(|membership| membership.role == SystemRepositoryRole::Spec) {
+            return Err(McpError::invalid_request("this repository is a System's SPEC repository; its projection is already the System's specification", None));
+        }
+        let system_ids: Vec<Uuid> = memberships.iter().map(|membership| membership.system_id.as_uuid()).collect();
+        let system_id = match system_ids.as_slice() {
+            [] => return Err(McpError::invalid_request("this repository is not a participant of any System, so its own spec tree is already its specification", None)),
+            [only] => *only,
+            several => {
+                return Err(McpError::invalid_request(
+                    format!(
+                        "repository {repo_id} participates in {} Systems ({}); name the System to migrate into instead of having one guessed",
+                        several.len(),
+                        several.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")
+                    ),
+                    None,
+                ))
+            }
+        };
+        let spec_repo = self
+            .system_repositories
+            .list_for_system(OrgId::new(system_id))
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to list this System's repositories: {e}"), None))?
+            .into_iter()
+            .find(|membership| membership.role == SystemRepositoryRole::Spec)
+            .map(|membership| membership.repo_id)
+            .ok_or_else(|| McpError::invalid_request("this System has no SPEC repository to consolidate into", None))?;
+        self.authorize_tool(&claims, spec_repo, Action::Write, "start_spec_consolidation", None).await?;
+
+        let preview = self
+            .spec
+            .consolidation_preview(repo_id, system_id)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to build the consolidation preview: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("this repository has no own openspec/specs/ project to transfer", None))?;
+        if !preview.collisions.is_empty() {
+            let listed: Vec<String> = preview
+                .collisions
+                .iter()
+                .map(|collision| format!("{}: {}", collision.capability_key, collision.detail))
+                .collect();
+            return Err(McpError::invalid_request(
+                format!("resolve these collisions in the System's specification before generating a change: {}", listed.join("; ")),
+                None,
+            ));
+        }
+        if preview.new_capabilities.is_empty() && preview.new_requirements.is_empty() {
+            return Err(McpError::invalid_request("nothing to consolidate: the System already has every requirement of this repository", None));
+        }
+        let local = self
+            .spec
+            .get_specs(repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read this repository's spec tree: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("this repository has no own openspec/specs/ project to transfer", None))?;
+        // Idempotency before any allocation: a second call for the same source
+        // commit must not burn ids or create a second change.
+        let repository = self.metadata.get_repository(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read the repository path: {e}"), None))?;
+        let slug = consolidation_slug(&repository.path.to_string(), &preview.local_source_sha);
+        let branch = format!("agent/spec-consolidation/{slug}");
+        let existing: Option<Uuid> = sqlx::query_scalar("SELECT id FROM merge_request WHERE source_repo_id = $1 AND source_branch = $2 ORDER BY created_at DESC LIMIT 1")
+            .bind(spec_repo.as_uuid())
+            .bind(&branch)
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to look for an existing consolidation merge request: {e}"), None))?;
+        if let Some(existing) = existing {
+            return Err(McpError::invalid_request(format!("a consolidation draft for this source commit already exists: merge request {existing}"), None));
+        }
+
+        // Allocate the ids the System does not already know. Issued ids are
+        // reused as they are; provisional keys never are.
+        let mut assigned: HashMap<(String, String), String> = HashMap::new();
+        let mut by_prefix: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for requirement in &preview.new_requirements {
+            if requirement.id_issued {
+                assigned.insert((requirement.capability_key.clone(), requirement.requirement_key.clone()), requirement.requirement_key.clone());
+            } else {
+                by_prefix
+                    .entry(consolidation_prefix(&requirement.capability_key))
+                    .or_default()
+                    .push((requirement.capability_key.clone(), requirement.requirement_key.clone()));
+            }
+        }
+        let mut allocations = Vec::new();
+        let mut prefixes: Vec<(String, Vec<(String, String)>)> = by_prefix.into_iter().collect();
+        prefixes.sort_by(|left, right| left.0.cmp(&right.0));
+        for (prefix, requirements) in prefixes {
+            let mut remaining = requirements.as_slice();
+            while !remaining.is_empty() {
+                let take = remaining.len().min(spec::MAX_ALLOCATION_COUNT as usize);
+                let ids = self
+                    .spec
+                    .allocate_requirement_ids(system_id, &prefix, take as i64)
+                    .await
+                    .map_err(|e| McpError::internal_error(format!("failed to allocate requirement ids: {e}"), None))?;
+                for (id, (capability_key, from_key)) in ids.into_iter().zip(remaining.iter()) {
+                    assigned.insert((capability_key.clone(), from_key.clone()), id.clone());
+                    allocations.push(SpecConsolidationAllocation { capability_key: capability_key.clone(), from_key: from_key.clone(), to_key: id });
+                }
+                remaining = &remaining[take..];
+            }
+        }
+
+        let new_capabilities: HashSet<&str> = preview.new_capabilities.iter().map(|capability| capability.key.as_str()).collect();
+        let new_requirements: HashSet<(String, String)> = preview.new_requirements.iter().map(|requirement| (requirement.capability_key.clone(), requirement.requirement_key.clone())).collect();
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut added_capabilities = Vec::new();
+        let mut added_requirements = 0usize;
+        for capability in &local.capabilities {
+            let take_all = new_capabilities.contains(capability.id.as_str());
+            let requirements: Vec<&spec::Requirement> = capability
+                .requirements
+                .iter()
+                .filter(|requirement| take_all || new_requirements.contains(&(capability.id.clone(), requirement.id.as_str().to_owned())))
+                .collect();
+            if requirements.is_empty() {
+                continue;
+            }
+            if take_all {
+                added_capabilities.push(capability.id.clone());
+            }
+            let mut text = String::from("## ADDED Requirements\n\n");
+            for requirement in requirements {
+                let new_id = assigned
+                    .get(&(capability.id.clone(), requirement.id.as_str().to_owned()))
+                    .ok_or_else(|| McpError::internal_error("a consolidated requirement has no allocated id", None))?;
+                text.push_str(&format!("### Requirement: {}\n<!-- id: {new_id} -->\n{}\n", requirement.name, requirement.text.trim_end()));
+                for scenario in &requirement.scenarios {
+                    text.push_str(&format!("\n#### Scenario: {}\n{}\n", scenario.name, scenario.text.trim_end()));
+                }
+                text.push('\n');
+                added_requirements += 1;
+            }
+            files.push((format!("openspec/changes/{slug}/specs/{}/spec.md", capability.id), text.into_bytes()));
+        }
+        let mapping: Vec<String> = allocations
+            .iter()
+            .map(|allocation| format!("| `{}` / `{}` | `{}` |", allocation.capability_key, allocation.from_key, allocation.to_key))
+            .collect();
+        let proposal = format!(
+            "# Перенос спецификации `{}` в систему\n\n## Почему\n\nРепозиторий пришёл в систему со своей `openspec/specs/`, но в системе она не используется: спецификацию системы ведёт её SPEC-репозиторий (REQ-AGENT-SDD-021). Этот change переносит требования, которых в системе ещё нет.\n\n## Что меняется\n\n- новых capability: {}\n- требований: {}\n\n## Источник\n\n- repository: `{}`\n- commit: `{}`\n\nКоллизий с текущей системной проекцией нет. Требования, совпавшие с системными, не переносятся. После вливания локальную `openspec/specs/` этого репозитория можно удалить обычным коммитом.\n",
+            repository.path.as_str(),
+            added_capabilities.len(),
+            added_requirements,
+            repository.path.as_str(),
+            preview.local_source_sha,
+        );
+        files.push((format!("openspec/changes/{slug}/proposal.md"), proposal.into_bytes()));
+        let design = format!(
+            "# Design: перенос спецификации `{}`\n\nИсточник — проекция репозитория на коммите `{}`.\n\n## Выделенные id\n\n| capability / старый ключ | новый id |\n| --- | --- |\n{}\n\nИдентификаторы выделены в пространстве системы (`allocate_requirement_ids`); уже выделенные id переиспользованы. Ни одна строка не изменила текст требования: коллизии блокируют генерацию.\n",
+            repository.path.as_str(),
+            preview.local_source_sha,
+            if mapping.is_empty() { "| — | — |".to_string() } else { mapping.join("\n") },
+        );
+        files.push((format!("openspec/changes/{slug}/design.md"), design.into_bytes()));
+
+        let parent = self.resolve_ref(spec_repo, "").await?;
+        let operations: Vec<git::FileOp> = files
+            .iter()
+            .map(|(path, content)| git::FileOp::Write { path: path.clone(), mode: git::FileMode::Regular, content: content.clone() })
+            .collect();
+        let tree = self
+            .git_backend
+            .write_tree_with_files(spec_repo, parent.clone(), &operations)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to build the consolidation tree: {e}"), None))?;
+        let signature = git::Signature { name: claims.subject.clone(), email: format!("{}@platform.invalid", claims.subject) };
+        let commit = self
+            .git_backend
+            .create_commit(spec_repo, tree, std::slice::from_ref(&parent), signature, &format!("spec consolidation from {}", repository.path.as_str()))
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to create the consolidation commit: {e}"), None))?;
+        self.git_backend
+            .update_ref(spec_repo, &format!("refs/heads/{branch}"), common::Oid::new("0".repeat(40)).expect("40 zero characters is valid hex"), commit.clone())
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to create branch {branch:?}: {e}"), None))?;
+        let title = format!("Перенести спецификацию {} в систему", repository.path.as_str());
+        let description = format!(
+            "Сгенерировано из собственной openspec/specs репозитория {} на коммите {}.\n\nНовых capability: {}; требований: {}.",
+            repository.path.as_str(),
+            preview.local_source_sha,
+            added_capabilities.len(),
+            added_requirements
+        );
+        let mr = self
+            .open_one_merge_request(
+                &claims,
+                kind,
+                "start_spec_consolidation",
+                OpenMergeRequestSpec { repo_id: spec_repo, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: &title, description: &description, is_draft: true },
+                ProvenanceMeta::default(),
+            )
+            .await?;
+        Ok(Json(StartSpecConsolidationOutput {
+            system_id,
+            change_slug: slug,
+            branch,
+            commit: commit.to_string(),
+            merge_request_id: mr.id,
+            allocations,
+            added_capabilities,
+            added_requirements,
+        }))
+    }
+
     pub(crate) async fn open_change_set_impl(&self, params: OpenChangeSetParams, parts: http::request::Parts) -> Result<Json<OpenChangeSetOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         if params.title.is_empty() {
@@ -714,4 +940,38 @@ impl AgentGateway {
             authoring_notes: SPEC_AUTHORING_NOTES.to_string(),
         }))
     }
+}
+
+/// A capability key as a requirement-id prefix: `^[A-Z][A-Z0-9]*$`, at most
+/// `MAX_ALLOCATION_PREFIX_LEN`. Prefixes may collide across capabilities; the
+/// per-prefix counter still makes every id unique.
+fn consolidation_prefix(capability: &str) -> String {
+    let mut prefix: String = capability.chars().filter(|character| character.is_ascii_alphanumeric()).map(|character| character.to_ascii_uppercase()).collect();
+    if prefix.is_empty() {
+        prefix = "SPEC".to_string();
+    }
+    if !prefix.starts_with(|character: char| character.is_ascii_alphabetic()) {
+        prefix.insert(0, 'C');
+    }
+    prefix.truncate(spec::MAX_ALLOCATION_PREFIX_LEN);
+    prefix
+}
+
+/// `consolidate-<path>-<sha8>`, a safe change name at most 64 characters. The
+/// short sha makes a new source revision a distinct change instead of silently
+/// rewriting one a person may already be reviewing.
+fn consolidation_slug(path: &str, source_sha: &str) -> String {
+    let mut body: String = path
+        .chars()
+        .map(|character| if character.is_ascii_alphanumeric() { character.to_ascii_lowercase() } else { '-' })
+        .collect();
+    while body.contains("--") {
+        body = body.replace("--", "-");
+    }
+    let body = body.trim_matches('-');
+    let short = &source_sha[..source_sha.len().min(8)];
+    let suffix = format!("-{short}");
+    let room = 64usize.saturating_sub("consolidate-".len() + suffix.len());
+    let body = if body.len() > room { &body[..room] } else { body };
+    format!("consolidate-{}-{short}", body.trim_matches('-'))
 }
