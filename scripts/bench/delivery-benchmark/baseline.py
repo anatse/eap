@@ -43,8 +43,10 @@ def slots_of(codes, repeats):
     return [f"{code}|{rep}" for rep in range(1, repeats + 1) for code in codes]
 
 
-def marker_of(slot):
-    return "[dbm-" + hashlib.sha1(slot.encode()).hexdigest()[:8] + "]"
+def marker_of(slot, prefix="dbm"):
+    """The opaque marker a slot's task is found by. `prefix` separates two runs of the same slot in one repository --
+    a paired A/B comparison of two arm profiles over the same task needs two tasks, not one adopted twice."""
+    return "[" + prefix + "-" + hashlib.sha1(slot.encode()).hexdigest()[:8] + "]"
 
 
 def read_ledger(path):
