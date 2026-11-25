@@ -353,6 +353,24 @@ pub struct StartSpecConsolidationParams {
     pub repo_id: Uuid,
 }
 
+/// spec-export REQ-EXP-001: a one-time slice of the System's specification
+/// into a participant repository, for the moment it leaves the System. A
+/// human action; the MR is reviewable and is never merged by the platform.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExportSystemSpecParams {
+    pub repo_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ExportSystemSpecOutput {
+    pub system_id: Uuid,
+    pub source_sha: String,
+    pub branch: String,
+    pub commit: String,
+    pub merge_request_id: Uuid,
+    pub capabilities: Vec<String>,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SpecConsolidationAllocation {
     pub capability_key: String,

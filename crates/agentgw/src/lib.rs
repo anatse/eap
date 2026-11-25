@@ -2301,7 +2301,7 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     // Human decisions and identity: never an agent's own call.
     "approve_agent_run_policy", "submit_conversation_action", "ensure_system_for_repository",
     // Generating a consolidation change writes into the SPEC repository and starts its review: a person's call.
-    "start_spec_consolidation",
+    "start_spec_consolidation", "export_system_spec",
     // Spawning more executions, or destroying refs, is not a default run power.
     "create_agent_run", "delete_branch", "start_product_process_execution", "command_product_process_execution", "link_task_to_product_process_execution",
     // Writes into the review/conversation/dependency graph: a profile that
@@ -3884,6 +3884,21 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<StartSpecConsolidationOutput>, McpError> {
         self.start_spec_consolidation_impl(params, parts).await
+    }
+
+    /// spec-export REQ-EXP-001: one-time snapshot of the System's specification
+    /// into a participant repository as a branch and draft MR, for the moment
+    /// it leaves the System. Human only; never merges or detaches.
+    #[tool(
+        name = "export_system_spec",
+        description = "Write a one-time snapshot of this participant repository's System specification into the repository's openspec/specs/ on a new branch, and open a draft Merge Request. Human only. The snapshot is the System's current canonical text; it is not a live sync, the platform does not merge it, and it does not remove the repository from the System. Use it when a repository is about to leave a System, so its local tree carries the System's last word."
+    )]
+    async fn export_system_spec(
+        &self,
+        Parameters(params): Parameters<ExportSystemSpecParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ExportSystemSpecOutput>, McpError> {
+        self.export_system_spec_impl(params, parts).await
     }
 
     /// Phase 9/9c-1: resolve one stable requirement id from the projected

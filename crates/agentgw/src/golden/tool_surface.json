@@ -3725,6 +3725,60 @@
     }
   },
   {
+    "description": "Write a one-time snapshot of this participant repository's System specification into the repository's openspec/specs/ on a new branch, and open a draft Merge Request. Human only. The snapshot is the System's current canonical text; it is not a live sync, the platform does not merge it, and it does not remove the repository from the System. Use it when a repository is about to leave a System, so its local tree carries the System's last word.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id"
+      ],
+      "type": "object"
+    },
+    "name": "export_system_spec",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "merge_request_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "source_sha": {
+          "type": "string"
+        },
+        "system_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system_id",
+        "source_sha",
+        "branch",
+        "commit",
+        "merge_request_id",
+        "capabilities"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Find real definitions/references of a symbol in an already-indexed repository (see index_repository)",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

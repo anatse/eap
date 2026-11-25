@@ -16,6 +16,11 @@ tasks:
     contexts: [ci/spec-consolidation]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "spec_consolidation", "--", "--nocapture"]
+  - id: spec-export
+    type: test
+    contexts: [ci/spec-export]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "spec_export", "--", "--nocapture"]
   - id: metadata-tests
     type: test
     contexts: [ci/metadata-tests]
