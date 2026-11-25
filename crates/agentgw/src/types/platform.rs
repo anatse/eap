@@ -113,6 +113,51 @@ pub struct ListCapabilitiesOutput {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConsolidationPreviewParams {
+    pub repo_id: Uuid,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ConsolidationCapabilityOutput {
+    pub key: String,
+    pub title: Option<String>,
+    pub requirement_count: usize,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ConsolidationRequirementOutput {
+    pub capability_key: String,
+    pub requirement_key: String,
+    pub name: String,
+    /// `false` for a provisional `PROV-…` key.
+    pub stable: bool,
+    /// The id is already allocated in this System.
+    pub id_issued: bool,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ConsolidationCollisionOutput {
+    pub capability_key: String,
+    pub requirement_key: Option<String>,
+    /// `capability_metadata_differs` or `requirement_text_differs`.
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ConsolidationPreviewOutput {
+    pub system_id: Uuid,
+    /// `None` when the System has no SPEC repository yet.
+    pub spec_repo_id: Option<Uuid>,
+    pub local_source_sha: String,
+    pub system_source_sha: Option<String>,
+    pub new_capabilities: Vec<ConsolidationCapabilityOutput>,
+    pub new_requirements: Vec<ConsolidationRequirementOutput>,
+    pub identical_requirements: usize,
+    pub collisions: Vec<ConsolidationCollisionOutput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetRequirementParams {
     pub repo_id: Uuid,
     pub requirement_key: String,

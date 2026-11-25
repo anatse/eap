@@ -84,6 +84,87 @@ impl AgentGateway {
         }))
     }
 
+    /// spec-consolidation: read-only preview of moving this repository's own
+    /// `openspec/specs/` into its System. Same rules as the REST route: one
+    /// System, the repository is not its SPEC member, nothing is written.
+    pub(crate) async fn preview_spec_consolidation_impl(&self, params: ConsolidationPreviewParams, parts: http::request::Parts) -> Result<Json<ConsolidationPreviewOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "preview_spec_consolidation", path: None, resource_ref: "" }).await?;
+        let memberships = self
+            .system_repositories
+            .list_for_repo(repo_id)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to resolve this repository's Systems: {e}"), None))?;
+        if memberships.iter().any(|membership| membership.role == metadata::SystemRepositoryRole::Spec) {
+            return Err(McpError::invalid_request("this repository is a System's SPEC repository; its projection is already the System's specification", None));
+        }
+        let system_ids: Vec<Uuid> = memberships.iter().map(|membership| membership.system_id.as_uuid()).collect();
+        let system_id = match system_ids.as_slice() {
+            [] => {
+                return Err(McpError::invalid_request(
+                    "this repository is not a participant of any System, so its own spec tree is already its specification",
+                    None,
+                ))
+            }
+            [only] => *only,
+            several => {
+                return Err(McpError::invalid_request(
+                    format!(
+                        "repository {repo_id} participates in {} Systems ({}); name the System to migrate into instead of having one guessed",
+                        several.len(),
+                        several.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")
+                    ),
+                    None,
+                ))
+            }
+        };
+        let preview = self
+            .spec
+            .consolidation_preview(repo_id, system_id)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to build the consolidation preview: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("this repository has no own openspec/specs/ project to transfer", None))?;
+        let collisions = preview
+            .collisions
+            .into_iter()
+            .map(|collision| ConsolidationCollisionOutput {
+                capability_key: collision.capability_key,
+                requirement_key: collision.requirement_key,
+                kind: match collision.kind {
+                    spec::ConsolidationCollisionKind::CapabilityMetadataDiffers => "capability_metadata_differs",
+                    spec::ConsolidationCollisionKind::RequirementTextDiffers => "requirement_text_differs",
+                }
+                .to_owned(),
+                detail: collision.detail,
+            })
+            .collect();
+        Ok(Json(ConsolidationPreviewOutput {
+            system_id: preview.system_id,
+            spec_repo_id: preview.spec_repo_id.map(|id| id.as_uuid()),
+            local_source_sha: preview.local_source_sha,
+            system_source_sha: preview.system_source_sha,
+            new_capabilities: preview
+                .new_capabilities
+                .into_iter()
+                .map(|capability| ConsolidationCapabilityOutput { key: capability.key, title: capability.title, requirement_count: capability.requirement_count })
+                .collect(),
+            new_requirements: preview
+                .new_requirements
+                .into_iter()
+                .map(|requirement| ConsolidationRequirementOutput {
+                    capability_key: requirement.capability_key,
+                    requirement_key: requirement.requirement_key,
+                    name: requirement.name,
+                    stable: requirement.stable,
+                    id_issued: requirement.id_issued,
+                })
+                .collect(),
+            identical_requirements: preview.identical_requirements,
+            collisions,
+        }))
+    }
+
     pub(crate) async fn get_requirement_impl(&self, params: GetRequirementParams, parts: http::request::Parts) -> Result<Json<GetRequirementOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);

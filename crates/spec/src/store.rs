@@ -655,6 +655,64 @@ impl SpecResolution {
 /// column; see `0065`'s migration comment for why). Every [`Capability`]
 /// returned here therefore comes back with an empty `findings` vec of its
 /// own; the real findings for the whole import are this field.
+/// Read-only answer to "what would moving this repository's own
+/// `openspec/specs/` into its System involve". It never writes: the migration
+/// itself is a change in the SPEC repository with human approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsolidationPreview {
+    pub system_id: Uuid,
+    /// `None` when the System has no `SPEC` repository yet: there is nowhere
+    /// to migrate to.
+    pub spec_repo_id: Option<RepoId>,
+    pub local_source_sha: String,
+    /// The sha of the System's current projection, when it has one.
+    pub system_source_sha: Option<String>,
+    /// Capabilities the System's projection does not have at all.
+    pub new_capabilities: Vec<ConsolidationCapability>,
+    /// Requirements the System's projection does not have, with the state of
+    /// their id in that System.
+    pub new_requirements: Vec<ConsolidationRequirement>,
+    /// Requirements whose id and text already match the System's projection.
+    pub identical_requirements: usize,
+    /// Conflicts a person has to decide before the transfer.
+    pub collisions: Vec<ConsolidationCollision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsolidationCapability {
+    pub key: String,
+    pub title: Option<String>,
+    pub requirement_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsolidationRequirement {
+    pub capability_key: String,
+    pub requirement_key: String,
+    pub name: String,
+    /// `false` for a provisional `PROV-…` key.
+    pub stable: bool,
+    /// The id is already allocated in this System (its counter or projection
+    /// knows it), so the migration can keep it.
+    pub id_issued: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsolidationCollision {
+    pub capability_key: String,
+    pub requirement_key: Option<String>,
+    pub kind: ConsolidationCollisionKind,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsolidationCollisionKind {
+    /// The same capability key has a different title or purpose.
+    CapabilityMetadataDiffers,
+    /// The same requirement id carries a different name or text.
+    RequirementTextDiffers,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredSpecs {
     pub system_id: Option<Uuid>,
@@ -3283,6 +3341,111 @@ impl SpecStore {
         Ok(ids.into_iter().map(RepoId::new).collect())
     }
 
+    /// Read-only preview of moving `repo_id`'s own projection into the System
+    /// it participates in. None when the repository has no own projection, is
+    /// not an implementation participant (a `SPEC` member has nothing to
+    /// migrate into its own System), or belongs to no System.
+    ///
+    /// Nothing is written and no id is allocated: the answer only classifies
+    /// what a human-approved change would have to do.
+    pub async fn consolidation_preview(&self, repo_id: RepoId, system_id: Uuid) -> Result<Option<ConsolidationPreview>> {
+        let Some(local) = self.get_specs(repo_id).await? else { return Ok(None) };
+        let spec_repo: Option<Uuid> = sqlx::query_scalar(
+            "SELECT repo_id FROM system_repository WHERE system_id = $1 AND role = 'SPEC' ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(system_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to resolve the System's specification repository: {e}")))?;
+        let system = match spec_repo {
+            Some(spec_repo_id) => self.get_specs(RepoId::new(spec_repo_id)).await?,
+            None => None,
+        };
+        let system_capabilities: HashMap<&str, &Capability> = system
+            .as_ref()
+            .map(|specs| specs.capabilities.iter().map(|capability| (capability.id.as_str(), capability)).collect())
+            .unwrap_or_default();
+
+        let mut new_capabilities = Vec::new();
+        let mut new_requirements = Vec::new();
+        let mut collisions = Vec::new();
+        let mut identical_requirements = 0usize;
+        for capability in &local.capabilities {
+            let Some(system_capability) = system_capabilities.get(capability.id.as_str()) else {
+                new_capabilities.push(ConsolidationCapability {
+                    key: capability.id.clone(),
+                    title: capability.title.clone(),
+                    requirement_count: capability.requirements.len(),
+                });
+                for requirement in &capability.requirements {
+                    let stable = requirement.id.is_stable();
+                    let id_issued = stable && self.requirement_id_issued(system_id, requirement.id.as_str()).await?;
+                    new_requirements.push(ConsolidationRequirement {
+                        capability_key: capability.id.clone(),
+                        requirement_key: requirement.id.as_str().to_owned(),
+                        name: requirement.name.clone(),
+                        stable,
+                        id_issued,
+                    });
+                }
+                continue;
+            };
+            if capability.title != system_capability.title || capability.purpose != system_capability.purpose {
+                collisions.push(ConsolidationCollision {
+                    capability_key: capability.id.clone(),
+                    requirement_key: None,
+                    kind: ConsolidationCollisionKind::CapabilityMetadataDiffers,
+                    detail: format!(
+                        "capability {:?} already exists in the System with a different title or purpose",
+                        capability.id
+                    ),
+                });
+            }
+            let system_requirements: HashMap<&str, &Requirement> = system_capability
+                .requirements
+                .iter()
+                .map(|requirement| (requirement.id.as_str(), requirement))
+                .collect();
+            for requirement in &capability.requirements {
+                match system_requirements.get(requirement.id.as_str()) {
+                    Some(existing) if existing.name == requirement.name && existing.text == requirement.text => {
+                        identical_requirements += 1;
+                    }
+                    Some(_) => collisions.push(ConsolidationCollision {
+                        capability_key: capability.id.clone(),
+                        requirement_key: Some(requirement.id.as_str().to_owned()),
+                        kind: ConsolidationCollisionKind::RequirementTextDiffers,
+                        detail: format!(
+                            "requirement {} exists in the System with a different name or text; a person decides which wording becomes the System's",
+                            requirement.id.as_str()
+                        ),
+                    }),
+                    None => {
+                        let stable = requirement.id.is_stable();
+                        let id_issued = stable && self.requirement_id_issued(system_id, requirement.id.as_str()).await?;
+                        new_requirements.push(ConsolidationRequirement {
+                            capability_key: capability.id.clone(),
+                            requirement_key: requirement.id.as_str().to_owned(),
+                            name: requirement.name.clone(),
+                            stable,
+                            id_issued,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(Some(ConsolidationPreview {
+            system_id,
+            spec_repo_id: spec_repo.map(RepoId::new),
+            local_source_sha: local.source_sha,
+            system_source_sha: system.as_ref().map(|specs| specs.source_sha.clone()),
+            new_capabilities,
+            new_requirements,
+            identical_requirements,
+            collisions,
+        }))
+    }
+
     /// Lists the mutable execution rows for one change. Scope is ordered by
     /// repository UUID to keep agent reads deterministic; status is never
     /// inferred from the spec tree.
@@ -5058,5 +5221,84 @@ mod tests {
         // projection invented from an unrelated System.
         let unrelated = resolution_repo(&pool).await;
         assert!(store.resolve_specs_for(unrelated).await.unwrap().is_none());
+    }
+
+    fn consolidation_capability(key: &str, title: &str, requirements: &[(&str, &str)]) -> Capability {
+        Capability {
+            id: key.to_string(),
+            title: Some(title.to_string()),
+            purpose: None,
+            requirements: requirements
+                .iter()
+                .map(|(id, text)| Requirement { id: stable(id), name: format!("{id} name"), text: (*text).to_string(), scenarios: Vec::new() })
+                .collect(),
+            findings: Vec::new(),
+        }
+    }
+
+    /// spec-consolidation REQ-SCN-001: the preview names what is new, what
+    /// already matches and what a person must decide, and writes nothing.
+    #[tokio::test]
+    async fn consolidation_preview_classifies_new_identical_and_colliding_requirements() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let store = SpecStore::new(pool.clone());
+        let system_id = make_system(&pool).await;
+        let spec_repo = resolution_repo(&pool).await;
+        let implementation_repo = resolution_repo(&pool).await;
+        resolution_register(&pool, system_id, spec_repo, "SPEC").await;
+        resolution_register(&pool, system_id, implementation_repo, "IMPLEMENTATION").await;
+
+        store.replace_specs(
+            spec_repo,
+            Some(system_id),
+            SpecScope::System,
+            "system-sha",
+            &[consolidation_capability("billing", "Billing", &[("REQ-BIL-001", "A retried charge MUST NOT double-bill."), ("REQ-BIL-002", "The System wording.")])],
+        ).await.unwrap();
+        store.replace_specs(
+            implementation_repo,
+            None,
+            SpecScope::Repository,
+            "local-sha",
+            &[
+                consolidation_capability("billing", "Billing", &[
+                    ("REQ-BIL-001", "A retried charge MUST NOT double-bill."),
+                    ("REQ-BIL-002", "The repository wording."),
+                    ("REQ-BIL-003", "A new local rule."),
+                ]),
+                consolidation_capability("local-only", "Local only", &[("REQ-LOC-001", "Only this repository has it.")]),
+            ],
+        ).await.unwrap();
+
+        let preview = store.consolidation_preview(implementation_repo, system_id).await.unwrap().expect("the repository has a tree to migrate");
+        assert_eq!(preview.spec_repo_id, Some(spec_repo));
+        assert_eq!(preview.system_source_sha.as_deref(), Some("system-sha"));
+        assert_eq!(preview.identical_requirements, 1, "REQ-BIL-001 is the same on both sides");
+        let new_capabilities: Vec<&str> = preview.new_capabilities.iter().map(|capability| capability.key.as_str()).collect();
+        assert_eq!(new_capabilities, vec!["local-only"]);
+        let new_requirements: Vec<&str> = preview.new_requirements.iter().map(|requirement| requirement.requirement_key.as_str()).collect();
+        assert_eq!(new_requirements, vec!["REQ-BIL-003", "REQ-LOC-001"]);
+        assert!(preview.new_requirements.iter().all(|requirement| requirement.stable && !requirement.id_issued), "neither id is allocated in this System yet");
+        assert_eq!(preview.collisions.len(), 1);
+        assert_eq!(preview.collisions[0].kind, ConsolidationCollisionKind::RequirementTextDiffers);
+        assert_eq!(preview.collisions[0].requirement_key.as_deref(), Some("REQ-BIL-002"));
+
+        // Read-only: the local projection is exactly what it was.
+        let after = store.get_specs(implementation_repo).await.unwrap().unwrap();
+        assert_eq!(after.source_sha, "local-sha");
+        assert_eq!(after.capabilities.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn consolidation_preview_is_none_without_an_own_projection() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let store = SpecStore::new(pool.clone());
+        let system_id = make_system(&pool).await;
+        let spec_repo = resolution_repo(&pool).await;
+        let implementation_repo = resolution_repo(&pool).await;
+        resolution_register(&pool, system_id, spec_repo, "SPEC").await;
+        resolution_register(&pool, system_id, implementation_repo, "IMPLEMENTATION").await;
+
+        assert!(store.consolidation_preview(implementation_repo, system_id).await.unwrap().is_none(), "nothing to migrate");
     }
 }
