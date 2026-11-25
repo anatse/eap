@@ -134,17 +134,17 @@ class Platform:
         return config.pod_image_digest(run_id)
 
 
-def trial_task(texts, code, slot):
+def trial_task(texts, code, slot, prefix="dbm"):
     entry = texts["tasks"][code]
-    return f"{marker_of(slot)} {entry['title']}", entry["description"]
+    return f"{marker_of(slot, prefix)} {entry['title']}", entry["description"]
 
 
-def ensure_task(platform, ledger, slot, repo, title, description, tags, change_id):
+def ensure_task(platform, ledger, slot, repo, title, description, tags, change_id, prefix="dbm"):
     """The slot's task: the ledger's, else one found by its marker (a process died between the platform and the ledger), else a new one."""
     for event in read_ledger(ledger):
         if event["slot"] == slot and event["event"] == "task":
             return event["task_id"]
-    task_id = platform.find_task(repo, marker_of(slot)) or platform.create_task(repo, title, description, tags, change_id)
+    task_id = platform.find_task(repo, marker_of(slot, prefix)) or platform.create_task(repo, title, description, tags, change_id)
     append(ledger, {"slot": slot, "event": "task", "task_id": task_id, "repo": repo})
     return task_id
 
