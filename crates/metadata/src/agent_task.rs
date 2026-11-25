@@ -1402,10 +1402,12 @@ mod tests {
         let parent = Uuid::new_v4();
         sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness, agent_task_id) VALUES ($1, $2, 'controller', 'agent', 'managed', $3)").bind(parent).bind(repo_id.as_uuid()).bind(task.id).execute(&pool).await.unwrap();
         let intent_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO managed_job_intent (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, run_id, state) VALUES ($1, $2, 'k', 'o', 'p', 1, $3, 'job_created') RETURNING id",
+            "INSERT INTO managed_job_intent (repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, run_id, state) VALUES ($1, $2, $3, $4, 'p', 1, $5, 'job_created') RETURNING id",
         )
         .bind(repo_id.as_uuid())
         .bind(task.id)
+        .bind(format!("k-{}", task.id))
+        .bind(format!("o-{}", task.id))
         .bind(parent)
         .fetch_one(&pool)
         .await

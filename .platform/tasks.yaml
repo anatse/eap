@@ -11,6 +11,13 @@ tasks:
     type: test
     contexts: [ci/review-follow-up]
     command: ["cargo", "test", "--locked", "-p", "metadata", "--no-run"]
+  - id: metadata-tests
+    type: test
+    contexts: [ci/metadata-tests]
+    services: [postgres-vector]
+    # These tests share one ephemeral database and the module's own docs assume
+    # they run one at a time; parallel modules deadlock over table locks.
+    command: ["cargo", "test", "--locked", "-p", "metadata", "--", "--test-threads=1"]
   - id: changelog-registration
     type: test
     contexts: [ci/review-follow-up]
