@@ -10080,6 +10080,10 @@
             "null"
           ]
         },
+        "requested_repo_has_own_projection": {
+          "description": "The requested repository still has its own `openspec/specs/`\nprojection, but these capabilities came from the System's SPEC\nrepository. The local tree is not the System's specification.",
+          "type": "boolean"
+        },
         "resolution": {
           "description": "`\"own\"`, `\"system\"`, or `\"own_system_has_no_spec\"` -- see\n`spec::SpecResolution`. `\"own_system_has_no_spec\"` means the\nrepository's own tree is a temporary fallback, not the System's\nspecification.",
           "type": "string"
@@ -10108,6 +10112,7 @@
       "required": [
         "source_repo_id",
         "resolution",
+        "requested_repo_has_own_projection",
         "source_sha",
         "system_registration_out_of_date",
         "capabilities"

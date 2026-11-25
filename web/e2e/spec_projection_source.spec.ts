@@ -33,6 +33,7 @@ const systemSpec = {
   source_repo_id: specRepoId,
   resolution: "system",
   resolution_system_id: systemId,
+  requested_repo_has_own_projection: true,
   system_registration_out_of_date: false,
   capabilities: [{ key: "system-cap", title: "System-wide capability", purpose: "What the System requires.", requirement_count: 1 }],
   findings: [],
@@ -94,6 +95,7 @@ test("an implementation with its own specs shows the System's specification and 
   await expect(banner).toContainText("Showing the System's specification");
   await expect(banner).toContainText("platform-spec");
   await expect(banner).toContainText("This repository's own openspec/specs is not used");
+  await expect(banner).toContainText("needs a change in the SPEC repository");
   await expect(banner.getByRole("link")).toHaveAttribute("href", `/repos/${specRepoId}/spec`);
 
   await expect(page.getByText("System-wide capability")).toBeVisible();
@@ -124,4 +126,14 @@ test("a repository outside every System shows its own tree without the source ba
   await expect(page.getByTestId("spec-projection-source")).toHaveCount(0);
   await expect(page.getByText("Local capability")).toBeVisible();
   await expect(page.getByText("This repository is not linked to a System")).toBeVisible();
+});
+
+test("a participant that never had a local tree is not told that one is being ignored", async ({ page }) => {
+  await mockApi(page, { ...systemSpec, requested_repo_has_own_projection: false });
+  await openSpec(page);
+
+  const banner = page.getByTestId("spec-projection-source");
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText("keeps no openspec/specs of its own");
+  await expect(banner).not.toContainText("This repository's own openspec/specs is not used");
 });

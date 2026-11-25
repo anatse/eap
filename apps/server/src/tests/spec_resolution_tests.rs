@@ -62,6 +62,7 @@ async fn an_implementation_reads_the_systems_specification_over_rest_and_mcp() {
     assert_eq!(spec["resolution"], "system", "the System's projection is the answer, not the implementation's own tree: {spec}");
     assert_eq!(spec["source_repo_id"], serde_json::json!(spec_repo.as_uuid()), "the response must name the repository the projection came from: {spec}");
     assert_eq!(spec["resolution_system_id"], serde_json::json!(system_id.as_uuid()));
+    assert_eq!(spec["requested_repo_has_own_projection"], true, "the implementation still has its own tree, which the page must name: {spec}");
     assert_eq!(spec["system_id"], serde_json::json!(system_id.as_uuid()));
     assert_eq!(spec["source_sha"], "system-sha");
     let keys: Vec<&str> = spec["capabilities"].as_array().unwrap().iter().map(|c| c["key"].as_str().unwrap()).collect();
@@ -72,6 +73,7 @@ async fn an_implementation_reads_the_systems_specification_over_rest_and_mcp() {
     let output = &reply["result"]["structuredContent"];
     assert_eq!(output["resolution"], "system", "MCP must answer the same question the same way: {reply}");
     assert_eq!(output["source_repo_id"], serde_json::json!(spec_repo.as_uuid()), "{reply}");
+    assert_eq!(output["requested_repo_has_own_projection"], true, "{reply}");
     let keys: Vec<&str> = output["capabilities"].as_array().unwrap().iter().map(|c| c["key"].as_str().unwrap()).collect();
     assert_eq!(keys, vec!["system-cap"], "{reply}");
 }
@@ -106,6 +108,7 @@ async fn a_repository_outside_a_system_reads_its_own_projection() {
     assert_eq!(status, StatusCode::OK, "{spec}");
     assert_eq!(spec["resolution"], "own");
     assert_eq!(spec["source_repo_id"], serde_json::json!(repo_id.as_uuid()));
+    assert_eq!(spec["requested_repo_has_own_projection"], false);
     assert!(spec["resolution_system_id"].is_null());
     assert_eq!(spec["source_sha"], "own-sha");
     assert_eq!(spec["capabilities"][0]["key"], "own-cap");
