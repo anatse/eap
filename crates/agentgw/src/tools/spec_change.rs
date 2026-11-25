@@ -282,6 +282,112 @@ impl AgentGateway {
         }))
     }
 
+    /// spec-export REQ-EXP-001: write a one-time snapshot of the System's
+    /// current specification into a participant repository as a branch and a
+    /// draft MR. It exists for the moment the repository leaves the System: its
+    /// own `openspec/specs/` is then what remains, and this gives a person the
+    /// System's last word to review instead of a silently stale local copy.
+    ///
+    /// Human-only, never merges, never changes the System, and never removes
+    /// the repository from it.
+    pub(crate) async fn export_system_spec_impl(&self, params: ExportSystemSpecParams, parts: http::request::Parts) -> Result<Json<ExportSystemSpecOutput>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        if kind != auth::pat::TokenKind::Human {
+            return Err(McpError::invalid_request("spec export is a human action: the exported snapshot and its review are a person's call", None));
+        }
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Write, tool: "export_system_spec", path: None, resource_ref: "" }).await?;
+        let memberships = self
+            .system_repositories
+            .list_for_repo(repo_id)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to resolve this repository's Systems: {e}"), None))?;
+        if memberships.iter().any(|membership| membership.role == SystemRepositoryRole::Spec) {
+            return Err(McpError::invalid_request("this repository is a System's SPEC repository; its projection is already the System's specification", None));
+        }
+        let system_ids: Vec<Uuid> = memberships.iter().map(|membership| membership.system_id.as_uuid()).collect();
+        let system_id = match system_ids.as_slice() {
+            [] => return Err(McpError::invalid_request("this repository is not a participant of any System, so it has no System specification to export", None)),
+            [only] => *only,
+            several => {
+                return Err(McpError::invalid_request(
+                    format!(
+                        "repository {repo_id} participates in {} Systems ({}); name the System to export instead of having one guessed",
+                        several.len(),
+                        several.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")
+                    ),
+                    None,
+                ))
+            }
+        };
+        let spec_repo = self
+            .system_repositories
+            .list_for_system(OrgId::new(system_id))
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to list this System's repositories: {e}"), None))?
+            .into_iter()
+            .find(|membership| membership.role == SystemRepositoryRole::Spec)
+            .map(|membership| membership.repo_id)
+            .ok_or_else(|| McpError::invalid_request("this System has no SPEC repository to export from", None))?;
+        let system = self
+            .spec
+            .get_specs(spec_repo)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to read the System's specification: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request("the System has no imported specification to export yet", None))?;
+        if system.capabilities.is_empty() {
+            return Err(McpError::invalid_request("the System's specification has no capabilities to export", None));
+        }
+        let branch = format!("agent/spec-export/{}-{}", &system_id.simple().to_string()[..8], &system.source_sha[..system.source_sha.len().min(8)]);
+        let existing: Option<Uuid> = sqlx::query_scalar("SELECT id FROM merge_request WHERE source_repo_id = $1 AND source_branch = $2 ORDER BY created_at DESC LIMIT 1")
+            .bind(repo_id.as_uuid())
+            .bind(&branch)
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to look for an existing export merge request: {e}"), None))?;
+        if let Some(existing) = existing {
+            return Err(McpError::invalid_request(format!("a spec export for this System revision already exists: merge request {existing}"), None));
+        }
+        let capabilities: Vec<String> = system.capabilities.iter().map(|capability| capability.id.clone()).collect();
+        let operations: Vec<git::FileOp> = system
+            .capabilities
+            .iter()
+            .map(|capability| git::FileOp::Write { path: format!("openspec/specs/{}/spec.md", capability.id), mode: git::FileMode::Regular, content: spec::render(capability).into_bytes() })
+            .collect();
+        let parent = self.resolve_ref(repo_id, "").await?;
+        let tree = self
+            .git_backend
+            .write_tree_with_files(repo_id, parent.clone(), &operations)
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to build the export tree: {e}"), None))?;
+        let signature = git::Signature { name: claims.subject.clone(), email: format!("{}@platform.invalid", claims.subject) };
+        let commit = self
+            .git_backend
+            .create_commit(repo_id, tree, std::slice::from_ref(&parent), signature, &format!("spec export: the System's specification at {}", system.source_sha))
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to create the export commit: {e}"), None))?;
+        self.git_backend
+            .update_ref(repo_id, &format!("refs/heads/{branch}"), common::Oid::new("0".repeat(40)).expect("40 zero characters is valid hex"), commit.clone())
+            .await
+            .map_err(|e| McpError::invalid_request(format!("failed to create branch {branch:?}: {e}"), None))?;
+        let title = "Экспорт спецификации системы".to_string();
+        let description = format!(
+            "Одноразовый срез спецификации системы `{system_id}` на коммите `{}`.\n\nCapability: {}.\n\nЭто не живая синхронизация: репозиторий получает снимок на момент выхода из системы. Вливание — решение человека.",
+            system.source_sha,
+            capabilities.join(", ")
+        );
+        let mr = self
+            .open_one_merge_request(
+                &claims,
+                kind,
+                "export_system_spec",
+                OpenMergeRequestSpec { repo_id, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: &title, description: &description, is_draft: true },
+                ProvenanceMeta::default(),
+            )
+            .await?;
+        Ok(Json(ExportSystemSpecOutput { system_id, source_sha: system.source_sha, branch, commit: commit.to_string(), merge_request_id: mr.id, capabilities }))
+    }
+
     pub(crate) async fn open_change_set_impl(&self, params: OpenChangeSetParams, parts: http::request::Parts) -> Result<Json<OpenChangeSetOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         if params.title.is_empty() {

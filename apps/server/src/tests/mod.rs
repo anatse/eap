@@ -60,6 +60,7 @@ mod change_set_from_trace_tests;
 mod spec_trace_tests;
 mod spec_resolution_tests;
 mod spec_consolidation_tests;
+mod spec_export_tests;
 mod spec_adoption_preview_tests;
 mod adopt_cancelled_rows_tests;
 mod spec_approved_evidence_tests;
