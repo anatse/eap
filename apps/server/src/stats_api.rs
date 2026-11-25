@@ -12,6 +12,10 @@
 //! repositories of the scope that the caller may read, and only those. The ones the caller may not read are not counted, and the answer
 //! says how many they were, so a total is never taken for the whole subtree when it is not (SDB-D3).
 
+// The query helpers return `Response` as their error, the same ready-to-send
+// error value the handlers use.
+#![allow(clippy::result_large_err)]
+
 use crate::authn;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};

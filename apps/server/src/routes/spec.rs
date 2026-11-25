@@ -16,6 +16,9 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/repos/{id}/architecture/sources/edit", post(architecture_edit::propose_source_edit))
         // Phase 9, 9a-5: the stored OpenSpec projection -- health plus the capability/finding list.
         .route("/repos/{id}/spec", get(spec_api::get_spec))
+        // spec-consolidation: read-only preview of moving this repository's own
+        // openspec/specs into its System. It writes nothing.
+        .route("/repos/{id}/spec/consolidation-preview", get(spec_api::get_consolidation_preview))
         // Product-process definitions are read from the Git importer projection.
         .route("/repos/{id}/product-processes", get(spec_api::get_product_processes))
         .route(

@@ -11,6 +11,11 @@ tasks:
     type: test
     contexts: [ci/review-follow-up]
     command: ["cargo", "test", "--locked", "-p", "metadata", "--no-run"]
+  - id: spec-consolidation
+    type: test
+    contexts: [ci/spec-consolidation]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "spec_consolidation", "--", "--nocapture"]
   - id: metadata-tests
     type: test
     contexts: [ci/metadata-tests]

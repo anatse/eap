@@ -107,6 +107,83 @@ use spec::{validate_allocation_count, validate_allocation_prefix, FindingKind, P
 use uuid::Uuid;
 
 #[derive(Debug, Serialize)]
+pub struct ConsolidationCapabilityResponse {
+    pub key: String,
+    pub title: Option<String>,
+    pub requirement_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConsolidationRequirementResponse {
+    pub capability_key: String,
+    pub requirement_key: String,
+    pub name: String,
+    pub stable: bool,
+    pub id_issued: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConsolidationCollisionResponse {
+    pub capability_key: String,
+    pub requirement_key: Option<String>,
+    pub kind: &'static str,
+    pub detail: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConsolidationPreviewResponse {
+    pub system_id: Uuid,
+    pub spec_repo_id: Option<Uuid>,
+    pub local_source_sha: String,
+    pub system_source_sha: Option<String>,
+    pub new_capabilities: Vec<ConsolidationCapabilityResponse>,
+    pub new_requirements: Vec<ConsolidationRequirementResponse>,
+    pub identical_requirements: usize,
+    pub collisions: Vec<ConsolidationCollisionResponse>,
+}
+
+impl From<spec::ConsolidationPreview> for ConsolidationPreviewResponse {
+    fn from(preview: spec::ConsolidationPreview) -> Self {
+        Self {
+            system_id: preview.system_id,
+            spec_repo_id: preview.spec_repo_id.map(|id| id.as_uuid()),
+            local_source_sha: preview.local_source_sha,
+            system_source_sha: preview.system_source_sha,
+            new_capabilities: preview
+                .new_capabilities
+                .into_iter()
+                .map(|capability| ConsolidationCapabilityResponse { key: capability.key, title: capability.title, requirement_count: capability.requirement_count })
+                .collect(),
+            new_requirements: preview
+                .new_requirements
+                .into_iter()
+                .map(|requirement| ConsolidationRequirementResponse {
+                    capability_key: requirement.capability_key,
+                    requirement_key: requirement.requirement_key,
+                    name: requirement.name,
+                    stable: requirement.stable,
+                    id_issued: requirement.id_issued,
+                })
+                .collect(),
+            identical_requirements: preview.identical_requirements,
+            collisions: preview
+                .collisions
+                .into_iter()
+                .map(|collision| ConsolidationCollisionResponse {
+                    capability_key: collision.capability_key,
+                    requirement_key: collision.requirement_key,
+                    kind: match collision.kind {
+                        spec::ConsolidationCollisionKind::CapabilityMetadataDiffers => "capability_metadata_differs",
+                        spec::ConsolidationCollisionKind::RequirementTextDiffers => "requirement_text_differs",
+                    },
+                    detail: collision.detail,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct SpecFindingResponse {
     pub kind: FindingKind,
     pub requirement: Option<String>,
@@ -770,6 +847,49 @@ pub async fn get_spec(State(state): State<AppState>, headers: HeaderMap, Path(id
         findings,
     })
     .into_response()
+}
+
+/// `GET /repos/{id}/spec/consolidation-preview` — read-only: what moving this
+/// repository's own `openspec/specs/` into its System would involve. It never
+/// writes and never allocates an id; the transfer itself is a change in the
+/// SPEC repository with human approval.
+pub async fn get_consolidation_preview(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let memberships = match state.system_repositories.list_for_repo(repo_id).await {
+        Ok(memberships) => memberships,
+        Err(e) => return error_response(e),
+    };
+    if memberships.iter().any(|membership| membership.role == SystemRepositoryRole::Spec) {
+        return (StatusCode::BAD_REQUEST, "this repository is a System's SPEC repository; its projection is already the System's specification").into_response();
+    }
+    let systems: Vec<Uuid> = memberships.iter().map(|membership| membership.system_id.as_uuid()).collect();
+    let system_id = match systems.as_slice() {
+        [] => return (StatusCode::NOT_FOUND, "this repository is not a participant of any System, so its own spec tree is already its specification").into_response(),
+        [only] => *only,
+        several => {
+            return (
+                StatusCode::CONFLICT,
+                format!(
+                    "repository {repo_id} participates in {} Systems ({}); name the System to migrate into instead of having one guessed",
+                    several.len(),
+                    several.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")
+                ),
+            )
+                .into_response()
+        }
+    };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(system_id)), Action::Read).await {
+        return authn::forbidden(error);
+    }
+    match state.spec.consolidation_preview(repo_id, system_id).await {
+        Ok(Some(preview)) => Json(ConsolidationPreviewResponse::from(preview)).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "this repository has no own openspec/specs/ project to transfer").into_response(),
+        Err(e) => error_response(e),
+    }
 }
 
 /// Returns the latest validated product-process definitions projected from Git.

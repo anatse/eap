@@ -1935,7 +1935,7 @@ pub fn pilot_continuation_scope(repo_id: RepoId, caller: &auth::pat::AgentScope)
 /// platform, and hand the result over through `submit_proposal`. It writes no git, opens no merge
 /// request, claims and creates no task, and cannot approve anything.
 const PROPOSE_RUN_TOOLS: &[&str] = &[
-    "get_repo_tree", "get_file_content", "get_working_agreement", "list_capabilities", "get_requirement", "get_change_trace",
+    "get_repo_tree", "get_file_content", "get_working_agreement", "list_capabilities", "get_requirement", "preview_spec_consolidation", "get_change_trace",
     "find_code_references", "search_code", "semantic_search_code", "semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
     "get_tool_skills", "get_conversation_history", "list_conversation_events", "allocate_requirement_ids", "get_proposal_context",
     "submit_proposal", "request_proposal_input", "transition_agent_run", "record_agent_run_usage", "get_agent_run", "create_checkpoint",
@@ -2326,7 +2326,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "get_working_agreement",
     // Read-only: which build and schema this backend runs, so a run can tell a stale server from a bug.
     "get_backend_build_info",
-    "list_capabilities", "get_requirement", "get_impact", "list_spec_changes",
+    "list_capabilities", "get_requirement", "preview_spec_consolidation", "get_impact", "list_spec_changes",
     "get_spec_change", "get_change_trace", "list_evidence", "preview_spec_change_adoption", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "get_work_graph", "get_change_set", "list_product_process_executions", "explain_change_release",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
@@ -3850,6 +3850,22 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ListCapabilitiesOutput>, McpError> {
         self.list_capabilities_impl(params, parts).await
+    }
+
+    /// spec-consolidation: read-only preview of moving this repository's own
+    /// `openspec/specs/` into its System — what is new, what matches, which ids
+    /// are missing and which collisions a person must decide. It writes
+    /// nothing and allocates no id.
+    #[tool(
+        name = "preview_spec_consolidation",
+        description = "Preview, without writing anything, what moving this repository's own openspec/specs into its System would involve: capabilities the System lacks, requirements the System lacks with whether their id is already allocated, identical requirements, and collisions (same id with different text, same capability with different title/purpose). The transfer itself is a change in the SPEC repository with human approval; this tool only names what that change would have to resolve."
+    )]
+    async fn preview_spec_consolidation(
+        &self,
+        Parameters(params): Parameters<ConsolidationPreviewParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ConsolidationPreviewOutput>, McpError> {
+        self.preview_spec_consolidation_impl(params, parts).await
     }
 
     /// Phase 9/9c-1: resolve one stable requirement id from the projected
