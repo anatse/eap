@@ -42,14 +42,12 @@
 
 ## Одинаковый task payload
 
-Обе задачи создаются с одинаковым title и description, различие — только
-непрозрачный маркер слота, не содержащий имени руки:
+Обе задачи создаются из одного task payload: title — исходный title задачи
+`mar12` из `v1.task-texts.json` с непрозрачным маркером слота впереди,
+description — исходный description без изменений. Маркер не содержит имени руки:
 
-- compiled: `[ab-25ed22b4] Implement OpenSpec task 1.2: org agent identity (mar12)`;
-- legacy: `[ab-600ca7f8] Implement OpenSpec task 1.2: org agent identity (mar12)`.
-
-Description — исходный description задачи `mar12` из
-`v1.task-texts.json` без изменений.
+- compiled: `[ab-25ed22b4] ` + исходный title;
+- legacy: `[ab-600ca7f8] ` + исходный title.
 
 ## Порядок и повторы
 
