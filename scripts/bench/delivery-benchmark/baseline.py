@@ -262,6 +262,7 @@ def main(argv=None):
     parser.add_argument("--trial-deadline", type=float, default=5400.0)
     parser.add_argument("--poll", type=float, default=30.0)
     parser.add_argument("--grace", type=float, default=180.0, help="seconds a settled chain must stay settled before the trial is final")
+    parser.add_argument("--marker-prefix", default="dbm", help="marker prefix; a paired A/B run of one slot over two arms needs two distinct tasks")
     parser.add_argument("--worktree", help="a spare worktree for evaluate.sh (run only)")
     parser.add_argument("--evaluation-out")
     args = parser.parse_args(argv)
