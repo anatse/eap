@@ -205,6 +205,25 @@ impl AgentGateway {
             }
             accepted = Some((service, target));
         }
+        if params.action == "approval" {
+            let (event, _, _) = conversations
+                .approve_version(
+                    params.session_id,
+                    &params.intent_sha,
+                    &params.spec_sha,
+                    &params.intent_sha,
+                    &params.spec_sha,
+                    &claims.subject,
+                    kind.as_str(),
+                    &params.client_event_id,
+                    None,
+                    &serde_json::json!({}),
+                    &[],
+                )
+                .await
+                .map_err(Self::map_conversation_error)?;
+            return Ok(Json(event.into()));
+        }
         let payload = serde_json::json!({
             "action": params.action,
             "intent_sha": params.intent_sha,
