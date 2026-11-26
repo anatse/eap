@@ -160,6 +160,9 @@ pub fn render_task_context(pack: &Value, task_prompt: &str) -> Option<RenderedCo
     // Slack for the list of scope files left out for size, which is written after the scope and before the change.
     let reserved = if change_wanted == 0 { 0 } else { change_wanted.min(CHANGE_RESERVE_CHARS) + 600 };
     for file in manifest["authoritative"]["edit_scope"].as_array().into_iter().flatten() {
+        if file["reason"] == "area_directory" {
+            continue; // an area directory is not a file to read or to show
+        }
         let path = file["path"].as_str().or(file["symbol"].as_str()).unwrap_or("a file outside the path scope of the token");
         let Some(content) = file["content"].as_str().filter(|_| file["found"] == true) else {
             unreadable.push(format!("{path} ({})", file["reason"].as_str().unwrap_or("unreadable")));
