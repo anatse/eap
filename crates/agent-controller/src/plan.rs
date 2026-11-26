@@ -149,6 +149,16 @@ fn repository_relative(path: &str) -> bool {
     !path.is_empty() && !path.starts_with('/') && !path.contains('\\') && path.split('/').all(|part| !part.is_empty() && part != "..")
 }
 
+/// Whether `file` is inside the area `scope`. An entry is either one file or a directory: REQ-ACI-009 gives a task that
+/// names a workspace member (`model-core`) the member's directory, so a plan may enter any file under it without the
+/// area having to list every source file of the crate.
+fn in_area(scope: &[String], file: &str) -> bool {
+    scope.iter().any(|known| match known.strip_suffix('/') {
+        Some(directory) => file.strip_prefix(directory).is_some_and(|rest| rest.starts_with('/') && rest.len() > 1),
+        None => known == file,
+    })
+}
+
 /// The last name of `symbol` (`Worker::run` -> `run`, `run()` -> `run`) stands in `text` as a whole word.
 fn symbol_in(text: &str, symbol: &str) -> bool {
     let name = symbol.split('(').next().unwrap_or("").rsplit(['.', '#', '/']).next().unwrap_or("");
