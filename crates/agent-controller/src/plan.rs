@@ -191,6 +191,7 @@ mod tests {
             ("src/a.rs", "pub fn render_task_context() {}\nimpl Worker { fn run(&self) {} }\n"),
             ("src/b.rs", "struct Plan;\n"),
             ("src/outside.rs", "fn elsewhere() {}\n"),
+            ("crates/model-core/src/usage.rs", "fn normalize_usage() {}\n"),
         ]))
     }
 
