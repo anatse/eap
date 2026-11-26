@@ -434,6 +434,15 @@ impl AgentGateway {
                     .filter(|hit| edit_scope::repository_relative(&hit.path))
                     .map(|hit| edit_scope::LineHit { path: hit.path, line: hit.line, text: hit.text })
                     .collect();
+                // REQ-ACI-034: even a name the index cannot pin to one definition still names crates that are part of
+                // the task; its hits widen the area by member, not the file list.
+                for hit in &hits {
+                    if let Some(dir) = edit_scope::workspace_member_source_dir(&hit.path)
+                        && !symbol_area_dirs.contains(&dir)
+                    {
+                        symbol_area_dirs.push(dir);
+                    }
+                }
                 // A name found in many files is a place only where it is defined; with no definition it is a word, it is said as such and leads to no file (CF-D9, CF-D12).
                 let hits = if edit_scope::is_crowded(&hits, visible) {
                     let defining = edit_scope::defining_hits(&name, &hits, visible);
