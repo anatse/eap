@@ -647,6 +647,20 @@ mod tests {
         assert!(render_task_context(&pack(), "t").unwrap().scope_paths.is_empty());
     }
 
+    /// REQ-ACI-009: a task that names a workspace member gets the member's directory in its area. The directory is
+    /// not a file: it is neither shown nor reported as unreadable, but the plan stage accepts a file under it.
+    #[test]
+    fn a_named_workspace_member_directory_is_area_not_an_unreadable_file() {
+        let mut p = with_scope(pack());
+        p["manifest"]["authoritative"]["edit_scope"].as_array_mut().unwrap().push(json!({
+            "path": "crates/model-core/src/", "via": "workspace_member", "found": false, "source_sha": "def456", "reason": "area_directory"
+        }));
+        let rendered = render_task_context(&p, "t").unwrap();
+        assert_eq!(rendered.scope_dirs, vec!["crates/model-core/src/".to_owned()]);
+        assert!(!rendered.prompt.contains("area_directory"), "an area directory is not a file the task named");
+        assert!(!rendered.prompt.contains("crates/model-core/src/ ("), "{}", rendered.prompt);
+    }
+
     /// A pack without a scope (older platform, or no cited file) renders exactly as before.
     #[test]
     fn a_pack_without_a_scope_renders_as_before() {
