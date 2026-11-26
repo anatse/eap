@@ -154,11 +154,27 @@ impl AgentGateway {
         // REQ-ACI-034: a task of the operations change has no spec change, so its run comes here and not to v2; the
         // attempt it continues is found the same way. v1 has no edit scope, so a `no_edit` lesson names no target file.
         let previous_attempt = self.previous_attempt(run_id, &[]).await?;
+        // REQ-ACI-009: a plain task's own text names what it edits. v1 had no edit scope at all, so the worker's plan
+        // check only saw what locate had found and rejected a justified file next to it (`plan_invalid`, 2026-11-26).
+        let task_row: Option<(String, String)> = sqlx::query_as(
+            "SELECT task.title, task.description FROM agent_run run JOIN agent_task task ON task.id = run.agent_task_id WHERE run.id = $1",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.db_pool)
+        .await
+        .map_err(|e| McpError::internal_error(format!("failed to read the run's own task: {e}"), None))?;
+        let edit_scope = match task_row {
+            Some((title, description)) => {
+                let text = format!("{title}\n{description}");
+                self.edit_scope(repo_id, source_sha, &text, &serde_json::json!({}), claims).await?
+            }
+            None => Vec::new(),
+        };
         let manifest = serde_json::json!({
             "schema_version": 1,
             "run_id": run_id,
             "repository": { "id": repo_id.as_uuid(), "path": repository.path.to_string(), "source_ref": source_ref, "source_sha": source_sha },
-            "authoritative": { "specification": spec_value, "previous_attempt": previous_attempt },
+            "authoritative": { "specification": spec_value, "edit_scope": edit_scope, "previous_attempt": previous_attempt },
             "filtered": { "specification": if spec.is_some() && !spec_visible { Some("acl_or_path_scope") } else { None::<&str> } },
             "retrieval_results": Self::serialize_retrieval_results(retrieval_results)?,
             "scope": scope,
