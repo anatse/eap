@@ -467,12 +467,12 @@ impl AgentGateway {
         // REQ-ACI-034: a symbol the task names is proof that its crate is part of the task, even when the task's
         // text names only another member. Collect the members of the files the symbol/text search placed in the
         // scope; the permission path scope still decides each manifest.
-        let mut symbol_area_dirs: Vec<String> = wanted.iter()
+        symbol_area_dirs.extend(wanted.iter()
             .filter(|(_, via, _)| via.starts_with("symbol:") || via.starts_with("search:"))
-            .filter_map(|(path, _, _)| edit_scope::workspace_member_source_dir(path))
-            .collect();
+            .filter_map(|(path, _, _)| edit_scope::workspace_member_source_dir(path)));
         symbol_area_dirs.sort();
         symbol_area_dirs.dedup();
+        symbol_area_dirs.truncate(edit_scope::MAX_SCOPE_PATHS);
         let mut scope = Vec::new();
         for (path, via, anchors) in wanted {
             let in_scope = visible(&path);
