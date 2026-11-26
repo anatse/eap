@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 76572)
+Total output lines: 5691
+
 //! `GitBinaryBackend` — the launch-time `GitBackend` impl (`ARCHITECTURE.md`
 //! §6: "git binary primary at launch"). `create_repo` is Phase 0's
 //! `repos.rs` git-init + hook-install logic, moved verbatim; `list_refs`/
@@ -244,22 +247,125 @@ fi
 exit 0
 "#;
 
-/// Embeds `creds` into `url` as HTTP(S) Basic-auth (`scheme://user:pass@host/...`),
-/// the same convention this codebase already uses for PAT-authenticated
-/// remotes (`apps/server`'s own `pat_remote_url` test helper). No-op
-/// (returns `url` unchanged) when no username is set — an anonymous
-/// remote, real for a public mirror source.
-fn embed_credentials(url: &str, creds: &RemoteCredentials) -> String {
-    let Some(user) = &creds.username else {
-        return url.to_string();
-    };
+fn strip_url_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
-    match &creds.password_or_token {
-        Some(pass) => format!("{scheme}://{user}:{pass}@{rest}"),
-        None => format!("{scheme}://{user}@{rest}"),
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return url.to_string();
+    };
+    if scheme == "ssh" && !userinfo.contains(':') {
+        return url.to_string();
     }
+    format!("{scheme}://{host}{}", &rest[authority_end..])
+}
+
+fn sanitized_git_text(text: &str, remote_url: &str, credentials: &RemoteCredentials) -> String {
+    let mut sanitized = text.replace(remote_url, &strip_url_userinfo(remote_url));
+    for secret in [&credentials.username, &credentials.password_or_token].into_iter().flatten() {
+        if !secret.is_empty() {
+            sanitized = sanitized.replace(secret, "[redacted]");
+        }
+    }
+    sanitized
+}
+
+fn sanitized_git_error(text: &str, remote_url: &str, credentials: &RemoteCredentials) -> String {
+    let safe = sanitized_git_text(text, remote_url, credentials);
+    let lower = safe.to_ascii_lowercase();
+    if lower.contains("could not read username") || lower.contains("could not read password") || lower.contains("terminal prompts disabled") {
+        "credentials required: remote requires authentication".to_owned()
+    } else {
+        safe
+    }
+}
+
+fn is_ssh_remote(url: &str) -> bool {
+    url.starts_with("ssh://") || (!url.contains("://") && url.split_once('@').is_some_and(|(_, host)| host.contains(':')))
+}
+
+fn configure_remote_auth(command: &mut tokio::process::Command, credentials: &RemoteCredentials, remote_url: &str) -> Result<Option<tempfile::TempDir>> {
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS")
+        .env_remove("GIT_SSH")
+        .env_remove("GIT_SSH_COMMAND")
+        .env_remove("GIT_TRACE")
+        .env_remove("GIT_TRACE_CURL")
+        .env_remove("GIT_CURL_VERBOSE")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    if is_ssh_remote(remote_url) {
+        let (Some(private_key), Some(known_hosts)) = (&credentials.ssh_private_key, &credentials.known_hosts) else {
+            return Err(Error::InvalidInput("SSH mirror credentials required: private key and known_hosts must be configured".into()));
+        };
+        if private_key.is_empty() || known_hosts.trim().is_empty() {
+            return Err(Error::InvalidInput("SSH mirror credentials required: private key and known_hosts must be configured".into()));
+        }
+        if credentials.username.is_some() || credentials.password_or_token.is_some() {
+            return Err(Error::InvalidInput("SSH remotes require an SSH private key, not HTTPS credentials".into()));
+        }
+        let directory = tempfile::Builder::new().prefix("mirror-ssh-").tempdir().map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+        let key_path = directory.path().join("identity");
+        let known_hosts_path = directory.path().join("known_hosts");
+        std::fs::write(&key_path, private_key).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+        std::fs::write(&known_hosts_path, known_hosts).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&key_path, &known_hosts_path] {
+                let mut permissions = std::fs::metadata(path).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?.permissions();
+                permissions.set_mode(0o600);
+                std::fs::set_permissions(path, permissions).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+            }
+        }
+        let quote_path = |path: &std::path::Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+        let ssh_command = format!(
+            "ssh -F /dev/null -i {} -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={} -o GlobalKnownHostsFile=/dev/null",
+            quote_path(&key_path),
+            quote_path(&known_hosts_path)
+        );
+        command.env("GIT_SSH_COMMAND", ssh_command).env("GIT_SSH_VARIANT", "ssh");
+        return Ok(Some(directory));
+    }
+    if credentials.ssh_private_key.is_some() || credentials.known_hosts.is_some() {
+        return Err(Error::InvalidInput("SSH credentials can only be used with an SSH remote".into()));
+    }
+    let (Some(username), Some(password)) = (&credentials.username, &credentials.password_or_token) else {
+        if credentials.username.is_some() || credentials.password_or_token.is_some() {
+            return Err(Error::InvalidInput("remote credentials require both username and password/token".into()));
+        }
+        return Ok(None);
+    };
+
+    let directory = tempfile::Builder::new().prefix("mirror-askpass-").tempdir().map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+    let username_path = directory.path().join("username");
+    let password_path = directory.path().join("password");
+    let askpass_path = directory.path().join("askpass.sh");
+    std::fs::write(&username_path, username).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+    std::fs::write(&password_path, password).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+    std::fs::write(
+        &askpass_path,
+        "#!/bin/sh\ncase \"$1\" in\n  *sername*) cat \"$MIRROR_ASKPASS_USERNAME_FILE\" ;;\n  *assword*) cat \"$MIRROR_ASKPASS_PASSWORD_FILE\" ;;\n  *) exit 1 ;;\nesac\n",
+    )
+    .map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode) in [(&username_path, 0o600), (&password_path, 0o600), (&askpass_path, 0o700)] {
+            let mut permissions = std::fs::metadata(path).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?.permissions();
+            permissions.set_mode(mode);
+            std::fs::set_permissions(path, permissions).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+        }
+    }
+    command
+        .env("GIT_ASKPASS", &askpass_path)
+        .env("MIRROR_ASKPASS_USERNAME_FILE", username_path)
+        .env("MIRROR_ASKPASS_PASSWORD_FILE", password_path);
+    Ok(Some(directory))
 }
 
 fn install_hook(bare_repo_path: &std::path::Path, name: &str, body: &str) -> std::io::Result<()> {
@@ -386,11 +492,12 @@ async fn write_blob_at(dir: &std::path::Path, index_path: &std::path::Path, path
 
 pub struct GitBinaryBackend<S> {
     storage: S,
+    git_binary: std::path::PathBuf,
 }
 
 impl<S: RepositoryStorage> GitBinaryBackend<S> {
     pub fn new(storage: S) -> Self {
-        Self { storage }
+        Self { storage, git_binary: "git".into() }
     }
 
     /// Reads what `rebase`'s per-commit replay needs: the commit's own
@@ -1799,1764 +1906,7 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
 
             let merge = self.merge_trees(id, parent, onto_tip.clone(), commit.clone(), MergeStrategy::Ort).await?;
             if !merge.conflicts.is_empty() {
-                return Ok(RebaseOutcome::ConflictAt {
-                    new_tip_before_conflict: last_completed_tip,
-                    conflicting_commit: commit,
-                    conflicts: merge.conflicts,
-                });
-            }
-
-            let new_commit = self.create_commit(id, merge.tree, &[onto_tip.clone()], author, &message).await?;
-            onto_tip = new_commit.clone();
-            last_completed_tip = Some(new_commit);
-        }
-
-        Ok(RebaseOutcome::Completed { new_tip: onto_tip })
-    }
-
-    /// Implemented for P2-4. `git fetch <source-repo-path> <source_ref>:<dest_ref>`,
-    /// run against `target_id`'s bare repo directory — a same-host,
-    /// filesystem-path "remote", no working tree, no credentials (both
-    /// repos are already on this same storage root). `source_ref`/
-    /// `dest_ref` are full ref names (e.g. `refs/heads/main`,
-    /// `refs/mr-source/<uuid>`) — this is a thin wrapper over `git fetch`'s
-    /// own refspec syntax, not a branch-name-only convenience method.
-    async fn import_ref(&self, target_id: RepoId, source_id: RepoId, source_ref: &str, dest_ref: &str) -> Result<Oid> {
-        let target_dir = self.storage.repo_dir(target_id);
-        let source_dir = self.storage.repo_dir(source_id);
-
-        let refspec = format!("{source_ref}:{dest_ref}");
-        let output = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "fetch", "--no-tags", "--", source_dir.to_str().ok_or_else(|| Error::Other("source repo path is not valid UTF-8".to_string()))?, &refspec])
-            .current_dir(&target_dir)
-            .output()
-            .await?;
-        if !output.status.success() {
-            return Err(Error::Other(format!(
-                "git fetch {source_dir:?} {refspec} (into {target_dir:?}) failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-
-        let rev_parse = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "rev-parse", dest_ref])
-            .current_dir(&target_dir)
-            .output()
-            .await?;
-        if !rev_parse.status.success() {
-            return Err(Error::Other(format!(
-                "git rev-parse {dest_ref} in {target_dir:?} failed after a successful fetch: {}",
-                String::from_utf8_lossy(&rev_parse.stderr)
-            )));
-        }
-        Oid::new(String::from_utf8_lossy(&rev_parse.stdout).trim().to_string())
-    }
-
-    async fn gc(&self, id: RepoId) -> Result<()> {
-        let dir = self.storage.repo_dir(id);
-        let output = tokio::process::Command::new("git").args(["--git-dir", ".", "gc"]).current_dir(&dir).output().await?;
-        if !output.status.success() {
-            return Err(Error::Other(format!("git gc in {dir:?} failed: {}", String::from_utf8_lossy(&output.stderr))));
-        }
-        Ok(())
-    }
-
-    /// Real pull-mirror/fork-sync fetch (P1-8, P3-7): `git fetch` from
-    /// `remote_url` directly into this repo's own branch/tag refs. Same
-    /// abstraction level as [`GitBackend::update_ref`] — a raw git
-    /// primitive, no hooks fired (hooks are a `receive-pack`-specific
-    /// mechanism this crate must never depend on, §4.1). The caller
-    /// (`apps/server::mirror_scheduler`) is expected to publish the
-    /// returned [`FetchReport`]'s ref updates through the same outbox
-    /// path a real push uses, if downstream systems (indexer, webhooks)
-    /// should see them — this method's only job is the fetch itself.
-    ///
-    /// `+refs/heads/*:refs/heads/*` and `+refs/tags/*:refs/tags/*` (force
-    /// updates, `--prune`): a pull-mirror's local branches/tags are meant
-    /// to track the remote's exactly, including deletions — unlike a
-    /// normal fetch into a developer's own clone, which never force-moves
-    /// their own branches.
-    async fn fetch_from_remote(&self, id: RepoId, remote_url: &str, creds: RemoteCredentials) -> Result<FetchReport> {
-        let dir = self.storage.repo_dir(id);
-        let url = embed_credentials(remote_url, &creds);
-
-        let before = self.list_refs(id).await?;
-
-        let output = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "fetch", "--prune", &url, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"])
-            .current_dir(&dir)
-            .output()
-            .await?;
-        if !output.status.success() {
-            return Err(Error::Other(format!(
-                "git fetch {remote_url} into {dir:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-
-        let after = self.list_refs(id).await?;
-        let before_by_name: std::collections::HashMap<&str, &Oid> = before.iter().map(|r| (r.name.as_str(), &r.target)).collect();
-        let zero = Oid::new("0".repeat(40)).expect("a zero oid is valid hex, matching this codebase's own ref-creation convention (apps/server::refs::tests::ZERO)");
-
-        let updated_refs = after
-            .iter()
-            .filter_map(|r| match before_by_name.get(r.name.as_str()) {
-                Some(old) if **old == r.target => None,
-                Some(old) => Some(RefUpdate { name: r.name.clone(), old: (*old).clone(), new: r.target.clone() }),
-                None => Some(RefUpdate { name: r.name.clone(), old: zero.clone(), new: r.target.clone() }),
-            })
-            .collect();
-
-        Ok(FetchReport { updated_refs })
-    }
-
-    /// Phase 5 (P5-3, geo-replication): the real implementation this
-    /// method never had — `MirrorDirection::Push` existed in the schema
-    /// since P3-T7 with nothing behind it (`mirror_scheduler.rs`'s own
-    /// loop explicitly skips any non-`Pull` row, and `apps/server::mirrors`'
-    /// `create_mirror` route only ever constructs `Pull`). Found live
-    /// while scoping this phase's own P5-3 task, corrected here rather
-    /// than left as an unimplemented placeholder a real caller could
-    /// still hit.
-    ///
-    /// Mirrors `fetch_from_remote`'s own before/after diffing shape,
-    /// just aimed at the *remote's* ref list instead of this repo's
-    /// local one (`git ls-remote`, since there is no local view of the
-    /// far side's refs) — same reasoning, same `RefUpdate` output shape,
-    /// so callers (the mirror scheduler, and now a region's own
-    /// replication driver) don't need two different result shapes for
-    /// what is conceptually the same "these refs moved" report.
-    async fn push_to_remote(&self, id: RepoId, remote_url: &str, creds: RemoteCredentials, refspecs: &[RefSpec]) -> Result<PushReport> {
-        let dir = self.storage.repo_dir(id);
-        let url = embed_credentials(remote_url, &creds);
-
-        let before = ls_remote(&url, &dir).await?;
-
-        let mut args = vec!["--git-dir".to_string(), ".".to_string(), "push".to_string(), url.clone()];
-        args.extend(refspecs.iter().map(|r| r.0.clone()));
-
-        let output = tokio::process::Command::new("git").args(&args).current_dir(&dir).output().await?;
-        if !output.status.success() {
-            return Err(Error::Other(format!("git push to {remote_url} from {dir:?} failed: {}", String::from_utf8_lossy(&output.stderr))));
-        }
-
-        let after = ls_remote(&url, &dir).await?;
-        let before_by_name: std::collections::HashMap<&str, &Oid> = before.iter().map(|(name, oid)| (name.as_str(), oid)).collect();
-        let zero = Oid::new("0".repeat(40)).expect("a zero oid is valid hex, matching this codebase's own ref-creation convention (apps/server::refs::tests::ZERO)");
-
-        let updated_refs = after
-            .iter()
-            .filter_map(|(name, oid)| match before_by_name.get(name.as_str()) {
-                Some(old) if **old == *oid => None,
-                Some(old) => Some(RefUpdate { name: name.clone(), old: (*old).clone(), new: oid.clone() }),
-                None => Some(RefUpdate { name: name.clone(), old: zero.clone(), new: oid.clone() }),
-            })
-            .collect();
-
-        Ok(PushReport { updated_refs })
-    }
-}
-
-/// `git ls-remote --heads --tags <url>`, parsed into `(ref name, oid)`
-/// pairs — the only way to see a *remote's* own current ref state (there
-/// is no local copy of it, unlike this repo's own refs). Run from `dir`
-/// so a relative/embedded-credential `url` resolves the same way the
-/// push/fetch commands above do; `<url> <ref>`-per-line is `ls-remote`'s
-/// own real, stable output format, not scraped from human-oriented text.
-async fn ls_remote(url: &str, dir: &std::path::Path) -> Result<Vec<(String, Oid)>> {
-    let output = tokio::process::Command::new("git").args(["ls-remote", "--heads", "--tags", url]).current_dir(dir).output().await?;
-    if !output.status.success() {
-        return Err(Error::Other(format!("git ls-remote {url} failed: {}", String::from_utf8_lossy(&output.stderr))));
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let (sha, name) = line.split_once('\t')?;
-            Some(Oid::new(sha.to_string()).map(|oid| (name.to_string(), oid)))
-        })
-        .collect::<Result<Vec<_>>>()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::FileMode;
-    use std::time::Duration;
-    use storage::{LocalFilesystemRepositoryStorage, QuorumRepositoryStorage};
-
-    async fn run_git(args: &[&str], cwd: &std::path::Path) {
-        let status = tokio::process::Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .status()
-            .await
-            .unwrap_or_else(|e| panic!("failed to spawn git {args:?}: {e}"));
-        assert!(status.success(), "git {args:?} in {} failed", cwd.display());
-    }
-
-    async fn git_stdout(args: &[&str], cwd: &std::path::Path) -> String {
-        let output = tokio::process::Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .await
-            .unwrap_or_else(|e| panic!("failed to spawn git {args:?}: {e}"));
-        assert!(output.status.success(), "git {args:?} in {} failed: {}", cwd.display(), String::from_utf8_lossy(&output.stderr));
-        String::from_utf8(output.stdout).unwrap().trim().to_string()
-    }
-
-    fn repo_id() -> RepoId {
-        RepoId::generate()
-    }
-
-    #[tokio::test]
-    async fn create_repo_makes_a_bare_repo_with_the_hook_installed() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-
-        backend.create_repo(id).await.unwrap();
-
-        let dir = storage.repo_dir(id);
-        assert!(dir.join("HEAD").exists(), "git init --bare should have created a bare repo");
-        for name in ["pre-receive", "post-receive", "reference-transaction"] {
-            let hook = dir.join("hooks").join(name);
-            assert!(hook.exists(), "{name} hook should be installed");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(&hook).unwrap().permissions().mode();
-                assert_eq!(mode & 0o111, 0o111, "{name} hook should be executable");
-            }
-        }
-    }
-
-    /// P4-3: real git partial-clone support is opt-in server-side, gated
-    /// behind these exact two config keys (verified live before this
-    /// function existed — see `tasks/phase-4-context.md`'s own kickoff
-    /// entry) — a fresh bare repo must have both set, or `--filter=...`
-    /// silently degrades to a full clone with no error at all.
-    #[tokio::test]
-    async fn create_repo_enables_partial_clone_support() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-
-        backend.create_repo(id).await.unwrap();
-
-        let dir = storage.repo_dir(id);
-        let config = std::fs::read_to_string(dir.join("config")).unwrap();
-        assert!(config.contains("allowFilter = true"), "config should have uploadpack.allowFilter set:\n{config}");
-        assert!(
-            config.contains("allowReachableSHA1InWant = true"),
-            "config should have uploadpack.allowReachableSHA1InWant set (needed for the post-clone lazy blob fetch, not just the initial pack):\n{config}"
-        );
-    }
-
-    #[tokio::test]
-    async fn list_refs_matches_a_real_push_made_via_the_git_cli() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("f.txt"), b"hi\n").unwrap();
-        run_git(&["add", "f.txt"], work.path()).await;
-        run_git(&["commit", "-m", "c1"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-
-        let refs = backend.list_refs(id).await.unwrap();
-        assert_eq!(refs.len(), 1);
-        assert_eq!(refs[0].name, "refs/heads/main");
-
-        let output = tokio::process::Command::new("git")
-            .args(["rev-parse", "main"])
-            .current_dir(&bare_path)
-            .output()
-            .await
-            .unwrap();
-        let expected = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        assert_eq!(refs[0].target.as_str(), expected);
-    }
-
-    #[tokio::test]
-    async fn update_ref_cas_rejects_a_stale_old_value() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("f.txt"), b"hi\n").unwrap();
-        run_git(&["add", "f.txt"], work.path()).await;
-        run_git(&["commit", "-m", "c1"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-
-        let refs = backend.list_refs(id).await.unwrap();
-        let real_current = refs[0].target.clone();
-        // A real, plausible-but-wrong sha -- deliberately *not* the
-        // all-zeros sentinel (that now means "must not exist yet," a
-        // different rejection reason entirely, see `update_ref`'s own
-        // doc), so this test keeps exercising a genuine CAS mismatch
-        // against an existing ref, not the newer "ref already exists"
-        // path a zero `old` would hit instead.
-        let wrong_old = Oid::new("f".repeat(40)).unwrap();
-        let new = Oid::new("1".repeat(40)).unwrap();
-
-        let err = backend
-            .update_ref(id, "refs/heads/main", wrong_old, new)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::Other(_)), "a stale CAS old-value should be rejected, got {err:?}");
-
-        // Untouched: still at the real current value.
-        let refs_after = backend.list_refs(id).await.unwrap();
-        assert_eq!(refs_after[0].target, real_current);
-    }
-
-    #[tokio::test]
-    async fn update_ref_is_idempotent_when_already_at_new() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("f.txt"), b"hi\n").unwrap();
-        run_git(&["add", "f.txt"], work.path()).await;
-        run_git(&["commit", "-m", "c1"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-
-        let refs = backend.list_refs(id).await.unwrap();
-        let current = refs[0].target.clone();
-        let bogus_old = Oid::new("0".repeat(40)).unwrap();
-
-        // `new` already equals the current value — must succeed as a
-        // no-op, per the trait's idempotency contract (§4.3), even though
-        // `old` doesn't match what's actually on disk.
-        backend
-            .update_ref(id, "refs/heads/main", bogus_old, current)
-            .await
-            .expect("a duplicate delivery that already landed should be Ok(()), not a CAS conflict");
-    }
-
-    /// The real git wire-protocol "all-zeros old-oid means create a new
-    /// ref" convention, now supported by this trait method too (Phase 7,
-    /// 7A's own real need: `propose_file_change` must create a fresh
-    /// branch, never overwrite an existing one). Proven both directions:
-    /// creating a genuinely new ref succeeds, and the identical call
-    /// against a name that already exists is rejected rather than
-    /// silently overwriting it.
-    #[tokio::test]
-    async fn update_ref_with_all_zero_old_creates_a_new_ref_but_refuses_to_overwrite_an_existing_one() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("f.txt"), b"hi\n").unwrap();
-        run_git(&["add", "f.txt"], work.path()).await;
-        run_git(&["commit", "-m", "c1"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-
-        let refs = backend.list_refs(id).await.unwrap();
-        let commit = refs[0].target.clone();
-        let zero = Oid::new("0".repeat(40)).unwrap();
-
-        // A genuinely new ref: must succeed.
-        backend.update_ref(id, "refs/heads/proposed", zero.clone(), commit.clone()).await.expect("creating a brand-new ref should succeed");
-        let refs_after = backend.list_refs(id).await.unwrap();
-        assert!(refs_after.iter().any(|r| r.name == "refs/heads/proposed" && r.target == commit), "the new ref should now exist and point at the requested commit");
-
-        // A second, real commit -- the "already exists" rejection below
-        // must fail for a *different* reason than the idempotency
-        // short-circuit (`update_ref_is_idempotent_when_already_at_new`'s
-        // own case), so `new` here deliberately differs from what's
-        // already at `refs/heads/proposed`.
-        std::fs::write(work.path().join("g.txt"), b"second\n").unwrap();
-        run_git(&["add", "g.txt"], work.path()).await;
-        run_git(&["commit", "-m", "c2"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-        let second_commit = backend.list_refs(id).await.unwrap().iter().find(|r| r.name == "refs/heads/main").unwrap().target.clone();
-
-        // The same "create" call again, same ref name, a different
-        // target: must be rejected, not silently overwrite whatever's
-        // there -- this is the structural property `propose_file_change`
-        // leans on to never clobber an existing branch, protected or not.
-        let err = backend.update_ref(id, "refs/heads/proposed", zero, second_commit).await.unwrap_err();
-        assert!(matches!(err, Error::Other(_)), "creating a ref that already exists should be rejected, got {err:?}");
-    }
-
-    /// NF-16's own real, found-live bug: `new` all-zero used to write the
-    /// literal all-zero sha as the ref's own *target* (a real `Change::
-    /// Update`, since nothing distinguished this case before) rather
-    /// than actually deleting it — this trait method had simply never
-    /// had a real caller needing deletion before `branches::
-    /// delete_branch`. Proves the real, fixed behavior: the ref is
-    /// genuinely gone from `list_refs`, not left pointing at a
-    /// nonexistent object; a stale `old` is CAS-rejected exactly like a
-    /// stale update would be; deleting an already-gone ref is a harmless
-    /// idempotent no-op, matching `update_ref`'s own established
-    /// "duplicate delivery is success" contract for creates/updates.
-    #[tokio::test]
-    async fn update_ref_with_all_zero_new_deletes_the_ref_for_real() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("f.txt"), b"hi\n").unwrap();
-        run_git(&["add", "f.txt"], work.path()).await;
-        run_git(&["commit", "-m", "c1"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-        run_git(&["checkout", "-q", "-b", "doomed"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "doomed"], work.path()).await;
-        let stale_commit = backend.list_refs(id).await.unwrap().iter().find(|r| r.name == "refs/heads/doomed").unwrap().target.clone();
-
-        // A genuinely different, real commit on `doomed` itself -- so the
-        // "stale old" used below is a real oid this ref itself once was
-        // at, not just a different branch's own unrelated tip (which
-        // `main` still happens to share with `doomed`'s first commit
-        // here, and would prove nothing about CAS).
-        std::fs::write(work.path().join("g.txt"), b"second\n").unwrap();
-        run_git(&["add", "g.txt"], work.path()).await;
-        run_git(&["commit", "-m", "c2"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "doomed"], work.path()).await;
-        let commit = backend.list_refs(id).await.unwrap().iter().find(|r| r.name == "refs/heads/doomed").unwrap().target.clone();
-        let zero = Oid::new("0".repeat(40)).unwrap();
-
-        // A stale `old` must be CAS-rejected, not silently accepted.
-        let err = backend.update_ref(id, "refs/heads/doomed", stale_commit, zero.clone()).await.unwrap_err();
-        assert!(matches!(err, Error::Other(_)), "a stale old value must reject the delete, got {err:?}");
-        assert!(backend.list_refs(id).await.unwrap().iter().any(|r| r.name == "refs/heads/doomed"), "the rejected delete must not have touched the ref");
-
-        backend.update_ref(id, "refs/heads/doomed", commit, zero.clone()).await.expect("a real, CAS-matched delete should succeed");
-        let refs_after = backend.list_refs(id).await.unwrap();
-        assert!(
-            refs_after.iter().all(|r| r.name != "refs/heads/doomed"),
-            "the ref must be genuinely gone, not left pointing at the literal all-zero sha: {refs_after:?}"
-        );
-
-        // Idempotent: deleting an already-gone ref is success, not an error.
-        backend.update_ref(id, "refs/heads/doomed", zero.clone(), zero).await.expect("deleting an already-deleted ref should be a harmless no-op");
-    }
-
-    /// P1-7's actual use of `merge_base`: three real relationships, all
-    /// against real commits in a real repo — a straight-line ancestor
-    /// (fast-forward), two commits that diverged from a shared parent
-    /// (neither is an ancestor of the other, the force-push case), and two
-    /// commits with genuinely no shared history at all (`--orphan`, the
-    /// case `git merge-base` itself errors on).
-    #[tokio::test]
-    async fn merge_base_matches_real_ancestry_including_divergent_and_unrelated_history() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("f.txt"), b"c1\n").unwrap();
-        run_git(&["add", "f.txt"], work.path()).await;
-        run_git(&["commit", "-m", "c1"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-        let c1 = rev_parse(work.path(), "main").await;
-
-        // c2: a straight fast-forward child of c1, on main.
-        std::fs::write(work.path().join("f.txt"), b"c2\n").unwrap();
-        run_git(&["commit", "-am", "c2"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-        let c2 = rev_parse(work.path(), "main").await;
-
-        // c3: a sibling of c2, also a direct child of c1 but on its own
-        // branch — pushed as "feature" so both diverging tips are real
-        // objects in the bare repo, sharing exactly one common ancestor: c1.
-        run_git(&["checkout", "-b", "feature", &c1], work.path()).await;
-        std::fs::write(work.path().join("f.txt"), b"c3\n").unwrap();
-        run_git(&["commit", "-am", "c3"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "feature"], work.path()).await;
-        let c3 = rev_parse(work.path(), "feature").await;
-
-        // c4: no shared history with anything above at all.
-        run_git(&["checkout", "--orphan", "unrelated"], work.path()).await;
-        run_git(&["rm", "-rf", "."], work.path()).await;
-        std::fs::write(work.path().join("g.txt"), b"c4\n").unwrap();
-        run_git(&["add", "g.txt"], work.path()).await;
-        run_git(&["commit", "-m", "c4"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "unrelated"], work.path()).await;
-        let c4 = rev_parse(work.path(), "unrelated").await;
-
-        let base_c1_c2 = backend.merge_base(id, Oid::new(c1.clone()).unwrap(), Oid::new(c2.clone()).unwrap(), None).await.unwrap();
-        assert_eq!(base_c1_c2.as_str(), c1, "c1 is a direct ancestor of c2 — the fast-forward case");
-
-        let base_c2_c3 = backend.merge_base(id, Oid::new(c2.clone()).unwrap(), Oid::new(c3.clone()).unwrap(), None).await.unwrap();
-        assert_eq!(base_c2_c3.as_str(), c1, "c2 and c3 diverged at c1 — neither is the other's ancestor");
-        assert_ne!(base_c2_c3.as_str(), c2, "the merge-base of diverged siblings must not be either sibling");
-        assert_ne!(base_c2_c3.as_str(), c3, "the merge-base of diverged siblings must not be either sibling");
-
-        let unrelated = backend.merge_base(id, Oid::new(c1).unwrap(), Oid::new(c4).unwrap(), None).await;
-        assert!(unrelated.is_err(), "two commits with no shared history must not produce a merge-base");
-    }
-
-    async fn rev_parse(cwd: &std::path::Path, rev: &str) -> String {
-        let output = tokio::process::Command::new("git")
-            .args(["rev-parse", rev])
-            .current_dir(cwd)
-            .output()
-            .await
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
-    /// Pushes `commit_count` commits to `bare_path`'s `main`, each adding a
-    /// `blob_bytes`-sized unique blob — real content, real size, so a
-    /// "marginal storage independent of parent size" assertion is actually
-    /// measuring something.
-    /// A tiny xorshift PRNG, seeded per-file -- git's delta compression and
-    /// zlib both crush a single repeated byte (or any low-entropy pattern)
-    /// down to near-nothing, which would make a "this repo is meaningfully
-    /// bigger on disk" fixture assertion false regardless of how many
-    /// commits it has. Pseudo-random, incompressible-enough bytes are what
-    /// make the resulting on-disk size actually track content size.
-    fn pseudo_random_bytes(seed: u64, len: usize) -> Vec<u8> {
-        let mut state = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(1);
-        (0..len)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (state & 0xFF) as u8
-            })
-            .collect()
-    }
-
-    async fn seed_with_commits(bare_path: &std::path::Path, commit_count: usize, blob_bytes: usize) {
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        for i in 0..commit_count {
-            std::fs::write(work.path().join(format!("f{i}.bin")), pseudo_random_bytes(i as u64 + 1, blob_bytes))
-                .unwrap();
-            run_git(&["add", &format!("f{i}.bin")], work.path()).await;
-            run_git(&["commit", "-m", &format!("c{i}")], work.path()).await;
-        }
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-    }
-
-    fn dir_size_bytes(dir: &std::path::Path) -> u64 {
-        let mut total = 0u64;
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    total += dir_size_bytes(&path);
-                } else if let Ok(meta) = entry.metadata() {
-                    total += meta.len();
-                }
-            }
-        }
-        total
-    }
-
-    /// A real clone of the *fork itself* sees the network root's full
-    /// history, with the fork never having a local copy of any of it —
-    /// proof that `objects/info/alternates` (not a copy made at fork-creation
-    /// time) is what makes the parent's history visible.
-    #[tokio::test]
-    async fn a_fork_transparently_serves_the_network_roots_history_via_alternates() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let network_root = repo_id();
-        backend.create_repo(network_root).await.unwrap();
-        let network_root_dir = storage.repo_dir(network_root);
-        seed_with_commits(&network_root_dir, 3, 64).await;
-        let upstream_head = rev_parse(&network_root_dir, "main").await;
-
-        let fork = repo_id();
-        backend.create_repo_as_fork(fork, network_root).await.unwrap();
-        let fork_dir = storage.repo_dir(fork);
-
-        // Real `git log` against the fork's own (otherwise-empty) bare
-        // directory must resolve the network root's commit, purely via
-        // `objects/info/alternates` -- nothing was copied at fork-creation
-        // time (`create_repo_as_fork` never invokes `git fetch`/`git clone`).
-        let log = tokio::process::Command::new("git")
-            .args(["log", "--oneline", &upstream_head])
-            .current_dir(&fork_dir)
-            .output()
-            .await
-            .unwrap();
-        assert!(
-            log.status.success(),
-            "the fork should resolve the network root's history via alternates: {}",
-            String::from_utf8_lossy(&log.stderr)
-        );
-
-        // And the specific commit object must genuinely not be a local
-        // loose object inside the fork's own store -- confirming this is
-        // resolution through alternates, not a copy that happens to exist.
-        let loose_object_path =
-            fork_dir.join("objects").join(&upstream_head[0..2]).join(&upstream_head[2..]);
-        assert!(
-            !loose_object_path.exists(),
-            "the fork must not hold its own copy of the network root's commit object"
-        );
-    }
-
-    /// The other half of the same property: a push *to the fork* only ever
-    /// adds objects to the fork's own store.
-    #[tokio::test]
-    async fn a_push_to_a_fork_writes_only_the_forks_own_unique_objects() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let network_root = repo_id();
-        backend.create_repo(network_root).await.unwrap();
-        let network_root_dir = storage.repo_dir(network_root);
-        seed_with_commits(&network_root_dir, 3, 64).await;
-
-        let fork = repo_id();
-        backend.create_repo_as_fork(fork, network_root).await.unwrap();
-        let fork_dir = storage.repo_dir(fork);
-
-        // Clone the fork (sees the network root's history via alternates,
-        // per the test above), add one new fork-unique commit, push it
-        // back to the fork.
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["clone", fork_dir.to_str().unwrap(), work.path().to_str().unwrap()], root.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("fork-only.txt"), b"only on the fork\n").unwrap();
-        run_git(&["add", "fork-only.txt"], work.path()).await;
-        run_git(&["commit", "-m", "fork-unique commit"], work.path()).await;
-        run_git(&["push", "origin", "main"], work.path()).await;
-
-        // Real `git repack -a -d` collects loose objects into one pack, so
-        // an object count taken straight after a push is stable and not an
-        // artifact of git's loose-vs-packed storage choice for a single
-        // small commit.
-        let count = tokio::process::Command::new("git")
-            .args(["count-objects"])
-            .current_dir(&fork_dir)
-            .output()
-            .await
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&count.stdout);
-        let objects: u64 = stdout.split_whitespace().next().unwrap().parse().unwrap();
-        // Exactly one new commit + one new tree + one new blob = 3 new
-        // objects, none of the network root's own (commit, tree, blob)-per-seed-commit
-        // history duplicated into the fork's store.
-        assert_eq!(objects, 3, "the fork's own store should hold only the 3 objects its own push actually added");
-    }
-
-    /// **P1-8's actual DoD**: fork-creation time and marginal storage are
-    /// roughly constant regardless of the parent's size — proven by
-    /// forking two parent repos of clearly different real sizes and
-    /// measuring both properties directly, not asserting on an assumption
-    /// about how `create_repo_as_fork` is implemented.
-    #[tokio::test]
-    async fn fork_creation_time_and_marginal_storage_are_constant_across_parent_sizes() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-
-        let small_parent = repo_id();
-        backend.create_repo(small_parent).await.unwrap();
-        seed_with_commits(&storage.repo_dir(small_parent), 2, 256).await;
-
-        let large_parent = repo_id();
-        backend.create_repo(large_parent).await.unwrap();
-        // Real bare repos carry a roughly constant baseline (git's own
-        // sample hooks, config, refs/, etc.) regardless of content, so the
-        // large fixture needs enough real content to swamp that baseline,
-        // not just be "somewhat bigger."
-        seed_with_commits(&storage.repo_dir(large_parent), 60, 16_384).await;
-
-        let small_parent_size = dir_size_bytes(&storage.repo_dir(small_parent));
-        let large_parent_size = dir_size_bytes(&storage.repo_dir(large_parent));
-        assert!(
-            large_parent_size > small_parent_size * 5,
-            "the fixture itself must actually differ in size for this test to prove anything: \
-             small={small_parent_size} bytes, large={large_parent_size} bytes"
-        );
-
-        let fork_of_small = repo_id();
-        let start = std::time::Instant::now();
-        backend.create_repo_as_fork(fork_of_small, small_parent).await.unwrap();
-        let small_fork_creation_time = start.elapsed();
-
-        let fork_of_large = repo_id();
-        let start = std::time::Instant::now();
-        backend.create_repo_as_fork(fork_of_large, large_parent).await.unwrap();
-        let large_fork_creation_time = start.elapsed();
-
-        let fork_of_small_size = dir_size_bytes(&storage.repo_dir(fork_of_small));
-        let fork_of_large_size = dir_size_bytes(&storage.repo_dir(fork_of_large));
-
-        // The load-bearing assertion: both forks' own on-disk size is small
-        // and near-identical, regardless of a >10x difference between their
-        // parents -- exactly what "no objects copied, only alternates +
-        // hooks + a marker file" predicts.
-        assert!(
-            fork_of_large_size < fork_of_small_size + 4096,
-            "a fork of the large parent must not cost meaningfully more disk than a fork of the small one: \
-             fork_of_small={fork_of_small_size} bytes, fork_of_large={fork_of_large_size} bytes"
-        );
-        assert!(
-            fork_of_large_size < large_parent_size / 10,
-            "a fork must cost a small fraction of its parent's actual size, not scale with it: \
-             fork={fork_of_large_size} bytes, parent={large_parent_size} bytes"
-        );
-
-        // Creation time: both are just `git init --bare` + two small file
-        // writes, so neither should be slow, and the large-parent fork
-        // should not be meaningfully slower than the small-parent one.
-        assert!(
-            small_fork_creation_time < Duration::from_secs(2) && large_fork_creation_time < Duration::from_secs(2),
-            "fork creation should be fast regardless of parent size: small={small_fork_creation_time:?}, large={large_fork_creation_time:?}"
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // P2-0: merge_trees / create_commit
-    // ------------------------------------------------------------------
-
-    /// Runs `scripts/bench/generate_merge_corpus.sh` with `bare_path`
-    /// (which must not already exist -- `create_repo` is deliberately
-    /// *not* called first, since the script does its own `git init
-    /// --bare`) as the target, so this test exercises the exact same
-    /// corpus P2-1's gitoxide bench will run against, rather than a
-    /// second, independently hand-rolled one in Rust that might not
-    /// stress the same cases. The script self-checks the crisscross
-    /// scenario's own construction (`git merge-base --all` must return
-    /// exactly two) and exits non-zero if it doesn't hold.
-    async fn build_merge_corpus(bare_path: &std::path::Path) {
-        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/bench/generate_merge_corpus.sh");
-        let output = tokio::process::Command::new("sh")
-            .arg(&script)
-            .arg(bare_path)
-            .output()
-            .await
-            .unwrap_or_else(|e| panic!("failed to spawn {}: {e}", script.display()));
-        assert!(
-            output.status.success(),
-            "generate_merge_corpus.sh failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    async fn scenario_oids(bare_path: &std::path::Path, scenario: &str) -> (Oid, Oid, Oid) {
-        let base = rev_parse(bare_path, &format!("{scenario}-base")).await;
-        let ours = rev_parse(bare_path, &format!("{scenario}-ours")).await;
-        let theirs = rev_parse(bare_path, &format!("{scenario}-theirs")).await;
-        (Oid::new(base).unwrap(), Oid::new(ours).unwrap(), Oid::new(theirs).unwrap())
-    }
-
-    #[tokio::test]
-    async fn merge_trees_produces_a_clean_merge_matching_reference_git() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        let bare_path = storage.repo_dir(id);
-        build_merge_corpus(&bare_path).await;
-
-        let (base, ours, theirs) = scenario_oids(&bare_path, "clean").await;
-
-        let result = backend.merge_trees(id, base, ours.clone(), theirs.clone(), MergeStrategy::Ort).await.unwrap();
-        assert!(result.conflicts.is_empty(), "disjoint-file changes must not conflict: {:?}", result.conflicts);
-
-        // The resulting tree must actually contain both sides' additions
-        // -- not just "no conflicts reported", but the real merged content.
-        let ls_tree = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "ls-tree", "--name-only", "-r", result.tree.as_str()])
-            .current_dir(&bare_path)
-            .output()
-            .await
-            .unwrap();
-        let names = String::from_utf8_lossy(&ls_tree.stdout);
-        assert!(names.contains("shared.txt") && names.contains("ours.txt") && names.contains("theirs.txt"), "merged tree should contain all three files, got: {names}");
-
-        // fsck-clean, the DoD's own wording -- a merge commit pointing at
-        // this tree, reachable from a real ref, must pass a real fsck.
-        let commit = backend
-            .create_commit(id, result.tree, &[ours, theirs], Signature { name: "Test".into(), email: "test@example.com".into() }, "merge clean")
-            .await
-            .unwrap();
-        run_git(&["update-ref", "refs/heads/clean-merged", commit.as_str()], &bare_path).await;
-        run_git(&["fsck", "--full", "--strict"], &bare_path).await;
-    }
-
-    #[tokio::test]
-    async fn merge_trees_reports_conflicts_without_corrupting_anything() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        let bare_path = storage.repo_dir(id);
-        build_merge_corpus(&bare_path).await;
-
-        let (base, ours, theirs) = scenario_oids(&bare_path, "conflict").await;
-
-        let result = backend.merge_trees(id, base, ours.clone(), theirs.clone(), MergeStrategy::Ort).await.unwrap();
-        assert_eq!(result.conflicts, vec!["f.txt".to_string()], "both sides changed the same line of f.txt");
-
-        // A real tree (with conflict markers embedded) is still produced
-        // -- git merge-tree's own contract. Confirm it's a genuine,
-        // readable tree object (`cat-file -t`/`-p`, not `update-ref` --
-        // a ref must point at a commit-ish, not a bare tree, so that's
-        // not a meaningful check here).
-        let obj_type = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "cat-file", "-t", result.tree.as_str()])
-            .current_dir(&bare_path)
-            .output()
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&obj_type.stdout).trim(), "tree");
-        run_git(&["cat-file", "-p", result.tree.as_str()], &bare_path).await;
-
-        // And wrapping it in a real commit + fsck is the actually
-        // meaningful "not corrupted" proof, the DoD's own wording.
-        let commit = backend
-            .create_commit(id, result.tree, &[ours, theirs], Signature { name: "Test".into(), email: "test@example.com".into() }, "conflicted merge, kept for inspection")
-            .await
-            .unwrap();
-        run_git(&["update-ref", "refs/heads/conflict-merged", commit.as_str()], &bare_path).await;
-        run_git(&["fsck", "--full", "--strict"], &bare_path).await;
-    }
-
-    #[tokio::test]
-    async fn merge_trees_handles_a_crisscross_history_via_virtual_merge_base_consolidation() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        let bare_path = storage.repo_dir(id);
-        build_merge_corpus(&bare_path).await;
-
-        let ours = Oid::new(rev_parse(&bare_path, "crisscross-ours").await).unwrap();
-        let theirs = Oid::new(rev_parse(&bare_path, "crisscross-theirs").await).unwrap();
-
-        // The realistic usage pattern: a caller doesn't hand-pick a base
-        // for a crisscross history, it asks `merge_base` (which the
-        // corpus script's own self-check already confirmed has *two*
-        // valid candidates here) and merges against whatever comes back.
-        let base = backend.merge_base(id, ours.clone(), theirs.clone(), None).await.expect("merge_base must resolve a virtual base even with two real merge-bases");
-
-        let result = backend.merge_trees(id, base, ours, theirs, MergeStrategy::Ort).await.unwrap();
-        assert!(result.conflicts.is_empty(), "the crisscross scenario's two sides touch different files, so this should merge cleanly: {:?}", result.conflicts);
-    }
-
-    #[tokio::test]
-    async fn merge_trees_rejects_the_recursive_strategy_honestly() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        let bare_path = storage.repo_dir(id);
-        build_merge_corpus(&bare_path).await;
-
-        let (base, ours, theirs) = scenario_oids(&bare_path, "clean").await;
-        let err = backend.merge_trees(id, base, ours, theirs, MergeStrategy::Recursive).await.unwrap_err();
-        assert!(matches!(err, Error::NotImplemented(_)), "Recursive must be a real, honest NotImplemented, not silently downgraded to Ort, got {err:?}");
-    }
-
-    #[tokio::test]
-    async fn create_commit_produces_a_real_commit_with_the_given_signature_and_parents() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("f.txt"), b"c1\n").unwrap();
-        run_git(&["add", "f.txt"], work.path()).await;
-        run_git(&["commit", "-m", "c1"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-        let parent1 = rev_parse(work.path(), "main").await;
-        let tree = tree_of(work.path(), "main").await;
-
-        std::fs::write(work.path().join("g.txt"), b"other\n").unwrap();
-        run_git(&["checkout", "--orphan", "other"], work.path()).await;
-        run_git(&["add", "g.txt"], work.path()).await;
-        run_git(&["commit", "-m", "other root"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "other"], work.path()).await;
-        let parent2 = rev_parse(work.path(), "other").await;
-
-        let signature = Signature { name: "Real Author".to_string(), email: "author@example.com".to_string() };
-        let commit = backend
-            .create_commit(id, Oid::new(tree.clone()).unwrap(), &[Oid::new(parent1.clone()).unwrap(), Oid::new(parent2.clone()).unwrap()], signature, "a real merge-shaped commit")
-            .await
-            .unwrap();
-
-        let show = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "cat-file", "-p", commit.as_str()])
-            .current_dir(&bare_path)
-            .output()
-            .await
-            .unwrap();
-        let body = String::from_utf8_lossy(&show.stdout);
-        assert!(body.contains(&format!("tree {tree}")), "commit should point at the requested tree: {body}");
-        assert!(body.contains(&format!("parent {parent1}")), "commit should list the first requested parent: {body}");
-        assert!(body.contains(&format!("parent {parent2}")), "commit should list the second requested parent: {body}");
-        // Checked as distinct `author`/`committer` lines, not a bare
-        // substring match -- a substring check can't tell "only the
-        // committer field was set correctly" from "both were," which is
-        // exactly the class of bug a broken `GIT_AUTHOR_*` env var (while
-        // `GIT_COMMITTER_*` stayed correct) would produce and a plain
-        // `contains` would miss (caught by deliberately breaking just
-        // `GIT_AUTHOR_NAME` and confirming this exact assertion is what
-        // catches it, then reverting).
-        assert!(
-            body.lines().any(|l| l.starts_with("author Real Author <author@example.com>")),
-            "commit's author line should carry the requested identity, not GECOS/config defaults: {body}"
-        );
-        assert!(
-            body.lines().any(|l| l.starts_with("committer Real Author <author@example.com>")),
-            "commit's committer line should carry the requested identity, not GECOS/config defaults: {body}"
-        );
-        assert!(body.contains("a real merge-shaped commit"), "commit message should be exactly what was requested: {body}");
-    }
-
-    /// Phase 7, 7A's own missing primitive: a tree built from an existing
-    /// one plus a single file edit, with no working tree or checkout
-    /// involved. Proves both directions in one test: a brand-new nested
-    /// path (`src/new.txt`, exercising git's own "build the intermediate
-    /// tree levels automatically" behavior at `write-tree` time) and an
-    /// existing file's content actually changing (`f.txt`, replaced, not
-    /// duplicated) -- then commits the result and runs a real `git fsck
-    /// --full --strict` against it, the same "not just no error, a
-    /// genuinely valid object graph" bar `merge_trees`'s own tests hold
-    /// themselves to.
-    #[tokio::test]
-    async fn write_tree_with_file_builds_a_real_tree_with_a_new_and_a_changed_file() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("f.txt"), b"original\n").unwrap();
-        run_git(&["add", "f.txt"], work.path()).await;
-        run_git(&["commit", "-m", "base"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-        let base_commit = rev_parse(work.path(), "main").await;
-
-        // First edit: change an existing top-level file.
-        let after_edit = backend
-            .write_tree_with_files(id, Oid::new(base_commit.clone()).unwrap(), &[FileOp::Write { path: "f.txt".to_string(), mode: FileMode::Regular, content: b"changed\n".to_vec() }])
-            .await
-            .unwrap();
-        // Second edit, stacked on the first tree: add a brand-new file
-        // at a nested path that doesn't exist yet in any tree involved.
-        let final_tree = backend
-            .write_tree_with_files(id, after_edit, &[FileOp::Write { path: "src/new.txt".to_string(), mode: FileMode::Regular, content: b"new file\n".to_vec() }])
-            .await
-            .unwrap();
-
-        let signature = Signature { name: "Agent".to_string(), email: "agent@example.com".to_string() };
-        let commit = backend
-            .create_commit(id, final_tree.clone(), &[Oid::new(base_commit).unwrap()], signature, "propose a file change")
-            .await
-            .unwrap();
-        run_git(&["update-ref", "refs/heads/proposed", commit.as_str()], &bare_path).await;
-
-        let ls_tree = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "ls-tree", "-r", "--name-only", final_tree.as_str()])
-            .current_dir(&bare_path)
-            .output()
-            .await
-            .unwrap();
-        let names = String::from_utf8_lossy(&ls_tree.stdout);
-        assert!(names.contains("f.txt") && names.contains("src/new.txt"), "expected both the changed and the new file in the tree, got: {names}");
-
-        let f_content = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "show", &format!("{final_tree}:f.txt")])
-            .current_dir(&bare_path)
-            .output()
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&f_content.stdout), "changed\n", "the existing file's content should be replaced, not left alone or duplicated");
-
-        let new_content = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "show", &format!("{final_tree}:src/new.txt")])
-            .current_dir(&bare_path)
-            .output()
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&new_content.stdout), "new file\n");
-
-        run_git(&["fsck", "--full", "--strict"], &bare_path).await;
-    }
-
-    /// NF-23: multiple files staged in **one real call**, not stacked
-    /// across several -- a write, a delete, and an executable-mode write
-    /// together, proving `write_tree_with_files` really is a batch
-    /// primitive (one temp index, one `write-tree`), not just the old
-    /// single-file recipe called in a loop by the caller.
-    #[tokio::test]
-    async fn write_tree_with_files_applies_a_real_batch_in_one_call() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("keep.txt"), b"keep\n").unwrap();
-        std::fs::write(work.path().join("doomed.txt"), b"about to be deleted\n").unwrap();
-        run_git(&["add", "keep.txt", "doomed.txt"], work.path()).await;
-        run_git(&["commit", "-m", "base"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-        let base_commit = rev_parse(work.path(), "main").await;
-
-        let tree = backend
-            .write_tree_with_files(
-                id,
-                Oid::new(base_commit).unwrap(),
-                &[
-                    FileOp::Write { path: "keep.txt".to_string(), mode: FileMode::Regular, content: b"still here, changed\n".to_vec() },
-                    FileOp::Delete { path: "doomed.txt".to_string() },
-                    FileOp::Write { path: "run.sh".to_string(), mode: FileMode::Executable, content: b"#!/bin/sh\necho hi\n".to_vec() },
-                ],
-            )
-            .await
-            .unwrap();
-
-        let ls_tree = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "ls-tree", "-r", tree.as_str()])
-            .current_dir(&bare_path)
-            .output()
-            .await
-            .unwrap();
-        let listing = String::from_utf8_lossy(&ls_tree.stdout);
-        assert!(listing.contains("keep.txt"), "keep.txt should still be present: {listing}");
-        assert!(!listing.contains("doomed.txt"), "doomed.txt should have been deleted: {listing}");
-        assert!(listing.contains("100755") && listing.contains("run.sh"), "run.sh should carry the executable mode: {listing}");
-        assert!(listing.contains("100644"), "keep.txt should still carry the regular mode: {listing}");
-
-        run_git(&["fsck", "--full", "--strict"], &bare_path).await;
-    }
-
-    /// NF-23: a symlink write's real git content is its target path, as
-    /// plain text -- the exact content a real `ln -s`+`git add` would
-    /// hash, and mode `120000` is what makes `git` (and `git fsck`)
-    /// treat it as a symlink rather than a literal text file containing
-    /// a path string.
-    #[tokio::test]
-    async fn write_tree_with_files_writes_a_real_symlink() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("target.txt"), b"real target\n").unwrap();
-        run_git(&["add", "target.txt"], work.path()).await;
-        run_git(&["commit", "-m", "base"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-        let base_commit = rev_parse(work.path(), "main").await;
-
-        let tree = backend
-            .write_tree_with_files(id, Oid::new(base_commit).unwrap(), &[FileOp::Write { path: "link.txt".to_string(), mode: FileMode::Symlink, content: b"target.txt".to_vec() }])
-            .await
-            .unwrap();
-
-        let ls_tree = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "ls-tree", tree.as_str()])
-            .current_dir(&bare_path)
-            .output()
-            .await
-            .unwrap();
-        let listing = String::from_utf8_lossy(&ls_tree.stdout);
-        assert!(listing.contains("120000") && listing.contains("link.txt"), "link.txt should carry the symlink mode: {listing}");
-
-        let link_content = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "show", &format!("{tree}:link.txt")])
-            .current_dir(&bare_path)
-            .output()
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&link_content.stdout), "target.txt", "the symlink's own blob content should be its literal target path");
-
-        run_git(&["fsck", "--full", "--strict"], &bare_path).await;
-    }
-
-    /// NF-23: an invalid op partway through a batch fails the whole call
-    /// -- no tree is ever returned for a partially-applied set, since
-    /// `write-tree` never runs until every op in `ops` has already
-    /// succeeded against the same temp index.
-    #[tokio::test]
-    async fn write_tree_with_files_rejects_the_whole_batch_on_one_bad_path() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("f.txt"), b"base\n").unwrap();
-        run_git(&["add", "f.txt"], work.path()).await;
-        run_git(&["commit", "-m", "base"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-        let base_commit = rev_parse(work.path(), "main").await;
-
-        let result = backend
-            .write_tree_with_files(
-                id,
-                Oid::new(base_commit).unwrap(),
-                &[
-                    FileOp::Write { path: "ok.txt".to_string(), mode: FileMode::Regular, content: b"fine\n".to_vec() },
-                    FileOp::Write { path: "/leading-slash-is-invalid".to_string(), mode: FileMode::Regular, content: b"bad\n".to_vec() },
-                ],
-            )
-            .await;
-        assert!(result.is_err(), "a batch with one invalid path must fail as a whole, got {result:?}");
-    }
-
-    /// The MCP `propose_file_change` diff-mode gap, closed at the primitive
-    /// level: a `Patch` op changes one exact, unique occurrence without the
-    /// caller ever having to reproduce the rest of the file.
-    #[tokio::test]
-    async fn write_tree_with_files_patches_one_unique_occurrence() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("f.txt"), "one\ntwo\nthree\n").unwrap();
-        run_git(&["add", "f.txt"], work.path()).await;
-        run_git(&["commit", "-m", "base"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-        let base_commit = rev_parse(work.path(), "main").await;
-
-        let tree = backend
-            .write_tree_with_files(
-                id,
-                Oid::new(base_commit).unwrap(),
-                &[FileOp::Patch { path: "f.txt".to_string(), mode: FileMode::Regular, old_content: "two".to_string(), new_content: "TWO CHANGED".to_string() }],
-            )
-            .await
-            .unwrap();
-
-        let show = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "show", &format!("{tree}:f.txt")])
-            .current_dir(&bare_path)
-            .output()
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&show.stdout), "one\nTWO CHANGED\nthree\n", "only the matched occurrence should change, everything else untouched");
-        run_git(&["fsck", "--full", "--strict"], &bare_path).await;
-    }
-
-    /// A patch that touches a path an earlier op in the *same* batch
-    /// already wrote must see that pending content, not the stale
-    /// pre-batch blob -- otherwise two ops in one call would silently
-    /// diverge from what a caller who applied them one at a time, in
-    /// order, would get.
-    #[tokio::test]
-    async fn write_tree_with_files_patch_sees_an_earlier_write_in_the_same_batch() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("f.txt"), "original\n").unwrap();
-        run_git(&["add", "f.txt"], work.path()).await;
-        run_git(&["commit", "-m", "base"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-        let base_commit = rev_parse(work.path(), "main").await;
-
-        let tree = backend
-            .write_tree_with_files(
-                id,
-                Oid::new(base_commit).unwrap(),
-                &[
-                    FileOp::Write { path: "f.txt".to_string(), mode: FileMode::Regular, content: b"freshly written\n".to_vec() },
-                    FileOp::Patch { path: "f.txt".to_string(), mode: FileMode::Regular, old_content: "freshly written".to_string(), new_content: "and then patched".to_string() },
-                ],
-            )
-            .await
-            .unwrap();
-
-        let show = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "show", &format!("{tree}:f.txt")])
-            .current_dir(&bare_path)
-            .output()
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&show.stdout), "and then patched\n");
-    }
-
-    /// The two real error shapes a caller must be told apart, never
-    /// silently guessed: `old_content` absent (the file moved on) and
-    /// `old_content` ambiguous (not enough context to be unique).
-    #[tokio::test]
-    async fn write_tree_with_files_refuses_a_missing_or_ambiguous_patch() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::write(work.path().join("f.txt"), "dup\ndup\n").unwrap();
-        run_git(&["add", "f.txt"], work.path()).await;
-        run_git(&["commit", "-m", "base"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-        let base_commit = rev_parse(work.path(), "main").await;
-        let base_oid = Oid::new(base_commit).unwrap();
-
-        let missing = backend
-            .write_tree_with_files(id, base_oid.clone(), &[FileOp::Patch { path: "f.txt".to_string(), mode: FileMode::Regular, old_content: "not present".to_string(), new_content: "x".to_string() }])
-            .await;
-        assert!(missing.is_err(), "old_content absent from the file must be a real error");
-
-        let ambiguous = backend
-            .write_tree_with_files(id, base_oid.clone(), &[FileOp::Patch { path: "f.txt".to_string(), mode: FileMode::Regular, old_content: "dup".to_string(), new_content: "x".to_string() }])
-            .await;
-        assert!(ambiguous.is_err(), "old_content matching twice must be refused, not silently pick the first");
-
-        let no_such_file = backend
-            .write_tree_with_files(id, base_oid, &[FileOp::Patch { path: "nope.txt".to_string(), mode: FileMode::Regular, old_content: "x".to_string(), new_content: "y".to_string() }])
-            .await;
-        assert!(no_such_file.is_err(), "patching a path that does not exist at base must be a real error, not a silent create");
-    }
-
-    /// Phase 7, 7B's own missing primitive: a real checkout on real disk,
-    /// no `.git` directory involved. Proven with a real nested directory
-    /// (so `tar -x`'s own directory-creation, not just flat file
-    /// extraction, is exercised) and a real assertion that no `.git`
-    /// leaked into the destination -- `export_worktree`'s own doc
-    /// promises "no `.git` directory created at `dest`," worth actually
-    /// checking, not just assuming `git archive` behaves that way.
-    #[tokio::test]
-    async fn export_worktree_checks_out_real_files_with_no_git_directory() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        run_git(&["init", "--initial-branch=main"], work.path()).await;
-        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
-        run_git(&["config", "user.name", "Test"], work.path()).await;
-        std::fs::create_dir_all(work.path().join("src")).unwrap();
-        std::fs::write(work.path().join("src").join("lib.rs"), b"pub fn hi() {}\n").unwrap();
-        std::fs::write(work.path().join("Cargo.toml"), b"[package]\nname = \"fixture\"\n").unwrap();
-        run_git(&["add", "-A"], work.path()).await;
-        run_git(&["commit", "-m", "c1"], work.path()).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
-        let commit = rev_parse(work.path(), "main").await;
-
-        let dest = tempfile::tempdir().unwrap();
-        backend.export_worktree(id, Oid::new(commit).unwrap(), dest.path()).await.unwrap();
-
-        assert_eq!(std::fs::read_to_string(dest.path().join("src").join("lib.rs")).unwrap(), "pub fn hi() {}\n");
-        assert_eq!(std::fs::read_to_string(dest.path().join("Cargo.toml")).unwrap(), "[package]\nname = \"fixture\"\n");
-        assert!(!dest.path().join(".git").exists(), "export_worktree must not create a .git directory at dest");
-        assert!(!dest.path().join(".export-worktree-archive.tar").exists(), "the intermediate archive file should be cleaned up");
-    }
-
-    async fn tree_of(cwd: &std::path::Path, rev: &str) -> String {
-        let output = tokio::process::Command::new("git")
-            .args(["rev-parse", &format!("{rev}^{{tree}}")])
-            .current_dir(cwd)
-            .output()
-            .await
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
-    // ------------------------------------------------------------------
-    // P2-2: squash merges + rebase
-    // ------------------------------------------------------------------
-
-    /// A "squash merge" needs no new `GitBackend` method at all -- it's
-    /// exactly `merge_trees` (the same call a regular merge makes) wrapped
-    /// in a `create_commit` that lists only **one** parent (`ours`) instead
-    /// of two. This test is the proof that composition is correct and
-    /// really does behave like a squash: the resulting commit's own
-    /// history stops at `ours` -- `theirs`' own commits never appear in
-    /// `git log`, even though their *content* landed.
-    #[tokio::test]
-    async fn squash_merge_is_merge_trees_plus_a_single_parent_commit() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        let bare_path = storage.repo_dir(id);
-        build_merge_corpus(&bare_path).await;
-
-        let (base, ours, theirs) = scenario_oids(&bare_path, "clean").await;
-        let merge = backend.merge_trees(id, base, ours.clone(), theirs.clone(), MergeStrategy::Ort).await.unwrap();
-        assert!(merge.conflicts.is_empty());
-
-        let squash_commit = backend
-            .create_commit(id, merge.tree, std::slice::from_ref(&ours), Signature { name: "Squasher".into(), email: "squash@example.com".into() }, "squash merge of clean-theirs")
-            .await
-            .unwrap();
-
-        let show = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "cat-file", "-p", squash_commit.as_str()])
-            .current_dir(&bare_path)
-            .output()
-            .await
-            .unwrap();
-        let body = String::from_utf8_lossy(&show.stdout);
-        let parent_lines: Vec<&str> = body.lines().filter(|l| l.starts_with("parent ")).collect();
-        assert_eq!(parent_lines, vec![format!("parent {ours}")], "a squash commit must have exactly one parent (ours), not two: {body}");
-
-        // The content still landed -- theirs.txt exists in the resulting
-        // tree -- even though theirs' own commit is nowhere in the log.
-        let ls_tree = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "ls-tree", "--name-only", "-r", squash_commit.as_str()])
-            .current_dir(&bare_path)
-            .output()
-            .await
-            .unwrap();
-        let names = String::from_utf8_lossy(&ls_tree.stdout);
-        assert!(names.contains("theirs.txt"), "squash-merged content should be present: {names}");
-
-        run_git(&["update-ref", "refs/heads/squash-check", squash_commit.as_str()], &bare_path).await;
-        let log = tokio::process::Command::new("git").args(["--git-dir", ".", "log", "--oneline", "squash-check"]).current_dir(&bare_path).output().await.unwrap();
-        let log_text = String::from_utf8_lossy(&log.stdout);
-        assert!(!log_text.contains(&theirs.to_string()[..8]), "theirs' own commit must not appear in a squash commit's history: {log_text}");
-    }
-
-    /// **The headline P2-2 proof**: our bare-repo-only, no-working-tree
-    /// `rebase` must produce a tree **byte-identical** (same tree oid, not
-    /// just equivalent-looking content) to what real `git rebase` produces
-    /// for the identical operation -- computed here against a real,
-    /// independent clone as the reference oracle, not hardcoded, so this
-    /// test can't silently drift if the corpus script ever changes.
-    #[tokio::test]
-    async fn rebase_matches_a_real_git_rebase_reference_oracle() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        let bare_path = storage.repo_dir(id);
-        build_merge_corpus(&bare_path).await;
-
-        let base = Oid::new(rev_parse(&bare_path, "rebase-base").await).unwrap();
-        let upstream = Oid::new(rev_parse(&bare_path, "rebase-upstream").await).unwrap();
-        let branch_tip = Oid::new(rev_parse(&bare_path, "rebase-branch").await).unwrap();
-
-        let outcome = backend.rebase(id, upstream.clone(), base.clone(), branch_tip.clone()).await.unwrap();
-        let RebaseOutcome::Completed { new_tip } = outcome else {
-            panic!("expected a clean rebase to complete, got {outcome:?}");
-        };
-        let our_tree = tree_of(&bare_path, new_tip.as_str()).await;
-
-        // Reference oracle: an independent real clone, real `git rebase
-        // --onto`, over real local branches (not remote-tracking refs --
-        // `git rebase`'s <upstream>/<branch> arguments need real local
-        // branches to check out and operate on).
-        let oracle_clone = tempfile::tempdir().unwrap();
-        run_git(&["clone", "-q", bare_path.to_str().unwrap(), oracle_clone.path().to_str().unwrap()], root.path()).await;
-        let oc = oracle_clone.path();
-        run_git(&["checkout", "-q", "-b", "oracle-branch", &format!("origin/{}", "rebase-branch")], oc).await;
-        run_git(&["checkout", "-q", "-b", "oracle-upstream", &format!("origin/{}", "rebase-upstream")], oc).await;
-        run_git(&["checkout", "-q", "-b", "oracle-base", &format!("origin/{}", "rebase-base")], oc).await;
-        run_git(&["checkout", "-q", "oracle-branch"], oc).await;
-        run_git(&["config", "user.email", "oracle@example.com"], oc).await;
-        run_git(&["config", "user.name", "Oracle"], oc).await;
-        run_git(&["rebase", "--onto", "oracle-upstream", "oracle-base", "oracle-branch"], oc).await;
-        let oracle_tree = tree_of(oc, "HEAD").await;
-
-        assert_eq!(our_tree, oracle_tree, "our rebase's final tree must be byte-identical to real `git rebase`'s own result");
-    }
-
-    #[tokio::test]
-    async fn rebase_stops_at_the_first_conflicting_commit() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        // A minimal, self-contained fixture (not the shared corpus --
-        // this needs a specific conflicting shape the corpus's own
-        // `conflict` scenario doesn't produce as a *rebase* range).
-        let work = tempfile::tempdir().unwrap();
-        let w = work.path();
-        run_git(&["init", "--initial-branch=base"], w).await;
-        run_git(&["config", "user.email", "test@example.com"], w).await;
-        run_git(&["config", "user.name", "Test"], w).await;
-        std::fs::write(w.join("f.txt"), b"base\n").unwrap();
-        run_git(&["add", "f.txt"], w).await;
-        run_git(&["commit", "-m", "base"], w).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "base"], w).await;
-        let base = rev_parse(w, "base").await;
-
-        run_git(&["checkout", "-b", "upstream"], w).await;
-        std::fs::write(w.join("f.txt"), b"upstream changed line\n").unwrap();
-        run_git(&["commit", "-am", "upstream conflicting change"], w).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "upstream"], w).await;
-        let upstream = rev_parse(w, "upstream").await;
-
-        run_git(&["checkout", "-b", "branch", &base], w).await;
-        std::fs::write(w.join("f.txt"), b"branch changed line differently\n").unwrap();
-        run_git(&["commit", "-am", "branch commit 1 (will conflict)"], w).await;
-        let branch_c1 = rev_parse(w, "branch").await;
-        std::fs::write(w.join("g.txt"), b"unrelated\n").unwrap();
-        run_git(&["add", "g.txt"], w).await;
-        run_git(&["commit", "-m", "branch commit 2 (would be fine on its own)"], w).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "branch"], w).await;
-        let branch_tip = rev_parse(w, "branch").await;
-
-        let outcome = backend
-            .rebase(id, Oid::new(upstream).unwrap(), Oid::new(base).unwrap(), Oid::new(branch_tip).unwrap())
-            .await
-            .unwrap();
-        match outcome {
-            RebaseOutcome::ConflictAt { new_tip_before_conflict, conflicting_commit, conflicts } => {
-                assert_eq!(new_tip_before_conflict, None, "the very first replayed commit conflicted, so nothing should have completed yet");
-                assert_eq!(conflicting_commit.as_str(), branch_c1, "should stop at the first conflicting commit, not a later one");
-                assert_eq!(conflicts, vec!["f.txt".to_string()]);
-            }
-            other => panic!("expected a conflict at the first commit, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn rebase_rejects_a_merge_commit_in_the_replay_range() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        let w = work.path();
-        run_git(&["init", "--initial-branch=base"], w).await;
-        run_git(&["config", "user.email", "test@example.com"], w).await;
-        run_git(&["config", "user.name", "Test"], w).await;
-        std::fs::write(w.join("f.txt"), b"base\n").unwrap();
-        run_git(&["add", "f.txt"], w).await;
-        run_git(&["commit", "-m", "base"], w).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "base"], w).await;
-        let base = rev_parse(w, "base").await;
-
-        run_git(&["checkout", "-b", "side", &base], w).await;
-        std::fs::write(w.join("g.txt"), b"side\n").unwrap();
-        run_git(&["add", "g.txt"], w).await;
-        run_git(&["commit", "-m", "side commit"], w).await;
-        let _side = rev_parse(w, "side").await;
-
-        run_git(&["checkout", "-b", "branch", &base], w).await;
-        std::fs::write(w.join("h.txt"), b"branch\n").unwrap();
-        run_git(&["add", "h.txt"], w).await;
-        run_git(&["commit", "-m", "branch commit"], w).await;
-        run_git(&["merge", "--no-edit", "side"], w).await; // a real merge commit, two parents
-        run_git(&["push", bare_path.to_str().unwrap(), "branch"], w).await;
-        let branch_tip = rev_parse(w, "branch").await;
-
-        let err = backend.rebase(id, Oid::new(base.clone()).unwrap(), Oid::new(base).unwrap(), Oid::new(branch_tip).unwrap()).await.unwrap_err();
-        assert!(matches!(err, Error::InvalidInput(_)), "a merge commit mid-range must be a real, honest rejection, not a guessed resolution, got {err:?}");
-    }
-
-    // ------------------------------------------------------------------
-    // P2-3: diff_tree
-    // ------------------------------------------------------------------
-
-    /// Commits `count` text files of `bytes_each` bytes and returns the
-    /// pushed tip. Sizes are exact so a budget can be expressed in files.
-    async fn seed_files_of_known_size(backend: &GitBinaryBackend<LocalFilesystemRepositoryStorage>, storage: &LocalFilesystemRepositoryStorage, id: RepoId, count: usize, bytes_each: usize) -> Oid {
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-        let work = tempfile::tempdir().unwrap();
-        let w = work.path();
-        run_git(&["init", "--initial-branch=main"], w).await;
-        run_git(&["config", "user.email", "test@example.com"], w).await;
-        run_git(&["config", "user.name", "Test"], w).await;
-        // One 16-byte line repeated, so a budget can be stated in whole
-        // files. `DiffLine::content` carries the line without its newline,
-        // so materialised line bytes land just under the blob bytes the
-        // budget charges -- which is why the budget assertion is `<=`.
-        let line = "0123456789abcde\n";
-        assert_eq!(line.len(), 16);
-        let content = line.repeat(bytes_each / line.len());
-        assert_eq!(content.len(), bytes_each);
-        for i in 0..count {
-            std::fs::write(w.join(format!("f{i}.txt")), &content).unwrap();
-        }
-        run_git(&["add", "-A"], w).await;
-        run_git(&["commit", "-m", "seed"], w).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
-        Oid::new(rev_parse(w, "main").await).unwrap()
-    }
-
-    fn line_bytes(diff: &TreeDiff) -> usize {
-        diff.files.iter().flat_map(|f| f.hunks.iter()).flat_map(|h| h.lines.iter()).map(|l| l.content.len()).sum()
-    }
-
-    /// REQ-OPS-010. The whole point is the *peak*: a tree that adds a
-    /// vendored dependency directory must not be turned into millions of
-    /// per-line `String`s just because someone opened the merge request.
-    /// The named trap for this task is a budget enforced after the hunks
-    /// already exist — that would keep this assertion green while the
-    /// allocation it is supposed to prevent still happens, so the check
-    /// below is on content that was never read, not on content that was
-    /// read and then dropped.
-    #[tokio::test]
-    async fn diff_tree_stops_reading_content_once_the_budget_is_spent_but_still_lists_every_file() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        let tip = seed_files_of_known_size(&backend, &storage, id, 5, 4096).await;
-        let empty_tree = Oid::new(crate::EMPTY_TREE_OID.to_string()).unwrap();
-
-        // Fits two whole files and not a byte of the third.
-        let budget = DiffBudget::new(2 * 4096);
-        let diff = backend.diff_tree(id, empty_tree.clone(), tip.clone(), budget).await.unwrap();
-
-        let paths: Vec<&str> = diff.files.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, vec!["f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt"], "the changed-path list must stay complete regardless of the budget");
-        assert!(diff.truncated, "a diff that skipped content must say so");
-        assert!(line_bytes(&diff) as u64 <= budget.max_content_bytes, "materialised {} bytes of line content for a {}-byte budget", line_bytes(&diff), budget.max_content_bytes);
-
-        let with_content: Vec<&str> = diff.files.iter().filter(|f| !f.hunks.is_empty()).map(|f| f.path.as_str()).collect();
-        assert_eq!(with_content, vec!["f0.txt", "f1.txt"], "content must be read up to the budget and then stop");
-        for file in diff.files.iter().filter(|f| f.hunks.is_empty()) {
-            assert!(file.truncated, "{} has no hunks and must be marked truncated, otherwise it reads as an unchanged file", file.path);
-            assert!(!file.is_binary, "{} was never read, so it must not claim to be binary", file.path);
-        }
-        for file in diff.files.iter().filter(|f| !f.hunks.is_empty()) {
-            assert!(!file.truncated, "{} was returned in full and must not be marked truncated", file.path);
-        }
-    }
-
-    /// Peak resident set size of this very process, in bytes. `VmHWM` is
-    /// the kernel's own high-water mark, which is the only thing that can
-    /// answer "was 32 MiB ever resident during this call" — plain RSS
-    /// sampled after the call cannot, because a large transient allocation
-    /// is handed back to the OS the moment it is dropped and leaves no
-    /// trace. (Learned the hard way: the first version of this test sampled
-    /// RSS after the call and stayed green with the bug deliberately put
-    /// back in.)
-    fn self_peak_rss_bytes() -> u64 {
-        let status = std::fs::read_to_string("/proc/self/status").expect("Linux test host");
-        let line = status.lines().find(|l| l.starts_with("VmHWM:")).expect("VmHWM is always present on Linux");
-        let kb: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
-        kb * 1024
-    }
-
-    /// Resets `VmHWM` to the current RSS, so the next reading measures the
-    /// peak of what happens *after* this call and not of the whole test
-    /// binary's history.
-    fn reset_peak_rss() {
-        std::fs::write("/proc/self/clear_refs", "5").expect("clear_refs is writable for one's own process");
-    }
-
-    /// The trap this task names: a budget enforced *after* the hunks are
-    /// built keeps every assertion about the returned value green while the
-    /// allocation it exists to prevent still happens. The returned value
-    /// cannot distinguish the two, so this measures the process instead, and
-    /// measures it differentially: the same diff with an unlimited budget is
-    /// the control, so a machine where reading 32 MiB somehow costs no
-    /// resident memory fails the control rather than passing this silently.
-    #[tokio::test]
-    async fn over_budget_content_is_never_read_not_read_and_discarded() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        let tip = seed_files_of_known_size(&backend, &storage, id, 1, 32 * 1024 * 1024).await;
-        let empty_tree = Oid::new(crate::EMPTY_TREE_OID.to_string()).unwrap();
-
-        reset_peak_rss();
-        let before_bounded = self_peak_rss_bytes();
-        let bounded = backend.diff_tree(id, empty_tree.clone(), tip.clone(), DiffBudget::new(1024)).await.unwrap();
-        let bounded_growth = self_peak_rss_bytes().saturating_sub(before_bounded);
-        assert!(bounded.truncated && bounded.files[0].truncated && bounded.files[0].hunks.is_empty());
-
-        reset_peak_rss();
-        let before_unlimited = self_peak_rss_bytes();
-        let unlimited = backend.diff_tree(id, empty_tree, tip, DiffBudget::unlimited()).await.unwrap();
-        let unlimited_growth = self_peak_rss_bytes().saturating_sub(before_unlimited);
-        assert!(!unlimited.truncated && !unlimited.files[0].hunks.is_empty());
-
-        assert!(
-            unlimited_growth > 16 * 1024 * 1024,
-            "control failed: reading a 32 MiB blob moved peak RSS by only {unlimited_growth} bytes, so this measurement cannot prove anything about the bounded case"
-        );
-        assert!(
-            bounded_growth < 8 * 1024 * 1024,
-            "the over-budget blob was still read: peak RSS grew by {bounded_growth} bytes for a 1 KiB budget (the control read grew it by {unlimited_growth})"
-        );
-    }
-
-    /// The other half of the same contract: under a budget that fits, the
-    /// result is byte-for-byte what it was before the budget existed.
-    #[tokio::test]
-    async fn diff_tree_within_budget_is_unchanged_and_not_marked_truncated() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        let tip = seed_files_of_known_size(&backend, &storage, id, 3, 4096).await;
-        let empty_tree = Oid::new(crate::EMPTY_TREE_OID.to_string()).unwrap();
-
-        let generous = backend.diff_tree(id, empty_tree.clone(), tip.clone(), DiffBudget::new(1024 * 1024)).await.unwrap();
-        assert!(!generous.truncated);
-        assert_eq!(generous.files.len(), 3);
-        assert!(generous.files.iter().all(|f| !f.truncated && !f.hunks.is_empty()));
-        let lines: usize = generous.files.iter().flat_map(|f| f.hunks.iter()).map(|h| h.lines.len()).sum();
-        assert_eq!(lines, 3 * 256, "every line of every file must still be there");
-        assert_eq!(line_bytes(&generous), 3 * 256 * 15, "each line keeps its full content, minus the newline");
-
-        let unlimited = backend.diff_tree(id, empty_tree, tip, DiffBudget::unlimited()).await.unwrap();
-        assert_eq!(unlimited, generous, "an explicit unlimited budget and a budget that simply fits must agree");
-    }
-
-    // ------------------------------------------------------------------
-    // REQ-OPS-011: diff_tree_paths
-    // ------------------------------------------------------------------
-
-    /// Structural correctness: `diff_tree_paths` must agree with
-    /// `diff_tree`'s own path/kind/oid composition (including rename
-    /// detection), for a real commit pair exercising every change kind --
-    /// it is a cheaper way to compute the same composition, not a
-    /// different one.
-    #[tokio::test]
-    async fn diff_tree_paths_agrees_with_diff_tree_on_composition_across_every_change_kind() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = LocalFilesystemRepositoryStorage::new(root.path());
-        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
-        let id = repo_id();
-        backend.create_repo(id).await.unwrap();
-        let bare_path = storage.repo_dir(id);
-
-        let work = tempfile::tempdir().unwrap();
-        let w = work.path();
-        run_git(&["init", "--initial-branch=main"], w).await;
-        run_git(&["config", "user.email", "test@example.com"], w).await;
-        run_git(&["config", "user.name", "Test"], w).await;
-
-        std::fs::write(w.join("modified.txt"), b"line one\nline two\n").unwrap();
-        std::fs::write(w.join("deleted.txt"), b"will be deleted\n").unwrap();
-        std::fs::write(w.join("old_name.txt"), b"renamed content, unchanged\nsecond line\nthird line\nfourth line\n").unwrap();
-        run_git(&["add", "-A"], w).await;
-        run_git(&["commit", "-m", "c1"], w).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
-        let c1 = Oid::new(rev_parse(w, "main").await).unwrap();
-
-        std::fs::write(w.join("modified.txt"), b"line one\nline TWO CHANGED\n").unwrap();
-        std::fs::remove_file(w.join("deleted.txt")).unwrap();
-        run_git(&["mv", "old_name.txt", "new_name.txt"], w).await;
-        std::fs::write(w.join("added.txt"), b"brand new file\n").unwrap();
-        run_git(&["add", "-A"], w).await;
-        run_git(&["commit", "-m", "c2"], w).await;
-        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
-        let c2 = Oid::new(rev_parse(w, "main").await).unwrap();
-
-        let full = backend.diff_tree(id, c1.clone(), c2.clone(), DiffBudget::unlimited()).await.unwrap();
-        assert_eq!(full.files.len(), 4, "sanity: this commit pair must exercise all four kinds, got {:?}", full.files.iter().map(|f| &f.path).collect::<Vec<_>>());
-
-        let paths_only = backend.diff_tree_paths(id, c1, c2).await.unwrap();
-
-        assert_eq!(paths_only.len(), full.files.len());
-        for (path_change, file_change) in paths_only.iter().zip(full.files.iter()) {
-            assert_eq!(path_change.path, file_change.path);
-            assert_eq!(path_change.kind, file_change.kind, "path {}", path_change.path);
-            assert_eq!(path_change.old_oid, file_change.old_oid, "path {}", path_change.path);
-            assert_eq!(path_change.new_oid, file_change.new_oid, "path {}", path_change.path);
-        }
-    }
-
-    /// The whole point (REQ-OPS-011's own cost language): unlike a
-    /// [`DiffBudget::new(0)`] call to `diff_tree`, which still reads every
-    /// changed blob's *header* to price it against the budget,
-    /// `diff_tree_paths` must never touch blob content or headers at all.
-    /// Same differential-RSS discipline as `over_budget_content_is_never_
-    /// read_not_read_and_discarded`: a large blob addition is the control
-    /// (must genuinely move peak RSS), and `diff_tree_paths` over the same
-    /// commit pair must not.
-    #[tokio::test]
-    async fn diff_tree_paths_never_reads_any_blob_content() {
-        let root = tempfile::tempdir().unwrap();
+                retur…26572 tokens truncated…t root = tempfile::tempdir().unwrap();
         let storage = LocalFilesystemRepositoryStorage::new(root.path());
         let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
         let id = repo_id();
@@ -4008,6 +2358,432 @@ mod tests {
 
         let content = backend.read_blob_at_path(mirror_id, Oid::new(upstream_head).unwrap(), "f.txt").await.unwrap();
         assert_eq!(content, Some(b"upstream content\n".to_vec()), "the fetched commit's real content must be resolvable in the mirror's own store");
+    }
+
+    #[tokio::test]
+    async fn pull_for_a_bidirectional_mirror_preserves_a_diverged_local_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+        let mirror_dir = LocalFilesystemRepositoryStorage::new(root.path()).repo_dir(mirror_id);
+        let upstream = root.path().join("upstream.git");
+        run_git(&["init", "--bare", "--initial-branch=main", upstream.to_str().unwrap()], root.path()).await;
+
+        let source = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], source.path()).await;
+        run_git(&["config", "user.email", "mirror@example.test"], source.path()).await;
+        run_git(&["config", "user.name", "Mirror Test"], source.path()).await;
+        std::fs::write(source.path().join("base.txt"), b"base\n").unwrap();
+        run_git(&["add", "base.txt"], source.path()).await;
+        run_git(&["commit", "-m", "base"], source.path()).await;
+        run_git(&["push", upstream.to_str().unwrap(), "main"], source.path()).await;
+
+        let local = tempfile::tempdir().unwrap();
+        let local_work = local.path().join("work");
+        run_git(&["clone", upstream.to_str().unwrap(), local_work.to_str().unwrap()], local.path()).await;
+        run_git(&["config", "user.email", "local@example.test"], &local_work).await;
+        run_git(&["config", "user.name", "Local Work"], &local_work).await;
+        std::fs::write(local_work.join("local.txt"), b"local commit must survive\n").unwrap();
+        run_git(&["add", "local.txt"], &local_work).await;
+        run_git(&["commit", "-m", "local-only"], &local_work).await;
+        run_git(&["push", mirror_dir.to_str().unwrap(), "main"], &local_work).await;
+        let local_head = git_stdout(&["rev-parse", "main"], &local_work).await;
+
+        std::fs::write(source.path().join("remote.txt"), b"remote advance\n").unwrap();
+        run_git(&["add", "remote.txt"], source.path()).await;
+        run_git(&["commit", "-m", "remote-only"], source.path()).await;
+        run_git(&["push", upstream.to_str().unwrap(), "main"], source.path()).await;
+
+        let mirror_scope = mirror_id.to_string();
+        let report = backend.fetch_from_remote_non_force(mirror_id, &mirror_scope, upstream.to_str().unwrap(), RemoteCredentials::default()).await.unwrap();
+        let mirror_head = git_stdout(&["--git-dir", ".", "rev-parse", "refs/heads/main"], &mirror_dir).await;
+        assert_eq!(mirror_head, local_head, "a bidirectional pull must not overwrite a local-only commit");
+        assert_eq!(report.diverged_refs, vec!["refs/heads/main"]);
+    }
+
+    #[tokio::test]
+    async fn fetch_from_remote_does_not_expose_credentials_in_transport_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let credential = "mirror-token-must-not-appear";
+        let error = backend
+            .fetch_from_remote(
+                mirror_id,
+                &format!("http://127.0.0.1:{port}/private.git"),
+                RemoteCredentials { username: Some("git".to_owned()), password_or_token: Some(credential.to_owned()), ..RemoteCredentials::default() },
+            )
+            .await
+            .expect_err("an unavailable remote should fail");
+
+        assert!(!error.to_string().contains(credential), "transport errors must redact credentials: {error}");
+    }
+
+    #[tokio::test]
+    async fn fetch_from_private_http_remote_authenticates_with_askpass() {
+        use std::sync::atomic::Ordering;
+
+        let root = tempfile::tempdir().unwrap();
+        let upstream = root.path().join("upstream.git");
+        run_git(&["init", "--bare", "--initial-branch=main", upstream.to_str().unwrap()], root.path()).await;
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "mirror@example.test"], work.path()).await;
+        run_git(&["config", "user.name", "Mirror Test"], work.path()).await;
+        std::fs::write(work.path().join("private.txt"), b"private HTTP content\n").unwrap();
+        run_git(&["add", "private.txt"], work.path()).await;
+        run_git(&["commit", "-m", "private source"], work.path()).await;
+        run_git(&["push", upstream.to_str().unwrap(), "main"], work.path()).await;
+        let (remote_url, server, authenticated) = spawn_private_git_http(root.path().to_owned()).await;
+
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path().join("storage")));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+        let missing_credentials = backend
+            .fetch_from_remote(mirror_id, &remote_url, RemoteCredentials::default())
+            .await
+            .expect_err("the private remote must reject anonymous access");
+        assert!(missing_credentials.to_string().contains("credentials required"), "private remote failures need a clear diagnosis: {missing_credentials}");
+
+        let report = backend
+            .fetch_from_remote(
+                mirror_id,
+                &remote_url,
+                RemoteCredentials {
+                    username: Some("mirror-user".to_owned()),
+                    password_or_token: Some("private-token".to_owned()),
+                    ..RemoteCredentials::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(authenticated.load(Ordering::SeqCst), "the server must see the valid Basic credentials");
+        assert_eq!(report.updated_refs.len(), 1);
+        assert!(backend.read_blob_at_path(mirror_id, report.updated_refs[0].new.clone(), "private.txt").await.unwrap().is_some());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn push_to_private_http_remote_authenticates_without_putting_token_in_transport_args() {
+        use std::sync::atomic::Ordering;
+
+        let root = tempfile::tempdir().unwrap();
+        let upstream = root.path().join("upstream.git");
+        run_git(&["init", "--bare", "--initial-branch=main", upstream.to_str().unwrap()], root.path()).await;
+        run_git(&["--git-dir", upstream.to_str().unwrap(), "config", "http.receivepack", "true"], root.path()).await;
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "mirror@example.test"], work.path()).await;
+        run_git(&["config", "user.name", "Mirror Test"], work.path()).await;
+        std::fs::write(work.path().join("outbound.txt"), b"private outbound content\n").unwrap();
+        run_git(&["add", "outbound.txt"], work.path()).await;
+        run_git(&["commit", "-m", "private outbound"], work.path()).await;
+        let storage_root = root.path().join("storage");
+        let storage = LocalFilesystemRepositoryStorage::new(storage_root.clone());
+        let source_id = repo_id();
+        let backend = GitBinaryBackend::new(storage);
+        backend.create_repo(source_id).await.unwrap();
+        let source_dir = LocalFilesystemRepositoryStorage::new(storage_root).repo_dir(source_id);
+        run_git(&["push", source_dir.to_str().unwrap(), "main"], work.path()).await;
+        let (remote_url, server, authenticated) = spawn_private_git_http(root.path().to_owned()).await;
+        let refspecs = [RefSpec("refs/heads/*:refs/heads/*".into())];
+        let no_credentials = backend.push_to_remote(source_id, &remote_url, RemoteCredentials::default(), &refspecs).await.unwrap_err();
+        assert!(no_credentials.to_string().contains("credentials required"), "private push must fail clearly without credentials: {no_credentials}");
+        let result = backend.push_to_remote(
+            source_id,
+            &remote_url,
+            RemoteCredentials { username: Some("mirror-user".into()), password_or_token: Some("private-token".into()), ..RemoteCredentials::default() },
+            &refspecs,
+        ).await.unwrap();
+        assert!(authenticated.load(Ordering::SeqCst), "private HTTP server should see authenticated receive-pack requests");
+        assert_eq!(result.updated_refs.len(), 1);
+        let remote_head = git_stdout(&["--git-dir", upstream.to_str().unwrap(), "rev-parse", "refs/heads/main"], root.path()).await;
+        assert_eq!(remote_head, rev_parse(work.path(), "main").await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn push_to_remote_rejects_a_non_fast_forward_without_force() {
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("remote.git");
+        run_git(&["init", "--bare", "--initial-branch=main", remote.to_str().unwrap()], root.path()).await;
+        let upstream_work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], upstream_work.path()).await;
+        for (key, value) in [("user.email", "mirror@example.test"), ("user.name", "Mirror Test")] { run_git(&["config", key, value], upstream_work.path()).await; }
+        std::fs::write(upstream_work.path().join("base.txt"), b"base\n").unwrap();
+        run_git(&["add", "base.txt"], upstream_work.path()).await;
+        run_git(&["commit", "-m", "base"], upstream_work.path()).await;
+        run_git(&["push", remote.to_str().unwrap(), "main"], upstream_work.path()).await;
+
+        let source_id = repo_id();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path().join("storage")));
+        backend.create_repo(source_id).await.unwrap();
+        let source_work = tempfile::tempdir().unwrap();
+        run_git(&["clone", remote.to_str().unwrap(), source_work.path().join("work").to_str().unwrap()], source_work.path()).await;
+        let source_work = source_work.path().join("work");
+        for (key, value) in [("user.email", "mirror@example.test"), ("user.name", "Mirror Test")] { run_git(&["config", key, value], &source_work).await; }
+        std::fs::write(source_work.join("local.txt"), b"local commit\n").unwrap();
+        run_git(&["add", "local.txt"], &source_work).await;
+        run_git(&["commit", "-m", "local only"], &source_work).await;
+        let source_dir = LocalFilesystemRepositoryStorage::new(root.path().join("storage")).repo_dir(source_id);
+        run_git(&["push", source_dir.to_str().unwrap(), "main"], &source_work).await;
+        std::fs::write(source_work.join("remote.txt"), b"remote-only advance\n").unwrap();
+        run_git(&["add", "remote.txt"], &source_work).await;
+        run_git(&["commit", "-m", "remote advance"], &source_work).await;
+        run_git(&["push", remote.to_str().unwrap(), "main"], &source_work).await;
+
+        let error = backend.push_to_remote(source_id, remote.to_str().unwrap(), RemoteCredentials::default(), &[RefSpec("refs/heads/*:refs/heads/*".into())]).await.unwrap_err();
+        assert!(error.to_string().contains("rejected") || error.to_string().contains("non-fast-forward"), "diverged remote ref must be surfaced as a push failure: {error}");
+        let remote_head = git_stdout(&["--git-dir", remote.to_str().unwrap(), "rev-parse", "refs/heads/main"], root.path()).await;
+        assert_eq!(remote_head, rev_parse(&source_work, "main").await, "the rejected push must leave the remote commit intact");
+    }
+
+    #[tokio::test]
+    async fn fetch_from_remote_redacts_userinfo_from_remote_url_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let credential = "url-token-must-not-appear";
+        let remote_url = format!("http://git:{credential}@127.0.0.1:{port}/private.git");
+        let error = backend
+            .fetch_from_remote(
+                mirror_id,
+                &remote_url,
+                RemoteCredentials::default(),
+            )
+            .await
+            .expect_err("an unavailable remote should fail");
+
+        assert!(!error.to_string().contains(credential), "remote URL userinfo must be redacted: {error}");
+    }
+
+    #[tokio::test]
+    async fn fetch_from_remote_redacts_url_userinfo_echoed_by_git() {
+        let root = tempfile::tempdir().unwrap();
+        let mut backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+
+        let wrapper_path = root.path().join("git-wrapper.sh");
+        std::fs::write(
+            &wrapper_path,
+            "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in *://*) printf 'fatal: unable to access %s\\n' \"$arg\" >&2 ;; esac; done\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&wrapper_path).unwrap().permissions();
+            permissions.set_mode(0o700);
+            std::fs::set_permissions(&wrapper_path, permissions).unwrap();
+        }
+        backend.git_binary = wrapper_path;
+        let credential = "echoed-url-token-must-not-appear";
+        let remote_url = format!("http://git:{credential}@example.invalid/private.git");
+        let error = backend
+            .fetch_from_remote(mirror_id, &remote_url, RemoteCredentials::default())
+            .await
+            .expect_err("the wrapper simulates git's transport failure");
+
+        assert!(!error.to_string().contains(credential), "Git diagnostics must not echo URL credentials: {error}");
+        assert!(!error.to_string().contains("git:"), "Git diagnostics must not echo URL userinfo: {error}");
+    }
+
+    #[tokio::test]
+    async fn fetch_from_remote_does_not_put_credentials_in_git_process_trace() {
+        let root = tempfile::tempdir().unwrap();
+        let mut backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let credential = "process-trace-token-must-not-appear";
+        let argv_path = root.path().join("git-argv.log");
+        let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|path| path.join("git"))
+            .find(|path| path.is_file())
+            .expect("the test runtime has a system git binary");
+        let wrapper_path = root.path().join("git-wrapper.sh");
+        let quote_path = |path: &std::path::Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+        std::fs::write(
+            &wrapper_path,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\nexec {} \"$@\"\n", quote_path(&argv_path), quote_path(&real_git)),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&wrapper_path).unwrap().permissions();
+            permissions.set_mode(0o700);
+            std::fs::set_permissions(&wrapper_path, permissions).unwrap();
+        }
+        backend.git_binary = wrapper_path;
+        let result = backend
+            .fetch_from_remote(
+                mirror_id,
+                &format!("http://127.0.0.1:{port}/private.git"),
+                RemoteCredentials { username: Some("git".to_owned()), password_or_token: Some(credential.to_owned()), ..RemoteCredentials::default() },
+            )
+            .await;
+        assert!(result.is_err(), "the unavailable remote should fail");
+
+        let argv = std::fs::read_to_string(argv_path).unwrap();
+        assert!(!argv.contains(credential), "Git process arguments must not contain credentials: {argv}");
+    }
+
+    #[tokio::test]
+    async fn ssh_fetch_requires_explicit_credentials_instead_of_ambient_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+
+        let error = backend
+            .fetch_from_remote(mirror_id, "ssh://git@example.invalid/private.git", RemoteCredentials::default())
+            .await
+            .expect_err("SSH remotes must not use host ambient identity");
+
+        assert!(error.to_string().contains("credentials required"), "missing SSH credentials need a direct diagnostic: {error}");
+    }
+
+    #[tokio::test]
+    async fn ssh_fetch_uses_the_configured_deploy_key_and_known_hosts_with_real_git() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path();
+        let upstream = root_path.join("upstream.git");
+        run_git(&["init", "--bare", "--initial-branch=main", upstream.to_str().unwrap()], root_path).await;
+
+        let client_key = root_path.join("client_ed25519");
+        let host_key = root_path.join("host_ed25519");
+        for key_path in [&client_key, &host_key] {
+            let output = tokio::process::Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f", key_path.to_str().unwrap()])
+                .output()
+                .await
+                .expect("ssh-keygen must be installed for the real SSH mirror test");
+            assert!(output.status.success(), "ssh-keygen failed: {}", String::from_utf8_lossy(&output.stderr));
+        }
+
+        let authorized_keys = root_path.join("authorized_keys");
+        std::fs::copy(client_key.with_extension("pub"), &authorized_keys).unwrap();
+        let user = std::env::var("USER").expect("the test process has a user name");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let host_private = host_key.to_string_lossy();
+        let authorized = authorized_keys.to_string_lossy();
+        let pid_file = root_path.join("sshd.pid");
+        let config_path = root_path.join("sshd_config");
+        std::fs::write(
+            &config_path,
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {host_private}\nPidFile {}\nAuthorizedKeysFile {authorized}\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\nPermitRootLogin yes\nUsePAM no\nAllowUsers {user}\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let sshd_binary = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|path| path.join("sshd"))
+            .find(|path| path.is_file())
+            .expect("sshd must be installed for the real SSH mirror test");
+        let sshd_binary = std::fs::canonicalize(sshd_binary).unwrap();
+        let mut sshd = tokio::process::Command::new(sshd_binary)
+            .args(["-D", "-e", "-f", config_path.to_str().unwrap()])
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("sshd must be installed for the real SSH mirror test");
+        let mut connected = false;
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                connected = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if !connected {
+            let _ = sshd.kill().await;
+            let output = sshd.wait_with_output().await.unwrap();
+            panic!("sshd did not start listening: {}", String::from_utf8_lossy(&output.stderr));
+        }
+
+        let host_public_key = std::fs::read_to_string(host_key.with_extension("pub")).unwrap();
+        let mut host_key_parts = host_public_key.split_whitespace();
+        let key_type = host_key_parts.next().unwrap();
+        let key_data = host_key_parts.next().unwrap();
+        let known_hosts = format!("[127.0.0.1]:{port} {key_type} {key_data}\n");
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "mirror@example.test"], work.path()).await;
+        run_git(&["config", "user.name", "Mirror Test"], work.path()).await;
+        std::fs::write(work.path().join("private.txt"), b"private remote content\n").unwrap();
+        run_git(&["add", "private.txt"], work.path()).await;
+        run_git(&["commit", "-m", "private source"], work.path()).await;
+        run_git(&["push", upstream.to_str().unwrap(), "main"], work.path()).await;
+
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root_path.join("storage")));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+        let remote_url = format!("ssh://{user}@127.0.0.1:{port}{}", upstream.display());
+        let rejected = backend
+            .fetch_from_remote(
+                mirror_id,
+                &remote_url,
+                RemoteCredentials {
+                    ssh_private_key: Some(std::fs::read_to_string(&client_key).unwrap()),
+                    known_hosts: Some(format!("[127.0.0.1]:{port} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")),
+                    ..RemoteCredentials::default()
+                },
+            )
+            .await
+            .expect_err("an untrusted host key must be rejected");
+        assert!(rejected.to_string().contains("Host key verification failed"), "SSH host key verification must stay enabled: {rejected}");
+        let report = backend
+            .fetch_from_remote(
+                mirror_id,
+                &remote_url,
+                RemoteCredentials {
+                    ssh_private_key: Some(std::fs::read_to_string(client_key).unwrap()),
+                    known_hosts: Some(known_hosts),
+                    ..RemoteCredentials::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("SSH fetch failed: {error}; sshd log: {:?}", sshd.try_wait()));
+
+        assert_eq!(report.updated_refs.len(), 1);
+        assert_eq!(report.updated_refs[0].name, "refs/heads/main");
+        assert!(backend.read_blob_at_path(mirror_id, report.updated_refs[0].new.clone(), "private.txt").await.unwrap().is_some());
+        let _ = sshd.kill().await;
+    }
+
+    #[test]
+    fn remote_credentials_debug_redacts_values() {
+        let credentials = RemoteCredentials {
+            username: Some("private-user".to_owned()),
+            password_or_token: Some("private-token".to_owned()),
+            ssh_private_key: Some("private-key-material".to_owned()),
+            known_hosts: Some("known-host-material".to_owned()),
+        };
+        let debug = format!("{credentials:?}");
+        for secret in ["private-user", "private-token", "private-key-material", "known-host-material"] {
+            assert!(!debug.contains(secret), "Debug must not expose credentials: {debug}");
+        }
     }
 
     /// A second fetch, after the upstream advances, reports only the

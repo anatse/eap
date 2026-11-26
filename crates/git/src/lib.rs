@@ -380,9 +380,12 @@ impl std::fmt::Debug for RemoteCredentials {
     }
 }
 
+
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchReport {
     pub updated_refs: Vec<RefUpdate>,
+    pub diverged_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -736,6 +739,14 @@ pub trait GitBackend: Send + Sync {
     async fn fetch_from_remote(
         &self,
         id: RepoId,
+        remote_url: &str,
+        creds: RemoteCredentials,
+    ) -> Result<FetchReport>;
+    /// Fetches into mirror-owned refs, then only creates or fast-forwards local refs.
+    async fn fetch_from_remote_non_force(
+        &self,
+        id: RepoId,
+        mirror_id: &str,
         remote_url: &str,
         creds: RemoteCredentials,
     ) -> Result<FetchReport>;

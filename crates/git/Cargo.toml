@@ -31,4 +31,4 @@ tracing = "0.1"
 # so this never becomes a real dependency.
 flate2 = "1"
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "macros", "process"] }
+tokio = { version = "1", features = ["rt", "macros", "process", "net", "time", "io-util"] }
