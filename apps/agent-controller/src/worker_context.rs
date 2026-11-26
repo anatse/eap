@@ -219,7 +219,7 @@ pub fn render_task_context(pack: &Value, task_prompt: &str) -> Option<RenderedCo
         (Some(class), Some(run_id)) => Some(PreviousFailure { class: class.to_owned(), run_id: run_id.to_owned() }),
         _ => None,
     };
-    Some(RenderedContext { prompt, files_shown: shown, files_left_out: left_out, dependencies, scope_files_shown, scope_paths, previous_failure, source_sha })
+    Some(RenderedContext { prompt, files_shown: shown, files_left_out: left_out, dependencies, scope_files_shown, scope_paths, scope_dirs, previous_failure, source_sha })
 }
 
 /// The same quotation, written from what the platform compiled for the task (`compile_context_pack`): the items of
