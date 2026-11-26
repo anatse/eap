@@ -328,7 +328,7 @@ pub fn render_compiled_context(pack: &Value, compiled: &Value, task_prompt: &str
         (Some(class), Some(run_id)) => Some(PreviousFailure { class: class.to_owned(), run_id: run_id.to_owned() }),
         _ => None,
     };
-    Some(RenderedContext { prompt, files_shown: change_shown, files_left_out: left_out, dependencies, scope_files_shown: scope_shown, scope_paths, previous_failure, source_sha })
+    Some(RenderedContext { prompt, files_shown: change_shown, files_left_out: left_out, dependencies, scope_files_shown: scope_shown, scope_paths, scope_dirs, previous_failure, source_sha })
 }
 
 impl Worker {
