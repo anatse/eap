@@ -420,6 +420,22 @@ impl AgentGateway {
                 None => serde_json::json!({ "path": path, "via": via, "found": false, "source_sha": source_sha, "reason": "not_found" }),
             });
         }
+        // REQ-ACI-009: a task that names a workspace member (`model-core`) instead of one file gets that member's source
+        // directory as an area entry. It is not a file and carries no content; the plan check accepts an existing file
+        // under it, while the permission path scope still decides each read.
+        for name in edit_scope::workspace_member_names(task_text) {
+            for root in ["crates", "apps"] {
+                let manifest = format!("{root}/{name}/Cargo.toml");
+                if !visible(&manifest) {
+                    continue;
+                }
+                let present = self.git_backend.read_blob_at_path(repo_id, commit.clone(), &manifest).await
+                    .map_err(|e| McpError::internal_error(format!("failed to read {manifest}: {e}"), None))?.is_some();
+                if present {
+                    scope.push(serde_json::json!({ "path": format!("{root}/{name}/src/"), "via": "workspace_member", "found": false, "source_sha": source_sha, "reason": "area_directory" }));
+                }
+            }
+        }
         // The name of a crowded symbol carries no path: it is the task's own word, and nothing the caller may not see.
         for name in crowded {
             scope.push(serde_json::json!({ "symbol": name, "via": format!("search:{name}"), "found": false, "source_sha": source_sha, "reason": "ambiguous_symbol" }));

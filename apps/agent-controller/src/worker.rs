@@ -2354,6 +2354,9 @@ pub struct Worker {
     /// The area the platform found for this task (REQ-ACI-009), filled when the context is fetched;
     /// the plan stage checks a plan against it (REQ-ACI-010).
     scope_paths: Vec<String>,
+    /// Directories of workspace members the task names, part of the same area: a plan may enter an existing file
+    /// under one even though the pack shows no file of that crate.
+    scope_dirs: Vec<String>,
     /// How the previous attempt of this task failed, filled with the context (REQ-ACI-011).
     previous_failure: Option<PreviousFailure>,
     /// REQ-ACI-039: the platform's decision of the commands that prove a path-A task, read from the context pack; empty when the pack has none.
@@ -2409,6 +2412,7 @@ impl Worker {
             model,
             mcp,
             scope_paths: Vec::new(),
+            scope_dirs: Vec::new(),
             previous_failure: None,
             evidence_commands: Vec::new(),
             evidence_decision: None,
@@ -4183,7 +4187,7 @@ impl CodingStages<'_> {
         let problems: Vec<PlanProblem> = match parse_plan(&turn.text) {
             Err(problem) => vec![problem],
             Ok(places) => {
-                let area: Vec<String> = self.worker.scope_paths.iter().chain(&self.found_paths).cloned().collect();
+                let area: Vec<String> = self.worker.scope_paths.iter().chain(&self.worker.scope_dirs).chain(&self.found_paths).cloned().collect();
                 let problems = check_plan(&places, &area, &WorkspaceView(self.worker));
                 if problems.is_empty() {
                     self.worker.emit(HarnessEvent::PlanAccepted { places: places.len() });

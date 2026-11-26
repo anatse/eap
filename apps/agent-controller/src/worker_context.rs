@@ -81,6 +81,9 @@ pub struct RenderedContext {
     /// Every file of the platform's edit scope that it could read (REQ-ACI-009), shown or not:
     /// the area a plan is checked against (REQ-ACI-010).
     pub scope_paths: Vec<String>,
+    /// Directories of workspace members the task names (`crates/model-core/src/`), also part of the area: a plan may
+    /// enter any existing file under one without the pack listing every source file of the crate.
+    pub scope_dirs: Vec<String>,
     /// The class and run of the attempt this one continues, when the pack names one (REQ-ACI-011).
     pub previous_failure: Option<PreviousFailure>,
     pub source_sha: Option<String>,
@@ -144,6 +147,10 @@ pub fn render_task_context(pack: &Value, task_prompt: &str) -> Option<RenderedCo
         .filter(|file| file["found"] == true)
         .filter_map(|file| file["path"].as_str().map(str::to_owned))
         .collect();
+    let scope_dirs: Vec<String> = manifest["authoritative"]["edit_scope"].as_array().into_iter().flatten()
+        .filter(|file| file["reason"] == "area_directory")
+        .filter_map(|file| file["path"].as_str().map(str::to_owned))
+        .collect();
     // The change's text is placed after the scope, but its share is kept back for it first.
     let change_wanted: usize = if available {
         change["files"].as_array().into_iter().flatten().filter_map(|file| file["content"].as_str()).map(|content| (content.chars().count() + 80).max(300)).sum() // a block needs 200 characters of room to be shown at all
@@ -153,6 +160,9 @@ pub fn render_task_context(pack: &Value, task_prompt: &str) -> Option<RenderedCo
     // Slack for the list of scope files left out for size, which is written after the scope and before the change.
     let reserved = if change_wanted == 0 { 0 } else { change_wanted.min(CHANGE_RESERVE_CHARS) + 600 };
     for file in manifest["authoritative"]["edit_scope"].as_array().into_iter().flatten() {
+        if file["reason"] == "area_directory" {
+            continue; // an area directory is not a file to read or to show
+        }
         let path = file["path"].as_str().or(file["symbol"].as_str()).unwrap_or("a file outside the path scope of the token");
         let Some(content) = file["content"].as_str().filter(|_| file["found"] == true) else {
             unreadable.push(format!("{path} ({})", file["reason"].as_str().unwrap_or("unreadable")));
@@ -209,7 +219,7 @@ pub fn render_task_context(pack: &Value, task_prompt: &str) -> Option<RenderedCo
         (Some(class), Some(run_id)) => Some(PreviousFailure { class: class.to_owned(), run_id: run_id.to_owned() }),
         _ => None,
     };
-    Some(RenderedContext { prompt, files_shown: shown, files_left_out: left_out, dependencies, scope_files_shown, scope_paths, previous_failure, source_sha })
+    Some(RenderedContext { prompt, files_shown: shown, files_left_out: left_out, dependencies, scope_files_shown, scope_paths, scope_dirs, previous_failure, source_sha })
 }
 
 /// The same quotation, written from what the platform compiled for the task (`compile_context_pack`): the items of
@@ -309,12 +319,16 @@ pub fn render_compiled_context(pack: &Value, compiled: &Value, task_prompt: &str
         .filter(|file| file["found"] == true)
         .filter_map(|file| file["path"].as_str().map(str::to_owned))
         .collect();
+    let scope_dirs: Vec<String> = run_manifest["authoritative"]["edit_scope"].as_array().into_iter().flatten()
+        .filter(|file| file["reason"] == "area_directory")
+        .filter_map(|file| file["path"].as_str().map(str::to_owned))
+        .collect();
     let previous = &run_manifest["authoritative"]["previous_attempt"];
     let previous_failure = match (previous["class"].as_str(), previous["run_id"].as_str()) {
         (Some(class), Some(run_id)) => Some(PreviousFailure { class: class.to_owned(), run_id: run_id.to_owned() }),
         _ => None,
     };
-    Some(RenderedContext { prompt, files_shown: change_shown, files_left_out: left_out, dependencies, scope_files_shown: scope_shown, scope_paths, previous_failure, source_sha })
+    Some(RenderedContext { prompt, files_shown: change_shown, files_left_out: left_out, dependencies, scope_files_shown: scope_shown, scope_paths, scope_dirs, previous_failure, source_sha })
 }
 
 impl Worker {
@@ -356,6 +370,7 @@ impl Worker {
         match rendered {
             Some(rendered) => {
                 self.scope_paths = rendered.scope_paths.clone();
+                self.scope_dirs = rendered.scope_dirs.clone();
                 self.evidence_commands = super::evidence_tests::commands_from_pack(&pack);
                 // REQ-ACI-002: a limit is not the model's error, so a continuation does not learn from it.
                 self.previous_failure = rendered.previous_failure.clone().filter(|failure| failure.class != "provider_unavailable");
@@ -630,6 +645,20 @@ mod tests {
         let rendered = render_task_context(&p, "t").unwrap();
         assert_eq!(rendered.scope_paths, vec!["crates/x/src/lib.rs".to_owned()], "a file the platform could not read is not part of the area");
         assert!(render_task_context(&pack(), "t").unwrap().scope_paths.is_empty());
+    }
+
+    /// REQ-ACI-009: a task that names a workspace member gets the member's directory in its area. The directory is
+    /// not a file: it is neither shown nor reported as unreadable, but the plan stage accepts a file under it.
+    #[test]
+    fn a_named_workspace_member_directory_is_area_not_an_unreadable_file() {
+        let mut p = with_scope(pack());
+        p["manifest"]["authoritative"]["edit_scope"].as_array_mut().unwrap().push(json!({
+            "path": "crates/model-core/src/", "via": "workspace_member", "found": false, "source_sha": "def456", "reason": "area_directory"
+        }));
+        let rendered = render_task_context(&p, "t").unwrap();
+        assert_eq!(rendered.scope_dirs, vec!["crates/model-core/src/".to_owned()]);
+        assert!(!rendered.prompt.contains("area_directory"), "an area directory is not a file the task named");
+        assert!(!rendered.prompt.contains("crates/model-core/src/ ("), "{}", rendered.prompt);
     }
 
     /// A pack without a scope (older platform, or no cited file) renders exactly as before.

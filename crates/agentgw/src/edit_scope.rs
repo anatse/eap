@@ -62,6 +62,29 @@ pub fn named_file_paths(task_text: &str) -> Vec<String> {
     paths
 }
 
+/// Names the task's text puts in backticks that may be workspace members: no slash, no extension, 1..=64 ASCII
+/// letters, digits, `-` or `_`. A crate is named by such a token (`model-core`) rather than by a path, so the caller
+/// resolves it against the repository before the area grows.
+pub fn workspace_member_names(task_text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (index, token) in task_text.split('`').enumerate() {
+        if index % 2 == 0 {
+            continue;
+        }
+        let token = token.trim();
+        if token.is_empty() || token.len() > 64 || token.contains('/') || token.contains('.') {
+            continue;
+        }
+        if !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            continue;
+        }
+        if !names.iter().any(|known| known == token) {
+            names.push(token.to_owned());
+        }
+    }
+    names
+}
+
 /// Most symbols looked up in the code index for one attempt.
 pub const MAX_SCOPE_SYMBOLS: usize = 8;
 
@@ -473,6 +496,13 @@ Not files: `cargo test -p agentgw`, `lib.rs`, `quote`, `crates/agentgw`, `/etc/p
         let files = (0..20).map(|n| format!("file:f{n}.rs")).collect::<Vec<_>>().join(", ");
         let spec = format!("### Requirement: R\n<!-- id: REQ-Z-001 -->\nMUST.\nИсточник: {files}\n");
         assert_eq!(source_file_paths("REQ-Z-001", &[&spec]).len(), MAX_SCOPE_PATHS);
+    }
+
+    #[test]
+    fn a_bare_backticked_name_is_a_workspace_member_candidate_and_paths_are_not() {
+        let text = "Одна нормализация usage в `model-core` для gateway и worker; `agent-controller`, `prompt_cache_hit_tokens`, \
+                    `crates/model-core/src/usage.rs`, `model.json`, `credit`, `a b`.";
+        assert_eq!(workspace_member_names(text), vec!["model-core".to_owned(), "agent-controller".to_owned(), "prompt_cache_hit_tokens".to_owned(), "credit".to_owned()]);
     }
 
     #[test]

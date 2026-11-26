@@ -134,7 +134,7 @@ pub fn check_plan(places: &[PlanPlace], scope: &[String], view: &impl SourceView
             problems.push(PlanProblem::FileMissing { file: file.to_owned() });
             continue;
         };
-        if !scope.is_empty() && !scope.iter().any(|known| known == file) {
+        if !scope.is_empty() && !in_area(scope, file) {
             problems.push(PlanProblem::OutsideScope { file: file.to_owned() });
             continue;
         }
@@ -147,6 +147,16 @@ pub fn check_plan(places: &[PlanPlace], scope: &[String], view: &impl SourceView
 
 fn repository_relative(path: &str) -> bool {
     !path.is_empty() && !path.starts_with('/') && !path.contains('\\') && path.split('/').all(|part| !part.is_empty() && part != "..")
+}
+
+/// Whether `file` is inside the area `scope`. An entry is either one file or a directory: REQ-ACI-009 gives a task that
+/// names a workspace member (`model-core`) the member's directory, so a plan may enter any file under it without the
+/// area having to list every source file of the crate.
+fn in_area(scope: &[String], file: &str) -> bool {
+    scope.iter().any(|known| match known.strip_suffix('/') {
+        Some(directory) => file.strip_prefix(directory).is_some_and(|rest| rest.starts_with('/') && rest.len() > 1),
+        None => known == file,
+    })
 }
 
 /// The last name of `symbol` (`Worker::run` -> `run`, `run()` -> `run`) stands in `text` as a whole word.
@@ -181,6 +191,7 @@ mod tests {
             ("src/a.rs", "pub fn render_task_context() {}\nimpl Worker { fn run(&self) {} }\n"),
             ("src/b.rs", "struct Plan;\n"),
             ("src/outside.rs", "fn elsewhere() {}\n"),
+            ("crates/model-core/src/usage.rs", "fn normalize_usage() {}\n"),
         ]))
     }
 
@@ -227,6 +238,18 @@ mod tests {
         let scope = vec!["src/a.rs".to_owned()];
         let problems = check_plan(&[place("src/a.rs", "render_task", "x")], &scope, &checkout());
         assert_eq!(problems.len(), 1, "{problems:?}");
+    }
+
+    #[test]
+    fn a_file_under_a_named_workspace_member_directory_is_inside_the_area() {
+        // REQ-ACI-009: a task that names a workspace member (`model-core`) instead of one path has a directory in its
+        // area; a plan may enter any existing file under it, and still not a file outside it.
+        let scope = vec!["crates/model-core/".to_owned()];
+        assert_eq!(check_plan(&[place("crates/model-core/src/usage.rs", "normalize_usage", "normalize here")], &scope, &checkout()), Vec::new());
+        assert_eq!(
+            check_plan(&[place("src/outside.rs", "elsewhere", "x")], &scope, &checkout()),
+            vec![PlanProblem::OutsideScope { file: "src/outside.rs".into() }]
+        );
     }
 
     #[test]
