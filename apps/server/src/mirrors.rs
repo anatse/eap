@@ -34,7 +34,7 @@ use crate::authn;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
@@ -43,6 +43,11 @@ use common::{Error, RepoId, SecretId};
 use metadata::MirrorDirection;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+#[derive(Debug, Deserialize)]
+pub struct SyncHistoryQuery {
+    pub limit: Option<i64>,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CreateMirrorRequest {
@@ -71,6 +76,7 @@ pub enum MirrorDirectionRequest {
     #[default]
     Pull,
     Push,
+    Both,
 }
 
 impl From<MirrorDirectionRequest> for MirrorDirection {
@@ -78,6 +84,7 @@ impl From<MirrorDirectionRequest> for MirrorDirection {
         match d {
             MirrorDirectionRequest::Pull => MirrorDirection::Pull,
             MirrorDirectionRequest::Push => MirrorDirection::Push,
+            MirrorDirectionRequest::Both => MirrorDirection::Both,
         }
     }
 }
@@ -103,12 +110,43 @@ impl From<metadata::MirrorConfig> for MirrorResponse {
             id: m.id,
             repo_id: m.repo_id.as_uuid(),
             direction: m.direction.as_str().to_string(),
-            remote_url: m.remote_url,
+            remote_url: sanitize_remote_url(&m.remote_url),
             credentials_secret_id: m.credentials_secret_id.map(|s| s.as_uuid()),
             last_sync_status: m.last_sync_status,
             last_synced_at: m.last_synced_at,
         }
     }
+}
+
+pub(crate) fn remote_url_contains_credentials(remote_url: &str) -> bool {
+    if let Some((scheme, rest)) = remote_url.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        return authority.rsplit_once('@').is_some_and(|(userinfo, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") || userinfo.contains(':')
+        });
+    }
+    remote_url.split_once('@').is_some_and(|(userinfo, _)| userinfo.contains(':'))
+}
+
+fn sanitize_remote_url(remote_url: &str) -> String {
+    if let Some((scheme, rest)) = remote_url.split_once("://") {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..end];
+        if let Some((userinfo, host)) = authority.rsplit_once('@') {
+            let safe_authority = if scheme.eq_ignore_ascii_case("ssh") {
+                userinfo.split_once(':').map_or(userinfo, |(username, _)| username)
+            } else {
+                ""
+            };
+            let prefix = if safe_authority.is_empty() { String::new() } else { format!("{safe_authority}@") };
+            return format!("{scheme}://{prefix}{host}{}", &rest[end..]);
+        }
+    } else if let Some((userinfo, host)) = remote_url.split_once('@')
+        && let Some((username, _)) = userinfo.split_once(':')
+    {
+        return format!("{username}@{host}");
+    }
+    remote_url.to_owned()
 }
 
 fn error_response(e: Error) -> axum::response::Response {
@@ -147,13 +185,16 @@ pub async fn create_mirror(
     if req.remote_url.is_empty() {
         return error_response(Error::InvalidInput("remote_url must not be empty".to_string()));
     }
+    if remote_url_contains_credentials(&req.remote_url) {
+        return error_response(Error::InvalidInput("credentials must be stored separately from remote_url".into()));
+    }
 
     // Same reasoning branch_protection.rs's own create_rule already
     // established for this exact repository/org shape: an org-less repo
     // has no `admin` distinct from any other authenticated caller, so a
     // mirror configured here would be one anyone could set up pointing
     // this repository's write path at any remote they choose.
-    match state.metadata.get_repository(repo_id).await {
+    let repo_org_id = match state.metadata.get_repository(repo_id).await {
         Ok(repository) if repository.org_id.is_none() => {
             return error_response(Error::InvalidInput(
                 "a mirror cannot be configured on a repository with no organization -- \
@@ -161,8 +202,16 @@ pub async fn create_mirror(
                     .to_string(),
             ));
         }
-        Ok(_) => {}
+        Ok(repository) => repository.org_id,
         Err(e) => return error_response(e),
+    };
+    if let Some(credential_id) = req.credentials_secret_id {
+        let Some(org_id) = repo_org_id else {
+            return error_response(Error::InvalidInput("mirror credentials require an organization-owned repository".into()));
+        };
+        if let Err(error) = crate::mirror_credentials::require_credential_for_org(&state.db_pool, org_id, credential_id).await {
+            return error_response(error);
+        }
     }
 
     match state
@@ -198,5 +247,52 @@ pub async fn delete_mirror(State(state): State<AppState>, headers: HeaderMap, Pa
     match state.mirrors.delete_mirror(repo_id, mirror_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(e),
+    }
+}
+
+pub async fn list_syncs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mirror_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<SyncHistoryQuery>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id).await {
+        return response;
+    }
+    let exists: Result<bool, sqlx::Error> = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mirror_config WHERE id = $1 AND repo_id = $2)")
+        .bind(mirror_id)
+        .bind(id)
+        .fetch_one(&state.db_pool)
+        .await;
+    match exists {
+        Ok(false) => return error_response(Error::NotFound("mirror not found".into())),
+        Err(error) => {
+            tracing::error!(error = %error, mirror_id = %mirror_id, "mirror history lookup failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+        }
+        Ok(true) => {}
+    }
+    match crate::mirror_sync_history::list(&state.db_pool, mirror_id, query.limit.unwrap_or(50)).await {
+        Ok(attempts) => Json(attempts).into_response(),
+        Err(error) => {
+            tracing::error!(error = %error, mirror_id = %mirror_id, "mirror history query failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{remote_url_contains_credentials, sanitize_remote_url};
+
+    #[test]
+    fn remote_urls_never_return_embedded_passwords() {
+        assert!(remote_url_contains_credentials("https://user:secret@example.test/repo.git"));
+        assert!(remote_url_contains_credentials("ssh://git:secret@example.test/repo.git"));
+        assert!(remote_url_contains_credentials("git:secret@example.test:repo.git"));
+        assert_eq!(sanitize_remote_url("https://user:secret@example.test/repo.git"), "https://example.test/repo.git");
+        assert_eq!(sanitize_remote_url("ssh://git:secret@example.test/repo.git"), "ssh://git@example.test/repo.git");
+        assert_eq!(sanitize_remote_url("git:secret@example.test:repo.git"), "git@example.test:repo.git");
     }
 }

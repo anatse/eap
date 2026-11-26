@@ -244,22 +244,125 @@ fi
 exit 0
 "#;
 
-/// Embeds `creds` into `url` as HTTP(S) Basic-auth (`scheme://user:pass@host/...`),
-/// the same convention this codebase already uses for PAT-authenticated
-/// remotes (`apps/server`'s own `pat_remote_url` test helper). No-op
-/// (returns `url` unchanged) when no username is set — an anonymous
-/// remote, real for a public mirror source.
-fn embed_credentials(url: &str, creds: &RemoteCredentials) -> String {
-    let Some(user) = &creds.username else {
-        return url.to_string();
-    };
+fn strip_url_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
-    match &creds.password_or_token {
-        Some(pass) => format!("{scheme}://{user}:{pass}@{rest}"),
-        None => format!("{scheme}://{user}@{rest}"),
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return url.to_string();
+    };
+    if scheme == "ssh" && !userinfo.contains(':') {
+        return url.to_string();
     }
+    format!("{scheme}://{host}{}", &rest[authority_end..])
+}
+
+fn sanitized_git_text(text: &str, remote_url: &str, credentials: &RemoteCredentials) -> String {
+    let mut sanitized = text.replace(remote_url, &strip_url_userinfo(remote_url));
+    for secret in [&credentials.username, &credentials.password_or_token].into_iter().flatten() {
+        if !secret.is_empty() {
+            sanitized = sanitized.replace(secret, "[redacted]");
+        }
+    }
+    sanitized
+}
+
+fn sanitized_git_error(text: &str, remote_url: &str, credentials: &RemoteCredentials) -> String {
+    let safe = sanitized_git_text(text, remote_url, credentials);
+    let lower = safe.to_ascii_lowercase();
+    if lower.contains("could not read username") || lower.contains("could not read password") || lower.contains("terminal prompts disabled") {
+        "credentials required: remote requires authentication".to_owned()
+    } else {
+        safe
+    }
+}
+
+fn is_ssh_remote(url: &str) -> bool {
+    url.starts_with("ssh://") || (!url.contains("://") && url.split_once('@').is_some_and(|(_, host)| host.contains(':')))
+}
+
+fn configure_remote_auth(command: &mut tokio::process::Command, credentials: &RemoteCredentials, remote_url: &str) -> Result<Option<tempfile::TempDir>> {
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS")
+        .env_remove("GIT_SSH")
+        .env_remove("GIT_SSH_COMMAND")
+        .env_remove("GIT_TRACE")
+        .env_remove("GIT_TRACE_CURL")
+        .env_remove("GIT_CURL_VERBOSE")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    if is_ssh_remote(remote_url) {
+        let (Some(private_key), Some(known_hosts)) = (&credentials.ssh_private_key, &credentials.known_hosts) else {
+            return Err(Error::InvalidInput("SSH mirror credentials required: private key and known_hosts must be configured".into()));
+        };
+        if private_key.is_empty() || known_hosts.trim().is_empty() {
+            return Err(Error::InvalidInput("SSH mirror credentials required: private key and known_hosts must be configured".into()));
+        }
+        if credentials.username.is_some() || credentials.password_or_token.is_some() {
+            return Err(Error::InvalidInput("SSH remotes require an SSH private key, not HTTPS credentials".into()));
+        }
+        let directory = tempfile::Builder::new().prefix("mirror-ssh-").tempdir().map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+        let key_path = directory.path().join("identity");
+        let known_hosts_path = directory.path().join("known_hosts");
+        std::fs::write(&key_path, private_key).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+        std::fs::write(&known_hosts_path, known_hosts).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&key_path, &known_hosts_path] {
+                let mut permissions = std::fs::metadata(path).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?.permissions();
+                permissions.set_mode(0o600);
+                std::fs::set_permissions(path, permissions).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+            }
+        }
+        let quote_path = |path: &std::path::Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+        let ssh_command = format!(
+            "ssh -F /dev/null -i {} -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={} -o GlobalKnownHostsFile=/dev/null",
+            quote_path(&key_path),
+            quote_path(&known_hosts_path)
+        );
+        command.env("GIT_SSH_COMMAND", ssh_command).env("GIT_SSH_VARIANT", "ssh");
+        return Ok(Some(directory));
+    }
+    if credentials.ssh_private_key.is_some() || credentials.known_hosts.is_some() {
+        return Err(Error::InvalidInput("SSH credentials can only be used with an SSH remote".into()));
+    }
+    let (Some(username), Some(password)) = (&credentials.username, &credentials.password_or_token) else {
+        if credentials.username.is_some() || credentials.password_or_token.is_some() {
+            return Err(Error::InvalidInput("remote credentials require both username and password/token".into()));
+        }
+        return Ok(None);
+    };
+
+    let directory = tempfile::Builder::new().prefix("mirror-askpass-").tempdir().map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+    let username_path = directory.path().join("username");
+    let password_path = directory.path().join("password");
+    let askpass_path = directory.path().join("askpass.sh");
+    std::fs::write(&username_path, username).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+    std::fs::write(&password_path, password).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+    std::fs::write(
+        &askpass_path,
+        "#!/bin/sh\ncase \"$1\" in\n  *sername*) cat \"$MIRROR_ASKPASS_USERNAME_FILE\" ;;\n  *assword*) cat \"$MIRROR_ASKPASS_PASSWORD_FILE\" ;;\n  *) exit 1 ;;\nesac\n",
+    )
+    .map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode) in [(&username_path, 0o600), (&password_path, 0o600), (&askpass_path, 0o700)] {
+            let mut permissions = std::fs::metadata(path).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?.permissions();
+            permissions.set_mode(mode);
+            std::fs::set_permissions(path, permissions).map_err(|_| Error::Other("failed to prepare Git credentials".into()))?;
+        }
+    }
+    command
+        .env("GIT_ASKPASS", &askpass_path)
+        .env("MIRROR_ASKPASS_USERNAME_FILE", username_path)
+        .env("MIRROR_ASKPASS_PASSWORD_FILE", password_path);
+    Ok(Some(directory))
 }
 
 fn install_hook(bare_repo_path: &std::path::Path, name: &str, body: &str) -> std::io::Result<()> {
@@ -386,11 +489,12 @@ async fn write_blob_at(dir: &std::path::Path, index_path: &std::path::Path, path
 
 pub struct GitBinaryBackend<S> {
     storage: S,
+    git_binary: std::path::PathBuf,
 }
 
 impl<S: RepositoryStorage> GitBinaryBackend<S> {
     pub fn new(storage: S) -> Self {
-        Self { storage }
+        Self { storage, git_binary: "git".into() }
     }
 
     /// Reads what `rebase`'s per-commit replay needs: the commit's own
@@ -1878,19 +1982,19 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
     /// their own branches.
     async fn fetch_from_remote(&self, id: RepoId, remote_url: &str, creds: RemoteCredentials) -> Result<FetchReport> {
         let dir = self.storage.repo_dir(id);
-        let url = embed_credentials(remote_url, &creds);
+        let url = strip_url_userinfo(remote_url);
 
         let before = self.list_refs(id).await?;
 
-        let output = tokio::process::Command::new("git")
-            .args(["--git-dir", ".", "fetch", "--prune", &url, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"])
-            .current_dir(&dir)
-            .output()
-            .await?;
+        let mut command = tokio::process::Command::new(&self.git_binary);
+        command.args(["-c", "credential.helper=", "--git-dir", ".", "fetch", "--prune", &url, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]).current_dir(&dir);
+        let _auth_files = configure_remote_auth(&mut command, &creds, remote_url)?;
+        let output = command.output().await?;
         if !output.status.success() {
             return Err(Error::Other(format!(
-                "git fetch {remote_url} into {dir:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
+                "git fetch {} into {dir:?} failed: {}",
+                strip_url_userinfo(remote_url),
+                sanitized_git_error(&String::from_utf8_lossy(&output.stderr), remote_url, &creds)
             )));
         }
 
@@ -1907,7 +2011,62 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
             })
             .collect();
 
-        Ok(FetchReport { updated_refs })
+        Ok(FetchReport { updated_refs, diverged_refs: Vec::new() })
+    }
+
+    async fn fetch_from_remote_non_force(&self, id: RepoId, mirror_id: &str, remote_url: &str, creds: RemoteCredentials) -> Result<FetchReport> {
+        let dir = self.storage.repo_dir(id);
+        let url = strip_url_userinfo(remote_url);
+        let before = self.list_refs(id).await?;
+        let namespace = format!("refs/mirror/{mirror_id}");
+        let refspecs = [
+            format!("+refs/heads/*:{namespace}/heads/*"),
+            format!("+refs/tags/*:{namespace}/tags/*"),
+        ];
+        let mut command = tokio::process::Command::new(&self.git_binary);
+        command
+            .args(["-c", "credential.helper=", "--git-dir", ".", "fetch", "--prune", &url, &refspecs[0], &refspecs[1]])
+            .current_dir(&dir);
+        let _auth_files = configure_remote_auth(&mut command, &creds, remote_url)?;
+        let output = command.output().await?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "git fetch {} into {dir:?} failed: {}",
+                strip_url_userinfo(remote_url),
+                sanitized_git_error(&String::from_utf8_lossy(&output.stderr), remote_url, &creds)
+            )));
+        }
+
+        let fetched = self.list_refs(id).await?;
+        let before_by_name: std::collections::HashMap<&str, &Oid> = before.iter().map(|reference| (reference.name.as_str(), &reference.target)).collect();
+        let zero = Oid::new("0".repeat(40)).expect("zero is a valid oid");
+        let mut updated_refs = Vec::new();
+        let mut diverged_refs = Vec::new();
+        for fetched_ref in fetched.iter().filter(|reference| reference.name.starts_with(&format!("{namespace}/heads/")) || reference.name.starts_with(&format!("{namespace}/tags/"))) {
+            let target_name = if let Some(branch) = fetched_ref.name.strip_prefix(&format!("{namespace}/heads/")) {
+                format!("refs/heads/{branch}")
+            } else if let Some(tag) = fetched_ref.name.strip_prefix(&format!("{namespace}/tags/")) {
+                format!("refs/tags/{tag}")
+            } else {
+                continue;
+            };
+            let Some(old_target) = before_by_name.get(target_name.as_str()).copied() else {
+                self.update_ref(id, &target_name, zero.clone(), fetched_ref.target.clone()).await?;
+                updated_refs.push(RefUpdate { name: target_name, old: zero.clone(), new: fetched_ref.target.clone() });
+                continue;
+            };
+            if *old_target == fetched_ref.target {
+                continue;
+            }
+            if target_name.starts_with("refs/tags/") || !is_ancestor(&self.git_binary, &dir, old_target, &fetched_ref.target).await? {
+                diverged_refs.push(target_name);
+                continue;
+            }
+            self.update_ref(id, &target_name, old_target.clone(), fetched_ref.target.clone()).await?;
+            updated_refs.push(RefUpdate { name: target_name, old: old_target.clone(), new: fetched_ref.target.clone() });
+        }
+        diverged_refs.sort();
+        Ok(FetchReport { updated_refs, diverged_refs })
     }
 
     /// Phase 5 (P5-3, geo-replication): the real implementation this
@@ -1928,19 +2087,22 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
     /// what is conceptually the same "these refs moved" report.
     async fn push_to_remote(&self, id: RepoId, remote_url: &str, creds: RemoteCredentials, refspecs: &[RefSpec]) -> Result<PushReport> {
         let dir = self.storage.repo_dir(id);
-        let url = embed_credentials(remote_url, &creds);
+        let url = strip_url_userinfo(remote_url);
 
-        let before = ls_remote(&url, &dir).await?;
+        let before = ls_remote(&self.git_binary, &url, &dir, remote_url, &creds).await?;
 
-        let mut args = vec!["--git-dir".to_string(), ".".to_string(), "push".to_string(), url.clone()];
+        let mut args = vec!["-c".to_string(), "credential.helper=".to_string(), "--git-dir".to_string(), ".".to_string(), "push".to_string(), url.clone()];
         args.extend(refspecs.iter().map(|r| r.0.clone()));
 
-        let output = tokio::process::Command::new("git").args(&args).current_dir(&dir).output().await?;
+        let mut command = tokio::process::Command::new(&self.git_binary);
+        command.args(&args).current_dir(&dir);
+        let _auth_files = configure_remote_auth(&mut command, &creds, remote_url)?;
+        let output = command.output().await?;
         if !output.status.success() {
-            return Err(Error::Other(format!("git push to {remote_url} from {dir:?} failed: {}", String::from_utf8_lossy(&output.stderr))));
+            return Err(Error::Other(format!("git push to {url} from {dir:?} failed: {}", sanitized_git_error(&String::from_utf8_lossy(&output.stderr), remote_url, &creds))));
         }
 
-        let after = ls_remote(&url, &dir).await?;
+        let after = ls_remote(&self.git_binary, &url, &dir, remote_url, &creds).await?;
         let before_by_name: std::collections::HashMap<&str, &Oid> = before.iter().map(|(name, oid)| (name.as_str(), oid)).collect();
         let zero = Oid::new("0".repeat(40)).expect("a zero oid is valid hex, matching this codebase's own ref-creation convention (apps/server::refs::tests::ZERO)");
 
@@ -1963,10 +2125,23 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
 /// so a relative/embedded-credential `url` resolves the same way the
 /// push/fetch commands above do; `<url> <ref>`-per-line is `ls-remote`'s
 /// own real, stable output format, not scraped from human-oriented text.
-async fn ls_remote(url: &str, dir: &std::path::Path) -> Result<Vec<(String, Oid)>> {
-    let output = tokio::process::Command::new("git").args(["ls-remote", "--heads", "--tags", url]).current_dir(dir).output().await?;
+async fn ls_remote(
+    git_binary: &std::path::Path,
+    url: &str,
+    dir: &std::path::Path,
+    original_url: &str,
+    credentials: &RemoteCredentials,
+) -> Result<Vec<(String, Oid)>> {
+    let mut command = tokio::process::Command::new(git_binary);
+    command.args(["-c", "credential.helper=", "ls-remote", "--heads", "--tags", url]).current_dir(dir);
+    let _auth_files = configure_remote_auth(&mut command, credentials, original_url)?;
+    let output = command.output().await?;
     if !output.status.success() {
-        return Err(Error::Other(format!("git ls-remote {url} failed: {}", String::from_utf8_lossy(&output.stderr))));
+        return Err(Error::Other(format!(
+            "git ls-remote {} failed: {}",
+            strip_url_userinfo(original_url),
+            sanitized_git_error(&String::from_utf8_lossy(&output.stderr), original_url, credentials)
+        )));
     }
     String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -1975,6 +2150,21 @@ async fn ls_remote(url: &str, dir: &std::path::Path) -> Result<Vec<(String, Oid)
             Some(Oid::new(sha.to_string()).map(|oid| (name.to_string(), oid)))
         })
         .collect::<Result<Vec<_>>>()
+}
+
+async fn is_ancestor(git_binary: &std::path::Path, dir: &std::path::Path, ancestor: &Oid, descendant: &Oid) -> Result<bool> {
+    let output = tokio::process::Command::new(git_binary)
+        .args(["--git-dir", ".", "merge-base", "--is-ancestor", ancestor.as_str(), descendant.as_str()])
+        .current_dir(dir)
+        .output()
+        .await?;
+    if output.status.success() {
+        Ok(true)
+    } else if output.status.code() == Some(1) {
+        Ok(false)
+    } else {
+        Err(Error::Other(format!("git merge-base --is-ancestor failed: {}", String::from_utf8_lossy(&output.stderr))))
+    }
 }
 
 #[cfg(test)]
@@ -2003,6 +2193,127 @@ mod tests {
             .unwrap_or_else(|e| panic!("failed to spawn git {args:?}: {e}"));
         assert!(output.status.success(), "git {args:?} in {} failed: {}", cwd.display(), String::from_utf8_lossy(&output.stderr));
         String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    async fn serve_git_http_connection(
+        mut stream: tokio::net::TcpStream,
+        project_root: std::path::PathBuf,
+        expected_authorization: String,
+        authenticated: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let mut reader = BufReader::new(&mut stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).await.is_err() || request_line.is_empty() {
+            return;
+        }
+        let mut authorization = None;
+        let mut content_type = String::new();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.is_err() || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                match name.to_ascii_lowercase().as_str() {
+                    "authorization" => authorization = Some(value.trim().to_owned()),
+                    "content-type" => content_type = value.trim().to_owned(),
+                    "content-length" => content_length = value.trim().parse().unwrap_or(0),
+                    _ => {}
+                }
+            }
+        }
+        if authorization.as_deref() != Some(expected_authorization.as_str()) {
+            let _ = stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"private-git\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        }
+        authenticated.store(true, Ordering::SeqCst);
+        let mut request_parts = request_line.split_whitespace();
+        let method = request_parts.next().unwrap_or("GET");
+        let target = request_parts.next().unwrap_or("/");
+        let (path_info, query) = target.split_once('?').unwrap_or((target, ""));
+        let mut body = vec![0; content_length];
+        if reader.read_exact(&mut body).await.is_err() {
+            return;
+        }
+        drop(reader);
+
+        let mut child = match tokio::process::Command::new("git")
+            .arg("http-backend")
+            .env("GIT_PROJECT_ROOT", project_root)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("PATH_INFO", path_info)
+            .env("QUERY_STRING", query)
+            .env("REQUEST_METHOD", method)
+            .env("CONTENT_TYPE", content_type)
+            .env("CONTENT_LENGTH", content_length.to_string())
+            .env("REMOTE_USER", "mirror-user")
+            .env("AUTH_TYPE", "Basic")
+            .env("SERVER_PROTOCOL", "HTTP/1.1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => return,
+        };
+        if let Some(mut stdin) = child.stdin.take()
+            && stdin.write_all(&body).await.is_err()
+        {
+            return;
+        }
+        body.fill(0);
+        let output = match child.wait_with_output().await {
+            Ok(output) if output.status.success() => output.stdout,
+            _ => {
+                let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                return;
+            }
+        };
+        let split = output.windows(4).position(|window| window == b"\r\n\r\n").map(|index| (index, 4)).or_else(|| {
+            output.windows(2).position(|window| window == b"\n\n").map(|index| (index, 2))
+        });
+        let Some((headers_end, separator_len)) = split else {
+            let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            return;
+        };
+        let cgi_headers = String::from_utf8_lossy(&output[..headers_end]);
+        let mut status = "200 OK";
+        let mut response_headers = String::new();
+        for line in cgi_headers.lines() {
+            if let Some((name, value)) = line.split_once(':') {
+                match name.to_ascii_lowercase().as_str() {
+                    "status" => status = value.trim(),
+                    "content-length" | "connection" => {}
+                    _ => response_headers.push_str(&format!("{name}: {}\r\n", value.trim())),
+                }
+            }
+        }
+        let response_body = &output[headers_end + separator_len..];
+        let mut response = format!("HTTP/1.1 {status}\r\n{response_headers}Content-Length: {}\r\nConnection: close\r\n\r\n", response_body.len()).into_bytes();
+        response.extend_from_slice(response_body);
+        let _ = stream.write_all(&response).await;
+    }
+
+    async fn spawn_private_git_http(project_root: std::path::PathBuf) -> (String, tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let expected_authorization = "Basic bWlycm9yLXVzZXI6cHJpdmF0ZS10b2tlbg==".to_owned();
+        let authenticated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let auth_state = authenticated.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve_git_http_connection(stream, project_root.clone(), expected_authorization.clone(), auth_state.clone()));
+            }
+        });
+        (format!("http://{address}/upstream.git"), server, authenticated)
     }
 
     fn repo_id() -> RepoId {
@@ -4008,6 +4319,432 @@ mod tests {
 
         let content = backend.read_blob_at_path(mirror_id, Oid::new(upstream_head).unwrap(), "f.txt").await.unwrap();
         assert_eq!(content, Some(b"upstream content\n".to_vec()), "the fetched commit's real content must be resolvable in the mirror's own store");
+    }
+
+    #[tokio::test]
+    async fn pull_for_a_bidirectional_mirror_preserves_a_diverged_local_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+        let mirror_dir = LocalFilesystemRepositoryStorage::new(root.path()).repo_dir(mirror_id);
+        let upstream = root.path().join("upstream.git");
+        run_git(&["init", "--bare", "--initial-branch=main", upstream.to_str().unwrap()], root.path()).await;
+
+        let source = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], source.path()).await;
+        run_git(&["config", "user.email", "mirror@example.test"], source.path()).await;
+        run_git(&["config", "user.name", "Mirror Test"], source.path()).await;
+        std::fs::write(source.path().join("base.txt"), b"base\n").unwrap();
+        run_git(&["add", "base.txt"], source.path()).await;
+        run_git(&["commit", "-m", "base"], source.path()).await;
+        run_git(&["push", upstream.to_str().unwrap(), "main"], source.path()).await;
+
+        let local = tempfile::tempdir().unwrap();
+        let local_work = local.path().join("work");
+        run_git(&["clone", upstream.to_str().unwrap(), local_work.to_str().unwrap()], local.path()).await;
+        run_git(&["config", "user.email", "local@example.test"], &local_work).await;
+        run_git(&["config", "user.name", "Local Work"], &local_work).await;
+        std::fs::write(local_work.join("local.txt"), b"local commit must survive\n").unwrap();
+        run_git(&["add", "local.txt"], &local_work).await;
+        run_git(&["commit", "-m", "local-only"], &local_work).await;
+        run_git(&["push", mirror_dir.to_str().unwrap(), "main"], &local_work).await;
+        let local_head = git_stdout(&["rev-parse", "main"], &local_work).await;
+
+        std::fs::write(source.path().join("remote.txt"), b"remote advance\n").unwrap();
+        run_git(&["add", "remote.txt"], source.path()).await;
+        run_git(&["commit", "-m", "remote-only"], source.path()).await;
+        run_git(&["push", upstream.to_str().unwrap(), "main"], source.path()).await;
+
+        let mirror_scope = mirror_id.to_string();
+        let report = backend.fetch_from_remote_non_force(mirror_id, &mirror_scope, upstream.to_str().unwrap(), RemoteCredentials::default()).await.unwrap();
+        let mirror_head = git_stdout(&["--git-dir", ".", "rev-parse", "refs/heads/main"], &mirror_dir).await;
+        assert_eq!(mirror_head, local_head, "a bidirectional pull must not overwrite a local-only commit");
+        assert_eq!(report.diverged_refs, vec!["refs/heads/main"]);
+    }
+
+    #[tokio::test]
+    async fn fetch_from_remote_does_not_expose_credentials_in_transport_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let credential = "mirror-token-must-not-appear";
+        let error = backend
+            .fetch_from_remote(
+                mirror_id,
+                &format!("http://127.0.0.1:{port}/private.git"),
+                RemoteCredentials { username: Some("git".to_owned()), password_or_token: Some(credential.to_owned()), ..RemoteCredentials::default() },
+            )
+            .await
+            .expect_err("an unavailable remote should fail");
+
+        assert!(!error.to_string().contains(credential), "transport errors must redact credentials: {error}");
+    }
+
+    #[tokio::test]
+    async fn fetch_from_private_http_remote_authenticates_with_askpass() {
+        use std::sync::atomic::Ordering;
+
+        let root = tempfile::tempdir().unwrap();
+        let upstream = root.path().join("upstream.git");
+        run_git(&["init", "--bare", "--initial-branch=main", upstream.to_str().unwrap()], root.path()).await;
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "mirror@example.test"], work.path()).await;
+        run_git(&["config", "user.name", "Mirror Test"], work.path()).await;
+        std::fs::write(work.path().join("private.txt"), b"private HTTP content\n").unwrap();
+        run_git(&["add", "private.txt"], work.path()).await;
+        run_git(&["commit", "-m", "private source"], work.path()).await;
+        run_git(&["push", upstream.to_str().unwrap(), "main"], work.path()).await;
+        let (remote_url, server, authenticated) = spawn_private_git_http(root.path().to_owned()).await;
+
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path().join("storage")));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+        let missing_credentials = backend
+            .fetch_from_remote(mirror_id, &remote_url, RemoteCredentials::default())
+            .await
+            .expect_err("the private remote must reject anonymous access");
+        assert!(missing_credentials.to_string().contains("credentials required"), "private remote failures need a clear diagnosis: {missing_credentials}");
+
+        let report = backend
+            .fetch_from_remote(
+                mirror_id,
+                &remote_url,
+                RemoteCredentials {
+                    username: Some("mirror-user".to_owned()),
+                    password_or_token: Some("private-token".to_owned()),
+                    ..RemoteCredentials::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(authenticated.load(Ordering::SeqCst), "the server must see the valid Basic credentials");
+        assert_eq!(report.updated_refs.len(), 1);
+        assert!(backend.read_blob_at_path(mirror_id, report.updated_refs[0].new.clone(), "private.txt").await.unwrap().is_some());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn push_to_private_http_remote_authenticates_without_putting_token_in_transport_args() {
+        use std::sync::atomic::Ordering;
+
+        let root = tempfile::tempdir().unwrap();
+        let upstream = root.path().join("upstream.git");
+        run_git(&["init", "--bare", "--initial-branch=main", upstream.to_str().unwrap()], root.path()).await;
+        run_git(&["--git-dir", upstream.to_str().unwrap(), "config", "http.receivepack", "true"], root.path()).await;
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "mirror@example.test"], work.path()).await;
+        run_git(&["config", "user.name", "Mirror Test"], work.path()).await;
+        std::fs::write(work.path().join("outbound.txt"), b"private outbound content\n").unwrap();
+        run_git(&["add", "outbound.txt"], work.path()).await;
+        run_git(&["commit", "-m", "private outbound"], work.path()).await;
+        let storage_root = root.path().join("storage");
+        let storage = LocalFilesystemRepositoryStorage::new(storage_root.clone());
+        let source_id = repo_id();
+        let backend = GitBinaryBackend::new(storage);
+        backend.create_repo(source_id).await.unwrap();
+        let source_dir = LocalFilesystemRepositoryStorage::new(storage_root).repo_dir(source_id);
+        run_git(&["push", source_dir.to_str().unwrap(), "main"], work.path()).await;
+        let (remote_url, server, authenticated) = spawn_private_git_http(root.path().to_owned()).await;
+        let refspecs = [RefSpec("refs/heads/*:refs/heads/*".into())];
+        let no_credentials = backend.push_to_remote(source_id, &remote_url, RemoteCredentials::default(), &refspecs).await.unwrap_err();
+        assert!(no_credentials.to_string().contains("credentials required"), "private push must fail clearly without credentials: {no_credentials}");
+        let result = backend.push_to_remote(
+            source_id,
+            &remote_url,
+            RemoteCredentials { username: Some("mirror-user".into()), password_or_token: Some("private-token".into()), ..RemoteCredentials::default() },
+            &refspecs,
+        ).await.unwrap();
+        assert!(authenticated.load(Ordering::SeqCst), "private HTTP server should see authenticated receive-pack requests");
+        assert_eq!(result.updated_refs.len(), 1);
+        let remote_head = git_stdout(&["--git-dir", upstream.to_str().unwrap(), "rev-parse", "refs/heads/main"], root.path()).await;
+        assert_eq!(remote_head, rev_parse(work.path(), "main").await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn push_to_remote_rejects_a_non_fast_forward_without_force() {
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("remote.git");
+        run_git(&["init", "--bare", "--initial-branch=main", remote.to_str().unwrap()], root.path()).await;
+        let upstream_work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], upstream_work.path()).await;
+        for (key, value) in [("user.email", "mirror@example.test"), ("user.name", "Mirror Test")] { run_git(&["config", key, value], upstream_work.path()).await; }
+        std::fs::write(upstream_work.path().join("base.txt"), b"base\n").unwrap();
+        run_git(&["add", "base.txt"], upstream_work.path()).await;
+        run_git(&["commit", "-m", "base"], upstream_work.path()).await;
+        run_git(&["push", remote.to_str().unwrap(), "main"], upstream_work.path()).await;
+
+        let source_id = repo_id();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path().join("storage")));
+        backend.create_repo(source_id).await.unwrap();
+        let source_work = tempfile::tempdir().unwrap();
+        run_git(&["clone", remote.to_str().unwrap(), source_work.path().join("work").to_str().unwrap()], source_work.path()).await;
+        let source_work = source_work.path().join("work");
+        for (key, value) in [("user.email", "mirror@example.test"), ("user.name", "Mirror Test")] { run_git(&["config", key, value], &source_work).await; }
+        std::fs::write(source_work.join("local.txt"), b"local commit\n").unwrap();
+        run_git(&["add", "local.txt"], &source_work).await;
+        run_git(&["commit", "-m", "local only"], &source_work).await;
+        let source_dir = LocalFilesystemRepositoryStorage::new(root.path().join("storage")).repo_dir(source_id);
+        run_git(&["push", source_dir.to_str().unwrap(), "main"], &source_work).await;
+        std::fs::write(source_work.join("remote.txt"), b"remote-only advance\n").unwrap();
+        run_git(&["add", "remote.txt"], &source_work).await;
+        run_git(&["commit", "-m", "remote advance"], &source_work).await;
+        run_git(&["push", remote.to_str().unwrap(), "main"], &source_work).await;
+
+        let error = backend.push_to_remote(source_id, remote.to_str().unwrap(), RemoteCredentials::default(), &[RefSpec("refs/heads/*:refs/heads/*".into())]).await.unwrap_err();
+        assert!(error.to_string().contains("rejected") || error.to_string().contains("non-fast-forward"), "diverged remote ref must be surfaced as a push failure: {error}");
+        let remote_head = git_stdout(&["--git-dir", remote.to_str().unwrap(), "rev-parse", "refs/heads/main"], root.path()).await;
+        assert_eq!(remote_head, rev_parse(&source_work, "main").await, "the rejected push must leave the remote commit intact");
+    }
+
+    #[tokio::test]
+    async fn fetch_from_remote_redacts_userinfo_from_remote_url_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let credential = "url-token-must-not-appear";
+        let remote_url = format!("http://git:{credential}@127.0.0.1:{port}/private.git");
+        let error = backend
+            .fetch_from_remote(
+                mirror_id,
+                &remote_url,
+                RemoteCredentials::default(),
+            )
+            .await
+            .expect_err("an unavailable remote should fail");
+
+        assert!(!error.to_string().contains(credential), "remote URL userinfo must be redacted: {error}");
+    }
+
+    #[tokio::test]
+    async fn fetch_from_remote_redacts_url_userinfo_echoed_by_git() {
+        let root = tempfile::tempdir().unwrap();
+        let mut backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+
+        let wrapper_path = root.path().join("git-wrapper.sh");
+        std::fs::write(
+            &wrapper_path,
+            "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in *://*) printf 'fatal: unable to access %s\\n' \"$arg\" >&2 ;; esac; done\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&wrapper_path).unwrap().permissions();
+            permissions.set_mode(0o700);
+            std::fs::set_permissions(&wrapper_path, permissions).unwrap();
+        }
+        backend.git_binary = wrapper_path;
+        let credential = "echoed-url-token-must-not-appear";
+        let remote_url = format!("http://git:{credential}@example.invalid/private.git");
+        let error = backend
+            .fetch_from_remote(mirror_id, &remote_url, RemoteCredentials::default())
+            .await
+            .expect_err("the wrapper simulates git's transport failure");
+
+        assert!(!error.to_string().contains(credential), "Git diagnostics must not echo URL credentials: {error}");
+        assert!(!error.to_string().contains("git:"), "Git diagnostics must not echo URL userinfo: {error}");
+    }
+
+    #[tokio::test]
+    async fn fetch_from_remote_does_not_put_credentials_in_git_process_trace() {
+        let root = tempfile::tempdir().unwrap();
+        let mut backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let credential = "process-trace-token-must-not-appear";
+        let argv_path = root.path().join("git-argv.log");
+        let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|path| path.join("git"))
+            .find(|path| path.is_file())
+            .expect("the test runtime has a system git binary");
+        let wrapper_path = root.path().join("git-wrapper.sh");
+        let quote_path = |path: &std::path::Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+        std::fs::write(
+            &wrapper_path,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\nexec {} \"$@\"\n", quote_path(&argv_path), quote_path(&real_git)),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&wrapper_path).unwrap().permissions();
+            permissions.set_mode(0o700);
+            std::fs::set_permissions(&wrapper_path, permissions).unwrap();
+        }
+        backend.git_binary = wrapper_path;
+        let result = backend
+            .fetch_from_remote(
+                mirror_id,
+                &format!("http://127.0.0.1:{port}/private.git"),
+                RemoteCredentials { username: Some("git".to_owned()), password_or_token: Some(credential.to_owned()), ..RemoteCredentials::default() },
+            )
+            .await;
+        assert!(result.is_err(), "the unavailable remote should fail");
+
+        let argv = std::fs::read_to_string(argv_path).unwrap();
+        assert!(!argv.contains(credential), "Git process arguments must not contain credentials: {argv}");
+    }
+
+    #[tokio::test]
+    async fn ssh_fetch_requires_explicit_credentials_instead_of_ambient_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+
+        let error = backend
+            .fetch_from_remote(mirror_id, "ssh://git@example.invalid/private.git", RemoteCredentials::default())
+            .await
+            .expect_err("SSH remotes must not use host ambient identity");
+
+        assert!(error.to_string().contains("credentials required"), "missing SSH credentials need a direct diagnostic: {error}");
+    }
+
+    #[tokio::test]
+    async fn ssh_fetch_uses_the_configured_deploy_key_and_known_hosts_with_real_git() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path();
+        let upstream = root_path.join("upstream.git");
+        run_git(&["init", "--bare", "--initial-branch=main", upstream.to_str().unwrap()], root_path).await;
+
+        let client_key = root_path.join("client_ed25519");
+        let host_key = root_path.join("host_ed25519");
+        for key_path in [&client_key, &host_key] {
+            let output = tokio::process::Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f", key_path.to_str().unwrap()])
+                .output()
+                .await
+                .expect("ssh-keygen must be installed for the real SSH mirror test");
+            assert!(output.status.success(), "ssh-keygen failed: {}", String::from_utf8_lossy(&output.stderr));
+        }
+
+        let authorized_keys = root_path.join("authorized_keys");
+        std::fs::copy(client_key.with_extension("pub"), &authorized_keys).unwrap();
+        let user = std::env::var("USER").expect("the test process has a user name");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let host_private = host_key.to_string_lossy();
+        let authorized = authorized_keys.to_string_lossy();
+        let pid_file = root_path.join("sshd.pid");
+        let config_path = root_path.join("sshd_config");
+        std::fs::write(
+            &config_path,
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {host_private}\nPidFile {}\nAuthorizedKeysFile {authorized}\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\nPermitRootLogin yes\nUsePAM no\nAllowUsers {user}\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let sshd_binary = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|path| path.join("sshd"))
+            .find(|path| path.is_file())
+            .expect("sshd must be installed for the real SSH mirror test");
+        let sshd_binary = std::fs::canonicalize(sshd_binary).unwrap();
+        let mut sshd = tokio::process::Command::new(sshd_binary)
+            .args(["-D", "-e", "-f", config_path.to_str().unwrap()])
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("sshd must be installed for the real SSH mirror test");
+        let mut connected = false;
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                connected = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if !connected {
+            let _ = sshd.kill().await;
+            let output = sshd.wait_with_output().await.unwrap();
+            panic!("sshd did not start listening: {}", String::from_utf8_lossy(&output.stderr));
+        }
+
+        let host_public_key = std::fs::read_to_string(host_key.with_extension("pub")).unwrap();
+        let mut host_key_parts = host_public_key.split_whitespace();
+        let key_type = host_key_parts.next().unwrap();
+        let key_data = host_key_parts.next().unwrap();
+        let known_hosts = format!("[127.0.0.1]:{port} {key_type} {key_data}\n");
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "mirror@example.test"], work.path()).await;
+        run_git(&["config", "user.name", "Mirror Test"], work.path()).await;
+        std::fs::write(work.path().join("private.txt"), b"private remote content\n").unwrap();
+        run_git(&["add", "private.txt"], work.path()).await;
+        run_git(&["commit", "-m", "private source"], work.path()).await;
+        run_git(&["push", upstream.to_str().unwrap(), "main"], work.path()).await;
+
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root_path.join("storage")));
+        let mirror_id = repo_id();
+        backend.create_repo(mirror_id).await.unwrap();
+        let remote_url = format!("ssh://{user}@127.0.0.1:{port}{}", upstream.display());
+        let rejected = backend
+            .fetch_from_remote(
+                mirror_id,
+                &remote_url,
+                RemoteCredentials {
+                    ssh_private_key: Some(std::fs::read_to_string(&client_key).unwrap()),
+                    known_hosts: Some(format!("[127.0.0.1]:{port} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")),
+                    ..RemoteCredentials::default()
+                },
+            )
+            .await
+            .expect_err("an untrusted host key must be rejected");
+        assert!(rejected.to_string().contains("Host key verification failed"), "SSH host key verification must stay enabled: {rejected}");
+        let report = backend
+            .fetch_from_remote(
+                mirror_id,
+                &remote_url,
+                RemoteCredentials {
+                    ssh_private_key: Some(std::fs::read_to_string(client_key).unwrap()),
+                    known_hosts: Some(known_hosts),
+                    ..RemoteCredentials::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("SSH fetch failed: {error}; sshd log: {:?}", sshd.try_wait()));
+
+        assert_eq!(report.updated_refs.len(), 1);
+        assert_eq!(report.updated_refs[0].name, "refs/heads/main");
+        assert!(backend.read_blob_at_path(mirror_id, report.updated_refs[0].new.clone(), "private.txt").await.unwrap().is_some());
+        let _ = sshd.kill().await;
+    }
+
+    #[test]
+    fn remote_credentials_debug_redacts_values() {
+        let credentials = RemoteCredentials {
+            username: Some("private-user".to_owned()),
+            password_or_token: Some("private-token".to_owned()),
+            ssh_private_key: Some("private-key-material".to_owned()),
+            known_hosts: Some("known-host-material".to_owned()),
+        };
+        let debug = format!("{credentials:?}");
+        for secret in ["private-user", "private-token", "private-key-material", "known-host-material"] {
+            assert!(!debug.contains(secret), "Debug must not expose credentials: {debug}");
+        }
     }
 
     /// A second fetch, after the upstream advances, reports only the

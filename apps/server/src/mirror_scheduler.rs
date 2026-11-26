@@ -36,12 +36,13 @@
 use crate::lease;
 use crate::outbox;
 use common::Result;
-use git::{FetchReport, GitBackend, RemoteCredentials};
+use git::{FetchReport, GitBackend};
 use metadata::{MirrorConfig, MirrorDirection, MirrorRepository};
 use secrets::SecretStore;
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::Uuid;
 
 #[allow(clippy::too_many_arguments)] // one composition-root call site (main.rs); a params-struct would just move the same field count into a second type the caller still fills in by hand.
 pub fn spawn_scheduler(
@@ -71,27 +72,6 @@ pub fn spawn_scheduler(
     })
 }
 
-async fn resolve_credentials(secret_store: &dyn SecretStore, secret_id: Option<common::SecretId>) -> RemoteCredentials {
-    let Some(secret_id) = secret_id else {
-        return RemoteCredentials::default();
-    };
-    match secret_store.resolve(secret_id).await {
-        Ok(value) => {
-            let text = String::from_utf8_lossy(value.as_bytes()).to_string();
-            match text.split_once(':') {
-                Some((user, pass)) => RemoteCredentials { username: Some(user.to_string()), password_or_token: Some(pass.to_string()) },
-                // No ':' -- treat the whole secret as a bearer token, "git" as a free-text
-                // username (the same convention PAT-over-HTTPS Basic-auth already uses).
-                None => RemoteCredentials { username: Some("git".to_string()), password_or_token: Some(text) },
-            }
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "mirror scheduler: failed to resolve remote credentials, falling back to anonymous");
-            RemoteCredentials::default()
-        }
-    }
-}
-
 /// NF-33: the real fetch-then-publish-then-record body, extracted so
 /// `POST /repos/import` can run a mirror's *first* sync immediately,
 /// synchronously, inline with the request that creates it — an import
@@ -112,8 +92,30 @@ pub async fn sync_one(
     secret_store: &dyn SecretStore,
     mirror: &MirrorConfig,
 ) -> Result<FetchReport> {
-    let creds = resolve_credentials(secret_store, mirror.credentials_secret_id).await;
-    match git_backend.fetch_from_remote(mirror.repo_id, &mirror.remote_url, creds).await {
+    let attempt_id = match crate::mirror_sync_history::start(pool, mirror.id, mirror.direction.as_str()).await {
+        Ok(id) => id,
+        Err(error) => {
+            tracing::error!(error = %error, mirror_id = %mirror.id, "mirror sync: failed to create attempt history row");
+            Uuid::new_v4()
+        }
+    };
+    let creds = match crate::mirror_credentials::resolve_for_scheduler(pool, secret_store, mirror.repo_id, mirror.credentials_secret_id).await {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            tracing::error!(error = %error, mirror_id = %mirror.id, "mirror sync: configured credentials are unavailable");
+            if let Err(record_error) = mirrors.record_sync_result(mirror.id, &format!("error: {error}"), chrono::Utc::now()).await {
+                tracing::error!(error = %record_error, mirror_id = %mirror.id, "mirror sync: failed to record unavailable credential status");
+            }
+            let _ = crate::mirror_sync_history::finish(pool, attempt_id, "error", &[], &[], Some("configured credentials are unavailable")).await;
+            return Err(error);
+        }
+    };
+    let fetch = if mirror.direction == MirrorDirection::Both {
+        git_backend.fetch_from_remote_non_force(mirror.repo_id, &mirror.id.to_string(), &mirror.remote_url, creds).await
+    } else {
+        git_backend.fetch_from_remote(mirror.repo_id, &mirror.remote_url, creds).await
+    };
+    match fetch {
         Ok(report) => {
             if !report.updated_refs.is_empty() {
                 let updates: Vec<(String, String, String)> = report
@@ -121,18 +123,28 @@ pub async fn sync_one(
                     .iter()
                     .map(|u| (u.old.as_str().to_string(), u.new.as_str().to_string(), u.name.clone()))
                     .collect();
-                if let Err(e) = outbox::record_push(pool, mirror.repo_id.as_uuid(), &updates).await {
+                let event_result = if mirror.direction == MirrorDirection::Both {
+                    outbox::record_mirror_push(pool, mirror.repo_id.as_uuid(), &updates, mirror.id, attempt_id).await
+                } else {
+                    outbox::record_push(pool, mirror.repo_id.as_uuid(), &updates).await
+                };
+                if let Err(e) = event_result {
                     tracing::error!(error = %e, mirror_id = %mirror.id, "mirror sync: failed to record outbox rows for a mirrored update");
                 }
             }
-            tracing::info!(mirror_id = %mirror.id, repo_id = %mirror.repo_id, updated = report.updated_refs.len(), "mirror sync: synced");
-            if let Err(e) = mirrors.record_sync_result(mirror.id, "success", chrono::Utc::now()).await {
+            let updated: Vec<_> = report.updated_refs.iter().map(|reference| reference.name.clone()).collect();
+            let status = if report.diverged_refs.is_empty() { "success" } else { "partial" };
+            let summary = if report.diverged_refs.is_empty() { "success".to_string() } else { format!("partial; diverged refs: {}", report.diverged_refs.join(", ")) };
+            let _ = crate::mirror_sync_history::finish(pool, attempt_id, status, &updated, &report.diverged_refs, None).await;
+            tracing::info!(mirror_id = %mirror.id, repo_id = %mirror.repo_id, updated = report.updated_refs.len(), diverged = report.diverged_refs.len(), "mirror sync: synced");
+            if let Err(e) = mirrors.record_sync_result(mirror.id, &summary, chrono::Utc::now()).await {
                 tracing::error!(error = %e, mirror_id = %mirror.id, "mirror sync: failed to record sync result");
             }
             Ok(report)
         }
         Err(e) => {
             tracing::error!(error = %e, mirror_id = %mirror.id, "mirror sync: fetch_from_remote failed");
+            let _ = crate::mirror_sync_history::finish(pool, attempt_id, "error", &[], &[], Some(&e.to_string())).await;
             if let Err(record_err) = mirrors.record_sync_result(mirror.id, &format!("error: {e}"), chrono::Utc::now()).await {
                 tracing::error!(error = %record_err, mirror_id = %mirror.id, "mirror sync: failed to record sync result");
             }
@@ -167,6 +179,9 @@ pub async fn run_once_with_backoff(
     failure_backoff_base: Duration,
     failure_backoff_max: Duration,
 ) {
+    if let Err(error) = crate::mirror_sync_history::prune(pool).await {
+        tracing::warn!(error = %error, "mirror scheduler: failed to prune expired sync history");
+    }
     let configs = match mirrors.list_all_mirrors().await {
         Ok(c) => c,
         Err(e) => {
@@ -176,7 +191,7 @@ pub async fn run_once_with_backoff(
     };
 
     for mirror in configs {
-        if mirror.direction != MirrorDirection::Pull {
+        if mirror.direction == MirrorDirection::Push {
             continue; // push-mirrors react to RepositoryUpdated directly, not this sweep
         }
 

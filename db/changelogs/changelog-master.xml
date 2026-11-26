@@ -250,4 +250,6 @@
     <include file="0229-agent-task-evidence-binding.sql" relativeToChangelogFile="true"/>
     <include file="0230-validation-autostart.sql" relativeToChangelogFile="true"/>
     <include file="0231-conversation-approval-kind.sql" relativeToChangelogFile="true"/>
+    <include file="0232-mirror-credentials.sql" relativeToChangelogFile="true"/>
+    <include file="0233-mirror-sync-history.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
