@@ -81,6 +81,9 @@ pub struct RenderedContext {
     /// Every file of the platform's edit scope that it could read (REQ-ACI-009), shown or not:
     /// the area a plan is checked against (REQ-ACI-010).
     pub scope_paths: Vec<String>,
+    /// Directories of workspace members the task names (`crates/model-core/src/`), also part of the area: a plan may
+    /// enter any existing file under one without the pack listing every source file of the crate.
+    pub scope_dirs: Vec<String>,
     /// The class and run of the attempt this one continues, when the pack names one (REQ-ACI-011).
     pub previous_failure: Option<PreviousFailure>,
     pub source_sha: Option<String>,
