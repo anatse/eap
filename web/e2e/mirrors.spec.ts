@@ -22,6 +22,7 @@ import { API_BASE, seedRepoInOrg } from "./fixtures";
 // `fetch_from_remote` silently disabling verification for everyone.
 
 test("importing a repository through the real UI pulls real content and can be detached", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("platform.language", "en"));
   const suffix = Date.now();
   const orgName = `Acme Import ${suffix}`;
   const orgSlug = `acme_import_${suffix}`;
@@ -116,6 +117,7 @@ test("importing a repository through the real UI pulls real content and can be d
 });
 
 test("creating a mirror with an org credential exposes its direction and sync history", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("platform.language", "en"));
   const suffix = Date.now();
   const orgName = `Mirror UI ${suffix}`;
   const orgSlug = `mirror_ui_${suffix}`;
