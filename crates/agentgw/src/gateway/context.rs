@@ -496,6 +496,16 @@ impl AgentGateway {
                 }
             }
         }
+        for dir in symbol_area_dirs {
+            if scope.iter().any(|entry| entry.get("path").and_then(serde_json::Value::as_str) == Some(dir.as_str())) {
+                continue;
+            }
+            let manifest = format!("{}/Cargo.toml", dir.trim_end_matches("/src/"));
+            if !visible(&manifest) {
+                continue;
+            }
+            scope.push(serde_json::json!({ "path": dir, "via": "symbol_source", "found": false, "source_sha": source_sha, "reason": "area_directory" }));
+        }
         // The name of a crowded symbol carries no path: it is the task's own word, and nothing the caller may not see.
         for name in crowded {
             scope.push(serde_json::json!({ "symbol": name, "via": format!("search:{name}"), "found": false, "source_sha": source_sha, "reason": "ambiguous_symbol" }));

@@ -513,6 +513,20 @@ Not files: `cargo test -p agentgw`, `lib.rs`, `quote`, `crates/agentgw`, `/etc/p
     }
 
     #[test]
+    fn a_workspace_member_source_dir_is_derived_from_a_file_under_src() {
+        for (path, expected) in [
+            ("crates/model-core/src/usage.rs", Some("crates/model-core/src/")),
+            ("apps/server/src/lib.rs", Some("apps/server/src/")),
+            ("crates/model-core/tests/x.rs", None),
+            ("openspec/specs/x/spec.md", None),
+            ("crates/src/src/x.rs", Some("crates/src/src/")),
+            ("vendor/x/src/y.rs", None),
+        ] {
+            assert_eq!(workspace_member_source_dir(path).as_deref(), expected, "{path}");
+        }
+    }
+
+    #[test]
     fn a_bare_backticked_name_is_a_workspace_member_candidate_and_paths_are_not() {
         let text = "Одна нормализация usage в `model-core` для gateway и worker; `agent-controller`, `prompt_cache_hit_tokens`, \
                     `crates/model-core/src/usage.rs`, `model.json`, `credit`, `a b`.";
