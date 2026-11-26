@@ -499,6 +499,13 @@ Not files: `cargo test -p agentgw`, `lib.rs`, `quote`, `crates/agentgw`, `/etc/p
     }
 
     #[test]
+    fn a_bare_backticked_name_is_a_workspace_member_candidate_and_paths_are_not() {
+        let text = "Одна нормализация usage в `model-core` для gateway и worker; `agent-controller`, `prompt_cache_hit_tokens`, \
+                    `crates/model-core/src/usage.rs`, `model.json`, `credit`, `a b`.";
+        assert_eq!(workspace_member_names(text), vec!["model-core".to_owned(), "agent-controller".to_owned(), "prompt_cache_hit_tokens".to_owned(), "credit".to_owned()]);
+    }
+
+    #[test]
     fn only_a_name_with_the_shape_of_an_identifier_is_searched_as_text() {
         for name in ["full_tokens", "SelectionInput", "worker_context", "a::b", "fooBar"] {
             assert!(looks_like_identifier(name), "{name}");
