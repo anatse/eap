@@ -62,6 +62,29 @@ pub fn named_file_paths(task_text: &str) -> Vec<String> {
     paths
 }
 
+/// Names the task's text puts in backticks that may be workspace members: no slash, no extension, 1..=64 ASCII
+/// letters, digits, `-` or `_`. A crate is named by such a token (`model-core`) rather than by a path, so the caller
+/// resolves it against the repository before the area grows.
+pub fn workspace_member_names(task_text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (index, token) in task_text.split('`').enumerate() {
+        if index % 2 == 0 {
+            continue;
+        }
+        let token = token.trim();
+        if token.is_empty() || token.len() > 64 || token.contains('/') || token.contains('.') {
+            continue;
+        }
+        if !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            continue;
+        }
+        if !names.iter().any(|known| known == token) {
+            names.push(token.to_owned());
+        }
+    }
+    names
+}
+
 /// Most symbols looked up in the code index for one attempt.
 pub const MAX_SCOPE_SYMBOLS: usize = 8;
 

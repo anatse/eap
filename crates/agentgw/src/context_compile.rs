@@ -50,6 +50,7 @@ pub fn selection_input(body: &Value, task_id: Uuid) -> Option<SelectionInput> {
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|file| file["reason"] != "area_directory")
         .map(|file| {
             let content = file["content"].as_str().filter(|_| file["found"] == true).map(str::to_owned);
             ScopeFileInput {

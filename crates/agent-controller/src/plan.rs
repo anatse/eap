@@ -134,7 +134,7 @@ pub fn check_plan(places: &[PlanPlace], scope: &[String], view: &impl SourceView
             problems.push(PlanProblem::FileMissing { file: file.to_owned() });
             continue;
         };
-        if !scope.is_empty() && !scope.iter().any(|known| known == file) {
+        if !scope.is_empty() && !in_area(scope, file) {
             problems.push(PlanProblem::OutsideScope { file: file.to_owned() });
             continue;
         }
