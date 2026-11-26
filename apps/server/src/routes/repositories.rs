@@ -83,6 +83,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/repos/{id}/stats", get(repo_stats::get_repo_stats))
         .route("/repos/{id}/star", post(repo_stats::star_repo).delete(repo_stats::unstar_repo))
         .route("/repos/{id}/mirrors", get(mirrors::list_mirrors).post(mirrors::create_mirror))
+        .route("/repos/{id}/mirrors/{mirror_id}/syncs", get(mirrors::list_syncs))
         // NF-33: "detach" -- see `mirrors::delete_mirror`'s own doc.
         .route("/repos/{id}/mirrors/{mirror_id}", axum::routing::delete(mirrors::delete_mirror))
         // NF-39: GitLab issue/MR/comment metadata import (`gitlab_import.rs`)

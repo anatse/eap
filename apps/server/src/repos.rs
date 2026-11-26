@@ -692,6 +692,9 @@ pub async fn import_repo(State(state): State<AppState>, headers: HeaderMap, Json
     if req.remote_url.is_empty() {
         return (StatusCode::BAD_REQUEST, "remote_url must not be empty").into_response();
     }
+    if crate::mirrors::remote_url_contains_credentials(&req.remote_url) {
+        return (StatusCode::BAD_REQUEST, "credentials must be stored separately from remote_url").into_response();
+    }
     let repo_path = match RepoPath::new(req.path) {
         Ok(path) => path,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -713,6 +716,12 @@ pub async fn import_repo(State(state): State<AppState>, headers: HeaderMap, Json
     };
 
     let mirror_id = Uuid::new_v4();
+    if let Some(secret_id) = req.credentials_secret_id
+        && let Err(error) = crate::mirror_credentials::prepare_import_credential(&state.db_pool, state.secret_store.as_ref(), req.org_id, common::SecretId::new(secret_id)).await
+    {
+        tracing::error!(%error, repo_id = %repo_id, mirror_id = %mirror_id, "import: failed to register mirror credentials");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "repository created, but failed to register mirror credentials").into_response();
+    }
     let mirror = match state
         .mirrors
         .create_mirror(mirror_id, repo_id, metadata::MirrorDirection::Pull, &req.remote_url, req.credentials_secret_id.map(common::SecretId::new))

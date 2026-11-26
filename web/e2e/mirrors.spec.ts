@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { API_BASE } from "./fixtures";
+import { API_BASE, seedRepoInOrg } from "./fixtures";
 
 // UI-19 DoD (`tasks/new_features_plan.md` §3.9): "import via
 // mirror-then-detach," driven end to end through the real UI against
@@ -113,4 +113,41 @@ test("importing a repository through the real UI pulls real content and can be d
   await expect(page.getByText("README.md").first()).toBeVisible();
 
   rmSync(upstreamRoot, { recursive: true, force: true });
+});
+
+test("creating a mirror with an org credential exposes its direction and sync history", async ({ page }) => {
+  const suffix = Date.now();
+  const orgName = `Mirror UI ${suffix}`;
+  const orgSlug = `mirror_ui_${suffix}`;
+  await page.goto("/");
+  await Promise.all([page.waitForURL(/127\.0\.0\.1:8081/), page.getByRole("button", { name: "Sign in" }).click()]);
+  await page.fill("#username", "demo");
+  await page.fill("#password", "Demo-Password-1!");
+  await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
+  await page.getByRole("link", { name: "Organizations" }).click();
+  await page.getByRole("button", { name: "New organization" }).click();
+  await page.getByPlaceholder("Name").fill(orgName);
+  await page.getByPlaceholder("Slug").fill(orgSlug);
+  await page.getByRole("button", { name: "Create" }).click();
+
+  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
+  const orgs = (await orgsRes.json()) as { id: string; name: string }[];
+  const org = orgs.find((candidate) => candidate.name === orgName);
+  if (!org) throw new Error(`expected newly created org ${orgName}`);
+  const { repoId } = await seedRepoInOrg(accessToken ?? "", org.id, "mirror-ui");
+
+  await page.goto(`/repos/${repoId}/mirrors`);
+  await page.getByRole("button", { name: "New mirror" }).click();
+  await page.getByPlaceholder("https://example.com/upstream.git").fill("https://example.invalid/private.git");
+  await page.locator("select").nth(0).selectOption("both");
+  await page.locator("select").nth(1).selectOption("new");
+  await page.getByPlaceholder("Credential name").fill("private upstream");
+  await page.getByPlaceholder("Token").fill("ui-test-token-never-rendered-back");
+  await page.getByRole("button", { name: "Create" }).last().click();
+  await expect(page.getByText("https://example.invalid/private.git")).toBeVisible();
+  await expect(page.getByText("Bidirectional")).toBeVisible();
+  await page.getByRole("button", { name: "Sync history" }).click();
+  await expect(page.getByText("No synchronization attempts yet.")).toBeVisible();
+  await page.screenshot({ path: "test-results/mirror-sync-history.png", fullPage: true });
 });

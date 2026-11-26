@@ -567,6 +567,25 @@ export interface MirrorInfo {
   last_synced_at?: string;
 }
 
+export interface MirrorSyncAttempt {
+  id: string;
+  direction: string;
+  status: string;
+  started_at: string;
+  finished_at?: string;
+  updated_refs: string[];
+  rejected_refs: string[];
+  error?: string;
+  duration_ms?: number;
+}
+
+export interface MirrorCredentialInfo {
+  id: string;
+  label: string;
+  kind: string;
+  active: boolean;
+}
+
 /// Phase 7, 7E -- one real recorded Agent Gateway action
 /// (`GET /repos/{id}/agent-activity`, `agent_activity.rs`). `action` is
 /// the MCP tool name ("propose_file_change", "open_merge_request",
@@ -2257,10 +2276,26 @@ export async function listMirrors(repoId: string): Promise<MirrorInfo[]> {
 /// secret is a separate, deliberately unexposed call (`mirrors.rs`'s own
 /// "resolve, don't mint" doc) -- this UI only ever creates anonymous-remote
 /// mirrors.
-export async function createMirror(repoId: string, remoteUrl: string): Promise<MirrorInfo> {
-  const res = await apiMutate(`/repos/${repoId}/mirrors`, "POST", { remote_url: remoteUrl });
+export async function createMirror(repoId: string, remoteUrl: string, direction: "pull" | "push" | "both", credentialsSecretId?: string): Promise<MirrorInfo> {
+  const res = await apiMutate(`/repos/${repoId}/mirrors`, "POST", { remote_url: remoteUrl, direction, credentials_secret_id: credentialsSecretId });
   await expectOk(res, "POST mirror");
   return (await res.json()) as MirrorInfo;
+}
+
+export async function listMirrorSyncs(repoId: string, mirrorId: string): Promise<MirrorSyncAttempt[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/mirrors/${mirrorId}/syncs`), "GET mirror sync history");
+  return (await res.json()) as MirrorSyncAttempt[];
+}
+
+export async function listMirrorCredentials(orgId: string): Promise<MirrorCredentialInfo[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/mirror-credentials`), "GET mirror credentials");
+  return (await res.json()) as MirrorCredentialInfo[];
+}
+
+export async function createMirrorCredential(orgId: string, input: Record<string, string>): Promise<MirrorCredentialInfo> {
+  const res = await apiMutate(`/orgs/${orgId}/mirror-credentials`, "POST", input);
+  await expectOk(res, "POST mirror credential");
+  return (await res.json()) as MirrorCredentialInfo;
 }
 
 /// NF-33's "detach" -- `DELETE /repos/{id}/mirrors/{mirror_id}`. Turns a

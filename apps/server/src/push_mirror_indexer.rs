@@ -29,15 +29,19 @@
 use crate::dlq::{run_with_dlq, HandlerOutcome};
 use crate::events::{self, RepositoryUpdated};
 use common::RepoId;
-use git::{GitBackend, RefSpec, RemoteCredentials};
+use git::{GitBackend, RefSpec};
 use metadata::{MirrorDirection, MirrorRepository};
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use secrets::SecretStore;
+use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
 
 const MAX_RETRIES: u32 = 5;
 const PUSH_MIRROR_DLQ_TOPIC: &str = "push-mirror-indexer.dlq";
+fn should_skip_echo(mirror_id: Uuid, origin_mirror_id: Option<Uuid>) -> bool {
+    origin_mirror_id == Some(mirror_id)
+}
 /// The real production group id (`main()`'s own call). Real bug found by
 /// hand this session: `group_id` used to be baked in as this literal
 /// directly inside `spawn_consumer`, so every test call site shared it
@@ -60,13 +64,14 @@ pub const PRODUCTION_GROUP_ID: &str = "push-mirror-indexer";
 /// current with everything," the same scope a pull-mirror already
 /// assumes in the other direction, not a partial/selective sync.
 fn full_mirror_refspecs() -> Vec<RefSpec> {
-    vec![RefSpec("+refs/heads/*:refs/heads/*".to_string()), RefSpec("+refs/tags/*:refs/tags/*".to_string())]
+    vec![RefSpec("refs/heads/*:refs/heads/*".to_string()), RefSpec("refs/tags/*:refs/tags/*".to_string())]
 }
 
 #[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer(
     brokers: &str,
     group_id: &str,
+    pool: PgPool,
     git_backend: Arc<dyn GitBackend>,
     mirrors: Arc<dyn MirrorRepository>,
     secret_store: Arc<dyn SecretStore>,
@@ -86,32 +91,19 @@ pub fn spawn_consumer(
             let git_backend = git_backend.clone();
             let mirrors = mirrors.clone();
             let secret_store = secret_store.clone();
-            async move { push_mirrors_for_event(git_backend.as_ref(), mirrors.as_ref(), secret_store.as_ref(), &payload).await }
+            let pool = pool.clone();
+            async move { push_mirrors_for_event(&pool, git_backend.as_ref(), mirrors.as_ref(), secret_store.as_ref(), &payload).await }
         })
         .await;
     })
 }
 
-async fn resolve_credentials(secret_store: &dyn SecretStore, secret_id: Option<common::SecretId>) -> RemoteCredentials {
-    let Some(secret_id) = secret_id else {
-        return RemoteCredentials::default();
+pub(crate) async fn push_mirrors_for_event(pool: &PgPool, git_backend: &dyn GitBackend, mirrors: &dyn MirrorRepository, secret_store: &dyn SecretStore, payload: &[u8]) -> HandlerOutcome {
+    let value: serde_json::Value = match serde_json::from_slice(payload) {
+        Ok(value) => value,
+        Err(e) => return HandlerOutcome::Poison(format!("malformed RepositoryUpdated payload: {e}")),
     };
-    match secret_store.resolve(secret_id).await {
-        Ok(value) => {
-            let text = String::from_utf8_lossy(value.as_bytes()).to_string();
-            match text.split_once(':') {
-                Some((user, pass)) => RemoteCredentials { username: Some(user.to_string()), password_or_token: Some(pass.to_string()) },
-                None => RemoteCredentials { username: Some("git".to_string()), password_or_token: Some(text) },
-            }
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "push-mirror indexer: failed to resolve remote credentials, falling back to anonymous");
-            RemoteCredentials::default()
-        }
-    }
-}
-
-async fn push_mirrors_for_event(git_backend: &dyn GitBackend, mirrors: &dyn MirrorRepository, secret_store: &dyn SecretStore, payload: &[u8]) -> HandlerOutcome {
+    let origin_mirror_id = value.get("origin_mirror_id").and_then(serde_json::Value::as_str).and_then(|id| Uuid::parse_str(id).ok());
     let event: RepositoryUpdated = match serde_json::from_slice(payload) {
         Ok(e) => e,
         Err(e) => return HandlerOutcome::Poison(format!("malformed RepositoryUpdated payload: {e}")),
@@ -125,22 +117,47 @@ async fn push_mirrors_for_event(git_backend: &dyn GitBackend, mirrors: &dyn Mirr
         Ok(c) => c,
         Err(e) => return HandlerOutcome::Retry(format!("failed to list mirror configs for repo {repo_id}: {e}")),
     };
-    let push_mirrors: Vec<_> = configs.into_iter().filter(|m| m.direction == MirrorDirection::Push).collect();
+    let push_mirrors: Vec<_> = configs.into_iter().filter(|m| matches!(m.direction, MirrorDirection::Push | MirrorDirection::Both)).collect();
     if push_mirrors.is_empty() {
         return HandlerOutcome::Handled;
     }
 
     let refspecs = full_mirror_refspecs();
     for mirror in push_mirrors {
-        let creds = resolve_credentials(secret_store, mirror.credentials_secret_id).await;
+        if should_skip_echo(mirror.id, origin_mirror_id) {
+            tracing::debug!(mirror_id = %mirror.id, repo_id = %repo_id, "push-mirror indexer: skipped update originating from this mirror");
+            continue;
+        }
+        let attempt_id = match crate::mirror_sync_history::start(pool, mirror.id, mirror.direction.as_str()).await {
+            Ok(id) => id,
+            Err(error) => {
+                tracing::error!(error = %error, mirror_id = %mirror.id, "push-mirror indexer: failed to create attempt history row");
+                Uuid::new_v4()
+            }
+        };
+        let creds = match crate::mirror_credentials::resolve_for_repo(pool, secret_store, repo_id, mirror.credentials_secret_id).await {
+            Ok(credentials) => credentials,
+            Err(error) => {
+                let _ = crate::mirror_sync_history::finish(pool, attempt_id, "error", &[], &[], Some("configured credentials are unavailable")).await;
+                if let Err(record_error) = mirrors.record_sync_result(mirror.id, &format!("error: {error}"), chrono::Utc::now()).await {
+                    tracing::error!(error = %record_error, mirror_id = %mirror.id, "push-mirror indexer: failed to record unavailable credential status");
+                }
+                return HandlerOutcome::Retry(format!("configured credentials unavailable for mirror {}: {error}", mirror.id));
+            }
+        };
         match git_backend.push_to_remote(repo_id, &mirror.remote_url, creds, &refspecs).await {
             Ok(report) => {
                 tracing::info!(mirror_id = %mirror.id, repo_id = %repo_id, updated = report.updated_refs.len(), "push-mirror indexer: pushed");
+                let refs: Vec<_> = report.updated_refs.iter().map(|reference| reference.name.clone()).collect();
+                let _ = crate::mirror_sync_history::finish(pool, attempt_id, "success", &refs, &[], None).await;
                 if let Err(e) = mirrors.record_sync_result(mirror.id, "success", chrono::Utc::now()).await {
                     tracing::error!(error = %e, mirror_id = %mirror.id, "push-mirror indexer: failed to record sync result");
                 }
             }
             Err(e) => {
+                let error_text = e.to_string();
+                let rejected: Vec<_> = error_text.lines().filter(|line| line.trim_start().starts_with('!')).map(str::trim).map(str::to_owned).collect();
+                let _ = crate::mirror_sync_history::finish(pool, attempt_id, "error", &[], &rejected, Some(&error_text)).await;
                 if let Err(record_err) = mirrors.record_sync_result(mirror.id, &format!("error: {e}"), chrono::Utc::now()).await {
                     tracing::error!(error = %record_err, mirror_id = %mirror.id, "push-mirror indexer: failed to record sync result");
                 }
@@ -150,4 +167,33 @@ async fn push_mirrors_for_event(git_backend: &dyn GitBackend, mirrors: &dyn Mirr
     }
 
     HandlerOutcome::Handled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{full_mirror_refspecs, should_skip_echo};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn mirror_origin_correlation_skips_only_the_source_mirror() {
+        let source = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let event = json!({"repo":"repo", "ref":"refs/heads/main", "old":"0", "new":"1", "origin_mirror_id":source});
+        let origin = event
+            .get("origin_mirror_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .expect("test event has valid mirror provenance");
+        assert!(should_skip_echo(source, Some(origin)));
+        assert!(!should_skip_echo(other, Some(origin)));
+        assert!(!should_skip_echo(source, None));
+    }
+
+    #[test]
+    fn default_push_mirror_refspecs_never_force_remote_refs() {
+        let refspecs = full_mirror_refspecs();
+        assert_eq!(refspecs.len(), 2);
+        assert!(refspecs.iter().all(|refspec| !refspec.0.starts_with('+')));
+    }
 }

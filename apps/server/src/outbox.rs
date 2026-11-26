@@ -72,10 +72,34 @@ where
 /// `repo_id` — unchanged from before NF-17's own schema generalization,
 /// just built through [`record_event`] now instead of a bespoke insert.
 pub async fn record_push(pool: &PgPool, repo_id: Uuid, updates: &[(String, String, String)]) -> sqlx::Result<()> {
+    record_push_with_origin(pool, repo_id, updates, None, None).await
+}
+
+/// Records refs fetched from a mirror and carries provenance through the
+/// outbox so the push consumer can avoid sending the same update back.
+pub async fn record_mirror_push(pool: &PgPool, repo_id: Uuid, updates: &[(String, String, String)], mirror_id: Uuid, attempt_id: Uuid) -> sqlx::Result<()> {
+    record_push_with_origin(pool, repo_id, updates, Some(mirror_id), Some(attempt_id)).await
+}
+
+async fn record_push_with_origin(
+    pool: &PgPool,
+    repo_id: Uuid,
+    updates: &[(String, String, String)],
+    origin_mirror_id: Option<Uuid>,
+    sync_attempt_id: Option<Uuid>,
+) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
     for (old, new, refname) in updates {
         let event = crate::events::RepositoryUpdated { repo: repo_id.to_string(), r#ref: refname.clone(), old: old.clone(), new: new.clone() };
-        let payload = serde_json::to_value(&event).expect("RepositoryUpdated always serializes to a valid JSON value");
+        let mut payload = serde_json::to_value(&event).expect("RepositoryUpdated always serializes to a valid JSON value");
+        if let Some(object) = payload.as_object_mut() {
+            if let Some(mirror_id) = origin_mirror_id {
+                object.insert("origin_mirror_id".to_string(), serde_json::Value::String(mirror_id.to_string()));
+            }
+            if let Some(attempt_id) = sync_attempt_id {
+                object.insert("sync_attempt_id".to_string(), serde_json::Value::String(attempt_id.to_string()));
+            }
+        }
         record_event(&mut *tx, repo_id, crate::events::REPOSITORY_UPDATED_TOPIC, &repo_id.to_string(), &payload).await?;
     }
     tx.commit().await

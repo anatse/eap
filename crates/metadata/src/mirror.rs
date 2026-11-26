@@ -26,6 +26,7 @@ use uuid::Uuid;
 pub enum MirrorDirection {
     Push,
     Pull,
+    Both,
 }
 
 impl MirrorDirection {
@@ -33,6 +34,7 @@ impl MirrorDirection {
         match self {
             MirrorDirection::Push => "push",
             MirrorDirection::Pull => "pull",
+            MirrorDirection::Both => "both",
         }
     }
 
@@ -40,6 +42,7 @@ impl MirrorDirection {
         match s {
             "push" => Ok(MirrorDirection::Push),
             "pull" => Ok(MirrorDirection::Pull),
+            "both" => Ok(MirrorDirection::Both),
             other => Err(Error::Other(format!("unknown mirror_config.direction {other:?}"))),
         }
     }

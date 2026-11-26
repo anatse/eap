@@ -181,6 +181,7 @@ pub(crate) fn spawn_all(cfg: &AppConfig, state: &AppState) {
     push_mirror_indexer::spawn_consumer(
         &cfg.kafka_brokers,
         push_mirror_indexer::PRODUCTION_GROUP_ID,
+        state.db_pool.clone(),
         state.git_backend.clone(),
         state.mirrors.clone(),
         state.secret_store.clone(),
