@@ -370,6 +370,7 @@ impl Worker {
         match rendered {
             Some(rendered) => {
                 self.scope_paths = rendered.scope_paths.clone();
+                self.scope_dirs = rendered.scope_dirs.clone();
                 self.evidence_commands = super::evidence_tests::commands_from_pack(&pack);
                 // REQ-ACI-002: a limit is not the model's error, so a continuation does not learn from it.
                 self.previous_failure = rendered.previous_failure.clone().filter(|failure| failure.class != "provider_unavailable");
