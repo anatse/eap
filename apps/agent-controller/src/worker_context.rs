@@ -147,6 +147,10 @@ pub fn render_task_context(pack: &Value, task_prompt: &str) -> Option<RenderedCo
         .filter(|file| file["found"] == true)
         .filter_map(|file| file["path"].as_str().map(str::to_owned))
         .collect();
+    let scope_dirs: Vec<String> = manifest["authoritative"]["edit_scope"].as_array().into_iter().flatten()
+        .filter(|file| file["reason"] == "area_directory")
+        .filter_map(|file| file["path"].as_str().map(str::to_owned))
+        .collect();
     // The change's text is placed after the scope, but its share is kept back for it first.
     let change_wanted: usize = if available {
         change["files"].as_array().into_iter().flatten().filter_map(|file| file["content"].as_str()).map(|content| (content.chars().count() + 80).max(300)).sum() // a block needs 200 characters of room to be shown at all
