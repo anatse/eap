@@ -234,6 +234,21 @@ impl AgentGateway {
         let Some((anchor_ref, anchor_sha)) = anchor_source else { return Err(McpError::invalid_request("run repository is not a readable participant in the authoritative change snapshot", None)); };
         let retrieval_results = Self::serialize_retrieval_results(retrieval_results)?.into_iter().filter(|item| item.pointer("/source/repository_id").and_then(serde_json::Value::as_str).and_then(|id| Uuid::parse_str(id).ok()).is_some_and(|id| visible_ids.contains(&id))).collect::<Vec<_>>();
         let change = self.change_material(system_id, spec_change_id, claims).await?;
+        // REQ-ACI-009: a plain task (no adopted change) still names its own text. Without this fallback a task whose
+        // description names a workspace member (`model-core`) got no edit scope at all, and the plan check then rejected
+        // every file the locate stage did not happen to list (the live `plan_invalid` of 2026-11-26).
+        if run_task_text.is_none()
+            && let Some(task_id) = run_task_id
+        {
+            let plain: Option<(String, String)> = sqlx::query_as("SELECT title, description FROM agent_task WHERE id = $1")
+                .bind(task_id)
+                .fetch_optional(&self.db_pool)
+                .await
+                .map_err(|e| McpError::internal_error(format!("failed to read the run's own task: {e}"), None))?;
+            if let Some((title, description)) = plain {
+                run_task_text = Some(format!("{title}\n{description}"));
+            }
+        }
         let edit_scope = match run_task_text { Some(text) => self.edit_scope(anchor_repo_id, &anchor_sha, &text, &change, claims).await?, None => Vec::new() };
         // REQ-ACI-039: the command that proves the task, decided from the registry at the attempt's own base commit (never the
         // branch head) and from the paths of the edit scope, before any model call. Only a run bound to a task has one.
