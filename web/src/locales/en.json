@@ -1058,6 +1058,7 @@
     "private_key": "SSH private key",
     "known_hosts": "known_hosts entries for host key verification",
     "history": "Sync history",
+    "close_history": "Close history",
     "no_history": "No synchronization attempts yet.",
     "updated_refs": "Updated refs",
     "rejected_refs": "Rejected refs",

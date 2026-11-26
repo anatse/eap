@@ -149,7 +149,7 @@ export function RepoMirrorsPage() {
       )}
 
       {historyFor && <Card className="mt-4 p-4" aria-label={t("repo_mirrors_page.history")}>
-        <div className="mb-3 flex items-center justify-between"><h2 className="font-medium">{t("repo_mirrors_page.history")}</h2><Button variant="ghost" size="sm" onClick={() => setHistoryFor(null)}>{t("common.close")}</Button></div>
+        <div className="mb-3 flex items-center justify-between"><h2 className="font-medium">{t("repo_mirrors_page.history")}</h2><Button variant="ghost" size="sm" onClick={() => setHistoryFor(null)}>{t("repo_mirrors_page.close_history")}</Button></div>
         {syncs.length === 0 ? <p className="text-sm text-muted-foreground">{t("repo_mirrors_page.no_history")}</p> : <ul className="space-y-3">{syncs.map((sync) => <li key={sync.id} className="border-b pb-3 text-sm">
           <div className="flex flex-wrap gap-2"><Badge variant="outline">{sync.direction}</Badge><Badge variant="outline">{sync.status}</Badge><span>{new Date(sync.started_at).toLocaleString(i18n.language)}</span>{sync.duration_ms != null && <span>{sync.duration_ms} ms</span>}</div>
           {sync.updated_refs.length > 0 && <p className="mt-1">{t("repo_mirrors_page.updated_refs")}: <code>{sync.updated_refs.join(", ")}</code></p>}
