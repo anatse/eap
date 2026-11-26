@@ -402,6 +402,7 @@ impl AgentGateway {
                 wanted.push((path, "named_path".to_owned(), Vec::new()));
             }
         }
+        let mut symbol_area_dirs: Vec<String> = Vec::new();
         for name in edit_scope::symbol_names(task_text) {
             let found = self.code_intel.find_occurrences(repo_id, &name, true).await
                 .map_err(|e| McpError::internal_error(format!("failed to query the code index: {e}"), None))?;
