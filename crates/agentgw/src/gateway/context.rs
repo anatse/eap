@@ -402,6 +402,7 @@ impl AgentGateway {
                 wanted.push((path, "named_path".to_owned(), Vec::new()));
             }
         }
+        let mut symbol_area_dirs: Vec<String> = Vec::new();
         for name in edit_scope::symbol_names(task_text) {
             let found = self.code_intel.find_occurrences(repo_id, &name, true).await
                 .map_err(|e| McpError::internal_error(format!("failed to query the code index: {e}"), None))?;
@@ -433,6 +434,15 @@ impl AgentGateway {
                     .filter(|hit| edit_scope::repository_relative(&hit.path))
                     .map(|hit| edit_scope::LineHit { path: hit.path, line: hit.line, text: hit.text })
                     .collect();
+                // REQ-ACI-034: even a name the index cannot pin to one definition still names crates that are part of
+                // the task; its hits widen the area by member, not the file list.
+                for hit in &hits {
+                    if let Some(dir) = edit_scope::workspace_member_source_dir(&hit.path)
+                        && !symbol_area_dirs.contains(&dir)
+                    {
+                        symbol_area_dirs.push(dir);
+                    }
+                }
                 // A name found in many files is a place only where it is defined; with no definition it is a word, it is said as such and leads to no file (CF-D9, CF-D12).
                 let hits = if edit_scope::is_crowded(&hits, visible) {
                     let defining = edit_scope::defining_hits(&name, &hits, visible);
@@ -457,12 +467,12 @@ impl AgentGateway {
         // REQ-ACI-034: a symbol the task names is proof that its crate is part of the task, even when the task's
         // text names only another member. Collect the members of the files the symbol/text search placed in the
         // scope; the permission path scope still decides each manifest.
-        let mut symbol_area_dirs: Vec<String> = wanted.iter()
+        symbol_area_dirs.extend(wanted.iter()
             .filter(|(_, via, _)| via.starts_with("symbol:") || via.starts_with("search:"))
-            .filter_map(|(path, _, _)| edit_scope::workspace_member_source_dir(path))
-            .collect();
+            .filter_map(|(path, _, _)| edit_scope::workspace_member_source_dir(path)));
         symbol_area_dirs.sort();
         symbol_area_dirs.dedup();
+        symbol_area_dirs.truncate(edit_scope::MAX_SCOPE_PATHS);
         let mut scope = Vec::new();
         for (path, via, anchors) in wanted {
             let in_scope = visible(&path);
