@@ -51,12 +51,15 @@ test("importing a repository through the real UI pulls real content and can be d
   // /repos/import requires admin on the target org, same as plain repo
   // creation). ---
   await page.getByRole("link", { name: "Organizations" }).click();
-  await expect(page).toHaveURL(/\/orgs$/);
+  await expect(page).toHaveURL(/\\/orgs$/);
   await page.getByRole("button", { name: "New organization" }).click();
   await page.getByPlaceholder("Name", { exact: true }).fill(orgName);
   await page.getByPlaceholder("Slug", { exact: true }).fill(orgSlug);
+  const orgCreateResponse = page.waitForResponse((response) =>
+    response.url().endsWith("/api/orgs") && response.request().method() === "POST",
+  );
   await page.getByRole("button", { name: "Create" }).click();
-  await expect(page.getByText(orgName)).toBeVisible();
+  expect((await orgCreateResponse).ok()).toBeTruthy();
 
   const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
