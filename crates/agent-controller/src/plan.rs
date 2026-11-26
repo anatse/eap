@@ -241,6 +241,18 @@ mod tests {
     }
 
     #[test]
+    fn a_file_under_a_named_workspace_member_directory_is_inside_the_area() {
+        // REQ-ACI-009: a task that names a workspace member (`model-core`) instead of one path has a directory in its
+        // area; a plan may enter any existing file under it, and still not a file outside it.
+        let scope = vec!["crates/model-core/".to_owned()];
+        assert_eq!(check_plan(&[place("crates/model-core/src/usage.rs", "normalize_usage", "normalize here")], &scope, &checkout()), Vec::new());
+        assert_eq!(
+            check_plan(&[place("src/outside.rs", "elsewhere", "x")], &scope, &checkout()),
+            vec![PlanProblem::OutsideScope { file: "src/outside.rs".into() }]
+        );
+    }
+
+    #[test]
     fn a_missing_file_and_a_file_outside_the_area_are_different_problems() {
         let scope = vec!["src/a.rs".to_owned()];
         let plan = [place("src/gone.rs", "x", "y"), place("src/outside.rs", "elsewhere", "y"), place("../etc/passwd", "x", "y")];
