@@ -90,6 +90,7 @@ mod merge_requests;
 mod mirror_scheduler;
 mod push_mirror_indexer;
 mod mirrors;
+mod mirror_credentials;
 mod orgs;
 mod outbox;
 mod agent_run_grant_retention;

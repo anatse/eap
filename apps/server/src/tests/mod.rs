@@ -41,6 +41,7 @@ mod model_catalog_write_service_tests;
 mod model_catalog_agent_boundary_tests;
 mod model_catalog_provider_models_tests;
 mod model_gateway_probe_tests;
+mod mirror_credentials_tests;
 mod model_gateway_observations_tests;
 mod model_gateway_shadow_worker_tests;
 mod model_gateway_quota_tests;

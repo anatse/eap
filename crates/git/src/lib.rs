@@ -361,10 +361,23 @@ pub enum RebaseOutcome {
     ConflictAt { new_tip_before_conflict: Option<Oid>, conflicting_commit: Oid, conflicts: Vec<String> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct RemoteCredentials {
     pub username: Option<String>,
     pub password_or_token: Option<String>,
+    pub ssh_private_key: Option<String>,
+    pub known_hosts: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteCredentials")
+            .field("username", &self.username.as_ref().map(|_| "<redacted>"))
+            .field("password_or_token", &self.password_or_token.as_ref().map(|_| "<redacted>"))
+            .field("ssh_private_key", &self.ssh_private_key.as_ref().map(|_| "<redacted>"))
+            .field("known_hosts", &self.known_hosts.as_ref().map(|_| "<configured>"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

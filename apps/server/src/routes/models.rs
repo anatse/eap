@@ -18,6 +18,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/orgs/{id}/stack-tags", get(model_catalog::get_stack_tags).put(model_catalog::put_stack_tags))
         .route("/orgs/{id}/model-catalog-secrets", get(model_catalog::list_secrets))
         .route("/orgs/{id}/model-catalog-secrets/{name}", put(model_catalog::put_secret).delete(model_catalog::delete_secret))
+        .route("/orgs/{id}/mirror-credentials", get(crate::mirror_credentials::list).post(crate::mirror_credentials::create))
+        .route("/orgs/{id}/mirror-credentials/{credential_id}", put(crate::mirror_credentials::rotate).delete(crate::mirror_credentials::revoke))
         .route("/model-catalog/{id}", get(model_catalog::get).put(model_catalog::new_version).delete(model_catalog::delete))
         .route("/model-catalog/{id}/budget", get(model_catalog::budget))
         .route("/model-catalog/{id}/gateway-key", get(model_catalog::gateway_key))
