@@ -85,6 +85,20 @@ pub fn workspace_member_names(task_text: &str) -> Vec<String> {
     names
 }
 
+/// The source directory of the workspace member a repository path belongs to: `crates/model-core/src/usage.rs`
+/// and `apps/server/src/lib.rs` yield `crates/model-core/src/` and `apps/server/src/`; a path outside a member's
+/// `src/` yields nothing. A task's own symbol search already proved the member exists, so a plan may enter its
+/// neighbours without the area listing every file of the crate.
+pub fn workspace_member_source_dir(path: &str) -> Option<String> {
+    let mut parts = path.split('/');
+    let root = parts.next().filter(|root| *root == "crates" || *root == "apps")?;
+    let member = parts.next().filter(|member| !member.is_empty())?;
+    if parts.next()? != "src" {
+        return None;
+    }
+    Some(format!("{root}/{member}/src/"))
+}
+
 /// Most symbols looked up in the code index for one attempt.
 pub const MAX_SCOPE_SYMBOLS: usize = 8;
 
@@ -496,6 +510,20 @@ Not files: `cargo test -p agentgw`, `lib.rs`, `quote`, `crates/agentgw`, `/etc/p
         let files = (0..20).map(|n| format!("file:f{n}.rs")).collect::<Vec<_>>().join(", ");
         let spec = format!("### Requirement: R\n<!-- id: REQ-Z-001 -->\nMUST.\nИсточник: {files}\n");
         assert_eq!(source_file_paths("REQ-Z-001", &[&spec]).len(), MAX_SCOPE_PATHS);
+    }
+
+    #[test]
+    fn a_workspace_member_source_dir_is_derived_from_a_file_under_src() {
+        for (path, expected) in [
+            ("crates/model-core/src/usage.rs", Some("crates/model-core/src/")),
+            ("apps/server/src/lib.rs", Some("apps/server/src/")),
+            ("crates/model-core/tests/x.rs", None),
+            ("openspec/specs/x/spec.md", None),
+            ("crates/src/src/x.rs", Some("crates/src/src/")),
+            ("vendor/x/src/y.rs", None),
+        ] {
+            assert_eq!(workspace_member_source_dir(path).as_deref(), expected, "{path}");
+        }
     }
 
     #[test]

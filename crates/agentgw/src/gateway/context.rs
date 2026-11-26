@@ -454,6 +454,15 @@ impl AgentGateway {
             }
         }
         wanted.truncate(edit_scope::MAX_SCOPE_PATHS);
+        // REQ-ACI-034: a symbol the task names is proof that its crate is part of the task, even when the task's
+        // text names only another member. Collect the members of the files the symbol/text search placed in the
+        // scope; the permission path scope still decides each manifest.
+        let mut symbol_area_dirs: Vec<String> = wanted.iter()
+            .filter(|(_, via, _)| via.starts_with("symbol:") || via.starts_with("search:"))
+            .filter_map(|(path, _, _)| edit_scope::workspace_member_source_dir(path))
+            .collect();
+        symbol_area_dirs.sort();
+        symbol_area_dirs.dedup();
         let mut scope = Vec::new();
         for (path, via, anchors) in wanted {
             let in_scope = visible(&path);
@@ -486,6 +495,16 @@ impl AgentGateway {
                     scope.push(serde_json::json!({ "path": format!("{root}/{name}/src/"), "via": "workspace_member", "found": false, "source_sha": source_sha, "reason": "area_directory" }));
                 }
             }
+        }
+        for dir in symbol_area_dirs {
+            if scope.iter().any(|entry| entry.get("path").and_then(serde_json::Value::as_str) == Some(dir.as_str())) {
+                continue;
+            }
+            let manifest = format!("{}/Cargo.toml", dir.trim_end_matches("/src/"));
+            if !visible(&manifest) {
+                continue;
+            }
+            scope.push(serde_json::json!({ "path": dir, "via": "symbol_source", "found": false, "source_sha": source_sha, "reason": "area_directory" }));
         }
         // The name of a crowded symbol carries no path: it is the task's own word, and nothing the caller may not see.
         for name in crowded {
