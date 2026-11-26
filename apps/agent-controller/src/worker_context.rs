@@ -319,6 +319,10 @@ pub fn render_compiled_context(pack: &Value, compiled: &Value, task_prompt: &str
         .filter(|file| file["found"] == true)
         .filter_map(|file| file["path"].as_str().map(str::to_owned))
         .collect();
+    let scope_dirs: Vec<String> = run_manifest["authoritative"]["edit_scope"].as_array().into_iter().flatten()
+        .filter(|file| file["reason"] == "area_directory")
+        .filter_map(|file| file["path"].as_str().map(str::to_owned))
+        .collect();
     let previous = &run_manifest["authoritative"]["previous_attempt"];
     let previous_failure = match (previous["class"].as_str(), previous["run_id"].as_str()) {
         (Some(class), Some(run_id)) => Some(PreviousFailure { class: class.to_owned(), run_id: run_id.to_owned() }),
