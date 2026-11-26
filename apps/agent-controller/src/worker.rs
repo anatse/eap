@@ -2412,6 +2412,7 @@ impl Worker {
             model,
             mcp,
             scope_paths: Vec::new(),
+            scope_dirs: Vec::new(),
             previous_failure: None,
             evidence_commands: Vec::new(),
             evidence_decision: None,
