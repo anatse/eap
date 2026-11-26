@@ -159,3 +159,7 @@ requests, 6,681,689 input, 197,282 output, 6,320,384 cache read на 0 прин�
 не стартовала из-за инфраструктурного сбоя kubelet (на узле был выключен
 IPv6 loopback, и создание Job падало на `https://[::1]:8443`), поэтому Job не
 создавался; к результатам пары это отношения не имеет.
+
+Приёмка REQ-MAR-012 на этой голове: execution `501d6476-2435-41e8-8d22-bf73a3e26ad9`,
+status `succeeded`, финиш 2026-11-26T07:01:14Z; проверки `ci/managed-proposal-repair`
+и `ci/managed-proposal-repair-worker` завершились успешно.
