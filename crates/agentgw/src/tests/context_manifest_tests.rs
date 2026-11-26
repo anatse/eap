@@ -81,6 +81,23 @@
         assert!(AgentGateway::serialize_retrieval_results(&items).is_err());
     }
     #[test]
+    fn v1_edit_scope_is_an_array_validated_by_its_own_source_sha() {
+        // REQ-ACI-009: v1 packs carry the edit scope as an array of entries (including the workspace-member
+        // `area_directory`), each stamped with the pack's source sha. It is repository-backed content, so a missing or
+        // foreign sha must still be refused -- but the array shape itself is not an error.
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut value = manifest(repo_id);
+        value["authoritative"]["edit_scope"] = json!([
+            { "path": "crates/model-core/src/", "via": "workspace_member", "found": false, "source_sha": sha, "reason": "area_directory" },
+            { "path": "src/lib.rs", "via": "named_path", "found": true, "source_sha": sha, "content": "fn x() {}" }
+        ]);
+        assert!(AgentGateway::validate_authoritative_entries(&value, repo_id, sha).is_ok());
+        value["authoritative"]["edit_scope"][0]["source_sha"] = json!("f".repeat(40));
+        assert!(AgentGateway::validate_authoritative_entries(&value, repo_id, sha).is_err(), "an entry from another source must be refused");
+    }
+
+    #[test]
     fn v2_validates_each_repository_against_its_own_provenance() {
         let anchor = RepoId::new(Uuid::new_v4()); let other = RepoId::new(Uuid::new_v4());
         let sha = "0123456789abcdef0123456789abcdef01234567";

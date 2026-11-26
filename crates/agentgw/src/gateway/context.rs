@@ -47,8 +47,28 @@ impl AgentGateway {
         let entries = manifest.get("authoritative").and_then(serde_json::Value::as_object)
             .ok_or_else(|| McpError::internal_error("context pack is missing authoritative entries", None))?;
         // `previous_attempt` is the platform's own record of the parent run, not content read from the repository, so it
-        // has no source commit to prove (v2 does not check it either).
-        for (name, entry) in entries { if !entry.is_null() && name != "previous_attempt" { valid_entry(name, entry, manifest_repo_id)?; } }
+        // has no source commit to prove (v2 does not check it either). `edit_scope` is an array of repository-backed
+        // entries in v1 (REQ-ACI-009), so it is validated entry by entry against the pack's own source sha instead of
+        // being mistaken for a single object entry.
+        for (name, entry) in entries {
+            if entry.is_null() || name == "previous_attempt" {
+                continue;
+            }
+            if name == "edit_scope" && entry.is_array() {
+                for file in entry.as_array().into_iter().flatten() {
+                    if file.get("source_sha").and_then(serde_json::Value::as_str) != Some(manifest_source_sha) {
+                        return Err(McpError::internal_error("edit scope entry is missing the pack's source_sha", None));
+                    }
+                    if file.get("path").and_then(serde_json::Value::as_str).is_none()
+                        && file.get("symbol").and_then(serde_json::Value::as_str).is_none()
+                    {
+                        return Err(McpError::internal_error("edit scope entry names neither a path nor a symbol", None));
+                    }
+                }
+                continue;
+            }
+            valid_entry(name, entry, manifest_repo_id)?;
+        }
         Ok(())
     }
     /// An OpenSpec projection is a repository-backed authoritative source,
