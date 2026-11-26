@@ -833,6 +833,47 @@ use super::*;
         assert_eq!(author, fixture.subject, "the merge request is the agent's, in the person's conversation");
     }
 
+    #[tokio::test]
+    async fn mcp_human_approval_is_durable_for_exact_intent_and_spec_pair() {
+        let fixture = proposal_fixture(false).await;
+        let token = auth::pat::create(&fixture.pool, &fixture.subject, "conversation approver", None)
+            .await
+            .unwrap();
+        let bearer = format!("Bearer {}", token.token);
+        assert!(!fixture.state.conversations.has_version_approval(fixture.session_id, "intent-v1", "spec-v1").await.unwrap());
+
+        let sid = mcp_initialize(&fixture.app).await;
+        let agent_response = mcp_call_tool(
+            &fixture.app,
+            &sid,
+            Some(&fixture.agent_bearer),
+            "submit_conversation_action",
+            serde_json::json!({
+                "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id,
+                "client_event_id": "agent-cannot-approve-version", "action": "approval",
+                "intent_sha": "intent-v1", "spec_sha": "spec-v1", "payload": {},
+            }),
+        ).await;
+        assert!(agent_response["error"].is_object() || agent_response["result"]["isError"] == true,
+            "agent token must not impersonate a human approval: {agent_response}");
+
+        let sid = mcp_initialize(&fixture.app).await;
+        let response = mcp_call_tool(
+            &fixture.app,
+            &sid,
+            Some(&bearer),
+            "submit_conversation_action",
+            serde_json::json!({
+                "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id,
+                "client_event_id": "human-approval-exact-version", "action": "approval",
+                "intent_sha": "intent-v1", "spec_sha": "spec-v1", "payload": {},
+            }),
+        ).await;
+        assert!(response["result"]["structuredContent"].is_object(), "human approval should be accepted: {response}");
+        assert!(fixture.state.conversations.has_version_approval(fixture.session_id, "intent-v1", "spec-v1").await.unwrap(),
+            "MCP approval must create the same immutable approval record as REST");
+    }
+
     /// Ops task `aed6d958`: `request_proposal_input` takes the run it speaks for from its parameters, and that run is what lets a caller into a
     /// conversation it does not own. A grant bound to another run is refused before anything is consulted -- also when the call replays the
     /// client event id of the run that did ask, which used to answer with that run's event and touch its task.
