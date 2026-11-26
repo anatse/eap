@@ -1,0 +1,112 @@
+{
+ "set_version": "v1",
+ "config": {
+  "deployment_id": "fc9d5818-e629-43e7-a5a8-5aa61e8fa21c",
+  "deployment_version": 7,
+  "platform_snapshot_digest": "95b9f38f40626890f48548d69cca123d2285b058dd1b978fab7ebc5edbd35a80",
+  "process_definition_version": "unobserved",
+  "profile_id": "ab-coding-legacy",
+  "profile_version": 4,
+  "set_version": "v1",
+  "tool_commit": "c13f071b9",
+  "tool_list_hash": "unobserved",
+  "worker_image_digest": "localhost:5000/agents/managed-agent-worker@sha256:f20080e229bf604639faca9a3557af55df456126ecd024f925cf46c20cc73bea"
+ },
+ "overall": {
+  "trials": 1,
+  "accepted": 0,
+  "share": "0 из 1",
+  "total_credit": 0,
+  "unknown_credit_runs": [
+   "f4e5860e-1dca-42e5-ae8b-237565f82a82",
+   "6a1ba3c2-e3d4-42c0-a095-ed52ee996960",
+   "237b8742-342d-44ea-bfe2-2047b39aba68"
+  ],
+  "cost_per_accepted": null,
+  "cost_is_lower_bound": true,
+  "trial_verdicts": [
+   {
+    "task_id": "76e0ba11-fccf-4595-ba2e-f6577a8c7462",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   }
+  ]
+ },
+ "groups": {
+  "поведение": {
+   "trials": 0,
+   "accepted": 0,
+   "share": "0 из 0",
+   "total_credit": 0,
+   "unknown_credit_runs": [],
+   "cost_per_accepted": null,
+   "cost_is_lower_bound": false,
+   "trial_verdicts": []
+  },
+  "имя названо": {
+   "trials": 0,
+   "accepted": 0,
+   "share": "0 из 0",
+   "total_credit": 0,
+   "unknown_credit_runs": [],
+   "cost_per_accepted": null,
+   "cost_is_lower_bound": false,
+   "trial_verdicts": []
+  },
+  "имя не названо": {
+   "trials": 1,
+   "accepted": 0,
+   "share": "0 из 1",
+   "total_credit": 0,
+   "unknown_credit_runs": [
+    "f4e5860e-1dca-42e5-ae8b-237565f82a82",
+    "6a1ba3c2-e3d4-42c0-a095-ed52ee996960",
+    "237b8742-342d-44ea-bfe2-2047b39aba68"
+   ],
+   "cost_per_accepted": null,
+   "cost_is_lower_bound": true,
+   "trial_verdicts": [
+    {
+     "task_id": "76e0ba11-fccf-4595-ba2e-f6577a8c7462",
+     "accepted": false,
+     "reason": "последняя попытка failed",
+     "human_actions": [],
+     "human_unknown": []
+    }
+   ]
+  }
+ },
+ "mixed": true,
+ "findings": [
+  {
+   "code": "mar69",
+   "run": "f4e5860e-1dca-42e5-ae8b-237565f82a82",
+   "field": "worker_image_digest",
+   "pinned": "localhost:5000/agents/managed-agent-worker@sha256:f20080e229bf604639faca9a3557af55df456126ecd024f925cf46c20cc73bea",
+   "seen": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a6ee4eba24aee739beaaf5ec5cefc9fb511db76a061b6fb0c5fe63d9313a87f8"
+  },
+  {
+   "code": "mar69",
+   "run": "6a1ba3c2-e3d4-42c0-a095-ed52ee996960",
+   "field": "worker_image_digest",
+   "pinned": "localhost:5000/agents/managed-agent-worker@sha256:f20080e229bf604639faca9a3557af55df456126ecd024f925cf46c20cc73bea",
+   "seen": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a6ee4eba24aee739beaaf5ec5cefc9fb511db76a061b6fb0c5fe63d9313a87f8"
+  },
+  {
+   "code": "mar69",
+   "run": "237b8742-342d-44ea-bfe2-2047b39aba68",
+   "field": "worker_image_digest",
+   "pinned": "localhost:5000/agents/managed-agent-worker@sha256:f20080e229bf604639faca9a3557af55df456126ecd024f925cf46c20cc73bea",
+   "seen": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a6ee4eba24aee739beaaf5ec5cefc9fb511db76a061b6fb0c5fe63d9313a87f8"
+  }
+ ],
+ "unverified": [
+  "platform_snapshot_digest",
+  "process_definition_version",
+  "set_version",
+  "tool_commit",
+  "tool_list_hash"
+ ]
+}
