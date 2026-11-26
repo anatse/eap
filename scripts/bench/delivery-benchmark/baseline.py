@@ -43,8 +43,10 @@ def slots_of(codes, repeats):
     return [f"{code}|{rep}" for rep in range(1, repeats + 1) for code in codes]
 
 
-def marker_of(slot):
-    return "[dbm-" + hashlib.sha1(slot.encode()).hexdigest()[:8] + "]"
+def marker_of(slot, prefix="dbm"):
+    """The opaque marker a slot's task is found by. `prefix` separates two runs of the same slot in one repository --
+    a paired A/B comparison of two arm profiles over the same task needs two tasks, not one adopted twice."""
+    return "[" + prefix + "-" + hashlib.sha1(slot.encode()).hexdigest()[:8] + "]"
 
 
 def read_ledger(path):
@@ -132,17 +134,17 @@ class Platform:
         return config.pod_image_digest(run_id)
 
 
-def trial_task(texts, code, slot):
+def trial_task(texts, code, slot, prefix="dbm"):
     entry = texts["tasks"][code]
-    return f"{marker_of(slot)} {entry['title']}", entry["description"]
+    return f"{marker_of(slot, prefix)} {entry['title']}", entry["description"]
 
 
-def ensure_task(platform, ledger, slot, repo, title, description, tags, change_id):
+def ensure_task(platform, ledger, slot, repo, title, description, tags, change_id, prefix="dbm"):
     """The slot's task: the ledger's, else one found by its marker (a process died between the platform and the ledger), else a new one."""
     for event in read_ledger(ledger):
         if event["slot"] == slot and event["event"] == "task":
             return event["task_id"]
-    task_id = platform.find_task(repo, marker_of(slot)) or platform.create_task(repo, title, description, tags, change_id)
+    task_id = platform.find_task(repo, marker_of(slot, prefix)) or platform.create_task(repo, title, description, tags, change_id)
     append(ledger, {"slot": slot, "event": "task", "task_id": task_id, "repo": repo})
     return task_id
 
@@ -199,8 +201,8 @@ def run(args, platform, texts, set_doc, sandboxes, evaluate, clock=time.monotoni
         if any(e["slot"] == slot and e["event"] == "final" for e in events):
             continue
         repo = sandboxes[code]
-        title, description = trial_task(texts, code, slot)
-        task_id = ensure_task(platform, args.ledger, slot, repo, title, description, args.tags, args.changes[repo])
+        title, description = trial_task(texts, code, slot, getattr(args, "marker_prefix", "dbm"))
+        task_id = ensure_task(platform, args.ledger, slot, repo, title, description, args.tags, args.changes[repo], getattr(args, "marker_prefix", "dbm"))
         done = await_chain(platform, args.ledger, slot, repo, task_id, clock() + args.trial_deadline, args.poll, clock, sleep, args.grace)
         final = {"slot": slot, "event": "final", "task_id": task_id, "terminal": done, "verdict": None}
         if done:
@@ -260,6 +262,7 @@ def main(argv=None):
     parser.add_argument("--trial-deadline", type=float, default=5400.0)
     parser.add_argument("--poll", type=float, default=30.0)
     parser.add_argument("--grace", type=float, default=180.0, help="seconds a settled chain must stay settled before the trial is final")
+    parser.add_argument("--marker-prefix", default="dbm", help="marker prefix; a paired A/B run of one slot over two arms needs two distinct tasks")
     parser.add_argument("--worktree", help="a spare worktree for evaluate.sh (run only)")
     parser.add_argument("--evaluation-out")
     args = parser.parse_args(argv)

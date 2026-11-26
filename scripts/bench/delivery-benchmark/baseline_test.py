@@ -231,6 +231,11 @@ class BaselineTest(unittest.TestCase):
         self.assertEqual(baseline.marker_of("a|1"), baseline.marker_of("a|1"))
         self.assertNotEqual(baseline.marker_of("a|1"), baseline.marker_of("a|2"))
 
+    def test_a_marker_prefix_keeps_one_slot_apart_for_two_arms(self):
+        self.assertNotEqual(baseline.marker_of("a|1", "dbm-c"), baseline.marker_of("a|1", "dbm-l"))
+        self.assertEqual(baseline.marker_of("a|1", "dbm-c"), baseline.marker_of("a|1", "dbm-c"))
+        self.assertTrue(baseline.marker_of("a|1", "dbm-c").startswith("[dbm-c-"))
+
     def test_the_recorded_chain_is_settled_and_a_retry_scheduled_after_its_last_run_is_not(self):
         history, main, _ = FakePlatform().attempts(REPO, TASK)
         self.assertEqual([run["id"] for run in main], [FIRST, SECOND, THIRD])
