@@ -4187,7 +4187,7 @@ impl CodingStages<'_> {
         let problems: Vec<PlanProblem> = match parse_plan(&turn.text) {
             Err(problem) => vec![problem],
             Ok(places) => {
-                let area: Vec<String> = self.worker.scope_paths.iter().chain(&self.found_paths).cloned().collect();
+                let area: Vec<String> = self.worker.scope_paths.iter().chain(&self.worker.scope_dirs).chain(&self.found_paths).cloned().collect();
                 let problems = check_plan(&places, &area, &WorkspaceView(self.worker));
                 if problems.is_empty() {
                     self.worker.emit(HarnessEvent::PlanAccepted { places: places.len() });
