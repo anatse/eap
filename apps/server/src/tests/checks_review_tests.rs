@@ -889,6 +889,49 @@ use super::*;
         assert_eq!(details["omitted_records"], 1501);
     }
 
+    #[tokio::test]
+    async fn check_run_list_preserves_short_and_exact_limit_build_logs_with_zero_omitted_records() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Build Log Boundary Org", common::OrgSlug::new(format!("buildlogboundary_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("buildlogboundary-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let alice = authenticated_as(&pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let app = build_app(state);
+        let sha = "a".repeat(40);
+        let uri = format!("/repos/{repo_id}/commits/{sha}/check-runs");
+        let short_logs = "one\ntwo\nthree";
+        let exact_limit_logs = (0..2_000).map(|index| format!("record-{index:04}")).collect::<Vec<_>>().join("\n");
+
+        for (context, logs) in [("build-task/short", short_logs.to_string()), ("build-task/exact-limit", exact_limit_logs.clone())] {
+            let (status, body) = post_json_as(&app, Some(&alice), &uri, serde_json::json!({
+                "context": context,
+                "status": "completed",
+                "conclusion": "success",
+                "details_json": { "logs": logs }
+            })).await;
+            assert_eq!(status, StatusCode::OK, "{context}: {body}");
+        }
+
+        let (status, body) = get_json_as(&app, Some(&alice), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for (context, expected_logs, expected_records) in [
+            ("build-task/short", short_logs, 3),
+            ("build-task/exact-limit", exact_limit_logs.as_str(), 2_000),
+        ] {
+            let details = &body.as_array().unwrap().iter().find(|run| run["context"] == context).unwrap()["details_json"];
+            let returned_logs = details["logs"].as_str().unwrap();
+            assert_eq!(returned_logs, expected_logs, "{context}: the full log must be preserved");
+            assert_eq!(returned_logs.lines().count(), expected_records, "{context}: all records must be returned");
+            assert_eq!(details["truncated"], false, "{context}");
+            assert_eq!(details["omitted_records"], 0, "{context}");
+        }
+    }
+
     /// evidence-graph REQ-EVG-002, through the REST route a CI system uses: a completed report leaves one `check.completed` row in the
     /// evidence index, an unfinished one leaves none, and the source table answers as before.
     #[tokio::test]
