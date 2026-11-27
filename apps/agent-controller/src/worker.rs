@@ -6502,18 +6502,20 @@ mod tests {
 
         let searched = worker.local_tool("workspace__search", json!({"pattern": "handler_of_the_task"})).await.unwrap();
         let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
-        host.remember_found_paths("workspace__search", &searched);
+        host.remember_found_paths("workspace__search", &json!({"pattern": "handler_of_the_task"}), &searched);
         let trace = run_stages(&plan_and_edit(), &mut host).await.unwrap();
         assert_eq!(trace.ran, ["plan", "edit"], "the file the search returned is allowed in the plan");
 
         let mut by_description = CodingStages::new(&mut worker, Vec::new(), Vec::new());
-        by_description.remember_found_paths("mcp__semantic_search_files", &json!({"structuredContent": {"hits": [{"path": "src/b.rs", "distance": 0.1}]}}));
+        by_description.remember_found_paths("mcp__semantic_search_files", &json!({}), &json!({"structuredContent": {"hits": [{"path": "src/b.rs", "distance": 0.1}]}}));
         assert_eq!(by_description.found_paths, ["src/b.rs"], "semantic search hits count the same");
-        by_description.remember_found_paths("mcp__search_code", &json!({"structuredContent": {"hits": [{"path": "src/c.rs", "score": 3.0, "lines": []}]}}));
-        by_description.remember_found_paths("mcp__semantic_search_code", &json!({"structuredContent": {"hits": [{"path": "src/d.rs", "start_line": 1, "end_line": 9}]}}));
+        by_description.remember_found_paths("mcp__search_code", &json!({}), &json!({"structuredContent": {"hits": [{"path": "src/c.rs", "score": 3.0, "lines": []}]}}));
+        by_description.remember_found_paths("mcp__semantic_search_code", &json!({}), &json!({"structuredContent": {"hits": [{"path": "src/d.rs", "start_line": 1, "end_line": 9}]}}));
         assert_eq!(by_description.found_paths, ["src/b.rs", "src/c.rs", "src/d.rs"], "so do the hits of the code searches");
-        by_description.remember_found_paths("workspace__read_file", &json!({"matches": [{"path": "src/zzz.rs"}]}));
-        assert_eq!(by_description.found_paths, ["src/b.rs", "src/c.rs", "src/d.rs"], "no other tool widens the area");
+        // A read observes the path itself: live run 492d8295 read crates/spec/src/change_set.rs and then had its
+        // plan refused because only search results counted. Writing a read path is not invention.
+        by_description.remember_found_paths("workspace__read_file", &json!({"path": "src/e.rs"}), &json!({"content": "fn e() {}"}));
+        assert_eq!(by_description.found_paths, ["src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs"], "a read file is observed too");
         fs::remove_dir_all(workspace).unwrap();
     }
 
