@@ -71,6 +71,7 @@ pub(crate) async fn apply_config(state: &mut AppState, cfg: &AppConfig, keycloak
         cfg.agent_run_allowed_path_globs.split(',').map(str::trim).map(str::to_string).collect(),
     )
     .unwrap_or_else(|error| panic!("invalid Agent Run allowed-path configuration: {error}"));
+    state.agent_run_grant_ttl_seconds = cfg.agent_run_grant_ttl_seconds;
     // The state builder is shared by a large test fixture set and keeps a
     // conservative lazy default. Production boot replaces only this cheap
     // wrapper before any consumer can call `embed()`, applying the

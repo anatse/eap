@@ -186,6 +186,9 @@ pub struct AppState {
     /// configurable because the repository is a monorepo and production
     /// deployments may use a different source layout.
     pub agent_run_path_policy_config: agentgw::AgentRunPathPolicyConfig,
+    /// REQ-AEP-010: operator-configured lifetime of a run-scoped grant. Both
+    /// the REST create path and the MCP gateway mint the grant with it.
+    pub agent_run_grant_ttl_seconds: i64,
     /// `None` in production: the gateway runs validation Jobs on Kubernetes. A test without a
     /// cluster supplies its own runner here (ACI28 declared checks).
     pub validation_job_runner: Option<agentgw::ValidationJobRunner>,
