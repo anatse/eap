@@ -126,7 +126,7 @@ FROM server-builder AS server-rootfs
 # libraries at all, confirmed via `ldd` reporting "not a dynamic
 # executable") providing `sh` — not a second OS, just the one binary the
 # hooks' shebang line needs.
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl busybox-static openssh-client \
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl busybox-static \
     && rm -rf /var/lib/apt/lists/*
 
 RUN install -D /build/target/release/server /rootfs/usr/local/bin/server && \
@@ -163,10 +163,9 @@ RUN mkdir -p /rootfs/usr/lib && cp -a /usr/lib/git-core /rootfs/usr/lib/git-core
     mkdir -p /rootfs/usr/share/git-core && cp -a /usr/share/git-core/templates /rootfs/usr/share/git-core/templates && \
     install -D /usr/bin/git /rootfs/usr/bin/git && \
     install -D /usr/bin/curl /rootfs/usr/bin/curl && \
-    install -D /usr/bin/ssh /rootfs/usr/bin/ssh && \
     install -D /bin/busybox /rootfs/bin/busybox && \
     ln -s busybox /rootfs/bin/sh && \
-    for bin in /rootfs/usr/local/bin/server $(find /usr/lib/git-core -maxdepth 1 -type f) /usr/bin/git /usr/bin/curl /usr/bin/ssh; do \
+    for bin in /rootfs/usr/local/bin/server $(find /usr/lib/git-core -maxdepth 1 -type f) /usr/bin/git /usr/bin/curl; do \
       ldd "$bin" 2>/dev/null | awk '{print $3 ? $3 : $1}' | grep '^/' | while read -r lib; do \
         install -D "$lib" "/rootfs$lib"; \
       done; \
