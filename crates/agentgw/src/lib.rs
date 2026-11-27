@@ -812,6 +812,9 @@ pub struct AgentGateway {
     rate_limit_config: RateLimitConfig,
     agent_run_budget_config: AgentRunBudgetConfig,
     agent_run_path_policy_config: AgentRunPathPolicyConfig,
+    /// REQ-AEP-010: how long a run-scoped grant lives. Operator configuration, not a compile-time decision; the
+    /// default keeps the prior bounded one-day lifetime.
+    agent_run_grant_ttl_seconds: i64,
 }
 
 
