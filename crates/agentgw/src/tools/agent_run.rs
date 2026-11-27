@@ -421,7 +421,7 @@ impl AgentGateway {
             &self.db_pool,
             &claims.subject,
             &format!("agent-run-{}", params.harness),
-            Some(chrono::Utc::now() + chrono::Duration::seconds(AGENT_RUN_GRANT_TTL_SECONDS)),
+            Some(chrono::Utc::now() + chrono::Duration::seconds(self.agent_run_grant_ttl_seconds)),
             grant_scope,
             run.id,
         ).await {

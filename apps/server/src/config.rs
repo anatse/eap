@@ -278,6 +278,12 @@ pub struct AppConfig {
     /// risk Agent Run changes. Defaults cover this monorepo; production
     /// deployments should set the value to their own source layout.
     pub agent_run_allowed_path_globs: String,
+    /// REQ-AEP-010: how long a run-scoped Agent Run grant lives. It must cover
+    /// the run's own deadline plus room for the terminal report; a profile may
+    /// declare a deadline of hours, so this is a deployment decision, not a
+    /// compile-time constant. Bounded by `validate` so it can never become an
+    /// unbounded credential (the run's end revokes it anyway).
+    pub agent_run_grant_ttl_seconds: i64,
     /// Minimum delay before retrying a failed pull mirror. The delay is
     /// doubled for each consecutive failure and capped by the max below.
     /// These are operator settings so demo, pilot and production can choose
@@ -494,6 +500,7 @@ impl Default for AppConfig {
             agent_run_budget_medium_actions: 50,
             agent_run_budget_high_actions: 10,
             agent_run_allowed_path_globs: "**/src/**,**/tests/**".to_string(),
+            agent_run_grant_ttl_seconds: 86_400,
             mirror_failure_backoff_base_secs: 900,
             mirror_failure_backoff_max_secs: 21600,
             mirror_scheduler_interval_secs: 300,
@@ -545,6 +552,17 @@ impl AppConfig {
             max_delivery_delay_ms: self.outbox_max_delivery_delay_ms,
         }
         .validate()?;
+
+        // REQ-AEP-010: a bounded deployment credential, never unbounded. The
+        // lower bound keeps a configured value from expiring before a run can
+        // report; the upper bound keeps a misconfiguration from becoming a
+        // long-lived token.
+        if !(60..=2_592_000).contains(&self.agent_run_grant_ttl_seconds) {
+            return Err(format!(
+                "APP_AGENT_RUN_GRANT_TTL_SECONDS ({}) must be between 60 and 2592000",
+                self.agent_run_grant_ttl_seconds
+            ));
+        }
 
         let replica_roots: Vec<_> = self.git_replica_roots.split(',').map(str::trim).filter(|root| !root.is_empty()).collect();
         if replica_roots.is_empty() {
@@ -614,6 +632,7 @@ mod tests {
         assert_eq!(cfg.agent_run_budget_medium_actions, 50);
         assert_eq!(cfg.agent_run_budget_high_actions, 10);
         assert_eq!(cfg.agent_run_allowed_path_globs, "**/src/**,**/tests/**");
+        assert_eq!(cfg.agent_run_grant_ttl_seconds, 86_400);
         assert_eq!(cfg.mirror_failure_backoff_base_secs, 900);
         assert_eq!(cfg.mirror_failure_backoff_max_secs, 21600);
         assert_eq!(cfg.mirror_scheduler_interval_secs, 300);
@@ -649,6 +668,7 @@ mod tests {
             jail.set_env("APP_AGENT_RUN_BUDGET_MEDIUM_ACTIONS", "9");
             jail.set_env("APP_AGENT_RUN_BUDGET_HIGH_ACTIONS", "3");
             jail.set_env("APP_AGENT_RUN_ALLOWED_PATH_GLOBS", "services/**,tests/**");
+            jail.set_env("APP_AGENT_RUN_GRANT_TTL_SECONDS", "172800");
             jail.set_env("APP_MIRROR_FAILURE_BACKOFF_BASE_SECS", "17");
             jail.set_env("APP_MIRROR_FAILURE_BACKOFF_MAX_SECS", "61");
             jail.set_env("APP_MIRROR_SCHEDULER_INTERVAL_SECS", "23");
@@ -671,6 +691,7 @@ mod tests {
             assert_eq!(cfg.agent_run_budget_medium_actions, 9);
             assert_eq!(cfg.agent_run_budget_high_actions, 3);
             assert_eq!(cfg.agent_run_allowed_path_globs, "services/**,tests/**");
+            assert_eq!(cfg.agent_run_grant_ttl_seconds, 172_800);
             assert_eq!(cfg.mirror_failure_backoff_base_secs, 17);
             assert_eq!(cfg.mirror_failure_backoff_max_secs, 61);
             assert_eq!(cfg.mirror_scheduler_interval_secs, 23);

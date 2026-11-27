@@ -444,4 +444,5 @@ pub(crate) fn plain_agent_gateway(state: &AppState) -> agentgw::AgentGateway {
     .with_rate_limit_config(state.mcp_rate_limit_config)
     .with_agent_run_budget_config(state.agent_run_budget_config)
     .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone())
+    .with_agent_run_grant_ttl_seconds(state.agent_run_grant_ttl_seconds)
 }

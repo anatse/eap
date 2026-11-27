@@ -78,6 +78,7 @@ impl AgentGateway {
             rate_limit_config: RateLimitConfig::default(),
             agent_run_budget_config: AgentRunBudgetConfig::default(),
             agent_run_path_policy_config: AgentRunPathPolicyConfig::default(),
+            agent_run_grant_ttl_seconds: AGENT_RUN_GRANT_TTL_DEFAULT_SECONDS,
             validation_in_flight: Arc::new(Mutex::new(HashMap::new())),
             validation_job_runner: None,
             external_mcp_secret_resolver: None,
@@ -134,6 +135,13 @@ impl AgentGateway {
     /// risk decisions keep the classifier's empty path set and remain gated.
     pub fn with_agent_run_path_policy_config(mut self, config: AgentRunPathPolicyConfig) -> Self {
         self.agent_run_path_policy_config = config;
+        self
+    }
+    /// REQ-AEP-010: the run-scoped grant's lifetime is operator configuration
+    /// (`APP_AGENT_RUN_GRANT_TTL_SECONDS`), not a constant. It must cover the
+    /// run's own deadline; the run's end still revokes the grant.
+    pub fn with_agent_run_grant_ttl_seconds(mut self, seconds: i64) -> Self {
+        self.agent_run_grant_ttl_seconds = seconds;
         self
     }
     /// NF-21: flips the kill-switch — `false` refuses every subsequent

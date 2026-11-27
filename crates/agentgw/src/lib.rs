@@ -812,6 +812,9 @@ pub struct AgentGateway {
     rate_limit_config: RateLimitConfig,
     agent_run_budget_config: AgentRunBudgetConfig,
     agent_run_path_policy_config: AgentRunPathPolicyConfig,
+    /// REQ-AEP-010: how long a run-scoped grant lives. Operator configuration, not a compile-time decision; the
+    /// default keeps the prior bounded one-day lifetime.
+    agent_run_grant_ttl_seconds: i64,
 }
 
 
@@ -2258,7 +2261,12 @@ const SEMANTIC_SEARCH_SPECS_MAX_LIMIT: i64 = 50;
 
 /// The child grant is intentionally narrower than the caller's PAT: it is
 /// bound to one repository and cannot create another run or mint credentials.
-pub const AGENT_RUN_GRANT_TTL_SECONDS: i64 = 3600;
+/// REQ-AEP-010: the run-scoped grant lives for the whole run, not for an hour. A profile may declare a deadline of
+/// hours, and a run that outlives its token cannot write its journal or terminal report; one day covers every
+/// deadline the controller accepts while staying a bounded credential (the run's end revokes it). This is only the
+/// default: the deployment sets its real lifetime with `APP_AGENT_RUN_GRANT_TTL_SECONDS` (see
+/// [`AgentGateway::with_agent_run_grant_ttl_seconds`]).
+pub const AGENT_RUN_GRANT_TTL_DEFAULT_SECONDS: i64 = 86_400;
 
 const SEMANTIC_SEARCH_FILES_DEFAULT_LIMIT: i64 = 10;
 const SEARCH_CODE_DEFAULT_LIMIT: i64 = 5;
