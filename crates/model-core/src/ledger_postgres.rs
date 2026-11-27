@@ -373,7 +373,7 @@ impl ModelLedger for PostgresModelLedger {
         let row: UsageRow = sqlx::query_as(
             "INSERT INTO deployment_token_usage_event (deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, deployment_version, breaker_generation) \
              VALUES ($1, $2, $3, $4, $5, TRUE, 'reserved', $6, $7, $8, \
-                     (SELECT CASE WHEN $5 IN ('advisor-plan', 'advisor-failure') THEN advisor_deployment_version ELSE deployment_version END FROM agent_run WHERE id = $3), \
+                     (SELECT CASE WHEN $5 LIKE 'advisor-%' THEN advisor_deployment_version ELSE deployment_version END FROM agent_run WHERE id = $3), \
                      COALESCE((SELECT generation FROM model_deployment_breaker WHERE deployment_catalog_entity_id = $1), 0)) \
              RETURNING id, deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, provider_usage, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, request_outcome, server_recorded_at",
         ).bind(request.deployment_catalog_entity_id).bind(request.repo_id.as_uuid()).bind(request.agent_run_id)
