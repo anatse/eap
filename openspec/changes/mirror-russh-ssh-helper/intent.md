@@ -1,0 +1,1 @@
+Добавить OpenSSH client в server runtime-образ, чтобы системный Git мог выполнять уже настроенные SSH fetch/push для внешних зеркал. Сохранить Git mirror transport, deploy key во временном файле с правами 0600 и строгую проверку `known_hosts`; не добавлять Russh helper и не менять код mirror-синхронизации.
