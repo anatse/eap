@@ -278,6 +278,12 @@ pub struct AppConfig {
     /// risk Agent Run changes. Defaults cover this monorepo; production
     /// deployments should set the value to their own source layout.
     pub agent_run_allowed_path_globs: String,
+    /// REQ-AEP-010: how long a run-scoped Agent Run grant lives. It must cover
+    /// the run's own deadline plus room for the terminal report; a profile may
+    /// declare a deadline of hours, so this is a deployment decision, not a
+    /// compile-time constant. Bounded by `validate` so it can never become an
+    /// unbounded credential (the run's end revokes it anyway).
+    pub agent_run_grant_ttl_seconds: i64,
     /// Minimum delay before retrying a failed pull mirror. The delay is
     /// doubled for each consecutive failure and capped by the max below.
     /// These are operator settings so demo, pilot and production can choose
