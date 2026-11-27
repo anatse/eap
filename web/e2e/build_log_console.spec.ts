@@ -79,6 +79,7 @@ test("a truncated build log shows its omitted record count and a complete log do
   await page.reload();
   await page.goto(`https://127.0.0.1:5174/repos/${fixture.repoId}/commits/${sha}`);
   await expect(page.getByRole("button", { name: "View build log" })).toHaveCount(2);
-  await expect(page.getByText(/1501.*(omitted|отброш)/i)).toBeVisible();
-  await expect(page.getByText(/0.*(omitted|отброш)/i)).toHaveCount(0);
+  await expect(page.getByText(/1501.*omitted|отброш.*1501/i)).toBeVisible();
+  const completeLog = page.locator("li").filter({ hasText: "build-task/complete" });
+  await expect(completeLog.getByText(/omitted|отброш/i)).toHaveCount(0);
 });
