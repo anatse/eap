@@ -53,4 +53,40 @@ A-consult-03.
 
 ## Результаты
 
-Ожидаются после прогона.
+| Рука | Задача / Runs | Requests | Input / output | Cache read | Outcome | Accepted |
+|---|---|---|---:|---:|---|---:|
+| control | `1f73245f` / `492d8295` + `245f0a46` | 25 + 32 = 57 | 2 800 670 / 68 292 | 2 648 832 | попытка 1 `plan_invalid` (`crates/spec/src/change_set.rs` вне area); попытка 2 `no_progress` (бюджет 32 раундов) | 0 |
+| on | `9e39c912` / `b3d8c4d6` | 31 edit + 1 plan + 1 advisor = 33 | 1 520 830 / 18 407 | 1 444 864 | advisor на `write_test` **ответил**; затем `no_progress` (бюджет 32 раундов) | 0 |
+
+**Advisor-механизм подтверждён живым прогоном.** В журнале on-руки:
+
+- `seq 2` — `model_request`, `origin: advisor-write_test`, advisor-развёртывание
+  `deepseek-v4-pro` (пин `f26ccc5a…` v6);
+- `seq 3` — `model_response`, тот же origin, **ошибки нет**, `duration_ms: 5705`,
+  input 207 / output 110.
+
+То есть после admission-фикса `8493fd978` реальная консультация на `write_test`
+состоялась, а не была отвергнута. Это закрывает вопрос «достижим ли advisor на
+раннем этапе»: достижим.
+
+**Качество по-прежнему 0/2.** Control упал на `plan_invalid` (area уже
+`crates/spec/src/change_set.rs`) и на бюджете раундов; on — на бюджете раундов
+после реальной консультации. Обе руки `accepted = 0`, `cost_per_accepted` не
+вычисляется.
+
+**Отчёт `baseline.py report`:** `mixed = false` для обеих рук;
+`unverified` — только не наблюдаемые per-run поля (`set_version`,
+`process_definition_version`, `tool_list_hash`, `platform_snapshot_digest`,
+`tool_commit`). `total_credit` on = 0.08 (provider units), off = 0 при
+неизвестной цене. Деньги **unknown**: currency/price version отсутствуют.
+
+**Вывод.** Фактор advisor измерен на уровне механизма (реальная консультация),
+но не на уровне качества: обе руки не дали принятого результата, поэтому
+сравнение accepted/cost per accepted для advisor пока не существует. Следующий
+шаг — либо расширить area так, чтобы `crates/spec/src/change_set.rs` входил в
+план (отдельный дефект), либо взять задачу, где обе руки доходят до
+результата; compaction/cache срезы ждут этого же.
+
+**Aborted (в пару не входят):** `a56982f4` (неверный пин), `0e891611`
+(внеочередной on), `f608fd89` (advisor 403 до admission-фикса). Они учтены в
+A-consult-03.
