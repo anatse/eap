@@ -853,6 +853,42 @@ use super::*;
         assert!(status.is_success(), "an ordinary context is still reportable: {status} {body}");
     }
 
+    #[tokio::test]
+    async fn check_run_list_truncates_long_build_logs_by_record_and_preserves_the_tail() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Build Log Limit Org", common::OrgSlug::new(format!("buildloglimit_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("buildloglimit-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let alice = authenticated_as(&pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let app = build_app(state);
+        let sha = "a".repeat(40);
+        let uri = format!("/repos/{repo_id}/commits/{sha}/check-runs");
+        let logs = (0..2501).map(|index| format!("record-{index:04}")).collect::<Vec<_>>().join("\n");
+
+        let (status, body) = post_json_as(&app, Some(&alice), &uri, serde_json::json!({
+            "context": "build-task/native",
+            "status": "completed",
+            "conclusion": "success",
+            "details_json": { "logs": logs }
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = get_json_as(&app, Some(&alice), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let details = &body[0]["details_json"];
+        let returned: Vec<_> = details["logs"].as_str().unwrap().lines().collect();
+        assert_eq!(returned.len(), 1000, "keep the first 200 and last 800 records");
+        assert_eq!((returned.first().copied(), returned.get(199).copied()), (Some("record-0000"), Some("record-0199")));
+        assert_eq!((returned.get(200).copied(), returned.last().copied()), (Some("record-1701"), Some("record-2500")));
+        assert_eq!(details["truncated"], true);
+        assert_eq!(details["omitted_records"], 1501);
+    }
+
     /// evidence-graph REQ-EVG-002, through the REST route a CI system uses: a completed report leaves one `check.completed` row in the
     /// evidence index, an unfinished one leaves none, and the source table answers as before.
     #[tokio::test]
