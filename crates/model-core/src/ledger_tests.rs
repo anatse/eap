@@ -156,6 +156,14 @@ use uuid::Uuid;
         assert!(matches!(refused, Err(Error::Forbidden(_))), "the executor deployment is not the advisor's: {refused:?}");
 
         ledger.admit_deployment_usage_request(admission(advisor, "advisor-1", "advisor-plan"), None, None).await.unwrap().expect("the pinned advisor request is admitted");
+        // REQ-ACI-035: the advisor is consulted at write_test too. Its origin is `advisor-write_test`, so the
+        // binding must treat every `advisor-*` stage the same way and record the advisor deployment version.
+        let refused = ledger.admit_deployment_usage_request(admission(executor, "executor-write-test", "advisor-write_test"), None, None).await;
+        assert!(matches!(refused, Err(Error::Forbidden(_))), "the executor deployment is not the advisor's at write_test: {refused:?}");
+        ledger.admit_deployment_usage_request(admission(advisor, "advisor-write-test", "advisor-write_test"), None, None).await.unwrap().expect("the write_test advisor request is admitted");
+        let recorded_version: i32 = sqlx::query_scalar("SELECT deployment_version FROM deployment_token_usage_event WHERE agent_run_id = $1 AND request_key = 'advisor-write-test'")
+            .bind(run_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(recorded_version, 2, "a write_test advisor request records the advisor deployment version");
         let (receipt, created) = ledger.record_deployment_usage(NewDeploymentTokenUsageEvent {
             deployment_catalog_entity_id: advisor, repo_id, agent_run_id: run_id, subject: "agent-a".into(),
             request_key: "advisor-1".into(), origin: "advisor-plan".into(), input_tokens: Some(3), output_tokens: Some(2),
