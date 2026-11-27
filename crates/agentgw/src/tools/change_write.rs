@@ -119,7 +119,7 @@ impl AgentGateway {
         let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), agent_run_id: params.agent_run_id, ..Default::default() };
         let check_context = "agent/validate";
         let reserved = self
-            .reserve_validation_execution(repo_id, &sha, &params.image, &params.command, &claims.subject, &meta, None, check_context, &None, false, 1)
+            .reserve_validation_execution(repo_id, &sha, &params.image, &params.command, &claims.subject, &meta, None, check_context, &None, false, false)
             .await?;
         let execution_id = reserved.reservation.execution.id;
         if reserved.reservation.created
@@ -157,7 +157,7 @@ impl AgentGateway {
         let meta = ProvenanceMeta { session_id: Some(idempotency_key.to_owned()), ..Default::default() };
         let check_context = "agent/validate";
         let reserved = self
-            .reserve_validation_execution(repo_id, &sha, image, &[], subject, &meta, None, check_context, &None, false, AUTOMATIC_VALIDATION_MAX_ACTIVE)
+            .reserve_validation_execution(repo_id, &sha, image, &[], subject, &meta, None, check_context, &None, false, true)
             .await?;
         let execution_id = reserved.reservation.execution.id;
         if reserved.reservation.created
@@ -339,8 +339,9 @@ impl AgentGateway {
         check_context: &str,
         acceptance: &Option<AcceptanceEvidence>,
         hold_slot: bool,
-        max_active_per_principal: i32,
+        automatic: bool,
     ) -> Result<ReservedValidation, McpError> {
+        let max_active_per_principal = validation_concurrency_limit(&self.db_pool, automatic).await;
         if !image_is_allowed(image, &self.image_allowlist) {
             return Err(McpError::invalid_request(format!("image {image:?} is not on the configured validation image allowlist"), None));
         }
@@ -455,7 +456,7 @@ impl AgentGateway {
         acceptance: Option<AcceptanceEvidence>,
     ) -> Result<ValidateProposedChangeOutput, McpError> {
         let ReservedValidation { validation_slot: _validation_slot, sandbox_profile, clone_url, commands, runner, services, reservation, execution_repository } =
-            self.reserve_validation_execution(repo_id, &sha, image, command, subject, meta, selected_commands, check_context, &acceptance, true, 1).await?;
+            self.reserve_validation_execution(repo_id, &sha, image, command, subject, meta, selected_commands, check_context, &acceptance, true, false).await?;
         let execution_id = reservation.execution.id;
         let lease = execution_repository.claim(execution_id, 90).await
             .map_err(|error| McpError::internal_error(format!("failed to claim validation execution: {error}"), None))?
@@ -973,6 +974,18 @@ impl AgentGateway {
 /// How many automatic validations one subject may have active at once. Manual starts stay at one.
 pub const AUTOMATIC_VALIDATION_MAX_ACTIVE: i32 = 3;
 
+/// The operator-configured concurrency for validation executions, read on **every** reservation so a
+/// change takes effect without a restart. The constants above are only the fallback when the setting
+/// row (or the table) is absent; an invalid value falls back rather than removing the limit.
+pub async fn validation_concurrency_limit(pool: &sqlx::PgPool, automatic: bool) -> i32 {
+    let params = metadata::DynSystemParams::new(pool.clone());
+    if automatic {
+        params.integer(metadata::VALIDATION_AUTOMATIC_MAX_ACTIVE, AUTOMATIC_VALIDATION_MAX_ACTIVE).await
+    } else {
+        params.integer(metadata::VALIDATION_OPERATOR_MAX_ACTIVE, 1).await
+    }
+}
+
 /// What [`AgentGateway::start_automatic_validation`] started: the execution, and whether this call created it (false for a redelivery).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutomaticValidationStart {
@@ -989,4 +1002,24 @@ pub(crate) struct ReservedValidation {
     pub(crate) services: Vec<validation_services::ResolvedValidationService>,
     pub(crate) reservation: metadata::ValidationExecutionReservation,
     pub(crate) execution_repository: metadata::PostgresValidationExecutionRepository,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The limit is a row, not a compile-time constant: the next reservation sees an operator's change.
+    #[tokio::test]
+    async fn validation_concurrency_is_read_from_the_dynamic_parameter() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let params = metadata::DynSystemParams::new(pool.clone());
+        params.set_checked(metadata::VALIDATION_OPERATOR_MAX_ACTIVE, serde_json::json!(2), "test").await.unwrap();
+        params.set_checked(metadata::VALIDATION_AUTOMATIC_MAX_ACTIVE, serde_json::json!(4), "test").await.unwrap();
+        assert_eq!(validation_concurrency_limit(&pool, false).await, 2);
+        assert_eq!(validation_concurrency_limit(&pool, true).await, 4);
+
+        sqlx::query("DELETE FROM dyn_system_param WHERE key = ANY($1)").bind(vec![metadata::VALIDATION_OPERATOR_MAX_ACTIVE, metadata::VALIDATION_AUTOMATIC_MAX_ACTIVE]).execute(&pool).await.unwrap();
+        assert_eq!(validation_concurrency_limit(&pool, false).await, 1, "absent row falls back to the old operator limit");
+        assert_eq!(validation_concurrency_limit(&pool, true).await, 3, "absent row falls back to the old automatic limit");
+    }
 }
