@@ -27,7 +27,9 @@ test("uses explicit runner markers before content heuristics and never promotes 
 });
 
 test("uses the declared channel then the beginning-of-record fallback", () => {
-  const records = parseBuildLog("anything failed\nwarning: retrying\nplain output", "stderr");
-  assert.deepEqual(records.map(({ level }) => level), ["error", "warning", "error"]);
+  const records = parseBuildLog("anything failed\nwarning: retrying\nplain output", "stdout");
+  assert.deepEqual(records.map(({ level }) => level), ["normal", "warning", "normal"]);
   assert.deepEqual(parseBuildLog("failure appears only here").map(({ level }) => level), ["error"]);
+  assert.deepEqual(parseBuildLog("unmarked text", "stderr").map(({ level }) => level), ["error"]);
+  assert.deepEqual(parseBuildLog('{"severity":"ERROR","message":"retry"}\n{"level":"warn","message":"again"}').map(({ level }) => level), ["error", "warning"]);
 });
