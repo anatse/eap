@@ -1544,8 +1544,10 @@ pub async fn take_advisor_consultation_handler(
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    if !matches!(request.purpose.as_str(), "plan" | "failure") {
-        return (StatusCode::BAD_REQUEST, "purpose must be plan or failure").into_response();
+    // REQ-ACI-035: `write_test` is a consultation stage too; a run that fails at the red test never reaches
+    // `plan`, and an advisor arm with zero consultations measures nothing.
+    if !matches!(request.purpose.as_str(), "plan" | "write_test" | "failure") {
+        return (StatusCode::BAD_REQUEST, "purpose must be plan, write_test or failure").into_response();
     }
     let run = match get_owned(&state, repo_id, run_id).await {
         Ok(run) => run,

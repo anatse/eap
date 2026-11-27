@@ -943,6 +943,19 @@ use super::*;
         let (status, _) = take(run.clone(), "anything-else").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
+        // REQ-ACI-035: `write_test` is a consultation stage on the same attempt limit, and the row keeps the
+        // stage it was taken for -- the reviewer's point was that the HTTP path refused it before any grant.
+        let red = make_run(with_advisor.clone()).await;
+        let (status, first_red) = take(red.clone(), "write_test").await;
+        assert_eq!((status, &first_red["granted"], &first_red["used"], &first_red["limit"]), (StatusCode::OK, &serde_json::json!(true), &serde_json::json!(1), &serde_json::json!(2)), "{first_red}");
+        let (_, second_red) = take(red.clone(), "plan").await;
+        assert_eq!((&second_red["granted"], &second_red["used"]), (&serde_json::json!(true), &serde_json::json!(2)), "{second_red}");
+        let (status, third_red) = take(red.clone(), "write_test").await;
+        assert_eq!((status, &third_red["granted"], &third_red["used"]), (StatusCode::OK, &serde_json::json!(false), &serde_json::json!(2)), "{third_red}");
+        let purposes: Vec<String> = sqlx::query_scalar("SELECT purpose FROM agent_run_advisor_consultation WHERE run_id = $1 ORDER BY ordinal")
+            .bind(Uuid::parse_str(&red).unwrap()).fetch_all(&pool).await.unwrap();
+        assert_eq!(purposes, ["write_test", "plan"], "each row names the stage it was taken for");
+
         // Concurrent takes of a fresh allowance of 2: exactly two are granted and none fails.
         let racing = make_run(with_advisor.clone()).await;
         let answers = futures::future::join_all((0..6).map(|_| take(racing.clone(), "plan"))).await;
