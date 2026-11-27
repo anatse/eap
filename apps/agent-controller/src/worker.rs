@@ -4894,7 +4894,7 @@ impl CodingStages<'_> {
                     return Ok((StageFlow::Finish, last_text));
                 }
                 if ok {
-                    self.remember_found_paths(&call.name, &value);
+                    self.remember_found_paths(&call.name, &observed_arguments, &value);
                 }
                 if matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file") {
                     if self.writing_test {
