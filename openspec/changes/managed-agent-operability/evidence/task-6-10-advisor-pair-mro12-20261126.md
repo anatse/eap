@@ -49,6 +49,40 @@ advisor-консультация с receipt (`origin: advisor-*`), иначе on
 latency, provider units; деньги unknown без currency/price version. При
 accepted=0 cost per accepted не вычисляется.
 
-## Состояние
+## Результаты
 
-Протокол закоммичен до запросов; результаты добавляются после обеих рук.
+| Рука | Run | Requests (main + advisor) | Input / output | Cache read | Active latency | Outcome | MR | Accepted |
+|---|---|---:|---:|---:|---:|---|---|---:|
+| control | `ecc91fbe-…` | 32 + 0 | 2,033,726 / 21,580 | 1,931,008 | 298.6 s | Job failed: собственный evidence-тест (`tool not found`), затем grant-токен истёк (401) | — | 0 |
+| on | `28f1e8d4-…` | 24 + 0 | 1,012,248 / 8,788 | 943,104 | 202.4 s | failed: `no_progress` (evidence draft не назвал тест до compiler boundary) | — | 0 |
+| Cohort | — | 56 + 0 | 3,045,974 / 30,368 | 2,874,112 | 501.0 s | 2 failed runs | 0 | **0 из 2** |
+
+**On-рука не проверена как advisor-рука.** В её журнале **ноль**
+advisor-консультаций: Run упал на стадии `write_test` до `plan`, а advisor
+вызывается только на `plan`/`edit`. Поэтому даже при формальном accepted=0
+сравнение advisor здесь не состоялось; это `aborted` для фактора, а не
+измерение.
+
+**Control** дошёл до edit, но его собственный тест вызвал MCP-инструмент,
+которого сервер не зарегистрировал: `tool not found`. В конце Run (ровно через
+час) платформа получила `401 invalid or expired token` на events, journal и
+terminal report: grant-токен истёк раньше, чем задача закончилась, и Run оставил
+journal gap seq 160.
+
+## Вывод
+
+- Пара A-consult-02 **не измерила advisor**: on-рука не дошла до стадии
+  консультации, control упал на собственном тесте. В данные о эффекте advisor
+  это не идёт.
+- Найдены два стендовых дефекта, не связанных с advisor:
+  1. время жизни grant-токена меньше длительности тяжёлой задачи (Run ~1 ч →
+     401 на journal/events/terminal report);
+  2. advisor вызывается только на `plan`/`edit`, поэтому падение на
+     `write_test` делает advisor-пару невалидной по построению.
+- Precheck сработал как задумано: `mro12` не имеет сцепки с reference-helper,
+  но сама задача/процесс не доходят до advisor-стадии.
+
+## Ограничения
+
+- Один слот на руку; статистики нет.
+- Деньги unknown: currency/price version в receipts отсутствуют.
