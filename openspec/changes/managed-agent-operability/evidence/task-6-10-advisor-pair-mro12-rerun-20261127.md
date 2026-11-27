@@ -30,8 +30,13 @@ grant-токен живёт всю длину Run по конфигу `APP_AGENT
   (`e9501e1706c33c5115f43ac9ec0edc3d9eb7e8ff2ed21297b16d0fb24a67d001`);
   fail-to-pass тесты `change_set_from_trace_tests::*` (3 шт.).
 - `tool_commit` `de9d1ad9d`; advisor-модель `deepseek-v4-pro-0813`.
-- Worker image `localhost:5000/agents/managed-agent-worker@sha256:54adebf1…`,
-  собран из `de9d1ad9d`; каталог `mwa-loc` v3.
+- Worker image: Job spec тянет
+  `localhost:5000/agents/managed-agent-worker@sha256:54adebf1…` (каталог
+  `mwa-loc` v3, сборка из `de9d1ad9d`); pod сообщает containerd alias
+  `localhost/enterprise-git-platform/managed-agent-worker@sha256:448ee7fd…`
+  того же билда. Benchmark-пин берёт наблюдаемый digest пода (`448ee7fd…`),
+  чтобы report не был `mixed`; доказательство соответствия — Job spec и
+  `imageID` пода.
 
 ## Порядок
 
