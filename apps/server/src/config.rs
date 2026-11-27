@@ -500,6 +500,7 @@ impl Default for AppConfig {
             agent_run_budget_medium_actions: 50,
             agent_run_budget_high_actions: 10,
             agent_run_allowed_path_globs: "**/src/**,**/tests/**".to_string(),
+            agent_run_grant_ttl_seconds: 86_400,
             mirror_failure_backoff_base_secs: 900,
             mirror_failure_backoff_max_secs: 21600,
             mirror_scheduler_interval_secs: 300,
