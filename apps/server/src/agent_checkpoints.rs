@@ -552,7 +552,7 @@ pub async fn resume_checkpoint(
         &state.db_pool,
         &claims.subject,
         &format!("continuation-{new_run_id}"),
-        Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        Some(chrono::Utc::now() + chrono::Duration::seconds(state.agent_run_grant_ttl_seconds)),
         agentgw::pilot_continuation_scope(repo_id, &claims.agent_scope),
     ).await {
         Ok(grant) => grant,

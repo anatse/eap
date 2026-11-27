@@ -895,9 +895,10 @@ pub async fn create_agent_run(
         &subject,
         &format!("agent-run-{}", request.harness),
         // REQ-AEP-010: a run may declare a deadline of hours; a token that expires inside it cannot write the
-        // journal or the terminal report. The same bounded TTL the gateway mints for a run covers every accepted
-        // deadline without becoming an unbounded credential -- the run's end revokes it.
-        Some(chrono::Utc::now() + chrono::Duration::seconds(agentgw::AGENT_RUN_GRANT_TTL_SECONDS)),
+        // journal or the terminal report. The lifetime is operator configuration (APP_AGENT_RUN_GRANT_TTL_SECONDS),
+        // so it covers the deployment's accepted deadlines without becoming an unbounded credential -- the run's
+        // end revokes it.
+        Some(chrono::Utc::now() + chrono::Duration::seconds(state.agent_run_grant_ttl_seconds)),
         grant_scope,
         run.id,
     )
