@@ -141,6 +141,35 @@ impl From<CheckRun> for CheckRunResponse {
     }
 }
 
+const BUILD_LOG_MAX_RECORDS: usize = 2_000;
+const BUILD_LOG_HEAD_RECORDS: usize = 200;
+const BUILD_LOG_TAIL_RECORDS: usize = 800;
+
+fn bound_build_log_details(context: &str, details: &mut serde_json::Value) {
+    if !context.starts_with("build-task/") {
+        return;
+    }
+    let Some(logs) = details.get("logs").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let records: Vec<_> = logs.lines().collect();
+    let (bounded_logs, truncated, omitted_records) = if records.len() > BUILD_LOG_MAX_RECORDS {
+        let omitted = records.len() - BUILD_LOG_HEAD_RECORDS - BUILD_LOG_TAIL_RECORDS;
+        let mut kept = Vec::with_capacity(BUILD_LOG_HEAD_RECORDS + BUILD_LOG_TAIL_RECORDS);
+        kept.extend_from_slice(&records[..BUILD_LOG_HEAD_RECORDS]);
+        kept.extend_from_slice(&records[records.len() - BUILD_LOG_TAIL_RECORDS..]);
+        (kept.join("\n"), true, omitted)
+    } else {
+        (logs.to_owned(), false, 0)
+    };
+    let Some(object) = details.as_object_mut() else {
+        return;
+    };
+    object.insert("logs".to_owned(), serde_json::Value::String(bounded_logs));
+    object.insert("truncated".to_owned(), serde_json::Value::Bool(truncated));
+    object.insert("omitted_records".to_owned(), serde_json::Value::from(omitted_records));
+}
+
 pub async fn report_check_run(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -234,6 +263,7 @@ pub async fn list_check_runs(State(state): State<AppState>, headers: HeaderMap, 
             let mut responses = Vec::with_capacity(checks.len());
             for check in checks {
                 let mut response = CheckRunResponse::from(check);
+                bound_build_log_details(&response.context, &mut response.details_json);
                 if response.context == crate::architecture_conformance::CONFORMANCE_CHECK_CONTEXT {
                     response.details_json = crate::architecture_conformance::redact_details_for_caller(&state, &claims, &response.details_json).await;
                 }
