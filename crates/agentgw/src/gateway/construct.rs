@@ -78,7 +78,7 @@ impl AgentGateway {
             rate_limit_config: RateLimitConfig::default(),
             agent_run_budget_config: AgentRunBudgetConfig::default(),
             agent_run_path_policy_config: AgentRunPathPolicyConfig::default(),
-            agent_run_grant_ttl_seconds: AGENT_RUN_GRANT_TTL_SECONDS,
+            agent_run_grant_ttl_seconds: AGENT_RUN_GRANT_TTL_DEFAULT_SECONDS,
             validation_in_flight: Arc::new(Mutex::new(HashMap::new())),
             validation_job_runner: None,
             external_mcp_secret_resolver: None,
