@@ -92,6 +92,8 @@ use super::*;
         RouteSpec { method: "GET", path: "/orgs/{id}/agent-run-journal", body: None },
         RouteSpec { method: "PUT", path: "/orgs/{id}/agent-run-journal", body: Some(r#"{"enabled":true,"retention_days":30}"#) },
         RouteSpec { method: "DELETE", path: "/orgs/{id}/agent-run-journal/entries", body: None },
+        RouteSpec { method: "GET", path: "/orgs/{id}/dynamic-parameters", body: None },
+        RouteSpec { method: "PUT", path: "/orgs/{id}/dynamic-parameters/{key}", body: Some(r#"{"value":4}"#) },
         RouteSpec { method: "POST", path: "/orgs/{id}/model-catalog", body: Some(r#"{"kind":"provider","slug":"x","body":{}}"#) },
         RouteSpec { method: "GET", path: "/model-catalog/{id}", body: None },
         RouteSpec { method: "GET", path: "/model-catalog/{id}/budget", body: None },

@@ -1775,6 +1775,33 @@ pub async fn put_journal_settings(State(state): State<AppState>, headers: Header
     Ok(Json(settings))
 }
 
+/// `GET /orgs/{id}/dynamic-parameters` -- the registry of runtime parameters with each one's name,
+/// description, type, bounds, current and default value. Any member with `Read` sees it.
+#[allow(clippy::result_large_err)]
+pub async fn list_dynamic_parameters(State(state): State<AppState>, headers: HeaderMap, Path(org_id): Path<Uuid>) -> Result<Json<Vec<metadata::DynSystemParamView>>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    state.authorizer.enforce(&claims, Resource::Organization(common::OrgId::new(org_id)), Action::Read).await.map_err(authn::forbidden)?;
+    let params = metadata::DynSystemParams::new(state.db_pool.clone());
+    params.list().await.map(Json).map_err(crate::model_catalog::error_response)
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct DynamicParameterUpdate {
+    pub value: serde_json::Value,
+}
+
+/// `PUT /orgs/{id}/dynamic-parameters/{key}` -- `Admin` on the organization. The value is validated
+/// against the parameter's own registry definition (type, bounds); the next reader sees it without a restart.
+#[allow(clippy::result_large_err)]
+pub async fn put_dynamic_parameter(State(state): State<AppState>, headers: HeaderMap, Path((org_id, key)): Path<(Uuid, String)>, Json(request): Json<DynamicParameterUpdate>) -> Result<Json<metadata::DynSystemParamView>, Response> {
+    let claims = authn::authenticate(&state, &headers).await?;
+    let claims = crate::model_catalog::require_admin(&state, claims, org_id, None).await?;
+    let params = metadata::DynSystemParams::new(state.db_pool.clone());
+    let view = params.set_checked(&key, request.value, &claims.subject).await.map_err(crate::model_catalog::error_response)?;
+    crate::model_catalog::record(&state, org_id, None, "dynamic_parameter_changed", &claims.subject).await;
+    Ok(Json(view))
+}
+
 /// `DELETE /orgs/{id}/agent-run-journal/entries` -- "Delete journals" (REQ-ARJ-004): every journal entry of every run of the organization,
 /// bodies and index rows; the runs stay. `Admin` on the organization, and a person: an agent does not delete the record of what agents did.
 // Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.

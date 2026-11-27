@@ -2465,6 +2465,28 @@ export async function deleteRunJournals(orgId: string): Promise<number> {
   return ((await res.json()) as { deleted: number }).deleted;
 }
 
+/// A runtime parameter as the generic editor sees it: key, human name, description, type, bounds and value.
+export interface DynamicParameter {
+  key: string;
+  display_name: string;
+  description: string;
+  kind: "integer" | "boolean" | "text";
+  value: unknown;
+  default_value: unknown;
+  minimum: number | null;
+  maximum: number | null;
+}
+
+export async function getDynamicParameters(orgId: string): Promise<DynamicParameter[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/dynamic-parameters`), "GET dynamic parameters");
+  return (await res.json()) as DynamicParameter[];
+}
+
+export async function putDynamicParameter(orgId: string, key: string, value: unknown): Promise<DynamicParameter> {
+  const res = await expectOk(await apiMutate(`/orgs/${orgId}/dynamic-parameters/${encodeURIComponent(key)}`, "PUT", { value }), "PUT dynamic parameter");
+  return (await res.json()) as DynamicParameter;
+}
+
 export async function listAgentRunFeedback(repoId: string, runId: string): Promise<AgentRunFeedbackEvent[]> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/feedback`), "GET agent run feedback");
   return (await res.json()) as AgentRunFeedbackEvent[];

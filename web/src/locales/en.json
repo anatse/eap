@@ -2609,6 +2609,17 @@
     "deleted_other": "{{count}} entries deleted.",
     "delete_error": "Could not delete the journals."
   },
+  "org_dynamic_parameters": {
+    "title": "Dynamic parameters",
+    "description": "Platform parameters that can be changed without a restart: the value is read on its next use. Each carries a name, description, type and bounds.",
+    "loading": "Loading…",
+    "save": "Save",
+    "saved": "Saved.",
+    "load_error": "Could not load the parameters.",
+    "save_error": "Could not save the parameter.",
+    "invalid": "Invalid value.",
+    "default": "default"
+  },
   "global_search": {
     "repositories": "Repositories",
     "code": "Code",

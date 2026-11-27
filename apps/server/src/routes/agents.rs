@@ -66,6 +66,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/repos/{id}/agent-runs/{run_id}/model-requests/admit", post(agent_runs::admit_deployment_model_request))
         .route("/agent-catalog", get(agent_catalog::get))
         .route("/orgs/{id}/agent-run-journal", get(agent_runs::get_journal_settings).put(agent_runs::put_journal_settings))
+        .route("/orgs/{id}/dynamic-parameters", get(agent_runs::list_dynamic_parameters))
+        .route("/orgs/{id}/dynamic-parameters/{key}", put(agent_runs::put_dynamic_parameter))
         .route("/orgs/{id}/agent-run-journal/entries", axum::routing::delete(agent_runs::delete_journals))
         .route("/repos/{id}/managed-job-intents", post(managed_job_intents::reserve))
         .route("/repos/{id}/tasks/{task_id}/dispatch-evaluation", post(managed_job_intents::record_dispatch_evaluation).get(managed_job_intents::get_dispatch_evaluation))

@@ -19,6 +19,7 @@ import { useRoleStatuses } from "@/components/models/useRoleStatuses";
 import { OrgBranchProtectionDefaultsPanel } from "@/components/OrgBranchProtectionDefaultsPanel";
 import { OrgReposPanel } from "@/components/OrgReposPanel";
 import { OrgRunJournalPanel } from "@/components/OrgRunJournalPanel";
+import { OrgDynamicParametersPanel } from "@/components/OrgDynamicParametersPanel";
 import { OrgModelsPage } from "@/pages/OrgModelsPage";
 import { ProjectPanel } from "@/components/ProjectPanel";
 import { RoleBindingsPanel } from "@/components/RoleBindingsPanel";
@@ -209,6 +210,9 @@ export function OrgDetailPage() {
           </Card>
           <Card className="p-4">
             <TaskReferencePatternsPanel orgId={org.id} />
+          </Card>
+          <Card className="p-4">
+            <OrgDynamicParametersPanel orgId={org.id} />
           </Card>
         </div>
       )}
