@@ -355,7 +355,7 @@ pub(crate) async fn build_state(
         mcp_rate_limit_config: agentgw::RateLimitConfig::default(),
         agent_run_budget_config: agentgw::AgentRunBudgetConfig::default(),
         agent_run_path_policy_config: agentgw::AgentRunPathPolicyConfig::default(),
-        agent_run_grant_ttl_seconds: agentgw::AGENT_RUN_GRANT_TTL_SECONDS,
+        agent_run_grant_ttl_seconds: agentgw::AGENT_RUN_GRANT_TTL_DEFAULT_SECONDS,
         validation_job_runner: None,
         authorizer,
         keycloak,
