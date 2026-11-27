@@ -61,12 +61,18 @@ merge, report не `mixed`, нет расширения grant/identity.
 назвать в плане файл, который прочитала (`crates/spec/src/change_set.rs`), и
 дошла до edit.
 
-**Следующий дефект — evidence-тест.** Попытка `4c60d01f` упала с
-`the evidence test was red after the edit, not green: running 0 tests …
-0 filtered out`. То есть команда/фильтр evidence-теста не нашла ни одного теста
-(имя теста из evidence не совпало с реальным), и это засчитано как красный тест.
-Это не качество модели на задаче, а проверка evidence: «0 tests» должно быть
-отдельным отказом с именем теста, а не «тест красный».
+**Попытка `4c60d01f` упала на реальном evidence-тесте.** `running 0 tests` в
+начале вывода — это `prove_red`-рунг; сам evidence-тест после edit выполнился
+(1 тест) и упал по делу:
+
+`tests::change_set_from_trace_tests::the_set_of_a_change_reads_the_same_over_mcp_as_over_the_tool_only_reads`
+→ `{"code":-32602,"message":"tool not found"}` для read-only MCP-инструмента.
+
+Модель добавила `crates/agentgw/src/change_trace.rs`, но не зарегистрировала
+MCP-инструмент, поэтому тест красный, а не «ложно красный». Evidence-вердикт
+корректен; дефект не в наименовании теста, а в том, что стадия не сказала, какого
+именно инструмента не хватает и какие доступны (задача 3.1 change'а
+`long-run-grant-and-advisor-reachability`).
 
 **Бюджет раундов остаётся вторым ограничителем:** обе руки исчерпали 32
 раунда профиля (`no_progress`), уже после реальной работы/консультации.
