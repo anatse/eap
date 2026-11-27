@@ -137,6 +137,13 @@ impl AgentGateway {
         self.agent_run_path_policy_config = config;
         self
     }
+    /// REQ-AEP-010: the run-scoped grant's lifetime is operator configuration
+    /// (`APP_AGENT_RUN_GRANT_TTL_SECONDS`), not a constant. It must cover the
+    /// run's own deadline; the run's end still revokes the grant.
+    pub fn with_agent_run_grant_ttl_seconds(mut self, seconds: i64) -> Self {
+        self.agent_run_grant_ttl_seconds = seconds;
+        self
+    }
     /// NF-21: flips the kill-switch — `false` refuses every subsequent
     /// tool call (checked in `authenticate_with_kind`, before anything
     /// else) on **every** clone of this gateway, live, no restart:
