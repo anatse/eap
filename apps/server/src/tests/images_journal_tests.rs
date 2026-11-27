@@ -1169,3 +1169,44 @@ use super::*;
         assert_eq!((status, saved), (StatusCode::OK, serde_json::json!({"enabled": true, "retention_days": 7})));
         assert_eq!(get_json_as(&app, Some(&developer), &uri).await.1, serde_json::json!({"enabled": true, "retention_days": 7}));
     }
+
+    /// A dynamic parameter is self-describing (name, description, type, default, bounds), any member
+    /// reads the registry, only an administrator changes a value, and the next reservation reader sees
+    /// the new value without a restart.
+    #[tokio::test]
+    async fn dynamic_parameters_are_described_and_changed_by_an_administrator() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org = common::OrgId::generate();
+        state.organizations.create_organization(org, None, "Dynamic Parameters", common::OrgSlug::new(format!("dynamic_params_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        bind_and_invalidate(&state, org, "admin-dp", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        bind_and_invalidate(&state, org, "dev-dp", metadata::Role::Developer, metadata::Effect::Allow).await;
+        let admin = authenticated_as(&pool, "admin-dp").await;
+        let developer = authenticated_as(&pool, "dev-dp").await;
+        let stranger = authenticated_as(&pool, "stranger-dp").await;
+        let app = build_app(state);
+        let list_uri = format!("/orgs/{}/dynamic-parameters", org.as_uuid());
+        let key = "validation.concurrent.operator_max_active";
+
+        let (status, listed) = get_json_as(&app, Some(&developer), &list_uri).await;
+        assert_eq!(status, StatusCode::OK);
+        let operator = listed.as_array().unwrap().iter().find(|view| view["key"] == key).expect("the parameter is registered");
+        assert_eq!((operator["kind"].as_str(), operator["default_value"].as_i64(), operator["minimum"].as_i64(), operator["maximum"].as_i64()), (Some("integer"), Some(1), Some(1), Some(8)));
+        assert!(!operator["display_name"].as_str().unwrap_or_default().is_empty(), "a person can recognise it by name");
+        assert!(!operator["description"].as_str().unwrap_or_default().is_empty(), "and by description");
+        assert_eq!(get_json_as(&app, Some(&stranger), &list_uri).await.0, StatusCode::FORBIDDEN);
+
+        let uri = format!("/orgs/{}/dynamic-parameters/{key}", org.as_uuid());
+        assert_eq!(put_json_as(&app, Some(&developer), &uri, serde_json::json!({"value": 4})).await.0, StatusCode::FORBIDDEN);
+        for bad in [serde_json::json!({"value": 9}), serde_json::json!({"value": "four"}), serde_json::json!({"value": 0})] {
+            assert_eq!(put_json_as(&app, Some(&admin), &uri, bad.clone()).await.0, StatusCode::BAD_REQUEST, "{bad} is outside the definition");
+        }
+        let (status, saved) = put_json_as(&app, Some(&admin), &uri, serde_json::json!({"value": 4})).await;
+        assert_eq!((status, saved["value"].as_i64()), (StatusCode::OK, Some(4)));
+        let listed = get_json_as(&app, Some(&developer), &list_uri).await.1;
+        assert_eq!(listed.as_array().unwrap().iter().find(|view| view["key"] == key).unwrap()["value"].as_i64(), Some(4));
+        assert_eq!(agentgw::validation_concurrency_limit(&pool, false).await, 4, "the reservation reader sees the changed value");
+    }
