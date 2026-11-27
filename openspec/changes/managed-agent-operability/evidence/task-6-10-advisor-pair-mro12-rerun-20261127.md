@@ -62,5 +62,45 @@ accepted=0 cost per accepted не вычисляется.
 
 ## Результаты
 
-Ожидаются после прогона. Этот документ фиксирует протокол **до** первого
-платного запроса.
+| Рука | Задача / Run | Requests | Input / output | Cache read | Warm reqs | Outcome | Accepted |
+|---|---|---|---:|---:|---:|---|---:|
+| control | `f2fab2d3` / `5569305c` | 32 | 1 600 622 / 16 849 | 1 522 176 | 31 | failed: `no_progress` (исчерпан бюджет 32 раундов профиля) | 0 |
+| on | `f1cd56d6` / `f608fd89` | 14 | 447 180 / 2 392 | 384 768 | 12 | остановлен оператором: advisor на `write_test` вызван, но admission ответил `403 request_not_allowed` | 0 |
+
+**Главное: advisor теперь достижим на `write_test`.** В журнале on-руки
+`seq 2` — `model_request` с `origin: advisor-write_test` на advisor-развёртывание
+`deepseek-v4-pro` (пин `f26ccc5a…` v6), `seq 3` — `model_response` с тем же
+origin и `HTTP 403 {"code":"request_not_allowed"}`. То есть вызов состоялся, но
+admission отказал **до модели**.
+
+**Причина 403 (дефект платформы).** `model-core::ledger_postgres::
+managed_deployment_is_bound_to_run` считал advisor-запросом только
+`advisor-plan` и `advisor-failure`; origin `advisor-write_test` не подходил ни
+под advisor-, ни под executor-ветку. Живой Run `f608fd89` это и показал.
+Исправление — MR **«Advisor на write_test: admission принимает advisor-* (REQ-ACI-035)»**:
+признак advisor-запроса теперь `advisor-%`, версия deployment в admission
+выбирается по тому же признаку, тест расширен на `advisor-write_test`.
+
+**Пара не измерена.** Control упал на бюджете раундов, on не получил реальной
+консультации (403). В данные об эффекте advisor эти прогоны не идут.
+
+**Aborted, в пару не входят и учтены отдельно:**
+- `a56982f4` (`da8b9e94`) — первая control-попытка с неверным пином
+  (registry digest вместо containerd alias того же билда), `failed job_failed`;
+- `0e891611` (`f4325a26`) — on-ран, стартовавший вне очереди при восстановлении
+  стенда, переведён в `cancelled` до содержательной работы;
+- `f608fd89` (`f1cd56d6`) — on-ран этой пары, остановлен после 403 advisor.
+
+**Учёт.** `total_credit` = 0 при неизвестной цене; provider cost `credit` и
+currency/price version отсутствуют — деньги **unknown**, не ноль.
+`cost_per_accepted` не вычисляется: accepted = 0. Все failed/aborted попытки
+перечислены выше и не выдаются за бесплатные.
+
+**Следующий шаг.** Слить MR с admission-фиксом, `redeploy.sh`, затем повторить
+A-consult-03 (новый маркер) и проверить, что on-рука получает реальный ответ
+advisor на `write_test` и закрывается без 401/journal gap.
+
+Пины прогона: worker image `localhost/enterprise-git-platform/managed-agent-worker@sha256:448ee7fd…`
+(alias Job spec `localhost:5000/agents/managed-agent-worker@sha256:54adebf1…` — один и тот же image,
+подтверждено kubelet), `tool_commit de9d1ad9d`, deployment `cf810361` v17,
+profiles `ab-advisor-off@1` / `ab-advisor-on@1`, sandbox `efcfc285…`, задача `mro12`.
