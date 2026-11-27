@@ -40,7 +40,7 @@ function runnerLevel(line: string): BuildLogLevel | undefined {
     }
   }
 
-  const marker = /^(?:\[)?(ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE)(?:\]|\s*:|\s)/i.exec(line);
+  const marker = /^(?:\[)?(ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE)(?=$|\]|\s*:|\s)/i.exec(line);
   if (!marker) return undefined;
   return normalizedLevel(marker[1]);
 }
@@ -57,7 +57,9 @@ function inferredLevel(line: string, channel?: BuildLogChannel): BuildLogLevel {
 // Split the stored log into records and apply the two-stage rule from
 // openspec/changes/build-log-console/design.md B8.
 export function parseBuildLog(log: string, channel?: BuildLogChannel): BuildLogRecord[] {
-  return log.split(/\r?\n/).filter((line) => line.length > 0).map((text) => ({
+  const lines = log.split(/\r?\n/);
+  if (lines.at(-1) === "") lines.pop();
+  return lines.map((text) => ({
     text,
     level: runnerLevel(text) ?? inferredLevel(text, channel),
   }));
