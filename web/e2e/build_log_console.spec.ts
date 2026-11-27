@@ -39,7 +39,11 @@ test("a truncated build log shows its omitted record count and a complete log do
   const sha = commitPage.commits[0]?.oid;
   if (!sha) throw new Error("expected the real browse fixture to contain its seed commit");
 
-  const longLogs = Array.from({ length: 2501 }, (_, index) => `record-${String(index).padStart(4, "0")}`).join("\n");
+  const longLogs = Array.from({ length: 2501 }, (_, index) => index === 0
+    ? "ERROR: build failed"
+    : index === 1
+      ? "WARNING: deprecated option"
+      : `record-${String(index).padStart(4, "0")}`).join("\n");
   const report = async (context: string, logs: string, truncated: boolean, omittedRecords: number) => {
     const response = await fetch(`${API_BASE}/repos/${fixture.repoId}/commits/${sha}/check-runs`, {
       method: "POST",
@@ -80,6 +84,17 @@ test("a truncated build log shows its omitted record count and a complete log do
   await page.goto(`https://127.0.0.1:5174/repos/${fixture.repoId}/commits/${sha}`);
   await expect(page.getByRole("button", { name: "View build log" })).toHaveCount(2);
   await expect(page.getByText(/1501.*omitted|отброш.*1501/i)).toBeVisible();
+  const truncatedLog = page.locator("li").filter({ hasText: "build-task/truncated" });
+  const visibleLogRecords = checks.find((run) => run.context === "build-task/truncated")?.details_json;
+  const displayedLogRecordCount = visibleLogRecords && "logs" in visibleLogRecords
+    ? String((visibleLogRecords.logs as string).split("\n").length)
+    : "2501";
+  await expect(truncatedLog.getByText(new RegExp(`${displayedLogRecordCount} records|${displayedLogRecordCount} запис`))).toBeVisible();
+  await truncatedLog.getByRole("button", { name: "View build log" }).click();
+  const expandedRecords = truncatedLog.getByRole("list", { name: "Build log records" });
+  await expect(expandedRecords.locator('li[data-level="error"]')).toHaveClass(/text-red/);
+  await expect(expandedRecords.locator('li[data-level="warning"]')).toHaveClass(/text-yellow/);
   const completeLog = page.locator("li").filter({ hasText: "build-task/complete" });
+  await expect(completeLog.getByText(/2 records|2 запис/i)).toBeVisible();
   await expect(completeLog.getByText(/omitted|отброш/i)).toHaveCount(0);
 });
