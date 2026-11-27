@@ -854,6 +854,48 @@ use super::*;
     }
 
     #[tokio::test]
+    async fn check_run_logs_require_authentication_and_repository_read_access() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Build Log Access Org", common::OrgSlug::new(format!("buildlogaccess_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = create_repo_in_org(&state, org_id, &format!("buildlogaccess-{}", Uuid::new_v4().simple())).await;
+        let sha = "a".repeat(40);
+        let uri = format!("/repos/{repo_id}/commits/{sha}/check-runs");
+        let log_secret = "PRIVATE_BUILD_LOG_MUST_NOT_LEAK";
+
+        let owner_auth = authenticated_as(&pool, "build-log-owner").await;
+        bind_and_invalidate(&state, org_id, "build-log-owner", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let reader_auth = authenticated_as(&pool, "build-log-reader").await;
+        bind_and_invalidate(&state, org_id, "build-log-reader", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let denied_auth = authenticated_as(&pool, "build-log-no-access").await;
+        let app = build_app(state);
+
+        let (status, body) = post_json_as(&app, Some(&owner_auth), &uri, serde_json::json!({
+            "context": "build-task/private",
+            "status": "completed",
+            "conclusion": "failure",
+            "details_json": { "logs": log_secret }
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let anonymous = app.clone().oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        assert!(anonymous.headers().contains_key(axum::http::header::WWW_AUTHENTICATE), "401 must advertise the authentication challenge");
+        let anonymous_body = axum::body::to_bytes(anonymous.into_body(), usize::MAX).await.unwrap();
+        assert!(!String::from_utf8_lossy(&anonymous_body).contains(log_secret), "anonymous response exposed build logs");
+
+        let (status, denied_body) = get_json_as(&app, Some(&denied_auth), &uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "valid credentials without repo read permission must get 403: {denied_body}");
+        assert!(!denied_body.to_string().contains(log_secret), "forbidden response exposed build logs: {denied_body}");
+
+        let (status, readable_body) = get_json_as(&app, Some(&reader_auth), &uri).await;
+        assert_eq!(status, StatusCode::OK, "a repository reader must be able to see check runs: {readable_body}");
+        assert_eq!(readable_body[0]["details_json"]["logs"], log_secret);
+    }
+
+    #[tokio::test]
     async fn check_run_list_truncates_long_build_logs_by_record_and_preserves_the_tail() {
         let repo_root = tempfile::tempdir().unwrap();
         let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
