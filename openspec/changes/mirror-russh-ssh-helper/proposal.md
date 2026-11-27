@@ -1,11 +1,11 @@
 ## Why
 
-Синхронизация зеркал запускает системный `git` из `crates/git/src/git_binary.rs:1983` и `:2017`; `configure_remote_auth` в `:286` выставляет `GIT_SSH_COMMAND`, ожидая исполняемый `ssh`. В образе server/server-intelligence этой команды нет, поэтому SSH remote не работает. Документация Git подтверждает, что `git fetch` и `git push` запускают команду из `GIT_SSH_COMMAND` вместо `ssh`: https://git-scm.com/docs/git.html. В workspace уже подключён `russh` (`apps/server/Cargo.toml:64`) для SSH-сервера.
+Mirror fetch/push запускают системный `git` (`crates/git/src/git_binary.rs:1983-2017`), а `configure_remote_auth` в `crates/git/src/git_binary.rs:286-324` передаёт `GIT_SSH_COMMAND="ssh ..."` с ключом и строгими `known_hosts` параметрами. Текущий `Dockerfile:138-176` устанавливает Git в stage `server-rootfs`, собирает вручную runtime rootfs и копирует его в `FROM scratch`, но не устанавливает и не переносит OpenSSH client. Поэтому Git не находит `ssh` в опубликованном образе, хотя mirror credential path уже подготовлен.
 
 ## What changes
 
-Добавить отдельный исполняемый SSH helper на `russh`, который совместим с аргументами SSH, передаваемыми Git, запускает remote `git-upload-pack`/`git-receive-pack` по SSH channel и передаёт stdin/stdout/stderr/status между Git и каналом. Mirror fetch/push остаются системным Git. Helper использует credential key и `known_hosts`, отклоняет неизвестный или несовпавший host key и не раскрывает содержимое ключа в argv или логах. Образ приложения включает helper; системный OpenSSH client не добавляется.
+Добавить Debian `openssh-client` в установку пакетов server-rootfs stage, перенести `ssh` и необходимые runtime библиотеки в scratch rootfs, используя существующий `ldd`-сбор зависимостей. Сохранить текущую Git команду, SSH key handling и `StrictHostKeyChecking=yes`; не добавлять russh helper, sshd или OpenSSH server. Проверить оба runtime targets (`runtime` и `runtime-intelligence`). Репозиторный процесс публикации образов — `./build_and_push.sh` (`build_and_push.sh:38-42,54`); push образов выполняет человек после merge.
 
 ## Impact
 
-Затрагиваются capability `repository-mirrors`, `apps/server` (Russh client helper и выбор пути helper), `crates/git` (настройка SSH transport для mirror-команд), Docker/build packaging и интеграционные тесты. Реализация не меняет HTTPS transport, Git ref semantics, push/pull policy, историю синхронизаций или UI. Архитектурный компромисс принят пользователем: helper запускается Git как отдельный дочерний процесс, тогда как сам SSH protocol исполняет библиотека `russh`.
+Затрагиваются OpenSpec capability `repository-mirrors`, Dockerfile и image smoke/integration tests. Cargo dependencies и код `apps/server`/`crates/git` не меняются. Вне scope остаются SSH server/sshd, изменение credentials, Git mirror semantics, UI и отдельный Russh helper. Обновление базового Debian образа и его пакетный scan остаются частью image build/maintenance.

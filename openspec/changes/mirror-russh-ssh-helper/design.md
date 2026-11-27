@@ -1,25 +1,21 @@
 ## Решения
 
-### D1. Граница транспорта
+### D1. Использовать OpenSSH client из системного пакета
 
-Оставить системный `git` для mirror fetch/push и заменить только его SSH command. Git запускает `GIT_SSH`/`GIT_SSH_COMMAND` как отдельный процесс, поэтому транспорт `russh` оформляется отдельным бинарём `mirror-ssh`, поставляемым в том же server-образе. Backend передаёт Git путь к этому бинарю. Не устанавливать и не вызывать системный OpenSSH client. Helper поддерживает форму вызова Git для OpenSSH variant, включая host, port, identity file и remote command.
+Оставить текущий mirror transport: приложение запускает системный `git`, а Git вызывает клиент из `GIT_SSH_COMMAND`. Добавить пакет `openssh-client` в Debian Trixie stage, из которого собирается runtime rootfs. Включить `/usr/bin/ssh` и все нужные runtime библиотеки в scratch-образ. Не добавлять sshd и не обновлять `russh`: он используется сервером для входящих SSH-подключений и к mirror client path не относится.
 
-Это выбранный пользователем компромисс: Git process и SSH helper process остаются, но сетевой SSH-клиент реализован внутренней библиотекой Rust. Встраивание russh в адресное пространство уже запущенного Git process невозможно через `GIT_SSH_COMMAND`; отказ от helper потребовал бы заменить Git transport целиком и реализовать send-pack отдельно.
+### D2. Сохранить текущие ограничения безопасности
 
-### D2. Учетные данные и проверка сервера
+`crates/git/src/git_binary.rs::configure_remote_auth` уже задаёт `-F /dev/null`, временный `IdentityFile`, `IdentitiesOnly=yes`, `IdentityAgent=none`, `BatchMode=yes`, `StrictHostKeyChecking=yes`, явный `UserKnownHostsFile` и `GlobalKnownHostsFile=/dev/null`. Эта настройка остаётся источником правил. Системная конфигурация OpenSSH и ambient keys не должны влиять на зеркала. Ключ и known_hosts остаются временными файлами с режимом 0600 и удаляются после завершения операции; содержимое ключа не попадает в argv, URL, логи или ошибки.
 
-Backend создаёт временные файлы private key и known_hosts с правами только владельца и удаляет их после завершения Git-процесса, включая ошибку и отмену. В argv helper передаются только путь к файлу, host/port и Git remote command; bytes ключа туда не помещаются. Helper читает ключ и known_hosts, а server key принимает только при точном совпадении записи для host и port. Нет fallback на ambient SSH agent, системный `~/.ssh`, доверие любому ключу или отключение проверки.
+### D3. Воспроизводимость образа и обновления
 
-Поддерживаются `ssh://host[:port]/path` и scp-подобный `git@host:path`. Неизвестный host key, несовместимый ключ, ошибка аутентификации и отсутствие helper дают безопасные диагностические сообщения. Содержимое ключа и полный URL с userinfo не логируются.
-
-### D3. Сопровождение и зависимости
-
-Переиспользовать уже присутствующий `russh`, обновив его до последнего совместимого релиза, закреплённого Cargo manifest/lock; по состоянию проверки на 2026-11-27 это `0.65.4`. Перед слиянием прогнать `cargo audit` по фактическому lockfile и проверить upstream advisories/release activity/license. На дату проверки GitHub показывает около 2,0 тыс. stars у russh; число динамическое и используется только как сигнал размера экосистемы, не как доказательство безопасности. Не добавлять libgit2 или новую Git protocol библиотеку.
+Пакет берётся из тех же Debian Trixie repositories, что и текущий `git` runtime. Существующий Dockerfile собирает `runtime` и `runtime-intelligence` из общего `server-rootfs`, а `./build_and_push.sh` собирает и публикует оба тега. Проверка должна убедиться, что оба targets содержат рабочий `ssh` и его shared libraries. Перед публикацией image scan должен учитывать установленную версию openssh-client; обновления Debian base/package проходят через штатную пересборку образа. Агент не запускает `./build_and_push.sh`, так как скрипт публикует образы; после merge это делает человек.
 
 ### D4. Доказательство
 
-Интеграционный тест запускает настоящий системный Git и собранный `mirror-ssh` против настоящего локального SSH Git remote/deploy key в окружении, где `ssh` недоступен через PATH. Сначала этот тест фиксируется и исполняется красным на текущем OpenSSH invocation, затем зелёным после интеграции helper. Отдельные проверки подтверждают fetch и push, нестандартный порт, отказ при неизвестном/подменённом host key, отсутствие ключа в argv/логах и отсутствие OpenSSH зависимости в image. Тест упражняет фактические mirror-команды и собранный helper, а не тестовую копию транспорта.
+Сначала зафиксировать красный smoke/e2e тест на исходном runtime image: в нём отсутствует `ssh`, и SSH mirror operation завершается ошибкой запуска транспорта. После изменения Dockerfile собрать оба runtime targets и повторить тесты на реальных образах. Проверить успешные Git fetch и push к SSH remote с deploy key, отказ при несовпадающем host key, изоляцию от пользовательского `~/.ssh/config`/ambient keys и отсутствие ключа в argv/logs/errors. Отчёт включает команды build targets; публикационный прогон `./build_and_push.sh` выполняет оператор после merge.
 
 ### Границы
 
-Вне изменения остаются HTTPS credential flow, Git fetch/push реализация, ref semantics, echo guard, история/API/UI, force policy и repo import. Никакой сервер или кластер не перезапускается агентом.
+Изменение затрагивает только наличие OpenSSH client в runtime image. Оно не меняет Git transport implementation, credentials/API, pull/push ref semantics, echo guard, history, UI, import, server SSH endpoint или server cluster. Сервер и кластер агент не перезапускает.

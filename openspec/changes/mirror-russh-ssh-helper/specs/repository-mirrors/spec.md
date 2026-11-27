@@ -1,19 +1,19 @@
 ## ADDED Requirements
 
-### Requirement: SSH mirrors use the bundled russh helper
+### Requirement: SSH mirror operations have an OpenSSH client in server images
 <!-- id: REQ-MIR-001 -->
-Источник: `crates/git/src/git_binary.rs:286,1983-2017`; `apps/server/Cargo.toml:64`; https://git-scm.com/docs/git.html
+Источник: `Dockerfile:138-176`; `crates/git/src/git_binary.rs:286-324,1983-2017`; `build_and_push.sh:38-42,54`; https://git-scm.com/docs/git.html
 
-При SSH fetch или push внешнего зеркала платформа MUST сохранять системный `git` для Git операции и MUST использовать поставляемый в server image helper на библиотеке `russh` вместо системной команды `ssh`. Helper MUST поддерживать `ssh://` и scp-подобный URL, SSH exec вызовы Git для `git-upload-pack` и `git-receive-pack`, deploy key и нестандартный port. Проверка server host key по `known_hosts` MUST быть строгой: неизвестный либо несовпавший ключ MUST приводить к отказу. Содержимое ключа MUST NOT попадать в argv, URL, логи или текст ошибки; helper MUST NOT использовать ambient SSH keys/agent. Helper и временные SSH credential-файлы MUST включаться/удаляться через жизненный цикл mirror операции.
+Образы `server` и `server-intelligence` MUST содержать исполняемый OpenSSH client, доступный системному Git при mirror fetch и push по SSH. Существующий системный Git MUST оставаться исполнителем mirror операции; mirror credentials MUST продолжать задавать временный identity file и явный `known_hosts` с включённой host key verification. Runtime image MUST включать необходимые `ssh` shared libraries, даже если он собирается на базе `scratch`. Системная команда `sshd` не требуется.
 
-#### Scenario: SSH fetch и push без системного ssh
-- **WHEN** системный Git выполняет fetch или push к приватному SSH remote с deploy key, а `ssh` отсутствует в `PATH`
-- **THEN** Git использует bundled russh helper, операция завершается успешно, и refs remote синхронизируются
+#### Scenario: Git mirror transport запускает SSH в опубликованном образе
+- **WHEN** mirror fetch или push запускается внутри собранного `server` либо `server-intelligence` образа с SSH remote и deploy key
+- **THEN** системный Git находит `ssh`, выполняет операцию и синхронизирует refs при совпадении host key с настроенным `known_hosts`
 
-#### Scenario: Неизвестный host key
-- **WHEN** SSH remote предъявляет ключ, отсутствующий в настроенном `known_hosts` или не совпадающий с ним
-- **THEN** helper отклоняет соединение до запуска Git service command и возвращает безопасную диагностику
+#### Scenario: Неизвестный host key остаётся запрещённым
+- **WHEN** remote предъявляет неизвестный или несовпадающий host key
+- **THEN** mirror operation завершается отказом, несмотря на наличие OpenSSH client в образе
 
-#### Scenario: Секрет не раскрывается при запуске helper
-- **WHEN** mirror operation передаёт helper SSH deploy key
-- **THEN** argv содержит только путь к временной credential записи, а не key bytes; key bytes отсутствуют в tracing/logs/errors и файл удаляется после завершения операции
+#### Scenario: Секреты не раскрываются после установки SSH client
+- **WHEN** Git запускает SSH mirror operation с приватным deploy key
+- **THEN** содержимое ключа отсутствует в argv, URL, tracing, логах и ошибках, а временные credential-файлы удаляются по окончании операции
