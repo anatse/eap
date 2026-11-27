@@ -463,7 +463,7 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     .ok()
     .flatten();
 
-    let Some((session_id, branch, approved_commit, intent_sha, spec_sha, mr_status, mr_id)) = session_row else {
+    let Some((_session_id, branch, approved_commit, intent_sha, spec_sha, mr_status, mr_id)) = session_row else {
         // No proposal provenance: the source import sha is the pin, and the identity says so
         // instead of pretending an approval fence exists (the legacy path both surfaces keep).
         fence.identity = Some(AdoptionIdentity {
