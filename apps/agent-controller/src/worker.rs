@@ -4628,8 +4628,12 @@ impl CodingStages<'_> {
     }
 
     /// Files a search tool returned this attempt (see `found_paths`).
-    fn remember_found_paths(&mut self, tool: &str, result: &Value) {
+    fn remember_found_paths(&mut self, tool: &str, arguments: &Value, result: &Value) {
         let paths: Vec<String> = match tool {
+            // A file the worker read is as real as a search hit: it observed the path and its content, so a plan
+            // naming it is grounded, not invented. Live run 492d8295 read crates/spec/src/change_set.rs and was
+            // then refused with `plan_invalid` because only search results widened the area.
+            "workspace__read_file" | "mcp__get_file_content" | "get_file_content" => arguments["path"].as_str().map(str::to_owned).into_iter().collect(),
             "workspace__search" => result["matches"].as_array().into_iter().flatten().filter_map(|found| found["path"].as_str().map(str::to_owned)).collect(),
             SEMANTIC_SEARCH_TOOL | SEARCH_CODE_TOOL | SEMANTIC_CODE_TOOL => structured_result(result)["hits"].as_array().into_iter().flatten().filter_map(|hit| hit["path"].as_str().map(str::to_owned)).collect(),
             _ => return,
