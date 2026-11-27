@@ -691,6 +691,7 @@ mod tests {
             assert_eq!(cfg.agent_run_budget_medium_actions, 9);
             assert_eq!(cfg.agent_run_budget_high_actions, 3);
             assert_eq!(cfg.agent_run_allowed_path_globs, "services/**,tests/**");
+            assert_eq!(cfg.agent_run_grant_ttl_seconds, 172_800);
             assert_eq!(cfg.mirror_failure_backoff_base_secs, 17);
             assert_eq!(cfg.mirror_failure_backoff_max_secs, 61);
             assert_eq!(cfg.mirror_scheduler_interval_secs, 23);
