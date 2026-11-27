@@ -140,6 +140,11 @@ export function CheckRunsPanel({ checkRuns, onRerun }: { checkRuns: CheckRunInfo
                       {t("check_runs_panel.omitted_records", { count: omittedBuildLogRecords })}
                     </span>
                   )}
+                  {hasBuildLogs && !expanded && (
+                    <span className="text-xs text-muted-foreground">
+                      {t("check_runs_panel.build_log_records", { count: buildLogs.length })}
+                    </span>
+                  )}
                   {onRerun && run.context === "agent/validate" && (
                     <button
                       type="button"
