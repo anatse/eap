@@ -4628,8 +4628,12 @@ impl CodingStages<'_> {
     }
 
     /// Files a search tool returned this attempt (see `found_paths`).
-    fn remember_found_paths(&mut self, tool: &str, result: &Value) {
+    fn remember_found_paths(&mut self, tool: &str, arguments: &Value, result: &Value) {
         let paths: Vec<String> = match tool {
+            // A file the worker read is as real as a search hit: it observed the path and its content, so a plan
+            // naming it is grounded, not invented. Live run 492d8295 read crates/spec/src/change_set.rs and was
+            // then refused with `plan_invalid` because only search results widened the area.
+            "workspace__read_file" | "mcp__get_file_content" | "get_file_content" => arguments["path"].as_str().map(str::to_owned).into_iter().collect(),
             "workspace__search" => result["matches"].as_array().into_iter().flatten().filter_map(|found| found["path"].as_str().map(str::to_owned)).collect(),
             SEMANTIC_SEARCH_TOOL | SEARCH_CODE_TOOL | SEMANTIC_CODE_TOOL => structured_result(result)["hits"].as_array().into_iter().flatten().filter_map(|hit| hit["path"].as_str().map(str::to_owned)).collect(),
             _ => return,
@@ -4890,7 +4894,7 @@ impl CodingStages<'_> {
                     return Ok((StageFlow::Finish, last_text));
                 }
                 if ok {
-                    self.remember_found_paths(&call.name, &value);
+                    self.remember_found_paths(&call.name, &observed_arguments, &value);
                 }
                 if matches!(call.name.as_str(), "workspace__write_file" | "workspace__edit_file") {
                     if self.writing_test {
@@ -6498,18 +6502,42 @@ mod tests {
 
         let searched = worker.local_tool("workspace__search", json!({"pattern": "handler_of_the_task"})).await.unwrap();
         let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
-        host.remember_found_paths("workspace__search", &searched);
+        host.remember_found_paths("workspace__search", &json!({"pattern": "handler_of_the_task"}), &searched);
         let trace = run_stages(&plan_and_edit(), &mut host).await.unwrap();
         assert_eq!(trace.ran, ["plan", "edit"], "the file the search returned is allowed in the plan");
 
         let mut by_description = CodingStages::new(&mut worker, Vec::new(), Vec::new());
-        by_description.remember_found_paths("mcp__semantic_search_files", &json!({"structuredContent": {"hits": [{"path": "src/b.rs", "distance": 0.1}]}}));
+        by_description.remember_found_paths("mcp__semantic_search_files", &json!({}), &json!({"structuredContent": {"hits": [{"path": "src/b.rs", "distance": 0.1}]}}));
         assert_eq!(by_description.found_paths, ["src/b.rs"], "semantic search hits count the same");
-        by_description.remember_found_paths("mcp__search_code", &json!({"structuredContent": {"hits": [{"path": "src/c.rs", "score": 3.0, "lines": []}]}}));
-        by_description.remember_found_paths("mcp__semantic_search_code", &json!({"structuredContent": {"hits": [{"path": "src/d.rs", "start_line": 1, "end_line": 9}]}}));
+        by_description.remember_found_paths("mcp__search_code", &json!({}), &json!({"structuredContent": {"hits": [{"path": "src/c.rs", "score": 3.0, "lines": []}]}}));
+        by_description.remember_found_paths("mcp__semantic_search_code", &json!({}), &json!({"structuredContent": {"hits": [{"path": "src/d.rs", "start_line": 1, "end_line": 9}]}}));
         assert_eq!(by_description.found_paths, ["src/b.rs", "src/c.rs", "src/d.rs"], "so do the hits of the code searches");
-        by_description.remember_found_paths("workspace__read_file", &json!({"matches": [{"path": "src/zzz.rs"}]}));
-        assert_eq!(by_description.found_paths, ["src/b.rs", "src/c.rs", "src/d.rs"], "no other tool widens the area");
+        // A read observes the path itself: live run 492d8295 read crates/spec/src/change_set.rs and then had its
+        // plan refused because only search results counted. Writing a read path is not invention.
+        by_description.remember_found_paths("workspace__read_file", &json!({"path": "src/e.rs"}), &json!({"content": "fn e() {}"}));
+        assert_eq!(by_description.found_paths, ["src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs"], "a read file is observed too");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// Live run 492d8295 read `crates/spec/src/change_set.rs` and then planned it; the plan was refused because
+    /// only search results widened the area. A file the worker read is grounded: it observed the path and content.
+    #[tokio::test]
+    async fn a_plan_may_name_a_file_the_worker_read_but_did_not_search() {
+        use agent_controller_core::stages::run_stages;
+        let workspace = git_checkout("plan-read", &[
+            ("src/a.rs", "fn real() {}\n".to_owned()),
+            ("src/b.rs", "fn handler_of_the_task() {}\n".to_owned()),
+        ]);
+        let plan = r#"[{"file":"src/b.rs","symbol":"handler_of_the_task","change":"record the run's model"}]"#;
+        let (url, _hits) = mock_model(vec![plan.to_owned(), "nothing more to do".to_owned()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.scope_paths = vec!["src/a.rs".into()];
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
+        host.remember_found_paths("workspace__read_file", &json!({"path": "src/b.rs"}), &json!({"content": "fn handler_of_the_task() {}"}));
+
+        let trace = run_stages(&plan_and_edit(), &mut host).await.unwrap();
+
+        assert_eq!(trace.ran, ["plan", "edit"], "a file the worker read is grounded enough to plan");
         fs::remove_dir_all(workspace).unwrap();
     }
 
