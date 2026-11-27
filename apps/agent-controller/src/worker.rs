@@ -6007,6 +6007,36 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    /// REQ-ACI-035: a run that fails at `write_test` never reaches `plan`, so the red-test stage must
+    /// consult the advisor itself, under its own purpose -- otherwise an advisor arm records zero
+    /// consultations and measures nothing (A-consult-02).
+    #[tokio::test]
+    async fn the_write_test_stage_consults_the_advisor_with_its_own_purpose() -> anyhow::Result<()> {
+        let workspace = unique_workspace("advisor-write-test");
+        fs::create_dir_all(&workspace).unwrap();
+        let (advisor_url, hits, _) = mock_model_recording(vec!["Write `fn red() { assert!(false) }` in src/a.rs and run cargo test.".to_owned()]).await;
+        let (platform, counted) = mock_consultation_counter(2).await;
+        let mut worker = worker_with_advisor(workspace.clone(), "http://127.0.0.1:1", &advisor_url, &platform);
+        worker.mcp = super::McpBridge::new(&worker.config)?;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.sink = Some(events.clone());
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
+
+        host.consult_for_stage("write_test").await;
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "the red-test stage reaches the advisor");
+        let purposes = counted.lock().unwrap().iter()
+            .filter(|(path, _, _)| path.ends_with("/advisor-consultations"))
+            .map(|(_, _, body)| body["purpose"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(purposes, ["write_test"], "the count names the stage it was taken for");
+        let seen = events.lock().unwrap().clone();
+        assert!(seen.iter().any(|e| e["event"] == "advisor_consulted" && e["purpose"] == "write_test"), "{seen:?}");
+        assert!(host.messages.iter().any(|m| m["content"].to_string().contains("src/a.rs")), "the advice is in the executor's history");
+        fs::remove_dir_all(workspace).unwrap();
+        Ok(())
+    }
+
     fn worker_talking_to(workspace: PathBuf, model_url: &str) -> Worker {
         let mut worker = worker_with_check_stages(workspace, Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
         worker.config.model_url = model_url.to_owned();
