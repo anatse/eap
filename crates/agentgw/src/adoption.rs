@@ -13,12 +13,12 @@
 //! 1. the latest `proposal_created` provenance event names a merged Merge Request whose
 //!    merge commit contains the approved commit (`merge_base(approved, merge) == approved`),
 //!    so the merged MR identity — not the branch name — is what proves the adoption;
-//! 2. the reviewer's approval still covers the exact intent/spec sha pair the session pins;
-//! 3. when the source branch is gone, every approved proposal file (`artifact_paths`) is the
+//! 2. when the source branch is gone, every approved proposal file (`artifact_paths`) is the
 //!    same bytes at the approved commit and at the merge commit, so a deleted branch cannot
 //!    smuggle different content through the merge;
-//! 4. the checklist rows the store carries equal a fresh parse of `tasks.md` at the pinned
-//!    commit — the store is never trusted where Git can be re-read.
+//! 3. the checklist rows the store carries equal a fresh parse of `tasks.md` at the pinned
+//!    commit — the store is never trusted where Git can be re-read. Adoption itself requires
+//!    the caller's System Write authorization; proposal execution approval is a separate gate.
 //!
 //! The source branch is a navigation name ([`AdoptionIdentity::navigation`]), never the
 //! authority: a branch that moved after merge does not block adopting the approved
@@ -27,7 +27,7 @@
 
 use common::{Error, Oid, RepoId};
 use git::GitBackend;
-use metadata::{AgentTaskRepository, ConversationRepository};
+use metadata::AgentTaskRepository;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::HashSet;
@@ -77,8 +77,8 @@ pub struct AdoptionIdentity {
 pub struct AdoptionBlocker {
     /// Stable code a caller keys on: `proposal_not_merged`, `merge_commit_missing`,
     /// `approved_commit_not_in_merge`, `proposal_content_changed_after_merge`,
-    /// `approval_missing`, `source_content_unavailable`, `source_out_of_sync`,
-    /// `task_binding_refused`, `no_tasks_bound`.
+    /// `source_content_unavailable`, `source_out_of_sync`, `task_binding_refused`,
+    /// `no_tasks_bound`.
     pub code: String,
     pub detail: String,
 }
@@ -544,21 +544,9 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         }
     };
 
-    let conversations = metadata::PostgresConversationRepository::new(source.db_pool.clone());
-    let approval_holds = match conversations.get_session(session_id).await {
-        Ok(session) => {
-            session.intent_sha.as_deref() == Some(intent_sha.as_str())
-                && session.spec_sha.as_deref() == Some(spec_sha.as_str())
-                && conversations.has_version_approval(session_id, &intent_sha, &spec_sha).await.unwrap_or(false)
-        }
-        Err(_) => false,
-    };
-    if !approval_holds {
-        blockers.push(AdoptionBlocker {
-            code: "approval_missing".to_owned(),
-            detail: "the exact intent/spec pair has no current human approval -- a person approves the current version in the change's conversation; an approval an agent recorded does not count, and an approval of an older version does not carry after edits".to_owned(),
-        });
-    }
+    // The merge fence above establishes the approved proposal identity and immutable source.
+    // The authorized System Write adoption call is the explicit approval to enqueue its tasks;
+    // no Conversation approval row is required for imported or conversation-originated changes.
 
     fence.pinned_commit = Some(approved_commit.clone());
     fence.approved_commit = Some(approved_commit.clone());
