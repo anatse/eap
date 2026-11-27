@@ -177,7 +177,8 @@ RUN mkdir -p /rootfs/usr/lib && cp -a /usr/lib/git-core /rootfs/usr/lib/git-core
 # dir at boot (`std::env::temp_dir()`, which reads `$TMPDIR`/falls back
 # to `/tmp`) and panics if it doesn't exist. Found by hand, running the
 # built image for real, not assumed.
-RUN mkdir -p /rootfs/tmp /rootfs/data
+# This runs inside the exact rootfs copied into both server runtime images.
+RUN mkdir -p /rootfs/tmp /rootfs/data && chroot /rootfs /usr/bin/ssh -V
 
 FROM scratch AS runtime
 
