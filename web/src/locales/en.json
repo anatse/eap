@@ -1914,7 +1914,9 @@
     "view_in_jenkins": "View in Jenkins",
     "view_result": "View check result",
     "rerun": "Rerun",
-    "rerunning": "Rerunning..."
+    "rerunning": "Rerunning...",
+    "omitted_records_one": "{{count}} record omitted from the middle",
+    "omitted_records_other": "{{count}} records omitted from the middle"
   },
   "manual_page": {
     "sections": "Sections",
