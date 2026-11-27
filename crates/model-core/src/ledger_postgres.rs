@@ -35,8 +35,8 @@ async fn managed_deployment_is_bound_to_run(
              WHERE r.id = $1 AND r.repo_id = $2 AND r.subject = $3
                AND r.status IN ('created', 'running')
                AND (
-                    (r.deployment_catalog_entity_id = $4 AND $5 NOT IN ('advisor-plan', 'advisor-failure'))
-                    OR (r.advisor_deployment_catalog_entity_id = $4 AND $5 IN ('advisor-plan', 'advisor-failure'))
+                    (r.deployment_catalog_entity_id = $4 AND $5 NOT LIKE 'advisor-%')
+                    OR (r.advisor_deployment_catalog_entity_id = $4 AND $5 LIKE 'advisor-%')
                )
         )",
     )
