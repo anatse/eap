@@ -553,6 +553,17 @@ impl AppConfig {
         }
         .validate()?;
 
+        // REQ-AEP-010: a bounded deployment credential, never unbounded. The
+        // lower bound keeps a configured value from expiring before a run can
+        // report; the upper bound keeps a misconfiguration from becoming a
+        // long-lived token.
+        if !(60..=2_592_000).contains(&self.agent_run_grant_ttl_seconds) {
+            return Err(format!(
+                "APP_AGENT_RUN_GRANT_TTL_SECONDS ({}) must be between 60 and 2592000",
+                self.agent_run_grant_ttl_seconds
+            ));
+        }
+
         let replica_roots: Vec<_> = self.git_replica_roots.split(',').map(str::trim).filter(|root| !root.is_empty()).collect();
         if replica_roots.is_empty() {
             if self.git_replica_quorum != 1 {
