@@ -668,6 +668,7 @@ mod tests {
             jail.set_env("APP_AGENT_RUN_BUDGET_MEDIUM_ACTIONS", "9");
             jail.set_env("APP_AGENT_RUN_BUDGET_HIGH_ACTIONS", "3");
             jail.set_env("APP_AGENT_RUN_ALLOWED_PATH_GLOBS", "services/**,tests/**");
+            jail.set_env("APP_AGENT_RUN_GRANT_TTL_SECONDS", "172800");
             jail.set_env("APP_MIRROR_FAILURE_BACKOFF_BASE_SECS", "17");
             jail.set_env("APP_MIRROR_FAILURE_BACKOFF_MAX_SECS", "61");
             jail.set_env("APP_MIRROR_SCHEDULER_INTERVAL_SECS", "23");
