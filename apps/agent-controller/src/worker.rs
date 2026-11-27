@@ -4647,6 +4647,9 @@ impl CodingStages<'_> {
     async fn consult_for_stage(&mut self, skill: &str) {
         let failure = self.worker.previous_failure.as_ref().map(|failure| failure.class.clone());
         let (purpose, question) = match (skill, &failure) {
+            // REQ-ACI-035: a run that fails at write_test used to reach no advisor at all, because the consultation
+            // lived only on plan/edit. The red test is the first place advice helps a weaker model.
+            ("write_test", _) => ("write_test", "Which test should prove this task, in which file and package, and what behaviour must it assert? Name the command that runs it.".to_owned()),
             ("plan", _) => ("plan", "Which files and symbols should this task change, and in what order? Name the risks of the plan.".to_owned()),
             ("edit", Some(class)) => ("failure", format!("The previous attempt at this task failed with the class `{class}`. What went wrong most likely, and what should the next attempt do differently?")),
             _ => return,
