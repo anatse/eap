@@ -1078,6 +1078,7 @@
     "private_key": "Закрытый SSH-ключ",
     "known_hosts": "Строки known_hosts для проверки host key",
     "history": "История синхронизаций",
+    "close_history": "Закрыть историю",
     "no_history": "Попыток синхронизации пока нет.",
     "updated_refs": "Обновлены refs",
     "rejected_refs": "Отклонены refs",

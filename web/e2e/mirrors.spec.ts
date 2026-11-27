@@ -5,6 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { API_BASE, seedRepoInOrg } from "./fixtures";
 
+async function routeViteModulesThroughNode(page: import("@playwright/test").Page) {
+  await page.route("https://127.0.0.1:5173/src/**", async (route) => {
+    const response = await route.fetch({ timeout: 30_000 });
+    await route.fulfill({ response });
+  });
+}
+
 // UI-19 DoD (`tasks/new_features_plan.md` §3.9): "import via
 // mirror-then-detach," driven end to end through the real UI against
 // the real backend -- do not ship a detach-less import.
@@ -22,6 +29,7 @@ import { API_BASE, seedRepoInOrg } from "./fixtures";
 // `fetch_from_remote` silently disabling verification for everyone.
 
 test("importing a repository through the real UI pulls real content and can be detached", async ({ page }) => {
+  await routeViteModulesThroughNode(page);
   await page.addInitScript(() => localStorage.setItem("platform.language", "en"));
   const suffix = Date.now();
   const orgName = `Acme Import ${suffix}`;
@@ -43,12 +51,15 @@ test("importing a repository through the real UI pulls real content and can be d
   // /repos/import requires admin on the target org, same as plain repo
   // creation). ---
   await page.getByRole("link", { name: "Organizations" }).click();
-  await expect(page).toHaveURL(/\/orgs$/);
+  await expect(page).toHaveURL(/\\/orgs$/);
   await page.getByRole("button", { name: "New organization" }).click();
-  await page.getByPlaceholder("Name").fill(orgName);
-  await page.getByPlaceholder("Slug").fill(orgSlug);
+  await page.getByPlaceholder("Name", { exact: true }).fill(orgName);
+  await page.getByPlaceholder("Slug", { exact: true }).fill(orgSlug);
+  const orgCreateResponse = page.waitForResponse((response) =>
+    response.url().endsWith("/api/orgs") && response.request().method() === "POST",
+  );
   await page.getByRole("button", { name: "Create" }).click();
-  await expect(page.getByText(orgName)).toBeVisible();
+  expect((await orgCreateResponse).ok()).toBeTruthy();
 
   const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
@@ -77,11 +88,11 @@ test("importing a repository through the real UI pulls real content and can be d
   }
 
   // --- The real import, driven entirely through the real UI. ---
-  await page.getByRole("link", { name: "Agentic Engineering Platform (AEP)" }).click();
+  await page.getByRole("link", { name: "Repositories" }).click();
   await expect(page).toHaveURL(/\/$/);
   await page.getByRole("button", { name: "Import repository" }).click();
   await page.getByPlaceholder("my-imported-project").fill(importedPath);
-  await page.locator('[data-slot="select-trigger"]').first().click();
+  await page.getByRole("dialog").locator('[data-slot="select-trigger"]').first().click();
   await page.getByRole("option", { name: orgSlug }).click();
   await page.getByPlaceholder("https://example.com/upstream.git").fill(remoteUrl);
   await page.getByRole("button", { name: "Import" }).click();
@@ -117,6 +128,7 @@ test("importing a repository through the real UI pulls real content and can be d
 });
 
 test("creating a mirror with an org credential exposes its direction and sync history", async ({ page }) => {
+  await routeViteModulesThroughNode(page);
   await page.addInitScript(() => localStorage.setItem("platform.language", "en"));
   const suffix = Date.now();
   const orgName = `Mirror UI ${suffix}`;
@@ -128,9 +140,10 @@ test("creating a mirror with an org credential exposes its direction and sync hi
   await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
   await page.getByRole("link", { name: "Organizations" }).click();
   await page.getByRole("button", { name: "New organization" }).click();
-  await page.getByPlaceholder("Name").fill(orgName);
-  await page.getByPlaceholder("Slug").fill(orgSlug);
+  await page.getByPlaceholder("Name", { exact: true }).fill(orgName);
+  await page.getByPlaceholder("Slug", { exact: true }).fill(orgSlug);
   await page.getByRole("button", { name: "Create" }).click();
+  await expect(page.getByText(orgName)).toBeVisible();
 
   const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
@@ -148,8 +161,9 @@ test("creating a mirror with an org credential exposes its direction and sync hi
   await page.getByPlaceholder("Token").fill("ui-test-token-never-rendered-back");
   await page.getByRole("button", { name: "Create" }).last().click();
   await expect(page.getByText("https://example.invalid/private.git")).toBeVisible();
-  await expect(page.getByText("Bidirectional")).toBeVisible();
+  await expect(page.getByText(/^Bidirectional ·/)).toBeVisible();
   await page.getByRole("button", { name: "Sync history" }).click();
+  await expect(page.getByRole("button", { name: "Close history" })).toBeVisible();
   await expect(page.getByText("No synchronization attempts yet.")).toBeVisible();
   await page.screenshot({ path: "test-results/mirror-sync-history.png", fullPage: true });
 });
