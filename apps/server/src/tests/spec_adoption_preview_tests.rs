@@ -270,6 +270,35 @@ async fn the_preview_lists_identity_dag_diff_and_blockers() {
     assert!(preview["plan"]["edges"].as_array().unwrap().is_empty(), "{preview}");
 }
 
+/// An explicit System writer's adoption is the approval action; no conversation is required.
+#[tokio::test]
+async fn adoption_by_system_writer_does_not_require_conversation_approval() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let session_id: Uuid = sqlx::query_scalar(
+        "SELECT session_id FROM conversation_event WHERE kind = 'provenance' AND payload->>'branch' = $1",
+    )
+    .bind(&change.branch)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM conversation_version_approval WHERE session_id = $1")
+        .bind(session_id)
+        .execute(&change.pool)
+        .await
+        .unwrap();
+
+    let (preview_status, preview) = change.preview().await;
+    assert_eq!(preview_status, StatusCode::OK, "{preview}");
+    let blockers: Vec<&str> = preview["blockers"].as_array().unwrap().iter()
+        .filter_map(|blocker| blocker["code"].as_str())
+        .collect();
+    assert!(!blockers.contains(&"approval_missing"), "explicit System Write adoption needs no conversation approval: {preview}");
+
+    let (apply_status, body) = change.adopt(serde_json::json!({ "pinned_commit": change.approved_commit } )).await;
+    assert_eq!(apply_status, StatusCode::OK, "the exact merged source commit remains adoptable: {body}");
+    assert_eq!(change.numbers_adopted().await, vec!["1.1"]);
+}
+
 /// Content drift only becomes visible when it is checked against the pinned commit: checklist
 /// rows in the store that no longer match `tasks.md` at the pinned commit refuse both surfaces.
 #[tokio::test]
