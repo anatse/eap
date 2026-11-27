@@ -52,4 +52,37 @@ merge, report не `mixed`, нет расширения grant/identity.
 
 ## Результаты
 
-Ожидаются после прогона.
+| Рука | Задача / Runs | Requests | Input / output | Cache read | Outcome | Accepted |
+|---|---|---|---:|---:|---|---:|
+| control | `0cea0ff8` / `4c60d01f` + `5fd27233` | 32 + 32 = 64 | 3 508 302 / 72 527 | 3 221 504 | попытка 1 — evidence-тест выполнил **0 тестов**; попытка 2 — `no_progress` (32 раунда) | 0 |
+| on | `832081b3` / `14d97147` | 31 edit + 1 plan + 1 advisor = 33 | 1 480 302 / 16 582 | 1 403 648 | advisor на `write_test` **ответил** (207/187, без ошибки); затем `no_progress` | 0 |
+
+**Area-фикс сработал.** Ни одна попытка не упала в `plan_invalid`: модель смогла
+назвать в плане файл, который прочитала (`crates/spec/src/change_set.rs`), и
+дошла до edit.
+
+**Следующий дефект — evidence-тест.** Попытка `4c60d01f` упала с
+`the evidence test was red after the edit, not green: running 0 tests …
+0 filtered out`. То есть команда/фильтр evidence-теста не нашла ни одного теста
+(имя теста из evidence не совпало с реальным), и это засчитано как красный тест.
+Это не качество модели на задаче, а проверка evidence: «0 tests» должно быть
+отдельным отказом с именем теста, а не «тест красный».
+
+**Бюджет раундов остаётся вторым ограничителем:** обе руки исчерпали 32
+раунда профиля (`no_progress`), уже после реальной работы/консультации.
+
+**Advisor-механизм подтверждён ещё раз:** в журнале on-руки `model_request` и
+`model_response` с `origin: advisor-write_test`, ответ получен (input 207 /
+output 187), 401/journal gap нет.
+
+**Учёт.** `baseline.py report`: `mixed = false` у обеих рук; `accepted = 0`,
+`cost_per_accepted = null`; `total_credit` off = 4.11, on = 0.12 (provider
+units), деньги unknown — currency/price version нет. Все failed/retry попытки
+входят в когорту.
+
+**Вывод.** Пара снова 0/2, но по двум новым причинам, обе стендовые:
+1. evidence-тест с 0 найденных тестов (нужен отдельный typed refusal и
+   согласование имени/пакета);
+2. 32-раундовый бюджет профиля.
+Area и advisor больше не блокеры. Следующий шаг — починить evidence-тест
+(0 tests) и поднять/пересмотреть бюджет раундов, затем повторить пару.
