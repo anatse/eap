@@ -6519,6 +6519,28 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    /// Live run 492d8295 read `crates/spec/src/change_set.rs` and then planned it; the plan was refused because
+    /// only search results widened the area. A file the worker read is grounded: it observed the path and content.
+    #[tokio::test]
+    async fn a_plan_may_name_a_file_the_worker_read_but_did_not_search() {
+        use agent_controller_core::stages::run_stages;
+        let workspace = git_checkout("plan-read", &[
+            ("src/a.rs", "fn real() {}\n".to_owned()),
+            ("src/b.rs", "fn handler_of_the_task() {}\n".to_owned()),
+        ]);
+        let plan = r#"[{"file":"src/b.rs","symbol":"handler_of_the_task","change":"record the run's model"}]"#;
+        let (url, _hits) = mock_model(vec![plan.to_owned(), "nothing more to do".to_owned()]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.scope_paths = vec!["src/a.rs".into()];
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"task"})], Vec::new());
+        host.remember_found_paths("workspace__read_file", &json!({"path": "src/b.rs"}), &json!({"content": "fn handler_of_the_task() {}"}));
+
+        let trace = run_stages(&plan_and_edit(), &mut host).await.unwrap();
+
+        assert_eq!(trace.ran, ["plan", "edit"], "a file the worker read is grounded enough to plan");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     #[tokio::test]
     async fn a_verified_plan_is_handed_to_the_edit_stage() {
         use agent_controller_core::stages::run_stages;
