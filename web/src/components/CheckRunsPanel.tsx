@@ -5,6 +5,7 @@ import type { CheckRunInfo } from "@/api";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Markdown } from "@/components/Markdown";
+import { parseBuildLog } from "@/components/build-log/parseBuildLog";
 
 const CHECK_ICON: Record<string, React.ReactNode> = {
   success: <CheckCircle2 className="size-3.5 text-green-600" />,
@@ -75,6 +76,15 @@ export function CheckRunsPanel({ checkRuns, onRerun }: { checkRuns: CheckRunInfo
       <ul className="flex flex-col gap-3">
         {checkRuns.map((run) => {
           const summary = getSummary(run.details_json);
+          const buildLogs =
+            run.context.startsWith("build-task/") &&
+            run.details_json !== null &&
+            typeof run.details_json === "object" &&
+            "logs" in run.details_json &&
+            typeof (run.details_json as { logs?: unknown }).logs === "string"
+              ? parseBuildLog((run.details_json as { logs: string }).logs)
+              : null;
+          const hasBuildLogs = buildLogs !== null;
           const hasRawDetails = hasDetails(run.details_json);
           const expanded = expandedCheck === run.id;
           return (
@@ -112,7 +122,7 @@ export function CheckRunsPanel({ checkRuns, onRerun }: { checkRuns: CheckRunInfo
                       className="text-xs text-muted-foreground underline hover:text-foreground"
                       onClick={() => setExpandedCheck((prev) => (prev === run.id ? null : run.id))}
                     >
-                      {expanded ? "Hide raw details" : "Raw details"}
+                      {expanded ? (hasBuildLogs ? "Hide build log" : "Hide raw details") : hasBuildLogs ? "View build log" : "Raw details"}
                     </button>
                   )}
                   {onRerun && run.context === "agent/validate" && (
@@ -136,9 +146,25 @@ export function CheckRunsPanel({ checkRuns, onRerun }: { checkRuns: CheckRunInfo
                 </div>
               </div>
               {summary && <Markdown className="pl-[1.375rem] text-xs text-muted-foreground">{summary}</Markdown>}
-              {hasRawDetails && expanded && (
+              {hasRawDetails && expanded && hasBuildLogs ? (
+                <ol aria-label="Build log records" className="ml-[1.375rem] flex max-h-[32rem] flex-col gap-0.5 overflow-auto rounded-md border bg-muted/30 p-2 font-mono text-xs">
+                  {buildLogs.map((record, index) => (
+                    <li
+                      key={index}
+                      data-level={record.level}
+                      className={record.level === "error"
+                        ? "whitespace-pre-wrap rounded bg-red-500/10 px-2 py-0.5 text-red-700 dark:text-red-300"
+                        : record.level === "warning"
+                          ? "whitespace-pre-wrap rounded bg-yellow-500/10 px-2 py-0.5 text-yellow-800 dark:text-yellow-300"
+                          : "whitespace-pre-wrap px-2 py-0.5"}
+                    >
+                      {record.text}
+                    </li>
+                  ))}
+                </ol>
+              ) : hasRawDetails && expanded ? (
                 <pre className="overflow-x-auto rounded-md border bg-muted/30 p-2 text-xs">{JSON.stringify(run.details_json, null, 2)}</pre>
-              )}
+              ) : null}
             </li>
           );
         })}
