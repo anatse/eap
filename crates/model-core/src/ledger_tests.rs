@@ -143,7 +143,7 @@ use uuid::Uuid;
             deployment_catalog_entity_id: Some(executor), deployment_version: Some(1),
             model_secret_store: Some("platform".into()), model_secret_name: Some("key".into()), model_secret_version: Some(1),
         }).await.unwrap();
-        sqlx::query("UPDATE agent_run SET advisor_deployment_catalog_entity_id = $2, advisor_deployment_version = 1 WHERE id = $1")
+        sqlx::query("UPDATE agent_run SET advisor_deployment_catalog_entity_id = $2, advisor_deployment_version = 2 WHERE id = $1")
             .bind(run_id).bind(advisor).execute(&pool).await.unwrap();
 
         let admission = |deployment: Uuid, key: &str, origin: &str| NewDeploymentTokenUsageAdmission {
