@@ -67,7 +67,7 @@ merge, report не `mixed`, нет расширения grant/identity.
   платформа записала открыто: `rounds_limit = 32`, `rounds_reserved = 8`,
   `rounds_spent = 24` при профиле `@2` с `max_model_rounds = 48`.
 - 24 из 24 раундов ушли на чтение и поиск (`workspace__read_file`,
-  `workspace__search`), две попытки вызвать `rg` и `ls` отклонены
+  `workspace__search`), три вызова отказаны — `rg` дважды и `ls` один раз —
   (`command … is not allowed by the worker profile`); отказ не подсказывает
   доступную замену, и раунды на него потрачены.
 - Учёт: 24 запроса, input 770 896 (cache read 717 312, uncached 53 584),
