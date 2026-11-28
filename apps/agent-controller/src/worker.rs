@@ -552,7 +552,11 @@ mod pinned_observation_tests {
     }
 }
 
-const MAX_MODEL_ROUNDS: usize = 32;
+/// The ceiling of the model-round budget a profile may pin. It is the same bound the worker's own
+/// `AGENT_WORKER_MAX_MODEL_ROUNDS` validation enforces (1..=128); a smaller engine ceiling used to
+/// truncate the pin silently — a 48-round profile planned the 23 tool rounds of a 32-round budget
+/// (live A-consult-06), so a paired benchmark measured a budget the attempt never got.
+const MAX_MODEL_ROUNDS: usize = 128;
 
 /// What one worker Job is for. `Coding` is the original behaviour, unchanged;
 /// `Explore` is a read-only investigation that answers a question from
