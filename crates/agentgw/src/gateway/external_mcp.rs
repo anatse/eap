@@ -3,7 +3,8 @@
 
 use crate::{AgentGateway, AgentRunStatus};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, Tool,
+    CacheScope, CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams,
+    ProtocolVersion, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, ServerHandler};
@@ -799,7 +800,20 @@ impl ServerHandler for AgentGateway {
     ) -> Result<ListToolsResult, McpError> {
         let mut tools = Self::tool_router().list_all();
         tools.extend(self.list_external_tools(&context).await?);
-        Ok(ListToolsResult::with_all_items(tools))
+        let mut result = ListToolsResult::with_all_items(tools);
+        // The protocol revision 2026-07-28 requires list results to carry cache
+        // hints. `with_all_items` leaves them unset, and this hand-written
+        // override replaces the `#[tool_handler]`-generated method that would
+        // otherwise fill them in. The list includes run-pinned external tools,
+        // so it must not be shared across authorization contexts.
+        if context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28)
+        {
+            result.ttl_ms = Some(0);
+            result.cache_scope = Some(CacheScope::Private);
+        }
+        Ok(result)
     }
 
     async fn call_tool(
