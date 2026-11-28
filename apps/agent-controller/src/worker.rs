@@ -552,7 +552,11 @@ mod pinned_observation_tests {
     }
 }
 
-const MAX_MODEL_ROUNDS: usize = 32;
+/// The ceiling of the model-round budget a profile may pin. It is the same bound the worker's own
+/// `AGENT_WORKER_MAX_MODEL_ROUNDS` validation enforces (1..=128); a smaller engine ceiling used to
+/// truncate the pin silently — a 48-round profile planned the 23 tool rounds of a 32-round budget
+/// (live A-consult-06), so a paired benchmark measured a budget the attempt never got.
+const MAX_MODEL_ROUNDS: usize = 128;
 
 /// What one worker Job is for. `Coding` is the original behaviour, unchanged;
 /// `Explore` is a read-only investigation that answers a question from
@@ -7897,6 +7901,41 @@ mod tests {
         let seen = bodies.lock().unwrap().clone();
         let last = seen.last().expect("the naming request")["messages"].as_array().unwrap().last().unwrap().clone();
         assert_eq!(last["role"], "user", "{last}");
+        assert!(last["content"].as_str().unwrap().contains("round budget of this stage is spent"), "{last}");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// The round budget a profile pins is the budget the stage runs: a pin of 48 rounds is not silently read as 32.
+    /// A live A-consult-06 run declared `max_model_rounds = 48` and planned 23 tool rounds — the arithmetic of 32 —
+    /// so the advisor pair measured a budget it never got.
+    #[tokio::test]
+    async fn a_pinned_round_budget_above_32_is_the_budget_the_write_test_stage_runs() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        // Enough source lines that every round reads a different slice, so the no-progress detector stays quiet.
+        let mut lib = String::new();
+        for line in 1..=40 {
+            lib.push_str(&format!("// line {line}\n"));
+        }
+        lib.push_str(FIXTURE_LIB);
+        let workspace = cargo_fixture("pinned-round-budget", &lib);
+        // 35 tool rounds, then the naming turn: 48 planned rounds minus 12 kept for compiler feedback and the reply.
+        let mut replies: Vec<_> = (1..=35).map(read_slice).collect();
+        replies.push(r#"{"test": null, "reason": "no test was written"}"#.to_owned());
+        let (url, _, bodies) = mock_model_recording(replies).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        worker.config.max_model_rounds = 48;
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"make answer() return 42"})], Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[])]);
+
+        let agent_controller_core::stages::StageRunError::Host(error) = run_stages(&process, &mut host).await.unwrap_err() else { panic!("a host error was expected") };
+        let failure = attempt_failure_of(&error).expect("the attempt's own failure");
+        assert_eq!(failure.class, "unclear_task", "{}", failure.data);
+
+        let requests = bodies.lock().unwrap();
+        assert_eq!(requests.len(), 36, "48 rounds give the write_test stage 35 tool rounds and one naming turn, not the 23 of a 32-round ceiling");
+        let first = requests[0]["messages"].to_string();
+        assert!(first.contains("first runnable draft in 36 model rounds"), "the stage must plan the pinned budget: {first}");
+        let last = requests[35]["messages"].as_array().unwrap().last().unwrap();
         assert!(last["content"].as_str().unwrap().contains("round budget of this stage is spent"), "{last}");
         fs::remove_dir_all(workspace).unwrap();
     }

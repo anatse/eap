@@ -853,6 +853,127 @@ use super::*;
         assert!(status.is_success(), "an ordinary context is still reportable: {status} {body}");
     }
 
+    #[tokio::test]
+    async fn check_run_logs_require_authentication_and_repository_read_access() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Build Log Access Org", common::OrgSlug::new(format!("buildlogaccess_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = create_repo_in_org(&state, org_id, &format!("buildlogaccess-{}", Uuid::new_v4().simple())).await;
+        let sha = "a".repeat(40);
+        let uri = format!("/repos/{repo_id}/commits/{sha}/check-runs");
+        let log_secret = "PRIVATE_BUILD_LOG_MUST_NOT_LEAK";
+
+        let owner_auth = authenticated_as(&pool, "build-log-owner").await;
+        bind_and_invalidate(&state, org_id, "build-log-owner", metadata::Role::Owner, metadata::Effect::Allow).await;
+        let reader_auth = authenticated_as(&pool, "build-log-reader").await;
+        bind_and_invalidate(&state, org_id, "build-log-reader", metadata::Role::Reader, metadata::Effect::Allow).await;
+        let denied_auth = authenticated_as(&pool, "build-log-no-access").await;
+        let app = build_app(state);
+
+        let (status, body) = post_json_as(&app, Some(&owner_auth), &uri, serde_json::json!({
+            "context": "build-task/private",
+            "status": "completed",
+            "conclusion": "failure",
+            "details_json": { "logs": log_secret }
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let anonymous = app.clone().oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        assert!(anonymous.headers().contains_key(axum::http::header::WWW_AUTHENTICATE), "401 must advertise the authentication challenge");
+        let anonymous_body = axum::body::to_bytes(anonymous.into_body(), usize::MAX).await.unwrap();
+        assert!(!String::from_utf8_lossy(&anonymous_body).contains(log_secret), "anonymous response exposed build logs");
+
+        let (status, denied_body) = get_json_as(&app, Some(&denied_auth), &uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "valid credentials without repo read permission must get 403: {denied_body}");
+        assert!(!denied_body.to_string().contains(log_secret), "forbidden response exposed build logs: {denied_body}");
+
+        let (status, readable_body) = get_json_as(&app, Some(&reader_auth), &uri).await;
+        assert_eq!(status, StatusCode::OK, "a repository reader must be able to see check runs: {readable_body}");
+        assert_eq!(readable_body[0]["details_json"]["logs"], log_secret);
+    }
+
+    #[tokio::test]
+    async fn check_run_list_truncates_long_build_logs_by_record_and_preserves_the_tail() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Build Log Limit Org", common::OrgSlug::new(format!("buildloglimit_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("buildloglimit-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let alice = authenticated_as(&pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let app = build_app(state);
+        let sha = "a".repeat(40);
+        let uri = format!("/repos/{repo_id}/commits/{sha}/check-runs");
+        let logs = (0..2501).map(|index| format!("record-{index:04}")).collect::<Vec<_>>().join("\n");
+
+        let (status, body) = post_json_as(&app, Some(&alice), &uri, serde_json::json!({
+            "context": "build-task/native",
+            "status": "completed",
+            "conclusion": "success",
+            "details_json": { "logs": logs }
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = get_json_as(&app, Some(&alice), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let details = &body[0]["details_json"];
+        let returned: Vec<_> = details["logs"].as_str().unwrap().lines().collect();
+        assert_eq!(returned.len(), 1000, "keep the first 200 and last 800 records");
+        assert_eq!((returned.first().copied(), returned.get(199).copied()), (Some("record-0000"), Some("record-0199")));
+        assert_eq!((returned.get(200).copied(), returned.last().copied()), (Some("record-1701"), Some("record-2500")));
+        assert_eq!(details["truncated"], true);
+        assert_eq!(details["omitted_records"], 1501);
+    }
+
+    #[tokio::test]
+    async fn check_run_list_preserves_short_and_exact_limit_build_logs_with_zero_omitted_records() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state.organizations.create_organization(org_id, None, "Build Log Boundary Org", common::OrgSlug::new(format!("buildlogboundary_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("buildlogboundary-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        let alice = authenticated_as(&pool, "alice").await;
+        bind_and_invalidate(&state, org_id, "alice", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+        let app = build_app(state);
+        let sha = "a".repeat(40);
+        let uri = format!("/repos/{repo_id}/commits/{sha}/check-runs");
+        let short_logs = "one\ntwo\nthree";
+        let exact_limit_logs = (0..2_000).map(|index| format!("record-{index:04}")).collect::<Vec<_>>().join("\n");
+
+        for (context, logs) in [("build-task/short", short_logs.to_string()), ("build-task/exact-limit", exact_limit_logs.clone())] {
+            let (status, body) = post_json_as(&app, Some(&alice), &uri, serde_json::json!({
+                "context": context,
+                "status": "completed",
+                "conclusion": "success",
+                "details_json": { "logs": logs }
+            })).await;
+            assert_eq!(status, StatusCode::OK, "{context}: {body}");
+        }
+
+        let (status, body) = get_json_as(&app, Some(&alice), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for (context, expected_logs, expected_records) in [
+            ("build-task/short", short_logs, 3),
+            ("build-task/exact-limit", exact_limit_logs.as_str(), 2_000),
+        ] {
+            let details = &body.as_array().unwrap().iter().find(|run| run["context"] == context).unwrap()["details_json"];
+            let returned_logs = details["logs"].as_str().unwrap();
+            assert_eq!(returned_logs, expected_logs, "{context}: the full log must be preserved");
+            assert_eq!(returned_logs.lines().count(), expected_records, "{context}: all records must be returned");
+            assert_eq!(details["truncated"], false, "{context}");
+            assert_eq!(details["omitted_records"], 0, "{context}");
+        }
+    }
+
     /// evidence-graph REQ-EVG-002, through the REST route a CI system uses: a completed report leaves one `check.completed` row in the
     /// evidence index, an unfinished one leaves none, and the source table answers as before.
     #[tokio::test]

@@ -49,7 +49,7 @@ function inferredLevel(line: string, channel?: BuildLogChannel): BuildLogLevel {
   if (channel === "stderr") return "error";
   if (channel === "stdout") return "normal";
 
-  if (/^(?:error|fail|fatal|panic)\b/i.test(line)) return "error";
+  if (/^(?:error|fail|fatal|panic)/i.test(line)) return "error";
   if (/^(?:warn|warning)\b/i.test(line)) return "warning";
   return "normal";
 }

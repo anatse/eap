@@ -1960,7 +1960,15 @@
     "view_in_jenkins": "Открыть в Jenkins",
     "view_result": "Открыть результат проверки",
     "rerun": "Перезапустить",
-    "rerunning": "Перезапуск..."
+    "rerunning": "Перезапуск...",
+    "build_log_records_one": "{{count}} запись",
+    "build_log_records_few": "{{count}} записи",
+    "build_log_records_many": "{{count}} записей",
+    "build_log_records_other": "{{count}} записи",
+    "omitted_records_one": "Отброшена {{count}} запись из середины лога",
+    "omitted_records_few": "Отброшены {{count}} записи из середины лога",
+    "omitted_records_many": "Отброшено {{count}} записей из середины лога",
+    "omitted_records_other": "Отброшено {{count}} записи из середины лога"
   },
   "manual_page": {
     "sections": "Разделы",

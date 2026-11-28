@@ -51,6 +51,15 @@ function getSummary(v: unknown): string | undefined {
   return undefined;
 }
 
+function getOmittedBuildLogRecords(v: unknown): number {
+  if (v === null || typeof v !== "object" || !("truncated" in v) || !("omitted_records" in v)) return 0;
+  const details = v as { truncated: unknown; omitted_records: unknown };
+  return details.truncated === true && typeof details.omitted_records === "number" &&
+    Number.isSafeInteger(details.omitted_records) && details.omitted_records > 0
+    ? details.omitted_records
+    : 0;
+}
+
 /// UI-10 (`tasks/new_features_plan.md`): extracted from
 /// `MergeRequestDetailPage`'s own `BuildsTab` on this component's second
 /// real call site (`CommitDiffPage`, NF-6's own check-run wiring made
@@ -85,6 +94,7 @@ export function CheckRunsPanel({ checkRuns, onRerun }: { checkRuns: CheckRunInfo
               ? parseBuildLog((run.details_json as { logs: string }).logs)
               : null;
           const hasBuildLogs = buildLogs !== null;
+          const omittedBuildLogRecords = hasBuildLogs ? getOmittedBuildLogRecords(run.details_json) : 0;
           const hasRawDetails = hasDetails(run.details_json);
           const expanded = expandedCheck === run.id;
           return (
@@ -124,6 +134,16 @@ export function CheckRunsPanel({ checkRuns, onRerun }: { checkRuns: CheckRunInfo
                     >
                       {expanded ? (hasBuildLogs ? "Hide build log" : "Hide raw details") : hasBuildLogs ? "View build log" : "Raw details"}
                     </button>
+                  )}
+                  {hasBuildLogs && !expanded && omittedBuildLogRecords > 0 && (
+                    <span className="text-xs text-muted-foreground">
+                      {t("check_runs_panel.omitted_records", { count: omittedBuildLogRecords })}
+                    </span>
+                  )}
+                  {hasBuildLogs && !expanded && (
+                    <span className="text-xs text-muted-foreground">
+                      {t("check_runs_panel.build_log_records", { count: buildLogs.length })}
+                    </span>
                   )}
                   {onRerun && run.context === "agent/validate" && (
                     <button
