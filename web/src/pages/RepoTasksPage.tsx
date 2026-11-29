@@ -54,7 +54,8 @@ type StatusFilter = (typeof STATUS_FILTERS)[number];
 type KindFilter = "all" | "without_explore" | TaskKind;
 
 const KIND_FILTER_KEY = "repo_tasks_kind_filter";
-/// How many task rows one page of the list renders before "show more".
+/// How many task rows one page of the list renders before "show more". Fifty keeps the first paint and the
+/// per-row reverse-dependency lookups bounded by the browser's own connection pool.
 const PAGE_TASKS = 50;
 /// Reverse-dependency answers, shared by every mount of a task row: the list re-renders on each filter change,
 /// and a row must not ask the same question again. Cleared only by a full page load.
