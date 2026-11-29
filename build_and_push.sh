@@ -35,6 +35,9 @@ command -v "$CONTAINER_ENGINE" >/dev/null 2>&1 || {
   exit 127
 }
 
+# The first run after upgrading from the old script rebuilds each image once (it has no label yet);
+# every run after that reuses the image while the source stays the same.
+#
 # `podman image inspect` exposes labels at `.Labels`; Docker at `.Config.Labels`. Ask both, so the
 # script works with either engine.
 image_revision() {
