@@ -202,12 +202,20 @@ tasks:
     }
 
     #[test]
-    fn validation_result_uses_the_stable_commit_route() {
+    fn validation_result_opens_its_own_execution_not_the_commit_diff() {
+        // REQ-VAL-007: the check's own result is the execution log, so the link names the execution even
+        // while the Job runs. The reader follows it to the log, not to a diff they cannot act on.
         let repo_id = RepoId::new(Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap());
+        let execution_id = Uuid::parse_str("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap();
+        assert_eq!(
+            validation_target_url(repo_id, execution_id),
+            "/repos/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/validations?execution=bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        );
         let sha = common::Oid::new("0123456789abcdef0123456789abcdef01234567").unwrap();
         assert_eq!(
-            validation_target_url(repo_id, &sha),
-            "/repos/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/commits/0123456789abcdef0123456789abcdef01234567"
+            commit_target_url(repo_id, &sha),
+            "/repos/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/commits/0123456789abcdef0123456789abcdef01234567",
+            "a check that never got an execution still points at its commit"
         );
     }
 
