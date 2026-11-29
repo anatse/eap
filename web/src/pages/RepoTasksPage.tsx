@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Activity, AlertCircle, Bot, CircleCheck, CircleDashed, CircleX, FileText, Loader2, Lock, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Trash2, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
@@ -21,7 +21,7 @@ import {
   listTaskBlocked,
   listTaskBlockers,
   listAgentRuns,
-  listTasks,
+  listTasksPage,
   releaseTask,
   reopenTask,
   resumeWait,
@@ -41,7 +41,7 @@ import { StartTimeFields } from "@/components/StartTimeFields";
 import { TaskHistoryBadge } from "@/components/TaskHistory";
 import { Textarea } from "@/components/ui/textarea";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
-import { TASK_KINDS, type TaskKind, taskKind } from "@/lib/taskKind";
+import { TASK_KINDS, type TaskKind } from "@/lib/taskKind";
 import { localStamp, toApiTime, utcClock } from "@/lib/startTime";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 
@@ -94,12 +94,17 @@ export function RepoTasksPage() {
   const usersBySub = useUserDirectory();
 
   const [tasks, setTasks] = useState<AgentTaskInfo[] | null>(null);
+  const [total, setTotal] = useState(0);
   const [agentRuns, setAgentRuns] = useState<AgentRunInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<StatusFilter>("all");
   const [kindFilter, setKindFilterState] = useState<KindFilter>(readKindFilter);
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  // The box updates immediately; the database is asked after a pause, with the page and the totals it
+  // returns. A queue of thousands never travels to the browser whole.
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [kindCounts, setKindCounts] = useState<Record<TaskKind, number>>({ explore: 0, propose: 0, review: 0, spec: 0, other: 0 });
   const [createOpen, setCreateOpen] = useState(false);
   const [editing, setEditing] = useState<AgentTaskInfo | null>(null);
   const [pending, setPending] = useState<string | null>(null);
@@ -125,14 +130,27 @@ export function RepoTasksPage() {
     return t(`repo_tasks_page.priority_${p}`);
   }
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(searchQuery.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  const fetchPage = useCallback(async (offset: number, append: boolean) => {
+    const page = await listTasksPage(repoId, {
+      status: filter === "all" ? undefined : filter,
+      q: debouncedQuery || undefined,
+      kind: kindFilter,
+      limit: PAGE_TASKS,
+      offset,
+    });
+    setTasks((previous) => (append && previous !== null ? [...previous, ...page.tasks] : page.tasks));
+    setTotal(page.total);
+    setKindCounts(page.kindCounts);
+  }, [repoId, filter, kindFilter, debouncedQuery]);
+
   async function load() {
     try {
-      const [nextTasks, nextRuns] = await Promise.all([
-        listTasks(repoId, filter === "all" ? undefined : filter),
-        listAgentRuns(repoId),
-      ]);
-      setTasks(nextTasks);
-      setAgentRuns(nextRuns);
+      await Promise.all([fetchPage(0, false), listAgentRuns(repoId).then(setAgentRuns)]);
     } catch (e) {
       setError(String(e));
     }
@@ -159,19 +177,19 @@ export function RepoTasksPage() {
 
   useEffect(() => {
     setTasks(null);
-    void load();
+    setError(null);
+    void fetchPage(0, false).catch((e: unknown) => setError(String(e)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [repoId, filter]);
+  }, [fetchPage]);
 
   // A wait ends by itself, with no action on the page, so while any task waits the list is read again: the line must not stay
   // after the attempt has started, nor the button offer a "continue now" that the server would refuse.
   const anyTaskWaits = tasks?.some((task) => task.model_limit_wait || task.dispatch_wait) ?? false;
   useEffect(() => {
     if (!anyTaskWaits) return;
-    const timer = window.setInterval(() => void load(), WAIT_REFRESH_MS);
+    const timer = window.setInterval(() => void fetchPage(0, false).catch(() => undefined), WAIT_REFRESH_MS);
     return () => window.clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [anyTaskWaits, repoId, filter]);
+  }, [anyTaskWaits, fetchPage]);
 
   // Several tasks taken out of the queue at once: a queue grows stale (old ratifications, leftovers of earlier
   // runs), and every task with no tag is picked up by a coding agent when the controller restarts.
@@ -257,41 +275,20 @@ export function RepoTasksPage() {
     }
   }
 
-  // User-requested: a free-text filter for a queue that grows over time --
-  // matches title, description and who claimed it, case-insensitive.
-  // Client-side, on top of whatever `filter` (status) already narrowed
-  // server-side, so switching status and typing a query compose rather
-  // than fight each other.
-  const normalizedQuery = searchQuery.trim().toLowerCase();
-  // The input updates immediately; the (1875-row) filter runs on the deferred value, so a keystroke is never
-  // blocked by the list work. The browser keeps what was typed even when the filter is still catching up.
-  const deferredQuery = useDeferredValue(normalizedQuery);
-  // How many of the tasks the status filter returned are of each kind, so the choice shows what it hides.
-  const kindCounts = useMemo(() => {
-    const counts: Record<TaskKind, number> = { explore: 0, propose: 0, review: 0, spec: 0, other: 0 };
-    for (const task of tasks ?? []) counts[taskKind(task)] += 1;
-    return counts;
-  }, [tasks]);
-  const filteredTasks = useMemo(
-    () =>
-      (tasks ?? []).filter((task) => {
-        const kind = taskKind(task);
-        if (kindFilter === "without_explore" ? kind === "explore" : kindFilter !== "all" && kind !== kindFilter) return false;
-        if (!deferredQuery) return true;
-        const haystack = [task.title, task.description, task.claimed_by].filter(Boolean).join(" ").toLowerCase();
-        return haystack.includes(deferredQuery);
-      }),
-    [tasks, deferredQuery, kindFilter],
-  );
+  // The database already applied the status, the literal search and the kind filter, and returned one page
+  // with the totals: the page only reveals rows it already holds. Fifty rows is the same bound the previous
+  // client-side page used, now applied before the queue leaves the server.
+  const allCount = Object.values(kindCounts).reduce((sum, count) => sum + count, 0);
+  const shownTasks = tasks ?? [];
 
-  // A queue of 1800+ tasks must not render as 1800+ rows: every row is a card with several badges, and
-  // reverse-dependency lookups hang off it. The filter still reads every task, so `show more` only reveals
-  // matches already found -- it never narrows the search.
-  const [visibleTasks, setVisibleTasks] = useState(PAGE_TASKS);
-  useEffect(() => {
-    setVisibleTasks(PAGE_TASKS);
-  }, [filter, kindFilter, deferredQuery]);
-  const shownTasks = filteredTasks.slice(0, visibleTasks);
+  async function loadMore() {
+    setError(null);
+    try {
+      await fetchPage(tasks?.length ?? 0, true);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
 
   const latestRunByTask = useMemo(() => {
     const byTask = new Map<string, AgentRunInfo>();
@@ -342,8 +339,8 @@ export function RepoTasksPage() {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="without_explore">{t("repo_tasks_page.kind_without_explore", { count: (tasks?.length ?? 0) - kindCounts.explore })}</SelectItem>
-              <SelectItem value="all">{t("repo_tasks_page.kind_all", { count: tasks?.length ?? 0 })}</SelectItem>
+              <SelectItem value="without_explore">{t("repo_tasks_page.kind_without_explore", { count: allCount - kindCounts.explore })}</SelectItem>
+              <SelectItem value="all">{t("repo_tasks_page.kind_all", { count: allCount })}</SelectItem>
               {TASK_KINDS.map((kind) => (
                 <SelectItem key={kind} value={kind}>
                   {t(`repo_tasks_page.kinds.${kind}`, { count: kindCounts[kind] })}
@@ -397,13 +394,13 @@ export function RepoTasksPage() {
 
       {tasks && (
         <Card className="p-0">
-          {filteredTasks.some((task) => task.status === "open" || task.status === "in_progress") && (
+          {tasks.some((task) => task.status === "open" || task.status === "in_progress") && (
             <div className="flex items-center gap-3 border-b px-4 py-2 text-sm" data-testid="task-selection-bar">
               <input
                 type="checkbox"
                 aria-label={t("repo_tasks_page.select_all_shown")}
-                checked={filteredTasks.filter((task) => task.status === "open" || task.status === "in_progress").every((task) => selected.has(task.id))}
-                onChange={(e) => setSelected(e.target.checked ? new Set(filteredTasks.filter((task) => task.status === "open" || task.status === "in_progress").map((task) => task.id)) : new Set())}
+                checked={tasks.filter((task) => task.status === "open" || task.status === "in_progress").every((task) => selected.has(task.id))}
+                onChange={(e) => setSelected(e.target.checked ? new Set(tasks.filter((task) => task.status === "open" || task.status === "in_progress").map((task) => task.id)) : new Set())}
               />
               <span className="text-muted-foreground">{t("repo_tasks_page.select_all_shown")}</span>
               <Popover open={batchTimeOpen} onOpenChange={setBatchTimeOpen}>
@@ -542,14 +539,15 @@ export function RepoTasksPage() {
                 </div>
               </li>
             ))}
-            {tasks.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_tasks_page.no_tasks")}</li>}
-            {tasks.length > 0 && filteredTasks.length === 0 && (
-              <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_tasks_page.no_search_results")}</li>
+            {tasks.length === 0 && (
+              <li className="px-4 py-6 text-center text-sm text-muted-foreground">
+                {searchQuery.trim() || kindFilter !== "without_explore" || filter !== "all" ? t("repo_tasks_page.no_search_results") : t("repo_tasks_page.no_tasks")}
+              </li>
             )}
-            {filteredTasks.length > shownTasks.length && (
+            {tasks.length < total && (
               <li className="flex flex-wrap items-center justify-center gap-3 px-4 py-3 text-sm">
-                <span className="text-muted-foreground">{t("repo_tasks_page.shown_of", { shown: shownTasks.length, total: filteredTasks.length })}</span>
-                <Button variant="outline" size="sm" onClick={() => setVisibleTasks((count) => count + PAGE_TASKS)}>
+                <span className="text-muted-foreground">{t("repo_tasks_page.shown_of", { shown: tasks.length, total })}</span>
+                <Button variant="outline" size="sm" onClick={() => void loadMore()}>
                   {t("repo_tasks_page.show_more")}
                 </Button>
               </li>

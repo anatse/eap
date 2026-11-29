@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, ArrowLeft, CheckCircle2, FileText, Send } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
-import { type AgentTaskInfo, createTask, listTasks, updateTask } from "@/api";
+import { type AgentTaskInfo, createTask, getTask, updateTask } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -73,7 +73,7 @@ export function ProposalWorkbenchPage() {
     setError(null);
     void (async () => {
       try {
-        const loaded = (await listTasks(repoId)).find((candidate) => candidate.id === taskId);
+        const loaded = await getTask(repoId, taskId);
         if (cancelled) return;
         if (!loaded) {
           setError(t("proposal_workbench_page.draft_not_found"));

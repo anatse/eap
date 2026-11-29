@@ -350,3 +350,58 @@
             let (status, _) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/tasks/{task_id}")).await;
             assert_eq!(status, StatusCode::NOT_FOUND);
         }
+
+        /// The task queue is paged, searched and counted in the database: a long-lived queue no longer
+        /// ships every task and every description to the browser, while the search still sees all of it.
+        #[tokio::test]
+        async fn task_list_pages_searches_and_counts_without_sending_the_whole_queue() {
+            use tower::ServiceExt as _;
+
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo-page")).await;
+            let app = build_app(state);
+
+            for (title, tags) in [("alpha one", serde_json::json!([])), ("beta two", serde_json::json!([])), ("explore it", serde_json::json!(["explore"]))] {
+                let (status, body) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": title, "skill_tags": tags })).await;
+                assert_eq!(status, StatusCode::CREATED, "{body}");
+            }
+
+            // A page is bounded; the totals the page's own filters need come in headers, not as a second list.
+            let request = axum::http::Request::builder()
+                .uri(format!("/repos/{repo_id}/tasks?limit=2"))
+                .header("authorization", &alice)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers().get("x-total-count").and_then(|value| value.to_str().ok()), Some("3"));
+            let counts: serde_json::Value = serde_json::from_str(
+                response.headers().get("x-task-kind-counts").and_then(|value| value.to_str().ok()).expect("kind counts header"),
+            )
+            .unwrap();
+            assert_eq!(counts["explore"], 1, "{counts}");
+            assert_eq!(counts["other"], 2, "{counts}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(page.as_array().unwrap().len(), 2, "{page}");
+
+            // The search is literal and case-insensitive, and it reaches a task the page does not hold.
+            let (status, found) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?q=BETA")).await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+            assert_eq!(found[0]["title"], "beta two");
+
+            // A kind the UI can choose narrows in the database, with the same meaning as the browser's own rule.
+            let (status, explore) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?kind=explore")).await;
+            assert_eq!(status, StatusCode::OK, "{explore}");
+            assert_eq!(explore.as_array().unwrap().len(), 1, "{explore}");
+            assert_eq!(explore[0]["title"], "explore it");
+            let (status, without) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?kind=without_explore")).await;
+            assert_eq!(status, StatusCode::OK, "{without}");
+            assert_eq!(without.as_array().unwrap().len(), 2, "{without}");
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?kind=bogus")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
