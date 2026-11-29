@@ -30,7 +30,7 @@ pub mod agent_run_action_budget;
 pub mod validation_autostart;
 pub mod validation_execution;
 pub mod dyn_system_param;
-pub use validation_execution::{validation_job_name, NewValidationExecution, PostgresValidationExecutionRepository, ValidationExecution, ValidationExecutionLease, ValidationExecutionReservation, CancelOutcome, ValidationExecutionSummary, ValidationExecutionSummaryWithRepo, ValidationExecutionView};
+pub use validation_execution::{validation_job_name, NewValidationExecution, PostgresValidationExecutionRepository, ValidationExecution, ValidationExecutionLease, ValidationExecutionReservation, CancelOutcome, ValidationExecutionSummary, ValidationExecutionView};
 pub mod agent_write_trace_policy;
 pub mod agent_catalog;
 pub mod architecture_conformance;
