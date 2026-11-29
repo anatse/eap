@@ -178,8 +178,14 @@ RUN mkdir -p /rootfs/usr/lib && cp -a /usr/lib/git-core /rootfs/usr/lib/git-core
 # dir at boot (`std::env::temp_dir()`, which reads `$TMPDIR`/falls back
 # to `/tmp`) and panics if it doesn't exist. Found by hand, running the
 # built image for real, not assumed.
-# This runs inside the exact rootfs copied into both server runtime images.
-RUN mkdir -p /rootfs/tmp /rootfs/data && chroot /rootfs /usr/bin/ssh -V
+# This runs inside the exact rootfs copied into both server runtime images. `ssh -V` opens
+# /dev/null while printing its version, and the scratch rootfs has no /dev at all; the build check
+# therefore gives it an ordinary empty file and removes the temporary /dev afterwards, so the
+# runtime image keeps relying on the container runtime's own /dev mount.
+RUN mkdir -p /rootfs/tmp /rootfs/data /rootfs/dev && \
+    : > /rootfs/dev/null && \
+    chroot /rootfs /usr/bin/ssh -V && \
+    rm -rf /rootfs/dev
 
 FROM scratch AS runtime
 
