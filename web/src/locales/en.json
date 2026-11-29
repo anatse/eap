@@ -785,7 +785,9 @@
       "requested": "The request is recorded; the controller has not confirmed the operation stopped yet.",
       "stopping": "The controller is stopping the operation -- confirmed when the stop is a fact.",
       "unknown": "The infrastructure has not confirmed the stop; this is not 'stopped'."
-    }
+    },
+    "shown_of": "Showing {{shown}} of {{total}}",
+    "show_more": "Show more"
   },
   "proposal_workbench_page": {
     "breadcrumb": "Intent",

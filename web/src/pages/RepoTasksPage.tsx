@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { Activity, AlertCircle, Bot, CircleCheck, CircleDashed, CircleX, FileText, Loader2, Lock, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Trash2, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
@@ -54,6 +54,12 @@ type StatusFilter = (typeof STATUS_FILTERS)[number];
 type KindFilter = "all" | "without_explore" | TaskKind;
 
 const KIND_FILTER_KEY = "repo_tasks_kind_filter";
+/// How many task rows one page of the list renders before "show more". Fifty keeps the first paint and the
+/// per-row reverse-dependency lookups bounded by the browser's own connection pool.
+const PAGE_TASKS = 50;
+/// Reverse-dependency answers, shared by every mount of a task row: the list re-renders on each filter change,
+/// and a row must not ask the same question again. Cleared only by a full page load.
+const blockingCache = new Map<string, DependencyTaskInfo[]>();
 
 /// The chosen kind is a per-viewer convenience: kept in the browser, and the page works the same when the browser refuses it.
 function readKindFilter(): KindFilter {
@@ -257,6 +263,9 @@ export function RepoTasksPage() {
   // server-side, so switching status and typing a query compose rather
   // than fight each other.
   const normalizedQuery = searchQuery.trim().toLowerCase();
+  // The input updates immediately; the (1875-row) filter runs on the deferred value, so a keystroke is never
+  // blocked by the list work. The browser keeps what was typed even when the filter is still catching up.
+  const deferredQuery = useDeferredValue(normalizedQuery);
   // How many of the tasks the status filter returned are of each kind, so the choice shows what it hides.
   const kindCounts = useMemo(() => {
     const counts: Record<TaskKind, number> = { explore: 0, propose: 0, review: 0, spec: 0, other: 0 };
@@ -268,12 +277,21 @@ export function RepoTasksPage() {
       (tasks ?? []).filter((task) => {
         const kind = taskKind(task);
         if (kindFilter === "without_explore" ? kind === "explore" : kindFilter !== "all" && kind !== kindFilter) return false;
-        if (!normalizedQuery) return true;
+        if (!deferredQuery) return true;
         const haystack = [task.title, task.description, task.claimed_by].filter(Boolean).join(" ").toLowerCase();
-        return haystack.includes(normalizedQuery);
+        return haystack.includes(deferredQuery);
       }),
-    [tasks, normalizedQuery, kindFilter],
+    [tasks, deferredQuery, kindFilter],
   );
+
+  // A queue of 1800+ tasks must not render as 1800+ rows: every row is a card with several badges, and
+  // reverse-dependency lookups hang off it. The filter still reads every task, so `show more` only reveals
+  // matches already found -- it never narrows the search.
+  const [visibleTasks, setVisibleTasks] = useState(PAGE_TASKS);
+  useEffect(() => {
+    setVisibleTasks(PAGE_TASKS);
+  }, [filter, kindFilter, deferredQuery]);
+  const shownTasks = filteredTasks.slice(0, visibleTasks);
 
   const latestRunByTask = useMemo(() => {
     const byTask = new Map<string, AgentRunInfo>();
@@ -410,7 +428,7 @@ export function RepoTasksPage() {
             </div>
           )}
           <ul className="divide-y">
-            {filteredTasks.map((task) => (
+            {shownTasks.map((task) => (
               <li key={task.id} className="flex items-start gap-3 px-4 py-3">
                 {task.status === "open" || task.status === "in_progress" ? (
                   <input type="checkbox" className="mt-1" aria-label={t("repo_tasks_page.select_task")} checked={selected.has(task.id)} onChange={() => toggleSelected(task.id)} />
@@ -440,7 +458,7 @@ export function RepoTasksPage() {
                       <Badge variant="outline" title={t("repo_tasks_page.needs_decomposition_title")}>{t("repo_tasks_page.needs_decomposition")}</Badge>
                     )}
                     {task.status === "blocked" && task.blocked_reason !== "decomposition" && <BlockedByBadge repoId={repoId} taskId={task.id} />}
-                    <BlockingBadge repoId={repoId} taskId={task.id} />
+                    {(task.status === "open" || task.status === "in_progress" || task.status === "blocked") && <BlockingBadge repoId={repoId} taskId={task.id} />}
                     {task.claimed_by && (
                       <span className="text-xs text-muted-foreground">
                         {t("repo_tasks_page.claimed_by")} {resolveDisplayName(usersBySub, task.claimed_by)}
@@ -527,6 +545,14 @@ export function RepoTasksPage() {
             {tasks.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_tasks_page.no_tasks")}</li>}
             {tasks.length > 0 && filteredTasks.length === 0 && (
               <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_tasks_page.no_search_results")}</li>
+            )}
+            {filteredTasks.length > shownTasks.length && (
+              <li className="flex flex-wrap items-center justify-center gap-3 px-4 py-3 text-sm">
+                <span className="text-muted-foreground">{t("repo_tasks_page.shown_of", { shown: shownTasks.length, total: filteredTasks.length })}</span>
+                <Button variant="outline" size="sm" onClick={() => setVisibleTasks((count) => count + PAGE_TASKS)}>
+                  {t("repo_tasks_page.show_more")}
+                </Button>
+              </li>
             )}
           </ul>
         </Card>
@@ -1036,7 +1062,8 @@ function BlockedByBadge({ repoId, taskId }: { repoId: string; taskId: string }) 
 function BlockingBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
-  const [blockedTasks, setBlockedTasks] = useState<DependencyTaskInfo[] | null>(null);
+  const cacheKey = `${repoId}:${taskId}`;
+  const [blockedTasks, setBlockedTasks] = useState<DependencyTaskInfo[] | null>(() => blockingCache.get(cacheKey) ?? null);
   const [error, setError] = useState<string | null>(null);
   // The reverse endpoint exposes the durable dependency edge, including
   // dependents that are no longer waiting. Only an actually blocked
@@ -1049,6 +1076,7 @@ function BlockingBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
     void (async () => {
       try {
         const result = await listTaskBlocked(repoId, taskId);
+        blockingCache.set(cacheKey, result);
         if (!cancelled) setBlockedTasks(result);
       } catch (e) {
         if (!cancelled) setError(String(e));
@@ -1057,7 +1085,7 @@ function BlockingBadge({ repoId, taskId }: { repoId: string; taskId: string }) {
     return () => {
       cancelled = true;
     };
-  }, [blockedTasks, error, repoId, taskId]);
+  }, [blockedTasks, error, repoId, taskId, cacheKey]);
 
   if (activeBlockedTasks === null || activeBlockedTasks.length === 0 || error !== null) return null;
 

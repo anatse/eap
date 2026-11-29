@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { Search as SearchIcon, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router";
@@ -13,6 +14,30 @@ export function SpecFilterBar({ filter }: { filter: SpecFilter }) {
   const { t } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
   const rawQuery = searchParams.get("q") ?? "";
+  // The box owns what is typed; the URL (and the tree it filters) follows after a pause. Binding the input
+  // straight to the URL made every keystroke a navigation, and a fast typist saw characters disappear while
+  // the previous navigation was still settling.
+  const [input, setInput] = useState(rawQuery);
+
+  useEffect(() => {
+    setInput(rawQuery);
+  }, [rawQuery]);
+
+  useEffect(() => {
+    if (input === rawQuery) return;
+    const timer = window.setTimeout(() => {
+      setSearchParams(
+        (prev) => {
+          const params = new URLSearchParams(prev);
+          if (input.trim()) params.set("q", input);
+          else params.delete("q");
+          return params;
+        },
+        { replace: true }
+      );
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [input, rawQuery, setSearchParams]);
 
   function set(name: "q" | "status" | "task_status", value: string | null) {
     setSearchParams(
@@ -39,11 +64,12 @@ export function SpecFilterBar({ filter }: { filter: SpecFilter }) {
         <Input
           type="text"
           role="searchbox"
-          value={rawQuery}
-          onChange={(e) => set("q", e.target.value.trim() ? e.target.value : null)}
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Escape" && rawQuery) {
+            if (e.key === "Escape" && input) {
               e.stopPropagation();
+              setInput("");
               set("q", null);
             }
           }}
@@ -51,10 +77,13 @@ export function SpecFilterBar({ filter }: { filter: SpecFilter }) {
           aria-label={t("repo_spec_page.nav.search_placeholder")}
           className="h-8 pr-8 pl-8 text-sm"
         />
-        {rawQuery && (
+        {input && (
           <button
             type="button"
-            onClick={() => set("q", null)}
+            onClick={() => {
+              setInput("");
+              set("q", null);
+            }}
             aria-label={t("repo_spec_page.nav.clear_search")}
             className="absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
           >
