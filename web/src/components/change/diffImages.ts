@@ -1,6 +1,6 @@
 import type { FileChange } from "@/api";
 
-/// The extensions the preview registry already treats as images; the diff view reuses the same set so a
+/// The extensions the preview registry already treats as images (the one list, so the diff cannot drift); the diff view reuses the same set so a
 /// file the blob page previews is not the one file the diff refuses to show.
 export function isImagePath(path: string): boolean {
   return /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(path);
