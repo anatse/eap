@@ -146,25 +146,6 @@ pub struct ValidationExecutionSummary {
     pub deadline_at: Option<DateTime<Utc>>,
 }
 
-/// One execution of an organization, with the repository it belongs to: the platform admin's own view across
-/// repositories (REQ-VAL-007).
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
-pub struct ValidationExecutionSummaryWithRepo {
-    pub id: Uuid,
-    pub repo_id: Uuid,
-    pub repo_path: String,
-    pub implementation_sha: String,
-    pub agent_run_id: Option<Uuid>,
-    pub runner: String,
-    pub status: String,
-    pub stage: String,
-    pub current_task_id: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
-    pub deadline_at: Option<DateTime<Utc>>,
-}
-
 /// What `request_cancel` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelOutcome {
@@ -577,24 +558,6 @@ impl PostgresValidationExecutionRepository {
             "SELECT id, implementation_sha, agent_run_id, runner, status, stage, current_task_id, created_at, started_at, finished_at, deadline_at FROM validation_execution WHERE repo_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2",
         )
         .bind(repo_id.as_uuid())
-        .bind(limit.clamp(1, 200))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_error)
-    }
-
-    /// The executions of every repository of `org_id`, newest first, without logs. A repository whose
-    /// `org_id` is null is not part of any organization and never appears here.
-    pub async fn list_in_org(&self, org_id: Uuid, limit: i64) -> Result<Vec<ValidationExecutionSummaryWithRepo>> {
-        sqlx::query_as::<_, ValidationExecutionSummaryWithRepo>(
-            "SELECT e.id, e.repo_id, r.path::text AS repo_path, e.implementation_sha, e.agent_run_id, e.runner, \
-                    e.status, e.stage, e.current_task_id, e.created_at, e.started_at, e.finished_at, e.deadline_at \
-             FROM validation_execution e \
-             JOIN repository r ON r.id = e.repo_id \
-             WHERE r.org_id = $1 \
-             ORDER BY e.created_at DESC, e.id DESC LIMIT $2",
-        )
-        .bind(org_id)
         .bind(limit.clamp(1, 200))
         .fetch_all(&self.pool)
         .await
