@@ -276,7 +276,8 @@ export function RepoTasksPage() {
   }
 
   // The database already applied the status, the literal search and the kind filter, and returned one page
-  // with the totals: the page only reveals rows it already holds.
+  // with the totals: the page only reveals rows it already holds. Fifty rows is the same bound the previous
+  // client-side page used, now applied before the queue leaves the server.
   const allCount = Object.values(kindCounts).reduce((sum, count) => sum + count, 0);
   const shownTasks = tasks ?? [];
 
