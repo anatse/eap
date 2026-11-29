@@ -4568,6 +4568,19 @@ export async function cancelValidationExecution(repoId: string, executionId: str
   return (await res.json()) as { execution_id: string; status: string };
 }
 
+export interface OrgValidationExecutionInfo extends ValidationExecutionInfo {
+  repo_id: string;
+  repo_path: string;
+}
+
+/// REQ-VAL-007: every validation execution of every repository of the organization, for an administrator
+/// watching all Jobs rather than one repository's.
+export async function listOrgValidationExecutions(orgId: string, limit?: number): Promise<OrgValidationExecutionInfo[]> {
+  const query = limit !== undefined ? `?limit=${limit}` : "";
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/validation-executions${query}`), "GET organization validation executions");
+  return (await res.json()) as OrgValidationExecutionInfo[];
+}
+
 /// The validation executions that check the commits of one merge request.
 export async function listMrValidationExecutions(repoId: string, mrId: string): Promise<ValidationExecutionInfo[]> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/validation-executions`), "GET merge request validation executions");

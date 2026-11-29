@@ -1,11 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CheckCircle2, CircleDot, ExternalLink, Loader2, RotateCcw, XCircle } from "lucide-react";
-import type { CheckRunInfo } from "@/api";
+import { getValidationExecution, type CheckRunInfo, type ValidationExecutionDetail } from "@/api";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Markdown } from "@/components/Markdown";
 import { parseBuildLog } from "@/components/build-log/parseBuildLog";
+import { isTerminal } from "@/lib/validationLog";
 
 const CHECK_ICON: Record<string, React.ReactNode> = {
   success: <CheckCircle2 className="size-3.5 text-green-600" />,
@@ -51,6 +52,12 @@ function getSummary(v: unknown): string | undefined {
   return undefined;
 }
 
+function getExecutionId(v: unknown): string | null {
+  if (v === null || typeof v !== "object" || !("execution_id" in v)) return null;
+  const id = (v as { execution_id: unknown }).execution_id;
+  return typeof id === "string" && id.length > 0 ? id : null;
+}
+
 function getOmittedBuildLogRecords(v: unknown): number {
   if (v === null || typeof v !== "object" || !("truncated" in v) || !("omitted_records" in v)) return 0;
   const details = v as { truncated: unknown; omitted_records: unknown };
@@ -68,7 +75,7 @@ function getOmittedBuildLogRecords(v: unknown): number {
 /// discipline UI-9 follow-up 3 already used for `CopyButton`.
 /// `expandedCheck` is owned internally now rather than lifted to each
 /// caller, since neither real call site needs to observe it.
-export function CheckRunsPanel({ checkRuns, onRerun }: { checkRuns: CheckRunInfo[] | null; onRerun?: () => Promise<void> }) {
+export function CheckRunsPanel({ repoId, checkRuns, onRerun }: { repoId: string; checkRuns: CheckRunInfo[] | null; onRerun?: () => Promise<void> }) {
   const { t } = useTranslation();
   const [expandedCheck, setExpandedCheck] = useState<string | null>(null);
   const [rerunning, setRerunning] = useState(false);
@@ -93,7 +100,10 @@ export function CheckRunsPanel({ checkRuns, onRerun }: { checkRuns: CheckRunInfo
             typeof (run.details_json as { logs?: unknown }).logs === "string"
               ? parseBuildLog((run.details_json as { logs: string }).logs)
               : null;
+          const executionId = getExecutionId(run.details_json);
           const hasBuildLogs = buildLogs !== null;
+          const hasExecutionLog = !hasBuildLogs && executionId !== null;
+          const hasLog = hasBuildLogs || hasExecutionLog;
           const omittedBuildLogRecords = hasBuildLogs ? getOmittedBuildLogRecords(run.details_json) : 0;
           const hasRawDetails = hasDetails(run.details_json);
           const expanded = expandedCheck === run.id;
@@ -126,13 +136,13 @@ export function CheckRunsPanel({ checkRuns, onRerun }: { checkRuns: CheckRunInfo
                       <ExternalLink className="size-3" />
                     </a>
                   )}
-                  {hasRawDetails && (
+                  {(hasLog || hasRawDetails) && (
                     <button
                       type="button"
                       className="text-xs text-muted-foreground underline hover:text-foreground"
                       onClick={() => setExpandedCheck((prev) => (prev === run.id ? null : run.id))}
                     >
-                      {expanded ? (hasBuildLogs ? "Hide build log" : "Hide raw details") : hasBuildLogs ? "View build log" : "Raw details"}
+                      {expanded ? (hasLog ? "Hide build log" : "Hide raw details") : hasLog ? "View build log" : "Raw details"}
                     </button>
                   )}
                   {hasBuildLogs && !expanded && omittedBuildLogRecords > 0 && (
@@ -166,7 +176,9 @@ export function CheckRunsPanel({ checkRuns, onRerun }: { checkRuns: CheckRunInfo
                 </div>
               </div>
               {summary && <Markdown className="pl-[1.375rem] text-xs text-muted-foreground">{summary}</Markdown>}
-              {hasRawDetails && expanded && hasBuildLogs ? (
+              {expanded && hasExecutionLog && executionId !== null ? (
+                <ExecutionLog repoId={repoId} executionId={executionId} />
+              ) : hasRawDetails && expanded && hasBuildLogs ? (
                 <ol aria-label="Build log records" className="ml-[1.375rem] flex max-h-[32rem] flex-col gap-0.5 overflow-auto rounded-md border bg-muted/30 p-2 font-mono text-xs">
                   {buildLogs.map((record, index) => (
                     <li
@@ -190,5 +202,47 @@ export function CheckRunsPanel({ checkRuns, onRerun }: { checkRuns: CheckRunInfo
         })}
       </ul>
     </Card>
+  );
+}
+
+/// REQ-VAL-002/REQ-VAL-007: the log of a validation execution, read from the moment its Job starts and
+/// polled while it runs -- the builds tab shows the live tail instead of waiting for the terminal check.
+function ExecutionLog({ repoId, executionId }: { repoId: string; executionId: string }) {
+  const [detail, setDetail] = useState<ValidationExecutionDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const load = async () => {
+      try {
+        const next = await getValidationExecution(repoId, executionId);
+        if (cancelled) return;
+        setDetail(next);
+        if (isTerminal(next.status) && timer !== undefined) clearInterval(timer);
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    };
+    void load();
+    timer = setInterval(() => void load(), 5_000);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearInterval(timer);
+    };
+  }, [repoId, executionId]);
+
+  if (error !== null) return <p className="ml-[1.375rem] text-xs text-destructive">{error}</p>;
+  if (detail === null) return <p className="ml-[1.375rem] text-xs text-muted-foreground">Loading build log…</p>;
+  return (
+    <div className="ml-[1.375rem] flex flex-col gap-1">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <span className="font-mono">{detail.status}</span>
+        <span>{detail.stage}</span>
+        {!isTerminal(detail.status) && <span className="inline-flex items-center gap-1"><Loader2 className="size-3 animate-spin" />live</span>}
+      </div>
+      <pre className="max-h-[32rem] overflow-auto rounded-md border bg-muted/30 p-2 font-mono text-xs whitespace-pre-wrap">{detail.logs || "The Job has not written a log line yet."}</pre>
+      {detail.logs_truncated && <p className="text-xs text-muted-foreground">The middle of the log was cut; task markers are kept.</p>}
+    </div>
   );
 }

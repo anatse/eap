@@ -200,6 +200,17 @@ use super::*;
         assert_eq!(status, StatusCode::NOT_FOUND, "an execution was readable through another repository");
         let (status, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/validation-executions")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // REQ-VAL-007: the organization's own list carries every repository's execution with the repository
+        // path, so an administrator sees all Jobs without opening one repository after another.
+        let (status, org_list) = get_json_as(&app, Some(&basic), &format!("/orgs/{org_id}/validation-executions")).await;
+        assert_eq!(status, StatusCode::OK, "{org_list}");
+        let rows = org_list.as_array().unwrap_or_else(|| panic!("expected an array: {org_list}"));
+        assert_eq!(rows.len(), 1, "{org_list}");
+        assert_eq!(rows[0]["execution_id"], serde_json::json!(execution_id));
+        assert_eq!(rows[0]["repo_id"], serde_json::json!(repo_id.as_uuid()));
+        assert!(rows[0]["repo_path"].as_str().is_some_and(|path| !path.is_empty()), "the repository path is missing: {org_list}");
+        assert!(rows[0].get("logs").is_none(), "the organization's list must not carry logs: {org_list}");
     }
 
     /// durable-validation-runtime option B: the automatic start is a per-repository switch. Reading needs read access, changing it
