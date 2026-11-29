@@ -4573,12 +4573,18 @@ export interface OrgValidationExecutionInfo extends ValidationExecutionInfo {
   repo_path: string;
 }
 
-/// REQ-VAL-007: every validation execution of every repository of the organization, for an administrator
-/// watching all Jobs rather than one repository's.
-export async function listOrgValidationExecutions(orgId: string, limit?: number): Promise<OrgValidationExecutionInfo[]> {
-  const query = limit !== undefined ? `?limit=${limit}` : "";
-  const res = await expectOk(await apiFetch(`/orgs/${orgId}/validation-executions${query}`), "GET organization validation executions");
-  return (await res.json()) as OrgValidationExecutionInfo[];
+/// REQ-VAL-008: every validation execution of every repository of the organization, for an administrator
+/// watching all Jobs rather than one repository's. Assembled from the per-repository reads the platform
+/// already authorizes, so the list never widens access beyond the repositories the caller can read.
+export async function listOrgValidationExecutions(orgId: string, limit = 200): Promise<OrgValidationExecutionInfo[]> {
+  const repos = await listRepos(orgId);
+  const perRepo = await Promise.all(
+    repos.map(async (repo) => {
+      const executions = await listValidationExecutions(repo.id).catch(() => [] as ValidationExecutionInfo[]);
+      return executions.map((execution) => ({ ...execution, repo_id: repo.id, repo_path: repo.path }));
+    }),
+  );
+  return perRepo.flat().sort((a, b) => b.created_at.localeCompare(a.created_at) || b.execution_id.localeCompare(a.execution_id)).slice(0, limit);
 }
 
 /// The validation executions that check the commits of one merge request.

@@ -126,7 +126,7 @@ impl AgentGateway {
             && let Err(error) = self.check_runs.upsert_check_run(
                 repo_id, &sha, check_context, CheckStatus::Queued, None,
                 serde_json::json!({"execution_id": execution_id, "stage": "queued"}),
-                Some(&validation_target_url(repo_id, &sha)), &[],
+                Some(&validation_target_url(repo_id, execution_id)), &[],
             ).await
         {
             tracing::warn!(%error, %execution_id, "failed to persist queued validation Check Run");
@@ -164,7 +164,7 @@ impl AgentGateway {
             && let Err(error) = self.check_runs.upsert_check_run(
                 repo_id, &sha, check_context, CheckStatus::Queued, None,
                 serde_json::json!({"execution_id": execution_id, "stage": "queued"}),
-                Some(&validation_target_url(repo_id, &sha)), &[],
+                Some(&validation_target_url(repo_id, execution_id)), &[],
             ).await
         {
             tracing::warn!(%error, %execution_id, "failed to persist queued validation Check Run");
@@ -462,7 +462,7 @@ impl AgentGateway {
             .map_err(|error| McpError::internal_error(format!("failed to claim validation execution: {error}"), None))?
             .ok_or_else(|| McpError::invalid_request("validation execution is already active or terminal; no duplicate Job was started", None))?;
         let lease_token = lease.lease_token;
-        let target_url = validation_target_url(repo_id, &sha);
+        let target_url = validation_target_url(repo_id, execution_id);
         if reservation.created
             && let Err(error) = self.check_runs.upsert_check_run(
                 repo_id, &sha, check_context, CheckStatus::Queued, None,
@@ -544,7 +544,7 @@ impl AgentGateway {
                 tracing::error!(%error, %execution_id, "failed to persist non-Kubernetes validation terminal state");
             }
         }
-        let target_url = validation_target_url(repo_id, &sha);
+        let target_url = validation_target_url(repo_id, execution_id);
         if let Ok(output) = &mut result {
             output.implementation_sha = Some(sha.to_string());
             output.check_context = Some(check_context.to_string());
@@ -946,7 +946,7 @@ impl AgentGateway {
                 .finish(lease.id, lease.lease_token, status, &output.logs)
                 .await;
         }
-        let target_url = validation_target_url(lease.repo_id, &sha);
+        let target_url = validation_target_url(lease.repo_id, lease.id);
         let (status, conclusion) = validation_outcome_to_check(&output.outcome);
         let mut details = serde_json::json!({
             "execution_id": lease.id,
