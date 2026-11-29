@@ -2,16 +2,18 @@ import { createContext, Fragment, useContext, useEffect, useState } from "react"
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, FileDiff as FileDiffIcon, MessageSquarePlus, XCircle } from "lucide-react";
 import { highlightLines } from "@/highlight";
-import { createComment, createMrComment, getMrComments, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange } from "@/api";
+import { createComment, createMrComment, getBlobRaw, getMrComments, isNotFound, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { CommentAttributionBadge } from "@/components/CommentAttributionBadge";
 import { CommentClassificationBadge } from "@/components/CommentClassificationBadge";
 import { DiffFileTree } from "@/components/DiffFileTree";
+import { imageSides, isImagePath } from "@/components/change/diffImages";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 import { hasMoreReplies, loadMoreReplies } from "@/lib/replies";
 
@@ -240,6 +242,9 @@ export function DiffView({
         <div className="min-w-0 flex-1">
           <FileDiffCard
             key={`${selectedFile.path}:${selectedFile.from ?? ""}`}
+            repoId={repoId}
+            oldRef={diff.target_oid ?? sha}
+            newRef={diff.source_oid ?? sha}
             file={selectedFile}
             commentsFor={commentsFor}
             annotationsFor={annotationsFor}
@@ -257,6 +262,9 @@ export function DiffView({
 }
 
 interface FileDiffCardProps {
+  repoId: string;
+  oldRef: string;
+  newRef: string;
   file: FileChange;
   commentsFor: (filePath: string, side: Side, line: number) => CommitComment[];
   annotationsFor: (filePath: string, line: number) => DiffAnnotation[];
@@ -267,7 +275,7 @@ interface FileDiffCardProps {
   onSubmitComment: (side: Side, startLine: number, endLine: number, body: string, category?: "comment" | "improvement" | "issue", severity?: "minor" | "major" | "blocking") => Promise<void>;
 }
 
-function FileDiffCard({ file, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: FileDiffCardProps) {
+function FileDiffCard({ repoId, oldRef, newRef, file, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: FileDiffCardProps) {
   const title = file.kind === "renamed" || file.kind === "copied" ? `${file.from} → ${file.path}` : file.path;
 
   return (
@@ -290,7 +298,11 @@ function FileDiffCard({ file, commentsFor, annotationsFor, allowComments, active
         )}
       </div>
       {file.is_binary ? (
-        <div className="px-4 py-6 text-center text-sm text-muted-foreground">Binary file not shown.</div>
+        isImagePath(file.path) ? (
+          <DiffImageComparison repoId={repoId} file={file} oldRef={oldRef} newRef={newRef} />
+        ) : (
+          <div className="px-4 py-6 text-center text-sm text-muted-foreground">Binary file not shown.</div>
+        )
       ) : file.truncated ? (
         // REQ-OPS-010's own named trap: `hunks` is empty here for the same
         // reason a genuinely unchanged file's is -- this branch must come
@@ -320,12 +332,67 @@ function FileDiffCard({ file, commentsFor, annotationsFor, allowComments, active
   );
 }
 
+/// REQ: an image added to a merge request is content a reviewer must see; the diff used to answer every
+/// binary file with "not shown", which left a picture change reviewable only by leaving the diff.
+function DiffImageComparison({ repoId, file, oldRef, newRef }: { repoId: string; file: FileChange; oldRef: string; newRef: string }) {
+  const sides = imageSides(file, oldRef, newRef);
+  return (
+    <div className={`grid gap-3 p-3 ${sides.length > 1 ? "md:grid-cols-2" : ""}`}>
+      {sides.map((side) => (
+        <DiffImage key={`${side.label}:${side.path}:${side.ref}`} repoId={repoId} {...side} />
+      ))}
+    </div>
+  );
+}
+
+function DiffImage({ repoId, path, ref, label }: { repoId: string; path: string; ref: string; label: string }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    setUrl(null);
+    setError(null);
+    getBlobRaw(repoId, path, ref)
+      .then((result) => {
+        if (cancelled) return;
+        if (isNotFound(result)) {
+          setError(result.reason);
+          return;
+        }
+        objectUrl = URL.createObjectURL(result);
+        setUrl(objectUrl);
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) setError(String(e));
+      });
+    return () => {
+      cancelled = true;
+      if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
+    };
+  }, [repoId, path, ref]);
+
+  return (
+    <figure className="flex min-w-0 flex-col items-center gap-2 rounded-md border bg-muted/20 p-3">
+      {error !== null ? (
+        <p className="px-2 py-6 text-center text-xs text-muted-foreground">{error}</p>
+      ) : url === null ? (
+        <Skeleton className="h-40 w-full rounded-md" />
+      ) : (
+        <img src={url} alt={`${label}: ${path}`} className="max-h-[70vh] max-w-full rounded-md border bg-[repeating-conic-gradient(#0001_0%_25%,transparent_0%_50%)] bg-[length:16px_16px]" />
+      )}
+      <figcaption className="max-w-full truncate font-mono text-xs text-muted-foreground">{label} · {path}</figcaption>
+    </figure>
+  );
+}
+
 interface HighlightedHunk {
   oldLines: string[];
   newLines: string[];
 }
 
-function HunkTable({ file, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: Omit<FileDiffCardProps, "file"> & { file: FileChange }) {
+function HunkTable({ file, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: Omit<FileDiffCardProps, "file" | "repoId" | "oldRef" | "newRef"> & { file: FileChange }) {
   const [highlighted, setHighlighted] = useState<HighlightedHunk[] | null>(null);
 
   useEffect(() => {
