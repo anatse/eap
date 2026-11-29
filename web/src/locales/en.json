@@ -1047,7 +1047,11 @@
   "repo_mirrors_page": {
     "new_mirror": "New mirror",
     "direction": "Direction",
-    "directions": { "pull": "Pull changes", "push": "Push changes", "both": "Bidirectional" },
+    "directions": {
+      "pull": "Pull changes",
+      "push": "Push changes",
+      "both": "Bidirectional"
+    },
     "credentials": "Credentials",
     "no_credentials": "No credentials (public remote only)",
     "create_credential": "Create credentials…",
@@ -2673,6 +2677,19 @@
     "patterns_count_one": "{{count}} pattern",
     "patterns_count_other": "{{count}} patterns",
     "journal_on": "on, {{days}} days",
-    "journal_off": "off"
+    "journal_off": "off",
+    "tab_validations": "Builds"
+  },
+  "org_validations": {
+    "title": "Validation Jobs",
+    "description": "Every validation Job of the organization's repositories, newest first. A repository opens the Job's own log; logs are read from the moment the Job starts and keep updating while it runs.",
+    "status": "Status",
+    "status_all": "All",
+    "status_running": "Running",
+    "status_succeeded": "Succeeded",
+    "status_failed": "Failed",
+    "status_cancelled": "Cancelled",
+    "loading": "Loading validation Jobs…",
+    "empty": "No validation Jobs match this filter."
   }
 }

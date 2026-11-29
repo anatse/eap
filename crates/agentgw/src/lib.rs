@@ -1387,7 +1387,15 @@ mod required_acceptance_runner_tests;
 
 /// Stable UI destination for a validation result after its Kubernetes Job is
 /// deleted. This is intentionally a platform route, not an ephemeral Job URL.
-pub fn validation_target_url(repo_id: RepoId, sha: &common::Oid) -> String {
+pub fn validation_target_url(repo_id: RepoId, execution_id: uuid::Uuid) -> String {
+    // REQ-VAL-007: a check's own result is the validation execution, not the commit diff the reader cannot
+    // act on. The page opens that execution by id, so the link stays useful while the Job runs and after the
+    // Pod is gone.
+    format!("/repos/{repo_id}/validations?execution={execution_id}")
+}
+
+/// Where a check that never got a durable execution points: the commit it failed on.
+pub fn commit_target_url(repo_id: RepoId, sha: &common::Oid) -> String {
     format!("/repos/{repo_id}/commits/{sha}")
 }
 

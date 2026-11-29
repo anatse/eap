@@ -19,6 +19,7 @@ import { useRoleStatuses } from "@/components/models/useRoleStatuses";
 import { OrgBranchProtectionDefaultsPanel } from "@/components/OrgBranchProtectionDefaultsPanel";
 import { OrgReposPanel } from "@/components/OrgReposPanel";
 import { OrgRunJournalPanel } from "@/components/OrgRunJournalPanel";
+import { OrgValidationsPanel } from "@/components/OrgValidationsPanel";
 import { OrgDynamicParametersPanel } from "@/components/OrgDynamicParametersPanel";
 import { OrgModelsPage } from "@/pages/OrgModelsPage";
 import { ProjectPanel } from "@/components/ProjectPanel";
@@ -37,7 +38,7 @@ import { CreateRepoDialog } from "@/pages/RepoListPage";
 /// The organization's page in tabs. User report: it used to be one long card -- the node type and an empty monospace description
 /// first, then three rows for one person, two rule forms open with no rules in them, and the repositories last. The overview now
 /// answers "what is this, what is in it, who is in it, do its agents work"; the settings moved to their own tabs.
-const TABS = ["overview", "members", "models", "rules", "journal"] as const;
+const TABS = ["overview", "members", "models", "rules", "journal", "validations"] as const;
 type Tab = (typeof TABS)[number];
 
 export function OrgDetailPage() {
@@ -214,6 +215,12 @@ export function OrgDetailPage() {
           <Card className="p-4">
             <OrgDynamicParametersPanel orgId={org.id} />
           </Card>
+        </div>
+      )}
+
+      {org && tab === "validations" && (
+        <div data-testid="org-validations-tab">
+          <OrgValidationsPanel orgId={org.id} />
         </div>
       )}
 

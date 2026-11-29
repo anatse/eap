@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, LoaderCircle, RefreshCw, Square, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useParams } from "react-router";
+import { Link, useParams, useSearchParams } from "react-router";
 import { cancelValidationExecution, getValidationExecution, listValidationExecutions, type ValidationExecutionDetail, type ValidationExecutionInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -28,10 +28,14 @@ export function RepoValidationsPage() {
   const { t } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const repoName = useRepoDisplayName(repoId);
+  const [params, setParams] = useSearchParams();
 
   const [executions, setExecutions] = useState<ValidationExecutionInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [openId, setOpenId] = useState<string | null>(null);
+  // REQ-VAL-007: a check links straight to its execution (`?execution=<id>`), so opening a build from the
+  // builds tab lands on that Job's log instead of a list the reader has to search.
+  const deepLinkId = params.get("execution");
+  const [openId, setOpenId] = useState<string | null>(deepLinkId);
   const [detail, setDetail] = useState<ValidationExecutionDetail | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState<string | null>(null);
@@ -47,9 +51,14 @@ export function RepoValidationsPage() {
 
   useEffect(() => {
     setExecutions(null);
-    setOpenId(null);
     void load();
   }, [load]);
+
+  // The check's own link names an execution; it opens that row without reloading the list when the reader
+  // expands another one.
+  useEffect(() => {
+    setOpenId(deepLinkId);
+  }, [deepLinkId]);
 
   const anyActive = executions?.some((execution) => !isTerminal(execution.status)) ?? false;
   useEffect(() => {
@@ -57,6 +66,14 @@ export function RepoValidationsPage() {
     const timer = setInterval(() => void load(), REFRESH_MS);
     return () => clearInterval(timer);
   }, [anyActive, load]);
+
+  const toggle = (executionId: string) => {
+    const next = openId === executionId ? null : executionId;
+    setOpenId(next);
+    const nextParams = new URLSearchParams(params);
+    if (next === null) nextParams.delete("execution"); else nextParams.set("execution", next);
+    setParams(nextParams, { replace: true });
+  };
 
   const openStatus = executions?.find((execution) => execution.execution_id === openId)?.status;
   useEffect(() => {
@@ -168,7 +185,7 @@ export function RepoValidationsPage() {
                     type="button"
                     className="flex w-full flex-wrap items-center gap-2 px-4 py-3 text-left hover:bg-muted/50"
                     aria-expanded={open}
-                    onClick={() => setOpenId(open ? null : execution.execution_id)}
+                    onClick={() => toggle(execution.execution_id)}
                   >
                     {open ? <ChevronDown className="size-4 shrink-0" /> : <ChevronRight className="size-4 shrink-0" />}
                     {isTerminal(execution.status) ? null : <LoaderCircle className="size-4 shrink-0 animate-spin text-muted-foreground" />}

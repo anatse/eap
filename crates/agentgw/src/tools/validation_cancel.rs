@@ -45,7 +45,7 @@ pub async fn cancel_validation_execution(
                 CheckStatus::Completed,
                 Some(CheckConclusion::Cancelled),
                 serde_json::json!({"execution_id": execution_id, "outcome": "cancelled"}),
-                Some(&validation_target_url(repo_id, &sha)),
+                Some(&validation_target_url(repo_id, execution_id)),
                 &[],
             )
             .await
