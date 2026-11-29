@@ -271,6 +271,10 @@ pub trait AgentTaskRepository: Send + Sync {
     /// repo regardless of state. Newest first.
     async fn list_for_repo(&self, repo_id: RepoId, status: Option<AgentTaskStatus>) -> Result<Vec<AgentTask>>;
 
+    /// One bounded page of the queue with the counts the page's filters need; the search and the kind
+    /// filter run in the database, so the browser never downloads a queue it will not show.
+    async fn page_for_repo(&self, repo_id: RepoId, filters: AgentTaskPageFilters) -> Result<AgentTaskPage>;
+
     /// Backlog item 10 (tasks/improve_25-08.md): every task linked to one
     /// merge request, any status, newest first -- backs both the MR detail
     /// page's own Tasks tab and `merge_requests::evaluate_merge_gate_for`'s
@@ -556,6 +560,29 @@ fn prefixed_task_columns(alias: &str) -> String {
 /// [`AgentTaskRepository::add_dependency`] for why a single global lock
 /// is the honest price here.
 const AGENT_TASK_DEPENDENCY_LOCK: i64 = 0x0104_0DEF_0DEF_0104;
+
+/// One page of a repository's task queue: the rows and the totals its own filters need. The task list
+/// used to return every task with every description, which is megabytes for a long-lived queue; a page
+/// keeps the answer bounded while the search still sees the whole queue.
+#[derive(Debug, Clone, Default)]
+pub struct AgentTaskPageFilters {
+    pub status: Option<AgentTaskStatus>,
+    /// Literal, case-insensitive match over title, description and claimant.
+    pub query: Option<String>,
+    /// `all`, `without_explore`, `explore`, `propose`, `review`, `spec` or `other`; unknown values mean no filter.
+    pub kind: Option<String>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentTaskPage {
+    pub tasks: Vec<AgentTask>,
+    /// How many tasks the status/search/kind filters match, not just the page.
+    pub total: i64,
+    /// Counts per kind for the status/search filters alone, so the kind choice can show what it hides.
+    pub kind_counts: std::collections::BTreeMap<String, i64>,
+}
 
 /// The statuses at which a blocking task stops holding its dependents.
 /// One definition, one place: `claim`'s CAS, `blocker_count`'s
@@ -950,6 +977,61 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         }
         .map_err(|e| Error::Other(e.to_string()))?;
         rows.into_iter().map(row_to_task).collect()
+    }
+
+    async fn page_for_repo(&self, repo_id: RepoId, filters: AgentTaskPageFilters) -> Result<AgentTaskPage> {
+        const TAG_EXPLORE: &str = "EXISTS (SELECT 1 FROM unnest(skill_tags) AS t(tag) WHERE lower(btrim(t.tag)) = 'explore')";
+        const TAG_PROPOSE: &str = "EXISTS (SELECT 1 FROM unnest(skill_tags) AS t(tag) WHERE lower(btrim(t.tag)) = 'propose')";
+        // Literal, case-insensitive containment rather than ILIKE: a typed `%` or `_` stays a character the
+        // reader meant, not a wildcard that quietly widens the search.
+        let base = "repo_id = $1 AND ($2::text IS NULL OR status = $2) \
+                    AND ($3::text IS NULL OR strpos(lower(title), lower($3)) > 0 \
+                         OR strpos(lower(description), lower($3)) > 0 \
+                         OR strpos(lower(COALESCE(claimed_by, '')), lower($3)) > 0)";
+        let kind = filters.kind.as_deref().and_then(|kind| match kind {
+            "explore" => Some(format!("({TAG_EXPLORE})")),
+            "propose" => Some(format!("({TAG_PROPOSE})")),
+            "without_explore" => Some(format!("NOT ({TAG_EXPLORE})")),
+            "review" => Some(format!("(merge_request_id IS NOT NULL AND NOT ({TAG_EXPLORE}) AND NOT ({TAG_PROPOSE}))")),
+            "spec" => Some(format!("(spec_change_task_id IS NOT NULL AND merge_request_id IS NULL AND NOT ({TAG_EXPLORE}) AND NOT ({TAG_PROPOSE}))")),
+            "other" => Some(format!("(merge_request_id IS NULL AND spec_change_task_id IS NULL AND NOT ({TAG_EXPLORE}) AND NOT ({TAG_PROPOSE}))")),
+            _ => None,
+        });
+        let status = filters.status.map(|status| status.as_str().to_owned());
+        let pattern = filters.query.as_deref().map(str::trim).filter(|query| !query.is_empty()).map(str::to_owned);
+        let limit = filters.limit.clamp(1, 200);
+        let offset = filters.offset.max(0);
+
+        let counts_sql = format!(
+            "SELECT kind, count(*) FROM (\
+               SELECT CASE \
+                 WHEN {TAG_EXPLORE} THEN 'explore' \
+                 WHEN {TAG_PROPOSE} THEN 'propose' \
+                 WHEN merge_request_id IS NOT NULL THEN 'review' \
+                 WHEN spec_change_task_id IS NOT NULL THEN 'spec' \
+                 ELSE 'other' END AS kind \
+               FROM agent_task WHERE {base}) counted GROUP BY kind"
+        );
+        let counts: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(counts_sql))
+            .bind(repo_id.as_uuid()).bind(status.as_deref()).bind(pattern.as_deref())
+            .fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        let kind_counts = counts.into_iter().collect();
+
+        let filtered = match &kind { Some(kind) => format!(" AND {kind}"), None => String::new() };
+        let total_sql = format!("SELECT count(*) FROM agent_task WHERE {base}{filtered}");
+        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(total_sql))
+            .bind(repo_id.as_uuid()).bind(status.as_deref()).bind(pattern.as_deref())
+            .fetch_one(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+
+        let page_sql = format!(
+            "SELECT {TASK_COLUMNS} FROM agent_task WHERE {base}{filtered} ORDER BY created_at DESC, id DESC LIMIT $4 OFFSET $5"
+        );
+        let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(page_sql))
+            .bind(repo_id.as_uuid()).bind(status.as_deref()).bind(pattern.as_deref())
+            .bind(limit).bind(offset)
+            .fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        let tasks = rows.into_iter().map(row_to_task).collect::<Result<Vec<_>>>()?;
+        Ok(AgentTaskPage { tasks, total, kind_counts })
     }
 
     async fn list_for_merge_request(&self, merge_request_id: Uuid) -> Result<Vec<AgentTask>> {

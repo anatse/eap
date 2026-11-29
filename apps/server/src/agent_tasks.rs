@@ -28,7 +28,7 @@ use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -489,6 +489,13 @@ pub struct ListTasksQuery {
     /// linked to one merge request -- backs the MR detail page's own
     /// Tasks tab. Combines with `status` (both apply).
     pub merge_request_id: Option<Uuid>,
+    /// Literal, case-insensitive search over title, description and claimant. The queue is searched in
+    /// the database, so the browser never downloads a list it will not show.
+    pub q: Option<String>,
+    /// `all`, `without_explore`, `explore`, `propose`, `review`, `spec` or `other`.
+    pub kind: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 /// `GET /repos/{id}/tasks` -- `read`. `?status=open` (or
@@ -522,6 +529,42 @@ pub async fn list_tasks(State(state): State<AppState>, headers: HeaderMap, Path(
         };
         let responses = attach_dispatch_wait(&state.db_pool, attach_model_limit_wait(&state.db_pool, responses).await).await;
         return Json(responses).into_response();
+    }
+    let kind = match query.kind.as_deref() {
+        None | Some("all") | Some("") => None,
+        Some(kind @ ("without_explore" | "explore" | "propose" | "review" | "spec" | "other")) => Some(kind.to_owned()),
+        Some(other) => return (StatusCode::BAD_REQUEST, format!("kind must be all, without_explore, explore, propose, review, spec or other, got {other:?}")).into_response(),
+    };
+    let paged = kind.is_some() || query.q.as_deref().is_some_and(|q| !q.trim().is_empty()) || query.limit.is_some() || query.offset.is_some();
+    if paged {
+        let filters = metadata::AgentTaskPageFilters {
+            status,
+            query: query.q.clone(),
+            kind,
+            limit: query.limit.unwrap_or(50),
+            offset: query.offset.unwrap_or(0),
+        };
+        let page = match state.agent_tasks.page_for_repo(repo_id, filters).await {
+            Ok(page) => page,
+            Err(e) => return error_response(e),
+        };
+        let total = page.total;
+        let kind_counts = page.kind_counts;
+        let responses = attach_openspec_linkage(&state.db_pool, page.tasks.into_iter().map(AgentTaskResponse::from).collect()).await;
+        let responses = match attach_process_skillsets(&state.db_pool, responses).await {
+            Ok(responses) => responses,
+            Err(error) => return error_response(Error::Other(format!("failed to load pinned product-process skillsets: {error}"))),
+        };
+        let responses = attach_dispatch_wait(&state.db_pool, attach_model_limit_wait(&state.db_pool, responses).await).await;
+        let mut response = Json(responses).into_response();
+        if let Ok(value) = HeaderValue::from_str(&total.to_string()) {
+            response.headers_mut().insert(HeaderName::from_static("x-total-count"), value);
+        }
+        let counts = serde_json::to_string(&kind_counts).unwrap_or_else(|_| "{}".to_owned());
+        if let Ok(value) = HeaderValue::from_str(&counts) {
+            response.headers_mut().insert(HeaderName::from_static("x-task-kind-counts"), value);
+        }
+        return response;
     }
     match state.agent_tasks.list_for_repo(repo_id, status).await {
         Ok(tasks) => {

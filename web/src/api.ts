@@ -1329,6 +1329,40 @@ export async function listTasks(repoId: string, status?: AgentTaskInfo["status"]
   return (await res.json()) as AgentTaskInfo[];
 }
 
+/// One bounded page of a repository's task queue, searched and filtered in the database. `total` and the
+/// per-kind counts arrive as headers, so the browser never downloads a queue it will not show.
+export interface AgentTaskPageInfo {
+  tasks: AgentTaskInfo[];
+  total: number;
+  kindCounts: Record<"explore" | "propose" | "review" | "spec" | "other", number>;
+}
+
+export async function listTasksPage(
+  repoId: string,
+  options: { status?: AgentTaskInfo["status"]; q?: string; kind?: string; limit?: number; offset?: number } = {},
+): Promise<AgentTaskPageInfo> {
+  const params = new URLSearchParams();
+  if (options.status) params.set("status", options.status);
+  if (options.q) params.set("q", options.q);
+  if (options.kind) params.set("kind", options.kind);
+  params.set("limit", String(options.limit ?? 50));
+  params.set("offset", String(options.offset ?? 0));
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/tasks?${params.toString()}`), "GET tasks page");
+  const tasks = (await res.json()) as AgentTaskInfo[];
+  const headerTotal = Number(res.headers.get("x-total-count") ?? Number.NaN);
+  const kindCounts = { explore: 0, propose: 0, review: 0, spec: 0, other: 0 };
+  try {
+    const parsed = JSON.parse(res.headers.get("x-task-kind-counts") ?? "{}") as Record<string, unknown>;
+    for (const kind of Object.keys(kindCounts) as Array<keyof typeof kindCounts>) {
+      const value = parsed[kind];
+      if (typeof value === "number" && Number.isFinite(value)) kindCounts[kind] = value;
+    }
+  } catch {
+    // A missing or malformed header only costs the filter's counts; the page itself is intact.
+  }
+  return { tasks, total: Number.isFinite(headerTotal) ? headerTotal : tasks.length, kindCounts };
+}
+
 /// Backlog item 10: every task linked to one merge request, any status --
 /// backs the MR detail page's own Tasks tab.
 export const listTasksForMergeRequest = (repoId: string, mergeRequestId: string, status?: AgentTaskInfo["status"]) =>
