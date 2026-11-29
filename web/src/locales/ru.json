@@ -1067,7 +1067,11 @@
   "repo_mirrors_page": {
     "new_mirror": "Новое зеркало",
     "direction": "Направление",
-    "directions": { "pull": "Получать изменения", "push": "Отправлять изменения", "both": "Двунаправленно" },
+    "directions": {
+      "pull": "Получать изменения",
+      "push": "Отправлять изменения",
+      "both": "Двунаправленно"
+    },
     "credentials": "Учётные данные",
     "no_credentials": "Без учётных данных (только публичный remote)",
     "create_credential": "Создать учётные данные…",
@@ -2763,6 +2767,19 @@
     "patterns_count_many": "{{count}} шаблонов",
     "patterns_count_other": "{{count}} шаблона",
     "journal_on": "пишется, {{days}} дн.",
-    "journal_off": "выключен"
+    "journal_off": "выключен",
+    "tab_validations": "Сборки"
+  },
+  "org_validations": {
+    "title": "Прогоны проверок",
+    "description": "Все validation Job'ы репозиториев организации, новые сверху. Репозиторий открывает лог самого Job'а; лог читается с момента старта и обновляется, пока Job выполняется.",
+    "status": "Статус",
+    "status_all": "Все",
+    "status_running": "Выполняются",
+    "status_succeeded": "Успешные",
+    "status_failed": "С ошибкой",
+    "status_cancelled": "Отменённые",
+    "loading": "Загружаю прогоны проверок…",
+    "empty": "Под этот фильтр прогонов нет."
   }
 }
