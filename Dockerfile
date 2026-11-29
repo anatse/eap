@@ -178,10 +178,15 @@ RUN mkdir -p /rootfs/usr/lib && cp -a /usr/lib/git-core /rootfs/usr/lib/git-core
 # dir at boot (`std::env::temp_dir()`, which reads `$TMPDIR`/falls back
 # to `/tmp`) and panics if it doesn't exist. Found by hand, running the
 # built image for real, not assumed.
-# This runs inside the exact rootfs copied into both server runtime images. `ssh -V` opens
-# /dev/null while printing its version, and the scratch rootfs has no /dev at all; the build check
-# therefore gives it an ordinary empty file and removes the temporary /dev afterwards, so the
-# runtime image keeps relying on the container runtime's own /dev mount.
+# This runs inside the exact rootfs copied into both server runtime images. `ssh` resolves the
+# current uid through `/etc/passwd` before it prints its version ("No user exists for uid 0" when
+# there is no passwd file at all), and it opens /dev/null while starting up. The scratch rootfs has
+# neither, so this check ships the minimal root account the runtime user needs and gives the check
+# a temporary ordinary /dev/null, removed afterwards: the runtime image keeps relying on the
+# container runtime's own /dev mount.
+RUN mkdir -p /rootfs/etc && \
+    printf 'root:x:0:0:root:/root:/bin/sh\n' > /rootfs/etc/passwd && \
+    printf 'root:x:0:\n' > /rootfs/etc/group
 RUN mkdir -p /rootfs/tmp /rootfs/data /rootfs/dev && \
     : > /rootfs/dev/null && \
     chroot /rootfs /usr/bin/ssh -V && \
