@@ -129,7 +129,7 @@ export function CommitDiffPage() {
           not signal. */}
       {checkRuns && checkRuns.length > 0 && (
         <div className="mb-4">
-          <CheckRunsPanel checkRuns={checkRuns} />
+          <CheckRunsPanel repoId={repoId} checkRuns={checkRuns} />
         </div>
       )}
 

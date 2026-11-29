@@ -636,7 +636,7 @@ export function MergeRequestDetailPage() {
             </TabsContent>
 
             <TabsContent value="builds">
-              <CheckRunsPanel checkRuns={checkRuns} onRerun={() => rerunVerification()} />
+              <CheckRunsPanel repoId={repoId} checkRuns={checkRuns} onRerun={() => rerunVerification()} />
               <MrValidationsPanel repoId={repoId} mrId={mrId} />
             </TabsContent>
 
