@@ -102,6 +102,22 @@ impl AvailabilityMetrics {
         self.identity_state_stale.store(stale, Ordering::Relaxed);
     }
 
+    pub fn observe_mirror_sync_duration(&self, direction: MirrorSyncDirection, duration: Duration) {
+        let mut histograms = self.mirror_sync_durations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let histogram = match direction {
+            MirrorSyncDirection::Pull => &mut histograms.pull,
+            MirrorSyncDirection::Push => &mut histograms.push,
+        };
+        let seconds = duration.as_secs_f64();
+        histogram.count = histogram.count.saturating_add(1);
+        histogram.sum_seconds += seconds;
+        for (count, bound) in histogram.buckets.iter_mut().zip(MIRROR_SYNC_DURATION_BUCKETS) {
+            if seconds <= bound {
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
     // OperationClass exhaustively maps into the fixed count array.
     #[allow(clippy::indexing_slicing)]
     pub fn observe(&self, class: OperationClass, successful: bool) {
