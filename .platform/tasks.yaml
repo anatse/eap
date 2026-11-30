@@ -106,7 +106,7 @@ tasks:
     type: test
     contexts: [ci/mirror-sync-slot-leases]
     services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--", "--exact", "mirror_concurrency::tests::host_slot_limit_is_shared_across_limiter_instances"]
+    command: ["cargo", "test", "--locked", "-p", "server", "mirror_concurrency::tests"]
   - id: architecture-conformance
     type: test
     contexts: [architecture/conformance]

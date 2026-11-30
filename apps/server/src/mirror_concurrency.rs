@@ -116,7 +116,7 @@ impl MirrorSyncLimiter {
         }
 
         transaction.commit().await.map_err(|error| Error::Other(format!("failed to commit mirror slot lease: {error}")))?;
-        Ok(Some(MirrorSyncLease { pool: self.pool.clone(), lease_id, mirror_id, slots: acquired }))
+        Ok(Some(MirrorSyncLease { pool: self.pool.clone(), lease_id, slots: acquired }))
     }
 
     pub async fn acquire_wait(
@@ -137,7 +137,6 @@ impl MirrorSyncLimiter {
 pub struct MirrorSyncLease {
     pool: PgPool,
     lease_id: Uuid,
-    mirror_id: Uuid,
     slots: Vec<(String, i32)>,
 }
 
@@ -192,7 +191,11 @@ impl MirrorSyncLease {
 fn host_key(remote_url: &str) -> String {
     if let Ok(url) = Url::parse(remote_url) {
         if let Some(host) = url.host_str() {
-            let port = url.port_or_known_default().map(|port| format!(":{port}")).unwrap_or_default();
+            let port = url
+                .port_or_known_default()
+                .or_else(|| (url.scheme() == "ssh").then_some(22))
+                .map(|port| format!(":{port}"))
+                .unwrap_or_default();
             return format!("{}{}", host.to_ascii_lowercase(), port);
         }
     }
@@ -213,21 +216,27 @@ fn host_key(remote_url: &str) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
-    use super::MirrorSyncLimiter;
+    use super::{host_key, MirrorSyncLimiter};
     use common::SecretId;
     use sqlx::PgPool;
     use std::sync::Arc;
     use tokio::task::JoinSet;
     use uuid::Uuid;
 
-    async fn concurrent_claims(pool: PgPool, host_limit: usize, credential_ids: Vec<Option<Uuid>>) -> usize {
-        let first = Arc::new(MirrorSyncLimiter::new(pool.clone(), 32, host_limit, 2));
-        let second = Arc::new(MirrorSyncLimiter::new(pool, 32, host_limit, 2));
+    async fn concurrent_claims(
+        pool: PgPool,
+        global_limit: usize,
+        host_limit: usize,
+        remote_urls: Vec<String>,
+        credential_ids: Vec<Option<Uuid>>,
+    ) -> usize {
+        let first = Arc::new(MirrorSyncLimiter::new(pool.clone(), global_limit, host_limit, 2));
+        let second = Arc::new(MirrorSyncLimiter::new(pool, global_limit, host_limit, 2));
         let mut workers = JoinSet::new();
-        for (index, credential_id) in credential_ids.into_iter().enumerate() {
+        for (index, (remote_url, credential_id)) in remote_urls.into_iter().zip(credential_ids).enumerate() {
             let limiter = if index % 2 == 0 { first.clone() } else { second.clone() };
             workers.spawn(async move {
-                limiter.acquire(Uuid::new_v4(), "git@github.com:org/repo.git", credential_id.map(SecretId::new)).await
+                limiter.acquire(Uuid::new_v4(), &remote_url, credential_id.map(SecretId::new)).await
             });
         }
         let mut leases = Vec::new();
@@ -247,9 +256,23 @@ mod tests {
 
     #[tokio::test]
     async fn host_slot_limit_is_shared_across_limiter_instances() {
+        assert_eq!(
+            host_key("ssh://git@github.com/org/repo.git"),
+            host_key("git@github.com:org/repo.git"),
+            "equivalent SSH remote forms must share one host slot pool"
+        );
         let pool = test_support::ephemeral_db_pool().await;
         let credentials = (0..8).map(|_| Some(Uuid::new_v4())).collect();
-        assert_eq!(concurrent_claims(pool, 2, credentials).await, 2);
+        let remotes = vec!["git@github.com:org/repo.git".to_string(); 8];
+        assert_eq!(concurrent_claims(pool, 32, 2, remotes, credentials).await, 2);
+    }
+
+    #[tokio::test]
+    async fn global_slot_limit_is_shared_across_limiter_instances() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let credentials = (0..8).map(|_| Some(Uuid::new_v4())).collect();
+        let remotes = (0..8).map(|index| format!("https://host{index}.example/repo.git")).collect();
+        assert_eq!(concurrent_claims(pool, 2, 32, remotes, credentials).await, 2);
     }
 
     #[tokio::test]
@@ -258,8 +281,9 @@ mod tests {
         let limiter = MirrorSyncLimiter::new(pool.clone(), 32, 32, 1);
         let credential = SecretId::new(Uuid::new_v4());
         let mut leases = Vec::new();
-        for _ in 0..3 {
-            match limiter.acquire(Uuid::new_v4(), "https://example.invalid/repo.git", Some(credential)).await {
+        for index in 0..3 {
+            let remote = format!("https://host{index}.example/repo.git");
+            match limiter.acquire(Uuid::new_v4(), &remote, Some(credential)).await {
                 Ok(Some(lease)) => leases.push(lease),
                 Ok(None) => {}
                 Err(error) => panic!("claiming slots should succeed: {error}"),
