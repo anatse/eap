@@ -695,6 +695,9 @@ mod tests {
             jail.set_env("APP_MIRROR_FAILURE_BACKOFF_BASE_SECS", "17");
             jail.set_env("APP_MIRROR_FAILURE_BACKOFF_MAX_SECS", "61");
             jail.set_env("APP_MIRROR_SCHEDULER_INTERVAL_SECS", "23");
+            jail.set_env("APP_MIRROR_SYNC_GLOBAL_CONCURRENCY", "12");
+            jail.set_env("APP_MIRROR_SYNC_HOST_CONCURRENCY", "3");
+            jail.set_env("APP_MIRROR_SYNC_CREDENTIAL_CONCURRENCY", "1");
             jail.set_env("APP_INTELLIGENCE_BACKFILL_MODE", "off");
             jail.set_env("APP_OUTBOX_MIN_IDLE_INTERVAL_MS", "100");
             jail.set_env("APP_OUTBOX_MAX_IDLE_INTERVAL_MS", "1500");
