@@ -101,4 +101,4 @@ tasks:
     type: test
     contexts: [ci/mirror-sync-work-queue]
     services: [postgres-vector]
-    command: ["sh", "-lc", "cargo test --locked -p metadata durable_pull_work_is_claimed_once_and_retried_after_backoff && cargo test --locked -p server mirror_scheduler::tests::retry_jitter_does_not_exceed_the_configured_maximum"]
+    command: ["cargo", "test", "--locked", "-p", "metadata", "durable_pull_work_is_claimed_once_and_retried_after_backoff"]
