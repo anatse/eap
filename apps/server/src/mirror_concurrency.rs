@@ -46,8 +46,8 @@ impl MirrorSyncLimiter {
         credential_id: Option<Uuid>,
     ) -> Result<Option<MirrorSyncLease>> {
         let mut scopes = vec![
-            ("00:global".to_string(), self.global_limit),
-            (format!("10:host:{}", host_key(remote_url)), self.host_limit),
+            ("00:global".to_string(), self.limits.global.load(Ordering::Relaxed)),
+            (format!("10:host:{}", host_key(remote_url)), self.limits.host.load(Ordering::Relaxed)),
         ];
         if let Some(credential_id) = credential_id {
             scopes.push((format!("20:credential:{credential_id}"), self.credential_limit));
