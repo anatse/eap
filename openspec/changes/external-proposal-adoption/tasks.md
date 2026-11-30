@@ -1,0 +1,3 @@
+# План — adoption поздних merged amendments
+
+- [ ] 1.1 Выбирать подтверждённый pin для позднего merged amendment, сохраняя initial conversation approval и существующие task rows (Sonnet; REQ-MAR-017; доказательство: интеграционный прогон на настоящих proposal MR, amendment MR и tasks.md: snapshot с 6.x проходит; исходный approval остаётся проверенным; изменение после merge блокируется; существующие done статусы и связи остаются; ловушка: берётся approved commit первого proposal или тест использует синтетический tasks.md вместо содержимого merge commit).
