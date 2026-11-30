@@ -15,6 +15,7 @@ use crate::Ref;
 use async_trait::async_trait;
 use common::{Error, Oid, RepoId, Result};
 use storage::{RepositoryStorage, FORK_NETWORK_MARKER_FILE, REPLICATION_CONFIG_FILE};
+use std::time::Duration;
 
 const MIRROR_GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
 
