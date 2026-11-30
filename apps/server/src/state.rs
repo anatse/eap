@@ -106,6 +106,8 @@ pub struct AppState {
     /// `branch_protection` is one rather than living on `metadata`
     /// directly.
     pub mirrors: Arc<dyn MirrorRepository>,
+    /// Cluster-wide PostgreSQL slot leases for bounded mirror sync concurrency.
+    pub mirror_sync_limiter: Arc<crate::mirror_concurrency::MirrorSyncLimiter>,
     /// `merge_request` rows (P2-4) — read from and written through
     /// `merge_requests.rs`'s REST handlers, the same "handlers depend on
     /// the trait, never the concrete Postgres impl" shape every other
