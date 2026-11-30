@@ -2,23 +2,41 @@
 use common::{Error, Result};
 use reqwest::Url;
 use sqlx::PgPool;
-use std::time::Duration;
+use std::{sync::{atomic::{AtomicUsize, Ordering}, Arc}, time::Duration};
 use uuid::Uuid;
 
 const SLOT_LEASE_TTL: Duration = Duration::from_secs(300);
 const SLOT_RENEW_INTERVAL: Duration = Duration::from_secs(60);
 
+#[derive(Default)]
+struct MirrorSyncLimits {
+    global: AtomicUsize,
+    host: AtomicUsize,
+    credential: AtomicUsize,
+}
+
 #[derive(Clone)]
 pub struct MirrorSyncLimiter {
     pool: PgPool,
-    global_limit: usize,
-    host_limit: usize,
-    credential_limit: usize,
+    limits: Arc<MirrorSyncLimits>,
 }
 
 impl MirrorSyncLimiter {
     pub fn new(pool: PgPool, global_limit: usize, host_limit: usize, credential_limit: usize) -> Self {
-        Self { pool, global_limit, host_limit, credential_limit }
+        Self {
+            pool,
+            limits: Arc::new(MirrorSyncLimits {
+                global: AtomicUsize::new(global_limit),
+                host: AtomicUsize::new(host_limit),
+                credential: AtomicUsize::new(credential_limit),
+            }),
+        }
+    }
+
+    pub fn configure(&self, global_limit: usize, host_limit: usize, credential_limit: usize) {
+        self.limits.global.store(global_limit, Ordering::Relaxed);
+        self.limits.host.store(host_limit, Ordering::Relaxed);
+        self.limits.credential.store(credential_limit, Ordering::Relaxed);
     }
 
     pub async fn acquire(
