@@ -254,4 +254,5 @@
     <include file="0233-mirror-sync-history.sql" relativeToChangelogFile="true"/>
     <include file="0234-advisor-write-test-purpose.sql" relativeToChangelogFile="true"/>
     <include file="0235-dyn-system-param.sql" relativeToChangelogFile="true"/>
+    <include file="0236-mirror-sync-work-queue.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
