@@ -472,6 +472,13 @@ mod tests {
         mirrors.create_mirror(id, repo_id, MirrorDirection::Pull, "https://example.invalid/upstream.git", None).await.unwrap();
 
         let now = Utc::now() + chrono::Duration::seconds(1);
+        sqlx::query("UPDATE mirror_sync_work SET due_at = $1 WHERE mirror_id <> $2 AND direction = 'pull'")
+            .bind(now + chrono::Duration::days(1))
+            .bind(id)
+            .execute(&mirrors.pool)
+            .await
+            .unwrap();
+
         let lease_until = now + chrono::Duration::minutes(5);
         let (left_claim, right_claim) = tokio::join!(
             mirrors.claim_due_pull_work(now, lease_until, 8),
