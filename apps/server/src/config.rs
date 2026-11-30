@@ -295,11 +295,11 @@ pub struct AppConfig {
     /// and database/network pressure profiles.
     pub mirror_scheduler_interval_secs: u64,
     /// Cluster-wide concurrent mirror operations, coordinated through PostgreSQL slot leases.
-    pub mirror_sync_global_concurrency: usize;
+    pub mirror_sync_global_concurrency: usize,
     /// Concurrent mirror operations to one normalized external host across all nodes.
-    pub mirror_sync_host_concurrency: usize;
+    pub mirror_sync_host_concurrency: usize,
     /// Concurrent mirror operations using one credential across all nodes.
-    pub mirror_sync_credential_concurrency: usize;
+    pub mirror_sync_credential_concurrency: usize,
     /// Phase 5 (P5-4, `ARCHITECTURE.md` §4.7's own geo-replication
     /// sketch): `"primary"` (the default — every existing deployment
     /// keeps behaving exactly as before) or `"read_replica"`. A
