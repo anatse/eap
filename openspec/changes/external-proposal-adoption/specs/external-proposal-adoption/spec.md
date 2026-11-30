@@ -1,25 +1,25 @@
-# Внешние OpenSpec changes: adoption по merged MR
+# Adoption поздних merged amendments OpenSpec change
 
 ## Purpose
 
-Разрешить материализовать задачи внешне авторских OpenSpec changes по доказанному merge-коммиту, сохраняя conversational approval для изменений, созданных из внутреннего intent/spec диалога.
+Материализовать актуальную полную версию OpenSpec change по проверенному Git snapshot позднего merged amendment, сохраняя точное одобрение его исходного conversational proposal и защиту от последующих изменений.
 
 ## Requirements
 
-### Adoption внешнего change по provenance merged MR
+### Adoption использует подтверждённый source snapshot позднего amendment
 <!-- id: REQ-MAR-017 -->
 
-Система MUST определять наличие внутреннего intent/spec provenance до применения правила conversational approval. Если change создан из внутреннего разговора, система MUST требовать одобрение точной пары intent/spec SHA и проверять, что approved commit входит в merge. Если change пришёл из внешнего proposal MR и внутреннего conversation provenance нет, система MUST проверять, что связанный MR слит и что его merge commit содержит change; система MUST использовать версию `tasks.md` на этом merge commit как pin для adoption. Если текущий сохранённый `tasks.md` не совпадает с версией на merge commit, система MUST вернуть `source_out_of_sync`; последующая правка внешнего change требует нового merged MR. Система MUST NOT создавать фиктивные conversation approvals для внешнего change.
+Система MUST сохранять исходное conversational approval на точной паре intent/spec SHA и проверять, что approved commit исходного proposal входит в его merge. Если тот же OpenSpec change позднее изменён через merged MR, который содержит полный файл `tasks.md`, система MUST учитывать этот MR как отдельный подтверждённый источник amendment и MUST использовать его merge snapshot для adoption задач вместо устаревшего approved commit исходного proposal. Система MUST проверять связь MR, merge commit и change path, а также совпадение сохранённого `tasks.md` с файлом на выбранном SHA. Если файл изменён после последнего подтверждённого snapshot, система MUST вернуть `source_out_of_sync` до нового merged amendment. Система MUST NOT создавать synthetic conversation approvals и MUST NOT удалять либо пересоздавать уже принятые задачи при выборе нового pin.
 
-#### Сценарий: внешний merged change без внутреннего диалога
-- **WHEN** OpenSpec change привязан к merged MR, его merge commit содержит change, и у change нет внутренней intent/spec provenance
-- **THEN** preview и adoption используют tasks.md на merge commit без отдельного conversational approval
-- **AND** identity называет внешний MR и merge commit
+#### Сценарий: поздний merged amendment расширил tasks.md
+- **WHEN** исходный proposal был одобрен и слит, а поздний MR с полным tasks.md этого change также слит
+- **THEN** preview и adoption закрепляют подтверждённый snapshot позднего amendment
+- **AND** исходный approved intent/spec и commit остаются записаны и проверяемы
 
-#### Сценарий: внутренний change сохраняет approval fence
-- **WHEN** OpenSpec change имеет внутреннюю intent/spec provenance
-- **THEN** adoption требует approval точной пары SHA и проверяет включение approved commit в merge
+#### Сценарий: post-merge правка после amendment
+- **WHEN** сохранённый tasks.md отличается от файла на последнем подтверждённом amendment merge commit
+- **THEN** preview возвращает source_out_of_sync до нового merged amendment
 
-#### Сценарий: change изменён после внешнего merge
-- **WHEN** сохранённый tasks.md отличается от версии на подтверждённом merge commit
-- **THEN** preview возвращает source_out_of_sync до нового merged MR
+#### Сценарий: обновление pin сохраняет уже выполненные задачи
+- **WHEN** новый pin содержит ранее принятый tasks.md плюс добавленные задачи
+- **THEN** materialization добавляет новые строки без удаления статусов done и существующих связей

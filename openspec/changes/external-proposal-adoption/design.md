@@ -1,17 +1,17 @@
-# Дизайн: adoption внешних OpenSpec changes
+# Дизайн: adoption поздних merged amendments
 
 ## Контекст
 
-Текущий fence начинает с `change.created_from_sha`. Доказательство внутреннего proposal извлекается через provenance-событие conversation; при отсутствии такого события система возвращает fallback identity `created_from_sha`. Для внешнего MR этот путь не связывает change с его merge-коммитом, поэтому последующая версия `tasks.md` не может быть закреплена корректным источником.
+Исходный proposal change может пройти внутреннее одобрение и затем получить отдельную принятую MR-дельту. Для `repository-mirrors` первоначальный approved commit `2de43636…` содержит задачи 1–5. Отдельный merged amendment MR `80f40985-d194-4a61-b739-3b039a6cc172` с commit `f79da238…` расширил tasks.md до среза 6; полный tasks.md на этом snapshot содержит 16 задач. Текущий fence выбирает initial conversation approval по slug и игнорирует позднюю Git-историю amendment.
 
-## Решение
+## Решение D1
 
-D1. Определять источник change по сохранённому provenance: внутренний intent/spec conversation либо внешний merged proposal MR. Требовать точного human approval только в первом случае. Для внешнего источника разрешать adoption на подтверждённом merge commit связанного MR, при условии что именно этот коммит содержит соответствующий change. Pin и хэш tasks.md записывать в identity. Изменение tasks.md после merge оставлять блокером до нового merged MR.
+Хранить отдельно provenance исходного proposal и provenance каждого позднего amendment. Исходный proposal остаётся привязан к точному одобренному intent/spec и его approved commit. Для adoption полной версии change выбирать наиболее поздний подтверждённый source snapshot, который содержит полный текущий proposal/spec/tasks набор; merged MR, изменивший change, является подтверждением amendment. Проверять связь merge commit и source snapshot, точный change path и хэш полного tasks.md. Поздняя правка после последнего принятого snapshot остаётся блокером до следующего merged amendment.
 
 ## Ограничения
 
-Не ослаблять проверку внутренних approvals, не принимать незлитый MR, не доверять текущей вершине ветки вместо merge commit, не создавать approval rows автоматически. Источник должен быть доказан repository change provenance и Git ancestry.
+Не снимать approval fence с исходного conversational proposal, не использовать движущуюся ветку вместо commit, не принимать незлитый MR и не создавать approval rows автоматически. Принятые задачи и статусы существующего repository change не пересоздавать и не усекать.
 
 ## Проверка
 
-Интеграционные проверки используют настоящий OpenSpec `tasks.md` и MR/merge commit: внешний merged change без conversation provenance проходит preview/apply; внутренний change без точного approval блокируется; обновление tasks.md после merge снова даёт `source_out_of_sync`.
+Интеграционные тесты используют исходный proposal commit, настоящий merged amendment MR и настоящий tasks.md на merge commit: исходный approval остаётся проверяемым; amendment с задачами 6.1–6.9 проходит preview/apply на соответствующем source snapshot; post-merge изменение файла снова даёт `source_out_of_sync`; существующие done task rows и связи сохраняются.

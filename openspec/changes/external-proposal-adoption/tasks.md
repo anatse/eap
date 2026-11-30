@@ -1,3 +1,3 @@
-# План — внешние OpenSpec changes
+# План — adoption поздних merged amendments
 
-- [ ] 1.1 Добавить provenance-based adoption для внешнего merged MR, не ослабляя точный approval fence внутренних изменений (Sonnet; REQ-MAR-017; доказательство: интеграционные тесты на настоящем tasks.md и MR: внешний change без conversation provenance проходит на merge SHA; внутренний без точного approval остаётся заблокирован; изменение tasks.md после merge блокируется; ловушка: тест проверяет синтетическую строку вместо файла на merge commit).
+- [ ] 1.1 Выбирать подтверждённый pin для позднего merged amendment, сохраняя initial conversation approval и существующие task rows (Sonnet; REQ-MAR-017; доказательство: интеграционный прогон на настоящих proposal MR, amendment MR и tasks.md: snapshot с 6.x проходит; исходный approval остаётся проверенным; изменение после merge блокируется; существующие done статусы и связи остаются; ловушка: берётся approved commit первого proposal или тест использует синтетический tasks.md вместо содержимого merge commit).
