@@ -191,11 +191,7 @@ impl MirrorSyncLease {
 fn host_key(remote_url: &str) -> String {
     if let Ok(url) = Url::parse(remote_url) {
         if let Some(host) = url.host_str() {
-            let port = url
-                .port_or_known_default()
-                .or_else(|| (url.scheme() == "ssh").then_some(22))
-                .map(|port| format!(":{port}"))
-                .unwrap_or_default();
+            let port = url.port_or_known_default().map(|port| format!(":{port}")).unwrap_or_default();
             return format!("{}{}", host.to_ascii_lowercase(), port);
         }
     }
