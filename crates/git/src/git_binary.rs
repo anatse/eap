@@ -2097,7 +2097,7 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         let mut command = tokio::process::Command::new(&self.git_binary);
         command.args(&args).current_dir(&dir);
         let _auth_files = configure_remote_auth(&mut command, &creds, remote_url)?;
-        let output = command.output().await?;
+        let output = run_mirror_command(&mut command).await?;
         if !output.status.success() {
             return Err(Error::Other(format!("git push to {url} from {dir:?} failed: {}", sanitized_git_error(&String::from_utf8_lossy(&output.stderr), remote_url, &creds))));
         }
