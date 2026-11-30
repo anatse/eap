@@ -721,6 +721,9 @@ mod tests {
             assert_eq!(cfg.mirror_failure_backoff_base_secs, 17);
             assert_eq!(cfg.mirror_failure_backoff_max_secs, 61);
             assert_eq!(cfg.mirror_scheduler_interval_secs, 23);
+            assert_eq!(cfg.mirror_sync_global_concurrency, 12);
+            assert_eq!(cfg.mirror_sync_host_concurrency, 3);
+            assert_eq!(cfg.mirror_sync_credential_concurrency, 1);
             assert_eq!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off);
             assert_eq!(cfg.outbox_min_idle_interval_ms, 100);
             assert_eq!(cfg.outbox_max_idle_interval_ms, 1500);
