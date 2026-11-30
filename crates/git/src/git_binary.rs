@@ -16,6 +16,16 @@ use async_trait::async_trait;
 use common::{Error, Oid, RepoId, Result};
 use storage::{RepositoryStorage, FORK_NETWORK_MARKER_FILE, REPLICATION_CONFIG_FILE};
 
+const MIRROR_GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
+
+async fn run_mirror_command(command: &mut tokio::process::Command) -> Result<std::process::Output> {
+    command.kill_on_drop(true);
+    match tokio::time::timeout(MIRROR_GIT_COMMAND_TIMEOUT, command.output()).await {
+        Ok(output) => output.map_err(Error::from),
+        Err(_) => Err(Error::Other("git mirror command timed out".into())),
+    }
+}
+
 /// `git`'s own well-known empty-tree object id — the hash of a tree with
 /// zero entries, content-addressed so it's identical in every git
 /// repository ever created, and every real git implementation (canonical
