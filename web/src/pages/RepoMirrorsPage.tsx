@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, CheckCircle2, GitFork, History, Plus, Unlink, XCircle } from "lucide-react";
+import { AlertCircle, CheckCircle2, GitFork, History, KeyRound, Pencil, Plus, Unlink, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
-import { createMirror, createMirrorCredential, deleteMirror, getRepo, listMirrorCredentials, listMirrors, listMirrorSyncs, type MirrorCredentialInfo, type MirrorInfo, type MirrorSyncAttempt } from "@/api";
+import { createMirror, createMirrorCredential, deleteMirror, getRepo, listMirrorCredentials, listMirrors, listMirrorSyncs, revokeMirrorCredential, updateMirrorCredential, type MirrorCredentialInfo, type MirrorInfo, type MirrorSyncAttempt } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -26,6 +26,7 @@ export function RepoMirrorsPage() {
   const [mirrors, setMirrors] = useState<MirrorInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [credentialsOpen, setCredentialsOpen] = useState(false);
   const [detaching, setDetaching] = useState<string | null>(null);
   const [orgId, setOrgId] = useState<string | null>(null);
   const [historyFor, setHistoryFor] = useState<string | null>(null);
@@ -92,10 +93,16 @@ export function RepoMirrorsPage() {
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
-        <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
-          <Plus className="size-3.5" />
-          {t("repo_mirrors_page.new_mirror")}
-        </Button>
+        <div className="flex shrink-0 items-center gap-2">
+          {orgId && <Button variant="outline" size="sm" onClick={() => setCredentialsOpen(true)}>
+            <KeyRound className="size-3.5" />
+            {t("repo_mirrors_page.manage_credentials")}
+          </Button>}
+          <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
+            <Plus className="size-3.5" />
+            {t("repo_mirrors_page.new_mirror")}
+          </Button>
+        </div>
       </div>
 
       {error && (
@@ -158,6 +165,7 @@ export function RepoMirrorsPage() {
         </li>)}</ul>}
       </Card>}
 
+      <CredentialManagementDialog orgId={orgId} open={credentialsOpen} onOpenChange={setCredentialsOpen} />
       <CreateMirrorDialog repoId={repoId} orgId={orgId} open={createOpen} onOpenChange={setCreateOpen} onCreated={load} />
     </div>
   );
@@ -191,6 +199,176 @@ function SyncStatusBadge({ status }: { status?: string }) {
       <CheckCircle2 className="size-3.5" />
       {status}
     </Badge>
+  );
+}
+
+function CredentialManagementDialog({
+  orgId,
+  open,
+  onOpenChange,
+}: {
+  orgId: string | null;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const [credentials, setCredentials] = useState<MirrorCredentialInfo[]>([]);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [label, setLabel] = useState("");
+  const [kind, setKind] = useState<"https_token" | "https_username_password" | "ssh_key">("https_token");
+  const [token, setToken] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [privateKey, setPrivateKey] = useState("");
+  const [knownHostsValue, setKnownHostsValue] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  async function loadCredentials() {
+    if (!orgId) return;
+    try {
+      setCredentials(await listMirrorCredentials(orgId));
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  useEffect(() => {
+    if (open) void loadCredentials();
+  }, [open, orgId]);
+
+  function clearEditor() {
+    setEditingId(null);
+    setLabel("");
+    setKind("https_token");
+    setToken("");
+    setUsername("");
+    setPassword("");
+    setPrivateKey("");
+    setKnownHostsValue("");
+  }
+
+  function editCredential(credential: MirrorCredentialInfo) {
+    setEditingId(credential.id);
+    setLabel(credential.label);
+    setKind(credential.kind as typeof kind);
+    setToken("");
+    setUsername("");
+    setPassword("");
+    setPrivateKey("");
+    setKnownHostsValue("");
+    setError(null);
+  }
+
+  async function saveCredential() {
+    if (!orgId || !editingId) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const input: Record<string, string> = { kind, label: label.trim() };
+      if (kind === "https_token") input.token = token;
+      if (kind === "https_username_password") {
+        input.username = username;
+        input.password = password;
+      }
+      if (kind === "ssh_key") {
+        input.private_key = privateKey;
+        input.known_hosts = knownHostsValue;
+      }
+      await updateMirrorCredential(orgId, editingId, input);
+      clearEditor();
+      await loadCredentials();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+      setToken("");
+      setPassword("");
+      setPrivateKey("");
+    }
+  }
+
+  async function revokeCredential(credential: MirrorCredentialInfo) {
+    if (!orgId || !credential.active) return;
+    if (!window.confirm(t("repo_mirrors_page.revoke_confirm", { label: credential.label }))) return;
+    setError(null);
+    try {
+      await revokeMirrorCredential(orgId, credential.id);
+      await loadCredentials();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => { if (!next) clearEditor(); onOpenChange(next); }}>
+      <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
+        <DialogHeader><DialogTitle>{t("repo_mirrors_page.manage_credentials")}</DialogTitle></DialogHeader>
+        {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
+        {orgId === null ? <p className="text-sm text-muted-foreground">{t("repo_mirrors_page.no_org_credentials")}</p> : (
+          <>
+            <ul className="divide-y rounded-md border">
+              {credentials.map((credential) => (
+                <li key={credential.id} className="flex flex-wrap items-center gap-2 px-3 py-3 text-sm">
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-medium">{credential.label}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {credential.kind} · {credential.active ? t("repo_mirrors_page.credential_active") : t("repo_mirrors_page.credential_revoked")}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      {t("repo_mirrors_page.credential_created", { date: new Date(credential.created_at).toLocaleString(i18n.language) })}
+                      {" · "}
+                      {t("repo_mirrors_page.credential_updated", { date: new Date(credential.updated_at).toLocaleString(i18n.language) })}
+                    </p>
+                  </div>
+                  <Button variant="outline" size="sm" onClick={() => editCredential(credential)}>
+                    <Pencil className="size-3.5" /> {t("repo_mirrors_page.rotate_credential")}
+                  </Button>
+                  <Button variant="ghost" size="sm" disabled={!credential.active} onClick={() => void revokeCredential(credential)}>
+                    {t("repo_mirrors_page.revoke_credential")}
+                  </Button>
+                </li>
+              ))}
+              {credentials.length === 0 && <li className="px-3 py-4 text-center text-sm text-muted-foreground">{t("repo_mirrors_page.no_saved_credentials")}</li>}
+            </ul>
+            {editingId && (
+              <div className="flex flex-col gap-3 rounded-md border p-3" aria-label={t("repo_mirrors_page.rotate_credential")}>
+                <p className="text-sm font-medium">{t("repo_mirrors_page.rotate_secret_hint")}</p>
+                <Input value={label} onChange={(event) => setLabel(event.target.value)} placeholder={t("repo_mirrors_page.credential_label")} />
+                <select className="rounded-md border bg-background p-2" value={kind} onChange={(event) => setKind(event.target.value as typeof kind)}>
+                  <option value="https_token">HTTPS token</option>
+                  <option value="https_username_password">HTTPS username/password</option>
+                  <option value="ssh_key">SSH private key</option>
+                </select>
+                {kind === "https_username_password" && <Input value={username} onChange={(event) => setUsername(event.target.value)} placeholder={t("repo_mirrors_page.username")} autoComplete="off" />}
+                {kind === "ssh_key" ? (
+                  <>
+                    <textarea className="min-h-24 rounded-md border bg-background p-2 font-mono text-sm" value={privateKey} onChange={(event) => setPrivateKey(event.target.value)} placeholder={t("repo_mirrors_page.private_key")} autoComplete="new-password" />
+                    <textarea className="min-h-20 rounded-md border bg-background p-2 font-mono text-sm" value={knownHostsValue} onChange={(event) => setKnownHostsValue(event.target.value)} placeholder={t("repo_mirrors_page.known_hosts")} />
+                  </>
+                ) : (
+                  <Input
+                    type="password"
+                    autoComplete="new-password"
+                    value={kind === "https_token" ? token : password}
+                    onChange={(event) => kind === "https_token" ? setToken(event.target.value) : setPassword(event.target.value)}
+                    placeholder={kind === "https_token" ? t("repo_mirrors_page.token") : t("repo_mirrors_page.password")}
+                  />
+                )}
+                <div className="flex justify-end gap-2">
+                  <Button variant="ghost" onClick={clearEditor}>{t("common.cancel")}</Button>
+                  <Button onClick={() => void saveCredential()} disabled={saving || !label.trim() || (kind === "https_token" ? !token : kind === "https_username_password" ? !username.trim() || !password : !privateKey || !knownHostsValue.trim())}>
+                    {saving ? t("repo_mirrors_page.saving_credential") : t("repo_mirrors_page.save_credential")}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+        <DialogFooter><Button variant="outline" onClick={() => onOpenChange(false)}>{t("common.close")}</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
