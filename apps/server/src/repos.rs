@@ -754,7 +754,20 @@ pub async fn import_repo(State(state): State<AppState>, headers: HeaderMap, Json
         }
     };
     let sync_result = if lease_handle.is_some() {
-        Some(mirror_scheduler::sync_one(&state.db_pool, state.git_backend.as_ref(), state.mirrors.as_ref(), state.secret_store.as_ref(), &mirror).await)
+        match state.mirror_sync_limiter.acquire_wait(mirror_id, &mirror.remote_url, mirror.credentials_secret_id).await {
+            Ok(sync_lease) => {
+                let started = std::time::Instant::now();
+                let result = sync_lease
+                    .run(mirror_scheduler::sync_one(&state.db_pool, state.git_backend.as_ref(), state.mirrors.as_ref(), state.secret_store.as_ref(), &mirror))
+                    .await;
+                state.availability.observe_mirror_sync_duration(crate::availability::MirrorSyncDirection::Pull, started.elapsed());
+                if let Err(error) = sync_lease.release().await {
+                    tracing::warn!(error = %error, repo_id = %repo_id, mirror_id = %mirror_id, "import: failed to release mirror concurrency slots");
+                }
+                Some(result)
+            }
+            Err(error) => Some(Err(error)),
+        }
     } else {
         None
     };
