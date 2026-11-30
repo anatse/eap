@@ -60,6 +60,13 @@ impl MirrorSyncLimiter {
             + chrono::Duration::from_std(SLOT_LEASE_TTL)
                 .map_err(|error| Error::Other(format!("invalid mirror slot lease duration: {error}")))?;
         let mut transaction = self.pool.begin().await.map_err(|error| Error::Other(format!("failed to begin mirror slot lease: {error}")))?;
+        sqlx::query(
+            "DELETE FROM mirror_sync_slot_lease \
+             WHERE lease_id IS NULL AND last_used_at < NOW() - INTERVAL '30 days'",
+        )
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| Error::Other(format!("failed to prune idle mirror concurrency slots: {error}")))?;
         let mut acquired = Vec::with_capacity(scopes.len());
 
         for (scope_key, limit) in &scopes {
