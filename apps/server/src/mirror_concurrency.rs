@@ -153,9 +153,7 @@ impl MirrorSyncLease {
             tokio::select! {
                 result = &mut future => return result,
                 _ = heartbeat.tick() => {
-                    if let Err(error) = self.renew().await {
-                        tracing::warn!(error = %error, mirror_id = %self.mirror_id, "mirror concurrency lease renewal failed");
-                    }
+                    self.renew().await?;
                 }
             }
         }

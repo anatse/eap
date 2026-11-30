@@ -274,8 +274,8 @@ pub async fn run_once_with_backoff(
                 }
                 Ok(None) => {
                     let retry_at = due_at_after(chrono::Utc::now(), Duration::from_secs(5));
-                    if let Err(error) = mirrors.fail_pull_work(mirror.id, retry_at, "repository mirror lease is held").await {
-                        tracing::error!(error = %error, mirror_id = %mirror.id, "mirror scheduler: failed to requeue work after lease contention");
+                    if let Err(error) = mirrors.complete_pull_work(mirror.id, retry_at).await {
+                        tracing::error!(error = %error, mirror_id = %mirror.id, "mirror scheduler: failed to defer work after mirror lease contention");
                     }
                 }
                 Err(error) => {
