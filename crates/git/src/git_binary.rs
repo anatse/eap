@@ -1989,7 +1989,7 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         let mut command = tokio::process::Command::new(&self.git_binary);
         command.args(["-c", "credential.helper=", "--git-dir", ".", "fetch", "--prune", &url, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]).current_dir(&dir);
         let _auth_files = configure_remote_auth(&mut command, &creds, remote_url)?;
-        let output = command.output().await?;
+        let output = run_mirror_command(&mut command).await?;
         if !output.status.success() {
             return Err(Error::Other(format!(
                 "git fetch {} into {dir:?} failed: {}",
