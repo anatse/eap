@@ -102,3 +102,7 @@ tasks:
     contexts: [ci/mirror-sync-work-queue]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "metadata", "durable_pull_work_is_claimed_once_and_retried_after_backoff"]
+  - id: architecture-conformance
+    type: test
+    contexts: [architecture/conformance]
+    command: ["cargo", "run", "--locked", "-p", "xtask", "--", "lint-deps"]
