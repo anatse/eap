@@ -50,7 +50,7 @@ impl MirrorSyncLimiter {
             (format!("10:host:{}", host_key(remote_url)), self.limits.host.load(Ordering::Relaxed)),
         ];
         if let Some(credential_id) = credential_id {
-            scopes.push((format!("20:credential:{credential_id}"), self.credential_limit));
+            scopes.push((format!("20:credential:{credential_id}"), self.limits.credential.load(Ordering::Relaxed)));
         }
         scopes.sort_by(|left, right| left.0.cmp(&right.0));
 
