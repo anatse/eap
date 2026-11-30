@@ -656,6 +656,9 @@ mod tests {
         assert_eq!(cfg.mirror_failure_backoff_base_secs, 900);
         assert_eq!(cfg.mirror_failure_backoff_max_secs, 21600);
         assert_eq!(cfg.mirror_scheduler_interval_secs, 300);
+        assert_eq!(cfg.mirror_sync_global_concurrency, 32);
+        assert_eq!(cfg.mirror_sync_host_concurrency, 4);
+        assert_eq!(cfg.mirror_sync_credential_concurrency, 2);
         assert_eq!(cfg.region_role, "primary");
         assert_eq!(cfg.primary_base_url, None);
         assert!(cfg.strict_org_scoping, "NF-11 has run, so this defaults true now");
