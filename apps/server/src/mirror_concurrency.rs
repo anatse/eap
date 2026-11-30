@@ -1,5 +1,5 @@
 //! PostgreSQL-backed concurrency leases shared by every server node.
-use common::{Error, Result};
+use common::{Error, Result, SecretId};
 use reqwest::Url;
 use sqlx::PgPool;
 use std::{sync::{atomic::{AtomicUsize, Ordering}, Arc}, time::Duration};
@@ -43,7 +43,7 @@ impl MirrorSyncLimiter {
         &self,
         mirror_id: Uuid,
         remote_url: &str,
-        credential_id: Option<Uuid>,
+        credential_id: Option<SecretId>,
     ) -> Result<Option<MirrorSyncLease>> {
         let mut scopes = vec![
             ("00:global".to_string(), self.limits.global.load(Ordering::Relaxed)),
@@ -123,7 +123,7 @@ impl MirrorSyncLimiter {
         &self,
         mirror_id: Uuid,
         remote_url: &str,
-        credential_id: Option<Uuid>,
+        credential_id: Option<SecretId>,
     ) -> Result<MirrorSyncLease> {
         loop {
             if let Some(lease) = self.acquire(mirror_id, remote_url, credential_id).await? {
@@ -214,6 +214,7 @@ fn host_key(remote_url: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::MirrorSyncLimiter;
+    use common::SecretId;
     use sqlx::PgPool;
     use std::sync::Arc;
     use tokio::task::JoinSet;
@@ -226,7 +227,7 @@ mod tests {
         for (index, credential_id) in credential_ids.into_iter().enumerate() {
             let limiter = if index % 2 == 0 { first.clone() } else { second.clone() };
             workers.spawn(async move {
-                limiter.acquire(Uuid::new_v4(), "git@github.com:org/repo.git", credential_id).await
+                limiter.acquire(Uuid::new_v4(), "git@github.com:org/repo.git", credential_id.map(SecretId::new)).await
             });
         }
         let mut leases = Vec::new();
@@ -255,7 +256,7 @@ mod tests {
     async fn credential_slot_limit_is_shared_across_hosts() {
         let pool = test_support::ephemeral_db_pool().await;
         let limiter = MirrorSyncLimiter::new(pool.clone(), 32, 32, 1);
-        let credential = Uuid::new_v4();
+        let credential = SecretId::new(Uuid::new_v4());
         let mut leases = Vec::new();
         for _ in 0..3 {
             match limiter.acquire(Uuid::new_v4(), "https://example.invalid/repo.git", Some(credential)).await {
