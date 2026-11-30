@@ -462,4 +462,37 @@ mod tests {
         let still_there = mirrors.list_mirrors_for_repo(repo_a).await.unwrap();
         assert_eq!(still_there.len(), 1, "the mismatched-repo delete attempt must not have removed it");
     }
+
+    #[tokio::test]
+    async fn durable_pull_work_is_claimed_once_and_retried_after_backoff() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = a_repo(&pool).await;
+        let mirrors = PostgresMirrorRepository::new(pool);
+        let id = Uuid::new_v4();
+        mirrors.create_mirror(id, repo_id, MirrorDirection::Pull, "https://example.invalid/upstream.git", None).await.unwrap();
+
+        let now = Utc::now() + chrono::Duration::seconds(1);
+        let claimed = mirrors.claim_due_pull_work(now, now + chrono::Duration::minutes(5), 8).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].mirror.id, id);
+        assert_eq!(claimed[0].direction, MirrorDirection::Pull);
+        assert_eq!(claimed[0].attempts, 1);
+
+        let duplicate_claim = mirrors.claim_due_pull_work(now, now + chrono::Duration::minutes(5), 8).await.unwrap();
+        assert!(duplicate_claim.is_empty(), "a live work lease must keep another worker from claiming the same item");
+
+        let retry_at = now + chrono::Duration::seconds(30);
+        mirrors.fail_pull_work(id, retry_at, "remote unavailable").await.unwrap();
+        let before_retry = mirrors.claim_due_pull_work(now + chrono::Duration::seconds(2), now + chrono::Duration::minutes(5), 8).await.unwrap();
+        assert!(before_retry.is_empty(), "failed work must remain durable but not become due before its backoff");
+
+        let retried = mirrors.claim_due_pull_work(retry_at + chrono::Duration::seconds(1), retry_at + chrono::Duration::minutes(5), 8).await.unwrap();
+        assert_eq!(retried.len(), 1);
+        assert_eq!(retried[0].attempts, 2);
+
+        let next_run = retry_at + chrono::Duration::minutes(5);
+        mirrors.complete_pull_work(id, next_run).await.unwrap();
+        let before_next_run = mirrors.claim_due_pull_work(retry_at + chrono::Duration::seconds(2), next_run, 8).await.unwrap();
+        assert!(before_next_run.is_empty(), "success schedules the next periodic run");
+    }
 }

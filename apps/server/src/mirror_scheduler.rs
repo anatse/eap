@@ -58,7 +58,7 @@ pub fn spawn_scheduler(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(interval).await;
+            tokio::time::sleep(PULL_QUEUE_POLL_INTERVAL).await;
             run_once_with_backoff(
                 &pool,
                 git_backend.clone(),
@@ -166,6 +166,7 @@ fn retry_delay(consecutive_failures: i32, base: Duration, max: Duration) -> Dura
 
 const PULL_WORKER_COUNT: usize = 16;
 const PULL_WORK_LEASE: Duration = Duration::from_secs(300);
+const PULL_QUEUE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 fn jittered_delay(delay: Duration) -> Duration {
     let base_ms = delay.as_millis().min(u64::MAX as u128) as u64;
