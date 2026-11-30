@@ -20,18 +20,15 @@
 //! already learned twice for pushes; a mirror silently updating refs
 //! with no outbox row would be that exact mistake, one layer up.
 //!
-//! **Scheduling is real but intentionally simple for this phase**: one
-//! flat periodic sweep of every `mirror_config` row
-//! (`MirrorRepository::list_all_mirrors`), not `tokio-cron-scheduler`'s
-//! per-job cron expressions `ARCHITECTURE.md` §4.7's own sketch names —
-//! same scope limit `apps/server::gc`'s own module doc already took for
-//! repository maintenance, recorded rather than assumed away (see
-//! `tasks/phase-3-context.md`'s P3-7 entry).
+//! **Pull work is durable and claimed in batches** from `mirror_sync_work`
+//! with `FOR UPDATE SKIP LOCKED`. A bounded worker pool runs each fetch;
+//! per-mirror leases remain as a second fence across scheduler replicas.
+//! Periodic success schedules the next pull with jitter, and failures retain
+//! the work with capped exponential backoff.
 //!
-//! **Only `pull` mirrors run here.** `push` is real future scope: a
-//! push-mirror is meant to react to `RepositoryUpdated` directly
-//! (§4.7 — a different trigger shape, not a polling sweep), not
-//! something this periodic scheduler should ever drive.
+//! **Push remains event-driven** through `push_mirror_indexer`. This
+//! scheduler only claims pull work; durable push enqueue/retry is handled
+//! by the separate push-queue slice.
 
 use crate::lease;
 use crate::outbox;
@@ -175,6 +172,10 @@ fn jittered_delay(delay: Duration) -> Duration {
     delay.saturating_add(Duration::from_millis(jitter))
 }
 
+fn jittered_backoff_delay(delay: Duration, max: Duration) -> Duration {
+    jittered_delay(delay).min(max)
+}
+
 fn due_at_after(now: chrono::DateTime<chrono::Utc>, delay: Duration) -> chrono::DateTime<chrono::Utc> {
     now + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::MAX)
 }
@@ -227,7 +228,7 @@ pub async fn run_once_with_backoff(
                         }
                         Err(error) => {
                             let backoff = retry_delay(item.attempts, failure_backoff_base, failure_backoff_max);
-                            let retry_at = due_at_after(chrono::Utc::now(), jittered_delay(backoff));
+                            let retry_at = due_at_after(chrono::Utc::now(), jittered_backoff_delay(backoff, failure_backoff_max));
                             if let Err(record_error) = mirrors.fail_pull_work(mirror.id, retry_at, &error.to_string()).await {
                                 tracing::error!(error = %record_error, mirror_id = %mirror.id, "mirror scheduler: failed to retain pull retry");
                             }
@@ -245,7 +246,7 @@ pub async fn run_once_with_backoff(
                 }
                 Err(error) => {
                     let backoff = retry_delay(item.attempts, failure_backoff_base, failure_backoff_max);
-                    let retry_at = due_at_after(chrono::Utc::now(), jittered_delay(backoff));
+                    let retry_at = due_at_after(chrono::Utc::now(), jittered_backoff_delay(backoff, failure_backoff_max));
                     if let Err(record_error) = mirrors.fail_pull_work(mirror.id, retry_at, &error.to_string()).await {
                         tracing::error!(error = %record_error, mirror_id = %mirror.id, "mirror scheduler: failed to retain work after lease error");
                     }
@@ -263,7 +264,7 @@ pub async fn run_once_with_backoff(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
-    use super::retry_delay;
+    use super::{jittered_backoff_delay, retry_delay};
     use std::time::Duration;
 
     #[test]
@@ -275,6 +276,14 @@ mod tests {
         assert_eq!(retry_delay(2, base, max), Duration::from_secs(20));
         assert_eq!(retry_delay(3, base, max), Duration::from_secs(35));
         assert_eq!(retry_delay(31, base, max), Duration::from_secs(35));
+    }
+
+    #[test]
+    fn retry_jitter_does_not_exceed_the_configured_maximum() {
+        let max = Duration::from_millis(10);
+        for _ in 0..64 {
+            assert_eq!(jittered_backoff_delay(Duration::from_secs(30), max), max);
+        }
     }
 
     #[test]
