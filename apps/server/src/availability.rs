@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+use std::time::Duration;
 
 use crate::state::AppState;
 
@@ -23,6 +24,7 @@ pub enum OperationClass {
     Degraded,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub enum MirrorSyncDirection {
     Pull,
     Push,
@@ -92,6 +94,7 @@ struct Counts {
 pub struct AvailabilityMetrics {
     counts: Mutex<[Counts; 4]>,
     identity_state_stale: AtomicBool,
+    mirror_sync_durations: Mutex<MirrorDurationHistograms>,
 }
 
 impl AvailabilityMetrics {
