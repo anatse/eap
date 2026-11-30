@@ -101,7 +101,7 @@ impl MirrorSyncLimiter {
             };
 
             sqlx::query(
-                "UPDATE mirror_sync_slot_lease SET lease_id = $1, mirror_id = $2, lease_until = $3 \
+                "UPDATE mirror_sync_slot_lease SET lease_id = $1, mirror_id = $2, lease_until = $3, last_used_at = NOW() \
                  WHERE scope_key = $4 AND slot_no = $5",
             )
             .bind(lease_id)
