@@ -30,8 +30,10 @@
 //! scheduler only claims pull work; durable push enqueue/retry is handled
 //! by the separate push-queue slice.
 
+use crate::availability::{AvailabilityMetrics, MirrorSyncDirection};
 use crate::lease;
 use crate::outbox;
+use crate::mirror_concurrency::MirrorSyncLimiter;
 use common::Result;
 use git::{FetchReport, GitBackend};
 use metadata::{MirrorConfig, MirrorDirection, MirrorRepository};
@@ -48,6 +50,8 @@ pub fn spawn_scheduler(
     git_backend: Arc<dyn GitBackend>,
     mirrors: Arc<dyn MirrorRepository>,
     secret_store: Arc<dyn SecretStore>,
+    limiter: Arc<MirrorSyncLimiter>,
+    availability: Arc<AvailabilityMetrics>,
     node_id: String,
     interval: Duration,
     failure_backoff_base: Duration,
@@ -61,6 +65,8 @@ pub fn spawn_scheduler(
                 git_backend.clone(),
                 mirrors.clone(),
                 secret_store.clone(),
+                limiter.clone(),
+                availability.clone(),
                 &node_id,
                 interval,
                 failure_backoff_base,
@@ -185,6 +191,8 @@ pub async fn run_once_with_backoff(
     git_backend: Arc<dyn GitBackend>,
     mirrors: Arc<dyn MirrorRepository>,
     secret_store: Arc<dyn SecretStore>,
+    limiter: Arc<MirrorSyncLimiter>,
+    availability: Arc<AvailabilityMetrics>,
     node_id: &str,
     interval: Duration,
     failure_backoff_base: Duration,
@@ -210,6 +218,8 @@ pub async fn run_once_with_backoff(
         let git_backend = git_backend.clone();
         let mirrors = mirrors.clone();
         let secret_store = secret_store.clone();
+        let limiter = limiter.clone();
+        let availability = availability.clone();
         let node_id = node_id.to_owned();
         let interval = interval;
         let failure_backoff_base = failure_backoff_base;
@@ -219,7 +229,17 @@ pub async fn run_once_with_backoff(
             let job_kind = lease::mirror_job_kind(mirror.id);
             match lease::try_acquire(&pool, mirror.repo_id.as_uuid(), &job_kind, &node_id).await {
                 Ok(Some(handle)) => {
-                    match sync_one(&pool, git_backend.as_ref(), mirrors.as_ref(), secret_store.as_ref(), &mirror).await {
+                    match limiter.acquire(mirror.id, &mirror.remote_url, mirror.credentials_secret_id).await {
+                        Ok(Some(sync_lease)) => {
+                            let started = std::time::Instant::now();
+                            let result = sync_lease
+                                .run(sync_one(&pool, git_backend.as_ref(), mirrors.as_ref(), secret_store.as_ref(), &mirror))
+                                .await;
+                            availability.observe_mirror_sync_duration(MirrorSyncDirection::Pull, started.elapsed());
+                            if let Err(error) = sync_lease.release().await {
+                                tracing::warn!(error = %error, mirror_id = %mirror.id, "mirror scheduler: failed to release concurrency slots");
+                            }
+                            match result {
                         Ok(_) => {
                             let next = due_at_after(chrono::Utc::now(), jittered_delay(interval));
                             if let Err(error) = mirrors.complete_pull_work(mirror.id, next).await {
@@ -231,6 +251,20 @@ pub async fn run_once_with_backoff(
                             let retry_at = due_at_after(chrono::Utc::now(), jittered_backoff_delay(backoff, failure_backoff_max));
                             if let Err(record_error) = mirrors.fail_pull_work(mirror.id, retry_at, &error.to_string()).await {
                                 tracing::error!(error = %record_error, mirror_id = %mirror.id, "mirror scheduler: failed to retain pull retry");
+                            }
+                        }
+                            }
+                        }
+                        Ok(None) => {
+                            let next = due_at_after(chrono::Utc::now(), Duration::from_secs(5));
+                            if let Err(error) = mirrors.complete_pull_work(mirror.id, next).await {
+                                tracing::error!(error = %error, mirror_id = %mirror.id, "mirror scheduler: failed to defer work after concurrency limit");
+                            }
+                        }
+                        Err(error) => {
+                            let retry_at = due_at_after(chrono::Utc::now(), Duration::from_secs(5));
+                            if let Err(record_error) = mirrors.fail_pull_work(mirror.id, retry_at, &format!("concurrency lease unavailable: {error}")).await {
+                                tracing::error!(error = %record_error, mirror_id = %mirror.id, "mirror scheduler: failed to requeue work after concurrency lease error");
                             }
                         }
                     }
