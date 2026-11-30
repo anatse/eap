@@ -584,6 +584,8 @@ export interface MirrorCredentialInfo {
   label: string;
   kind: string;
   active: boolean;
+  created_at: string;
+  updated_at: string;
 }
 
 /// Phase 7, 7E -- one real recorded Agent Gateway action
@@ -2330,6 +2332,17 @@ export async function createMirrorCredential(orgId: string, input: Record<string
   const res = await apiMutate(`/orgs/${orgId}/mirror-credentials`, "POST", input);
   await expectOk(res, "POST mirror credential");
   return (await res.json()) as MirrorCredentialInfo;
+}
+
+export async function updateMirrorCredential(orgId: string, credentialId: string, input: Record<string, string>): Promise<MirrorCredentialInfo> {
+  const res = await apiMutate(`/orgs/${orgId}/mirror-credentials/${credentialId}`, "PUT", input);
+  await expectOk(res, "PUT mirror credential");
+  return (await res.json()) as MirrorCredentialInfo;
+}
+
+export async function revokeMirrorCredential(orgId: string, credentialId: string): Promise<void> {
+  const res = await apiMutate(`/orgs/${orgId}/mirror-credentials/${credentialId}`, "DELETE");
+  await expectOk(res, "DELETE mirror credential");
 }
 
 /// NF-33's "detach" -- `DELETE /repos/{id}/mirrors/{mirror_id}`. Turns a
