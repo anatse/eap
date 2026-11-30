@@ -257,20 +257,20 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
     .await;
     match queue_metrics {
         Ok((backlog, oldest_lag_seconds, active_work_leases, active_slots)) => {
-            output.push_str("# HELP platform_mirror_sync_queue_metrics_available Whether durable mirror queue metrics were read successfully.\\n# TYPE platform_mirror_sync_queue_metrics_available gauge\\nplatform_mirror_sync_queue_metrics_available 1\\n");
-            output.push_str("# HELP platform_mirror_sync_queue_backlog_due Number of mirror work items due now.\\n# TYPE platform_mirror_sync_queue_backlog_due gauge\\n");
-            output.push_str(&format!("platform_mirror_sync_queue_backlog_due {backlog}\\n"));
-            output.push_str("# HELP platform_mirror_sync_queue_oldest_lag_seconds Age of the oldest due mirror work item.\\n# TYPE platform_mirror_sync_queue_oldest_lag_seconds gauge\\n");
-            output.push_str(&format!("platform_mirror_sync_queue_oldest_lag_seconds {:.3}\\n", oldest_lag_seconds.unwrap_or(0.0).max(0.0)));
-            output.push_str("# HELP platform_mirror_sync_queue_active_work_leases Number of currently leased mirror work items.\\n# TYPE platform_mirror_sync_queue_active_work_leases gauge\\n");
-            output.push_str(&format!("platform_mirror_sync_queue_active_work_leases {active_work_leases}\\n"));
-            output.push_str("# HELP platform_mirror_sync_active_slots Number of active cluster-wide mirror concurrency slots.\\n# TYPE platform_mirror_sync_active_slots gauge\\n");
-            output.push_str(&format!("platform_mirror_sync_active_slots {active_slots}\\n"));
+            output.push_str("# HELP platform_mirror_sync_queue_metrics_available Whether durable mirror queue metrics were read successfully.\n# TYPE platform_mirror_sync_queue_metrics_available gauge\nplatform_mirror_sync_queue_metrics_available 1\n");
+            output.push_str("# HELP platform_mirror_sync_queue_backlog_due Number of mirror work items due now.\n# TYPE platform_mirror_sync_queue_backlog_due gauge\n");
+            output.push_str(&format!("platform_mirror_sync_queue_backlog_due {backlog}\n"));
+            output.push_str("# HELP platform_mirror_sync_queue_oldest_lag_seconds Age of the oldest due mirror work item.\n# TYPE platform_mirror_sync_queue_oldest_lag_seconds gauge\n");
+            output.push_str(&format!("platform_mirror_sync_queue_oldest_lag_seconds {:.3}\n", oldest_lag_seconds.unwrap_or(0.0).max(0.0)));
+            output.push_str("# HELP platform_mirror_sync_queue_active_work_leases Number of currently leased mirror work items.\n# TYPE platform_mirror_sync_queue_active_work_leases gauge\n");
+            output.push_str(&format!("platform_mirror_sync_queue_active_work_leases {active_work_leases}\n"));
+            output.push_str("# HELP platform_mirror_sync_active_slots Number of active cluster-wide mirror concurrency slots.\n# TYPE platform_mirror_sync_active_slots gauge\n");
+            output.push_str(&format!("platform_mirror_sync_active_slots {active_slots}\n"));
         }
         Err(error) => {
             tracing::warn!(error = %error, "metrics: failed to read mirror sync queue gauges");
-            output.push_str("# HELP platform_mirror_sync_queue_metrics_available Whether durable mirror queue metrics were read successfully.\\n# TYPE platform_mirror_sync_queue_metrics_available gauge\\nplatform_mirror_sync_queue_metrics_available 0\\n");
-            output.push_str("platform_mirror_sync_queue_backlog_due 0\\nplatform_mirror_sync_queue_oldest_lag_seconds 0\\nplatform_mirror_sync_queue_active_work_leases 0\\nplatform_mirror_sync_active_slots 0\\n");
+            output.push_str("# HELP platform_mirror_sync_queue_metrics_available Whether durable mirror queue metrics were read successfully.\n# TYPE platform_mirror_sync_queue_metrics_available gauge\nplatform_mirror_sync_queue_metrics_available 0\n");
+            output.push_str("platform_mirror_sync_queue_backlog_due 0\nplatform_mirror_sync_queue_oldest_lag_seconds 0\nplatform_mirror_sync_queue_active_work_leases 0\nplatform_mirror_sync_active_slots 0\n");
         }
     }
     (StatusCode::OK, [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], output).into_response()
