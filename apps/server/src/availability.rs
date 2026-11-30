@@ -23,6 +23,35 @@ pub enum OperationClass {
     Degraded,
 }
 
+pub enum MirrorSyncDirection {
+    Pull,
+    Push,
+}
+
+impl MirrorSyncDirection {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pull => "pull",
+            Self::Push => "push",
+        }
+    }
+}
+
+const MIRROR_SYNC_DURATION_BUCKETS: [f64; 8] = [0.1, 0.5, 1.0, 5.0, 15.0, 60.0, 180.0, 300.0];
+
+#[derive(Debug, Default)]
+struct DurationHistogram {
+    buckets: [u64; MIRROR_SYNC_DURATION_BUCKETS.len()],
+    count: u64,
+    sum_seconds: f64,
+}
+
+#[derive(Debug, Default)]
+struct MirrorDurationHistograms {
+    pull: DurationHistogram,
+    push: DurationHistogram,
+}
+
 impl OperationClass {
     const ALL: [Self; 4] = [Self::RepositoryRead, Self::RepositoryWrite, Self::Api, Self::Degraded];
 
