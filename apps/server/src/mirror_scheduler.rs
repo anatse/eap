@@ -20,18 +20,15 @@
 //! already learned twice for pushes; a mirror silently updating refs
 //! with no outbox row would be that exact mistake, one layer up.
 //!
-//! **Scheduling is real but intentionally simple for this phase**: one
-//! flat periodic sweep of every `mirror_config` row
-//! (`MirrorRepository::list_all_mirrors`), not `tokio-cron-scheduler`'s
-//! per-job cron expressions `ARCHITECTURE.md` §4.7's own sketch names —
-//! same scope limit `apps/server::gc`'s own module doc already took for
-//! repository maintenance, recorded rather than assumed away (see
-//! `tasks/phase-3-context.md`'s P3-7 entry).
+//! **Pull work is durable and claimed in batches** from `mirror_sync_work`
+//! with `FOR UPDATE SKIP LOCKED`. A bounded worker pool runs each fetch;
+//! per-mirror leases remain as a second fence across scheduler replicas.
+//! Periodic success schedules the next pull with jitter, and failures retain
+//! the work with capped exponential backoff.
 //!
-//! **Only `pull` mirrors run here.** `push` is real future scope: a
-//! push-mirror is meant to react to `RepositoryUpdated` directly
-//! (§4.7 — a different trigger shape, not a polling sweep), not
-//! something this periodic scheduler should ever drive.
+//! **Push remains event-driven** through `push_mirror_indexer`. This
+//! scheduler only claims pull work; durable push enqueue/retry is handled
+//! by the separate push-queue slice.
 
 use crate::lease;
 use crate::outbox;
@@ -41,6 +38,7 @@ use metadata::{MirrorConfig, MirrorDirection, MirrorRepository};
 use secrets::SecretStore;
 use sqlx::PgPool;
 use std::sync::Arc;
+use tokio::task::JoinSet;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -57,13 +55,14 @@ pub fn spawn_scheduler(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(interval).await;
+            tokio::time::sleep(PULL_QUEUE_POLL_INTERVAL).await;
             run_once_with_backoff(
                 &pool,
-                git_backend.as_ref(),
-                mirrors.as_ref(),
-                secret_store.as_ref(),
+                git_backend.clone(),
+                mirrors.clone(),
+                secret_store.clone(),
                 &node_id,
+                interval,
                 failure_backoff_base,
                 failure_backoff_max,
             )
@@ -162,59 +161,102 @@ fn retry_delay(consecutive_failures: i32, base: Duration, max: Duration) -> Dura
     base.checked_mul(multiplier).unwrap_or(max).min(max)
 }
 
-fn is_in_backoff(mirror: &MirrorConfig, now: chrono::DateTime<chrono::Utc>, base: Duration, max: Duration) -> bool {
-    let Some(last_attempt) = mirror.last_synced_at else {
-        return false;
-    };
-    let delay = retry_delay(mirror.consecutive_failures, base, max);
-    delay > Duration::ZERO && now < last_attempt + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::MAX)
+const PULL_WORKER_COUNT: usize = 16;
+const PULL_WORK_LEASE: Duration = Duration::from_secs(300);
+const PULL_QUEUE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+fn jittered_delay(delay: Duration) -> Duration {
+    let base_ms = delay.as_millis().min(u64::MAX as u128) as u64;
+    let jitter_ms = base_ms / 5;
+    let jitter = if jitter_ms == 0 { 0 } else { Uuid::new_v4().as_u128() as u64 % (jitter_ms + 1) };
+    delay.saturating_add(Duration::from_millis(jitter))
+}
+
+fn jittered_backoff_delay(delay: Duration, max: Duration) -> Duration {
+    jittered_delay(delay).min(max)
+}
+
+fn due_at_after(now: chrono::DateTime<chrono::Utc>, delay: Duration) -> chrono::DateTime<chrono::Utc> {
+    now + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::MAX)
 }
 
 pub async fn run_once_with_backoff(
     pool: &PgPool,
-    git_backend: &dyn GitBackend,
-    mirrors: &dyn MirrorRepository,
-    secret_store: &dyn SecretStore,
+    git_backend: Arc<dyn GitBackend>,
+    mirrors: Arc<dyn MirrorRepository>,
+    secret_store: Arc<dyn SecretStore>,
     node_id: &str,
+    interval: Duration,
     failure_backoff_base: Duration,
     failure_backoff_max: Duration,
 ) {
     if let Err(error) = crate::mirror_sync_history::prune(pool).await {
         tracing::warn!(error = %error, "mirror scheduler: failed to prune expired sync history");
     }
-    let configs = match mirrors.list_all_mirrors().await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!(error = %e, "mirror scheduler: failed to list mirror configs, skipping this sweep");
+
+    let now = chrono::Utc::now();
+    let lease_until = due_at_after(now, PULL_WORK_LEASE);
+    let work = match mirrors.claim_due_pull_work(now, lease_until, PULL_WORKER_COUNT as i64).await {
+        Ok(work) => work,
+        Err(error) => {
+            tracing::error!(error = %error, "mirror scheduler: failed to claim durable pull work");
             return;
         }
     };
 
-    for mirror in configs {
-        if mirror.direction == MirrorDirection::Push {
-            continue; // push-mirrors react to RepositoryUpdated directly, not this sweep
-        }
-
-        if is_in_backoff(&mirror, chrono::Utc::now(), failure_backoff_base, failure_backoff_max) {
-            tracing::debug!(mirror_id = %mirror.id, consecutive_failures = mirror.consecutive_failures, "mirror scheduler: retry is in backoff");
-            continue;
-        }
-
-        let job_kind = lease::mirror_job_kind(mirror.id);
-        match lease::try_acquire(pool, mirror.repo_id.as_uuid(), &job_kind, node_id).await {
-            Ok(Some(handle)) => {
-                let _ = sync_one(pool, git_backend, mirrors, secret_store, &mirror).await;
-                if let Err(e) = lease::release(pool, &handle).await {
-                    tracing::error!(error = %e, mirror_id = %mirror.id, "mirror scheduler: failed to release the mirror lease");
+    let mut workers = JoinSet::new();
+    for item in work {
+        let pool = pool.clone();
+        let git_backend = git_backend.clone();
+        let mirrors = mirrors.clone();
+        let secret_store = secret_store.clone();
+        let node_id = node_id.to_owned();
+        let interval = interval;
+        let failure_backoff_base = failure_backoff_base;
+        let failure_backoff_max = failure_backoff_max;
+        workers.spawn(async move {
+            let mirror = item.mirror;
+            let job_kind = lease::mirror_job_kind(mirror.id);
+            match lease::try_acquire(&pool, mirror.repo_id.as_uuid(), &job_kind, &node_id).await {
+                Ok(Some(handle)) => {
+                    match sync_one(&pool, git_backend.as_ref(), mirrors.as_ref(), secret_store.as_ref(), &mirror).await {
+                        Ok(_) => {
+                            let next = due_at_after(chrono::Utc::now(), jittered_delay(interval));
+                            if let Err(error) = mirrors.complete_pull_work(mirror.id, next).await {
+                                tracing::error!(error = %error, mirror_id = %mirror.id, "mirror scheduler: failed to complete durable pull work");
+                            }
+                        }
+                        Err(error) => {
+                            let backoff = retry_delay(item.attempts, failure_backoff_base, failure_backoff_max);
+                            let retry_at = due_at_after(chrono::Utc::now(), jittered_backoff_delay(backoff, failure_backoff_max));
+                            if let Err(record_error) = mirrors.fail_pull_work(mirror.id, retry_at, &error.to_string()).await {
+                                tracing::error!(error = %record_error, mirror_id = %mirror.id, "mirror scheduler: failed to retain pull retry");
+                            }
+                        }
+                    }
+                    if let Err(error) = lease::release(&pool, &handle).await {
+                        tracing::error!(error = %error, mirror_id = %mirror.id, "mirror scheduler: failed to release the mirror lease");
+                    }
+                }
+                Ok(None) => {
+                    let retry_at = due_at_after(chrono::Utc::now(), Duration::from_secs(5));
+                    if let Err(error) = mirrors.fail_pull_work(mirror.id, retry_at, "repository mirror lease is held").await {
+                        tracing::error!(error = %error, mirror_id = %mirror.id, "mirror scheduler: failed to requeue work after lease contention");
+                    }
+                }
+                Err(error) => {
+                    let backoff = retry_delay(item.attempts, failure_backoff_base, failure_backoff_max);
+                    let retry_at = due_at_after(chrono::Utc::now(), jittered_backoff_delay(backoff, failure_backoff_max));
+                    if let Err(record_error) = mirrors.fail_pull_work(mirror.id, retry_at, &error.to_string()).await {
+                        tracing::error!(error = %record_error, mirror_id = %mirror.id, "mirror scheduler: failed to retain work after lease error");
+                    }
                 }
             }
-            Ok(None) => {
-                // Another node already holds this mirror's lease this
-                // tick -- dedup, not a problem, so no log noise.
-            }
-            Err(e) => {
-                tracing::error!(error = %e, mirror_id = %mirror.id, "mirror scheduler: failed to claim the mirror lease");
-            }
+        });
+    }
+    while let Some(result) = workers.join_next().await {
+        if let Err(error) = result {
+            tracing::error!(error = %error, "mirror scheduler: worker task failed");
         }
     }
 }
@@ -222,7 +264,7 @@ pub async fn run_once_with_backoff(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
-    use super::retry_delay;
+    use super::{jittered_backoff_delay, retry_delay};
     use std::time::Duration;
 
     #[test]
@@ -234,6 +276,14 @@ mod tests {
         assert_eq!(retry_delay(2, base, max), Duration::from_secs(20));
         assert_eq!(retry_delay(3, base, max), Duration::from_secs(35));
         assert_eq!(retry_delay(31, base, max), Duration::from_secs(35));
+    }
+
+    #[test]
+    fn retry_jitter_does_not_exceed_the_configured_maximum() {
+        let max = Duration::from_millis(10);
+        for _ in 0..64 {
+            assert_eq!(jittered_backoff_delay(Duration::from_secs(30), max), max);
+        }
     }
 
     #[test]

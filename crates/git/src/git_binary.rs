@@ -15,6 +15,17 @@ use crate::Ref;
 use async_trait::async_trait;
 use common::{Error, Oid, RepoId, Result};
 use storage::{RepositoryStorage, FORK_NETWORK_MARKER_FILE, REPLICATION_CONFIG_FILE};
+use std::time::Duration;
+
+const MIRROR_GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
+
+async fn run_mirror_command(command: &mut tokio::process::Command) -> Result<std::process::Output> {
+    command.kill_on_drop(true);
+    match tokio::time::timeout(MIRROR_GIT_COMMAND_TIMEOUT, command.output()).await {
+        Ok(output) => output.map_err(Error::from),
+        Err(_) => Err(Error::Other("git mirror command timed out".into())),
+    }
+}
 
 /// `git`'s own well-known empty-tree object id — the hash of a tree with
 /// zero entries, content-addressed so it's identical in every git
@@ -1989,7 +2000,7 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         let mut command = tokio::process::Command::new(&self.git_binary);
         command.args(["-c", "credential.helper=", "--git-dir", ".", "fetch", "--prune", &url, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]).current_dir(&dir);
         let _auth_files = configure_remote_auth(&mut command, &creds, remote_url)?;
-        let output = command.output().await?;
+        let output = run_mirror_command(&mut command).await?;
         if !output.status.success() {
             return Err(Error::Other(format!(
                 "git fetch {} into {dir:?} failed: {}",
@@ -2028,7 +2039,7 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
             .args(["-c", "credential.helper=", "--git-dir", ".", "fetch", "--prune", &url, &refspecs[0], &refspecs[1]])
             .current_dir(&dir);
         let _auth_files = configure_remote_auth(&mut command, &creds, remote_url)?;
-        let output = command.output().await?;
+        let output = run_mirror_command(&mut command).await?;
         if !output.status.success() {
             return Err(Error::Other(format!(
                 "git fetch {} into {dir:?} failed: {}",
@@ -2097,7 +2108,7 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         let mut command = tokio::process::Command::new(&self.git_binary);
         command.args(&args).current_dir(&dir);
         let _auth_files = configure_remote_auth(&mut command, &creds, remote_url)?;
-        let output = command.output().await?;
+        let output = run_mirror_command(&mut command).await?;
         if !output.status.success() {
             return Err(Error::Other(format!("git push to {url} from {dir:?} failed: {}", sanitized_git_error(&String::from_utf8_lossy(&output.stderr), remote_url, &creds))));
         }
@@ -2135,7 +2146,7 @@ async fn ls_remote(
     let mut command = tokio::process::Command::new(git_binary);
     command.args(["-c", "credential.helper=", "ls-remote", "--heads", "--tags", url]).current_dir(dir);
     let _auth_files = configure_remote_auth(&mut command, credentials, original_url)?;
-    let output = command.output().await?;
+    let output = run_mirror_command(&mut command).await?;
     if !output.status.success() {
         return Err(Error::Other(format!(
             "git ls-remote {} failed: {}",
