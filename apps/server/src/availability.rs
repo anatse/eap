@@ -144,7 +144,7 @@ impl AvailabilityMetrics {
 
     // OperationClass exhaustively maps into the fixed count array.
     #[allow(clippy::indexing_slicing)]
-    fn render_prometheus(&self) -> String {
+    pub fn render_prometheus(&self) -> String {
         let counts = self.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut output = String::from(
             "# HELP platform_operation_requests_total User-visible operation outcomes.\n# TYPE platform_operation_requests_total counter\n",
@@ -177,6 +177,26 @@ impl AvailabilityMetrics {
             output.push_str(&format!(
                 "platform_operation_slo_target{{class=\"{}\",window=\"30d\"}} {:.6}\n",
                 class.label(), class.slo_target()
+            ));
+        }
+        let durations = self.mirror_sync_durations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        output.push_str(
+            "# HELP platform_mirror_sync_duration_seconds Duration of mirror fetch and push operations.\n# TYPE platform_mirror_sync_duration_seconds histogram\n",
+        );
+        for (direction, histogram) in [(MirrorSyncDirection::Pull, &durations.pull), (MirrorSyncDirection::Push, &durations.push)] {
+            for (bound, count) in MIRROR_SYNC_DURATION_BUCKETS.iter().zip(histogram.buckets.iter()) {
+                output.push_str(&format!(
+                    "platform_mirror_sync_duration_seconds_bucket{{direction=\"{}\",le=\"{bound}\"}} {count}\n",
+                    direction.label()
+                ));
+            }
+            output.push_str(&format!(
+                "platform_mirror_sync_duration_seconds_bucket{{direction=\"{}\",le=\"+Inf\"}} {}\n",
+                direction.label(), histogram.count
+            ));
+            output.push_str(&format!(
+                "platform_mirror_sync_duration_seconds_sum{{direction=\"{}\"}} {:.6}\nplatform_mirror_sync_duration_seconds_count{{direction=\"{}\"}} {}\n",
+                direction.label(), histogram.sum_seconds, direction.label(), histogram.count
             ));
         }
         output
