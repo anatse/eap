@@ -472,13 +472,19 @@ mod tests {
         mirrors.create_mirror(id, repo_id, MirrorDirection::Pull, "https://example.invalid/upstream.git", None).await.unwrap();
 
         let now = Utc::now() + chrono::Duration::seconds(1);
-        let claimed = mirrors.claim_due_pull_work(now, now + chrono::Duration::minutes(5), 8).await.unwrap();
-        assert_eq!(claimed.len(), 1);
+        let lease_until = now + chrono::Duration::minutes(5);
+        let (left_claim, right_claim) = tokio::join!(
+            mirrors.claim_due_pull_work(now, lease_until, 8),
+            mirrors.claim_due_pull_work(now, lease_until, 8),
+        );
+        let mut claimed = left_claim.unwrap();
+        claimed.extend(right_claim.unwrap());
+        assert_eq!(claimed.len(), 1, "two concurrent workers must never claim the same durable work");
         assert_eq!(claimed[0].mirror.id, id);
         assert_eq!(claimed[0].direction, MirrorDirection::Pull);
         assert_eq!(claimed[0].attempts, 1);
 
-        let duplicate_claim = mirrors.claim_due_pull_work(now, now + chrono::Duration::minutes(5), 8).await.unwrap();
+        let duplicate_claim = mirrors.claim_due_pull_work(now, lease_until, 8).await.unwrap();
         assert!(duplicate_claim.is_empty(), "a live work lease must keep another worker from claiming the same item");
 
         let retry_at = now + chrono::Duration::seconds(30);

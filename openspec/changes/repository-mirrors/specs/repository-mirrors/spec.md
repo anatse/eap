@@ -108,6 +108,8 @@ Git transport MUST передавать HTTPS secrets через askpass/credent
 - **AND** зависшая работа освобождает слот по таймауту и уходит в backoff
 
 #### Scenario: Две ноды и одна работа
+<!-- acceptance: required -->
+<!-- verify: context=ci/mirror-sync-work-queue; command=Конкурентный PostgreSQL claim, отсутствие двойной выдачи и durable-повтор после backoff -->
 - **WHEN** две ноды забирают работу одновременно
 - **THEN** каждое зеркало выполняет одна нода, и работа не дублируется
 
