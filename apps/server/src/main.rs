@@ -87,6 +87,7 @@ mod lease;
 mod lfs;
 mod mcp_audit;
 mod merge_requests;
+mod mirror_concurrency;
 mod mirror_scheduler;
 mod push_mirror_indexer;
 mod mirrors;
