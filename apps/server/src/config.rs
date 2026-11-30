@@ -562,6 +562,17 @@ impl AppConfig {
         }
         .validate()?;
 
+        const MAX_MIRROR_SYNC_CONCURRENCY: usize = 1_024;
+        for (name, value) in [
+            ("APP_MIRROR_SYNC_GLOBAL_CONCURRENCY", self.mirror_sync_global_concurrency),
+            ("APP_MIRROR_SYNC_HOST_CONCURRENCY", self.mirror_sync_host_concurrency),
+            ("APP_MIRROR_SYNC_CREDENTIAL_CONCURRENCY", self.mirror_sync_credential_concurrency),
+        ] {
+            if !(1..=MAX_MIRROR_SYNC_CONCURRENCY).contains(&value) {
+                return Err(format!("{name} must be between 1 and {MAX_MIRROR_SYNC_CONCURRENCY}"));
+            }
+        }
+
         // REQ-AEP-010: a bounded deployment credential, never unbounded. The
         // lower bound keeps a configured value from expiring before a run can
         // report; the upper bound keeps a misconfiguration from becoming a
