@@ -272,6 +272,90 @@ async fn a_merged_amendment_pins_its_actual_merge_commit_for_tasks() {
     assert_eq!(added, vec!["1.1", "1.2"], "{preview}");
 }
 
+/// An external proposal uses the real accepted MR merge commit and never needs conversation approval.
+#[tokio::test]
+async fn a_merged_external_proposal_uses_its_merge_commit_without_approval() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let initial_mr: Uuid = sqlx::query_scalar(
+        "SELECT (payload->>'merge_request_id')::uuid FROM conversation_event WHERE kind = 'provenance' AND payload->>'branch' = $1",
+    )
+    .bind(&change.branch)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+    let merge_commit: String = sqlx::query_scalar(
+        "SELECT merge_commit_oid FROM merge_request WHERE id = $1",
+    )
+    .bind(initial_mr)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+
+    let session_id: Uuid = sqlx::query_scalar(
+        "SELECT session_id FROM conversation_event WHERE kind = 'provenance' AND payload->>'branch' = $1",
+    )
+    .bind(&change.branch)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM conversation_event WHERE session_id = $1")
+        .bind(session_id)
+        .execute(&change.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM conversation_version_approval WHERE session_id = $1")
+        .bind(session_id)
+        .execute(&change.pool)
+        .await
+        .unwrap();
+
+    let tasks_md = checklist(&[("1.1", "Write the gateway")]);
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("An externally reviewed change".to_string()),
+        proposal: Some("Adopted from its accepted merge request".to_string()),
+        created_from_sha: merge_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&tasks_md).unwrap(),
+    }]).await.unwrap();
+
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["identity"]["source_commit"], merge_commit, "{preview}");
+    assert_eq!(preview["identity"]["source_merge_request_id"], initial_mr.to_string(), "{preview}");
+    assert_eq!(preview["identity"]["approved_commit"], serde_json::Value::Null, "{preview}");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "the merged external proposal is its own approval: {preview}");
+    let approval_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM conversation_version_approval WHERE session_id = $1",
+    )
+    .bind(session_id)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+    assert_eq!(approval_count, 0, "adoption must not create a synthetic conversation approval");
+
+    let drifted = checklist(&[("1.1", "Write an unreviewed replacement")]);
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("An externally reviewed change".to_string()),
+        proposal: Some("Adopted from its accepted merge request".to_string()),
+        created_from_sha: merge_commit,
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&drifted).unwrap(),
+    }]).await.unwrap();
+    let (_, drift_preview) = change.preview().await;
+    let blockers: Vec<&str> = drift_preview["blockers"].as_array().unwrap()
+        .iter().filter_map(|blocker| blocker["code"].as_str()).collect();
+    assert!(blockers.contains(&"source_out_of_sync"), "unreviewed checklist drift stays blocked: {drift_preview}");
+    let (apply_status, apply_body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(apply_status, StatusCode::CONFLICT, "unreviewed tasks must not materialize: {apply_body}");
+    assert_eq!(change.adopted_task_count().await, 0);
+}
+
 /// The classic path keeps working: a merged proposal whose branch is untouched adopts through REST.
 #[tokio::test]
 async fn a_merged_proposal_adopts_through_rest_with_the_branch_in_place() {
