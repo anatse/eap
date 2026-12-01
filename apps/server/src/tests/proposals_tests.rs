@@ -1858,6 +1858,24 @@ use super::*;
         sqlx::query("UPDATE merge_request SET status = 'merged', merge_commit_oid = $2 WHERE id = $1")
             .bind(mr_id).bind(&base_sha).execute(&fixture.pool).await.unwrap();
 
+        // The merged proposal's current intent/spec pair needs explicit approval before an amendment task is queued.
+        let session = fixture.state.conversations.get_session(fixture.session_id).await.unwrap();
+        let intent_sha = session.intent_sha.as_deref().expect("the proposal has a current intent version");
+        let spec_sha = session.spec_sha.as_deref().expect("the proposal has a current spec version");
+        fixture.state.conversations.approve_version(
+            session.id,
+            intent_sha,
+            spec_sha,
+            intent_sha,
+            spec_sha,
+            &fixture.subject,
+            "human",
+            "approve-merged-proposal-amendment",
+            None,
+            &serde_json::json!({}),
+            &[],
+        ).await.unwrap();
+
         let human = authenticated_as(&fixture.pool, &fixture.subject).await;
         let (status, amendment) = post_json_as(
             &fixture.app,
