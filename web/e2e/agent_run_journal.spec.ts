@@ -56,6 +56,9 @@ async function mockApi(page: Page, journalRequests: string[], diagnostics?: { ma
           entries: [
             entry(4, "model_request", 2, { origin: "coding-edit", messages: [] }, { truncated: true, original_size_bytes: 3_000_000 }),
             entry(5, "model_response", 2, { origin: "coding-edit", text: "done", usage: { prompt_tokens: 1500, completion_tokens: 20 }, duration_ms: 900 }),
+            entry(6, "model_response", 2, { provider_contact: "not_sent", outcome: "budget_refused", usage_state: "not_applicable" }),
+            entry(7, "model_response", 2, { provider_contact: "confirmed", outcome: "provider_error", usage_state: "unknown" }),
+            entry(8, "model_response", 2, { provider_contact: "confirmed", outcome: "response_incomplete", usage_state: "unknown" }),
           ],
           next_after_seq: null,
         } });
@@ -100,6 +103,12 @@ test("the run page shows rounds with tokens and opens the prompt and the answer,
   const roundTwo = journal.getByTestId("journal-round-2");
   await expect(roundTwo).toContainText("1500 → 20 tokens");
   await expect(roundTwo).toContainText("cut, was 3000000 bytes");
+  await expect(roundOne).toContainText("Provider contact unknown");
+  await expect(roundTwo).toContainText("Not sent to provider");
+  await expect(roundTwo).toContainText("Token budget refused");
+  await expect(roundTwo).toContainText("Provider error");
+  await expect(roundTwo).toContainText("Response incomplete");
+  await expect(roundTwo.getByText("Usage unknown", { exact: true })).toHaveCount(3);
   await expect(journal.getByTestId("journal-round-1")).toBeVisible();
   await expect(journal.getByRole("button", { name: "Load more" })).toHaveCount(0);
   // (React's dev double-mount may ask for the first page twice; the second page is asked for once, from where the first ended.)

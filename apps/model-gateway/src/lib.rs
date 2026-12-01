@@ -200,7 +200,11 @@ async fn chat_completions(State(state): State<Arc<GatewayState>>, Path(deploymen
         Ok(AdmissionOutcome::Admitted { created: true, .. }) => {}
         // The same key again: the ledger already has the request, and a second paid call is exactly what it must prevent.
         Ok(AdmissionOutcome::Admitted { created: false, .. }) => return refuse(StatusCode::CONFLICT, "request_key_already_admitted"),
-        Ok(refusal) => return admission::outcome_response(&refusal),
+        Ok(refusal) => {
+            let mut response = admission::outcome_response(&refusal);
+            response.headers_mut().insert("x-aep-provider-contact", header::HeaderValue::from_static("not_sent"));
+            return response;
+        }
         Err(Error::InvalidInput(_)) => return refuse(StatusCode::BAD_REQUEST, "invalid_request"),
         Err(Error::Forbidden(_)) => return refuse(StatusCode::FORBIDDEN, "request_not_allowed"),
         Err(Error::Conflict(_)) => return refuse(StatusCode::CONFLICT, "request_key_conflict"),
@@ -264,7 +268,7 @@ fn apply_prompt_cache(deployment: &CatalogEntity, body: Bytes) -> Bytes {
 /// connection: a client that leaves does not take the usage with it, and the call is settled when the provider is done.
 fn stream_and_settle(ledger: Arc<dyn ModelLedger>, upstream: adapter_contracts::RawModelResponse, settlement: accounting::Settlement) -> Response {
     let status = upstream.status;
-    let mut response = Response::builder().status(status);
+    let mut response = Response::builder().status(status).header("x-aep-provider-contact", "confirmed");
     if let Some(content_type) = &upstream.content_type {
         response = response.header(header::CONTENT_TYPE, content_type.as_str());
     }

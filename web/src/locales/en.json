@@ -2605,6 +2605,21 @@
     "truncated": "cut, was {{size}} bytes",
     "unreadable": "unreadable",
     "more": "Load more",
+    "attempt": {
+      "confirmed": "Provider contacted",
+      "not_sent": "Not sent to provider",
+      "unknown": "Provider contact unknown",
+      "success": "Completed",
+      "admission_refused": "Admission refused",
+      "budget_refused": "Token budget refused",
+      "circuit_open": "Deployment circuit open",
+      "provider_error": "Provider error",
+      "response_incomplete": "Response incomplete",
+      "outcome_unknown": "Outcome unknown",
+      "usage_reported": "Usage reported",
+      "usage_unknown": "Usage unknown",
+      "usage_not_applicable": "Usage not applicable"
+    },
     "kinds": {
       "model_request": "model request",
       "model_response": "model response",

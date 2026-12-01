@@ -2679,6 +2679,21 @@
     "truncated": "усечено, было {{size}} байт",
     "unreadable": "не прочитана",
     "more": "Загрузить ещё",
+    "attempt": {
+      "confirmed": "Провайдер ответил",
+      "not_sent": "Не отправлено провайдеру",
+      "unknown": "Обращение к провайдеру неизвестно",
+      "success": "Вызов завершён",
+      "admission_refused": "Отказ в допуске",
+      "budget_refused": "Отказ по бюджету токенов",
+      "circuit_open": "Развёртывание временно недоступно",
+      "provider_error": "Ошибка провайдера",
+      "response_incomplete": "Ответ не завершён",
+      "outcome_unknown": "Исход неизвестен",
+      "usage_reported": "Расход получен",
+      "usage_unknown": "Расход неизвестен",
+      "usage_not_applicable": "Расход неприменим"
+    },
     "kinds": {
       "model_request": "запрос к модели",
       "model_response": "ответ модели",
