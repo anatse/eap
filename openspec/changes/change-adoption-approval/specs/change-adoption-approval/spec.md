@@ -11,10 +11,14 @@
 Источник: message:1
 
 #### Scenario: Proposal запуск без approval
+<!-- acceptance: required -->
+<!-- verify: context=ci/change-adoption-approval-proposal-gate; command=cargo test --locked -p server asking_for_a_proposal_requires_exact_approval_and_creates_one_linked_task -->
 - **WHEN** человек просит запустить proposal из внутреннего intent/spec диалога без approval текущих SHA
 - **THEN** proposal-задача не создаётся и не dispatch-ится
 
 #### Scenario: Approval относится к точной версии
+<!-- acceptance: required -->
+<!-- verify: context=ci/change-adoption-approval-proposal-gate; command=cargo test --locked -p server a_proposal_request_needs_exact_human_approval_before_rest_or_mcp_queues_work -->
 - **WHEN** intent или spec меняется после approval
 - **THEN** старое approval не позволяет создать или dispatch proposal-задачу
 
