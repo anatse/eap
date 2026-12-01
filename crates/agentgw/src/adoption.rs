@@ -488,11 +488,19 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     let Some((_session_id, branch, approved_commit, intent_sha, spec_sha, mr_status, mr_id)) = session_row else {
         // No proposal provenance: the source import sha is the pin, and the identity says so
         // instead of pretending an approval fence exists (the legacy path both surfaces keep).
+        if source_merge_request_id.is_none() {
+            blockers.push(AdoptionBlocker {
+                code: "merge_commit_missing".to_owned(),
+                detail: format!("source commit {} is not the merge commit of a merged proposal request", change.created_from_sha),
+            });
+        }
         fence.identity = Some(AdoptionIdentity {
             source_repo_id: change.source_repo_id.as_uuid(),
             branch: None,
+            source_commit: Some(change.created_from_sha.clone()),
+            source_merge_request_id,
             approved_commit: None,
-            navigation: "created_from_sha".to_owned(),
+            navigation: if source_merge_request_id.is_some() { "accepted_merge_request" } else { "created_from_sha" }.to_owned(),
             intent_sha: None,
             spec_sha: None,
             proposal_merge_request_id: None,
