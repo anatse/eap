@@ -43,7 +43,7 @@ use super::*;
     /// agent, as the controller's run would. `request_proposal_input` parks exactly that task.
     async fn with_a_run_carrying_the_proposal_request(fixture: ProposalFixture) -> ProposalFixture {
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
-        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, fixture.session_id, "ask-1", &fixture.subject, "Write the proposal", operations.id, None).await.unwrap();
+        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.agent_tasks.as_ref(), fixture.repo_id, fixture.session_id, "ask-1", &fixture.subject, "Write the proposal", operations.id, None).await.unwrap();
         let sid = mcp_initialize(&fixture.app).await;
         let claimed = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "claim_task", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "task_id": task.id })).await;
         assert!(claimed["result"]["structuredContent"].is_object(), "{claimed}");

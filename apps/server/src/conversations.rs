@@ -505,7 +505,6 @@ pub async fn request_proposal(
     });
     let (task, link, created) = metadata::conversation::request_proposal(
         &state.db_pool,
-        state.conversations.as_ref(),
         state.agent_tasks.as_ref(),
         RepoId::new(repo_id),
         session_id,

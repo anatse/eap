@@ -283,7 +283,6 @@ impl AgentGateway {
             return Err(McpError::invalid_request("conversation session belongs to another subject", None));
         }
         let operations = self.spec.ensure_operations_change(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to ensure operations change: {e}"), None))?;
-        let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
         let (selected_target, request_mode) = match (params.revision_target.as_ref(), params.amendment_target.as_ref()) {
             (Some(target), None) => (Some(target), "revision"),
             (None, Some(target)) => (Some(target), "amendment"),
@@ -296,7 +295,7 @@ impl AgentGateway {
             request_mode: request_mode.to_string(),
         });
         let (task, _link, created) = metadata::conversation::request_proposal(
-            &self.db_pool, &conversations, self.agent_tasks.as_ref(), repo_id, params.session_id, &params.client_event_id, &claims.subject, &params.instruction, operations.id,
+            &self.db_pool, self.agent_tasks.as_ref(), repo_id, params.session_id, &params.client_event_id, &claims.subject, &params.instruction, operations.id,
             revision_target.as_ref(),
         )
         .await
