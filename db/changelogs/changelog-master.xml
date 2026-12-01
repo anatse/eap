@@ -258,4 +258,5 @@
     <include file="0237-mirror-sync-slot-leases.sql" relativeToChangelogFile="true"/>
     <include file="0238-pat-scope-mcp-connections.sql" relativeToChangelogFile="true"/>
     <include file="0239-managed-mr-ai-review-state.sql" relativeToChangelogFile="true"/>
+    <include file="0240-ai-review-reviewer-result.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

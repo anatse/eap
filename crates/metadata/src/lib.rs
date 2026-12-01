@@ -33,6 +33,7 @@ pub mod dyn_system_param;
 pub use validation_execution::{validation_job_name, NewValidationExecution, PostgresValidationExecutionRepository, ValidationExecution, ValidationExecutionLease, ValidationExecutionReservation, CancelOutcome, ValidationExecutionSummary, ValidationExecutionView};
 pub mod agent_write_trace_policy;
 pub mod ai_review;
+pub mod ai_review_reviewer;
 pub mod agent_catalog;
 pub mod architecture_conformance;
 pub mod agent_run_feedback;
@@ -89,6 +90,9 @@ pub use branch_protection::{
 pub use ai_review::{
     AiReviewGeneration, AiReviewReviewer, AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewRun, AiReviewRunState, AiReviewSequenceMode, NewAiReviewReviewer,
     PostgresAiReviewRuleRepository, MAX_REVIEWERS,
+};
+pub use ai_review_reviewer::{
+    AiReviewReviewerJob, AiReviewReviewerKind, AiReviewReviewerRepository, AiReviewReviewerResult, PostgresAiReviewReviewerRepository,
 };
 pub use agent_write_trace_policy::{
     AgentWriteTracePolicyRepository, PostgresAgentWriteTracePolicyRepository, ResolvedTracePolicy, TracePolicySource,

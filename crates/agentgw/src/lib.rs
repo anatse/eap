@@ -2060,6 +2060,14 @@ pub fn run_scope_for_chain(
             }
         }
     }
+    if reviewing && let Some(granted_tools) = &mut scope.tool_allowlist {
+        for tool in REVIEW_WORKER_OWN_TOOLS {
+            let caller_allows = caller.tool_allowlist.as_ref().is_none_or(|tools| tools.iter().any(|allowed| allowed == tool));
+            if caller_allows && !granted_tools.iter().any(|held| held == tool) {
+                granted_tools.push((*tool).to_owned());
+            }
+        }
+    }
     // The tools the coding worker itself calls stay in the grant whatever the profile and process name: a
     // profile written before one of them existed would otherwise break every attempt at its start. Only what
     // the ordinary scope already holds is put back, so this widens nothing a caller was not given; proposal
@@ -2097,6 +2105,9 @@ pub const CODING_WORKER_OWN_TOOLS: &[&str] = &["create_context_pack", "compile_c
 /// report of the attempt's end or the report of its usage.
 pub const PROPOSE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "record_agent_run_usage", "transition_agent_run"];
 pub const EXPLORE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "get_explore_context", "get_tool_skills", "publish_explore_result", "record_agent_run_usage", "transition_agent_run"];
+/// The one tool a read-only reviewer calls on its own: it reports findings for the work its task
+/// was bound to. It stays out of ordinary grants and is restored only for a `reviewer` task.
+pub const REVIEW_WORKER_OWN_TOOLS: &[&str] = &["publish_reviewer_result"];
 
 /// The tools a process document names across all its `model` stages, as platform tool names (stages write
 /// them `mcp__<name>`): the union REQ-ACI-023 grants for the whole chain. `None` when no stage names any --
@@ -2331,6 +2342,8 @@ const SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT: i64 = 10;
 #[cfg(test)]
 const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     "cancel_task",
+    // Restored only for a `reviewer` task (REVIEW_WORKER_OWN_TOOLS), never for an ordinary run.
+    "publish_reviewer_result",
     // Stopping a Job is a person's or an external agent's call, not a default power of a run.
     "cancel_validation",
     // Scoped coding follow-up may restore these only when its pinned profile,
@@ -3338,6 +3351,17 @@ impl AgentGateway {
     )]
     async fn publish_explore_result(&self, Parameters(params): Parameters<PublishExploreResultParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<PublishExploreResultOutput>, McpError> {
         self.publish_explore_result_impl(params, parts).await
+    }
+
+    /// A read-only reviewer (or the synthesizer) reports its findings for the exact
+    /// `(repository, merge request, head SHA, generation)` its task was bound to. No
+    /// conversation is involved and no argument can retarget the result.
+    #[tool(
+        name = "publish_reviewer_result",
+        description = "Publish a read-only reviewer run's findings for the merge request, head SHA and generation its task was bound to. The identity comes from the run's own task, not from arguments; a retry replaces the same result."
+    )]
+    async fn publish_reviewer_result(&self, Parameters(params): Parameters<PublishReviewerResultParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<PublishReviewerResultOutput>, McpError> {
+        self.publish_reviewer_result_impl(params, parts).await
     }
 
 

@@ -115,6 +115,11 @@ tasks:
     type: test
     contexts: [ci/managed-mr-ai-reviewer-role]
     command: ["sh", "-lc", "cargo test --locked -p agent-controller --lib a_task_tagged_propose_is_a_proposal_and_runs_in_its_own_worker_mode -- --nocapture && cargo test --locked -p agent-controller --lib explore_role_puts_explore_mode_in_the_job_env -- --nocapture && cargo test --locked -p agent-controller --lib worker_mode_defaults_to_coding_and_rejects_unknown_values -- --nocapture && cargo test --locked -p agentgw --test reviewer_worker_grant -- --nocapture"]
+  - id: reviewer-result-channel
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-result]
+    services: [postgres-vector]
+    command: ["sh", "-lc", "cargo test --locked -p metadata ai_review_reviewer:: -- --test-threads=1 && cargo test --locked -p server ai_review_reviewer_tests:: -- --nocapture --test-threads=1"]
   - id: mirror-sync-work-queue
     type: test
     contexts: [ci/mirror-sync-work-queue]
