@@ -120,6 +120,10 @@ tasks:
     contexts: [ci/managed-mr-ai-reviewer-result]
     services: [postgres-vector]
     command: ["sh", "-lc", "cargo test --locked -p metadata ai_review_reviewer:: -- --test-threads=1 && cargo test --locked -p server ai_review_reviewer_tests:: -- --nocapture --test-threads=1"]
+  - id: reviewer-findings
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-findings]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_findings::", "--", "--nocapture"]
   - id: mirror-sync-work-queue
     type: test
     contexts: [ci/mirror-sync-work-queue]
