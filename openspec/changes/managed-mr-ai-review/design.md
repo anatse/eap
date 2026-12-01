@@ -22,7 +22,7 @@
 
 ## D4. Findings и публикация
 
-Синтезатор объединяет дубли и сохраняет provenance. Agreement count — эвристика, confidence — телеметрия. Line anchor допустим только для строки текущего diff; finding об отсутствии теста/проверки может использовать file-level anchor и дедуплицируется по `(file, category, normalized title)`.
+Синтезатор объединяет дубли и сохраняет provenance. Agreement count — эвристика, confidence — только телеметрия. Line anchor допустим только для строки текущего diff; finding об отсутствии теста/проверки может использовать file-level anchor и дедуплицируется по `(file, category, normalized title)`.
 
 По умолчанию публиковать одну сводку без inline-комментариев, только major/critical. Follow-up tasks выключены; при отдельном разрешении создаются только для critical. Fingerprint `(repo, MR, file, category, normalized title)` не включает SHA/generation, повторная проблема ссылается на существующую задачу.
 
@@ -31,3 +31,13 @@
 ## D5. Вне v1
 
 Нет labels, comment commands, нескольких правил, inline-комментариев, auto-approve и auto-merge. Права на комментарии и задачи разделены.
+
+## D6. Managed-роль `reviewer` и канал результата
+
+Reviewer — четвёртая роль профиля рядом с `coding`/`explore`/`propose`. Explore-роль переиспользовать нельзя: её результат — ответ в conversation (`publish_explore_result`), и ревью потребовало бы синтетического диалога. Coding-профиль даёт write-инструменты и нарушает read-only.
+
+Роль `reviewer` read-only: тот же read-only цикл, что explore (поиск/чтение/спецификация), без checkout, edits, commits, команд и merge request. Результат reviewer'а worker публикует MCP-инструментом `publish_reviewer_result` в durable таблицу `ai_review_reviewer_result` (`repo_id`, `mr_id`, `head_sha`, `generation`, `kind` = `reviewer`/`synthesis`, `position`, `body`). Привязка идёт по Agent Run → задаче reviewer'а, без conversation-сессии.
+
+Сервер ставит managed runs: по одному на reviewer (модель/skills/focus из правила) и один на синтезатор; diff передаётся в задаче как недоверенные данные. Generation и дедупликация остаются из D2. Валидация findings, anchors и дедупликация — 1.4; публикация сводки и publish gate — 2.1; дренаж `ai_review_run` — 1.4/2.1.
+
+Цена решения: новая роль затрагивает каталог профилей, controller dispatch, worker mode, набор grant-инструментов и одну миграцию. Поэтому она вынесена в задачи 1a.1/1a.2, и 1.3 использует роль, а не прямой model call.
