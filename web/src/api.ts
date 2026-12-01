@@ -1937,6 +1937,53 @@ export async function removeDefaultReviewer(repoId: string, subject: string): Pr
   await expectOk(res, "DELETE default reviewer");
 }
 
+/// managed-mr-ai-review 2.2: the repo-level AI review rule. `read`
+/// on the repo to see it, `admin` to change it.
+export interface AiReviewRuleReviewer {
+  position: number;
+  model: string;
+  focus: string;
+  skills: string[];
+}
+
+export interface AiReviewRule {
+  enabled: boolean;
+  sequence_mode: "sequential" | "parallel";
+  synthesizer_model: string | null;
+  token_budget: number | null;
+  follow_up_tasks: boolean;
+  reviewers: AiReviewRuleReviewer[];
+}
+
+export interface AiReviewRuleReviewerInput {
+  model: string;
+  focus: string;
+  skills: string[];
+}
+
+export interface AiReviewRuleInput {
+  enabled: boolean;
+  sequence_mode: "sequential" | "parallel";
+  synthesizer_model: string | null;
+  token_budget: number | null;
+  follow_up_tasks: boolean;
+  reviewers: AiReviewRuleReviewerInput[];
+}
+
+/// `GET /repos/{id}/ai-review-rule` -- requires `read` on the repo. A
+/// repository with no rule answers the disabled default.
+export async function getAiReviewRule(repoId: string): Promise<AiReviewRule> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/ai-review-rule`), "GET AI review rule");
+  return (await res.json()) as AiReviewRule;
+}
+
+/// `PUT /repos/{id}/ai-review-rule` -- requires `admin` on the repo.
+export async function saveAiReviewRule(repoId: string, rule: AiReviewRuleInput): Promise<AiReviewRule> {
+  const res = await apiMutate(`/repos/${repoId}/ai-review-rule`, "PUT", rule);
+  await expectOk(res, "PUT AI review rule");
+  return (await res.json()) as AiReviewRule;
+}
+
 /// `GET /orgs/{id}/branch-protection-defaults` -- requires `admin` on the org.
 export async function listOrgBranchProtectionDefaults(orgId: string): Promise<OrgBranchProtectionDefault[]> {
   const res = await expectOk(await apiFetch(`/orgs/${orgId}/branch-protection-defaults`), "GET org branch protection defaults");

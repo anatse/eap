@@ -1919,7 +1919,7 @@ pub fn pilot_agent_run_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) ->
         Some(_) => Vec::new(),
         None => vec![repo_id],
     };
-    auth::pat::AgentScope { repo_ids: Some(repo_ids), path_globs: caller.path_globs.clone(), tool_allowlist, agent_run_id: None }
+    auth::pat::AgentScope { repo_ids: Some(repo_ids), path_globs: caller.path_globs.clone(), tool_allowlist, agent_run_id: None , mcp_connections: None}
 }
 
 /// A continuation worker receives only the tools needed to inspect its
@@ -1960,13 +1960,33 @@ pub fn change_scope_file(repositories: &[RepoId]) -> String {
     spec::render_scope_file(&repositories.iter().map(|repo_id| repo_id.as_uuid()).collect::<Vec<_>>())
 }
 
+/// What a read-only AI reviewer may call (`managed-mr-ai-review`): read the repository and the
+/// specification, search, checkpoint its own loop and report. It never writes git, opens or merges a
+/// merge request, comments, claims a task or decides anything. The list is applied by the platform
+/// from the task's `reviewer` tag, so a profile naming `*` cannot widen it.
+const REVIEW_RUN_TOOLS: &[&str] = &[
+    "list_repositories", "get_repo_tree", "get_file_content", "get_working_agreement",
+    "list_capabilities", "get_requirement", "search_commits", "explain_commit",
+    "find_code_references", "search_code", "semantic_search_code", "semantic_search_files",
+    "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
+    "get_tool_skills", "get_agent_run", "create_checkpoint", "record_agent_run_usage", "transition_agent_run",
+];
+
+/// The scope of a reviewer run: the ordinary run scope narrowed to [`REVIEW_RUN_TOOLS`]. Narrowing
+/// (never widening) keeps the caller's grant and the profile's own `allowed_tools` authority.
+pub fn pilot_review_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
+    let base = pilot_agent_run_scope(repo_id, caller);
+    let tool_allowlist = base.tool_allowlist.map(|tools| tools.into_iter().filter(|tool| REVIEW_RUN_TOOLS.contains(&tool.as_str())).collect());
+    auth::pat::AgentScope { tool_allowlist, ..base }
+}
+
 pub fn pilot_proposal_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
     let tool_allowlist = PROPOSE_RUN_TOOLS
         .iter()
         .filter(|tool| caller.tool_allowlist.as_ref().is_none_or(|requested| requested.iter().any(|item| item == **tool)))
         .map(|tool| (*tool).to_string())
         .collect();
-    auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: caller.path_globs.clone(), tool_allowlist: Some(tool_allowlist), agent_run_id: None }
+    auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: caller.path_globs.clone(), tool_allowlist: Some(tool_allowlist), agent_run_id: None , mcp_connections: None}
 }
 
 /// The scope of a run's grant follows what its task is, decided by the platform from the task's
@@ -1993,8 +2013,11 @@ pub fn run_scope_for_chain(
 ) -> auth::pat::AgentScope {
     let proposing = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("propose"));
     let exploring = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("explore"));
+    let reviewing = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("reviewer"));
     let mut scope = if proposing {
         pilot_proposal_scope(repo_id, caller)
+    } else if reviewing {
+        pilot_review_scope(repo_id, caller)
     } else {
         pilot_agent_run_scope(repo_id, caller)
     };
@@ -2013,7 +2036,7 @@ pub fn run_scope_for_chain(
     // both the immutable profile and the pinned process, and the caller's
     // grant must not have removed it. These tools stay withheld from ordinary
     // run grants and are never restored by a wildcard.
-    if !proposing && !exploring && let Some(granted_tools) = &mut scope.tool_allowlist {
+    if !proposing && !exploring && !reviewing && let Some(granted_tools) = &mut scope.tool_allowlist {
         for tool in REVIEW_FOLLOW_UP_TOOLS {
             let profile_allows = profile_allowed_tools.is_some_and(|tools| tools.iter().any(|allowed| allowed == tool));
             let process_allows = process_tools.is_some_and(|tools| tools.iter().any(|named| named == tool));
@@ -2037,11 +2060,19 @@ pub fn run_scope_for_chain(
             }
         }
     }
+    if reviewing && let Some(granted_tools) = &mut scope.tool_allowlist {
+        for tool in REVIEW_WORKER_OWN_TOOLS {
+            let caller_allows = caller.tool_allowlist.as_ref().is_none_or(|tools| tools.iter().any(|allowed| allowed == tool));
+            if caller_allows && !granted_tools.iter().any(|held| held == tool) {
+                granted_tools.push((*tool).to_owned());
+            }
+        }
+    }
     // The tools the coding worker itself calls stay in the grant whatever the profile and process name: a
     // profile written before one of them existed would otherwise break every attempt at its start. Only what
     // the ordinary scope already holds is put back, so this widens nothing a caller was not given; proposal
     // and explore workers use their separate bookkeeping lists above. Decided 2026-10-01 (task 8.7).
-    if !proposing && !exploring && let (Some(ordinary), Some(granted_tools)) = (&ordinary, &mut scope.tool_allowlist) {
+    if !proposing && !exploring && !reviewing && let (Some(ordinary), Some(granted_tools)) = (&ordinary, &mut scope.tool_allowlist) {
         for tool in CODING_WORKER_OWN_TOOLS {
             if ordinary.iter().any(|held| held == tool) && !granted_tools.iter().any(|held| held == tool) {
                 granted_tools.push((*tool).to_owned());
@@ -2074,6 +2105,9 @@ pub const CODING_WORKER_OWN_TOOLS: &[&str] = &["create_context_pack", "compile_c
 /// report of the attempt's end or the report of its usage.
 pub const PROPOSE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "record_agent_run_usage", "transition_agent_run"];
 pub const EXPLORE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "get_explore_context", "get_tool_skills", "publish_explore_result", "record_agent_run_usage", "transition_agent_run"];
+/// The one tool a read-only reviewer calls on its own: it reports findings for the work its task
+/// was bound to. It stays out of ordinary grants and is restored only for a `reviewer` task.
+pub const REVIEW_WORKER_OWN_TOOLS: &[&str] = &["publish_reviewer_result"];
 
 /// The tools a process document names across all its `model` stages, as platform tool names (stages write
 /// them `mcp__<name>`): the union REQ-ACI-023 grants for the whole chain. `None` when no stage names any --
@@ -2308,6 +2342,8 @@ const SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT: i64 = 10;
 #[cfg(test)]
 const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     "cancel_task",
+    // Restored only for a `reviewer` task (REVIEW_WORKER_OWN_TOOLS), never for an ordinary run.
+    "publish_reviewer_result",
     // Stopping a Job is a person's or an external agent's call, not a default power of a run.
     "cancel_validation",
     // Scoped coding follow-up may restore these only when its pinned profile,
@@ -3315,6 +3351,17 @@ impl AgentGateway {
     )]
     async fn publish_explore_result(&self, Parameters(params): Parameters<PublishExploreResultParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<PublishExploreResultOutput>, McpError> {
         self.publish_explore_result_impl(params, parts).await
+    }
+
+    /// A read-only reviewer (or the synthesizer) reports its findings for the exact
+    /// `(repository, merge request, head SHA, generation)` its task was bound to. No
+    /// conversation is involved and no argument can retarget the result.
+    #[tool(
+        name = "publish_reviewer_result",
+        description = "Publish a read-only reviewer run's findings for the merge request, head SHA and generation its task was bound to. The identity comes from the run's own task, not from arguments; a retry replaces the same result."
+    )]
+    async fn publish_reviewer_result(&self, Parameters(params): Parameters<PublishReviewerResultParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<PublishReviewerResultOutput>, McpError> {
+        self.publish_reviewer_result_impl(params, parts).await
     }
 
 

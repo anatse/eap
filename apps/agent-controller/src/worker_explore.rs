@@ -2902,6 +2902,8 @@ pub(super) mod tests {
         assert_eq!(parse_worker_mode("coding").unwrap(), WorkerMode::Coding);
         assert_eq!(parse_worker_mode("explore").unwrap(), WorkerMode::Explore);
         assert_eq!(parse_worker_mode("propose").unwrap(), WorkerMode::Propose);
+        assert_eq!(parse_worker_mode("review").unwrap(), WorkerMode::Review);
+        assert!(WorkerMode::Review.is_read_only(), "a reviewer never edits, commits or opens a merge request");
         assert!(parse_worker_mode("explore-and-write").is_err());
     }
 }

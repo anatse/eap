@@ -1,5 +1,6 @@
 //! The bodies of the MCP tools, one file per group of tools.
 
+mod ai_review;
 mod agent_run;
 mod agent_profile;
 mod model_catalog;

@@ -14,6 +14,9 @@ mod support;
 pub(crate) use support::*;
 
 mod access_tests;
+mod ai_review_admin_tests;
+mod ai_review_reviewer_tests;
+mod ai_review_trigger_tests;
 mod boot_tests;
 mod cors_tests;
 mod agent_runs_tests;

@@ -494,7 +494,7 @@ impl AgentGateway {
             subject,
             "validate_proposed_change (ephemeral)",
             None,
-            auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: None },
+            auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: None , mcp_connections: None},
         )
         .await
         .map_err(|e| McpError::internal_error(format!("failed to mint an ephemeral credential: {e}"), None))?;
@@ -911,7 +911,7 @@ impl AgentGateway {
             &lease.subject,
             "validation dispatcher (ephemeral)",
             None,
-            auth::pat::AgentScope { repo_ids: Some(vec![lease.repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: None },
+            auth::pat::AgentScope { repo_ids: Some(vec![lease.repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: None , mcp_connections: None},
         ).await.map_err(|error| McpError::internal_error(format!("failed to mint dispatcher clone credential: {error}"), None))?;
         let started_at = chrono::Utc::now();
         let result = match runner_name {

@@ -102,6 +102,43 @@ tasks:
     contexts: [ci/change-adoption-approval-proposal-gate]
     services: [postgres-vector]
     command: ["sh", "-lc", "cargo test --locked -p server asking_for_a_proposal_requires_exact_approval_and_creates_one_linked_task -- --nocapture --test-threads=1 && cargo test --locked -p server a_proposal_request_needs_exact_human_approval_before_rest_or_mcp_queues_work -- --nocapture --test-threads=1"]
+  - id: ai-review-trigger
+    type: test
+    contexts: [ci/managed-mr-ai-review-trigger]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "tests::ai_review_trigger_tests::", "--", "--nocapture", "--test-threads=1"]
+  - id: ai-review-pipeline
+    type: test
+    contexts: [ci/managed-mr-ai-review-pipeline]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_pipeline::", "--", "--nocapture"]
+  - id: reviewer-role
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-role]
+    command: ["sh", "-lc", "cargo test --locked -p agent-controller --lib a_task_tagged_propose_is_a_proposal_and_runs_in_its_own_worker_mode -- --nocapture && cargo test --locked -p agent-controller --lib explore_role_puts_explore_mode_in_the_job_env -- --nocapture && cargo test --locked -p agent-controller --lib worker_mode_defaults_to_coding_and_rejects_unknown_values -- --nocapture && cargo test --locked -p agentgw --test reviewer_worker_grant -- --nocapture"]
+  - id: reviewer-result-channel
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-result]
+    services: [postgres-vector]
+    command: ["sh", "-lc", "cargo test --locked -p metadata ai_review_reviewer:: -- --test-threads=1 && cargo test --locked -p server ai_review_reviewer_tests:: -- --nocapture --test-threads=1"]
+  - id: reviewer-findings
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-findings]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_findings::", "--", "--nocapture"]
+  - id: reviewer-publish
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-publish]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_publish::", "--", "--nocapture", "--test-threads=1"]
+  - id: reviewer-follow-up
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-follow-up]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_publish::tests::follow_up_tasks_need_their_own_permission", "--", "--nocapture", "--test-threads=1"]
+  - id: reviewer-settings
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-settings]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_admin_tests::", "--", "--nocapture", "--test-threads=1"]
   - id: change-adoption-approval-external-pin
     type: test
     contexts: [ci/change-adoption-approval-external-pin]

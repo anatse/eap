@@ -31,7 +31,8 @@
 use crate::agent_run_grant_retention::{
     get_retention_days, set_retention_days, validate_retention_days,
 };
-use crate::state::AppState;
+use crate::{authn, state::AppState};
+use auth::authz::{Action, Resource};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -40,7 +41,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
-use common::RepoId;
+use common::{OrgId, RepoId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -67,6 +68,11 @@ pub struct CreatePatRequest {
     pub path_globs: Option<Vec<String>>,
     #[serde(default)]
     pub tool_allowlist: Option<Vec<String>>,
+    /// REQ-MAR-019: external MCP connections this agent grant pins for a
+    /// caller that has no Agent Run. The catalog version travels with the
+    /// connection, so a later catalog version never broadens the grant.
+    #[serde(default)]
+    pub mcp_connections: Option<Vec<auth::pat::McpConnectionGrant>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,6 +119,11 @@ pub struct PatSummaryResponse {
     /// The durable Agent Run bound to this grant, when present.
     #[serde(default)]
     pub agent_run_id: Option<Uuid>,
+    /// REQ-MAR-019: the pinned external MCP connections, surfaced so a
+    /// grant's real authority is visible for the rest of its life instead
+    /// of only at mint time.
+    #[serde(default)]
+    pub mcp_connections: Option<Vec<auth::pat::McpConnectionGrant>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,6 +167,7 @@ struct PatListingRow {
     scope_path_globs: Option<Vec<String>>,
     scope_tool_allowlist: Option<Vec<String>>,
     agent_run_id: Option<Uuid>,
+    scope_mcp_connections: Option<serde_json::Value>,
 }
 
 impl From<PatListingRow> for PatSummaryResponse {
@@ -175,6 +187,12 @@ impl From<PatListingRow> for PatSummaryResponse {
             path_globs: row.scope_path_globs,
             tool_allowlist: row.scope_tool_allowlist,
             agent_run_id: row.agent_run_id,
+            mcp_connections: row
+                .scope_mcp_connections
+                .map(serde_json::from_value)
+                .transpose()
+                .ok()
+                .flatten(),
         }
     }
 }
@@ -199,7 +217,7 @@ async fn fetch_pat_page(
     let query = match source {
         "all" => sqlx::query_as::<_, PatListingRow>(
             "SELECT id, name, kind, created_at, expires_at, revoked_at,
-                    scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id
+                    scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id, scope_mcp_connections
              FROM personal_access_token
              WHERE subject = $1
                AND ($2::text IS NULL OR position(lower($2) in lower(name)) > 0)
@@ -209,7 +227,7 @@ async fn fetch_pat_page(
         ),
         "human" => sqlx::query_as::<_, PatListingRow>(
             "SELECT id, name, kind, created_at, expires_at, revoked_at,
-                    scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id
+                    scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id, scope_mcp_connections
              FROM personal_access_token
              WHERE subject = $1 AND kind = 'human'
                AND ($2::text IS NULL OR position(lower($2) in lower(name)) > 0)
@@ -219,7 +237,7 @@ async fn fetch_pat_page(
         ),
         "agent_run" => sqlx::query_as::<_, PatListingRow>(
             "SELECT id, name, kind, created_at, expires_at, revoked_at,
-                    scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id
+                    scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id, scope_mcp_connections
              FROM personal_access_token
              WHERE subject = $1 AND kind = 'agent'
                AND ($2::text IS NULL OR position(lower($2) in lower(name)) > 0)
@@ -266,6 +284,127 @@ async fn authenticate_caller(
         })
 }
 
+/// REQ-MAR-019: a grant may only name a connection the caller could already
+/// administer, a catalog version that really exists, and tools that version
+/// already permits. Validated once here, at issue time — the proxy re-reads
+/// the live grant on every call, but it never has to guess what the issuer
+/// meant by a missing connection or an unknown version.
+// Deliberate: see authn.rs's own note on this idiom.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn validate_mcp_connection_grants(
+    state: &AppState,
+    claims: &auth::Claims,
+    grants: &[auth::pat::McpConnectionGrant],
+) -> Result<(), Response> {
+    if grants.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "mcp_connections must not be empty").into_response());
+    }
+    let mut connections = std::collections::HashSet::new();
+    for grant in grants {
+        if grant.version < 1 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "mcp_connections version must be positive",
+            )
+                .into_response());
+        }
+        if grant.tools.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "mcp_connections tools must not be empty",
+            )
+                .into_response());
+        }
+        let mut tools = std::collections::HashSet::new();
+        if grant
+            .tools
+            .iter()
+            .any(|tool| tool.trim().is_empty() || !tools.insert(tool))
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "mcp_connections tools must be unique non-empty names",
+            )
+                .into_response());
+        }
+        if !connections.insert(grant.connection_id) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "mcp_connections must name each connection once",
+            )
+                .into_response());
+        }
+        let row: Option<(Uuid, serde_json::Value, serde_json::Value)> = sqlx::query_as(
+            "SELECT e.org_id, current.body, pinned.body
+               FROM catalog_entity e
+               JOIN catalog_entity_version current ON current.entity_id = e.id AND current.version = e.current_version
+               JOIN catalog_entity_version pinned ON pinned.entity_id = e.id AND pinned.version = $2
+              WHERE e.id = $1 AND e.kind = 'mcp_connection'",
+        )
+        .bind(grant.connection_id)
+        .bind(grant.version)
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "failed to validate mcp_connections").into_response())?;
+        let Some((org_id, current_body, pinned_body)) = row else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "mcp_connections names connection {} version {}, which does not exist",
+                    grant.connection_id, grant.version
+                ),
+            )
+                .into_response());
+        };
+        if current_body
+            .get("deleted")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "mcp_connections names revoked connection {}",
+                    grant.connection_id
+                ),
+            )
+                .into_response());
+        }
+        state
+            .authorizer
+            .enforce(
+                claims,
+                Resource::Organization(OrgId::new(org_id)),
+                Action::Admin,
+            )
+            .await
+            .map_err(authn::forbidden)?;
+        let permitted = pinned_body
+            .get("allowed_tools")
+            .and_then(serde_json::Value::as_array)
+            .map(|allowed| {
+                allowed
+                    .iter()
+                    .filter_map(|tool| tool.get("name").and_then(serde_json::Value::as_str))
+                    .collect::<std::collections::HashSet<_>>()
+            })
+            .unwrap_or_default();
+        for tool in &grant.tools {
+            if !permitted.contains(tool.as_str()) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "mcp_connections tool {tool} is not permitted by connection {} version {}",
+                        grant.connection_id, grant.version
+                    ),
+                )
+                    .into_response());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn create_pat(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -285,14 +424,21 @@ pub async fn create_pat(
         Ok(kind) => kind.unwrap_or(auth::pat::TokenKind::Human),
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
-    let scope_requested =
-        req.repo_ids.is_some() || req.path_globs.is_some() || req.tool_allowlist.is_some();
+    let scope_requested = req.repo_ids.is_some()
+        || req.path_globs.is_some()
+        || req.tool_allowlist.is_some()
+        || req.mcp_connections.is_some();
     if scope_requested && kind == auth::pat::TokenKind::Human {
         return (
             StatusCode::BAD_REQUEST,
-            "repo_ids/path_globs/tool_allowlist are only valid alongside kind: \"agent\"",
+            "repo_ids/path_globs/tool_allowlist/mcp_connections are only valid alongside kind: \"agent\"",
         )
             .into_response();
+    }
+    if let Some(grants) = &req.mcp_connections
+        && let Err(response) = validate_mcp_connection_grants(&state, &claims, grants).await
+    {
+        return response;
     }
     let mint = match kind {
         auth::pat::TokenKind::Human => {
@@ -306,6 +452,7 @@ pub async fn create_pat(
                 path_globs: req.path_globs,
                 tool_allowlist: req.tool_allowlist,
                 agent_run_id: None,
+                mcp_connections: req.mcp_connections.clone(),
             };
             auth::pat::create_agent_scoped(
                 &state.db_pool,
@@ -625,9 +772,11 @@ mod pagination_tests {
         assert_eq!(agent_grants.len(), 27);
         assert!(agent_grants.iter().all(|pat| pat.kind == "agent"));
         assert!(agent_grants.iter().any(|pat| pat.id == run_grant.id));
-        assert!(ephemeral_agent_grants
-            .iter()
-            .all(|grant| agent_grants.iter().any(|pat| pat.id == grant.id)));
+        assert!(
+            ephemeral_agent_grants
+                .iter()
+                .all(|grant| agent_grants.iter().any(|pat| pat.id == grant.id))
+        );
         let matching = fetch_pat_page(&pool, &subject, "all", Some("nEeDlE"), None, 10)
             .await
             .unwrap();

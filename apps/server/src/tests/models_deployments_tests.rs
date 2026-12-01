@@ -877,6 +877,7 @@ use super::*;
         let scope = auth::pat::AgentScope {
             repo_ids: Some(vec![repo_id]), path_globs: None,
             tool_allowlist: Some(vec!["record_agent_run_usage".into()]), agent_run_id: None,
+            mcp_connections: None,
         };
         let grant = auth::pat::create_agent_scoped_for_run(&pool, "usage-agent", "usage run", None, scope, run_id).await.unwrap();
         let owner = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", grant.token)));

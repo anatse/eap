@@ -8,12 +8,15 @@ import {
   deleteRepo,
   getAgentRunActionBudget,
   getAgentRunPathPolicy,
+  getAiReviewRule,
   getRepo,
   getValidationAutostart,
+  saveAiReviewRule,
   setAgentRunActionBudget,
   setAgentRunPathPolicy,
   setValidationAutostart,
   type AgentRunActionBudget,
+  type AiReviewRuleInput,
   type AgentRunPathPolicy,
   type ValidationAutostart,
 } from "@/api";
@@ -46,6 +49,165 @@ import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 /// severe than losing one branch or release. Requiring the caller to
 /// type the repository's own path back is the same bar GitHub itself
 /// uses for this exact action.
+
+/// `managed-mr-ai-review` 2.2: the repo-level AI review rule. One
+/// disabled-by-default rule; `admin` to change it, `read` to see it.
+/// Follow-up tasks are a second, explicit opt-in on top of the rule.
+function AiReviewRuleSection({ repoId }: { repoId: string }) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState<AiReviewRuleInput | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setDraft(null);
+    setError(null);
+    void getAiReviewRule(repoId)
+      .then((rule) =>
+        setDraft({
+          enabled: rule.enabled,
+          sequence_mode: rule.sequence_mode,
+          synthesizer_model: rule.synthesizer_model,
+          token_budget: rule.token_budget,
+          follow_up_tasks: rule.follow_up_tasks,
+          reviewers: rule.reviewers.map(({ model, focus, skills }) => ({ model, focus, skills })),
+        }),
+      )
+      .catch((e) => setError(String(e)));
+  }, [repoId]);
+
+  function update(patch: Partial<AiReviewRuleInput>) {
+    setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
+  }
+
+  function updateReviewer(index: number, patch: Partial<AiReviewRuleInput["reviewers"][number]>) {
+    setDraft((prev) => (prev ? { ...prev, reviewers: prev.reviewers.map((reviewer, at) => (at === index ? { ...reviewer, ...patch } : reviewer)) } : prev));
+  }
+
+  function addReviewer() {
+    setDraft((prev) => (prev && prev.reviewers.length < 5 ? { ...prev, reviewers: [...prev.reviewers, { model: "", focus: "", skills: [] }] } : prev));
+  }
+
+  function removeReviewer(index: number) {
+    setDraft((prev) => (prev ? { ...prev, reviewers: prev.reviewers.filter((_, at) => at !== index) } : prev));
+  }
+
+  async function save() {
+    if (!draft) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await saveAiReviewRule(repoId, draft);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Card className="mb-4 p-4" data-testid="ai-review-rule">
+      <div className="flex items-center gap-1.5 font-medium">
+        <Shield className="size-4 text-muted-foreground" />
+        {t("repo_settings_page.ai_review_title")}
+      </div>
+      <p className="mt-2 text-sm text-muted-foreground">{t("repo_settings_page.ai_review_desc")}</p>
+
+      {error && (
+        <Alert variant="destructive" className="mt-3">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {draft === null && !error ? (
+        <Skeleton className="mt-3 h-24 w-full rounded-lg" />
+      ) : draft ? (
+        <div className="mt-3 space-y-3">
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={draft.enabled} onChange={(e) => update({ enabled: e.target.checked })} />
+            {t("repo_settings_page.ai_review_enabled")}
+          </label>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="text-sm">
+              {t("repo_settings_page.ai_review_sequence")}
+              <select
+                className="mt-1 block h-8 w-full rounded-md border bg-background px-2 text-sm"
+                value={draft.sequence_mode}
+                onChange={(e) => update({ sequence_mode: e.target.value === "parallel" ? "parallel" : "sequential" })}
+              >
+                <option value="sequential">{t("repo_settings_page.ai_review_sequential")}</option>
+                <option value="parallel">{t("repo_settings_page.ai_review_parallel")}</option>
+              </select>
+            </label>
+            <label className="text-sm">
+              {t("repo_settings_page.ai_review_synthesizer")}
+              <Input
+                className="mt-1 h-8 font-mono"
+                value={draft.synthesizer_model ?? ""}
+                onChange={(e) => update({ synthesizer_model: e.target.value.trim() || null })}
+              />
+            </label>
+            <label className="text-sm">
+              {t("repo_settings_page.ai_review_budget")}
+              <Input
+                type="number"
+                min={1}
+                className="mt-1 h-8"
+                value={draft.token_budget ?? ""}
+                onChange={(e) => update({ token_budget: e.target.value ? Number(e.target.value) : null })}
+              />
+            </label>
+            <label className="flex items-start gap-2 self-end text-sm">
+              <input type="checkbox" checked={draft.follow_up_tasks} onChange={(e) => update({ follow_up_tasks: e.target.checked })} />
+              {t("repo_settings_page.ai_review_follow_up")}
+            </label>
+          </div>
+
+          <div>
+            <div className="text-sm font-medium">{t("repo_settings_page.ai_review_reviewers")}</div>
+            <div className="mt-2 space-y-2">
+              {draft.reviewers.map((reviewer, index) => (
+                <div key={index} className="grid grid-cols-[1fr_1fr_1fr_auto] items-center gap-2">
+                  <Input
+                    className="h-8 font-mono"
+                    placeholder={t("repo_settings_page.ai_review_model")}
+                    value={reviewer.model}
+                    onChange={(e) => updateReviewer(index, { model: e.target.value })}
+                  />
+                  <Input
+                    className="h-8"
+                    placeholder={t("repo_settings_page.ai_review_focus")}
+                    value={reviewer.focus}
+                    onChange={(e) => updateReviewer(index, { focus: e.target.value })}
+                  />
+                  <Input
+                    className="h-8"
+                    placeholder={t("repo_settings_page.ai_review_skills")}
+                    value={reviewer.skills.join(", ")}
+                    onChange={(e) => updateReviewer(index, { skills: e.target.value.split(",").map((skill) => skill.trim()).filter(Boolean) })}
+                  />
+                  <Button variant="ghost" size="icon" aria-label={t("repo_settings_page.ai_review_remove")} onClick={() => removeReviewer(index)}>
+                    <Trash2 className="size-4" />
+                  </Button>
+                </div>
+              ))}
+              {draft.reviewers.length === 0 && <span className="text-sm text-muted-foreground">{t("repo_settings_page.ai_review_empty_reviewers")}</span>}
+            </div>
+            <Button variant="outline" size="sm" className="mt-2" disabled={draft.reviewers.length >= 5} onClick={addReviewer}>
+              <Plus className="size-3.5" />
+              {t("repo_settings_page.ai_review_add")}
+            </Button>
+          </div>
+
+          <Button size="sm" disabled={saving || draft.reviewers.length === 0} onClick={() => void save()}>
+            {saving ? t("repo_settings_page.ai_review_saving") : t("repo_settings_page.ai_review_save")}
+          </Button>
+        </div>
+      ) : null}
+    </Card>
+  );
+}
+
 export function RepoSettingsPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -135,6 +297,7 @@ export function RepoSettingsPage() {
       <ValidationAutostartSection repoId={repoId} />
       <AgentRunActionBudgetSection repoId={repoId} />
       <AgentRunPathPolicySection repoId={repoId} />
+      <AiReviewRuleSection repoId={repoId} />
 
       <Card className="border-destructive/50 p-4">
         <div className="flex items-center gap-1.5 font-medium text-destructive">

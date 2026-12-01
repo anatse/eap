@@ -82,6 +82,8 @@ export function RunJournal({ repoId, run }: { repoId: string; run: { id: string 
       <ol className="mt-1 flex flex-col gap-1.5">
         {rounds.map(({ round, entries: roundEntries }) => {
           const summary = roundSummary(roundEntries);
+          const responses = roundEntries.filter((entry) => entry.kind === "model_response");
+          const answeredKeys = new Set(responses.map((entry) => asRecord(entry.body).request_key));
           return (
             <li key={round} className="rounded border bg-muted/20 p-1.5" data-testid={`journal-round-${round}`}>
               <div className="flex flex-wrap items-center gap-2">
@@ -94,23 +96,34 @@ export function RunJournal({ repoId, run }: { repoId: string; run: { id: string 
                 {summary.tools > 0 && <span className="text-muted-foreground">{t("run_journal.tool_calls", { count: summary.tools })}</span>}
               </div>
               <ol className="mt-1 flex flex-col gap-0.5">
-                {roundEntries.map((entry) => (
-                  <li key={entry.seq}>
-                    <details>
-                      <summary className="cursor-pointer">
-                        <span className="font-mono">{t(`run_journal.kinds.${entry.kind}`)}</span>
-                        {entry.kind === "tool_call" && <span className="ml-1 font-mono text-muted-foreground">{String(asRecord(entry.body).name ?? "")}</span>}
-                        {entry.truncated && <Badge variant="outline" className="ml-1">{t("run_journal.truncated", { size: entry.original_size_bytes })}</Badge>}
-                        {entry.error && <Badge variant="destructive" className="ml-1">{t("run_journal.unreadable")}</Badge>}
-                      </summary>
-                      {entry.error ? (
-                        <p className="mt-0.5 text-destructive">{entry.error}</p>
-                      ) : (
-                        <pre className="mt-0.5 max-h-96 overflow-auto whitespace-pre-wrap break-words rounded bg-background p-1.5 font-mono">{JSON.stringify(entry.body, null, 2)}</pre>
-                      )}
-                    </details>
-                  </li>
-                ))}
+                {roundEntries.map((entry) => {
+                  const body = asRecord(entry.body);
+                  const awaitingOutcome = entry.kind === "model_request" && !answeredKeys.has(body.request_key);
+                  return (
+                    <li key={entry.seq}>
+                      <details>
+                        <summary className="cursor-pointer">
+                          <span className="font-mono">{t(`run_journal.kinds.${entry.kind}`)}</span>
+                          {(entry.kind === "model_response" || awaitingOutcome) && (
+                            <span className="ml-2 text-muted-foreground">
+                              {t(`run_journal.attempt.${body.provider_contact ?? "unknown"}`)}
+                              {" · "}{t(`run_journal.attempt.${body.outcome ?? "outcome_unknown"}`)}
+                              {" · "}<span>{t(`run_journal.attempt.usage_${body.usage_state ?? "unknown"}`)}</span>
+                            </span>
+                          )}
+                          {entry.kind === "tool_call" && <span className="ml-1 font-mono text-muted-foreground">{String(asRecord(entry.body).name ?? "")}</span>}
+                          {entry.truncated && <Badge variant="outline" className="ml-1">{t("run_journal.truncated", { size: entry.original_size_bytes })}</Badge>}
+                          {entry.error && <Badge variant="destructive" className="ml-1">{t("run_journal.unreadable")}</Badge>}
+                        </summary>
+                        {entry.error ? (
+                          <p className="mt-0.5 text-destructive">{entry.error}</p>
+                        ) : (
+                          <pre className="mt-0.5 max-h-96 overflow-auto whitespace-pre-wrap break-words rounded bg-background p-1.5 font-mono">{JSON.stringify(entry.body, null, 2)}</pre>
+                        )}
+                      </details>
+                    </li>
+                  );
+                })}
               </ol>
             </li>
           );
