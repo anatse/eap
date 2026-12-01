@@ -484,22 +484,28 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         }
     }
 
-    let session_row: Result<Option<(Uuid, String, String, String, String, String, Uuid)>, sqlx::Error> = sqlx::query_as(
-        "SELECT ce.session_id, ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', ce.payload->>'spec_sha', mr.status, mr.id \
-         FROM conversation_event ce \
-         JOIN conversation_session cs ON cs.id = ce.session_id \
-         JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid \
-         WHERE cs.repo_id = $1 AND ce.kind = 'provenance' \
-           AND ce.payload->>'action' IN ('proposal_created', 'proposal_updated') \
-           AND COALESCE(ce.payload->>'change_slug', substring(ce.payload->>'branch' from '^agent/proposal/[^/]+/([^/]+)')) = $2 \
-           AND ce.id = (SELECT latest.id FROM conversation_event latest WHERE latest.session_id = cs.id AND latest.kind = 'provenance' AND latest.payload->>'merge_request_id' = mr.id::text AND latest.payload->>'action' IN ('proposal_created', 'proposal_updated') ORDER BY latest.sequence DESC LIMIT 1) \
-         ORDER BY ce.sequence DESC LIMIT 1",
-    )
-    .bind(change.source_repo_id.as_uuid())
-    .bind(&change.slug)
-    .fetch_optional(source.db_pool)
-    .await;
-    let session_row = match session_row {
+    let proposal_row: Result<Option<(Uuid, String, String, String, String, String, String, Uuid)>, sqlx::Error> =
+        if let Some(source_mr_id) = source_merge_request_id {
+            sqlx::query_as(
+                "SELECT ce.session_id, ce.payload->>'action', ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', ce.payload->>'spec_sha', mr.status, mr.id \
+                 FROM conversation_event ce \
+                 JOIN conversation_session cs ON cs.id = ce.session_id \
+                 JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid \
+                 WHERE cs.repo_id = $1 AND mr.id = $3 AND ce.kind = 'provenance' \
+                   AND ce.payload->>'action' IN ('proposal_created', 'proposal_updated') \
+                   AND COALESCE(ce.payload->>'change_slug', substring(ce.payload->>'branch' from '^agent/proposal/[^/]+/([^/]+)')) = $2 \
+                   AND ce.id = (SELECT latest.id FROM conversation_event latest WHERE latest.session_id = cs.id AND latest.kind = 'provenance' AND latest.payload->>'merge_request_id' = mr.id::text AND latest.payload->>'action' IN ('proposal_created', 'proposal_updated') ORDER BY latest.sequence DESC LIMIT 1) \
+                 LIMIT 1",
+            )
+            .bind(change.source_repo_id.as_uuid())
+            .bind(&change.slug)
+            .bind(source_mr_id)
+            .fetch_optional(source.db_pool)
+            .await
+        } else {
+            Ok(None)
+        };
+    let proposal_row = match proposal_row {
         Ok(row) => row,
         Err(error) => {
             blockers.push(AdoptionBlocker {
@@ -510,7 +516,7 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         }
     };
 
-    let Some((_session_id, branch, approved_commit, intent_sha, spec_sha, mr_status, mr_id)) = session_row else {
+    let Some((session_id, action, branch, proposal_commit, proposal_intent_sha, proposal_spec_sha, mr_status, mr_id)) = proposal_row else {
         // No proposal provenance: the source import sha is the pin, and the identity says so
         // instead of pretending an approval fence exists (the legacy path both surfaces keep).
         // Direct push imports predate MR-backed adoption and keep their imported SHA as pin.
@@ -528,6 +534,47 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
             execution_plan_id: None,
         });
         return (fence, blockers);
+    };
+
+    let (approved_commit, intent_sha, spec_sha) = if action == "proposal_created" {
+        (proposal_commit.clone(), proposal_intent_sha.clone(), proposal_spec_sha.clone())
+    } else {
+        let approval: Result<Option<(String, String, String)>, sqlx::Error> = sqlx::query_as(
+            "SELECT payload->>'commit', payload->>'intent_sha', payload->>'spec_sha' \
+             FROM conversation_event \
+             WHERE session_id = $1 AND kind = 'provenance' AND payload->>'action' = 'proposal_created' \
+               AND COALESCE(payload->>'change_slug', substring(payload->>'branch' from '^agent/proposal/[^/]+/([^/]+)')) = $2 \
+             ORDER BY sequence ASC LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(&change.slug)
+        .fetch_optional(source.db_pool)
+        .await;
+        let approval = match approval {
+            Ok(Some(approval)) => approval,
+            Ok(None) => {
+                blockers.push(AdoptionBlocker {
+                    code: "conversation_approval_missing".to_owned(),
+                    detail: "the updated proposal has no original conversation approval to preserve".to_owned(),
+                });
+                return (fence, blockers);
+            }
+            Err(error) => {
+                blockers.push(AdoptionBlocker {
+                    code: "source_lookup_failed".to_owned(),
+                    detail: format!("original conversation approval could not be resolved: {error}"),
+                });
+                return (fence, blockers);
+            }
+        };
+        if proposal_intent_sha != approval.1 || proposal_spec_sha != approval.2 {
+            blockers.push(AdoptionBlocker {
+                code: "conversation_approval_out_of_date".to_owned(),
+                detail: "the updated proposal refers to a different intent/spec version than the original conversation approval".to_owned(),
+            });
+            return (fence, blockers);
+        }
+        approval
     };
 
     let navigation = if mr_status != "merged" {
