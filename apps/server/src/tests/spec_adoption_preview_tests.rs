@@ -249,6 +249,25 @@ async fn a_merged_amendment_pins_its_actual_merge_commit_for_tasks() {
     .fetch_one(&change.pool)
     .await
     .unwrap();
+    let session_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM conversation_session WHERE repo_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(change.repo.as_uuid())
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+    change.state.conversations.append_event(metadata::NewConversationEvent {
+        session_id,
+        client_event_id: format!("proposal-updated-{amendment_mr}"),
+        kind: "provenance".to_string(),
+        actor_subject: "human-reviewer".to_string(),
+        payload: serde_json::json!({
+            "action": "proposal_updated", "session_id", "branch": amendment_branch,
+            "commit": amended_commit, "merge_request_id": amendment_mr, "change_slug": change.slug,
+            "intent_sha": "intent-version-1", "spec_sha": "spec-version-1",
+            "artifact_paths": [format!("openspec/changes/{}/tasks.md", change.slug)]
+        }),
+    }).await.unwrap();
 
     change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
         slug: change.slug.clone(),
