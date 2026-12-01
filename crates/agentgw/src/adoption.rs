@@ -484,7 +484,7 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         }
     }
 
-    let session_row: Option<(Uuid, String, String, String, String, String, Uuid)> = sqlx::query_as(
+    let session_row: Result<Option<(Uuid, String, String, String, String, String, Uuid)>, sqlx::Error> = sqlx::query_as(
         "SELECT ce.session_id, ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', ce.payload->>'spec_sha', mr.status, mr.id \
          FROM conversation_event ce \
          JOIN conversation_session cs ON cs.id = ce.session_id \
@@ -625,6 +625,17 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         execution_plan_id: source.spec.get_execution_plan(spec_change_id).await.ok().flatten().map(|plan| plan.id),
     });
     (fence, blockers)
+}
+
+/// Whether this merge's first-parent diff changed the exact tasks file being adopted.
+async fn merge_changed_path(source: &AdoptionSourceCtx<'_>, repo_id: &RepoId, mr: &MergeRequest, path: &str) -> Result<bool, Error> {
+    let Some(merge_commit) = mr.merge_commit_oid.clone() else { return Ok(false) };
+    let commits = source.git_backend.commit_log_page(*repo_id, merge_commit.clone(), 1).await?;
+    let Some(commit) = commits.into_iter().find(|commit| commit.oid == merge_commit) else {
+        return Err(Error::Other(format!("merge commit {} could not be read", merge_commit)));
+    };
+    let Some(parent) = commit.parents.first().cloned() else { return Ok(false) };
+    Ok(source.git_backend.diff_tree_paths(*repo_id, parent, merge_commit).await?.iter().any(|change| change.path == path))
 }
 
 /// With the branch gone, the merge is the only copy of the proposal left in Git; the fence

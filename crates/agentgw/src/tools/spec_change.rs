@@ -806,6 +806,7 @@ impl AgentGateway {
             spec: &self.spec,
             metadata: self.metadata.as_ref(),
             agent_tasks: self.agent_tasks.as_ref(),
+            merge_requests: self.merge_requests.as_ref(),
             git_backend: self.git_backend.as_ref(),
             db_pool: &self.db_pool,
         }
