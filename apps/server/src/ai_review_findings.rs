@@ -24,6 +24,15 @@ pub enum FindingSeverity {
 }
 
 impl FindingSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Minor => "minor",
+            Self::Major => "major",
+            Self::Critical => "critical",
+        }
+    }
+
     fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "info" => Some(Self::Info),
@@ -47,6 +56,17 @@ pub enum FindingCategory {
 }
 
 impl FindingCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Correctness => "correctness",
+            Self::Security => "security",
+            Self::Tests => "tests",
+            Self::Performance => "performance",
+            Self::Style => "style",
+            Self::Other => "other",
+        }
+    }
+
     fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "correctness" | "bug" => Some(Self::Correctness),

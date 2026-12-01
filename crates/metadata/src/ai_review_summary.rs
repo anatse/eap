@@ -1,0 +1,144 @@
+//! `managed-mr-ai-review` task 2.1 (REQ-CR-015, D4): the durable summary of one review identity.
+//!
+//! A summary row is what makes publishing idempotent (a retry finds it and posts nothing), what
+//! links the merge request to the comment a person reads, and what records that an older
+//! generation was superseded (`stale_at`, set exactly once, plus the reply that said so).
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use common::{Error, RepoId, Result};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiReviewSummary {
+    pub repo_id: RepoId,
+    pub mr_id: Uuid,
+    pub head_sha: String,
+    pub generation: i64,
+    /// The merge-request comment that carries this summary.
+    pub comment_id: Uuid,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+    pub stale_at: Option<DateTime<Utc>>,
+    pub stale_reply_comment_id: Option<Uuid>,
+}
+
+#[async_trait]
+pub trait AiReviewSummaryRepository: Send + Sync {
+    async fn get(&self, repo_id: RepoId, mr_id: Uuid, head_sha: &str, generation: i64) -> Result<Option<AiReviewSummary>>;
+
+    /// Inserts the summary for its identity. A row already there (a retry, or a concurrent
+    /// publish that won) is returned instead of a second row.
+    async fn record(&self, summary: &AiReviewSummary) -> Result<AiReviewSummary>;
+
+    /// Marks every other summary of this merge request stale and returns the identities that
+    /// *just became* stale -- a retry sees none and posts no second reply.
+    async fn mark_stale_except(&self, repo_id: RepoId, mr_id: Uuid, head_sha: &str, generation: i64) -> Result<Vec<(String, i64, Uuid)>>;
+
+    /// Remembers the reply that told a stale discussion about its replacement.
+    async fn set_stale_reply(&self, repo_id: RepoId, mr_id: Uuid, head_sha: &str, generation: i64, reply_comment_id: Uuid) -> Result<()>;
+}
+
+pub struct PostgresAiReviewSummaryRepository {
+    pool: PgPool,
+}
+
+impl PostgresAiReviewSummaryRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+type Row = (Uuid, Uuid, String, i64, Uuid, String, DateTime<Utc>, Option<DateTime<Utc>>, Option<Uuid>);
+
+fn summary_of(row: Row) -> AiReviewSummary {
+    let (repo_id, mr_id, head_sha, generation, comment_id, body, created_at, stale_at, stale_reply_comment_id) = row;
+    AiReviewSummary {
+        repo_id: RepoId::new(repo_id),
+        mr_id,
+        head_sha,
+        generation,
+        comment_id,
+        body,
+        created_at,
+        stale_at,
+        stale_reply_comment_id,
+    }
+}
+
+const COLUMNS: &str = "repo_id, mr_id, head_sha, generation, comment_id, body, created_at, stale_at, stale_reply_comment_id";
+
+#[async_trait]
+impl AiReviewSummaryRepository for PostgresAiReviewSummaryRepository {
+    async fn get(&self, repo_id: RepoId, mr_id: Uuid, head_sha: &str, generation: i64) -> Result<Option<AiReviewSummary>> {
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM ai_review_summary WHERE repo_id = $1 AND mr_id = $2 AND head_sha = $3 AND generation = $4"
+        )))
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(head_sha)
+        .bind(generation)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read the AI review summary: {e}")))?;
+        Ok(row.map(summary_of))
+    }
+
+    async fn record(&self, summary: &AiReviewSummary) -> Result<AiReviewSummary> {
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO ai_review_summary (repo_id, mr_id, head_sha, generation, comment_id, body) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (repo_id, mr_id, head_sha, generation) DO NOTHING \
+             RETURNING {COLUMNS}"
+        )))
+        .bind(summary.repo_id.as_uuid())
+        .bind(summary.mr_id)
+        .bind(&summary.head_sha)
+        .bind(summary.generation)
+        .bind(summary.comment_id)
+        .bind(&summary.body)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to record the AI review summary: {e}")))?;
+        match row {
+            Some(row) => Ok(summary_of(row)),
+            None => self
+                .get(summary.repo_id, summary.mr_id, &summary.head_sha, summary.generation)
+                .await?
+                .ok_or_else(|| Error::Other("a conflicting AI review summary cannot be read back".to_owned())),
+        }
+    }
+
+    async fn mark_stale_except(&self, repo_id: RepoId, mr_id: Uuid, head_sha: &str, generation: i64) -> Result<Vec<(String, i64, Uuid)>> {
+        let comments: Vec<(String, i64, Uuid)> = sqlx::query_as(
+            "UPDATE ai_review_summary SET stale_at = now() \
+             WHERE repo_id = $1 AND mr_id = $2 AND stale_at IS NULL AND NOT (head_sha = $3 AND generation = $4) \
+             RETURNING head_sha, generation, comment_id",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(head_sha)
+        .bind(generation)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to mark older AI review summaries stale: {e}")))?;
+        Ok(comments)
+    }
+
+    async fn set_stale_reply(&self, repo_id: RepoId, mr_id: Uuid, head_sha: &str, generation: i64, reply_comment_id: Uuid) -> Result<()> {
+        sqlx::query(
+            "UPDATE ai_review_summary SET stale_reply_comment_id = $5 \
+             WHERE repo_id = $1 AND mr_id = $2 AND head_sha = $3 AND generation = $4",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(head_sha)
+        .bind(generation)
+        .bind(reply_comment_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to record the stale summary reply: {e}")))?;
+        Ok(())
+    }
+}

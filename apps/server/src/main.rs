@@ -20,6 +20,7 @@ mod agent_tools;
 mod ai_review_trigger;
 mod ai_review_pipeline;
 mod ai_review_findings;
+mod ai_review_publish;
 mod architecture_api;
 mod mvp_acceptance;
 mod architecture_conformance;

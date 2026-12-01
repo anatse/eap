@@ -34,6 +34,7 @@ pub use validation_execution::{validation_job_name, NewValidationExecution, Post
 pub mod agent_write_trace_policy;
 pub mod ai_review;
 pub mod ai_review_reviewer;
+pub mod ai_review_summary;
 pub mod agent_catalog;
 pub mod architecture_conformance;
 pub mod agent_run_feedback;
@@ -94,6 +95,7 @@ pub use ai_review::{
 pub use ai_review_reviewer::{
     AiReviewReviewerJob, AiReviewReviewerKind, AiReviewReviewerRepository, AiReviewReviewerResult, PostgresAiReviewReviewerRepository,
 };
+pub use ai_review_summary::{AiReviewSummary, AiReviewSummaryRepository, PostgresAiReviewSummaryRepository};
 pub use agent_write_trace_policy::{
     AgentWriteTracePolicyRepository, PostgresAgentWriteTracePolicyRepository, ResolvedTracePolicy, TracePolicySource,
 };
