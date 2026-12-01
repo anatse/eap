@@ -191,7 +191,11 @@ impl MirrorSyncLease {
 fn host_key(remote_url: &str) -> String {
     if let Ok(url) = Url::parse(remote_url) {
         if let Some(host) = url.host_str() {
-            let port = url.port_or_known_default().map(|port| format!(":{port}")).unwrap_or_default();
+            let port = url
+                .port_or_known_default()
+                .or_else(|| (url.scheme() == "ssh").then_some(22))
+                .map(|port| format!(":{port}"))
+                .unwrap_or_default();
             return format!("{}{}", host.to_ascii_lowercase(), port);
         }
     }
@@ -272,20 +276,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn credential_slot_limit_is_shared_across_hosts() {
+    async fn credential_slot_limit_is_shared_across_limiter_instances() {
         let pool = test_support::ephemeral_db_pool().await;
-        let limiter = MirrorSyncLimiter::new(pool.clone(), 32, 32, 1);
+        let first = Arc::new(MirrorSyncLimiter::new(pool.clone(), 32, 32, 1));
+        let second = Arc::new(MirrorSyncLimiter::new(pool, 32, 32, 1));
         let credential = SecretId::new(Uuid::new_v4());
+        let mut workers = JoinSet::new();
+
+        for index in 0..6 {
+            let limiter = if index % 2 == 0 { first.clone() } else { second.clone() };
+            let credential = credential;
+            workers.spawn(async move {
+                let remote = format!("https://host{index}.example/repo.git");
+                limiter.acquire(Uuid::new_v4(), &remote, Some(credential)).await
+            });
+        }
+
         let mut leases = Vec::new();
-        for index in 0..3 {
-            let remote = format!("https://host{index}.example/repo.git");
-            match limiter.acquire(Uuid::new_v4(), &remote, Some(credential)).await {
+        while let Some(result) = workers.join_next().await {
+            match result.expect("credential slot claimant task must not panic") {
                 Ok(Some(lease)) => leases.push(lease),
                 Ok(None) => {}
-                Err(error) => panic!("claiming slots should succeed: {error}"),
+                Err(error) => panic!("claiming credential slots should succeed: {error}"),
             }
         }
-        assert_eq!(leases.len(), 1);
+        assert_eq!(leases.len(), 1, "the credential cap must be shared across limiter instances");
         for lease in leases {
             lease.release().await.expect("slot lease should be released");
         }
