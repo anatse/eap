@@ -40,6 +40,8 @@ pub(super) fn routes() -> Router<AppState> {
             get(default_reviewers::list_default_reviewers).post(default_reviewers::add_default_reviewer),
         )
         .route("/repos/{id}/default-reviewers/{subject}", axum::routing::delete(default_reviewers::remove_default_reviewer))
+        // managed-mr-ai-review 2.2: the repo-level AI review rule (read to see it, admin to change).
+        .route("/repos/{id}/ai-review-rule", get(ai_review_admin::get_ai_review_rule).put(ai_review_admin::put_ai_review_rule))
         // Backlog item 6: org-level branch-protection defaults, inherited
         // down the org tree unless a repository declares its own rule for
         // the identical pattern (`branch_protection.rs`'s own module doc).
