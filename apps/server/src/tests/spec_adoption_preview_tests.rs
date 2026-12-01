@@ -308,6 +308,11 @@ async fn a_merged_external_proposal_uses_its_merge_commit_without_approval() {
         .execute(&change.pool)
         .await
         .unwrap();
+    sqlx::query("DELETE FROM conversation_session WHERE id = $1")
+        .bind(session_id)
+        .execute(&change.pool)
+        .await
+        .unwrap();
 
     let tasks_md = checklist(&[("1.1", "Write the gateway")]);
     change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
@@ -335,6 +340,14 @@ async fn a_merged_external_proposal_uses_its_merge_commit_without_approval() {
     .await
     .unwrap();
     assert_eq!(approval_count, 0, "adoption must not create a synthetic conversation approval");
+    let session_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM conversation_session WHERE id = $1",
+    )
+    .bind(session_id)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+    assert_eq!(session_count, 0, "external adoption must not require or create a conversation session");
 
     let drifted = checklist(&[("1.1", "Write an unreviewed replacement")]);
     change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
