@@ -343,6 +343,7 @@ pub fn build_catalog(
             let profile_version = *profile_versions.get(text(&e.body, "profile_id").as_str())?;
             let role = match text(&e.body, "role").as_str() {
                 "explore" => ProfileRole::Explore,
+                "reviewer" => ProfileRole::Reviewer,
                 "propose" if admitted_for_propose.contains(&deployment.id) => ProfileRole::Propose,
                 "propose" => return None,
                 // agent-coding-iteration REQ-ACI-024: coding, like propose,

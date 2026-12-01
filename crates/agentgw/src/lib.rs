@@ -1960,6 +1960,26 @@ pub fn change_scope_file(repositories: &[RepoId]) -> String {
     spec::render_scope_file(&repositories.iter().map(|repo_id| repo_id.as_uuid()).collect::<Vec<_>>())
 }
 
+/// What a read-only AI reviewer may call (`managed-mr-ai-review`): read the repository and the
+/// specification, search, checkpoint its own loop and report. It never writes git, opens or merges a
+/// merge request, comments, claims a task or decides anything. The list is applied by the platform
+/// from the task's `reviewer` tag, so a profile naming `*` cannot widen it.
+const REVIEW_RUN_TOOLS: &[&str] = &[
+    "list_repositories", "get_repo_tree", "get_file_content", "get_working_agreement",
+    "list_capabilities", "get_requirement", "search_commits", "explain_commit",
+    "find_code_references", "search_code", "semantic_search_code", "semantic_search_files",
+    "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
+    "get_tool_skills", "get_agent_run", "create_checkpoint", "record_agent_run_usage", "transition_agent_run",
+];
+
+/// The scope of a reviewer run: the ordinary run scope narrowed to [`REVIEW_RUN_TOOLS`]. Narrowing
+/// (never widening) keeps the caller's grant and the profile's own `allowed_tools` authority.
+pub fn pilot_review_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
+    let base = pilot_agent_run_scope(repo_id, caller);
+    let tool_allowlist = base.tool_allowlist.map(|tools| tools.into_iter().filter(|tool| REVIEW_RUN_TOOLS.contains(&tool.as_str())).collect());
+    auth::pat::AgentScope { tool_allowlist, ..base }
+}
+
 pub fn pilot_proposal_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
     let tool_allowlist = PROPOSE_RUN_TOOLS
         .iter()
@@ -1993,8 +2013,11 @@ pub fn run_scope_for_chain(
 ) -> auth::pat::AgentScope {
     let proposing = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("propose"));
     let exploring = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("explore"));
+    let reviewing = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("reviewer"));
     let mut scope = if proposing {
         pilot_proposal_scope(repo_id, caller)
+    } else if reviewing {
+        pilot_review_scope(repo_id, caller)
     } else {
         pilot_agent_run_scope(repo_id, caller)
     };
@@ -2013,7 +2036,7 @@ pub fn run_scope_for_chain(
     // both the immutable profile and the pinned process, and the caller's
     // grant must not have removed it. These tools stay withheld from ordinary
     // run grants and are never restored by a wildcard.
-    if !proposing && !exploring && let Some(granted_tools) = &mut scope.tool_allowlist {
+    if !proposing && !exploring && !reviewing && let Some(granted_tools) = &mut scope.tool_allowlist {
         for tool in REVIEW_FOLLOW_UP_TOOLS {
             let profile_allows = profile_allowed_tools.is_some_and(|tools| tools.iter().any(|allowed| allowed == tool));
             let process_allows = process_tools.is_some_and(|tools| tools.iter().any(|named| named == tool));
@@ -2041,7 +2064,7 @@ pub fn run_scope_for_chain(
     // profile written before one of them existed would otherwise break every attempt at its start. Only what
     // the ordinary scope already holds is put back, so this widens nothing a caller was not given; proposal
     // and explore workers use their separate bookkeeping lists above. Decided 2026-10-01 (task 8.7).
-    if !proposing && !exploring && let (Some(ordinary), Some(granted_tools)) = (&ordinary, &mut scope.tool_allowlist) {
+    if !proposing && !exploring && !reviewing && let (Some(ordinary), Some(granted_tools)) = (&ordinary, &mut scope.tool_allowlist) {
         for tool in CODING_WORKER_OWN_TOOLS {
             if ordinary.iter().any(|held| held == tool) && !granted_tools.iter().any(|held| held == tool) {
                 granted_tools.push((*tool).to_owned());
