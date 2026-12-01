@@ -578,13 +578,20 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     // The authorized System Write adoption call is the explicit approval to enqueue its tasks;
     // no Conversation approval row is required for imported or conversation-originated changes.
 
-    fence.pinned_commit = Some(approved_commit.clone());
+    let source_commit = if source_merge_request_id.is_some() {
+        change.created_from_sha.clone()
+    } else {
+        approved_commit.clone()
+    };
+    fence.pinned_commit = Some(source_commit.clone());
     fence.approved_commit = Some(approved_commit.clone());
     fence.approved_intent_sha = Some(intent_sha.clone());
     fence.approved_spec_sha = Some(spec_sha.clone());
     fence.identity = Some(AdoptionIdentity {
         source_repo_id: change.source_repo_id.as_uuid(),
         branch: Some(branch),
+        source_commit: Some(source_commit),
+        source_merge_request_id,
         approved_commit: Some(approved_commit),
         navigation,
         intent_sha: Some(intent_sha),
