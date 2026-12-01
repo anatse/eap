@@ -16,14 +16,14 @@
 //! 2. when the source branch is gone, every approved proposal file (`artifact_paths`) is the
 //!    same bytes at the approved commit and at the merge commit, so a deleted branch cannot
 //!    smuggle different content through the merge;
-//! 3. the checklist rows the store carries equal a fresh parse of `tasks.md` at the pinned
-//!    commit — the store is never trusted where Git can be re-read. Adoption itself requires
-//!    the caller's System Write authorization; proposal execution approval is a separate gate.
+//! 3. the checklist rows the store carries equal a fresh parse of `tasks.md` at the selected
+//!    source commit — the store is never trusted where Git can be re-read. Adoption itself
+//!    requires the caller's System Write authorization; proposal execution approval is a separate gate.
 //!
 //! The source branch is a navigation name ([`AdoptionIdentity::navigation`]), never the
-//! authority: a branch that moved after merge does not block adopting the approved
-//! contents. Apply refuses a caller-supplied pin ([`AdoptionApplyPin`]) that is no longer
-//! the current approved commit, so a stale preview can never silently apply.
+//! authority. A source snapshot is accepted only when it is the exact merge commit recorded
+//! for a merged MR. Apply refuses a caller-supplied pin ([`AdoptionApplyPin`]) that is no
+//! longer the current source commit, so a stale preview can never silently apply.
 
 use common::{Error, Oid, RepoId};
 use git::GitBackend;
@@ -44,7 +44,7 @@ pub struct AdoptionSourceCtx<'a> {
 }
 
 /// The caller pins what it saw. `None` means "adopt the current source"; a value that is no
-/// longer the current approved commit is refused, so a stale preview can never apply.
+/// longer the selected source commit is refused, so a stale preview can never apply.
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct AdoptionApplyPin {
     pub pinned_commit: Option<String>,
@@ -66,8 +66,9 @@ pub struct AdoptionIdentity {
     /// How the pin was reached: `branch_at_tip` (the branch still names the approved commit),
     /// `branch_deleted_verified_by_merge` (branch gone; verified through the merge commit),
     /// `branch_moved` (branch advanced; the approved commit itself is what was checked),
-    /// `branch_unmerged` (the proposal Merge Request is not merged), or `created_from_sha`
-    /// (no proposal provenance; the source import sha is the pin).
+    /// `branch_unmerged` (the proposal Merge Request is not merged),
+    /// `accepted_merge_request` (the source snapshot is a recorded merged MR commit), or
+    /// `created_from_sha` (legacy source import without proposal provenance).
     pub navigation: String,
     pub intent_sha: Option<String>,
     pub spec_sha: Option<String>,
@@ -288,7 +289,7 @@ pub async fn preview_adoption(source: &AdoptionSourceCtx<'_>, system_id: Uuid, s
     })
 }
 
-/// Applies the adoption: the fence and the content check run again, the caller's pin is
+/// Applies the adoption: the fence and the content check run again, the caller's source pin is
 /// verified against what they name, the durable execution plan is established, and then the
 /// checklist materializes into the repository's queue (idempotent — `adopt` does not
 /// duplicate rows and does not reopen work already in flight).
