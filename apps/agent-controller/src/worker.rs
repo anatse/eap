@@ -31,6 +31,8 @@ mod journal;
 mod skills;
 #[path = "worker_propose.rs"]
 mod propose;
+#[path = "worker_review.rs"]
+mod review;
 #[path = "worker_context.rs"]
 mod context;
 #[path = "worker_evidence.rs"]
@@ -2478,10 +2480,8 @@ impl Worker {
         if self.config.mode == WorkerMode::Propose {
             return self.run_propose().await;
         }
-        // The reviewer role itself is dispatchable (1.5); its findings channel is task 1.6.
-        // Failing loudly is deliberate: a review run must never fall through to the coding path.
         if self.config.mode == WorkerMode::Review {
-            bail!("the reviewer worker needs its findings channel (managed-mr-ai-review task 1.6)");
+            return self.run_review().await;
         }
         self.start_event_relay();
         // A provider that could not answer is a class of its own: reported as a failed attempt, so the chain goes on.

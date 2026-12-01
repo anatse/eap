@@ -1,6 +1,7 @@
 //! The parameter and answer types of the MCP tools, one file per group of tools.
 //! Re-exported at the crate root, so every path keeps working.
 
+mod ai_review;
 mod agent_run;
 mod agent_profile;
 mod model_catalog;
@@ -20,6 +21,7 @@ mod spec_change;
 mod task;
 mod workspace;
 
+pub use ai_review::*;
 pub use agent_run::*;
 pub use agent_profile::*;
 pub use model_catalog::*;
