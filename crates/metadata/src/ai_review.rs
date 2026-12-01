@@ -186,6 +186,11 @@ pub trait AiReviewRuleRepository: Send + Sync {
 
     async fn get_run(&self, id: Uuid) -> Result<Option<AiReviewRun>>;
 
+    /// Claims the oldest run that is due: `queued`, or left `running` for longer than
+    /// `stale_after_seconds` (a crashed attempt). A claimed run is `running`; `None` means the
+    /// queue has nothing to do. `FOR UPDATE SKIP LOCKED` keeps two workers from taking one run.
+    async fn claim_run(&self, repo_id: Option<RepoId>, stale_after_seconds: i64) -> Result<Option<AiReviewRun>>;
+
     /// Cancels the queued/running runs of one `(repo, MR)`, sparing the run
     /// whose `head_sha` is `keep_head_sha` (the one just enqueued for the
     /// current push). `None` cancels every outstanding run — the marker was
@@ -424,6 +429,28 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
                 })
             },
         )
+        .transpose()
+    }
+
+    async fn claim_run(&self, repo_id: Option<RepoId>, stale_after_seconds: i64) -> Result<Option<AiReviewRun>> {
+        let row: Option<(Uuid, Uuid, Uuid, String, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+            "UPDATE ai_review_run SET state = 'running', updated_at = now() \
+             WHERE id = ( \
+                 SELECT id FROM ai_review_run \
+                 WHERE ($2::uuid IS NULL OR repo_id = $2) \
+                   AND (state = 'queued' OR (state = 'running' AND updated_at < now() - ($1::double precision * interval '1 second'))) \
+                 ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED \
+             ) \
+             RETURNING id, repo_id, mr_id, head_sha, generation, state, created_at, updated_at",
+        )
+        .bind(stale_after_seconds)
+        .bind(repo_id.map(|repo_id| repo_id.as_uuid()))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to claim an AI review run: {e}")))?;
+        row.map(|(id, repo_id, mr_id, head_sha, generation, state, created_at, updated_at)| {
+            Ok(AiReviewRun { id, repo_id: RepoId::new(repo_id), mr_id, head_sha, generation, state: AiReviewRunState::parse(&state)?, created_at, updated_at })
+        })
         .transpose()
     }
 
