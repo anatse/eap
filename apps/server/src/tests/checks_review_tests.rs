@@ -1618,7 +1618,7 @@ use super::*;
             subject: "agent-owner".into(), token_kind: "agent".into(), harness: "claude".into(), provider: None, model_id: None, profile_id: None, profile_version: None,
             deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None, model_secret_store: None, model_secret_name: None, model_secret_version: None,
         }).await.unwrap();
-        let grant = auth::pat::create_agent_scoped_for_run(&pool, "agent-owner", "fix grant", None, auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: Some(run.id) }, run.id).await.unwrap();
+        let grant = auth::pat::create_agent_scoped_for_run(&pool, "agent-owner", "fix grant", None, auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: Some(run.id) , mcp_connections: None}, run.id).await.unwrap();
         let agent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", grant.token)));
         let app = build_app(state.clone());
         let comments = format!("/repos/{repo_id}/merge-requests/{mr_id}/comments");

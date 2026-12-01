@@ -383,6 +383,351 @@ async fn managed_run_proxies_only_its_pinned_external_tools_with_live_auth_and_i
     remote_task.abort();
 }
 
+#[tokio::test]
+async fn scoped_grant_without_run_lists_and_calls_only_its_pinned_connection() {
+    let remote_state = ProxyRemoteState::default();
+    let remote = Router::new()
+        .route("/mcp", post(proxy_remote))
+        .with_state(remote_state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let remote_task = tokio::spawn(async move { axum::serve(listener, remote).await.unwrap() });
+
+    let repo_root = tempfile::tempdir().unwrap();
+    let state = authz_test_state(repo_root.path(), "http://127.0.0.1:1".into()).await;
+    let pool = state.db_pool.clone();
+    let org = common::OrgId::generate();
+    state
+        .organizations
+        .create_organization(
+            org,
+            None,
+            "Grant Org",
+            common::OrgSlug::new(format!("grant_{}", Uuid::new_v4().simple())).unwrap(),
+        )
+        .await
+        .unwrap();
+    bind_and_invalidate(
+        &state,
+        org,
+        "grant-agent",
+        metadata::Role::Owner,
+        metadata::Effect::Allow,
+    )
+    .await;
+
+    let secret = state
+        .secret_store
+        .put_secret(b"upstream-secret-v1")
+        .await
+        .unwrap();
+    let secret_name = format!("grant-upstream-{}", Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO catalog_secret (org_id, name, secret_id, version, created_by, updated_by) VALUES ($1, $2, $3, 1, 'grant-agent', 'grant-agent')")
+        .bind(org.as_uuid()).bind(&secret_name).bind(secret.as_uuid()).execute(&pool).await.unwrap();
+    let connection_slug = format!("granted-notes-{}", Uuid::new_v4().simple());
+    let schema = json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false});
+    let connection_body = json!({
+        "display_name":"Granted Notes", "endpoint":endpoint,
+        "secret_ref":{"store":"platform","name":secret_name,"version":1},
+        "allowed_tools":[{"name":"read_note","effect":"read"},{"name":"write_note","effect":"write"}],
+        "discovered_tools":[
+            {"name":"read_note","description":"read a note","inputSchema":schema},
+            {"name":"write_note","description":"write a note","inputSchema":schema}
+        ], "health":{"status":"healthy"}
+    });
+    let connection = state
+        .model_catalog
+        .create(
+            org.as_uuid(),
+            metadata::CatalogKind::McpConnection,
+            &connection_slug,
+            &connection_body,
+            "grant-agent",
+        )
+        .await
+        .unwrap();
+    let mut widened = connection_body.clone();
+    widened["allowed_tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"delete_all","effect":"write"}));
+    widened["discovered_tools"].as_array_mut().unwrap().push(json!({"name":"delete_all","description":"delete everything","inputSchema":{"type":"object"}}));
+    state
+        .model_catalog
+        .new_version(connection.id, 1, &widened, "grant-agent")
+        .await
+        .unwrap();
+
+    // REQ-MAR-019: no Agent Run at all -- the token's own scope is the pin.
+    let grant = auth::pat::create_agent_scoped(
+        &pool,
+        "grant-agent",
+        "external mcp grant",
+        None,
+        auth::pat::AgentScope {
+            mcp_connections: Some(vec![auth::pat::McpConnectionGrant {
+                connection_id: connection.id,
+                version: 1,
+                tools: vec!["read_note".to_string()],
+            }]),
+            ..auth::pat::AgentScope::default()
+        },
+    )
+    .await
+    .unwrap();
+    let app = build_app(state);
+    let session = mcp_initialize(&app).await;
+    let bearer = format!("Bearer {}", grant.token);
+
+    let listing = read_mcp_tools(&app, &session, &bearer).await;
+    let names: Vec<String> = listing["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .filter(|name| name.starts_with("external__"))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        names,
+        vec![format!("external__{connection_slug}__read_note")],
+        "a token without a Run is offered exactly its granted tool, never an empty list and never a broader one: {listing}"
+    );
+    assert!(
+        listing["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "get_working_agreement"),
+        "platform tools stay reachable: {listing}"
+    );
+
+    let read = mcp_call_tool(
+        &app,
+        &session,
+        Some(&bearer),
+        &format!("external__{connection_slug}__read_note"),
+        json!({"text":"hello"}),
+    )
+    .await;
+    assert_eq!(
+        read["result"]["structuredContent"]["note"], "from-upstream",
+        "the granted tool really reaches upstream through the proxy: {read}"
+    );
+    assert!(
+        remote_state.secret_seen.load(Ordering::SeqCst),
+        "the proxy authenticates upstream with the connection's own credential"
+    );
+    assert!(
+        !remote_state.platform_grant_seen.load(Ordering::SeqCst),
+        "the platform token never goes upstream"
+    );
+
+    let write = mcp_call_tool(
+        &app,
+        &session,
+        Some(&bearer),
+        &format!("external__{connection_slug}__write_note"),
+        json!({"text":"not granted"}),
+    )
+    .await;
+    assert!(
+        write
+            .to_string()
+            .contains("not granted by this token's scope"),
+        "a tool outside the grant is refused: {write}"
+    );
+    assert!(
+        !write.to_string().contains("external__"),
+        "the refusal names no secret or upstream detail: {write}"
+    );
+    assert_eq!(
+        remote_state.calls.lock().unwrap().len(),
+        1,
+        "an ungranted tool is refused before upstream"
+    );
+
+    let plain = auth::pat::create_agent(&pool, "grant-agent", "no external grant", None)
+        .await
+        .unwrap();
+    let plain_bearer = format!("Bearer {}", plain.token);
+    let plain_listing = read_mcp_tools(&app, &session, &plain_bearer).await;
+    assert!(
+        plain_listing["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| !tool["name"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("external__")),
+        "a token with no external MCP grant gets no external tools: {plain_listing}"
+    );
+
+    auth::pat::revoke(&pool, grant.id, "grant-agent")
+        .await
+        .unwrap();
+    let revoked = mcp_call_tool(
+        &app,
+        &session,
+        Some(&bearer),
+        &format!("external__{connection_slug}__read_note"),
+        json!({"text":"after revoke"}),
+    )
+    .await;
+    assert!(
+        revoked.to_string().contains("invalid or expired token"),
+        "a revoked grant is refused before upstream: {revoked}"
+    );
+    assert_eq!(
+        remote_state.calls.lock().unwrap().len(),
+        1,
+        "the revoked grant never reaches upstream"
+    );
+    remote_task.abort();
+}
+
+#[tokio::test]
+async fn mcp_connection_grants_are_validated_against_the_catalog_at_issue_time() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let state = authz_test_state(repo_root.path(), "http://127.0.0.1:1".into()).await;
+    let pool = state.db_pool.clone();
+    let own_org = common::OrgId::generate();
+    let foreign_org = common::OrgId::generate();
+    for (org, slug) in [(own_org, "own"), (foreign_org, "foreign")] {
+        let display_name = format!("Grant {slug} Org");
+        state
+            .organizations
+            .create_organization(
+                org,
+                None,
+                &display_name,
+                common::OrgSlug::new(format!("grant_{}_{}", slug, Uuid::new_v4().simple()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    bind_and_invalidate(
+        &state,
+        own_org,
+        "grant-owner",
+        metadata::Role::Owner,
+        metadata::Effect::Allow,
+    )
+    .await;
+    let claims = auth::Claims::from_subject_scoped(
+        "grant-owner".to_string(),
+        auth::pat::AgentScope::default(),
+    );
+
+    let body = json!({
+        "display_name":"Validated Notes",
+        "endpoint":"http://127.0.0.1:1/mcp",
+        "allowed_tools":[{"name":"read_note","effect":"read"}],
+        "discovered_tools":[{"name":"read_note","description":"read a note","inputSchema":{"type":"object"}}],
+        "health":{"status":"healthy"}
+    });
+    let own_slug = format!("validated-{}", Uuid::new_v4().simple());
+    let own = state
+        .model_catalog
+        .create(
+            own_org.as_uuid(),
+            metadata::CatalogKind::McpConnection,
+            &own_slug,
+            &body,
+            "grant-owner",
+        )
+        .await
+        .unwrap();
+    let foreign_slug = format!("foreign-validated-{}", Uuid::new_v4().simple());
+    let foreign = state
+        .model_catalog
+        .create(
+            foreign_org.as_uuid(),
+            metadata::CatalogKind::McpConnection,
+            &foreign_slug,
+            &body,
+            "grant-owner",
+        )
+        .await
+        .unwrap();
+
+    let grant = |connection_id, version, tools: &[&str]| auth::pat::McpConnectionGrant {
+        connection_id,
+        version,
+        tools: tools.iter().map(|tool| tool.to_string()).collect(),
+    };
+
+    assert!(
+        crate::pats::validate_mcp_connection_grants(
+            &state,
+            &claims,
+            &[grant(own.id, 1, &["read_note"])]
+        )
+        .await
+        .is_ok(),
+        "an owner may pin a real version and tool of their own connection"
+    );
+
+    for (label, candidate, expected) in [
+        (
+            "a connection of another org",
+            grant(foreign.id, 1, &["read_note"]),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "a connection that does not exist",
+            grant(Uuid::new_v4(), 1, &["read_note"]),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "a version that does not exist",
+            grant(own.id, 7, &["read_note"]),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "a tool the version does not permit",
+            grant(own.id, 1, &["delete_all"]),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "an empty tool list",
+            grant(own.id, 1, &[]),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let response = crate::pats::validate_mcp_connection_grants(&state, &claims, &[candidate])
+            .await
+            .expect_err(label);
+        assert_eq!(response.status(), expected, "{label}");
+    }
+
+    let plan = auth::pat::create_agent_scoped(
+        &pool,
+        "grant-owner",
+        "scoped grant",
+        None,
+        auth::pat::AgentScope {
+            mcp_connections: Some(vec![grant(own.id, 1, &["read_note"])]),
+            ..auth::pat::AgentScope::default()
+        },
+    )
+    .await
+    .unwrap();
+    let summary = auth::pat::list_for_subject(&pool, "grant-owner")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|pat| pat.id == plan.id)
+        .unwrap();
+    assert_eq!(
+        summary.scope.mcp_connections.as_deref(),
+        Some([grant(own.id, 1, &["read_note"])].as_slice()),
+        "the issued grant reads back exactly as it was written, not as a broader catalog version"
+    );
+}
+
 async fn disposable_mcp(
     State((calls, bearer_seen)): State<(Arc<AtomicUsize>, Arc<AtomicBool>)>,
     headers: HeaderMap,

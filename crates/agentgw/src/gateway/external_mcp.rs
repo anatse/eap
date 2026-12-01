@@ -21,7 +21,7 @@ struct Binding {
 }
 
 #[derive(Debug, Clone)]
-struct RunBinding {
+struct PinnedBinding {
     org_id: Uuid,
     alias: String,
     connection_id: Uuid,
@@ -36,7 +36,7 @@ struct RunBinding {
 }
 
 impl AgentGateway {
-    async fn external_bindings_for_run(&self, run_id: Uuid) -> Result<Vec<RunBinding>, McpError> {
+    async fn external_bindings_for_run(&self, run_id: Uuid) -> Result<Vec<PinnedBinding>, McpError> {
         let run = self
             .agent_runs
             .get(run_id)
@@ -188,7 +188,7 @@ impl AgentGateway {
                     tracing::warn!(event="external_mcp_policy_denied", run_id=%run_id, connection=%binding.connection, tool=%tool_name, verdict="live_policy_or_schema_changed");
                     continue;
                 }
-                out.push(RunBinding {
+                out.push(PinnedBinding {
                     org_id,
                     alias: binding.alias.clone(),
                     connection_id,
@@ -206,19 +206,125 @@ impl AgentGateway {
         Ok(out)
     }
 
-    async fn list_external_tools(
+    /// REQ-MAR-019: resolves the same pinned bindings for a caller that has
+    /// no Agent Run to read them from — the grant carried by the token's own
+    /// scope is the pin. Everything the run path does with a profile it does
+    /// here with a `McpConnectionGrant`: the catalog version in the grant is
+    /// the only version consulted, so a newer catalog version cannot broaden
+    /// an already-issued grant.
+    async fn external_bindings_for_scope(
         &self,
-        context: &RequestContext<rmcp::RoleServer>,
-    ) -> Result<Vec<Tool>, McpError> {
-        let Some(parts) = context.extensions.get::<http::request::Parts>().cloned() else {
-            return Ok(Vec::new());
-        };
-        let claims = match self.authenticate(&parts).await {
-            Ok(claims) => claims,
-            Err(_) => return Ok(Vec::new()),
-        };
+        grants: &[auth::pat::McpConnectionGrant],
+    ) -> Result<Vec<PinnedBinding>, McpError> {
+        let mut out = Vec::new();
+        let mut names = std::collections::HashSet::new();
+        for grant in grants {
+            let row: Option<(Uuid, Uuid, String, serde_json::Value, serde_json::Value)> = sqlx::query_as(
+                "SELECT e.id, e.org_id, e.slug, current.body, pinned.body
+                   FROM catalog_entity e
+                   JOIN catalog_entity_version current ON current.entity_id = e.id AND current.version = e.current_version
+                   JOIN catalog_entity_version pinned ON pinned.entity_id = e.id AND pinned.version = $2
+                  WHERE e.id = $1 AND e.kind = 'mcp_connection'",
+            )
+            .bind(grant.connection_id)
+            .bind(grant.version)
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to load granted MCP connection: {error}"), None))?;
+            let Some((connection_id, org_id, slug, live_body, pinned_body)) = row else {
+                return Err(McpError::invalid_request(
+                    format!(
+                        "external MCP grant names connection {} version {}, which is unavailable",
+                        grant.connection_id, grant.version
+                    ),
+                    None,
+                ));
+            };
+            if live_body
+                .get("deleted")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                return Err(McpError::invalid_request(
+                    format!("external MCP connection {slug} has been revoked"),
+                    None,
+                ));
+            }
+            let endpoint = pinned_body
+                .get("endpoint")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    McpError::invalid_request("granted MCP connection has no endpoint", None)
+                })?
+                .to_owned();
+            let secret_ref = pinned_body
+                .get("secret_ref")
+                .filter(|value| !value.is_null())
+                .cloned();
+            for tool_name in &grant.tools {
+                let Some((effect, schema, description)) = find_permission(&pinned_body, tool_name) else {
+                    return Err(McpError::invalid_request(
+                        format!(
+                            "tool {tool_name} is not permitted by granted connection {slug} version {}",
+                            grant.version
+                        ),
+                        None,
+                    ));
+                };
+                let live_permission = find_permission(&live_body, tool_name);
+                if live_permission
+                    .as_ref()
+                    .is_none_or(|(live_effect, live_schema, _)| {
+                        live_effect != &effect || live_schema != &schema
+                    })
+                {
+                    tracing::warn!(event="external_mcp_policy_denied", connection=%slug, connection_version=grant.version, tool=%tool_name, verdict="live_policy_or_schema_changed");
+                    continue;
+                }
+                if !names.insert((slug.clone(), tool_name.clone())) {
+                    return Err(McpError::invalid_request(
+                        format!("external MCP grant names connection {slug} tool {tool_name} twice"),
+                        None,
+                    ));
+                }
+                out.push(PinnedBinding {
+                    org_id,
+                    alias: slug.clone(),
+                    connection_id,
+                    connection_slug: slug.clone(),
+                    version: grant.version,
+                    endpoint: endpoint.clone(),
+                    secret_ref: secret_ref.clone(),
+                    tool_name: tool_name.clone(),
+                    effect,
+                    schema,
+                    description,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The one resolution point both `tools/list` and `tools/call` go
+    /// through, so a tool that is offered is exactly a tool that can be
+    /// called. A Run reads its pin from the profile version it started on; a
+    /// caller without a Run reads it from the token's own grant scope.
+    async fn external_bindings_for_claims(
+        &self,
+        claims: &auth::Claims,
+    ) -> Result<Vec<PinnedBinding>, McpError> {
         let Some(run_id) = claims.agent_scope.agent_run_id else {
-            return Ok(Vec::new());
+            return match claims.agent_scope.mcp_connections.as_deref() {
+                None => {
+                    tracing::debug!(event="external_mcp_scope", subject=%claims.subject, verdict="no_grant");
+                    Ok(Vec::new())
+                }
+                Some([]) => {
+                    tracing::warn!(event="external_mcp_scope", subject=%claims.subject, verdict="empty_grant");
+                    Ok(Vec::new())
+                }
+                Some(grants) => self.external_bindings_for_scope(grants).await,
+            };
         };
         let run = self
             .agent_runs
@@ -237,7 +343,21 @@ impl AgentGateway {
                 None,
             ));
         }
-        self.external_bindings_for_run(run_id)
+        self.external_bindings_for_run(run_id).await
+    }
+
+    async fn list_external_tools(
+        &self,
+        context: &RequestContext<rmcp::RoleServer>,
+    ) -> Result<Vec<Tool>, McpError> {
+        let Some(parts) = context.extensions.get::<http::request::Parts>().cloned() else {
+            return Ok(Vec::new());
+        };
+        let claims = match self.authenticate(&parts).await {
+            Ok(claims) => claims,
+            Err(_) => return Ok(Vec::new()),
+        };
+        self.external_bindings_for_claims(&claims)
             .await?
             .into_iter()
             .map(|binding| {
@@ -269,35 +389,17 @@ impl AgentGateway {
             .cloned()
             .ok_or_else(|| McpError::invalid_request("missing authenticated MCP request", None))?;
         let claims = self.authenticate(&parts).await?;
-        let run_id = claims.agent_scope.agent_run_id.ok_or_else(|| {
-            McpError::invalid_request("external MCP tools require an Agent Run grant", None)
-        })?;
-        let run = self
-            .agent_runs
-            .get(run_id)
-            .await
-            .map_err(Self::map_agent_run_error)?;
-        if run.subject != claims.subject
-            || claims
-                .agent_scope
-                .repo_ids
-                .as_ref()
-                .is_some_and(|repos| !repos.contains(&run.repo_id))
-        {
-            return Err(McpError::invalid_request(
-                "the Agent Run grant does not own this run and repository",
-                None,
-            ));
-        }
-        let bindings = self.external_bindings_for_run(run_id).await?;
+        let bindings = self.external_bindings_for_claims(&claims).await?;
         let binding = bindings
             .into_iter()
             .find(|binding| external_tool_name(&binding.alias, &binding.tool_name) == name)
             .ok_or_else(|| {
-                McpError::invalid_request(
-                    "external MCP tool is not pinned for this Agent Run",
-                    None,
-                )
+                let reason = if claims.agent_scope.agent_run_id.is_some() {
+                    "external MCP tool is not pinned for this Agent Run"
+                } else {
+                    "external MCP tool is not granted by this token's scope"
+                };
+                McpError::invalid_request(reason, None)
             })?;
         let args = serde_json::Value::Object(arguments.unwrap_or_default());
         validate_schema_value(&args, &binding.schema, "$").map_err(|error| {
@@ -344,7 +446,7 @@ impl AgentGateway {
         match response {
             Ok(result) => {
                 let evidence = bounded_masked_evidence(&result, secret.as_deref());
-                tracing::info!(event="external_mcp_proxy_call", run_id=%run_id, connection_id=%binding.connection_id, connection=%binding.connection_slug, connection_version=binding.version, tool=%binding.tool_name, effect=%binding.effect, verdict="allowed", latency_ms, evidence=%evidence);
+                tracing::info!(event="external_mcp_proxy_call", run_id=?claims.agent_scope.agent_run_id, subject=%claims.subject, connection_id=%binding.connection_id, connection=%binding.connection_slug, connection_version=binding.version, tool=%binding.tool_name, effect=%binding.effect, verdict="allowed", latency_ms, evidence=%evidence);
                 let result: CallToolResult = serde_json::from_value(result).map_err(|_| {
                     McpError::internal_error("upstream MCP result has an invalid shape", None)
                 })?;
@@ -352,7 +454,7 @@ impl AgentGateway {
             }
             Err(error) => {
                 let unknown = binding.effect == "write";
-                tracing::warn!(event="external_mcp_proxy_call", run_id=%run_id, connection_id=%binding.connection_id, connection=%binding.connection_slug, connection_version=binding.version, tool=%binding.tool_name, effect=%binding.effect, verdict=if unknown { "outcome_unknown" } else { "upstream_failed" }, latency_ms);
+                tracing::warn!(event="external_mcp_proxy_call", run_id=?claims.agent_scope.agent_run_id, subject=%claims.subject, connection_id=%binding.connection_id, connection=%binding.connection_slug, connection_version=binding.version, tool=%binding.tool_name, effect=%binding.effect, verdict=if unknown { "outcome_unknown" } else { "upstream_failed" }, latency_ms);
                 let message = if unknown {
                     format!(
                         "external_side_effect_unknown: {error}; reconcile with the upstream system before retrying"

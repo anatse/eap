@@ -7387,6 +7387,28 @@ components:
             type: string
           nullable: true
           description: NF-20. Same "only valid alongside agent, null = unrestricted" shape as `repo_ids`.
+        mcp_connections:
+          type: array
+          nullable: true
+          items:
+            type: object
+            required: [connection_id, version, tools]
+            properties:
+              connection_id:
+                type: string
+                format: uuid
+              version:
+                type: integer
+              tools:
+                type: array
+                items:
+                  type: string
+          description: >
+            REQ-MAR-019. External MCP connections pinned by catalog version
+            and tool names for a caller that has no Agent Run. Only valid
+            alongside `kind: "agent"`; the issuer must administer the
+            connection's organization and every tool must already be
+            permitted by that version.
     PatResponse:
       type: object
       required: [id, token]
@@ -7447,6 +7469,26 @@ components:
           format: uuid
           nullable: true
           description: Durable Agent Run binding; this field determines the source filter.
+        mcp_connections:
+          type: array
+          nullable: true
+          items:
+            type: object
+            required: [connection_id, version, tools]
+            properties:
+              connection_id:
+                type: string
+                format: uuid
+              version:
+                type: integer
+              tools:
+                type: array
+                items:
+                  type: string
+          description: >
+            REQ-MAR-019. The pinned external MCP connections this grant really
+            carries, read back so the grant's authority stays visible instead
+            of only at mint time.
 
     PatPageResponse:
       type: object

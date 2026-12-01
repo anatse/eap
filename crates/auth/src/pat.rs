@@ -96,6 +96,22 @@ pub struct AgentScope {
     /// retained for ordinary human/agent PATs and ephemeral validation
     /// credentials that intentionally predate a durable run.
     pub agent_run_id: Option<Uuid>,
+    /// REQ-MAR-019: the external MCP connections this grant pins for a
+    /// caller that has no Agent Run to derive them from. `None` means "this
+    /// token was never granted external MCP access"; `Some(vec![])` is an
+    /// explicitly empty grant; neither silently becomes a broader one.
+    pub mcp_connections: Option<Vec<McpConnectionGrant>>,
+}
+
+/// REQ-MAR-019: one pinned external MCP connection inside a token's scope.
+/// The catalog version is part of the grant, so a later catalog version does
+/// not broaden what this token may call.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpConnectionGrant {
+    pub connection_id: Uuid,
+    pub version: i32,
+    pub tools: Vec<String>,
 }
 
 /// A freshly minted token: `id` for bookkeeping (revocation, listing),
@@ -192,8 +208,8 @@ async fn insert(pool: &PgPool, subject: &str, name: &str, expires_at: Option<Dat
 
     let scope_repo_ids = scope.repo_ids.as_ref().map(|ids| ids.iter().map(RepoId::as_uuid).collect::<Vec<_>>());
     sqlx::query(
-        "INSERT INTO personal_access_token (id, subject, name, token_hash, expires_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        "INSERT INTO personal_access_token (id, subject, name, token_hash, expires_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id, scope_mcp_connections) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(id)
     .bind(subject)
@@ -205,6 +221,7 @@ async fn insert(pool: &PgPool, subject: &str, name: &str, expires_at: Option<Dat
     .bind(&scope.path_globs)
     .bind(&scope.tool_allowlist)
     .bind(scope.agent_run_id)
+    .bind(scope.mcp_connections.as_ref().map(serde_json::to_value).transpose().map_err(|e| Error::Other(format!("failed to encode PAT scope: {e}")))?)
     .execute(pool)
     .await
     .map_err(|e| Error::Other(format!("failed to store PAT: {e}")))?;
@@ -219,7 +236,7 @@ async fn insert(pool: &PgPool, subject: &str, name: &str, expires_at: Option<Dat
 /// [`PatSummary`]'s own doc.
 pub async fn list_for_subject(pool: &PgPool, subject: &str) -> Result<Vec<PatSummary>> {
     let rows: Vec<PatSummaryRow> = sqlx::query_as(
-        "SELECT id, subject, name, kind, created_at, expires_at, revoked_at, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id \
+        "SELECT id, subject, name, kind, created_at, expires_at, revoked_at, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id, scope_mcp_connections \
          FROM personal_access_token WHERE subject = $1 ORDER BY created_at DESC",
     )
     .bind(subject)
@@ -227,19 +244,27 @@ pub async fn list_for_subject(pool: &PgPool, subject: &str) -> Result<Vec<PatSum
     .await
     .map_err(|e| Error::Other(format!("failed to list PATs: {e}")))?;
 
-    Ok(rows
+    rows
         .into_iter()
-        .map(|(id, subject, name, kind, created_at, expires_at, revoked_at, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id)| PatSummary {
-            id,
-            subject,
-            name,
-            kind: TokenKind::from_db_str(&kind),
-            created_at,
-            expires_at,
-            revoked_at,
-            scope: AgentScope { repo_ids: scope_repo_ids.map(|ids: Vec<Uuid>| ids.into_iter().map(RepoId::new).collect()), path_globs: scope_path_globs, tool_allowlist: scope_tool_allowlist, agent_run_id },
+        .map(|(id, subject, name, kind, created_at, expires_at, revoked_at, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id, scope_mcp_connections)| {
+            Ok(PatSummary {
+                id,
+                subject,
+                name,
+                kind: TokenKind::from_db_str(&kind),
+                created_at,
+                expires_at,
+                revoked_at,
+                scope: AgentScope {
+                    repo_ids: scope_repo_ids.map(|ids: Vec<Uuid>| ids.into_iter().map(RepoId::new).collect()),
+                    path_globs: scope_path_globs,
+                    tool_allowlist: scope_tool_allowlist,
+                    agent_run_id,
+                    mcp_connections: decode_scope_mcp_connections(scope_mcp_connections)?,
+                },
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Backlog item 1 (tasks/impove_05_09.md), the display-name follow-up: a
@@ -267,7 +292,13 @@ pub async fn latest_named_subjects(pool: &PgPool) -> Result<Vec<(String, String)
 /// `(id, subject, name, kind, created_at, expires_at, revoked_at)`.
 #[allow(clippy::type_complexity)]
 type PatSummaryRow =
-    (Uuid, String, String, String, DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>, Option<Vec<Uuid>>, Option<Vec<String>>, Option<Vec<String>>, Option<Uuid>);
+    (Uuid, String, String, String, DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>, Option<Vec<Uuid>>, Option<Vec<String>>, Option<Vec<String>>, Option<Uuid>, Option<serde_json::Value>);
+
+fn decode_scope_mcp_connections(value: Option<serde_json::Value>) -> Result<Option<Vec<McpConnectionGrant>>> {
+    value
+        .map(|value| serde_json::from_value(value).map_err(|e| Error::Other(format!("stored PAT scope is corrupt: {e}"))))
+        .transpose()
+}
 
 /// Classifies a failure to reach `personal_access_token` as
 /// [`Error::Unavailable`] (a connection-level failure — Postgres itself may
@@ -344,14 +375,14 @@ pub async fn verify_with_kind(pool: &PgPool, presented: &str) -> Result<Verified
     verify_row(pool, presented).await
 }
 
-/// `(id, subject, name, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id)`.
-type PatRow = (Uuid, String, String, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>, String, Option<Vec<Uuid>>, Option<Vec<String>>, Option<Vec<String>>, Option<Uuid>);
+/// `(id, subject, name, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id, scope_mcp_connections)`.
+type PatRow = (Uuid, String, String, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>, String, Option<Vec<Uuid>>, Option<Vec<String>>, Option<Vec<String>>, Option<Uuid>, Option<serde_json::Value>);
 
 async fn verify_row(pool: &PgPool, presented: &str) -> Result<VerifiedPat> {
     let (id, secret) = parse(presented).ok_or_else(|| Error::InvalidInput("malformed PAT".to_string()))?;
 
     let row: Option<PatRow> = sqlx::query_as(
-        "SELECT id, subject, name, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id \
+        "SELECT id, subject, name, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id, scope_mcp_connections \
          FROM personal_access_token WHERE id = $1",
     )
     .bind(id)
@@ -359,7 +390,7 @@ async fn verify_row(pool: &PgPool, presented: &str) -> Result<VerifiedPat> {
     .await
     .map_err(lookup_error)?;
 
-    let (id, subject, name, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id) =
+    let (id, subject, name, token_hash, expires_at, revoked_at, kind, scope_repo_ids, scope_path_globs, scope_tool_allowlist, agent_run_id, scope_mcp_connections) =
         row.ok_or_else(|| Error::InvalidInput("PAT rejected".to_string()))?;
 
     if revoked_at.is_some() {
@@ -381,6 +412,7 @@ async fn verify_row(pool: &PgPool, presented: &str) -> Result<VerifiedPat> {
         path_globs: scope_path_globs,
         tool_allowlist: scope_tool_allowlist,
         agent_run_id,
+        mcp_connections: decode_scope_mcp_connections(scope_mcp_connections)?,
     };
     Ok(VerifiedPat { subject, kind: TokenKind::from_db_str(&kind), scope, grant_id: id, grant_name: name })
 }

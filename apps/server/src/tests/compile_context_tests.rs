@@ -446,7 +446,7 @@ use sha2::{Digest as _, Sha256};
             ("crates/adhoc/src/hidden.rs", "pub fn adhoc_hidden_name() {} // ADHOC-HIDDEN-TEXT\n"),
         ]).await;
         let task_id = ad_hoc_task(&fixture, "Probe the scope", "Change `adhoc_inside_name` and `adhoc_hidden_name`.").await;
-        let scope = auth::pat::AgentScope { repo_ids: None, path_globs: Some(vec!["docs/**".to_owned()]), tool_allowlist: None, agent_run_id: None };
+        let scope = auth::pat::AgentScope { repo_ids: None, path_globs: Some(vec!["docs/**".to_owned()]), tool_allowlist: None, agent_run_id: None , mcp_connections: None};
         let scoped = format!("Bearer {}", auth::pat::create_agent_scoped(&state.db_pool, subject, "scoped ad-hoc agent", None, scope).await.unwrap().token);
         let answer = mcp_as(app, &scoped, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000, "hits_per_kind": 0})).await["result"]["structuredContent"].clone();
         let manifest = &answer["manifest"];
@@ -494,7 +494,7 @@ use sha2::{Digest as _, Sha256};
             ("crates/adhoc/src/named_hidden.rs", "pub fn hidden() {} // NAMED-HIDDEN-TEXT\n"),
         ]).await;
         let task_id = ad_hoc_task(&fixture, "Probe the named scope", "Edit `docs/named_inside.md` and `crates/adhoc/src/named_hidden.rs`.").await;
-        let scope = auth::pat::AgentScope { repo_ids: None, path_globs: Some(vec!["docs/**".to_owned()]), tool_allowlist: None, agent_run_id: None };
+        let scope = auth::pat::AgentScope { repo_ids: None, path_globs: Some(vec!["docs/**".to_owned()]), tool_allowlist: None, agent_run_id: None , mcp_connections: None};
         let scoped = format!("Bearer {}", auth::pat::create_agent_scoped(&state.db_pool, subject, "scoped named-path agent", None, scope).await.unwrap().token);
         let answer = mcp_as(app, &scoped, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000, "hits_per_kind": 0})).await["result"]["structuredContent"].clone();
         let manifest = &answer["manifest"];
@@ -543,7 +543,7 @@ use sha2::{Digest as _, Sha256};
             deployment_id: Some(slug), deployment_catalog_entity_id: Some(deployment_id), deployment_version: Some(1),
             model_secret_store: Some("platform".into()), model_secret_name: Some("key".into()), model_secret_version: Some(1),
         }).await.unwrap();
-        let scope = auth::pat::AgentScope { repo_ids: Some(vec![*repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: Some(run.id) };
+        let scope = auth::pat::AgentScope { repo_ids: Some(vec![*repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: Some(run.id) , mcp_connections: None};
         let token = auth::pat::create_agent_scoped(&state.db_pool, subject, "ab arm", None, scope).await.unwrap().token;
         use base64::Engine;
         // The MCP door takes the token as a bearer, the REST door as the password of a git-style basic credential.
