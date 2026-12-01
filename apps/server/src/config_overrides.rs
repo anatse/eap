@@ -19,6 +19,11 @@ pub(crate) async fn apply_config(state: &mut AppState, cfg: &AppConfig, keycloak
     // config-driven field this deliberately unparameterized function
     // doesn't take.
     state.availability.mark_identity_state_stale(keycloak.started_on_persisted_state());
+    state.mirror_sync_limiter.configure(
+        cfg.mirror_sync_global_concurrency,
+        cfg.mirror_sync_host_concurrency,
+        cfg.mirror_sync_credential_concurrency,
+    );
 
     // REQ-AVAIL-003: an explicit multi-root profile opts into local
     // repository copies with synchronous pre-receive quorum acknowledgement.

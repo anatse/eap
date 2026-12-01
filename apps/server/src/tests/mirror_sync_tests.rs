@@ -204,6 +204,8 @@ async fn both_pull_records_safe_history_and_correlated_events_skip_the_real_push
         state.git_backend.as_ref(),
         state.mirrors.as_ref(),
         state.secret_store.as_ref(),
+        state.mirror_sync_limiter.as_ref(),
+        state.availability.as_ref(),
         &serde_json::to_vec(&event).unwrap(),
     )
     .await;

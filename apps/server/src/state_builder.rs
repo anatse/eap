@@ -330,6 +330,7 @@ pub(crate) async fn build_state(
         repo_default_reviewers,
         mr_requested_reviewers,
         mirrors,
+        mirror_sync_limiter: Arc::new(crate::mirror_concurrency::MirrorSyncLimiter::new(db_pool.clone(), 32, 4, 2)),
         merge_requests,
         mr_reviews,
         releases,

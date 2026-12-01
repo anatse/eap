@@ -102,6 +102,11 @@ tasks:
     contexts: [ci/mirror-sync-work-queue]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "metadata", "durable_pull_work_is_claimed_once_and_retried_after_backoff"]
+  - id: mirror-sync-slot-leases
+    type: test
+    contexts: [ci/mirror-sync-slot-leases]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "mirror_concurrency::tests", "--", "--test-threads=1"]
   - id: architecture-conformance
     type: test
     contexts: [architecture/conformance]

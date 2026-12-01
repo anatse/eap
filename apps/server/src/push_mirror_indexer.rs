@@ -26,7 +26,9 @@
 //! `commit_indexer`) — a push-mirror only needs to react to activity from
 //! here forward, not replay this broker's entire historical backlog.
 
+use crate::availability::{AvailabilityMetrics, MirrorSyncDirection};
 use crate::dlq::{run_with_dlq, HandlerOutcome};
+use crate::mirror_concurrency::MirrorSyncLimiter;
 use crate::events::{self, RepositoryUpdated};
 use common::RepoId;
 use git::{GitBackend, RefSpec};
@@ -75,6 +77,8 @@ pub fn spawn_consumer(
     git_backend: Arc<dyn GitBackend>,
     mirrors: Arc<dyn MirrorRepository>,
     secret_store: Arc<dyn SecretStore>,
+    limiter: Arc<MirrorSyncLimiter>,
+    availability: Arc<AvailabilityMetrics>,
 ) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
@@ -91,14 +95,35 @@ pub fn spawn_consumer(
             let git_backend = git_backend.clone();
             let mirrors = mirrors.clone();
             let secret_store = secret_store.clone();
+            let limiter = limiter.clone();
+            let availability = availability.clone();
             let pool = pool.clone();
-            async move { push_mirrors_for_event(&pool, git_backend.as_ref(), mirrors.as_ref(), secret_store.as_ref(), &payload).await }
+            async move {
+                push_mirrors_for_event(
+                    &pool,
+                    git_backend.as_ref(),
+                    mirrors.as_ref(),
+                    secret_store.as_ref(),
+                    limiter.as_ref(),
+                    availability.as_ref(),
+                    &payload,
+                )
+                .await
+            }
         })
         .await;
     })
 }
 
-pub(crate) async fn push_mirrors_for_event(pool: &PgPool, git_backend: &dyn GitBackend, mirrors: &dyn MirrorRepository, secret_store: &dyn SecretStore, payload: &[u8]) -> HandlerOutcome {
+pub(crate) async fn push_mirrors_for_event(
+    pool: &PgPool,
+    git_backend: &dyn GitBackend,
+    mirrors: &dyn MirrorRepository,
+    secret_store: &dyn SecretStore,
+    limiter: &MirrorSyncLimiter,
+    availability: &AvailabilityMetrics,
+    payload: &[u8],
+) -> HandlerOutcome {
     let value: serde_json::Value = match serde_json::from_slice(payload) {
         Ok(value) => value,
         Err(e) => return HandlerOutcome::Poison(format!("malformed RepositoryUpdated payload: {e}")),
@@ -145,7 +170,17 @@ pub(crate) async fn push_mirrors_for_event(pool: &PgPool, git_backend: &dyn GitB
                 return HandlerOutcome::Retry(format!("configured credentials unavailable for mirror {}: {error}", mirror.id));
             }
         };
-        match git_backend.push_to_remote(repo_id, &mirror.remote_url, creds, &refspecs).await {
+        let sync_lease = match limiter.acquire_wait(mirror.id, &mirror.remote_url, mirror.credentials_secret_id).await {
+            Ok(lease) => lease,
+            Err(error) => return HandlerOutcome::Retry(format!("failed to acquire mirror concurrency slots: {error}")),
+        };
+        let started = std::time::Instant::now();
+        let push_result = sync_lease.run(git_backend.push_to_remote(repo_id, &mirror.remote_url, creds, &refspecs)).await;
+        availability.observe_mirror_sync_duration(MirrorSyncDirection::Push, started.elapsed());
+        if let Err(error) = sync_lease.release().await {
+            tracing::warn!(error = %error, mirror_id = %mirror.id, "push-mirror indexer: failed to release concurrency slots");
+        }
+        match push_result {
             Ok(report) => {
                 tracing::info!(mirror_id = %mirror.id, repo_id = %repo_id, updated = report.updated_refs.len(), "push-mirror indexer: pushed");
                 let refs: Vec<_> = report.updated_refs.iter().map(|reference| reference.name.clone()).collect();

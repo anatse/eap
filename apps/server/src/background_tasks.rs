@@ -169,6 +169,8 @@ pub(crate) fn spawn_all(cfg: &AppConfig, state: &AppState) {
         state.git_backend.clone(),
         state.mirrors.clone(),
         state.secret_store.clone(),
+        state.mirror_sync_limiter.clone(),
+        state.availability.clone(),
         state.node_id.clone(),
         std::time::Duration::from_secs(cfg.mirror_scheduler_interval_secs),
         std::time::Duration::from_secs(cfg.mirror_failure_backoff_base_secs),
@@ -185,6 +187,8 @@ pub(crate) fn spawn_all(cfg: &AppConfig, state: &AppState) {
         state.git_backend.clone(),
         state.mirrors.clone(),
         state.secret_store.clone(),
+        state.mirror_sync_limiter.clone(),
+        state.availability.clone(),
     );
     // P3-4: cluster membership -- this node self-registers into
     // `cluster_node` and renews its heartbeat for as long as this process

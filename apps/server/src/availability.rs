@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+use std::time::Duration;
 
 use crate::state::AppState;
 
@@ -21,6 +22,36 @@ pub enum OperationClass {
     RepositoryWrite,
     Api,
     Degraded,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum MirrorSyncDirection {
+    Pull,
+    Push,
+}
+
+impl MirrorSyncDirection {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pull => "pull",
+            Self::Push => "push",
+        }
+    }
+}
+
+const MIRROR_SYNC_DURATION_BUCKETS: [f64; 8] = [0.1, 0.5, 1.0, 5.0, 15.0, 60.0, 180.0, 300.0];
+
+#[derive(Debug, Default)]
+struct DurationHistogram {
+    buckets: [u64; MIRROR_SYNC_DURATION_BUCKETS.len()],
+    count: u64,
+    sum_seconds: f64,
+}
+
+#[derive(Debug, Default)]
+struct MirrorDurationHistograms {
+    pull: DurationHistogram,
+    push: DurationHistogram,
 }
 
 impl OperationClass {
@@ -63,11 +94,28 @@ struct Counts {
 pub struct AvailabilityMetrics {
     counts: Mutex<[Counts; 4]>,
     identity_state_stale: AtomicBool,
+    mirror_sync_durations: Mutex<MirrorDurationHistograms>,
 }
 
 impl AvailabilityMetrics {
     pub fn mark_identity_state_stale(&self, stale: bool) {
         self.identity_state_stale.store(stale, Ordering::Relaxed);
+    }
+
+    pub fn observe_mirror_sync_duration(&self, direction: MirrorSyncDirection, duration: Duration) {
+        let mut histograms = self.mirror_sync_durations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let histogram = match direction {
+            MirrorSyncDirection::Pull => &mut histograms.pull,
+            MirrorSyncDirection::Push => &mut histograms.push,
+        };
+        let seconds = duration.as_secs_f64();
+        histogram.count = histogram.count.saturating_add(1);
+        histogram.sum_seconds += seconds;
+        for (count, bound) in histogram.buckets.iter_mut().zip(MIRROR_SYNC_DURATION_BUCKETS) {
+            if seconds <= bound {
+                *count = count.saturating_add(1);
+            }
+        }
     }
 
     // OperationClass exhaustively maps into the fixed count array.
@@ -96,7 +144,7 @@ impl AvailabilityMetrics {
 
     // OperationClass exhaustively maps into the fixed count array.
     #[allow(clippy::indexing_slicing)]
-    fn render_prometheus(&self) -> String {
+    pub fn render_prometheus(&self) -> String {
         let counts = self.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut output = String::from(
             "# HELP platform_operation_requests_total User-visible operation outcomes.\n# TYPE platform_operation_requests_total counter\n",
@@ -129,6 +177,26 @@ impl AvailabilityMetrics {
             output.push_str(&format!(
                 "platform_operation_slo_target{{class=\"{}\",window=\"30d\"}} {:.6}\n",
                 class.label(), class.slo_target()
+            ));
+        }
+        let durations = self.mirror_sync_durations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        output.push_str(
+            "# HELP platform_mirror_sync_duration_seconds Duration of mirror fetch and push operations.\n# TYPE platform_mirror_sync_duration_seconds histogram\n",
+        );
+        for (direction, histogram) in [(MirrorSyncDirection::Pull, &durations.pull), (MirrorSyncDirection::Push, &durations.push)] {
+            for (bound, count) in MIRROR_SYNC_DURATION_BUCKETS.iter().zip(histogram.buckets.iter()) {
+                output.push_str(&format!(
+                    "platform_mirror_sync_duration_seconds_bucket{{direction=\"{}\",le=\"{bound}\"}} {count}\n",
+                    direction.label()
+                ));
+            }
+            output.push_str(&format!(
+                "platform_mirror_sync_duration_seconds_bucket{{direction=\"{}\",le=\"+Inf\"}} {}\n",
+                direction.label(), histogram.count
+            ));
+            output.push_str(&format!(
+                "platform_mirror_sync_duration_seconds_sum{{direction=\"{}\"}} {:.6}\nplatform_mirror_sync_duration_seconds_count{{direction=\"{}\"}} {}\n",
+                direction.label(), histogram.sum_seconds, direction.label(), histogram.count
             ));
         }
         output
@@ -176,12 +244,36 @@ pub async fn observe_request(State(metrics): State<Arc<AvailabilityMetrics>>, re
 }
 
 pub async fn metrics(State(state): State<AppState>) -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
-        state.availability.render_prometheus(),
+    let mut output = state.availability.render_prometheus();
+    let queue_metrics = sqlx::query_as::<_, (i64, Option<f64>, i64, i64)>(
+        "SELECT
+            count(*) FILTER (WHERE due_at <= NOW())::BIGINT,
+            EXTRACT(EPOCH FROM (NOW() - min(due_at) FILTER (WHERE due_at <= NOW())))::DOUBLE PRECISION,
+            count(*) FILTER (WHERE lease_until > NOW())::BIGINT,
+            (SELECT count(*) FROM mirror_sync_slot_lease WHERE lease_until > NOW())::BIGINT
+         FROM mirror_sync_work",
     )
-        .into_response()
+    .fetch_one(&state.db_pool)
+    .await;
+    match queue_metrics {
+        Ok((backlog, oldest_lag_seconds, active_work_leases, active_slots)) => {
+            output.push_str("# HELP platform_mirror_sync_queue_metrics_available Whether durable mirror queue metrics were read successfully.\n# TYPE platform_mirror_sync_queue_metrics_available gauge\nplatform_mirror_sync_queue_metrics_available 1\n");
+            output.push_str("# HELP platform_mirror_sync_queue_backlog_due Number of mirror work items due now.\n# TYPE platform_mirror_sync_queue_backlog_due gauge\n");
+            output.push_str(&format!("platform_mirror_sync_queue_backlog_due {backlog}\n"));
+            output.push_str("# HELP platform_mirror_sync_queue_oldest_lag_seconds Age of the oldest due mirror work item.\n# TYPE platform_mirror_sync_queue_oldest_lag_seconds gauge\n");
+            output.push_str(&format!("platform_mirror_sync_queue_oldest_lag_seconds {:.3}\n", oldest_lag_seconds.unwrap_or(0.0).max(0.0)));
+            output.push_str("# HELP platform_mirror_sync_queue_active_work_leases Number of currently leased mirror work items.\n# TYPE platform_mirror_sync_queue_active_work_leases gauge\n");
+            output.push_str(&format!("platform_mirror_sync_queue_active_work_leases {active_work_leases}\n"));
+            output.push_str("# HELP platform_mirror_sync_active_slots Number of active cluster-wide mirror concurrency slots.\n# TYPE platform_mirror_sync_active_slots gauge\n");
+            output.push_str(&format!("platform_mirror_sync_active_slots {active_slots}\n"));
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "metrics: failed to read mirror sync queue gauges");
+            output.push_str("# HELP platform_mirror_sync_queue_metrics_available Whether durable mirror queue metrics were read successfully.\n# TYPE platform_mirror_sync_queue_metrics_available gauge\nplatform_mirror_sync_queue_metrics_available 0\n");
+            output.push_str("platform_mirror_sync_queue_backlog_due 0\nplatform_mirror_sync_queue_oldest_lag_seconds 0\nplatform_mirror_sync_queue_active_work_leases 0\nplatform_mirror_sync_active_slots 0\n");
+        }
+    }
+    (StatusCode::OK, [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], output).into_response()
 }
 
 #[cfg(test)]

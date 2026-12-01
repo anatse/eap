@@ -294,6 +294,12 @@ pub struct AppConfig {
     /// demo, pilot and production deployment can choose different freshness
     /// and database/network pressure profiles.
     pub mirror_scheduler_interval_secs: u64,
+    /// Cluster-wide concurrent mirror operations, coordinated through PostgreSQL slot leases.
+    pub mirror_sync_global_concurrency: usize,
+    /// Concurrent mirror operations to one normalized external host across all nodes.
+    pub mirror_sync_host_concurrency: usize,
+    /// Concurrent mirror operations using one credential across all nodes.
+    pub mirror_sync_credential_concurrency: usize,
     /// Phase 5 (P5-4, `ARCHITECTURE.md` §4.7's own geo-replication
     /// sketch): `"primary"` (the default — every existing deployment
     /// keeps behaving exactly as before) or `"read_replica"`. A
@@ -504,6 +510,9 @@ impl Default for AppConfig {
             mirror_failure_backoff_base_secs: 900,
             mirror_failure_backoff_max_secs: 21600,
             mirror_scheduler_interval_secs: 300,
+            mirror_sync_global_concurrency: 32,
+            mirror_sync_host_concurrency: 4,
+            mirror_sync_credential_concurrency: 2,
             region_role: "primary".to_string(),
             primary_base_url: None,
             strict_org_scoping: true,
@@ -552,6 +561,17 @@ impl AppConfig {
             max_delivery_delay_ms: self.outbox_max_delivery_delay_ms,
         }
         .validate()?;
+
+        const MAX_MIRROR_SYNC_CONCURRENCY: usize = 1_024;
+        for (name, value) in [
+            ("APP_MIRROR_SYNC_GLOBAL_CONCURRENCY", self.mirror_sync_global_concurrency),
+            ("APP_MIRROR_SYNC_HOST_CONCURRENCY", self.mirror_sync_host_concurrency),
+            ("APP_MIRROR_SYNC_CREDENTIAL_CONCURRENCY", self.mirror_sync_credential_concurrency),
+        ] {
+            if !(1..=MAX_MIRROR_SYNC_CONCURRENCY).contains(&value) {
+                return Err(format!("{name} must be between 1 and {MAX_MIRROR_SYNC_CONCURRENCY}"));
+            }
+        }
 
         // REQ-AEP-010: a bounded deployment credential, never unbounded. The
         // lower bound keeps a configured value from expiring before a run can
@@ -636,6 +656,9 @@ mod tests {
         assert_eq!(cfg.mirror_failure_backoff_base_secs, 900);
         assert_eq!(cfg.mirror_failure_backoff_max_secs, 21600);
         assert_eq!(cfg.mirror_scheduler_interval_secs, 300);
+        assert_eq!(cfg.mirror_sync_global_concurrency, 32);
+        assert_eq!(cfg.mirror_sync_host_concurrency, 4);
+        assert_eq!(cfg.mirror_sync_credential_concurrency, 2);
         assert_eq!(cfg.region_role, "primary");
         assert_eq!(cfg.primary_base_url, None);
         assert!(cfg.strict_org_scoping, "NF-11 has run, so this defaults true now");
@@ -672,6 +695,9 @@ mod tests {
             jail.set_env("APP_MIRROR_FAILURE_BACKOFF_BASE_SECS", "17");
             jail.set_env("APP_MIRROR_FAILURE_BACKOFF_MAX_SECS", "61");
             jail.set_env("APP_MIRROR_SCHEDULER_INTERVAL_SECS", "23");
+            jail.set_env("APP_MIRROR_SYNC_GLOBAL_CONCURRENCY", "12");
+            jail.set_env("APP_MIRROR_SYNC_HOST_CONCURRENCY", "3");
+            jail.set_env("APP_MIRROR_SYNC_CREDENTIAL_CONCURRENCY", "1");
             jail.set_env("APP_INTELLIGENCE_BACKFILL_MODE", "off");
             jail.set_env("APP_OUTBOX_MIN_IDLE_INTERVAL_MS", "100");
             jail.set_env("APP_OUTBOX_MAX_IDLE_INTERVAL_MS", "1500");
@@ -695,6 +721,9 @@ mod tests {
             assert_eq!(cfg.mirror_failure_backoff_base_secs, 17);
             assert_eq!(cfg.mirror_failure_backoff_max_secs, 61);
             assert_eq!(cfg.mirror_scheduler_interval_secs, 23);
+            assert_eq!(cfg.mirror_sync_global_concurrency, 12);
+            assert_eq!(cfg.mirror_sync_host_concurrency, 3);
+            assert_eq!(cfg.mirror_sync_credential_concurrency, 1);
             assert_eq!(cfg.intelligence_backfill_mode, IntelligenceBackfillMode::Off);
             assert_eq!(cfg.outbox_min_idle_interval_ms, 100);
             assert_eq!(cfg.outbox_max_idle_interval_ms, 1500);
