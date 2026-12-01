@@ -157,6 +157,19 @@ pub struct AdoptionApplied {
     pub identity: Option<AdoptionIdentity>,
 }
 
+/// Provenance row for the proposal revision carried by a merged source MR.
+#[derive(sqlx::FromRow)]
+struct ProposalProvenanceRow {
+    session_id: Uuid,
+    action: String,
+    branch: String,
+    proposal_commit: String,
+    intent_sha: String,
+    spec_sha: String,
+    mr_status: String,
+    mr_id: Uuid,
+}
+
 /// The durable facts one fence resolution produces.
 struct Fence {
     identity: Option<AdoptionIdentity>,
@@ -484,10 +497,10 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         }
     }
 
-    let proposal_row: Result<Option<(Uuid, String, String, String, String, String, String, Uuid)>, sqlx::Error> =
+    let proposal_row: Result<Option<ProposalProvenanceRow>, sqlx::Error> =
         if let Some(source_mr_id) = source_merge_request_id {
             sqlx::query_as(
-                "SELECT ce.session_id, ce.payload->>'action', ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', ce.payload->>'spec_sha', mr.status, mr.id \
+                "SELECT ce.session_id AS session_id, ce.payload->>'action' AS action, ce.payload->>'branch' AS branch, ce.payload->>'commit' AS proposal_commit, ce.payload->>'intent_sha' AS intent_sha, ce.payload->>'spec_sha' AS spec_sha, mr.status AS mr_status, mr.id AS mr_id \
                  FROM conversation_event ce \
                  JOIN conversation_session cs ON cs.id = ce.session_id \
                  JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid \
@@ -516,7 +529,7 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         }
     };
 
-    let Some((session_id, action, branch, proposal_commit, proposal_intent_sha, proposal_spec_sha, mr_status, mr_id)) = proposal_row else {
+    let Some(ProposalProvenanceRow { session_id, action, branch, proposal_commit, intent_sha: proposal_intent_sha, spec_sha: proposal_spec_sha, mr_status, mr_id }) = proposal_row else {
         // No proposal provenance: the source import sha is the pin, and the identity says so
         // instead of pretending an approval fence exists (the legacy path both surfaces keep).
         // Direct push imports predate MR-backed adoption and keep their imported SHA as pin.
