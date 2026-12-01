@@ -1380,6 +1380,16 @@ fn denial_error(denial: ModelCallDenial) -> anyhow::Error {
     }
 }
 
+fn admission_journal_outcome(error: &anyhow::Error) -> &'static str {
+    if error.is::<RequestExceedsBudget>() {
+        return "budget_refused";
+    }
+    if let Some(refusal) = error.downcast_ref::<DeploymentBudgetUnavailable>() {
+        return if refusal.limit_source == "deployment_budget" { "budget_refused" } else { "circuit_open" };
+    }
+    "admission_refused"
+}
+
 impl std::error::Error for DeploymentBudgetUnavailable {}
 
 /// Admission refused a model request because it needs more tokens than the whole token limit of the deployment
@@ -1569,10 +1579,10 @@ impl OpenAiCompatibleAdapter {
     #[cfg(test)]
     async fn stream_chat_with_output_cap(&self, messages: &[Value], tools: &[Value], tool_choice: Option<Value>, output_cap: Option<u64>) -> Result<AssistantTurn> {
         let request = self.request_body(messages, tools, tool_choice, output_cap);
-        self.stream_chat_request(request, None).await
+        self.stream_chat_request(request, None, GatewayMode::Direct, &mut None).await
     }
 
-    async fn stream_chat_request(&self, request: Value, identity: Option<(&str, &str)>) -> Result<AssistantTurn> {
+    async fn stream_chat_request(&self, request: Value, identity: Option<(&str, &str)>, mode: GatewayMode, provider_contact: &mut Option<&'static str>) -> Result<AssistantTurn> {
         let mut outbound = self.client.post(&self.url).bearer_auth(&self.api_key).json(&request);
         if let Some((request_key, origin)) = identity {
             outbound = outbound.header("X-Request-Key", request_key).header("X-Request-Origin", origin);
@@ -1586,6 +1596,15 @@ impl OpenAiCompatibleAdapter {
                 anyhow::Error::new(error)
             })
             .context("send OpenAI-compatible chat request")?;
+        *provider_contact = if mode == GatewayMode::Direct {
+            Some("confirmed")
+        } else {
+            match response.headers().get("x-aep-provider-contact").map(|header| header.as_bytes()) {
+                Some(b"confirmed") => Some("confirmed"),
+                Some(b"not_sent") => Some("not_sent"),
+                _ => None,
+            }
+        };
         let status = response.status();
         if !status.is_success() {
             let headers = response.headers().clone();
@@ -2899,14 +2918,28 @@ impl Worker {
             estimated_input_tokens: u64::try_from(estimated_input_tokens).ok(),
         };
         self.model_calls = self.model_calls.saturating_add(1);
-        let (output_cap, probe_deadline) = match gate.admit(&gate_call).await.map_err(gate_error)? {
-            ModelCallAdmission::Allowed { max_output_tokens, probe_deadline_seconds } => (max_output_tokens, probe_deadline_seconds),
-            ModelCallAdmission::Denied(denial) => return Err(denial_error(denial)),
+        let journal_round = if origin.starts_with("advisor") { self.journal.current_round() } else { self.journal.begin_round() };
+        let admission = match gate.admit(&gate_call).await {
+            Ok(ModelCallAdmission::Allowed { max_output_tokens, probe_deadline_seconds }) => Ok((max_output_tokens, probe_deadline_seconds)),
+            Ok(ModelCallAdmission::Denied(denial)) => Err(denial_error(denial)),
+            Err(error) => Err(gate_error(error)),
+        };
+        let (output_cap, probe_deadline) = match admission {
+            Ok(admission) => admission,
+            Err(error) => {
+                if self.journal.enabled() {
+                    self.journal.record("model_response", Some(journal_round), json!({
+                        "origin": origin, "request_key": request_key, "deployment_catalog_entity_id": deployment_catalog_entity_id,
+                        "provider_contact": "not_sent", "outcome": admission_journal_outcome(&error), "usage_state": "not_applicable",
+                        "error": format!("{error:#}"),
+                    }));
+                }
+                return Err(error);
+            }
         };
         let request_body = model.request_body(messages, tools, tool_choice.clone(), output_cap);
         let request_measurements = OpenAiCompatibleAdapter::request_measurements(&request_body)?;
         // Measurements describe the exact serialized body sent below. Token estimates stay distinct from provider-reported usage.
-        let journal_round = if origin.starts_with("advisor") { self.journal.current_round() } else { self.journal.begin_round() };
         if self.journal.enabled() {
             self.journal.record("model_request", Some(journal_round), json!({
                 "origin": origin, "request_key": request_key, "deployment_catalog_entity_id": deployment_catalog_entity_id,
@@ -2926,7 +2959,8 @@ impl Worker {
         let started = std::time::Instant::now();
         // REQ-PLW-017: the request that holds the probe permit of a half-open breaker may run only as long as the permit lives; past that
         // it is given up as a temporary failure, so a stream that never ends cannot hold the breaker.
-        let call = model.stream_chat_request(request_body, Some((&request_key, origin)));
+        let mut provider_contact = None;
+        let call = model.stream_chat_request(request_body, Some((&request_key, origin)), self.config.gateway_mode, &mut provider_contact);
         let result = match probe_deadline {
             Some(seconds) => match tokio::time::timeout(std::time::Duration::from_secs(seconds), call).await {
                 Ok(result) => result,
@@ -2936,13 +2970,30 @@ impl Worker {
         };
         if self.journal.enabled() {
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let body = match &result {
+            let mut body = match &result {
                 Ok(turn) => json!({ "origin": origin, "request_key": request_key, "text": turn.text, "tool_calls": turn.tool_calls, "usage": turn.usage, "duration_ms": duration_ms }),
                 Err(error) => {
                     let http_status = error.chain().find_map(|cause| cause.downcast_ref::<ModelHttpError>()).map(|http| http.status);
                     json!({ "origin": origin, "request_key": request_key, "error": format!("{error:#}"), "http_status": http_status, "duration_ms": duration_ms })
                 }
             };
+            body["provider_contact"] = json!(provider_contact.unwrap_or("unknown"));
+            body["deployment_catalog_entity_id"] = json!(deployment_catalog_entity_id);
+            body["outcome"] = json!(match (&result, provider_contact) {
+                (Ok(_), _) => "success",
+                (Err(error), Some("not_sent")) => error.downcast_ref::<ModelHttpError>()
+                    .and_then(|http| admission_refusal(&http.body))
+                    .as_ref()
+                    .map_or("admission_refused", admission_journal_outcome),
+                (Err(error), Some("confirmed")) if error.is::<ModelHttpError>() => "provider_error",
+                (Err(_), Some("confirmed")) => "response_incomplete",
+                (Err(_), _) => "outcome_unknown",
+            });
+            body["usage_state"] = json!(match (&result, provider_contact) {
+                (_, Some("not_sent")) => "not_applicable",
+                (Ok(turn), _) if known_usage(turn.usage.as_ref()).is_some() => "reported",
+                _ => "unknown",
+            });
             self.journal.record("model_response", Some(journal_round), body);
         }
         match result {
@@ -2969,7 +3020,7 @@ impl Worker {
                     .await
                     .map_err(gate_error)
                     .context("persist model request outcome after an incomplete response")?;
-                Err(if gateway_admits { gateway_refusal(error) } else { error })
+                Err(if gateway_admits && provider_contact != Some("confirmed") { gateway_refusal(error) } else { error })
             }
         }
     }
@@ -5551,6 +5602,61 @@ mod tests {
         assert_eq!((failure.data["budget"].as_str(), failure.data["spent"].as_u64(), failure.data["limit"].as_u64(), failure.data["remaining"].as_u64()), (Some("tool_calls"), Some(1), Some(1), Some(0)));
         assert!(failure.data["next_action"].as_str().is_some_and(|action| action.contains("revise the task")));
         fs::remove_dir_all(workspace)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn coding_journal_distinguishes_model_attempts() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        let endpoint = super::explore::tests::serve(move |_, _| {
+            match counted.fetch_add(1, Ordering::SeqCst) {
+                0 => ("application/json", vec![("X-Test-Status", "429 Too Many Requests".into()), ("x-aep-provider-contact", "not_sent".into())], json!({"code": "token_budget"}).to_string()),
+                1 => ("application/json", vec![("X-Test-Status", "429 Too Many Requests".into()), ("x-aep-provider-contact", "confirmed".into())], json!({"code": "token_budget"}).to_string()),
+                2 => ("text/event-stream", vec![("x-aep-provider-contact", "confirmed".into())], "data: invalid-json\n\n".into()),
+                _ => ("application/json", vec![("X-Test-Status", "502 Bad Gateway".into())], "{}".into()),
+            }
+        }).await;
+        let entries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = entries.clone();
+        let journal = super::explore::tests::serve(move |path, entry| {
+            if path.ends_with("/agent-runs/run") {
+                return ("application/json", vec![], json!({"journal_enabled": true}).to_string());
+            }
+            if path.contains("/journal/") && entry["kind"] == "model_response" {
+                test_lock(&recorded).push(entry["body"].clone());
+            }
+            ("application/json", vec![], json!({"recorded": true}).to_string())
+        }).await;
+
+        let mut worker = evidence_worker(unique_workspace("model-attempt-journal"), &format!("http://{endpoint}"));
+        worker.config.gateway_mode = super::GatewayMode::Enforce;
+        worker.journal = super::journal::Journal::start(&format!("http://{journal}"), "repo", "run", "secret", false).await;
+        for _ in 0..4 {
+            assert!(worker.managed_model_turn("coding-edit", &[], &[], None).await.is_err());
+        }
+        let (platform, _) = mock_platform_budget_refusal(json!({})).await;
+        worker.config.platform_url = platform;
+        worker.config.gateway_mode = super::GatewayMode::Direct;
+        worker.mcp = super::McpBridge::new(&worker.config)?;
+        assert!(worker.managed_model_turn("coding-edit", &[], &[], None).await.is_err());
+        worker.journal.finish().await;
+        let entries = test_lock(&entries);
+        let observed: Vec<_> = entries.iter().map(|entry| (
+            entry["provider_contact"].as_str(), entry["outcome"].as_str(), entry["usage_state"].as_str(),
+        )).collect();
+        assert_eq!(hits.load(Ordering::SeqCst), 4, "the local admission refusal never reaches the endpoint");
+        assert_eq!(observed, [
+            (Some("not_sent"), Some("budget_refused"), Some("not_applicable")),
+            (Some("confirmed"), Some("provider_error"), Some("unknown")),
+            (Some("confirmed"), Some("response_incomplete"), Some("unknown")),
+            (Some("unknown"), Some("outcome_unknown"), Some("unknown")),
+            (Some("not_sent"), Some("budget_refused"), Some("not_applicable")),
+        ]);
+        let keys: std::collections::BTreeSet<_> = entries.iter().filter_map(|entry| entry["request_key"].as_str()).collect();
+        assert_eq!(keys.len(), 5);
         Ok(())
     }
 

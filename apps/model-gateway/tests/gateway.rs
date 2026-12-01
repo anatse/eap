@@ -767,6 +767,7 @@ async fn a_stream_cut_in_the_middle_is_unknown_and_counts_for_the_breaker() {
 
     let cut = call_with(&stand, deployment.id, &run.token, Some(("cut-1", "explore")), REQUEST_BODY).await;
     assert_eq!(cut.status(), 200, "the head was already sent");
+    assert_eq!(cut.headers()["x-aep-provider-contact"], "confirmed");
     assert!(read_to_end(cut).await.is_err(), "the client sees the break and does not take half an answer for a whole one");
     let row = settled(&stand, deployment.id, "cut-1").await;
     assert_eq!((row.0.as_str(), row.1, row.2, row.3.as_str(), row.5), ("unknown", None, None, "transient_failure", true));
@@ -788,6 +789,7 @@ async fn refusals_are_classified_as_the_worker_does_and_a_failed_connection_is_t
         let run = run(&stand, &deployment).await;
         let response = call_with(&stand, deployment.id, &run.token, Some(("refused", "explore")), REQUEST_BODY).await;
         assert_eq!(response.status().as_u16(), status, "the provider's own answer reaches the client");
+        assert_eq!(response.headers()["x-aep-provider-contact"], "confirmed");
         let _ = response.bytes().await;
         let row = settled(&stand, deployment.id, "refused").await;
         assert_eq!((row.3.as_str(), row.1, row.2), (outcome, None, None), "status {status}");
@@ -1034,11 +1036,13 @@ async fn two_replicas_share_admission_reservation_and_accounting_for_one_run() {
     let run = run(&first, &deployment).await;
     let response = call_with(&first, deployment.id, &run.token, Some(("replica-1", "explore")), REQUEST_BODY).await;
     assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-aep-provider-contact"], "confirmed");
     let duplicate = call_with(&second, deployment.id, &run.token, Some(("replica-1", "explore")), REQUEST_BODY).await;
     assert_eq!(duplicate.status(), 409);
     assert_eq!(duplicate.json::<serde_json::Value>().await.unwrap()["code"], "request_key_already_admitted");
     let refused = call_with(&second, deployment.id, &run.token, Some(("replica-2", "explore")), REQUEST_BODY).await;
     assert_eq!(refused.status(), 429);
+    assert_eq!(refused.headers()["x-aep-provider-contact"], "not_sent");
     assert!(refused.text().await.unwrap().contains("token_budget"));
     assert_eq!(provider.hits.load(Ordering::SeqCst), 1);
     assert_eq!(ledger_rows(&second, deployment.id).await, [("replica-1".to_owned(), "reserved".to_owned(), reservation())]);
