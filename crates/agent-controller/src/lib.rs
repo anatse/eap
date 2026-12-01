@@ -465,6 +465,9 @@ pub enum ProfileRole {
     Coding,
     /// Writes the OpenSpec proposal for an approved conversation (`agent-authored-proposal`).
     Propose,
+    /// Read-only AI reviewer of a merge request (`managed-mr-ai-review`): it never writes git,
+    /// opens a merge request or decides anything; its result is findings text.
+    Reviewer,
 }
 
 /// A reference to a secret in the platform SecretStore. It intentionally has

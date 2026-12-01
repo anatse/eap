@@ -568,12 +568,14 @@ pub enum WorkerMode {
     Explore,
     /// Writes the proposal of an approved conversation (`agent-authored-proposal`).
     Propose,
+    /// Reviews a merge request read-only (`managed-mr-ai-review`); it publishes findings, never edits.
+    Review,
 }
 
 impl WorkerMode {
     /// Explore and propose never check out, edit, commit or run a command.
     pub fn is_read_only(self) -> bool {
-        matches!(self, WorkerMode::Explore | WorkerMode::Propose)
+        matches!(self, WorkerMode::Explore | WorkerMode::Propose | WorkerMode::Review)
     }
 }
 
@@ -602,7 +604,8 @@ fn parse_worker_mode(value: &str) -> Result<WorkerMode> {
         "" | "coding" => Ok(WorkerMode::Coding),
         "explore" => Ok(WorkerMode::Explore),
         "propose" => Ok(WorkerMode::Propose),
-        other => bail!("AGENT_WORKER_MODE must be coding, explore or propose, got {other}"),
+        "review" => Ok(WorkerMode::Review),
+        other => bail!("AGENT_WORKER_MODE must be coding, explore, propose or review, got {other}"),
     }
 }
 
@@ -2474,6 +2477,11 @@ impl Worker {
         }
         if self.config.mode == WorkerMode::Propose {
             return self.run_propose().await;
+        }
+        // The reviewer role itself is dispatchable (1.5); its findings channel is task 1.6.
+        // Failing loudly is deliberate: a review run must never fall through to the coding path.
+        if self.config.mode == WorkerMode::Review {
+            bail!("the reviewer worker needs its findings channel (managed-mr-ai-review task 1.6)");
         }
         self.start_event_relay();
         // A provider that could not answer is a class of its own: reported as a failed attempt, so the chain goes on.
