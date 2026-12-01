@@ -394,7 +394,7 @@ async fn a_merged_external_proposal_uses_its_merge_commit_without_approval() {
         slug: change.slug.clone(),
         title: Some("An externally reviewed change".to_string()),
         proposal: Some("Adopted from its accepted merge request".to_string()),
-        created_from_sha: merge_commit,
+        created_from_sha: merge_commit.clone(),
         archived_at: None,
         repository_ids: vec![change.repo.as_uuid()],
         deltas: vec![],
