@@ -540,8 +540,7 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         // The approved commit must actually be part of the merge that adopted it, whichever
         // way the branch now points.
         let merge_commit = match source.merge_requests.get(mr_id).await {
-            Ok(Some(mr)) => mr.merge_commit_oid.map(|oid| oid.to_string()),
-            Ok(None) => None,
+            Ok(mr) => mr.merge_commit_oid.map(|oid| oid.to_string()),
             Err(error) => {
                 blockers.push(AdoptionBlocker {
                     code: "source_lookup_failed".to_owned(),
