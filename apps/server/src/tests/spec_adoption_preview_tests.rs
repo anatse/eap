@@ -284,6 +284,7 @@ async fn a_merged_amendment_pins_its_actual_merge_commit_for_tasks() {
     assert_eq!(status, StatusCode::OK, "{preview}");
     assert_eq!(preview["identity"]["source_commit"], amendment_merge_commit, "{preview}");
     assert_eq!(preview["identity"]["source_merge_request_id"], amendment_mr.to_string(), "{preview}");
+    assert_eq!(preview["identity"]["proposal_merge_request_id"], amendment_mr.to_string(), "{preview}");
     assert_eq!(preview["identity"]["approved_commit"], change.approved_commit, "the original conversation approval remains visible");
     assert!(preview["blockers"].as_array().unwrap().is_empty(), "the accepted amendment snapshot matches the stored tasks: {preview}");
     let added: Vec<&str> = preview["plan"]["added"].as_array().unwrap()

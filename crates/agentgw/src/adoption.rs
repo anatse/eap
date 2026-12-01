@@ -683,9 +683,9 @@ async fn merge_changed_path(source: &AdoptionSourceCtx<'_>, repo_id: &RepoId, mr
     Ok(source.git_backend.diff_tree_paths(*repo_id, parent, merge_commit).await?.iter().any(|change| change.path == path))
 }
 
-/// With the branch gone, the merge is the only copy of the proposal left in Git; the fence
-/// keeps its force by requiring the approved files' bytes to survive into it unchanged.
-async fn merge_artifacts_divergent(source: &AdoptionSourceCtx<'_>, source_repo_id: &RepoId, mr_id: Uuid, approved_commit: &str) -> bool {
+/// With the branch gone, the merge is the only copy of the submitted proposal left in Git;
+/// the fence requires its artifact bytes to survive into that merge unchanged.
+async fn merge_artifacts_divergent(source: &AdoptionSourceCtx<'_>, source_repo_id: &RepoId, mr_id: Uuid, proposal_commit: &str) -> bool {
     let row: Option<(Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
         "SELECT mr.merge_commit_oid, ce.payload->'artifact_paths' FROM conversation_event ce \
          JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid \
@@ -701,13 +701,13 @@ async fn merge_artifacts_divergent(source: &AdoptionSourceCtx<'_>, source_repo_i
     let Some((Some(merge_hex), artifact_paths)) = row else {
         return true; // cannot verify: refuse rather than weaken the fence
     };
-    let (Ok(approved_oid), Ok(merge_oid)) = (Oid::new(approved_commit.to_owned()), Oid::new(merge_hex)) else {
+    let (Ok(proposal_oid), Ok(merge_oid)) = (Oid::new(proposal_commit.to_owned()), Oid::new(merge_hex)) else {
         return true;
     };
     for path in artifact_paths.as_ref().and_then(serde_json::Value::as_array).unwrap_or(&Vec::new()).iter().filter_map(serde_json::Value::as_str) {
-        let approved_blob = source.git_backend.read_blob_at_path(*source_repo_id, approved_oid.clone(), path).await;
+        let proposal_blob = source.git_backend.read_blob_at_path(*source_repo_id, proposal_oid.clone(), path).await;
         let merged_blob = source.git_backend.read_blob_at_path(*source_repo_id, merge_oid.clone(), path).await;
-        if !matches!((approved_blob, merged_blob), (Ok(Some(a)), Ok(Some(b))) if a == b) {
+        if !matches!((proposal_blob, merged_blob), (Ok(Some(a)), Ok(Some(b))) if a == b) {
             return true;
         }
     }
