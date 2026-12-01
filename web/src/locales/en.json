@@ -1622,8 +1622,13 @@
         "branch_deleted_verified_by_merge": "approved upon merge, branch deleted",
         "branch_moved": "branch moved; the approved commit itself is the check",
         "branch_unmerged": "proposal merge request is not merged",
+        "accepted_merge_request": "pinned to an accepted merge request",
         "created_from_sha": "pinned to the source import"
       },
+      "source_snapshot": "selected tasks snapshot",
+      "source_merge_request": "accepted source merge request",
+      "original_approval": "original conversation approval",
+      "proposal_merge_request": "proposal approval merge request",
       "blockers": "Blockers",
       "depends_on": "depends on {{numbers}}",
       "orphaned": "orphaned queue rows:",

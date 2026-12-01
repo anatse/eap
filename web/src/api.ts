@@ -3655,6 +3655,8 @@ export async function getSpecChangeTasks(systemId: string, slug: string): Promis
 export interface AdoptionPreviewIdentity {
   source_repo_id: string;
   branch: string | null;
+  source_commit?: string | null;
+  source_merge_request_id?: string | null;
   approved_commit: string | null;
   navigation: string;
   intent_sha: string | null;

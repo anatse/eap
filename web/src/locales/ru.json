@@ -1650,8 +1650,13 @@
         "branch_deleted_verified_by_merge": "утверждено слиянием, ветка удалена",
         "branch_moved": "ветка уехала; проверен сам утверждённый коммит",
         "branch_unmerged": "merge request предложения не слит",
+        "accepted_merge_request": "закреплено на принятом merge request",
         "created_from_sha": "закреплено на импорте источника"
       },
+      "source_snapshot": "выбранный снимок списка задач",
+      "source_merge_request": "принятый merge request-источник",
+      "original_approval": "исходное подтверждение диалога",
+      "proposal_merge_request": "merge request исходного предложения",
       "blockers": "Блокеры",
       "depends_on": "зависит от {{numbers}}",
       "orphaned": "осиротевшие строки очереди:",
