@@ -105,6 +105,8 @@ pub struct AiReviewRule {
     /// The finite total token budget one run may spend, checked before the
     /// first model call by task 1.3. `None` is only legal while disabled.
     pub token_budget: Option<i64>,
+    /// Follow-up tasks for critical findings are opt-in and off by default (D4).
+    pub follow_up_tasks: bool,
     pub reviewers: Vec<AiReviewReviewer>,
     pub updated_at: DateTime<Utc>,
 }
@@ -117,6 +119,7 @@ pub struct AiReviewRuleConfig {
     pub sequence_mode: AiReviewSequenceMode,
     pub synthesizer_model: Option<String>,
     pub token_budget: Option<i64>,
+    pub follow_up_tasks: bool,
     pub reviewers: Vec<NewAiReviewReviewer>,
 }
 
@@ -247,14 +250,14 @@ fn validate(config: &AiReviewRuleConfig) -> Result<()> {
 #[async_trait]
 impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
     async fn get_rule(&self, repo_id: RepoId) -> Result<Option<AiReviewRule>> {
-        let row: Option<(bool, String, Option<String>, Option<i64>, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT enabled, sequence_mode, synthesizer_model, token_budget, updated_at FROM ai_review_rule WHERE repo_id = $1",
+        let row: Option<(bool, String, Option<String>, Option<i64>, bool, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT enabled, sequence_mode, synthesizer_model, token_budget, follow_up_tasks, updated_at FROM ai_review_rule WHERE repo_id = $1",
         )
         .bind(repo_id.as_uuid())
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to read the AI review rule: {e}")))?;
-        let Some((enabled, sequence_mode, synthesizer_model, token_budget, updated_at)) = row
+        let Some((enabled, sequence_mode, synthesizer_model, token_budget, follow_up_tasks, updated_at)) = row
         else {
             return Ok(None);
         };
@@ -271,6 +274,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             sequence_mode: AiReviewSequenceMode::parse(&sequence_mode)?,
             synthesizer_model,
             token_budget,
+            follow_up_tasks,
             reviewers: reviewers
                 .into_iter()
                 .map(|(position, model, focus, skills)| AiReviewReviewer {
@@ -292,16 +296,18 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             ))
         })?;
         sqlx::query(
-            "INSERT INTO ai_review_rule (repo_id, enabled, sequence_mode, synthesizer_model, token_budget) \
-             VALUES ($1, $2, $3, $4, $5) \
+            "INSERT INTO ai_review_rule (repo_id, enabled, sequence_mode, synthesizer_model, token_budget, follow_up_tasks) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
              ON CONFLICT (repo_id) DO UPDATE SET enabled = EXCLUDED.enabled, sequence_mode = EXCLUDED.sequence_mode, \
-               synthesizer_model = EXCLUDED.synthesizer_model, token_budget = EXCLUDED.token_budget, updated_at = now()",
+               synthesizer_model = EXCLUDED.synthesizer_model, token_budget = EXCLUDED.token_budget, \
+               follow_up_tasks = EXCLUDED.follow_up_tasks, updated_at = now()",
         )
         .bind(repo_id.as_uuid())
         .bind(config.enabled)
         .bind(config.sequence_mode.as_str())
         .bind(&config.synthesizer_model)
         .bind(config.token_budget)
+        .bind(config.follow_up_tasks)
         .execute(&mut *tx)
         .await
         .map_err(|e| Error::Other(format!("failed to save the AI review rule: {e}")))?;
@@ -500,6 +506,7 @@ mod tests {
             sequence_mode: AiReviewSequenceMode::Sequential,
             synthesizer_model: Some("synth".to_owned()),
             token_budget: Some(10_000),
+            follow_up_tasks: false,
             reviewers: vec![
                 NewAiReviewReviewer {
                     model: "opus".to_owned(),

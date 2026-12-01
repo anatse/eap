@@ -289,6 +289,7 @@ mod tests {
             sequence_mode: mode,
             synthesizer_model: Some("synthesizer".to_owned()),
             token_budget: budget,
+            follow_up_tasks: false,
             reviewers: (0..reviewers)
                 .map(|index| AiReviewReviewer {
                     position: i16::try_from(index + 1).unwrap(),
