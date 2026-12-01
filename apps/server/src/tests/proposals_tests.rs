@@ -744,15 +744,17 @@ use super::*;
         assert_ne!(status, "completed", "a refused request does not end the run");
     }
 
-    /// `agent-authored-proposal` REQ-AAP-010: a person asks for a proposal; the platform records
-    /// the request and its task (tag `propose`) and tells the controller once. No approval comes
-    /// first: the person approves what the agent wrote, not the request for it.
+    /// REQ-CAA-001: a human must approve the exact current intent/spec pair before proposal work is queued.
     #[tokio::test]
-    async fn asking_for_a_proposal_creates_one_linked_propose_task_once_and_needs_no_prior_approval() {
+    async fn asking_for_a_proposal_requires_exact_approval_and_creates_one_linked_task() {
         let unapproved = proposal_fixture(false).await;
         let operations = unapproved.state.spec.ensure_operations_change(unapproved.repo_id).await.unwrap();
-        let (_, _, created) = metadata::conversation::request_proposal(&unapproved.pool, unapproved.state.conversations.as_ref(), unapproved.state.agent_tasks.as_ref(), unapproved.repo_id, unapproved.session_id, "ask-1", &unapproved.subject, "Write the proposal", operations.id, None).await.expect("a session nobody approved can be asked");
-        assert!(created);
+        let refused = metadata::conversation::request_proposal(&unapproved.pool, unapproved.state.conversations.as_ref(), unapproved.state.agent_tasks.as_ref(), unapproved.repo_id, unapproved.session_id, "ask-1", &unapproved.subject, "Write the proposal", operations.id, None).await;
+        assert!(matches!(refused, Err(common::Error::Conflict(_))), "an unapproved conversation cannot launch proposal work");
+
+        let (requests,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_proposal_request WHERE session_id = $1").bind(unapproved.session_id).fetch_one(&unapproved.pool).await.unwrap();
+        let (tasks,): (i64,) = sqlx::query_as("SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title = 'Propose: Write the proposal'").bind(unapproved.repo_id.as_uuid()).fetch_one(&unapproved.pool).await.unwrap();
+        assert_eq!((requests, tasks), (0, 0), "a refused request must not leave a durable or dispatchable task");
 
         let fixture = proposal_fixture(true).await;
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
