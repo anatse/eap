@@ -584,8 +584,8 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         });
         "branch_unmerged".to_owned()
     } else {
-        // The approved commit must actually be part of the merge that adopted it, whichever
-        // way the branch now points.
+        // The proposal version carried by this MR must be part of the merge that adopted it;
+        // an amendment's content review does not overwrite the original conversation approval.
         let merge_commit = match source.merge_requests.get(mr_id).await {
             Ok(mr) => mr.merge_commit_oid.map(|oid| oid.to_string()),
             Err(error) => {
@@ -596,17 +596,17 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
                 None
             }
         };
-        match (merge_commit, Oid::new(approved_commit.clone())) {
-            (Some(merge_hex), Ok(approved_oid)) => match Oid::new(merge_hex.clone()) {
-                Ok(merge_oid) => match source.git_backend.merge_base(change.source_repo_id, approved_oid.clone(), merge_oid, None).await {
-                    Ok(base) if base == approved_oid => {}
+        match (merge_commit, Oid::new(proposal_commit.clone())) {
+            (Some(merge_hex), Ok(proposal_oid)) => match Oid::new(merge_hex.clone()) {
+                Ok(merge_oid) => match source.git_backend.merge_base(change.source_repo_id, proposal_oid.clone(), merge_oid, None).await {
+                    Ok(base) if base == proposal_oid => {}
                     Ok(_) => blockers.push(AdoptionBlocker {
                         code: "approved_commit_not_in_merge".to_owned(),
-                        detail: format!("approved commit {approved_commit} is not contained in merge request {mr_id}'s merge commit"),
+                        detail: format!("proposal commit {proposal_commit} is not contained in merge request {mr_id}'s merge commit"),
                     }),
                     Err(e) => blockers.push(AdoptionBlocker {
                         code: "approved_commit_not_in_merge".to_owned(),
-                        detail: format!("approved commit {approved_commit} cannot be proven contained in merge request {mr_id}'s merge commit: {e}"),
+                        detail: format!("proposal commit {proposal_commit} cannot be proven contained in merge request {mr_id}'s merge commit: {e}"),
                     }),
                 },
                 Err(e) => blockers.push(AdoptionBlocker {
@@ -616,7 +616,7 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
             },
             (Some(_), Err(e)) => blockers.push(AdoptionBlocker {
                 code: "merge_commit_missing".to_owned(),
-                detail: format!("stored approved commit is invalid: {e}"),
+                detail: format!("stored proposal commit is invalid: {e}"),
             }),
             (None, _) => blockers.push(AdoptionBlocker {
                 code: "merge_commit_missing".to_owned(),
@@ -624,19 +624,18 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
             }),
         }
 
-        // The branch is navigation. Its only remaining use: when it is gone, every approved
-        // file is re-read at the merge commit and compared byte for byte with what was
-        // approved — the same test the merge-time reconciler runs.
+        // The branch is navigation. Its only remaining use: when it is gone, the proposal
+        // version submitted to this MR is re-read at its merge commit and compared bytewise.
         let refs = source.git_backend.list_refs(change.source_repo_id).await.unwrap_or_default();
         let branch_tip = refs.iter().find(|r| r.name == format!("refs/heads/{branch}")).map(|r| r.target.clone());
         match branch_tip {
-            Some(tip) if tip.as_str() == approved_commit => "branch_at_tip".to_owned(),
+            Some(tip) if tip.as_str() == proposal_commit => "branch_at_tip".to_owned(),
             Some(_) => "branch_moved".to_owned(),
             None => {
-                if merge_artifacts_divergent(source, &change.source_repo_id, mr_id, &approved_commit).await {
+                if merge_artifacts_divergent(source, &change.source_repo_id, mr_id, &proposal_commit).await {
                     blockers.push(AdoptionBlocker {
                         code: "proposal_content_changed_after_merge".to_owned(),
-                        detail: format!("an approved proposal file's bytes in merge request {mr_id}'s merge commit differ from what was approved"),
+                        detail: format!("proposal files in merge request {mr_id}'s merge commit differ from the submitted proposal commit {proposal_commit}"),
                     });
                 }
                 "branch_deleted_verified_by_merge".to_owned()
