@@ -17,6 +17,7 @@ mod agent_tasks;
 mod agent_task_recovery;
 mod anchor_remap;
 mod agent_tools;
+mod ai_review_trigger;
 mod architecture_api;
 mod mvp_acceptance;
 mod architecture_conformance;

@@ -102,6 +102,11 @@ tasks:
     contexts: [ci/change-adoption-approval-proposal-gate]
     services: [postgres-vector]
     command: ["sh", "-lc", "cargo test --locked -p server asking_for_a_proposal_requires_exact_approval_and_creates_one_linked_task -- --nocapture --test-threads=1 && cargo test --locked -p server a_proposal_request_needs_exact_human_approval_before_rest_or_mcp_queues_work -- --nocapture --test-threads=1"]
+  - id: ai-review-trigger
+    type: test
+    contexts: [ci/managed-mr-ai-review-trigger]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "tests::ai_review_trigger_tests::", "--", "--nocapture", "--test-threads=1"]
   - id: mirror-sync-work-queue
     type: test
     contexts: [ci/mirror-sync-work-queue]
