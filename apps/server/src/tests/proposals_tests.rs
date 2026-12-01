@@ -1075,7 +1075,7 @@ use super::*;
         fixture.state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: owner.to_string(), payload: serde_json::json!({ "text": "Show the model under an answer" }) }).await.unwrap();
         fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "human", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
-        let (task, _, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal for the model display", operations.id, None).await.unwrap();
+        let (task, _, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal for the model display", operations.id, None).await.unwrap();
         let sid = mcp_initialize(&fixture.app).await;
         let made = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": task.id, "repository_change_id": operations.id })).await;
         let run = made["result"]["structuredContent"].clone();
