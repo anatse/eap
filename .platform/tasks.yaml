@@ -97,6 +97,11 @@ tasks:
     filter:
       argv: ["cargo", "test", "--locked", "--workspace", "--", "--exact", "{test}"]
       name: identifier
+  - id: change-adoption-approval-proposal-gate
+    type: test
+    contexts: [ci/change-adoption-approval-proposal-gate]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "asking_for_a_proposal_requires_exact_approval_and_creates_one_linked_task", "--", "--nocapture", "--test-threads=1"]
   - id: mirror-sync-work-queue
     type: test
     contexts: [ci/mirror-sync-work-queue]
