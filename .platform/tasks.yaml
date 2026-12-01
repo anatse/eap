@@ -124,6 +124,11 @@ tasks:
     type: test
     contexts: [ci/managed-mr-ai-reviewer-findings]
     command: ["cargo", "test", "--locked", "-p", "server", "ai_review_findings::", "--", "--nocapture"]
+  - id: reviewer-publish
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-publish]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_publish::", "--", "--nocapture", "--test-threads=1"]
   - id: mirror-sync-work-queue
     type: test
     contexts: [ci/mirror-sync-work-queue]
