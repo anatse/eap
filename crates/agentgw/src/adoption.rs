@@ -21,13 +21,14 @@
 //!    requires the caller's System Write authorization; proposal execution approval is a separate gate.
 //!
 //! The source branch is a navigation name ([`AdoptionIdentity::navigation`]), never the
-//! authority. A source snapshot is accepted only when it is the exact merge commit recorded
-//! for a merged MR. Apply refuses a caller-supplied pin ([`AdoptionApplyPin`]) that is no
-//! longer the current source commit, so a stale preview can never silently apply.
+//! authority. Internal proposals use their conversation-approved commit; external MR imports
+//! use a merged MR only when its first-parent diff changed this change's `tasks.md`. Legacy
+//! direct-push imports keep `created_from_sha` without inventing an MR approval. Apply refuses
+//! a caller-supplied pin ([`AdoptionApplyPin`]) that is no longer current.
 
 use common::{Error, Oid, RepoId};
 use git::GitBackend;
-use metadata::AgentTaskRepository;
+use metadata::{AgentTaskRepository, MergeRequest, MergeRequestRepository};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::HashSet;
@@ -39,6 +40,7 @@ pub struct AdoptionSourceCtx<'a> {
     pub spec: &'a spec::SpecStore,
     pub metadata: &'a dyn metadata::MetadataRepository,
     pub agent_tasks: &'a dyn AgentTaskRepository,
+    pub merge_requests: &'a dyn MergeRequestRepository,
     pub git_backend: &'a dyn GitBackend,
     pub db_pool: &'a PgPool,
 }
@@ -81,10 +83,8 @@ pub struct AdoptionIdentity {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct AdoptionBlocker {
-    /// Stable code a caller keys on: `proposal_not_merged`, `merge_commit_missing`,
-    /// `approved_commit_not_in_merge`, `proposal_content_changed_after_merge`,
-    /// `source_content_unavailable`, `source_out_of_sync`, `task_binding_refused`,
-    /// `no_tasks_bound`.
+    /// Stable code a caller keys on, including source lookup and MR/change association failures.
+    /// See the OpenSpec change for the complete blocker contract.
     pub code: String,
     pub detail: String,
 }
@@ -450,23 +450,39 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         approved_intent_sha: None,
         approved_spec_sha: None,
     };
-    let source_merge_request_id: Option<Uuid> = match sqlx::query_scalar(
-        "SELECT id FROM merge_request WHERE target_repo_id = $1 AND status = 'merged' AND merge_commit_oid::text = $2 ORDER BY merged_at DESC LIMIT 1",
-    )
-    .bind(change.source_repo_id.as_uuid())
-    .bind(&change.created_from_sha)
-    .fetch_optional(source.db_pool)
-    .await
-    {
-        Ok(id) => id,
+    let source_merge_request = match Oid::new(change.created_from_sha.clone()) {
+        Ok(commit) => match source.merge_requests.find_by_merge_commit(change.source_repo_id, &commit).await {
+            Ok(mr) => mr,
+            Err(error) => {
+                blockers.push(AdoptionBlocker {
+                    code: "source_lookup_failed".to_owned(),
+                    detail: format!("the source merge request could not be resolved: {error}"),
+                });
+                None
+            }
+        },
         Err(error) => {
             blockers.push(AdoptionBlocker {
-                code: "merge_commit_missing".to_owned(),
-                detail: format!("the source snapshot commit cannot be resolved to an accepted merge request: {error}"),
+                code: "source_content_unavailable".to_owned(),
+                detail: format!("source commit {} is invalid: {error}", change.created_from_sha),
             });
             None
         }
     };
+    let source_merge_request_id = source_merge_request.as_ref().map(|mr| mr.id);
+    if let Some(mr) = source_merge_request.as_ref() {
+        match merge_changed_path(source, &change.source_repo_id, mr, &format!("openspec/changes/{}/tasks.md", change.slug)).await {
+            Ok(true) => {}
+            Ok(false) => blockers.push(AdoptionBlocker {
+                code: "source_merge_request_unrelated".to_owned(),
+                detail: format!("merge request {} did not change openspec/changes/{}/tasks.md", mr.id, change.slug),
+            }),
+            Err(error) => blockers.push(AdoptionBlocker {
+                code: "source_lookup_failed".to_owned(),
+                detail: format!("the source merge diff could not be verified: {error}"),
+            }),
+        }
+    }
 
     let session_row: Option<(Uuid, String, String, String, String, String, Uuid)> = sqlx::query_as(
         "SELECT ce.session_id, ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', ce.payload->>'spec_sha', mr.status, mr.id \
@@ -482,19 +498,22 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     .bind(change.source_repo_id.as_uuid())
     .bind(&change.slug)
     .fetch_optional(source.db_pool)
-    .await
-    .ok()
-    .flatten();
+    .await;
+    let session_row = match session_row {
+        Ok(row) => row,
+        Err(error) => {
+            blockers.push(AdoptionBlocker {
+                code: "source_lookup_failed".to_owned(),
+                detail: format!("conversation provenance could not be resolved: {error}"),
+            });
+            return (fence, blockers);
+        }
+    };
 
     let Some((_session_id, branch, approved_commit, intent_sha, spec_sha, mr_status, mr_id)) = session_row else {
         // No proposal provenance: the source import sha is the pin, and the identity says so
         // instead of pretending an approval fence exists (the legacy path both surfaces keep).
-        if source_merge_request_id.is_none() {
-            blockers.push(AdoptionBlocker {
-                code: "merge_commit_missing".to_owned(),
-                detail: format!("source commit {} is not the merge commit of a merged proposal request", change.created_from_sha),
-            });
-        }
+        // Direct push imports predate MR-backed adoption and keep their imported SHA as pin.
         fence.identity = Some(AdoptionIdentity {
             source_repo_id: change.source_repo_id.as_uuid(),
             branch: None,
@@ -520,13 +539,17 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     } else {
         // The approved commit must actually be part of the merge that adopted it, whichever
         // way the branch now points.
-        let merge_commit: Option<String> = sqlx::query_scalar("SELECT merge_commit_oid FROM merge_request WHERE id = $1")
-            .bind(mr_id)
-            .fetch_optional(source.db_pool)
-            .await
-            .ok()
-            .flatten()
-            .flatten();
+        let merge_commit = match source.merge_requests.get(mr_id).await {
+            Ok(Some(mr)) => mr.merge_commit_oid.map(|oid| oid.to_string()),
+            Ok(None) => None,
+            Err(error) => {
+                blockers.push(AdoptionBlocker {
+                    code: "source_lookup_failed".to_owned(),
+                    detail: format!("proposal merge request {mr_id} could not be read: {error}"),
+                });
+                None
+            }
+        };
         match (merge_commit, Oid::new(approved_commit.clone())) {
             (Some(merge_hex), Ok(approved_oid)) => match Oid::new(merge_hex.clone()) {
                 Ok(merge_oid) => match source.git_backend.merge_base(change.source_repo_id, approved_oid.clone(), merge_oid, None).await {
