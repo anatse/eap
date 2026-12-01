@@ -315,11 +315,11 @@ pub async fn apply_adoption(
     // CAS on the source: the caller pinned an identity, so anything else is refused, with the
     // two identities named — the same shape the proposal queue uses for approval fences.
     if let Some(pinned_commit) = pin.and_then(|pin_value| pin_value.pinned_commit) {
-        let current = fence.approved_commit.clone().or_else(|| fence.pinned_commit.clone());
+        let current = fence.pinned_commit.clone();
         match current {
             Some(current_commit) if current_commit != pinned_commit => {
                 return Err(Error::Conflict(format!(
-                    "adoption refused: pinned_commit {pinned_commit} is not the current approved commit {current_commit}; run the preview again"
+                    "adoption refused: pinned_commit {pinned_commit} is not the current source commit {current_commit}; run the preview again"
                 )));
             }
             Some(_) => {}
