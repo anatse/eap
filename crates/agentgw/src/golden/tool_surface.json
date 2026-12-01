@@ -238,7 +238,7 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "pinned_commit": {
-          "description": "The commit the caller previewed. When given, it must still be the\ncurrent approved proposal commit -- any other value is refused instead\nof adopted, so a stale preview can never silently apply\n(REQ-MAR-003, design D3).",
+          "description": "The source commit the caller previewed. When given, it must still be\nthe current selected source snapshot -- any other value is refused\ninstead of adopted, so a stale preview can never silently apply\n(REQ-MAR-003, design D3).",
           "type": [
             "string",
             "null"
@@ -13111,7 +13111,7 @@
     }
   },
   {
-    "description": "Preview what adopting a System change's checklist into one repository would do -- the pinned approved source identity, the DAG diff (added, existing, orphaned, dependency edges) and the blockers -- before anything is created. The read-only answer adopt_spec_change applies; a preview's pinned_commit is what adopt accepts as its CAS pin.",
+    "description": "Preview what adopting a System change's checklist into one repository would do -- the original conversation approval, when present, and the selected source snapshot, plus the DAG diff and blockers. The selected source snapshot is the exact merge commit of an accepted MR; the read-only answer adopt_spec_change applies, and its pinned_commit is the CAS pin.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -13184,7 +13184,7 @@
               ]
             },
             "branch": {
-              "description": "The proposal branch, when the change came from a conversation proposal; informative\nonly — the authority is `approved_commit`.",
+              "description": "The proposal branch, when the change came from a conversation proposal; informative\nonly — the authority is the selected source snapshot.",",
               "type": [
                 "string",
                 "null"

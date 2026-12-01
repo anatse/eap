@@ -160,9 +160,9 @@ pub struct AdoptSpecChangeParams {
     pub system_id: Uuid,
     pub slug: String,
     pub repo_id: Uuid,
-    /// The commit the caller previewed. When given, it must still be the
-    /// current approved proposal commit -- any other value is refused instead
-    /// of adopted, so a stale preview can never silently apply
+    /// The source commit the caller previewed. When given, it must still be
+    /// the current selected source snapshot -- any other value is refused
+    /// instead of adopted, so a stale preview can never silently apply
     /// (REQ-MAR-003, design D3).
     pub pinned_commit: Option<String>,
 }

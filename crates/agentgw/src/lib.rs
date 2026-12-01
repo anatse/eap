@@ -4052,7 +4052,7 @@ impl AgentGateway {
 
     #[tool(
         name = "preview_spec_change_adoption",
-        description = "Preview what adopting a System change's checklist into one repository would do -- the pinned approved source identity, the DAG diff (added, existing, orphaned, dependency edges) and the blockers -- before anything is created. The read-only answer adopt_spec_change applies; a preview's pinned_commit is what adopt accepts as its CAS pin."
+        description = "Preview what adopting a System change's checklist into one repository would do -- the original conversation approval, when present, and the selected source snapshot, plus the DAG diff and blockers. The selected source snapshot is the exact merge commit of an accepted MR; the read-only answer adopt_spec_change applies, and its pinned_commit is the CAS pin."
     )]
     async fn preview_spec_change_adoption(
         &self,
@@ -4064,7 +4064,7 @@ impl AgentGateway {
 
     #[tool(
         name = "adopt_spec_change",
-        description = "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This is what makes a task show up nested under its own tasks.md line in the spec view -- create_task does NOT do this, it creates an unrelated, unlinked task. Call this after tasks.md exists in git, before claim_task/create_agent_run for that work. Two prerequisites the preview names as blockers when missing: (1) a PERSON has approved the change's current intent/spec version in its conversation -- an approval recorded by an agent token does not count, and edits after an approval re-open it; (2) when the change's scope.yaml declares several repositories, every tasks.md line must name its repository by path in the parenthesized group, e.g. 'репозиторий: <path>' -- one line, one repository, and adoption is per repository: call this once for each implementation repository of the change. Optionally pass pinned_commit from preview_spec_change_adoption: a different commit is refused instead of adopted."
+        description = "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This makes tasks appear under their checklist lines; create_task does not. For a conversation proposal, adoption preserves and verifies its original approved commit. For an external change without conversation provenance, no session or conversation approval is needed: the selected tasks.md snapshot must be the exact merge commit of an accepted MR. In either case, task content must match that snapshot, and the caller needs System Write authorization. When scope.yaml declares several repositories, every tasks.md line must bind to its repository by path and adoption is per repository. Optionally pass pinned_commit from preview_spec_change_adoption; a different source commit is refused."
     )]
     async fn adopt_spec_change(
         &self,
