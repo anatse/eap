@@ -389,6 +389,20 @@ async fn a_merged_external_proposal_uses_its_merge_commit_without_approval() {
     let (apply_status, apply_body) = change.adopt(serde_json::json!({})).await;
     assert_eq!(apply_status, StatusCode::CONFLICT, "unreviewed tasks must not materialize: {apply_body}");
     assert_eq!(change.adopted_task_count().await, 0);
+
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("An externally reviewed change".to_string()),
+        proposal: Some("Adopted from its accepted merge request".to_string()),
+        created_from_sha: merge_commit,
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&tasks_md).unwrap(),
+    }]).await.unwrap();
+    let (apply_status, apply_body) = change.adopt(serde_json::json!({"pinned_commit": merge_commit})).await;
+    assert_eq!(apply_status, StatusCode::OK, "the accepted task snapshot must materialize: {apply_body}");
+    assert_eq!(change.numbers_adopted().await, vec!["1.1"]);
 }
 
 /// A legacy push-import without a matching merge request remains adoptable from its imported commit.
