@@ -227,7 +227,7 @@ async fn a_merged_amendment_pins_its_actual_merge_commit_for_tasks() {
         change.repo,
         &format!("refs/heads/{amendment_branch}"),
         common::Oid::new("0".repeat(40)).unwrap(),
-        common::Oid::new(amended_commit).unwrap(),
+        common::Oid::new(amended_commit.clone()).unwrap(),
     ).await.unwrap();
     let amendment_mr = Uuid::new_v4();
     change.state.merge_requests.create(
@@ -376,7 +376,7 @@ async fn a_merged_external_proposal_uses_its_merge_commit_without_approval() {
         slug: change.slug.clone(),
         title: Some("An externally reviewed change".to_string()),
         proposal: Some("Adopted from its accepted merge request".to_string()),
-        created_from_sha: merge_commit,
+        created_from_sha: merge_commit.clone(),
         archived_at: None,
         repository_ids: vec![change.repo.as_uuid()],
         deltas: vec![],
