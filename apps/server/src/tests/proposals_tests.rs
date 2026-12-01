@@ -422,6 +422,7 @@ use super::*;
                 path_globs: None,
                 tool_allowlist: Some(vec!["post_comment".into(), "transition_review_task".into()]),
                 agent_run_id: Some(fixture.run_id),
+                mcp_connections: None,
             },
             fixture.run_id,
         ).await.unwrap();

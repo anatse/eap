@@ -47,7 +47,7 @@ use intelligence::{Embedder as _, VectorIndex as _};
     }
 
     fn claims(subject: &str, path_globs: Option<Vec<String>>) -> auth::Claims {
-        auth::Claims::from_subject_scoped(subject.to_owned(), auth::pat::AgentScope { repo_ids: None, path_globs, tool_allowlist: None, agent_run_id: None })
+        auth::Claims::from_subject_scoped(subject.to_owned(), auth::pat::AgentScope { repo_ids: None, path_globs, tool_allowlist: None, agent_run_id: None , mcp_connections: None})
     }
 
     async fn embed(fixture: &Fixture, text: &str) -> Vec<f32> {

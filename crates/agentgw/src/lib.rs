@@ -1919,7 +1919,7 @@ pub fn pilot_agent_run_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) ->
         Some(_) => Vec::new(),
         None => vec![repo_id],
     };
-    auth::pat::AgentScope { repo_ids: Some(repo_ids), path_globs: caller.path_globs.clone(), tool_allowlist, agent_run_id: None }
+    auth::pat::AgentScope { repo_ids: Some(repo_ids), path_globs: caller.path_globs.clone(), tool_allowlist, agent_run_id: None , mcp_connections: None}
 }
 
 /// A continuation worker receives only the tools needed to inspect its
@@ -1966,7 +1966,7 @@ pub fn pilot_proposal_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> 
         .filter(|tool| caller.tool_allowlist.as_ref().is_none_or(|requested| requested.iter().any(|item| item == **tool)))
         .map(|tool| (*tool).to_string())
         .collect();
-    auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: caller.path_globs.clone(), tool_allowlist: Some(tool_allowlist), agent_run_id: None }
+    auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: caller.path_globs.clone(), tool_allowlist: Some(tool_allowlist), agent_run_id: None , mcp_connections: None}
 }
 
 /// The scope of a run's grant follows what its task is, decided by the platform from the task's

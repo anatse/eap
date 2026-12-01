@@ -1530,7 +1530,7 @@ use super::*;
             "scoped-agent",
             "scoped agent",
             None,
-            auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: Some(vec!["src/mine/**".to_owned()]), tool_allowlist: None, agent_run_id: None },
+            auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: Some(vec!["src/mine/**".to_owned()]), tool_allowlist: None, agent_run_id: None , mcp_connections: None},
         )
         .await
         .unwrap();

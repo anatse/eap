@@ -114,6 +114,7 @@
                 path_globs: Some(vec!["src/**".to_string()]),
                 tool_allowlist: Some(vec!["get_file_content".to_string(), "propose_file_change".to_string()]),
                 agent_run_id: None,
+                mcp_connections: None,
             },
             &["explore".to_string()],
             Some(&["get_file_content".to_string()]),
