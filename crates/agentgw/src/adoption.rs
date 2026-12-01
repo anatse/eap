@@ -55,8 +55,13 @@ pub struct AdoptionIdentity {
     /// Repository the change was created from (where its proposal lives).
     pub source_repo_id: Uuid,
     /// The proposal branch, when the change came from a conversation proposal; informative
-    /// only — the authority is `approved_commit`.
+    /// only — the authority is the selected source snapshot.
     pub branch: Option<String>,
+    /// The exact source commit whose tasks.md was checked for adoption.
+    pub source_commit: Option<String>,
+    /// The merged MR whose merge commit supplies source_commit, when one was identified.
+    pub source_merge_request_id: Option<Uuid>,
+    /// The original conversationally approved proposal commit, when one exists.
     pub approved_commit: Option<String>,
     /// How the pin was reached: `branch_at_tip` (the branch still names the approved commit),
     /// `branch_deleted_verified_by_merge` (branch gone; verified through the merge commit),
