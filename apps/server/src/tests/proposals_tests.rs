@@ -744,15 +744,17 @@ use super::*;
         assert_ne!(status, "completed", "a refused request does not end the run");
     }
 
-    /// `agent-authored-proposal` REQ-AAP-010: a person asks for a proposal; the platform records
-    /// the request and its task (tag `propose`) and tells the controller once. No approval comes
-    /// first: the person approves what the agent wrote, not the request for it.
+    /// REQ-CAA-001: a human must approve the exact current intent/spec pair before proposal work is queued.
     #[tokio::test]
-    async fn asking_for_a_proposal_creates_one_linked_propose_task_once_and_needs_no_prior_approval() {
+    async fn asking_for_a_proposal_requires_exact_approval_and_creates_one_linked_task() {
         let unapproved = proposal_fixture(false).await;
         let operations = unapproved.state.spec.ensure_operations_change(unapproved.repo_id).await.unwrap();
-        let (_, _, created) = metadata::conversation::request_proposal(&unapproved.pool, unapproved.state.conversations.as_ref(), unapproved.state.agent_tasks.as_ref(), unapproved.repo_id, unapproved.session_id, "ask-1", &unapproved.subject, "Write the proposal", operations.id, None).await.expect("a session nobody approved can be asked");
-        assert!(created);
+        let refused = metadata::conversation::request_proposal(&unapproved.pool, unapproved.state.conversations.as_ref(), unapproved.state.agent_tasks.as_ref(), unapproved.repo_id, unapproved.session_id, "ask-1", &unapproved.subject, "Write the proposal", operations.id, None).await;
+        assert!(matches!(refused, Err(common::Error::Conflict(_))), "an unapproved conversation cannot launch proposal work");
+
+        let (requests,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_proposal_request WHERE session_id = $1").bind(unapproved.session_id).fetch_one(&unapproved.pool).await.unwrap();
+        let (tasks,): (i64,) = sqlx::query_as("SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title = 'Propose: Write the proposal'").bind(unapproved.repo_id.as_uuid()).fetch_one(&unapproved.pool).await.unwrap();
+        assert_eq!((requests, tasks), (0, 0), "a refused request must not leave a durable or dispatchable task");
 
         let fixture = proposal_fixture(true).await;
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
@@ -1154,7 +1156,26 @@ use super::*;
     }
 
     #[tokio::test]
-    async fn a_proposal_is_asked_for_through_rest_and_mcp_as_one_and_the_same_request() {
+    async fn a_proposal_request_needs_exact_human_approval_before_rest_or_mcp_queues_work() {
+        let unapproved = proposal_fixture(false).await;
+        let sid = mcp_initialize(&unapproved.app).await;
+        let over_mcp = mcp_call_tool(&unapproved.app, &sid, Some(&unapproved.agent_bearer), "request_proposal", serde_json::json!({ "repo_id": unapproved.repo_id.as_uuid(), "session_id": unapproved.session_id, "client_event_id": "ask-1", "instruction": "Write the proposal" })).await;
+        assert!(over_mcp["result"]["isError"] == true || over_mcp["error"].is_object(), "{over_mcp}");
+        let human = authenticated_as(&unapproved.pool, &unapproved.subject).await;
+        let (status, over_rest) = post_json_as(&unapproved.app, Some(&human), &format!("/repos/{}/conversations/{}/proposal-request", unapproved.repo_id, unapproved.session_id), serde_json::json!({ "client_event_id": "ask-1", "instruction": "Write the proposal" })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{over_rest}");
+        let (requests,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_proposal_request WHERE session_id = $1").bind(unapproved.session_id).fetch_one(&unapproved.pool).await.unwrap();
+        let (tasks,): (i64,) = sqlx::query_as("SELECT count(*) FROM agent_task WHERE repo_id = $1 AND title = 'Propose: Write the proposal'").bind(unapproved.repo_id.as_uuid()).fetch_one(&unapproved.pool).await.unwrap();
+        assert_eq!((requests, tasks), (0, 0), "a missing approval must create neither a request nor a queued task");
+
+        let stale = proposal_fixture(true).await;
+        stale.state.conversations.propose_version(stale.session_id, "intent-v2", "spec-v2").await.unwrap();
+        let stale_sid = mcp_initialize(&stale.app).await;
+        let stale_request = mcp_call_tool(&stale.app, &stale_sid, Some(&stale.agent_bearer), "request_proposal", serde_json::json!({ "repo_id": stale.repo_id.as_uuid(), "session_id": stale.session_id, "client_event_id": "ask-stale", "instruction": "Write the proposal" })).await;
+        assert!(stale_request["result"]["isError"] == true || stale_request["error"].is_object(), "{stale_request}");
+        let (stale_tasks,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_proposal_request WHERE session_id = $1").bind(stale.session_id).fetch_one(&stale.pool).await.unwrap();
+        assert_eq!(stale_tasks, 0, "approval for an older intent/spec pair does not queue work");
+
         let fixture = proposal_fixture(true).await;
         let sid = mcp_initialize(&fixture.app).await;
         let over_mcp = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "request_proposal", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "session_id": fixture.session_id, "client_event_id": "ask-1", "instruction": "Write the proposal" })).await;
@@ -1163,9 +1184,9 @@ use super::*;
         let human = authenticated_as(&fixture.pool, &fixture.subject).await;
         let (status, over_rest) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{}/conversations/{}/proposal-request", fixture.repo_id, fixture.session_id), serde_json::json!({ "client_event_id": "ask-1", "instruction": "Write the proposal" })).await;
         assert_eq!(status, StatusCode::OK, "{over_rest}");
-        assert_eq!(over_rest["task_id"], over_mcp["task_id"], "one request, one task, whichever way it was asked");
-        let (tasks,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_proposal_request WHERE session_id = $1").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
-        assert_eq!(tasks, 1);
+        assert_eq!(over_rest["task_id"], over_mcp["task_id"], "one approved request, one task, whichever way it was asked");
+        let (requests,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_proposal_request WHERE session_id = $1").bind(fixture.session_id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(requests, 1);
     }
 
     #[tokio::test]
@@ -1836,6 +1857,24 @@ use super::*;
         // is covered by the full amendment test above.
         sqlx::query("UPDATE merge_request SET status = 'merged', merge_commit_oid = $2 WHERE id = $1")
             .bind(mr_id).bind(&base_sha).execute(&fixture.pool).await.unwrap();
+
+        // The merged proposal's current intent/spec pair needs explicit approval before an amendment task is queued.
+        let session = fixture.state.conversations.get_session(fixture.session_id).await.unwrap();
+        let intent_sha = session.intent_sha.as_deref().expect("the proposal has a current intent version");
+        let spec_sha = session.spec_sha.as_deref().expect("the proposal has a current spec version");
+        fixture.state.conversations.approve_version(
+            session.id,
+            intent_sha,
+            spec_sha,
+            intent_sha,
+            spec_sha,
+            &fixture.subject,
+            "human",
+            "approve-merged-proposal-amendment",
+            None,
+            &serde_json::json!({}),
+            &[],
+        ).await.unwrap();
 
         let human = authenticated_as(&fixture.pool, &fixture.subject).await;
         let (status, amendment) = post_json_as(
