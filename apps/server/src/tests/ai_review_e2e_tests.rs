@@ -22,13 +22,18 @@ const FINDINGS: &str = r#"[{"category":"correctness","severity":"critical","file
 async fn fake_gateway() -> (String, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
+    // Only the gateway's real control-plane route exists here: the old `/chat/completions` POST
+    // (the bug live verification found) now 404s instead of passing.
     let app = axum::Router::new().route(
-        "/chat/completions",
-        post(move || {
+        "/v1/deployments/{deployment_id}/diagnostics/{operation_id}/{origin}/chat/completions",
+        post(move |axum::extract::Path((_deployment, _operation, origin)): axum::extract::Path<(String, String, String)>| {
             let counter = counter.clone();
             async move {
+                if origin != "ai_review" {
+                    return (axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "invalid_origin" })));
+                }
                 counter.fetch_add(1, Ordering::SeqCst);
-                Json(serde_json::json!({ "choices": [{ "message": { "content": FINDINGS } }] }))
+                (axum::http::StatusCode::OK, Json(serde_json::json!({ "choices": [{ "message": { "content": FINDINGS } }] })))
             }
         }),
     );
@@ -77,19 +82,20 @@ async fn fixture(budget: i64) -> Fixture {
             AiReviewRuleConfig {
                 enabled: true,
                 sequence_mode: AiReviewSequenceMode::Sequential,
-                synthesizer_model: Some("synth".to_owned()),
+                synthesizer_model: Some(Uuid::new_v4().to_string()),
                 token_budget: Some(budget),
                 follow_up_tasks: true,
                 reviewers: vec![
-                    NewAiReviewReviewer { model: "reviewer-a".to_owned(), focus: "correctness".to_owned(), skills: vec![] },
-                    NewAiReviewReviewer { model: "reviewer-b".to_owned(), focus: "tests".to_owned(), skills: vec![] },
+                    NewAiReviewReviewer { model: Uuid::new_v4().to_string(), focus: "correctness".to_owned(), skills: vec![] },
+                    NewAiReviewReviewer { model: Uuid::new_v4().to_string(), focus: "tests".to_owned(), skills: vec![] },
                 ],
             },
         )
         .await
         .unwrap();
     let (base, calls) = fake_gateway().await;
-    Fixture { state, pool, repo, mr, head: head.to_string(), executor: GatewayAiReviewExecutor::new(base, "token"), calls, _repo_root: repo_root }
+    let executor = GatewayAiReviewExecutor::new(base, "token", pool.clone());
+    Fixture { state, pool, repo, mr, head: head.to_string(), executor, calls, _repo_root: repo_root }
 }
 
 impl Fixture {
