@@ -24,6 +24,7 @@ fn enabled_rule() -> AiReviewRuleConfig {
         sequence_mode: AiReviewSequenceMode::Sequential,
         synthesizer_model: Some("synth".to_owned()),
         token_budget: Some(10_000),
+        follow_up_tasks: false,
         reviewers: vec![NewAiReviewReviewer { model: "opus".to_owned(), focus: "correctness".to_owned(), skills: vec![] }],
     }
 }

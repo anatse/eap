@@ -234,7 +234,7 @@ fn fingerprint(finding: &ValidatedFinding) -> (String, FindingCategory, String) 
     (finding.file.clone(), finding.category, normalize_title(&finding.title))
 }
 
-fn normalize_title(title: &str) -> String {
+pub(crate) fn normalize_title(title: &str) -> String {
     title.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase().trim_end_matches(['.', '!', '?']).to_owned()
 }
 
