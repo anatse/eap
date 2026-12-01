@@ -746,6 +746,16 @@ async fn the_preview_and_the_apply_refuse_a_repository_outside_the_approved_scop
         vec![("openspec/changes/{slug}/scope.yaml".to_string(), b"repositories: []\n".to_vec())],
     )
     .await;
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("A change adopted over preview".to_string()),
+        proposal: Some("Adopted from the pinned commit".to_string()),
+        created_from_sha: change.approved_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&checklist(&[("1.1", "Write the gateway")])).unwrap(),
+    }]).await.unwrap();
 
     let (status, preview) = change.preview().await;
     assert_eq!(status, StatusCode::OK, "{preview}");
