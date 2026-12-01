@@ -449,6 +449,23 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         approved_intent_sha: None,
         approved_spec_sha: None,
     };
+    let source_merge_request_id: Option<Uuid> = match sqlx::query_scalar(
+        "SELECT id FROM merge_request WHERE target_repo_id = $1 AND status = 'merged' AND merge_commit_oid::text = $2 ORDER BY merged_at DESC LIMIT 1",
+    )
+    .bind(change.source_repo_id.as_uuid())
+    .bind(&change.created_from_sha)
+    .fetch_optional(source.db_pool)
+    .await
+    {
+        Ok(id) => id,
+        Err(error) => {
+            blockers.push(AdoptionBlocker {
+                code: "merge_commit_missing".to_owned(),
+                detail: format!("the source snapshot commit cannot be resolved to an accepted merge request: {error}"),
+            });
+            None
+        }
+    };
 
     let session_row: Option<(Uuid, String, String, String, String, String, Uuid)> = sqlx::query_as(
         "SELECT ce.session_id, ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', ce.payload->>'spec_sha', mr.status, mr.id \
