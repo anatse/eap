@@ -262,7 +262,7 @@ async fn a_merged_amendment_pins_its_actual_merge_commit_for_tasks() {
         kind: "provenance".to_string(),
         actor_subject: "human-reviewer".to_string(),
         payload: serde_json::json!({
-            "action": "proposal_updated", "session_id", "branch": amendment_branch,
+            "action": "proposal_updated", "session_id": session_id, "branch": amendment_branch,
             "commit": amended_commit, "merge_request_id": amendment_mr, "change_slug": change.slug,
             "intent_sha": "intent-version-1", "spec_sha": "spec-version-1",
             "artifact_paths": [format!("openspec/changes/{}/tasks.md", change.slug)]
