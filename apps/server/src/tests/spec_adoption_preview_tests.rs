@@ -270,6 +270,9 @@ async fn a_merged_amendment_pins_its_actual_merge_commit_for_tasks() {
     let added: Vec<&str> = preview["plan"]["added"].as_array().unwrap()
         .iter().filter_map(|task| task["number"].as_str()).collect();
     assert_eq!(added, vec!["1.1", "1.2"], "{preview}");
+    let (apply_status, apply_body) = change.adopt(serde_json::json!({"pinned_commit": amendment_merge_commit})).await;
+    assert_eq!(apply_status, StatusCode::OK, "the exact accepted amendment snapshot applies: {apply_body}");
+    assert_eq!(change.numbers_adopted().await, vec!["1.1", "1.2"]);
 }
 
 /// An external proposal uses the real accepted MR merge commit and never needs conversation approval.
