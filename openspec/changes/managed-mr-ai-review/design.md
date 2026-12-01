@@ -41,3 +41,7 @@ Reviewer — четвёртая роль профиля рядом с `coding`/`
 Сервер ставит managed runs: по одному на reviewer (модель/skills/focus из правила) и один на синтезатор; diff передаётся в задаче как недоверенные данные. Generation и дедупликация остаются из D2. Валидация findings, anchors и дедупликация — 1.4; публикация сводки и publish gate — 2.1; дренаж `ai_review_run` — 1.4/2.1.
 
 Цена решения: новая роль затрагивает каталог профилей, controller dispatch, worker mode, набор grant-инструментов и одну миграцию. Поэтому она вынесена в задачи 1a.1/1a.2, и 1.3 использует роль, а не прямой model call.
+
+## D7. Исполнитель v1 — model gateway
+
+Дренаж 2.3 исполняет reviewer'а через `GatewayAiReviewExecutor` (OpenAI-совместимый `/chat/completions` model gateway с service token), а не через controller Job. Причина: managed-role путь (D6) уже готов по роли и каналу результата, но запуск managed run'а из правила — отдельный, ещё не построенный адаптер. Он заменяет исполнителя за тем же `AiReviewExecutor`, не меняя pipeline, лимиты и бюджет. В v1 skills попадают в промпт как подсказки, инструментов у reviewer'а нет — read-only по построению. Когда появится managed adapter, он становится исполнителем по умолчанию, а gateway-путь остаётся запасным.
