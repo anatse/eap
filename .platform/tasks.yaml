@@ -139,6 +139,11 @@ tasks:
     contexts: [ci/managed-mr-ai-reviewer-settings]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "ai_review_admin_tests::", "--", "--nocapture", "--test-threads=1"]
+  - id: reviewer-e2e
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-e2e]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_e2e_tests::", "--", "--nocapture", "--test-threads=1"]
   - id: mirror-sync-work-queue
     type: test
     contexts: [ci/mirror-sync-work-queue]

@@ -22,6 +22,7 @@ mod ai_review_pipeline;
 mod ai_review_findings;
 mod ai_review_publish;
 mod ai_review_admin;
+mod ai_review_worker;
 mod architecture_api;
 mod mvp_acceptance;
 mod architecture_conformance;

@@ -384,6 +384,9 @@ pub(crate) fn spawn_all(cfg: &AppConfig, state: &AppState) {
     // merge request title carries the `AI Review` marker. The rows are the
     // durable queue; the pipeline that drains them is task 1.3.
     ai_review_trigger::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone(), state.git_backend.clone(), state.merge_requests.clone());
+    // managed-mr-ai-review 2.3: the drain of queued AI review runs. v1 executes reviewers through
+    // the model gateway (D6's managed-role adapter is a later replacement behind the same trait).
+    ai_review_worker::spawn(state.clone());
     // Pilot Track PT-5: persist corrective reviews and failed checks against
     // the originating Agent Run, then move an active run to waiting_feedback.
     // The shared group makes this one logical consumer in a multi-node setup.
