@@ -256,7 +256,17 @@ pub async fn request_proposal(
     if instruction.is_empty() || client_event_id.trim().is_empty() {
         return Err(Error::InvalidInput("instruction and client_event_id must not be empty".to_string()));
     }
-    let session = conversations.get_session(session_id).await?;
+    let mut tx = pool.begin().await.map_err(|e| Error::Other(format!("failed to start the proposal request transaction: {e}")))?;
+    let session_row: Option<SessionRow> = sqlx::query_as(
+        "SELECT id, repo_id, subject, title, mode, visibility, intent_sha, spec_sha, status, next_sequence, created_at, updated_at FROM conversation_session WHERE id = $1 FOR SHARE",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| Error::Other(format!("failed to lock the proposal conversation: {e}")))?;
+    let session = session_row
+        .map(session)
+        .ok_or_else(|| Error::NotFound(format!("conversation session {session_id} not found")))?;
     if session.repo_id != repo_id {
         return Err(Error::NotFound("conversation session does not belong to this repository".to_string()));
     }
@@ -283,7 +293,7 @@ pub async fn request_proposal(
         .bind(target.merge_request_id)
         .bind(repo_id.as_uuid())
         .bind(session_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|error| Error::Other(format!("failed to verify the proposal revision target: {error}")))?;
         let Some((status, current_base)) = target_proposal else {
@@ -301,12 +311,49 @@ pub async fn request_proposal(
     } else {
         "initial"
     };
-    // No approval is asked for here: the person approves what the agent wrote, the exact version, before
-    // anything is adopted (`agent-authored-proposal`).
+    let existing: Option<ProposalRequestRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PROPOSAL_REQUEST_COLUMNS} FROM conversation_proposal_request WHERE session_id = $1 AND client_event_id = $2"
+    )))
+    .bind(session_id)
+    .bind(client_event_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| Error::Other(format!("failed to inspect an existing proposal request: {e}")))?;
+    if let Some(row) = existing {
+        let existing = proposal_request(row);
+        if existing.instruction != instruction
+            || existing.requested_by != actor_subject
+            || existing.request_mode != request_mode
+            || existing.target_merge_request_id != revision_target.map(|target| target.merge_request_id)
+            || existing.expected_base_sha.as_deref() != revision_target.map(|target| target.expected_base_sha.as_str())
+        {
+            return Err(Error::Conflict("client_event_id was already used for a different proposal request".to_string()));
+        }
+        let task = tasks.get(existing.agent_task_id).await?;
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to finish the existing proposal request read: {e}")))?;
+        return Ok((task, existing, false));
+    }
+
+    let (Some(intent_sha), Some(spec_sha)) = (session.intent_sha.as_deref(), session.spec_sha.as_deref()) else {
+        return Err(Error::Conflict("proposal work requires human approval for the current intent/spec version".to_string()));
+    };
+    let has_current_human_approval: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3 AND approved_kind = 'human')",
+    )
+    .bind(session_id)
+    .bind(intent_sha)
+    .bind(spec_sha)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| Error::Other(format!("failed to check current proposal approval: {e}")))?;
+    if !has_current_human_approval {
+        return Err(Error::Conflict("proposal work requires human approval for the current intent/spec version".to_string()));
+    }
+
     let task_id: Uuid = sqlx::query_scalar("SELECT md5('enterprise-git-platform:proposal-task:v1:' || $1::text || ':' || $2)::uuid")
         .bind(session_id)
         .bind(client_event_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| Error::Other(format!("failed to derive the proposal task id: {e}")))?;
     let title = format!("{}: {}", match request_mode { "revision" => "Revise", "amendment" => "Amend", _ => "Propose" }, instruction.chars().take(80).collect::<String>());
@@ -322,7 +369,6 @@ pub async fn request_proposal(
     if task.repo_id != repo_id || task.author_subject != actor_subject || task.title != title || task.description != instruction || task.skill_tags != tags {
         return Err(Error::Conflict("deterministic proposal task id is already bound to different task data".to_string()));
     }
-    let mut tx = pool.begin().await.map_err(|e| Error::Other(format!("failed to start the proposal request transaction: {e}")))?;
     let inserted: Option<ProposalRequestRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO conversation_proposal_request (session_id, agent_task_id, client_event_id, requested_by, instruction, request_mode, target_merge_request_id, expected_base_sha) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (session_id, client_event_id) DO NOTHING RETURNING {PROPOSAL_REQUEST_COLUMNS}"
