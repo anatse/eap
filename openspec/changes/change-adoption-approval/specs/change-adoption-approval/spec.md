@@ -29,6 +29,8 @@
 Источник: message:1
 
 #### Scenario: Внешний proposal принимается по merge MR
+<!-- acceptance: required -->
+<!-- verify: context=ci/change-adoption-approval-external-pin; command=cargo test --locked -p server spec_adoption_preview_tests::a_merged_amendment_pins_its_actual_merge_commit_for_tasks -->
 - **WHEN** change без внутреннего conversation provenance содержит задачи из proposal MR, прошедшего review и merge
 - **THEN** adoption использует merge commit этого MR как source pin
 - **AND** conversation session не создаётся и conversation approval не требуется

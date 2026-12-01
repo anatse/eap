@@ -204,6 +204,74 @@ async fn tree_change_and_commit(change: &FencedChange, ops: &[git::FileOp], mess
     commit.to_string()
 }
 
+/// The latest accepted amendment MR, not the initial conversational proposal commit, pins the task snapshot.
+#[tokio::test]
+async fn a_merged_amendment_pins_its_actual_merge_commit_for_tasks() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let amended_tasks = checklist(&[
+        ("1.1", "Write the gateway"),
+        ("1.2", "Write the worker"),
+    ]);
+    let amended_commit = tree_change_and_commit(
+        &change,
+        &[git::FileOp::Write {
+            path: format!("openspec/changes/{}/tasks.md", change.slug),
+            mode: git::FileMode::Regular,
+            content: amended_tasks.as_bytes().to_vec(),
+        }],
+        "amend the accepted task checklist",
+    )
+    .await;
+    let amendment_branch = format!("proposal-amendment/{}", Uuid::new_v4().simple());
+    change.state.git_backend.update_ref(
+        change.repo,
+        &format!("refs/heads/{amendment_branch}"),
+        common::Oid::new("0".repeat(40)).unwrap(),
+        common::Oid::new(amended_commit).unwrap(),
+    ).await.unwrap();
+    let amendment_mr = Uuid::new_v4();
+    change.state.merge_requests.create(
+        amendment_mr, change.repo, "main", change.repo, &amendment_branch,
+        "Accepted task checklist amendment", "", "human-reviewer", false, None,
+    ).await.unwrap();
+    let human = authenticated_as(&change.pool, "human-reviewer").await;
+    let app = build_app(change.state.clone());
+    let (merge_status, merge_body) = post_json_as(
+        &app, Some(&human),
+        &format!("/repos/{}/merge-requests/{amendment_mr}/merge", change.repo),
+        serde_json::json!({}),
+    ).await;
+    assert_eq!(merge_status, StatusCode::OK, "the normal merge route accepts the amendment MR: {merge_body}");
+    let amendment_merge_commit: String = sqlx::query_scalar(
+        "SELECT merge_commit_oid FROM merge_request WHERE id = $1",
+    )
+    .bind(amendment_mr)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("A change adopted over preview".to_string()),
+        proposal: Some("Adopted from the accepted amendment snapshot".to_string()),
+        created_from_sha: amendment_merge_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&amended_tasks).unwrap(),
+    }]).await.unwrap();
+
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["identity"]["source_commit"], amendment_merge_commit, "{preview}");
+    assert_eq!(preview["identity"]["source_merge_request_id"], amendment_mr.to_string(), "{preview}");
+    assert_eq!(preview["identity"]["approved_commit"], change.approved_commit, "the original conversation approval remains visible");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "the accepted amendment snapshot matches the stored tasks: {preview}");
+    let added: Vec<&str> = preview["plan"]["added"].as_array().unwrap()
+        .iter().filter_map(|task| task["number"].as_str()).collect();
+    assert_eq!(added, vec!["1.1", "1.2"], "{preview}");
+}
+
 /// The classic path keeps working: a merged proposal whose branch is untouched adopts through REST.
 #[tokio::test]
 async fn a_merged_proposal_adopts_through_rest_with_the_branch_in_place() {
