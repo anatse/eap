@@ -194,6 +194,7 @@ async fn boot_and_check() {
 /// consumer subscribes, and not at a moment the test can rely on under load.
 const BOOT_TOPICS: &[&str] = &[
     "agent-run-feedback.dlq",
+    "ai-review-trigger.dlq",
     "architecture-conformance-trigger.dlq",
     "architecture-import.dlq",
     "audit-events.dlq",

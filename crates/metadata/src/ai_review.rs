@@ -183,6 +183,13 @@ pub trait AiReviewRuleRepository: Send + Sync {
 
     async fn get_run(&self, id: Uuid) -> Result<Option<AiReviewRun>>;
 
+    /// Cancels the queued/running runs of one `(repo, MR)`, sparing the run
+    /// whose `head_sha` is `keep_head_sha` (the one just enqueued for the
+    /// current push). `None` cancels every outstanding run — the marker was
+    /// removed, or the merge request closed/merged. Best effort: a model call
+    /// already in flight still has to lose the publish gate.
+    async fn cancel_outstanding_runs(&self, repo_id: RepoId, mr_id: Uuid, keep_head_sha: Option<&str>) -> Result<u64>;
+
     /// Compare-and-swap on the run state: `expected: None` always applies.
     /// Returns `false` when the row is in another state (or absent), so two
     /// schedulers cannot both move the same run.
@@ -412,6 +419,21 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             },
         )
         .transpose()
+    }
+
+    async fn cancel_outstanding_runs(&self, repo_id: RepoId, mr_id: Uuid, keep_head_sha: Option<&str>) -> Result<u64> {
+        let updated = sqlx::query(
+            "UPDATE ai_review_run SET state = 'cancelled', updated_at = now() \
+             WHERE repo_id = $1 AND mr_id = $2 AND state IN ('queued', 'running') AND ($3::text IS NULL OR head_sha <> $3)",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(keep_head_sha)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to cancel the AI review runs: {e}")))?
+        .rows_affected();
+        Ok(updated)
     }
 
     async fn set_run_state(

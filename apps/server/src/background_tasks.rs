@@ -379,6 +379,11 @@ pub(crate) fn spawn_all(cfg: &AppConfig, state: &AppState) {
     // durable-validation-runtime option B: a push to a branch with an open merge request starts `agent/validate` by itself, in a
     // repository whose administrator turned that on. Its own consumer and shared group: one run per push, never one per node.
     validation_autostart_trigger::spawn_consumer(&cfg.kafka_brokers, state.clone(), validation_trigger_gateway);
+    // managed-mr-ai-review task 1.2: title/status and head-SHA events queue a
+    // durable AI-review run for a repository whose rule is enabled and whose
+    // merge request title carries the `AI Review` marker. The rows are the
+    // durable queue; the pipeline that drains them is task 1.3.
+    ai_review_trigger::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone(), state.git_backend.clone(), state.merge_requests.clone());
     // Pilot Track PT-5: persist corrective reviews and failed checks against
     // the originating Agent Run, then move an active run to waiting_feedback.
     // The shared group makes this one logical consumer in a multi-node setup.
