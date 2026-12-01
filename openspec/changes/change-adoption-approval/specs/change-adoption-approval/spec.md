@@ -1,0 +1,39 @@
+## Purpose
+
+Разделить подтверждение OpenSpec change по его происхождению: внутренний intent/spec диалог требует предварительного approval точной версии, внешний proposal подтверждается review и merge MR.
+
+## ADDED Requirements
+
+### Requirement: Внутренний proposal запускается только после точного approval
+<!-- id: REQ-CAA-001 -->
+
+Платформа MUST требовать approval человеком текущей пары intent/spec SHA до создания или dispatch proposal-задачи для change, подготовленного из внутреннего intent/spec диалога. Approval MUST быть записан как typed conversation action человеком и MUST совпадать с текущими версиями. При изменении intent или spec платформа MUST требовать новое approval до запуска proposal-задачи.
+Источник: message:1
+
+#### Scenario: Proposal запуск без approval
+- **WHEN** человек просит запустить proposal из внутреннего intent/spec диалога без approval текущих SHA
+- **THEN** proposal-задача не создаётся и не dispatch-ится
+
+#### Scenario: Approval относится к точной версии
+- **WHEN** intent или spec меняется после approval
+- **THEN** старое approval не позволяет создать или dispatch proposal-задачу
+
+### Requirement: Внешний change подтверждается merge MR без искусственного диалога
+<!-- id: REQ-CAA-002 -->
+
+Для change без внутреннего intent/spec conversation provenance платформа MUST NOT создавать conversation session или требовать conversation approval. Review и merge MR MUST быть подтверждением человека. Adoption MUST закрепить tasks.md на merge commit выбранного принятого MR и MUST сверить материализуемый список задач с содержимым этого commit. Изменения tasks.md вне принятого merge snapshot MUST блокировать adoption до следующего review и merge MR. REST и MCP MUST применять одинаковую классификацию и выбор source pin. Платформа MUST NOT создавать synthetic approvals.
+Источник: message:1
+
+#### Scenario: Внешний proposal принимается по merge MR
+- **WHEN** change без внутреннего conversation provenance содержит задачи из proposal MR, прошедшего review и merge
+- **THEN** adoption использует merge commit этого MR как source pin
+- **AND** conversation session не создаётся и conversation approval не требуется
+
+#### Scenario: Внешний tasks.md изменён после принятого merge
+- **WHEN** tasks.md отличается от содержимого выбранного merge commit и для изменения нет более позднего принятого MR
+- **THEN** adoption блокируется с source_out_of_sync
+- **AND** платформа не материализует неподтверждённые строки задач
+
+#### Scenario: REST и MCP применяют одинаковый источник
+- **WHEN** один change проверяется через REST и MCP adoption
+- **THEN** обе поверхности выбирают одинаковый source pin и возвращают одинаковый blocker либо одинаковый набор задач
