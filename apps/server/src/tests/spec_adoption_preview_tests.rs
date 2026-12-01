@@ -391,6 +391,96 @@ async fn a_merged_external_proposal_uses_its_merge_commit_without_approval() {
     assert_eq!(change.adopted_task_count().await, 0);
 }
 
+/// A legacy push-import without a matching merge request remains adoptable from its imported commit.
+#[tokio::test]
+async fn a_legacy_import_without_merge_request_keeps_its_created_from_pin() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let session_id: Uuid = sqlx::query_scalar(
+        "SELECT session_id FROM conversation_event WHERE kind = 'provenance' AND payload->>'branch' = $1",
+    ).bind(&change.branch).fetch_one(&change.pool).await.unwrap();
+    sqlx::query("DELETE FROM conversation_event WHERE session_id = $1").bind(session_id).execute(&change.pool).await.unwrap();
+    sqlx::query("DELETE FROM conversation_version_approval WHERE session_id = $1").bind(session_id).execute(&change.pool).await.unwrap();
+    sqlx::query("DELETE FROM conversation_session WHERE id = $1").bind(session_id).execute(&change.pool).await.unwrap();
+
+    let tasks_md = checklist(&[("1.1", "Write the gateway")]);
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("Legacy imported change".to_string()),
+        proposal: Some("Imported from a direct push".to_string()),
+        created_from_sha: change.approved_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&tasks_md).unwrap(),
+    }]).await.unwrap();
+
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["identity"]["navigation"], "created_from_sha", "{preview}");
+    assert!(preview["identity"]["source_merge_request_id"].is_null(), "{preview}");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "{preview}");
+    let (apply_status, apply_body) = change.adopt(serde_json::json!({"pinned_commit": change.approved_commit})).await;
+    assert_eq!(apply_status, StatusCode::OK, "legacy source pin must still apply: {apply_body}");
+    assert_eq!(change.numbers_adopted().await, vec!["1.1"]);
+}
+
+/// A later unrelated merge commit must not acquire approval for this change's checklist.
+#[tokio::test]
+async fn an_unrelated_merged_request_cannot_approve_a_change_tasks_file() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let session_id: Uuid = sqlx::query_scalar(
+        "SELECT session_id FROM conversation_event WHERE kind = 'provenance' AND payload->>'branch' = $1",
+    ).bind(&change.branch).fetch_one(&change.pool).await.unwrap();
+    sqlx::query("DELETE FROM conversation_event WHERE session_id = $1").bind(session_id).execute(&change.pool).await.unwrap();
+    sqlx::query("DELETE FROM conversation_version_approval WHERE session_id = $1").bind(session_id).execute(&change.pool).await.unwrap();
+    sqlx::query("DELETE FROM conversation_session WHERE id = $1").bind(session_id).execute(&change.pool).await.unwrap();
+
+    let main_tip = crate::merge_requests::resolve_branch_tip(change.state.git_backend.as_ref(), change.repo, "main").await.unwrap();
+    let tree = change.state.git_backend.write_tree_with_files(change.repo, main_tip.clone(), &[git::FileOp::Write {
+        path: "unrelated.txt".to_string(),
+        mode: git::FileMode::Regular,
+        content: b"unrelated change".to_vec(),
+    }]).await.unwrap();
+    let commit = change.state.git_backend.create_commit(
+        change.repo, tree, std::slice::from_ref(&main_tip),
+        git::Signature { name: "human-reviewer".to_string(), email: "reviewer@example.invalid".to_string() },
+        "change unrelated file",
+    ).await.unwrap();
+    let branch = format!("unrelated/{}", Uuid::new_v4().simple());
+    change.state.git_backend.update_ref(
+        change.repo, &format!("refs/heads/{branch}"), common::Oid::new("0".repeat(40)).unwrap(), commit,
+    ).await.unwrap();
+    let mr_id = Uuid::new_v4();
+    change.state.merge_requests.create(mr_id, change.repo, "main", change.repo, &branch, "Unrelated change", "", "human-reviewer", false, None).await.unwrap();
+    let human = authenticated_as(&change.pool, "human-reviewer").await;
+    let app = build_app(change.state.clone());
+    let (merge_status, merge_body) = post_json_as(
+        &app, Some(&human), &format!("/repos/{}/merge-requests/{mr_id}/merge", change.repo), serde_json::json!({}),
+    ).await;
+    assert_eq!(merge_status, StatusCode::OK, "the unrelated MR must merge through the normal route: {merge_body}");
+    let merge_commit: String = sqlx::query_scalar("SELECT merge_commit_oid FROM merge_request WHERE id = $1")
+        .bind(mr_id).fetch_one(&change.pool).await.unwrap();
+
+    let tasks_md = checklist(&[("1.1", "Write the gateway")]);
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("Externally imported change".to_string()),
+        proposal: Some("Tasks existed before the unrelated merge".to_string()),
+        created_from_sha: merge_commit,
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&tasks_md).unwrap(),
+    }]).await.unwrap();
+
+    let (_, preview) = change.preview().await;
+    let blockers: Vec<&str> = preview["blockers"].as_array().unwrap().iter().filter_map(|b| b["code"].as_str()).collect();
+    assert!(blockers.contains(&"source_merge_request_unrelated"), "the unrelated merge cannot supply approval: {preview}");
+    let (apply_status, _) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(apply_status, StatusCode::CONFLICT);
+    assert_eq!(change.adopted_task_count().await, 0);
+}
+
 /// The classic path keeps working: a merged proposal whose branch is untouched adopts through REST.
 #[tokio::test]
 async fn a_merged_proposal_adopts_through_rest_with_the_branch_in_place() {
