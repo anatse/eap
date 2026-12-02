@@ -1004,7 +1004,7 @@ mod tests {
             .generation;
         assert!(
             rules
-                .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, next_generation + 1)
+                .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, "base", "AI Review", None, None, next_generation + 1)
                 .await
                 .unwrap()
                 .is_some(),
