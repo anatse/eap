@@ -58,7 +58,13 @@ async fn fixture(draft: bool, title: &str) -> Fixture {
 
 async fn fire(fixture: &Fixture, topic: &str, payload: serde_json::Value) -> HandlerOutcome {
     let rules = PostgresAiReviewRuleRepository::new(fixture.pool.clone());
-    let deps = AiReviewTriggerDeps { rules: &rules, merge_requests: fixture.state.merge_requests.as_ref(), git_backend: fixture.state.git_backend.as_ref() };
+    let deps = AiReviewTriggerDeps {
+        rules: &rules,
+        merge_requests: fixture.state.merge_requests.as_ref(),
+        git_backend: fixture.state.git_backend.as_ref(),
+        metadata: fixture.state.metadata.as_ref(),
+        organizations: fixture.state.organizations.as_ref(),
+    };
     handle(&deps, topic, &serde_json::to_vec(&payload).unwrap()).await
 }
 
