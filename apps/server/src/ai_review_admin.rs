@@ -821,6 +821,10 @@ pub async fn put_ai_review_rule(
     if let Err(response) = authorize(&state, &headers, repo_id, Action::Admin).await {
         return response;
     }
+    let trigger_mode = match AiReviewTriggerMode::parse(req.trigger_mode.as_deref().unwrap_or("title")) {
+        Ok(mode) => mode,
+        Err(_) => return (StatusCode::BAD_REQUEST, "trigger_mode must be title or tags").into_response(),
+    };
     let sequence_mode = match AiReviewSequenceMode::parse(&req.sequence_mode) {
         Ok(mode) => mode,
         Err(_) => {
