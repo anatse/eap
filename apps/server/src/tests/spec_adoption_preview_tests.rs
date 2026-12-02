@@ -21,6 +21,7 @@ struct FencedChange {
     slug: String,
     spec_change_id: Uuid,
     approved_commit: String,
+    merge_commit: String,
     branch: String,
     _repo_root: tempfile::TempDir,
     _checkout: tempfile::TempDir,
@@ -127,6 +128,11 @@ async fn fenced_change_from(tasks_md: String, extra_files: Vec<(String, Vec<u8>)
         &app, Some(&human), &format!("/repos/{repo}/merge-requests/{merge_request_id}/merge"), serde_json::json!({}),
     ).await;
     assert_eq!(merge_status, StatusCode::OK, "the normal merge route performs the proposal merge: {merge_response}");
+    let merge_commit: String = sqlx::query_scalar("SELECT merge_commit_oid FROM merge_request WHERE id = $1")
+        .bind(merge_request_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
 
     state.conversations.append_event(metadata::NewConversationEvent {
         session_id: session.id, client_event_id: "proposal-created".to_string(), kind: "provenance".to_string(),
@@ -139,7 +145,7 @@ async fn fenced_change_from(tasks_md: String, extra_files: Vec<(String, Vec<u8>)
     }).await.unwrap();
 
     FencedChange {
-        state, pool, system_id, repo, slug, spec_change_id, approved_commit: approved_commit.to_string(), branch,
+        state, pool, system_id, repo, slug, spec_change_id, approved_commit: approved_commit.to_string(), merge_commit, branch,
         _repo_root: repo_root, _checkout: checkout,
     }
 }
@@ -148,18 +154,21 @@ impl FencedChange {
     async fn numbers_adopted(&self) -> Vec<String> {
         sqlx::query_scalar(
             "SELECT sct.number FROM agent_task t JOIN spec_change_task sct ON sct.id = t.spec_change_task_id \
-             WHERE t.repo_id = $1 AND sct.spec_change_id = $2 AND sct.number IS NOT NULL ORDER BY sct.number",
+             JOIN spec_change sc ON sc.id = sct.spec_change_id \
+             WHERE t.repo_id = $1 AND sc.slug = $2 AND sct.number IS NOT NULL ORDER BY sct.number",
         )
         .bind(self.repo.as_uuid())
-        .bind(self.spec_change_id)
+        .bind(&self.slug)
         .fetch_all(&self.pool)
         .await
         .unwrap()
     }
 
     async fn adopted_task_count(&self) -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE repository_change_id IN (SELECT id FROM repository_change WHERE spec_change_id = $1)")
-            .bind(self.spec_change_id)
+        sqlx::query_scalar(
+            "SELECT count(*) FROM agent_task WHERE repository_change_id IN (SELECT rc.id FROM repository_change rc JOIN spec_change sc ON sc.id = rc.spec_change_id WHERE sc.slug = $1)",
+        )
+            .bind(&self.slug)
             .fetch_one(&self.pool)
             .await
             .unwrap()
@@ -202,6 +211,306 @@ async fn tree_change_and_commit(change: &FencedChange, ops: &[git::FileOp], mess
     ).await.unwrap();
     change.state.git_backend.update_ref(change.repo, &format!("refs/heads/{}", change.branch), tip.clone(), commit.clone()).await.unwrap();
     commit.to_string()
+}
+
+/// The latest accepted amendment MR, not the initial conversational proposal commit, pins the task snapshot.
+#[tokio::test]
+async fn a_merged_amendment_pins_its_actual_merge_commit_for_tasks() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let amended_tasks = checklist(&[
+        ("1.1", "Write the gateway"),
+        ("1.2", "Write the worker"),
+    ]);
+    let amended_commit = tree_change_and_commit(
+        &change,
+        &[git::FileOp::Write {
+            path: format!("openspec/changes/{}/tasks.md", change.slug),
+            mode: git::FileMode::Regular,
+            content: amended_tasks.as_bytes().to_vec(),
+        }],
+        "amend the accepted task checklist",
+    )
+    .await;
+    let amendment_branch = format!("proposal-amendment/{}", Uuid::new_v4().simple());
+    change.state.git_backend.update_ref(
+        change.repo,
+        &format!("refs/heads/{amendment_branch}"),
+        common::Oid::new("0".repeat(40)).unwrap(),
+        common::Oid::new(amended_commit.clone()).unwrap(),
+    ).await.unwrap();
+    let amendment_mr = Uuid::new_v4();
+    change.state.merge_requests.create(
+        amendment_mr, change.repo, "main", change.repo, &amendment_branch,
+        "Accepted task checklist amendment", "", "human-reviewer", false, None,
+    ).await.unwrap();
+    let human = authenticated_as(&change.pool, "human-reviewer").await;
+    let app = build_app(change.state.clone());
+    let (merge_status, merge_body) = post_json_as(
+        &app, Some(&human),
+        &format!("/repos/{}/merge-requests/{amendment_mr}/merge", change.repo),
+        serde_json::json!({}),
+    ).await;
+    assert_eq!(merge_status, StatusCode::OK, "the normal merge route accepts the amendment MR: {merge_body}");
+    let amendment_merge_commit: String = sqlx::query_scalar(
+        "SELECT merge_commit_oid FROM merge_request WHERE id = $1",
+    )
+    .bind(amendment_mr)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+    let session_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM conversation_session WHERE repo_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(change.repo.as_uuid())
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+    change.state.conversations.append_event(metadata::NewConversationEvent {
+        session_id,
+        client_event_id: format!("proposal-updated-{amendment_mr}"),
+        kind: "provenance".to_string(),
+        actor_subject: "human-reviewer".to_string(),
+        payload: serde_json::json!({
+            "action": "proposal_updated", "session_id": session_id, "branch": amendment_branch,
+            "commit": amended_commit, "merge_request_id": amendment_mr, "change_slug": change.slug,
+            "intent_sha": "intent-version-1", "spec_sha": "spec-version-1",
+            "artifact_paths": [format!("openspec/changes/{}/tasks.md", change.slug)]
+        }),
+    }).await.unwrap();
+
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("A change adopted over preview".to_string()),
+        proposal: Some("Adopted from the accepted amendment snapshot".to_string()),
+        created_from_sha: amendment_merge_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&amended_tasks).unwrap(),
+    }]).await.unwrap();
+
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["identity"]["source_commit"], amendment_merge_commit, "{preview}");
+    assert_eq!(preview["identity"]["source_merge_request_id"], amendment_mr.to_string(), "{preview}");
+    assert_eq!(preview["identity"]["proposal_merge_request_id"], amendment_mr.to_string(), "{preview}");
+    assert_eq!(preview["identity"]["approved_commit"], change.approved_commit, "the original conversation approval remains visible");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "the accepted amendment snapshot matches the stored tasks: {preview}");
+    let added: Vec<&str> = preview["plan"]["added"].as_array().unwrap()
+        .iter().filter_map(|task| task["number"].as_str()).collect();
+    assert_eq!(added, vec!["1.1", "1.2"], "{preview}");
+    let (apply_status, apply_body) = change.adopt(serde_json::json!({"pinned_commit": amendment_merge_commit})).await;
+    assert_eq!(apply_status, StatusCode::OK, "the exact accepted amendment snapshot applies: {apply_body}");
+    assert_eq!(change.numbers_adopted().await, vec!["1.1", "1.2"]);
+}
+
+/// An external proposal uses the real accepted MR merge commit and never needs conversation approval.
+#[tokio::test]
+async fn a_merged_external_proposal_uses_its_merge_commit_without_approval() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let initial_mr: Uuid = sqlx::query_scalar(
+        "SELECT (payload->>'merge_request_id')::uuid FROM conversation_event WHERE kind = 'provenance' AND payload->>'branch' = $1",
+    )
+    .bind(&change.branch)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+    let merge_commit: String = sqlx::query_scalar(
+        "SELECT merge_commit_oid FROM merge_request WHERE id = $1",
+    )
+    .bind(initial_mr)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+
+    let session_id: Uuid = sqlx::query_scalar(
+        "SELECT session_id FROM conversation_event WHERE kind = 'provenance' AND payload->>'branch' = $1",
+    )
+    .bind(&change.branch)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM conversation_event WHERE session_id = $1")
+        .bind(session_id)
+        .execute(&change.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM conversation_version_approval WHERE session_id = $1")
+        .bind(session_id)
+        .execute(&change.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM conversation_session WHERE id = $1")
+        .bind(session_id)
+        .execute(&change.pool)
+        .await
+        .unwrap();
+
+    let tasks_md = checklist(&[("1.1", "Write the gateway")]);
+    // The importer keeps created_from_sha for an unchanged projection, so make this the change's
+    // first import: the accepted merge commit really is the source snapshot it came from.
+    sqlx::query("DELETE FROM spec_change WHERE id = $1").bind(change.spec_change_id).execute(&change.pool).await.unwrap();
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("An externally reviewed change".to_string()),
+        proposal: Some("Adopted from its accepted merge request".to_string()),
+        created_from_sha: merge_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&tasks_md).unwrap(),
+    }]).await.unwrap();
+
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["identity"]["source_commit"], merge_commit, "{preview}");
+    assert_eq!(preview["identity"]["source_merge_request_id"], initial_mr.to_string(), "{preview}");
+    assert_eq!(preview["identity"]["approved_commit"], serde_json::Value::Null, "{preview}");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "the merged external proposal is its own approval: {preview}");
+    let approval_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM conversation_version_approval WHERE session_id = $1",
+    )
+    .bind(session_id)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+    assert_eq!(approval_count, 0, "adoption must not create a synthetic conversation approval");
+    let session_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM conversation_session WHERE id = $1",
+    )
+    .bind(session_id)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+    assert_eq!(session_count, 0, "external adoption must not require or create a conversation session");
+
+    let drifted = checklist(&[("1.1", "Write an unreviewed replacement")]);
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("An externally reviewed change".to_string()),
+        proposal: Some("Adopted from its accepted merge request".to_string()),
+        created_from_sha: merge_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&drifted).unwrap(),
+    }]).await.unwrap();
+    let (_, drift_preview) = change.preview().await;
+    let blockers: Vec<&str> = drift_preview["blockers"].as_array().unwrap()
+        .iter().filter_map(|blocker| blocker["code"].as_str()).collect();
+    assert!(blockers.contains(&"source_out_of_sync"), "unreviewed checklist drift stays blocked: {drift_preview}");
+    let (apply_status, apply_body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(apply_status, StatusCode::CONFLICT, "unreviewed tasks must not materialize: {apply_body}");
+    assert_eq!(change.adopted_task_count().await, 0);
+
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("An externally reviewed change".to_string()),
+        proposal: Some("Adopted from its accepted merge request".to_string()),
+        created_from_sha: merge_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&tasks_md).unwrap(),
+    }]).await.unwrap();
+    let (apply_status, apply_body) = change.adopt(serde_json::json!({"pinned_commit": merge_commit})).await;
+    assert_eq!(apply_status, StatusCode::OK, "the accepted task snapshot must materialize: {apply_body}");
+    assert_eq!(change.numbers_adopted().await, vec!["1.1"]);
+}
+
+/// A legacy push-import without a matching merge request remains adoptable from its imported commit.
+#[tokio::test]
+async fn a_legacy_import_without_merge_request_keeps_its_created_from_pin() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let session_id: Uuid = sqlx::query_scalar(
+        "SELECT session_id FROM conversation_event WHERE kind = 'provenance' AND payload->>'branch' = $1",
+    ).bind(&change.branch).fetch_one(&change.pool).await.unwrap();
+    sqlx::query("DELETE FROM conversation_event WHERE session_id = $1").bind(session_id).execute(&change.pool).await.unwrap();
+    sqlx::query("DELETE FROM conversation_version_approval WHERE session_id = $1").bind(session_id).execute(&change.pool).await.unwrap();
+    sqlx::query("DELETE FROM conversation_session WHERE id = $1").bind(session_id).execute(&change.pool).await.unwrap();
+
+    let tasks_md = checklist(&[("1.1", "Write the gateway")]);
+    // First import of this change: the direct push commit is the only provenance it has.
+    sqlx::query("DELETE FROM spec_change WHERE id = $1").bind(change.spec_change_id).execute(&change.pool).await.unwrap();
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("Legacy imported change".to_string()),
+        proposal: Some("Imported from a direct push".to_string()),
+        created_from_sha: change.approved_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&tasks_md).unwrap(),
+    }]).await.unwrap();
+
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["identity"]["navigation"], "created_from_sha", "{preview}");
+    assert!(preview["identity"]["source_merge_request_id"].is_null(), "{preview}");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "{preview}");
+    let (apply_status, apply_body) = change.adopt(serde_json::json!({"pinned_commit": change.approved_commit})).await;
+    assert_eq!(apply_status, StatusCode::OK, "legacy source pin must still apply: {apply_body}");
+    assert_eq!(change.numbers_adopted().await, vec!["1.1"]);
+}
+
+/// A later unrelated merge commit must not acquire approval for this change's checklist.
+#[tokio::test]
+async fn an_unrelated_merged_request_cannot_approve_a_change_tasks_file() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let session_id: Uuid = sqlx::query_scalar(
+        "SELECT session_id FROM conversation_event WHERE kind = 'provenance' AND payload->>'branch' = $1",
+    ).bind(&change.branch).fetch_one(&change.pool).await.unwrap();
+    sqlx::query("DELETE FROM conversation_event WHERE session_id = $1").bind(session_id).execute(&change.pool).await.unwrap();
+    sqlx::query("DELETE FROM conversation_version_approval WHERE session_id = $1").bind(session_id).execute(&change.pool).await.unwrap();
+    sqlx::query("DELETE FROM conversation_session WHERE id = $1").bind(session_id).execute(&change.pool).await.unwrap();
+
+    let main_tip = crate::merge_requests::resolve_branch_tip(change.state.git_backend.as_ref(), change.repo, "main").await.unwrap();
+    let tree = change.state.git_backend.write_tree_with_files(change.repo, main_tip.clone(), &[git::FileOp::Write {
+        path: "unrelated.txt".to_string(),
+        mode: git::FileMode::Regular,
+        content: b"unrelated change".to_vec(),
+    }]).await.unwrap();
+    let commit = change.state.git_backend.create_commit(
+        change.repo, tree, std::slice::from_ref(&main_tip),
+        git::Signature { name: "human-reviewer".to_string(), email: "reviewer@example.invalid".to_string() },
+        "change unrelated file",
+    ).await.unwrap();
+    let branch = format!("unrelated/{}", Uuid::new_v4().simple());
+    change.state.git_backend.update_ref(
+        change.repo, &format!("refs/heads/{branch}"), common::Oid::new("0".repeat(40)).unwrap(), commit,
+    ).await.unwrap();
+    let mr_id = Uuid::new_v4();
+    change.state.merge_requests.create(mr_id, change.repo, "main", change.repo, &branch, "Unrelated change", "", "human-reviewer", false, None).await.unwrap();
+    let human = authenticated_as(&change.pool, "human-reviewer").await;
+    let app = build_app(change.state.clone());
+    let (merge_status, merge_body) = post_json_as(
+        &app, Some(&human), &format!("/repos/{}/merge-requests/{mr_id}/merge", change.repo), serde_json::json!({}),
+    ).await;
+    assert_eq!(merge_status, StatusCode::OK, "the unrelated MR must merge through the normal route: {merge_body}");
+    let merge_commit: String = sqlx::query_scalar("SELECT merge_commit_oid FROM merge_request WHERE id = $1")
+        .bind(mr_id).fetch_one(&change.pool).await.unwrap();
+    // The importer keeps created_from_sha when the projection is unchanged, so make this the
+    // change's first import: the unrelated merge commit really is the source it came from.
+    sqlx::query("DELETE FROM spec_change WHERE id = $1").bind(change.spec_change_id).execute(&change.pool).await.unwrap();
+
+    let tasks_md = checklist(&[("1.1", "Write the gateway")]);
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("Externally imported change".to_string()),
+        proposal: Some("Tasks existed before the unrelated merge".to_string()),
+        created_from_sha: merge_commit,
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&tasks_md).unwrap(),
+    }]).await.unwrap();
+
+    let (_, preview) = change.preview().await;
+    let blockers: Vec<&str> = preview["blockers"].as_array().unwrap().iter().filter_map(|b| b["code"].as_str()).collect();
+    assert!(blockers.contains(&"source_merge_request_unrelated"), "the unrelated merge cannot supply approval: {preview}");
+    let (apply_status, _) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(apply_status, StatusCode::CONFLICT);
+    assert_eq!(change.adopted_task_count().await, 0);
 }
 
 /// The classic path keeps working: a merged proposal whose branch is untouched adopts through REST.
@@ -294,7 +603,7 @@ async fn adoption_by_system_writer_does_not_require_conversation_approval() {
         .collect();
     assert!(!blockers.contains(&"approval_missing"), "explicit System Write adoption needs no conversation approval: {preview}");
 
-    let (apply_status, body) = change.adopt(serde_json::json!({ "pinned_commit": change.approved_commit } )).await;
+    let (apply_status, body) = change.adopt(serde_json::json!({ "pinned_commit": change.merge_commit } )).await;
     assert_eq!(apply_status, StatusCode::OK, "the exact merged source commit remains adoptable: {body}");
     assert_eq!(change.numbers_adopted().await, vec!["1.1"]);
 }
@@ -339,8 +648,8 @@ async fn the_apply_refuses_a_pin_that_is_not_the_current_approved_commit() {
     assert_eq!(status, StatusCode::CONFLICT, "a stale or foreign pin must be refused: {body}");
     assert!(serde_json::to_string(&body).unwrap_or_default().contains("pinned") || body.as_str().map(|s| s.contains("pinned")).unwrap_or(false), "the refusal names the pin (CAS), not the branch: {body}");
     assert_eq!(change.adopted_task_count().await, 0);
-    let (status_ok, body_ok) = change.adopt(serde_json::json!({ "pinned_commit": change.approved_commit })).await;
-    assert_eq!(status_ok, StatusCode::OK, "the actual approved commit applies: {body_ok}");
+    let (status_ok, body_ok) = change.adopt(serde_json::json!({ "pinned_commit": change.merge_commit })).await;
+    assert_eq!(status_ok, StatusCode::OK, "the actual source commit applies: {body_ok}");
     assert_eq!(change.numbers_adopted().await, vec!["1.1", "1.2"]);
 }
 
@@ -454,6 +763,16 @@ async fn the_preview_and_the_apply_refuse_a_repository_outside_the_approved_scop
         vec![("openspec/changes/{slug}/scope.yaml".to_string(), b"repositories: []\n".to_vec())],
     )
     .await;
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("A change adopted over preview".to_string()),
+        proposal: Some("Adopted from the pinned commit".to_string()),
+        created_from_sha: change.approved_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&checklist(&[("1.1", "Write the gateway")])).unwrap(),
+    }]).await.unwrap();
 
     let (status, preview) = change.preview().await;
     assert_eq!(status, StatusCode::OK, "{preview}");

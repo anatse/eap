@@ -317,6 +317,7 @@ fn short_sha(sha: &str) -> &str {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::ai_review_findings::FindingCategory;

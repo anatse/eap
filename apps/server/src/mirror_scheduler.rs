@@ -44,6 +44,16 @@ use tokio::task::JoinSet;
 use std::time::Duration;
 use uuid::Uuid;
 
+/// The long-lived handles one scheduler pass needs, so the pass itself stays
+/// within the argument-count boundary its call site already controls.
+pub struct MirrorSyncDeps {
+    pub git_backend: Arc<dyn GitBackend>,
+    pub mirrors: Arc<dyn MirrorRepository>,
+    pub secret_store: Arc<dyn SecretStore>,
+    pub limiter: Arc<MirrorSyncLimiter>,
+    pub availability: Arc<AvailabilityMetrics>,
+}
+
 #[allow(clippy::too_many_arguments)] // one composition-root call site (main.rs); a params-struct would just move the same field count into a second type the caller still fills in by hand.
 pub fn spawn_scheduler(
     pool: PgPool,
@@ -58,21 +68,10 @@ pub fn spawn_scheduler(
     failure_backoff_max: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let workers = MirrorSyncDeps { git_backend, mirrors, secret_store, limiter, availability };
         loop {
             tokio::time::sleep(PULL_QUEUE_POLL_INTERVAL).await;
-            run_once_with_backoff(
-                &pool,
-                git_backend.clone(),
-                mirrors.clone(),
-                secret_store.clone(),
-                limiter.clone(),
-                availability.clone(),
-                &node_id,
-                interval,
-                failure_backoff_base,
-                failure_backoff_max,
-            )
-            .await;
+            run_once_with_backoff(&pool, &workers, &node_id, interval, failure_backoff_base, failure_backoff_max).await;
         }
     })
 }
@@ -186,14 +185,9 @@ fn due_at_after(now: chrono::DateTime<chrono::Utc>, delay: Duration) -> chrono::
     now + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::MAX)
 }
 
-#[allow(clippy::too_many_arguments)] // Composition-root worker inputs are kept explicit at the existing call site.
 pub async fn run_once_with_backoff(
     pool: &PgPool,
-    git_backend: Arc<dyn GitBackend>,
-    mirrors: Arc<dyn MirrorRepository>,
-    secret_store: Arc<dyn SecretStore>,
-    limiter: Arc<MirrorSyncLimiter>,
-    availability: Arc<AvailabilityMetrics>,
+    workers: &MirrorSyncDeps,
     node_id: &str,
     interval: Duration,
     failure_backoff_base: Duration,
@@ -205,7 +199,7 @@ pub async fn run_once_with_backoff(
 
     let now = chrono::Utc::now();
     let lease_until = due_at_after(now, PULL_WORK_LEASE);
-    let work = match mirrors.claim_due_pull_work(now, lease_until, PULL_WORKER_COUNT as i64).await {
+    let work = match workers.mirrors.claim_due_pull_work(now, lease_until, PULL_WORKER_COUNT as i64).await {
         Ok(work) => work,
         Err(error) => {
             tracing::error!(error = %error, "mirror scheduler: failed to claim durable pull work");
@@ -213,16 +207,16 @@ pub async fn run_once_with_backoff(
         }
     };
 
-    let mut workers = JoinSet::new();
+    let mut workers_set = JoinSet::new();
     for item in work {
         let pool = pool.clone();
-        let git_backend = git_backend.clone();
-        let mirrors = mirrors.clone();
-        let secret_store = secret_store.clone();
-        let limiter = limiter.clone();
-        let availability = availability.clone();
+        let git_backend = workers.git_backend.clone();
+        let mirrors = workers.mirrors.clone();
+        let secret_store = workers.secret_store.clone();
+        let limiter = workers.limiter.clone();
+        let availability = workers.availability.clone();
         let node_id = node_id.to_owned();
-        workers.spawn(async move {
+        workers_set.spawn(async move {
             let mirror = item.mirror;
             let job_kind = lease::mirror_job_kind(mirror.id);
             match lease::try_acquire(&pool, mirror.repo_id.as_uuid(), &job_kind, &node_id).await {
@@ -286,7 +280,7 @@ pub async fn run_once_with_backoff(
             }
         });
     }
-    while let Some(result) = workers.join_next().await {
+    while let Some(result) = workers_set.join_next().await {
         if let Err(error) = result {
             tracing::error!(error = %error, "mirror scheduler: worker task failed");
         }

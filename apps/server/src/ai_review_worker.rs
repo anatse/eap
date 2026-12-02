@@ -387,7 +387,7 @@ pub(crate) fn spawn(state: crate::AppState) {
                     tracing::info!(%run_id, %comment_id, "AI review run published")
                 }
                 Ok(AiReviewDrainOutcome::Refused { run_id, reason }) => {
-                    tracing::info!(%run_id, %reason, "AI review run refused")
+                    tracing::info!(%run_id, %reason, "AI review run refused; nothing was published")
                 }
                 Ok(AiReviewDrainOutcome::Failed { run_id, reason }) => {
                     tracing::warn!(%run_id, %reason, "AI review run failed")

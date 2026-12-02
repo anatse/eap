@@ -16,18 +16,19 @@
 //! 2. when the source branch is gone, every approved proposal file (`artifact_paths`) is the
 //!    same bytes at the approved commit and at the merge commit, so a deleted branch cannot
 //!    smuggle different content through the merge;
-//! 3. the checklist rows the store carries equal a fresh parse of `tasks.md` at the pinned
-//!    commit — the store is never trusted where Git can be re-read. Adoption itself requires
-//!    the caller's System Write authorization; proposal execution approval is a separate gate.
+//! 3. the checklist rows the store carries equal a fresh parse of `tasks.md` at the selected
+//!    source commit — the store is never trusted where Git can be re-read. Adoption itself
+//!    requires the caller's System Write authorization; proposal execution approval is a separate gate.
 //!
 //! The source branch is a navigation name ([`AdoptionIdentity::navigation`]), never the
-//! authority: a branch that moved after merge does not block adopting the approved
-//! contents. Apply refuses a caller-supplied pin ([`AdoptionApplyPin`]) that is no longer
-//! the current approved commit, so a stale preview can never silently apply.
+//! authority. Internal proposals use their conversation-approved commit; external MR imports
+//! use a merged MR only when its first-parent diff changed this change's `tasks.md`. Legacy
+//! direct-push imports keep `created_from_sha` without inventing an MR approval. Apply refuses
+//! a caller-supplied pin ([`AdoptionApplyPin`]) that is no longer current.
 
 use common::{Error, Oid, RepoId};
 use git::GitBackend;
-use metadata::AgentTaskRepository;
+use metadata::{AgentTaskRepository, MergeRequest, MergeRequestRepository};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::HashSet;
@@ -39,12 +40,13 @@ pub struct AdoptionSourceCtx<'a> {
     pub spec: &'a spec::SpecStore,
     pub metadata: &'a dyn metadata::MetadataRepository,
     pub agent_tasks: &'a dyn AgentTaskRepository,
+    pub merge_requests: &'a dyn MergeRequestRepository,
     pub git_backend: &'a dyn GitBackend,
     pub db_pool: &'a PgPool,
 }
 
 /// The caller pins what it saw. `None` means "adopt the current source"; a value that is no
-/// longer the current approved commit is refused, so a stale preview can never apply.
+/// longer the selected source commit is refused, so a stale preview can never apply.
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct AdoptionApplyPin {
     pub pinned_commit: Option<String>,
@@ -55,14 +57,20 @@ pub struct AdoptionIdentity {
     /// Repository the change was created from (where its proposal lives).
     pub source_repo_id: Uuid,
     /// The proposal branch, when the change came from a conversation proposal; informative
-    /// only — the authority is `approved_commit`.
+    /// only — the authority is the selected source snapshot.
     pub branch: Option<String>,
+    /// The exact source commit whose tasks.md was checked for adoption.
+    pub source_commit: Option<String>,
+    /// The merged MR whose merge commit supplies source_commit, when one was identified.
+    pub source_merge_request_id: Option<Uuid>,
+    /// The original conversationally approved proposal commit, when one exists.
     pub approved_commit: Option<String>,
     /// How the pin was reached: `branch_at_tip` (the branch still names the approved commit),
     /// `branch_deleted_verified_by_merge` (branch gone; verified through the merge commit),
     /// `branch_moved` (branch advanced; the approved commit itself is what was checked),
-    /// `branch_unmerged` (the proposal Merge Request is not merged), or `created_from_sha`
-    /// (no proposal provenance; the source import sha is the pin).
+    /// `branch_unmerged` (the proposal Merge Request is not merged),
+    /// `accepted_merge_request` (the source snapshot is a recorded merged MR commit), or
+    /// `created_from_sha` (legacy source import without proposal provenance).
     pub navigation: String,
     pub intent_sha: Option<String>,
     pub spec_sha: Option<String>,
@@ -75,10 +83,8 @@ pub struct AdoptionIdentity {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct AdoptionBlocker {
-    /// Stable code a caller keys on: `proposal_not_merged`, `merge_commit_missing`,
-    /// `approved_commit_not_in_merge`, `proposal_content_changed_after_merge`,
-    /// `source_content_unavailable`, `source_out_of_sync`, `task_binding_refused`,
-    /// `no_tasks_bound`.
+    /// Stable code a caller keys on, including source lookup and MR/change association failures.
+    /// See the OpenSpec change for the complete blocker contract.
     pub code: String,
     pub detail: String,
 }
@@ -149,6 +155,19 @@ pub struct AdoptionApplied {
     pub tasks: Vec<metadata::AgentTask>,
     /// The identity the apply verified, so the caller can carry it into the next preview.
     pub identity: Option<AdoptionIdentity>,
+}
+
+/// Provenance row for the proposal revision carried by a merged source MR.
+#[derive(sqlx::FromRow)]
+struct ProposalProvenanceRow {
+    session_id: Uuid,
+    action: String,
+    branch: String,
+    proposal_commit: String,
+    intent_sha: String,
+    spec_sha: String,
+    mr_status: String,
+    mr_id: Uuid,
 }
 
 /// The durable facts one fence resolution produces.
@@ -283,7 +302,7 @@ pub async fn preview_adoption(source: &AdoptionSourceCtx<'_>, system_id: Uuid, s
     })
 }
 
-/// Applies the adoption: the fence and the content check run again, the caller's pin is
+/// Applies the adoption: the fence and the content check run again, the caller's source pin is
 /// verified against what they name, the durable execution plan is established, and then the
 /// checklist materializes into the repository's queue (idempotent — `adopt` does not
 /// duplicate rows and does not reopen work already in flight).
@@ -310,11 +329,11 @@ pub async fn apply_adoption(
     // CAS on the source: the caller pinned an identity, so anything else is refused, with the
     // two identities named — the same shape the proposal queue uses for approval fences.
     if let Some(pinned_commit) = pin.and_then(|pin_value| pin_value.pinned_commit) {
-        let current = fence.approved_commit.clone().or_else(|| fence.pinned_commit.clone());
+        let current = fence.pinned_commit.clone();
         match current {
             Some(current_commit) if current_commit != pinned_commit => {
                 return Err(Error::Conflict(format!(
-                    "adoption refused: pinned_commit {pinned_commit} is not the current approved commit {current_commit}; run the preview again"
+                    "adoption refused: pinned_commit {pinned_commit} is not the current source commit {current_commit}; run the preview again"
                 )));
             }
             Some(_) => {}
@@ -444,9 +463,11 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         approved_intent_sha: None,
         approved_spec_sha: None,
     };
-
-    let session_row: Option<(Uuid, String, String, String, String, String, Uuid)> = sqlx::query_as(
-        "SELECT ce.session_id, ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', ce.payload->>'spec_sha', mr.status, mr.id \
+    // A conversation-produced change is fenced by its own provenance, never by
+    // `created_from_sha`: the importer rewrites that column on every push to the default
+    // branch, so keying the MR off it would lose the proposal after any later merge.
+    let proposal_row: Result<Option<ProposalProvenanceRow>, sqlx::Error> = sqlx::query_as(
+        "SELECT ce.session_id AS session_id, ce.payload->>'action' AS action, ce.payload->>'branch' AS branch, ce.payload->>'commit' AS proposal_commit, ce.payload->>'intent_sha' AS intent_sha, ce.payload->>'spec_sha' AS spec_sha, mr.status AS mr_status, mr.id AS mr_id \
          FROM conversation_event ce \
          JOIN conversation_session cs ON cs.id = ce.session_id \
          JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid \
@@ -454,23 +475,67 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
            AND ce.payload->>'action' IN ('proposal_created', 'proposal_updated') \
            AND COALESCE(ce.payload->>'change_slug', substring(ce.payload->>'branch' from '^agent/proposal/[^/]+/([^/]+)')) = $2 \
            AND ce.id = (SELECT latest.id FROM conversation_event latest WHERE latest.session_id = cs.id AND latest.kind = 'provenance' AND latest.payload->>'merge_request_id' = mr.id::text AND latest.payload->>'action' IN ('proposal_created', 'proposal_updated') ORDER BY latest.sequence DESC LIMIT 1) \
-         ORDER BY ce.sequence DESC LIMIT 1",
+         ORDER BY ce.created_at DESC, ce.sequence DESC LIMIT 1",
     )
     .bind(change.source_repo_id.as_uuid())
     .bind(&change.slug)
     .fetch_optional(source.db_pool)
-    .await
-    .ok()
-    .flatten();
+    .await;
+    let proposal_row = match proposal_row {
+        Ok(row) => row,
+        Err(error) => {
+            blockers.push(AdoptionBlocker {
+                code: "source_lookup_failed".to_owned(),
+                detail: format!("conversation provenance could not be resolved: {error}"),
+            });
+            return (fence, blockers);
+        }
+    };
 
-    let Some((_session_id, branch, approved_commit, intent_sha, spec_sha, mr_status, mr_id)) = session_row else {
-        // No proposal provenance: the source import sha is the pin, and the identity says so
-        // instead of pretending an approval fence exists (the legacy path both surfaces keep).
+    let Some(ProposalProvenanceRow { session_id, action, branch, proposal_commit, intent_sha: proposal_intent_sha, spec_sha: proposal_spec_sha, mr_status, mr_id }) = proposal_row else {
+        // No conversation produced this change: the source import is the only provenance, and
+        // the identity says so instead of pretending an approval fence exists. An imported
+        // merge commit is an accepted source only when that merge changed this change's file.
+        let source_merge_request = match Oid::new(change.created_from_sha.clone()) {
+            Ok(commit) => match source.merge_requests.find_by_merge_commit(change.source_repo_id, &commit).await {
+                Ok(mr) => mr,
+                Err(error) => {
+                    blockers.push(AdoptionBlocker {
+                        code: "source_lookup_failed".to_owned(),
+                        detail: format!("the source merge request could not be resolved: {error}"),
+                    });
+                    None
+                }
+            },
+            Err(error) => {
+                blockers.push(AdoptionBlocker {
+                    code: "source_content_unavailable".to_owned(),
+                    detail: format!("source commit {} is invalid: {error}", change.created_from_sha),
+                });
+                None
+            }
+        };
+        let source_merge_request_id = source_merge_request.as_ref().map(|mr| mr.id);
+        if let Some(mr) = source_merge_request.as_ref() {
+            match merge_changed_path(source, &change.source_repo_id, mr, &format!("openspec/changes/{}/tasks.md", change.slug)).await {
+                Ok(true) => {}
+                Ok(false) => blockers.push(AdoptionBlocker {
+                    code: "source_merge_request_unrelated".to_owned(),
+                    detail: format!("merge request {} did not change openspec/changes/{}/tasks.md", mr.id, change.slug),
+                }),
+                Err(error) => blockers.push(AdoptionBlocker {
+                    code: "source_lookup_failed".to_owned(),
+                    detail: format!("the source merge diff could not be verified: {error}"),
+                }),
+            }
+        }
         fence.identity = Some(AdoptionIdentity {
             source_repo_id: change.source_repo_id.as_uuid(),
             branch: None,
+            source_commit: Some(change.created_from_sha.clone()),
+            source_merge_request_id,
             approved_commit: None,
-            navigation: "created_from_sha".to_owned(),
+            navigation: if source_merge_request_id.is_some() { "accepted_merge_request" } else { "created_from_sha" }.to_owned(),
             intent_sha: None,
             spec_sha: None,
             proposal_merge_request_id: None,
@@ -480,6 +545,60 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         return (fence, blockers);
     };
 
+    let (approved_commit, intent_sha, spec_sha) = if action == "proposal_created" {
+        (proposal_commit.clone(), proposal_intent_sha.clone(), proposal_spec_sha.clone())
+    } else {
+        let approval: Result<Option<(String, String, String)>, sqlx::Error> = sqlx::query_as(
+            "SELECT payload->>'commit', payload->>'intent_sha', payload->>'spec_sha' \
+             FROM conversation_event \
+             WHERE session_id = $1 AND kind = 'provenance' AND payload->>'action' = 'proposal_created' \
+               AND COALESCE(payload->>'change_slug', substring(payload->>'branch' from '^agent/proposal/[^/]+/([^/]+)')) = $2 \
+             ORDER BY sequence ASC LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(&change.slug)
+        .fetch_optional(source.db_pool)
+        .await;
+        let approval = match approval {
+            Ok(Some(approval)) => approval,
+            Ok(None) => {
+                blockers.push(AdoptionBlocker {
+                    code: "conversation_approval_missing".to_owned(),
+                    detail: "the updated proposal has no original conversation approval to preserve".to_owned(),
+                });
+                return (fence, blockers);
+            }
+            Err(error) => {
+                blockers.push(AdoptionBlocker {
+                    code: "source_lookup_failed".to_owned(),
+                    detail: format!("original conversation approval could not be resolved: {error}"),
+                });
+                return (fence, blockers);
+            }
+        };
+        if proposal_intent_sha != approval.1 || proposal_spec_sha != approval.2 {
+            blockers.push(AdoptionBlocker {
+                code: "conversation_approval_out_of_date".to_owned(),
+                detail: "the updated proposal refers to a different intent/spec version than the original conversation approval".to_owned(),
+            });
+            return (fence, blockers);
+        }
+        approval
+    };
+
+    // The proposal version carried by this MR must be part of the merge that adopted it;
+    // an amendment's content review does not overwrite the original conversation approval.
+    let merge_commit = match source.merge_requests.get(mr_id).await {
+        Ok(mr) => mr.merge_commit_oid.map(|oid| oid.to_string()),
+        Err(error) => {
+            blockers.push(AdoptionBlocker {
+                code: "source_lookup_failed".to_owned(),
+                detail: format!("proposal merge request {mr_id} could not be read: {error}"),
+            });
+            None
+        }
+    };
+
     let navigation = if mr_status != "merged" {
         blockers.push(AdoptionBlocker {
             code: "proposal_not_merged".to_owned(),
@@ -487,26 +606,17 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         });
         "branch_unmerged".to_owned()
     } else {
-        // The approved commit must actually be part of the merge that adopted it, whichever
-        // way the branch now points.
-        let merge_commit: Option<String> = sqlx::query_scalar("SELECT merge_commit_oid FROM merge_request WHERE id = $1")
-            .bind(mr_id)
-            .fetch_optional(source.db_pool)
-            .await
-            .ok()
-            .flatten()
-            .flatten();
-        match (merge_commit, Oid::new(approved_commit.clone())) {
-            (Some(merge_hex), Ok(approved_oid)) => match Oid::new(merge_hex.clone()) {
-                Ok(merge_oid) => match source.git_backend.merge_base(change.source_repo_id, approved_oid.clone(), merge_oid, None).await {
-                    Ok(base) if base == approved_oid => {}
+        match (merge_commit.clone(), Oid::new(proposal_commit.clone())) {
+            (Some(merge_hex), Ok(proposal_oid)) => match Oid::new(merge_hex.clone()) {
+                Ok(merge_oid) => match source.git_backend.merge_base(change.source_repo_id, proposal_oid.clone(), merge_oid, None).await {
+                    Ok(base) if base == proposal_oid => {}
                     Ok(_) => blockers.push(AdoptionBlocker {
                         code: "approved_commit_not_in_merge".to_owned(),
-                        detail: format!("approved commit {approved_commit} is not contained in merge request {mr_id}'s merge commit"),
+                        detail: format!("proposal commit {proposal_commit} is not contained in merge request {mr_id}'s merge commit"),
                     }),
                     Err(e) => blockers.push(AdoptionBlocker {
                         code: "approved_commit_not_in_merge".to_owned(),
-                        detail: format!("approved commit {approved_commit} cannot be proven contained in merge request {mr_id}'s merge commit: {e}"),
+                        detail: format!("proposal commit {proposal_commit} cannot be proven contained in merge request {mr_id}'s merge commit: {e}"),
                     }),
                 },
                 Err(e) => blockers.push(AdoptionBlocker {
@@ -516,7 +626,7 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
             },
             (Some(_), Err(e)) => blockers.push(AdoptionBlocker {
                 code: "merge_commit_missing".to_owned(),
-                detail: format!("stored approved commit is invalid: {e}"),
+                detail: format!("stored proposal commit is invalid: {e}"),
             }),
             (None, _) => blockers.push(AdoptionBlocker {
                 code: "merge_commit_missing".to_owned(),
@@ -524,19 +634,18 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
             }),
         }
 
-        // The branch is navigation. Its only remaining use: when it is gone, every approved
-        // file is re-read at the merge commit and compared byte for byte with what was
-        // approved — the same test the merge-time reconciler runs.
+        // The branch is navigation. Its only remaining use: when it is gone, the proposal
+        // version submitted to this MR is re-read at its merge commit and compared bytewise.
         let refs = source.git_backend.list_refs(change.source_repo_id).await.unwrap_or_default();
         let branch_tip = refs.iter().find(|r| r.name == format!("refs/heads/{branch}")).map(|r| r.target.clone());
         match branch_tip {
-            Some(tip) if tip.as_str() == approved_commit => "branch_at_tip".to_owned(),
+            Some(tip) if tip.as_str() == proposal_commit => "branch_at_tip".to_owned(),
             Some(_) => "branch_moved".to_owned(),
             None => {
-                if merge_artifacts_divergent(source, &change.source_repo_id, mr_id, &approved_commit).await {
+                if merge_artifacts_divergent(source, &change.source_repo_id, mr_id, &proposal_commit).await {
                     blockers.push(AdoptionBlocker {
                         code: "proposal_content_changed_after_merge".to_owned(),
-                        detail: format!("an approved proposal file's bytes in merge request {mr_id}'s merge commit differ from what was approved"),
+                        detail: format!("proposal files in merge request {mr_id}'s merge commit differ from the submitted proposal commit {proposal_commit}"),
                     });
                 }
                 "branch_deleted_verified_by_merge".to_owned()
@@ -548,13 +657,18 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     // The authorized System Write adoption call is the explicit approval to enqueue its tasks;
     // no Conversation approval row is required for imported or conversation-originated changes.
 
-    fence.pinned_commit = Some(approved_commit.clone());
+    // The pin is the accepted merge snapshot, not the moving `created_from_sha` the importer
+    // writes on every push; the original approval stays visible beside it.
+    let source_commit = merge_commit.unwrap_or_else(|| change.created_from_sha.clone());
+    fence.pinned_commit = Some(source_commit.clone());
     fence.approved_commit = Some(approved_commit.clone());
     fence.approved_intent_sha = Some(intent_sha.clone());
     fence.approved_spec_sha = Some(spec_sha.clone());
     fence.identity = Some(AdoptionIdentity {
         source_repo_id: change.source_repo_id.as_uuid(),
         branch: Some(branch),
+        source_commit: Some(source_commit),
+        source_merge_request_id: Some(mr_id),
         approved_commit: Some(approved_commit),
         navigation,
         intent_sha: Some(intent_sha),
@@ -566,9 +680,20 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     (fence, blockers)
 }
 
-/// With the branch gone, the merge is the only copy of the proposal left in Git; the fence
-/// keeps its force by requiring the approved files' bytes to survive into it unchanged.
-async fn merge_artifacts_divergent(source: &AdoptionSourceCtx<'_>, source_repo_id: &RepoId, mr_id: Uuid, approved_commit: &str) -> bool {
+/// Whether this merge's first-parent diff changed the exact tasks file being adopted.
+async fn merge_changed_path(source: &AdoptionSourceCtx<'_>, repo_id: &RepoId, mr: &MergeRequest, path: &str) -> Result<bool, Error> {
+    let Some(merge_commit) = mr.merge_commit_oid.clone() else { return Ok(false) };
+    let commits = source.git_backend.commit_log_page(*repo_id, merge_commit.clone(), 1).await?;
+    let Some(commit) = commits.into_iter().find(|commit| commit.oid == merge_commit) else {
+        return Err(Error::Other(format!("merge commit {} could not be read", merge_commit)));
+    };
+    let Some(parent) = commit.parents.first().cloned() else { return Ok(false) };
+    Ok(source.git_backend.diff_tree_paths(*repo_id, parent, merge_commit).await?.iter().any(|change| change.path == path))
+}
+
+/// With the branch gone, the merge is the only copy of the submitted proposal left in Git;
+/// the fence requires its artifact bytes to survive into that merge unchanged.
+async fn merge_artifacts_divergent(source: &AdoptionSourceCtx<'_>, source_repo_id: &RepoId, mr_id: Uuid, proposal_commit: &str) -> bool {
     let row: Option<(Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
         "SELECT mr.merge_commit_oid, ce.payload->'artifact_paths' FROM conversation_event ce \
          JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid \
@@ -584,13 +709,13 @@ async fn merge_artifacts_divergent(source: &AdoptionSourceCtx<'_>, source_repo_i
     let Some((Some(merge_hex), artifact_paths)) = row else {
         return true; // cannot verify: refuse rather than weaken the fence
     };
-    let (Ok(approved_oid), Ok(merge_oid)) = (Oid::new(approved_commit.to_owned()), Oid::new(merge_hex)) else {
+    let (Ok(proposal_oid), Ok(merge_oid)) = (Oid::new(proposal_commit.to_owned()), Oid::new(merge_hex)) else {
         return true;
     };
     for path in artifact_paths.as_ref().and_then(serde_json::Value::as_array).unwrap_or(&Vec::new()).iter().filter_map(serde_json::Value::as_str) {
-        let approved_blob = source.git_backend.read_blob_at_path(*source_repo_id, approved_oid.clone(), path).await;
+        let proposal_blob = source.git_backend.read_blob_at_path(*source_repo_id, proposal_oid.clone(), path).await;
         let merged_blob = source.git_backend.read_blob_at_path(*source_repo_id, merge_oid.clone(), path).await;
-        if !matches!((approved_blob, merged_blob), (Ok(Some(a)), Ok(Some(b))) if a == b) {
+        if !matches!((proposal_blob, merged_blob), (Ok(Some(a)), Ok(Some(b))) if a == b) {
             return true;
         }
     }

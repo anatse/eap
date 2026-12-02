@@ -233,12 +233,12 @@
     }
   },
   {
-    "description": "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This is what makes a task show up nested under its own tasks.md line in the spec view -- create_task does NOT do this, it creates an unrelated, unlinked task. Call this after tasks.md exists in git, before claim_task/create_agent_run for that work. Two prerequisites the preview names as blockers when missing: (1) a PERSON has approved the change's current intent/spec version in its conversation -- an approval recorded by an agent token does not count, and edits after an approval re-open it; (2) when the change's scope.yaml declares several repositories, every tasks.md line must name its repository by path in the parenthesized group, e.g. 'репозиторий: <path>' -- one line, one repository, and adoption is per repository: call this once for each implementation repository of the change. Optionally pass pinned_commit from preview_spec_change_adoption: a different commit is refused instead of adopted.",
+    "description": "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This makes tasks appear under their checklist lines; create_task does not. For a conversation proposal, adoption preserves and verifies its original approved commit. For an external change without conversation provenance, no session or conversation approval is needed: the selected tasks.md snapshot must be the exact merge commit of an accepted MR. In either case, task content must match that snapshot, and the caller needs System Write authorization. A direct push import without a merge request keeps its imported commit. When scope.yaml declares several repositories, every tasks.md line must bind to its repository by path and adoption is per repository. Optionally pass pinned_commit from preview_spec_change_adoption; a different source commit is refused.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "pinned_commit": {
-          "description": "The commit the caller previewed. When given, it must still be the\ncurrent approved proposal commit -- any other value is refused instead\nof adopted, so a stale preview can never silently apply\n(REQ-MAR-003, design D3).",
+          "description": "The source commit the caller previewed. When given, it must still be\nthe current selected source snapshot -- any other value is refused\ninstead of adopted, so a stale preview can never silently apply\n(REQ-MAR-003, design D3).",
           "type": [
             "string",
             "null"
@@ -13132,7 +13132,7 @@
     }
   },
   {
-    "description": "Preview what adopting a System change's checklist into one repository would do -- the pinned approved source identity, the DAG diff (added, existing, orphaned, dependency edges) and the blockers -- before anything is created. The read-only answer adopt_spec_change applies; a preview's pinned_commit is what adopt accepts as its CAS pin.",
+    "description": "Preview what adopting a System change's checklist into one repository would do -- the original conversation approval, when present, and the selected source snapshot, plus the DAG diff and blockers. The selected source snapshot is the merge commit of the accepted MR, or the imported commit of a direct push that has none; the read-only answer adopt_spec_change applies, and its pinned_commit is the CAS pin.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -13161,7 +13161,7 @@
         "AdoptionBlocker": {
           "properties": {
             "code": {
-              "description": "Stable code a caller keys on: `proposal_not_merged`, `merge_commit_missing`,\n`approved_commit_not_in_merge`, `proposal_content_changed_after_merge`,\n`source_content_unavailable`, `source_out_of_sync`, `task_binding_refused`,\n`no_tasks_bound`.",
+              "description": "Stable code a caller keys on, including source lookup and MR/change association failures.\nSee the OpenSpec change for the complete blocker contract.",
               "type": "string"
             },
             "detail": {
@@ -13199,13 +13199,14 @@
         "AdoptionIdentity": {
           "properties": {
             "approved_commit": {
+              "description": "The original conversationally approved proposal commit, when one exists.",
               "type": [
                 "string",
                 "null"
               ]
             },
             "branch": {
-              "description": "The proposal branch, when the change came from a conversation proposal; informative\nonly — the authority is `approved_commit`.",
+              "description": "The proposal branch, when the change came from a conversation proposal; informative\nonly — the authority is the selected source snapshot.",
               "type": [
                 "string",
                 "null"
@@ -13226,7 +13227,7 @@
               ]
             },
             "navigation": {
-              "description": "How the pin was reached: `branch_at_tip` (the branch still names the approved commit),\n`branch_deleted_verified_by_merge` (branch gone; verified through the merge commit),\n`branch_moved` (branch advanced; the approved commit itself is what was checked),\n`branch_unmerged` (the proposal Merge Request is not merged), or `created_from_sha`\n(no proposal provenance; the source import sha is the pin).",
+              "description": "How the pin was reached: `branch_at_tip` (the branch still names the approved commit),\n`branch_deleted_verified_by_merge` (branch gone; verified through the merge commit),\n`branch_moved` (branch advanced; the approved commit itself is what was checked),\n`branch_unmerged` (the proposal Merge Request is not merged),\n`accepted_merge_request` (the source snapshot is a recorded merged MR commit), or\n`created_from_sha` (legacy source import without proposal provenance).",
               "type": "string"
             },
             "proposal_merge_request_id": {
@@ -13239,6 +13240,21 @@
             "proposal_state": {
               "description": "`merged`, `not_merged`, or `none` (no proposal provenance).",
               "type": "string"
+            },
+            "source_commit": {
+              "description": "The exact source commit whose tasks.md was checked for adoption.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source_merge_request_id": {
+              "description": "The merged MR whose merge commit supplies source_commit, when one was identified.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "source_repo_id": {
               "description": "Repository the change was created from (where its proposal lives).",
