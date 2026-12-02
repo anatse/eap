@@ -258,6 +258,17 @@ pub trait AiReviewRuleRepository: Send + Sync {
         marker_present: bool,
     ) -> Result<AiReviewGeneration>;
 
+    /// Records the selected trigger/process. A new active selection advances generation.
+    async fn observe_selection(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        trigger_mode: AiReviewTriggerMode,
+        selected_tag: Option<&str>,
+        process_id: Option<Uuid>,
+        active: bool,
+    ) -> Result<AiReviewGeneration>;
+
     /// Inserts the run for its identity, answering `None` when that identity
     /// already exists (a re-delivered event or a concurrent duplicate).
     async fn enqueue_run(
