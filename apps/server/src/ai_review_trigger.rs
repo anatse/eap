@@ -53,7 +53,14 @@ pub(crate) fn title_carries_marker(title: &str) -> bool {
 }
 
 #[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning.
-pub(crate) fn spawn_consumer(brokers: &str, pool: PgPool, git_backend: Arc<dyn GitBackend>, merge_requests: Arc<dyn MergeRequestRepository>) -> tokio::task::JoinHandle<()> {
+pub(crate) fn spawn_consumer(
+    brokers: &str,
+    pool: PgPool,
+    git_backend: Arc<dyn GitBackend>,
+    merge_requests: Arc<dyn MergeRequestRepository>,
+    metadata: Arc<dyn MetadataRepository>,
+    organizations: Arc<dyn OrganizationRepository>,
+) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
         .set("group.id", "ai-review-trigger")
