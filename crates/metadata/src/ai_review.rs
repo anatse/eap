@@ -486,6 +486,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         Ok(Some(AiReviewRule {
             repo_id,
             enabled,
+            trigger_mode: AiReviewTriggerMode::parse(&trigger_mode)?,
             sequence_mode: AiReviewSequenceMode::parse(&sequence_mode)?,
             synthesizer_model,
             token_budget,
