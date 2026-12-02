@@ -483,6 +483,7 @@ pub(crate) fn spawn(state: crate::AppState) {
         loop {
             let runs = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
             let summaries = PostgresAiReviewSummaryRepository::new(state.db_pool.clone());
+            let process_tasks = PostgresAiReviewProcessTaskRepository::new(state.db_pool.clone());
             let follow_ups = PostgresAiReviewFollowUpRepository::new(state.db_pool.clone());
             let deps = AiReviewWorkerDeps {
                 repo: None,
