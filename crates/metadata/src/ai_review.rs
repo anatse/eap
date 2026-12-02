@@ -266,6 +266,10 @@ pub trait AiReviewRuleRepository: Send + Sync {
         repo_id: RepoId,
         mr_id: Uuid,
         head_sha: &str,
+        base_sha: &str,
+        selected_tag: &str,
+        process_id: Option<Uuid>,
+        process_version: Option<i32>,
         generation: i64,
     ) -> Result<Option<AiReviewRun>>;
 
