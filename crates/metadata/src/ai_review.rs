@@ -668,7 +668,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         repo_id: Option<RepoId>,
         stale_after_seconds: i64,
     ) -> Result<Option<AiReviewRun>> {
-        let row: Option<(Uuid, Uuid, Uuid, String, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        let row: Option<(Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "UPDATE ai_review_run SET state = 'running', updated_at = now() \
              WHERE id = ( \
                  SELECT id FROM ai_review_run \
@@ -676,7 +676,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
                    AND (state = 'queued' OR (state = 'running' AND updated_at < now() - ($1::double precision * interval '1 second'))) \
                  ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED \
              ) \
-             RETURNING id, repo_id, mr_id, head_sha, generation, state, created_at, updated_at",
+             RETURNING id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
         )
         .bind(stale_after_seconds)
         .bind(repo_id.map(|repo_id| repo_id.as_uuid()))
