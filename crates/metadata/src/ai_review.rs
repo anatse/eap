@@ -520,6 +520,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         )
         .bind(repo_id.as_uuid())
         .bind(config.enabled)
+        .bind(config.trigger_mode.as_str())
         .bind(config.sequence_mode.as_str())
         .bind(&config.synthesizer_model)
         .bind(config.token_budget)
