@@ -139,7 +139,7 @@ async fn fixture(budget: i64) -> Fixture {
 impl Fixture {
     async fn enqueue(&self, generation: i64, head: &str) -> Uuid {
         PostgresAiReviewRuleRepository::new(self.pool.clone())
-            .enqueue_run(Uuid::new_v4(), self.repo, self.mr, head, generation)
+            .enqueue_run(Uuid::new_v4(), self.repo, self.mr, head, "base", "AI Review", None, None, generation)
             .await
             .unwrap()
             .expect("a fresh identity enqueues one run")
