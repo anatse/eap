@@ -22,7 +22,10 @@ use crate::events::{self, RepositoryUpdated};
 use crate::merge_requests::resolve_branch_tip;
 use common::RepoId;
 use git::GitBackend;
-use metadata::{AiReviewRuleRepository, MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresAiReviewRuleRepository};
+use metadata::{
+    AiReviewProcess, AiReviewRuleRepository, AiReviewTriggerMode, MergeRequest, MergeRequestRepository,
+    MergeRequestStatus, MetadataRepository, OrganizationRepository, PostgresAiReviewRuleRepository,
+};
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -41,6 +44,8 @@ pub(crate) struct AiReviewTriggerDeps<'a> {
     pub rules: &'a dyn AiReviewRuleRepository,
     pub merge_requests: &'a dyn MergeRequestRepository,
     pub git_backend: &'a dyn GitBackend,
+    pub metadata: &'a dyn MetadataRepository,
+    pub organizations: &'a dyn OrganizationRepository,
 }
 
 pub(crate) fn title_carries_marker(title: &str) -> bool {
@@ -48,7 +53,14 @@ pub(crate) fn title_carries_marker(title: &str) -> bool {
 }
 
 #[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning.
-pub(crate) fn spawn_consumer(brokers: &str, pool: PgPool, git_backend: Arc<dyn GitBackend>, merge_requests: Arc<dyn MergeRequestRepository>) -> tokio::task::JoinHandle<()> {
+pub(crate) fn spawn_consumer(
+    brokers: &str,
+    pool: PgPool,
+    git_backend: Arc<dyn GitBackend>,
+    merge_requests: Arc<dyn MergeRequestRepository>,
+    metadata: Arc<dyn MetadataRepository>,
+    organizations: Arc<dyn OrganizationRepository>,
+) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
         .set("group.id", "ai-review-trigger")
@@ -66,9 +78,17 @@ pub(crate) fn spawn_consumer(brokers: &str, pool: PgPool, git_backend: Arc<dyn G
         run_with_dlq(consumer, &brokers, AI_REVIEW_TRIGGER_DLQ_TOPIC.to_string(), MAX_RETRIES, move |topic, payload, _attempt| {
             let git_backend = git_backend.clone();
             let merge_requests = merge_requests.clone();
+            let metadata = metadata.clone();
+            let organizations = organizations.clone();
             let rules = rules.clone();
             async move {
-                let deps = AiReviewTriggerDeps { rules: rules.as_ref(), merge_requests: merge_requests.as_ref(), git_backend: git_backend.as_ref() };
+                let deps = AiReviewTriggerDeps {
+                    rules: rules.as_ref(),
+                    merge_requests: merge_requests.as_ref(),
+                    git_backend: git_backend.as_ref(),
+                    metadata: metadata.as_ref(),
+                    organizations: organizations.as_ref(),
+                };
                 handle(&deps, &topic, &payload).await
             }
         })
@@ -136,49 +156,148 @@ fn parse_mr_id(topic: &str, payload: &[u8]) -> Result<Uuid, HandlerOutcome> {
     Err(HandlerOutcome::Poison(format!("ai-review-trigger received an unexpected topic {topic:?}")))
 }
 
+/// Selects the process with the most specific tag, then the nearest org scope,
+/// then the lexically smallest matched tag. Repository overrides replace the
+/// inherited definition for the same pattern.
+pub(crate) async fn select_tagged_process(
+    deps: &AiReviewTriggerDeps<'_>,
+    repo_id: RepoId,
+    tags: &[String],
+) -> Result<Option<(AiReviewProcess, String)>, String> {
+    let repository = deps.metadata.get_repository(repo_id).await.map_err(|error| error.to_string())?;
+    let Some(org_id) = repository.org_id else {
+        return Ok(None);
+    };
+    let mut orgs = deps.organizations.list_ancestors(common::OrgId::new(org_id)).await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|org| org.id.as_uuid())
+        .collect::<Vec<_>>();
+    orgs.push(org_id);
+
+    let mut scoped = std::collections::BTreeMap::<String, (AiReviewProcess, usize)>::new();
+    for (index, scope_id) in orgs.iter().enumerate() {
+        let distance = orgs.len() - index;
+        for process in deps.rules.list_processes(Some(*scope_id), None).await.map_err(|error| error.to_string())? {
+            scoped.insert(process.tag.clone(), (process, distance));
+        }
+    }
+    for process in deps.rules.list_processes(None, Some(repo_id)).await.map_err(|error| error.to_string())? {
+        scoped.insert(process.tag.clone(), (process, 0));
+    }
+
+    let mut candidates = Vec::new();
+    for tag in tags {
+        for (pattern, (process, distance)) in &scoped {
+            let Some((exact, specificity)) = tag_specificity(pattern, tag) else {
+                continue;
+            };
+            candidates.push((exact, specificity, *distance, tag.clone(), process.clone()));
+        }
+    }
+    candidates.sort_by(|left, right| {
+        right.0.cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| left.2.cmp(&right.2))
+            .then_with(|| left.3.cmp(&right.3))
+            .then_with(|| left.4.tag.cmp(&right.4.tag))
+    });
+    Ok(candidates.into_iter().next().map(|(_, _, _, selected_tag, process)| (process, selected_tag)))
+}
+
+fn tag_specificity(pattern: &str, tag: &str) -> Option<(bool, usize)> {
+    if pattern == tag {
+        return Some((true, pattern.len()));
+    }
+    let prefix = pattern.strip_suffix('*')?;
+    (!prefix.is_empty() && tag.starts_with(prefix)).then_some((false, prefix.len()))
+}
+
 /// Decides what the current state of `mr` deserves. `head_hint` is the pushed
 /// SHA for a `repository-updated` event; on a title/status event the head is
-/// read from the source branch, because that state is what the event is about.
+/// resolved from the source ref, and the merge base is always recomputed live.
 async fn apply(deps: &AiReviewTriggerDeps<'_>, mr: &MergeRequest, head_hint: Option<&str>) -> HandlerOutcome {
     let repo_id = mr.target_repo_id;
-    match deps.rules.get_rule(repo_id).await {
-        Ok(Some(rule)) if rule.enabled => {}
-        Ok(_) => return HandlerOutcome::Handled, // no configured (or a disabled) rule: nothing to dispatch
-        Err(e) => return HandlerOutcome::Retry(format!("failed to read the AI review rule of repo {repo_id}: {e}")),
-    }
+    let rule = match deps.rules.get_rule(repo_id).await {
+        Ok(Some(rule)) if rule.enabled => rule,
+        Ok(_) => return cancel(deps, repo_id, mr.id, None).await,
+        Err(error) => return HandlerOutcome::Retry(format!("failed to read the AI review rule of repo {repo_id}: {error}")),
+    };
     if mr.source_repo_id != mr.target_repo_id {
-        return HandlerOutcome::Handled; // v1 reviews same-repository merge requests only
+        return HandlerOutcome::Handled;
     }
     if mr.status != MergeRequestStatus::Open {
         return cancel(deps, repo_id, mr.id, None).await;
     }
-    let marker = title_carries_marker(&mr.title);
-    let generation = match deps.rules.observe_title(repo_id, mr.id, marker).await {
-        Ok(generation) => generation,
-        Err(e) => return HandlerOutcome::Retry(format!("failed to record the AI review marker of merge request {}: {e}", mr.id)),
+
+    let (selected_tag, process) = match rule.trigger_mode {
+        AiReviewTriggerMode::Title => {
+            let active = title_carries_marker(&mr.title);
+            (active.then_some(AI_REVIEW_TITLE_TAG.to_owned()), None)
+        }
+        AiReviewTriggerMode::Tags => {
+            match select_tagged_process(deps, repo_id, &mr.tags).await {
+                Ok(Some((process, tag))) => (Some(tag), Some(process)),
+                Ok(None) => (None, None),
+                Err(error) => return HandlerOutcome::Retry(format!("failed to select the AI review process for merge request {}: {error}", mr.id)),
+            }
+        }
     };
-    if !marker {
-        // The marker is gone: the old review no longer describes what the MR
-        // asks for. The generation is deliberately unchanged (D2).
+    let active = selected_tag.is_some();
+    let process_id = process.as_ref().map(|process| process.id);
+    let process_version = process.as_ref().map(|process| process.version);
+    let generation = match deps.rules.observe_selection(
+        repo_id,
+        mr.id,
+        rule.trigger_mode,
+        selected_tag.as_deref(),
+        process_id,
+        process_version,
+        active,
+    ).await {
+        Ok(generation) => generation,
+        Err(error) => return HandlerOutcome::Retry(format!("failed to record the AI review selection of merge request {}: {error}", mr.id)),
+    };
+    if !active || mr.is_draft {
         return cancel(deps, repo_id, mr.id, None).await;
     }
-    if mr.is_draft {
-        return HandlerOutcome::Handled; // a draft is not reviewed; mark_ready publishes an update
-    }
-    let head_sha = match head_hint {
-        Some(sha) => sha.to_owned(),
-        None => match resolve_branch_tip(deps.git_backend, mr.source_repo_id, &mr.source_branch).await {
-            Ok(oid) => oid.to_string(),
-            Err(e) => return HandlerOutcome::Retry(format!("failed to resolve the source branch tip of merge request {}: {e}", mr.id)),
-        },
+
+    let source = match resolve_branch_tip(deps.git_backend, mr.source_repo_id, &mr.source_branch).await {
+        Ok(oid) => oid,
+        Err(error) => return HandlerOutcome::Retry(format!("failed to resolve the source branch tip of merge request {}: {error}", mr.id)),
     };
-    match deps.rules.enqueue_run(Uuid::new_v4(), repo_id, mr.id, &head_sha, generation.generation).await {
-        Ok(_) => {}
-        Err(e) => return HandlerOutcome::Retry(format!("failed to enqueue the AI review of merge request {}: {e}", mr.id)),
+    if head_hint.is_some_and(|hint| hint != source.as_str()) {
+        tracing::debug!(mr_id = %mr.id, event_head = ?head_hint, live_head = %source, "AI review trigger observed a superseded push event");
     }
-    // A newer head supersedes the runs of the older ones; the run just
-    // enqueued is the only one that may still publish.
-    cancel(deps, repo_id, mr.id, Some(&head_sha)).await
+    let target = match resolve_branch_tip(deps.git_backend, mr.target_repo_id, &mr.target_branch).await {
+        Ok(oid) => oid,
+        Err(error) => return HandlerOutcome::Retry(format!("failed to resolve the target branch tip of merge request {}: {error}", mr.id)),
+    };
+    let base = match deps.git_backend.merge_base(mr.target_repo_id, target, source.clone(), None).await {
+        Ok(base) => base,
+        Err(error) => return HandlerOutcome::Retry(format!("failed to resolve the merge base of merge request {}: {error}", mr.id)),
+    };
+
+    let Some(selected_tag) = selected_tag else {
+        return cancel(deps, repo_id, mr.id, None).await;
+    };
+    if let Err(error) = deps.rules.enqueue_run(
+        Uuid::new_v4(),
+        repo_id,
+        mr.id,
+        source.as_str(),
+        base.as_str(),
+        &selected_tag,
+        process_id,
+        process_version,
+        generation.generation,
+    ).await {
+        return HandlerOutcome::Retry(format!("failed to enqueue the AI review of merge request {}: {error}", mr.id));
+    }
+    match deps.rules.cancel_runs_except_identity(repo_id, mr.id, source.as_str(), base.as_str(), generation.generation, &selected_tag).await {
+        Ok(_) => HandlerOutcome::Handled,
+        Err(error) => HandlerOutcome::Retry(format!("failed to cancel superseded AI review runs of merge request {}: {error}", mr.id)),
+    }
 }
 
 async fn cancel(deps: &AiReviewTriggerDeps<'_>, repo_id: RepoId, mr_id: Uuid, keep_head_sha: Option<&str>) -> HandlerOutcome {

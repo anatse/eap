@@ -41,6 +41,7 @@ pub mod agent_write_trace_policy;
 pub mod ai_review;
 pub mod ai_review_policy;
 pub mod ai_review_follow_up;
+pub mod ai_review_process_task;
 pub mod ai_review_reviewer;
 pub mod ai_review_summary;
 pub mod architecture_conformance;
@@ -112,11 +113,15 @@ pub use agent_write_trace_policy::{
 pub use ai_review::{
     AiReviewGeneration, AiReviewProcess, AiReviewProcessConfig, AiReviewProcessStage,
     AiReviewReviewer, AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewRun,
-    AiReviewRunState, AiReviewSequenceMode, MAX_REVIEWERS, NewAiReviewReviewer,
+    AiReviewRunState, AiReviewSequenceMode, AiReviewTriggerMode, MAX_REVIEWERS, NewAiReviewReviewer,
     PostgresAiReviewRuleRepository,
 };
 pub use ai_review_follow_up::{
     AiReviewFollowUpKey, AiReviewFollowUpRepository, PostgresAiReviewFollowUpRepository,
+};
+pub use ai_review_process_task::{
+    AiReviewProcessTask, AiReviewProcessTaskKind, AiReviewProcessTaskRepository,
+    PostgresAiReviewProcessTaskRepository, deterministic_process_task_id,
 };
 pub use ai_review_reviewer::{
     AiReviewReviewerJob, AiReviewReviewerKind, AiReviewReviewerRepository, AiReviewReviewerResult,

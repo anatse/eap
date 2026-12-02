@@ -49,6 +49,30 @@ pub struct AiReviewProcessConfig {
     pub updated_by: String,
 }
 
+/// Which user-controlled signal opts a merge request into AI review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiReviewTriggerMode {
+    Title,
+    Tags,
+}
+
+impl AiReviewTriggerMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Tags => "tags",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "title" => Ok(Self::Title),
+            "tags" => Ok(Self::Tags),
+            other => Err(Error::Other(format!("unknown ai_review_rule.trigger_mode {other:?} in a stored row"))),
+        }
+    }
+}
+
 /// How the reviewer agents of one run are executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiReviewSequenceMode {
@@ -149,6 +173,7 @@ pub struct AiReviewReviewer {
 pub struct AiReviewRule {
     pub repo_id: RepoId,
     pub enabled: bool,
+    pub trigger_mode: AiReviewTriggerMode,
     pub sequence_mode: AiReviewSequenceMode,
     pub synthesizer_model: Option<String>,
     /// The finite total token budget one run may spend, checked before the
@@ -165,6 +190,7 @@ pub struct AiReviewRule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiReviewRuleConfig {
     pub enabled: bool,
+    pub trigger_mode: AiReviewTriggerMode,
     pub sequence_mode: AiReviewSequenceMode,
     pub synthesizer_model: Option<String>,
     pub token_budget: Option<i64>,
@@ -186,14 +212,18 @@ pub struct AiReviewGeneration {
     pub marker_present: bool,
 }
 
-/// One durable review run. `(repo_id, mr_id, head_sha, generation)` is its
-/// identity, enforced by a unique constraint rather than an in-memory set.
+/// One durable review run, pinned to both git sides and the selected process tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiReviewRun {
     pub id: Uuid,
     pub repo_id: RepoId,
     pub mr_id: Uuid,
     pub head_sha: String,
+    pub base_sha: String,
+    pub selected_tag: String,
+    pub process_id: Option<Uuid>,
+    pub process_version: Option<i32>,
+    pub current_stage: i16,
     pub generation: i64,
     pub state: AiReviewRunState,
     pub created_at: DateTime<Utc>,
@@ -208,6 +238,7 @@ pub trait AiReviewRuleRepository: Send + Sync {
         repo_id: Option<RepoId>,
     ) -> Result<Vec<AiReviewProcess>>;
     async fn save_process(&self, config: AiReviewProcessConfig) -> Result<AiReviewProcess>;
+    async fn get_process_version(&self, id: Uuid, version: i32) -> Result<Option<AiReviewProcess>>;
     /// `None` means the repository has no configured rule — the default,
     /// disabled state.
     async fn get_rule(&self, repo_id: RepoId) -> Result<Option<AiReviewRule>>;
@@ -228,6 +259,18 @@ pub trait AiReviewRuleRepository: Send + Sync {
         marker_present: bool,
     ) -> Result<AiReviewGeneration>;
 
+    /// Records the selected trigger/process. A new active selection advances generation.
+    async fn observe_selection(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        trigger_mode: AiReviewTriggerMode,
+        selected_tag: Option<&str>,
+        process_id: Option<Uuid>,
+        process_version: Option<i32>,
+        active: bool,
+    ) -> Result<AiReviewGeneration>;
+
     /// Inserts the run for its identity, answering `None` when that identity
     /// already exists (a re-delivered event or a concurrent duplicate).
     async fn enqueue_run(
@@ -236,6 +279,10 @@ pub trait AiReviewRuleRepository: Send + Sync {
         repo_id: RepoId,
         mr_id: Uuid,
         head_sha: &str,
+        base_sha: &str,
+        selected_tag: &str,
+        process_id: Option<Uuid>,
+        process_version: Option<i32>,
         generation: i64,
     ) -> Result<Option<AiReviewRun>>;
 
@@ -262,6 +309,16 @@ pub trait AiReviewRuleRepository: Send + Sync {
         keep_head_sha: Option<&str>,
     ) -> Result<u64>;
 
+    async fn cancel_runs_except_identity(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        head_sha: &str,
+        base_sha: &str,
+        generation: i64,
+        selected_tag: &str,
+    ) -> Result<u64>;
+
     /// Compare-and-swap on the run state: `expected: None` always applies.
     /// Returns `false` when the row is in another state (or absent), so two
     /// schedulers cannot both move the same run.
@@ -281,12 +338,113 @@ impl PostgresAiReviewRuleRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+
+    /// Creates one new generation for a human rerun, idempotent by caller key.
+    pub async fn manual_rerun(
+        &self,
+        id: Uuid,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        idempotency_key: &str,
+        trigger_mode: AiReviewTriggerMode,
+        head_sha: &str,
+        base_sha: &str,
+        selected_tag: &str,
+        process_id: Option<Uuid>,
+        process_version: Option<i32>,
+    ) -> Result<AiReviewRun> {
+        if idempotency_key.trim().is_empty() || idempotency_key.len() > 200 {
+            return Err(Error::InvalidInput("Idempotency-Key must contain 1 to 200 characters".to_owned()));
+        }
+        let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
+        let lock_key = format!("ai-review-rerun:{repo_id}:{mr_id}:{idempotency_key}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| Error::Other(format!("failed to lock AI review rerun key: {error}")))?;
+        let existing: Option<(Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT run.id, run.repo_id, run.mr_id, run.head_sha, run.base_sha, run.selected_tag, run.process_id, run.process_version, run.current_stage, run.generation, run.state, run.created_at, run.updated_at \
+             FROM ai_review_manual_request request JOIN ai_review_run run ON run.id = request.review_run_id \
+             WHERE request.repo_id = $1 AND request.mr_id = $2 AND request.idempotency_key = $3",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read AI review rerun key: {error}")))?;
+        if let Some(row) = existing {
+            tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+            return run_from_manual_row(row);
+        }
+        let generation: i64 = sqlx::query_scalar(
+            "INSERT INTO ai_review_generation (repo_id, mr_id, generation, marker_present, trigger_mode, selected_tag, process_id, process_version) \
+             VALUES ($1, $2, 1, true, $3, $4, $5, COALESCE($6, 0)) \
+             ON CONFLICT (repo_id, mr_id) DO UPDATE SET generation = ai_review_generation.generation + 1, \
+               marker_present = true, trigger_mode = EXCLUDED.trigger_mode, selected_tag = EXCLUDED.selected_tag, \
+               process_id = EXCLUDED.process_id, process_version = EXCLUDED.process_version, updated_at = now() \
+             RETURNING generation",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(trigger_mode.as_str())
+        .bind(selected_tag)
+        .bind(process_id)
+        .bind(process_version)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to advance AI review generation: {error}")))?;
+        let row: (Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+            "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             RETURNING id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
+        )
+        .bind(id)
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(head_sha)
+        .bind(base_sha)
+        .bind(selected_tag)
+        .bind(process_id)
+        .bind(process_version)
+        .bind(generation)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to create manual AI review run: {error}")))?;
+        sqlx::query("INSERT INTO ai_review_manual_request (repo_id, mr_id, idempotency_key, review_run_id) VALUES ($1, $2, $3, $4)")
+            .bind(repo_id.as_uuid()).bind(mr_id).bind(idempotency_key).bind(id)
+            .execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to store AI review rerun key: {error}")))?;
+        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+        run_from_manual_row(row)
+    }
+}
+
+fn run_from_manual_row(
+    row: (Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>),
+) -> Result<AiReviewRun> {
+    Ok(AiReviewRun {
+        id: row.0,
+        repo_id: RepoId::new(row.1),
+        mr_id: row.2,
+        head_sha: row.3,
+        base_sha: row.4,
+        selected_tag: row.5,
+        process_id: row.6,
+        process_version: row.7,
+        current_stage: row.8,
+        generation: row.9,
+        state: AiReviewRunState::parse(&row.10)?,
+        created_at: row.11,
+        updated_at: row.12,
+    })
 }
 
 fn validate(config: &AiReviewRuleConfig) -> Result<()> {
-    if config.reviewers.is_empty() {
+    if config.trigger_mode == AiReviewTriggerMode::Title && config.reviewers.is_empty() {
         return Err(Error::InvalidInput(
-            "an AI review rule needs at least one reviewer".to_owned(),
+            "a title-triggered AI review rule needs at least one reviewer".to_owned(),
         ));
     }
     if config.reviewers.len() > MAX_REVIEWERS {
@@ -308,9 +466,15 @@ fn validate(config: &AiReviewRuleConfig) -> Result<()> {
             "the token budget must be positive".to_owned(),
         ));
     }
-    if config.enabled && (config.synthesizer_model.is_none() || config.token_budget.is_none()) {
+    if config.enabled && config.token_budget.is_none() {
+        return Err(Error::InvalidInput("an enabled AI review rule needs a positive token budget".to_owned()));
+    }
+    if config.enabled
+        && config.trigger_mode == AiReviewTriggerMode::Title
+        && config.synthesizer_model.is_none()
+    {
         return Err(Error::InvalidInput(
-            "an enabled AI review rule needs a synthesizer model and a token budget".to_owned(),
+            "a title-triggered AI review rule needs a synthesizer model".to_owned(),
         ));
     }
     Ok(())
@@ -361,6 +525,43 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
                 },
             )
             .collect()
+    }
+
+    async fn get_process_version(&self, id: Uuid, version: i32) -> Result<Option<AiReviewProcess>> {
+        let row: Option<(serde_json::Value, String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT config, changed_by, changed_at FROM ai_review_process_history WHERE process_id = $1 AND version = $2",
+        )
+        .bind(id)
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read AI review process version: {error}")))?;
+        let Some((config, updated_by, updated_at)) = row else {
+            return Ok(None);
+        };
+        let uuid_field = |name: &str| -> Result<Option<Uuid>> {
+            config.get(name).and_then(serde_json::Value::as_str)
+                .map(Uuid::parse_str)
+                .transpose()
+                .map_err(|error| Error::Other(format!("invalid {name} in AI review process history: {error}")))
+        };
+        let tag = config.get("tag").and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::Other("AI review process history has no tag".to_owned()))?;
+        let stages = serde_json::from_value(config.get("stages").cloned().unwrap_or_default())
+            .map_err(|error| Error::Other(format!("invalid AI review process history stages: {error}")))?;
+        let supervisor_profile_id = uuid_field("supervisor_profile_id")?
+            .ok_or_else(|| Error::Other("AI review process history has no supervisor profile".to_owned()))?;
+        Ok(Some(AiReviewProcess {
+            id,
+            org_id: uuid_field("org_id")?,
+            repo_id: uuid_field("repo_id")?.map(RepoId::new),
+            tag: tag.to_owned(),
+            stages,
+            supervisor_profile_id,
+            version,
+            updated_by,
+            updated_at,
+        }))
     }
 
     async fn save_process(&self, config: AiReviewProcessConfig) -> Result<AiReviewProcess> {
@@ -423,8 +624,8 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
     }
 
     async fn get_rule(&self, repo_id: RepoId) -> Result<Option<AiReviewRule>> {
-        let row: Option<(bool, String, Option<String>, Option<i64>, bool, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT enabled, sequence_mode, synthesizer_model, token_budget, follow_up_tasks, updated_at FROM ai_review_rule WHERE repo_id = $1",
+        let row: Option<(bool, String, String, Option<String>, Option<i64>, bool, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT enabled, trigger_mode, sequence_mode, synthesizer_model, token_budget, follow_up_tasks, updated_at FROM ai_review_rule WHERE repo_id = $1",
         )
         .bind(repo_id.as_uuid())
         .fetch_optional(&self.pool)
@@ -432,6 +633,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .map_err(|e| Error::Other(format!("failed to read the AI review rule: {e}")))?;
         let Some((
             enabled,
+            trigger_mode,
             sequence_mode,
             synthesizer_model,
             token_budget,
@@ -451,6 +653,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         Ok(Some(AiReviewRule {
             repo_id,
             enabled,
+            trigger_mode: AiReviewTriggerMode::parse(&trigger_mode)?,
             sequence_mode: AiReviewSequenceMode::parse(&sequence_mode)?,
             synthesizer_model,
             token_budget,
@@ -476,14 +679,15 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             ))
         })?;
         sqlx::query(
-            "INSERT INTO ai_review_rule (repo_id, enabled, sequence_mode, synthesizer_model, token_budget, follow_up_tasks) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
-             ON CONFLICT (repo_id) DO UPDATE SET enabled = EXCLUDED.enabled, sequence_mode = EXCLUDED.sequence_mode, \
+            "INSERT INTO ai_review_rule (repo_id, enabled, trigger_mode, sequence_mode, synthesizer_model, token_budget, follow_up_tasks) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT (repo_id) DO UPDATE SET enabled = EXCLUDED.enabled, trigger_mode = EXCLUDED.trigger_mode, sequence_mode = EXCLUDED.sequence_mode, \
                synthesizer_model = EXCLUDED.synthesizer_model, token_budget = EXCLUDED.token_budget, \
                follow_up_tasks = EXCLUDED.follow_up_tasks, updated_at = now()",
         )
         .bind(repo_id.as_uuid())
         .bind(config.enabled)
+        .bind(config.trigger_mode.as_str())
         .bind(config.sequence_mode.as_str())
         .bind(&config.synthesizer_model)
         .bind(config.token_budget)
@@ -523,25 +727,54 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         mr_id: Uuid,
         marker_present: bool,
     ) -> Result<AiReviewGeneration> {
+        self.observe_selection(
+            repo_id,
+            mr_id,
+            AiReviewTriggerMode::Title,
+            marker_present.then_some("AI Review"),
+            None,
+            None,
+            marker_present,
+        ).await
+    }
+
+    async fn observe_selection(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        trigger_mode: AiReviewTriggerMode,
+        selected_tag: Option<&str>,
+        process_id: Option<Uuid>,
+        process_version: Option<i32>,
+        active: bool,
+    ) -> Result<AiReviewGeneration> {
         let (generation, marker_present): (i64, bool) = sqlx::query_as(
-            "INSERT INTO ai_review_generation (repo_id, mr_id, generation, marker_present) \
-             VALUES ($1, $2, CASE WHEN $3 THEN 1 ELSE 0 END, $3) \
+            "INSERT INTO ai_review_generation (repo_id, mr_id, generation, marker_present, trigger_mode, selected_tag, process_id, process_version) \
+             VALUES ($1, $2, CASE WHEN $7 THEN 1 ELSE 0 END, $7, $3, $4, $5, COALESCE($6, 0)) \
              ON CONFLICT (repo_id, mr_id) DO UPDATE SET \
-               generation = ai_review_generation.generation + \
-                 CASE WHEN EXCLUDED.marker_present AND NOT ai_review_generation.marker_present THEN 1 ELSE 0 END, \
-               marker_present = EXCLUDED.marker_present, updated_at = now() \
+               generation = ai_review_generation.generation + CASE WHEN EXCLUDED.marker_present AND ( \
+                 NOT ai_review_generation.marker_present OR \
+                 ai_review_generation.trigger_mode <> EXCLUDED.trigger_mode OR \
+                 ai_review_generation.selected_tag IS DISTINCT FROM EXCLUDED.selected_tag OR \
+                 ai_review_generation.process_id IS DISTINCT FROM EXCLUDED.process_id OR \
+                 ai_review_generation.process_version <> EXCLUDED.process_version \
+               ) THEN 1 ELSE 0 END, \
+               marker_present = EXCLUDED.marker_present, trigger_mode = EXCLUDED.trigger_mode, \
+               selected_tag = EXCLUDED.selected_tag, process_id = EXCLUDED.process_id, \
+               process_version = EXCLUDED.process_version, updated_at = now() \
              RETURNING generation, marker_present",
         )
         .bind(repo_id.as_uuid())
         .bind(mr_id)
-        .bind(marker_present)
+        .bind(trigger_mode.as_str())
+        .bind(selected_tag)
+        .bind(process_id)
+        .bind(process_version)
+        .bind(active)
         .fetch_one(&self.pool)
         .await
-        .map_err(|e| Error::Other(format!("failed to record the AI review marker: {e}")))?;
-        Ok(AiReviewGeneration {
-            generation,
-            marker_present,
-        })
+        .map_err(|e| Error::Other(format!("failed to record the AI review selection: {e}")))?;
+        Ok(AiReviewGeneration { generation, marker_present })
     }
 
     async fn enqueue_run(
@@ -550,28 +783,42 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         repo_id: RepoId,
         mr_id: Uuid,
         head_sha: &str,
+        base_sha: &str,
+        selected_tag: &str,
+        process_id: Option<Uuid>,
+        process_version: Option<i32>,
         generation: i64,
     ) -> Result<Option<AiReviewRun>> {
-        let row: Option<(Uuid, Uuid, String, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
-            "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, generation) VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (repo_id, mr_id, head_sha, generation) DO NOTHING \
-             RETURNING id, mr_id, head_sha, generation, state, created_at, updated_at",
+        let row: Option<(Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+            "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (repo_id, mr_id, head_sha, base_sha, generation, selected_tag) DO NOTHING \
+             RETURNING id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
         )
         .bind(id)
         .bind(repo_id.as_uuid())
         .bind(mr_id)
         .bind(head_sha)
+        .bind(base_sha)
+        .bind(selected_tag)
+        .bind(process_id)
+        .bind(process_version)
         .bind(generation)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to enqueue the AI review run: {e}")))?;
         row.map(
-            |(id, mr_id, head_sha, generation, state, created_at, updated_at)| {
+            |(id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at)| {
                 Ok(AiReviewRun {
                     id,
                     repo_id,
                     mr_id,
                     head_sha,
+                    base_sha,
+                    selected_tag,
+                    process_id,
+                    process_version,
+                    current_stage,
                     generation,
                     state: AiReviewRunState::parse(&state)?,
                     created_at,
@@ -583,20 +830,25 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
     }
 
     async fn get_run(&self, id: Uuid) -> Result<Option<AiReviewRun>> {
-        let row: Option<(Uuid, Uuid, Uuid, String, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT id, repo_id, mr_id, head_sha, generation, state, created_at, updated_at FROM ai_review_run WHERE id = $1",
+        let row: Option<(Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at FROM ai_review_run WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to read the AI review run: {e}")))?;
         row.map(
-            |(id, repo_id, mr_id, head_sha, generation, state, created_at, updated_at)| {
+            |(id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at)| {
                 Ok(AiReviewRun {
                     id,
                     repo_id: RepoId::new(repo_id),
                     mr_id,
                     head_sha,
+                    base_sha,
+                    selected_tag,
+                    process_id,
+                    process_version,
+                    current_stage,
                     generation,
                     state: AiReviewRunState::parse(&state)?,
                     created_at,
@@ -612,7 +864,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         repo_id: Option<RepoId>,
         stale_after_seconds: i64,
     ) -> Result<Option<AiReviewRun>> {
-        let row: Option<(Uuid, Uuid, Uuid, String, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        let row: Option<(Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "UPDATE ai_review_run SET state = 'running', updated_at = now() \
              WHERE id = ( \
                  SELECT id FROM ai_review_run \
@@ -620,7 +872,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
                    AND (state = 'queued' OR (state = 'running' AND updated_at < now() - ($1::double precision * interval '1 second'))) \
                  ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED \
              ) \
-             RETURNING id, repo_id, mr_id, head_sha, generation, state, created_at, updated_at",
+             RETURNING id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
         )
         .bind(stale_after_seconds)
         .bind(repo_id.map(|repo_id| repo_id.as_uuid()))
@@ -628,12 +880,17 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to claim an AI review run: {e}")))?;
         row.map(
-            |(id, repo_id, mr_id, head_sha, generation, state, created_at, updated_at)| {
+            |(id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at)| {
                 Ok(AiReviewRun {
                     id,
                     repo_id: RepoId::new(repo_id),
                     mr_id,
                     head_sha,
+                    base_sha,
+                    selected_tag,
+                    process_id,
+                    process_version,
+                    current_stage,
                     generation,
                     state: AiReviewRunState::parse(&state)?,
                     created_at,
@@ -660,6 +917,33 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to cancel the AI review runs: {e}")))?
+        .rows_affected();
+        Ok(updated)
+    }
+
+    async fn cancel_runs_except_identity(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        head_sha: &str,
+        base_sha: &str,
+        generation: i64,
+        selected_tag: &str,
+    ) -> Result<u64> {
+        let updated = sqlx::query(
+            "UPDATE ai_review_run SET state = 'cancelled', updated_at = now() \
+             WHERE repo_id = $1 AND mr_id = $2 AND state IN ('queued', 'running') \
+               AND NOT (head_sha = $3 AND base_sha = $4 AND generation = $5 AND selected_tag = $6)",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(head_sha)
+        .bind(base_sha)
+        .bind(generation)
+        .bind(selected_tag)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to cancel superseded AI review runs: {e}")))?
         .rows_affected();
         Ok(updated)
     }
@@ -725,6 +1009,7 @@ mod tests {
     fn config() -> AiReviewRuleConfig {
         AiReviewRuleConfig {
             enabled: true,
+            trigger_mode: AiReviewTriggerMode::Title,
             sequence_mode: AiReviewSequenceMode::Sequential,
             synthesizer_model: Some("synth".to_owned()),
             token_budget: Some(10_000),
@@ -886,11 +1171,11 @@ mod tests {
         let head = "a".repeat(40);
 
         let first = rules
-            .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, generation)
+            .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, "base", "AI Review", None, None, generation)
             .await
             .unwrap();
         let duplicate = rules
-            .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, generation)
+            .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, "base", "AI Review", None, None, generation)
             .await
             .unwrap();
         assert!(first.is_some());
@@ -906,7 +1191,7 @@ mod tests {
             .generation;
         assert!(
             rules
-                .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, next_generation + 1)
+                .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, "base", "AI Review", None, None, next_generation + 1)
                 .await
                 .unwrap()
                 .is_some(),
@@ -916,7 +1201,7 @@ mod tests {
         let unseen_mr = make_mr(&rules.pool, repo_id).await;
         assert!(
             rules
-                .enqueue_run(Uuid::new_v4(), repo_id, unseen_mr, &head, 1)
+                .enqueue_run(Uuid::new_v4(), repo_id, unseen_mr, &head, "base", "AI Review", None, None, 1)
                 .await
                 .is_err(),
             "a run must name a generation the repository has already observed"

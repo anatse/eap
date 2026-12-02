@@ -11,6 +11,7 @@
 //! repository with no rule answers the disabled default rather than 404: that *is* its setting.
 
 use crate::authn;
+use crate::merge_requests::resolve_branch_tip;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
@@ -24,8 +25,8 @@ use metadata::ai_review_policy::{
     AiReviewDataPolicy, AiReviewDataPolicyConfig, PostgresAiReviewDataPolicyRepository,
 };
 use metadata::{
-    AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewSequenceMode, CatalogKind,
-    NewAiReviewReviewer, PostgresAiReviewRuleRepository,
+    AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewSequenceMode, AiReviewTriggerMode, CatalogKind,
+    MergeRequestStatus, NewAiReviewReviewer, PostgresAiReviewRuleRepository,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -632,6 +633,7 @@ pub struct AiReviewReviewerResponse {
 #[derive(Debug, Serialize)]
 pub struct AiReviewRuleResponse {
     pub enabled: bool,
+    pub trigger_mode: String,
     pub sequence_mode: String,
     pub synthesizer_model: Option<String>,
     pub token_budget: Option<i64>,
@@ -643,6 +645,7 @@ impl From<AiReviewRule> for AiReviewRuleResponse {
     fn from(rule: AiReviewRule) -> Self {
         Self {
             enabled: rule.enabled,
+            trigger_mode: rule.trigger_mode.as_str().to_owned(),
             sequence_mode: rule.sequence_mode.as_str().to_owned(),
             synthesizer_model: rule.synthesizer_model,
             token_budget: rule.token_budget,
@@ -664,6 +667,7 @@ impl From<AiReviewRule> for AiReviewRuleResponse {
 fn disabled_default() -> AiReviewRuleResponse {
     AiReviewRuleResponse {
         enabled: false,
+        trigger_mode: "title".to_owned(),
         sequence_mode: "sequential".to_owned(),
         synthesizer_model: None,
         token_budget: None,
@@ -703,6 +707,8 @@ pub struct AiReviewReviewerRequest {
 #[derive(Debug, Deserialize)]
 pub struct AiReviewRuleRequest {
     pub enabled: bool,
+    #[serde(default)]
+    pub trigger_mode: Option<String>,
     pub sequence_mode: String,
     #[serde(default)]
     pub synthesizer_model: Option<String>,
@@ -816,6 +822,10 @@ pub async fn put_ai_review_rule(
     if let Err(response) = authorize(&state, &headers, repo_id, Action::Admin).await {
         return response;
     }
+    let trigger_mode = match AiReviewTriggerMode::parse(req.trigger_mode.as_deref().unwrap_or("title")) {
+        Ok(mode) => mode,
+        Err(_) => return (StatusCode::BAD_REQUEST, "trigger_mode must be title or tags").into_response(),
+    };
     let sequence_mode = match AiReviewSequenceMode::parse(&req.sequence_mode) {
         Ok(mode) => mode,
         Err(_) => {
@@ -831,6 +841,7 @@ pub async fn put_ai_review_rule(
     };
     let config = AiReviewRuleConfig {
         enabled: req.enabled,
+        trigger_mode,
         sequence_mode,
         synthesizer_model: req
             .synthesizer_model
@@ -879,4 +890,104 @@ pub async fn put_ai_review_rule(
         Ok(rule) => Json(AiReviewRuleResponse::from(rule)).into_response(),
         Err(e) => error_response(e),
     }
+}
+
+/// Requests a manual review rerun. Repeating one Idempotency-Key returns the same run.
+pub async fn rerun_ai_review(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mr_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Write).await {
+        return response;
+    }
+    let Some(key) = headers.get("idempotency-key").and_then(|value| value.to_str().ok()).map(str::trim) else {
+        return (StatusCode::BAD_REQUEST, "Idempotency-Key header is required").into_response();
+    };
+    let mr = match state.merge_requests.get(mr_id).await {
+        Ok(mr) => mr,
+        Err(error) => return error_response(error),
+    };
+    if mr.target_repo_id != repo_id || mr.source_repo_id != repo_id {
+        return error_response(Error::InvalidInput("AI review reruns require a same-repository merge request".to_owned()));
+    }
+    if mr.status != MergeRequestStatus::Open || mr.is_draft {
+        return error_response(Error::Conflict("AI review can only be rerun for an open, non-draft merge request".to_owned()));
+    }
+    let rules = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
+    let rule = match rules.get_rule(repo_id).await {
+        Ok(Some(rule)) if rule.enabled => rule,
+        Ok(_) => return error_response(Error::Conflict("AI review is not enabled for this repository".to_owned())),
+        Err(error) => return error_response(error),
+    };
+    let (selected_tag, process) = match rule.trigger_mode {
+        AiReviewTriggerMode::Title if crate::ai_review_trigger::title_carries_marker(&mr.title) => {
+            (crate::ai_review_trigger::AI_REVIEW_TITLE_TAG.to_owned(), None)
+        }
+        AiReviewTriggerMode::Title => {
+            return error_response(Error::Conflict("the merge request no longer carries the AI Review title marker".to_owned()));
+        }
+        AiReviewTriggerMode::Tags => {
+            let deps = crate::ai_review_trigger::AiReviewTriggerDeps {
+                rules: &rules,
+                merge_requests: state.merge_requests.as_ref(),
+                git_backend: state.git_backend.as_ref(),
+                metadata: state.metadata.as_ref(),
+                organizations: state.organizations.as_ref(),
+            };
+            match crate::ai_review_trigger::select_tagged_process(&deps, repo_id, &mr.tags).await {
+                Ok(Some((process, tag))) => (tag, Some(process)),
+                Ok(None) => return error_response(Error::Conflict("no configured AI review process matches the merge request tags".to_owned())),
+                Err(error) => return error_response(Error::Other(error)),
+            }
+        }
+    };
+    let head = match resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await {
+        Ok(head) => head,
+        Err(error) => return error_response(error),
+    };
+    let target = match resolve_branch_tip(state.git_backend.as_ref(), mr.target_repo_id, &mr.target_branch).await {
+        Ok(target) => target,
+        Err(error) => return error_response(error),
+    };
+    let base = match state.git_backend.merge_base(mr.target_repo_id, target, head.clone(), None).await {
+        Ok(base) => base,
+        Err(error) => return error_response(error),
+    };
+    let process_id = process.as_ref().map(|process| process.id);
+    let process_version = process.as_ref().map(|process| process.version);
+    let run = match rules.manual_rerun(
+        Uuid::new_v4(),
+        repo_id,
+        mr_id,
+        key,
+        rule.trigger_mode,
+        head.as_str(),
+        base.as_str(),
+        &selected_tag,
+        process_id,
+        process_version,
+    ).await {
+        Ok(run) => run,
+        Err(error) => return error_response(error),
+    };
+    if let Err(error) = rules.cancel_runs_except_identity(
+        repo_id,
+        mr_id,
+        &run.head_sha,
+        &run.base_sha,
+        run.generation,
+        &run.selected_tag,
+    ).await {
+        return error_response(error);
+    }
+    Json(serde_json::json!({
+        "run_id": run.id,
+        "generation": run.generation,
+        "state": run.state.as_str(),
+        "head_sha": run.head_sha,
+        "base_sha": run.base_sha,
+        "selected_tag": run.selected_tag
+    })).into_response()
 }

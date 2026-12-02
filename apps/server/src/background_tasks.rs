@@ -378,7 +378,7 @@ pub(crate) fn spawn_all(cfg: &AppConfig, state: &AppState) {
     // durable AI-review run for a repository whose rule is enabled and whose
     // merge request title carries the `AI Review` marker. The rows are the
     // durable queue; the pipeline that drains them is task 1.3.
-    ai_review_trigger::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone(), state.git_backend.clone(), state.merge_requests.clone());
+    ai_review_trigger::spawn_consumer(&cfg.kafka_brokers, state.db_pool.clone(), state.git_backend.clone(), state.merge_requests.clone(), state.metadata.clone(), state.organizations.clone());
     // managed-mr-ai-review 2.3: the drain of queued AI review runs. v1 executes reviewers through
     // the model gateway (D6's managed-role adapter is a later replacement behind the same trait).
     ai_review_worker::spawn(state.clone());

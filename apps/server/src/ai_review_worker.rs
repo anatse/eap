@@ -21,10 +21,11 @@ use async_trait::async_trait;
 use common::{Error, RepoId};
 use git::{DiffLineKind, GitBackend, TreeDiff};
 use metadata::{
-    AgentTaskRepository, AiReviewFollowUpRepository, AiReviewRuleRepository, AiReviewRun,
-    AiReviewRunState, AiReviewSummaryRepository, CommitCommentRepository, MergeRequestRepository,
-    MergeRequestStatus, PostgresAiReviewFollowUpRepository, PostgresAiReviewRuleRepository,
-    PostgresAiReviewSummaryRepository,
+    AgentTaskPriority, AgentTaskRepository, AiReviewFollowUpRepository, AiReviewProcessTask,
+    AiReviewProcessTaskKind, AiReviewProcessTaskRepository, AiReviewRuleRepository, AiReviewRun,
+    AiReviewRunState, AiReviewSequenceMode, AiReviewSummaryRepository, CommitCommentRepository,
+    MergeRequestRepository, MergeRequestStatus, PostgresAiReviewFollowUpRepository,
+    PostgresAiReviewProcessTaskRepository, PostgresAiReviewRuleRepository, PostgresAiReviewSummaryRepository,
 };
 use serde_json::Value;
 use sqlx::PgPool;
@@ -224,6 +225,8 @@ pub(crate) struct AiReviewWorkerDeps<'a> {
     pub comments: &'a dyn CommitCommentRepository,
     pub summaries: &'a dyn AiReviewSummaryRepository,
     pub agent_tasks: &'a dyn AgentTaskRepository,
+    pub process_tasks: &'a dyn AiReviewProcessTaskRepository,
+    pub pool: &'a PgPool,
     pub follow_ups: &'a dyn AiReviewFollowUpRepository,
     pub executor: &'a dyn AiReviewExecutor,
     /// The separate permission D4 requires for follow-up tasks (the admin gate of the rule's own
@@ -349,6 +352,14 @@ pub(crate) async fn drain_one(
             .await;
         }
     };
+    if base.as_str() != run.base_sha {
+        return cancel(
+            deps,
+            &run,
+            "the merge request merge base moved since this run was queued",
+        )
+        .await;
+    }
     let diff = match deps
         .git_backend
         .diff_tree(mr.target_repo_id, base, source, git::DiffBudget::default())
@@ -480,6 +491,7 @@ pub(crate) fn spawn(state: crate::AppState) {
         loop {
             let runs = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
             let summaries = PostgresAiReviewSummaryRepository::new(state.db_pool.clone());
+            let process_tasks = PostgresAiReviewProcessTaskRepository::new(state.db_pool.clone());
             let follow_ups = PostgresAiReviewFollowUpRepository::new(state.db_pool.clone());
             let deps = AiReviewWorkerDeps {
                 repo: None,
@@ -489,6 +501,8 @@ pub(crate) fn spawn(state: crate::AppState) {
                 comments: state.commit_comments.as_ref(),
                 summaries: &summaries,
                 agent_tasks: state.agent_tasks.as_ref(),
+                process_tasks: &process_tasks,
+                pool: &state.db_pool,
                 follow_ups: &follow_ups,
                 executor: &executor,
                 follow_up_allowed: true,

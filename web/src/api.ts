@@ -1974,6 +1974,7 @@ export interface AiReviewRuleReviewer {
 
 export interface AiReviewRule {
   enabled: boolean;
+  trigger_mode: "title" | "tags";
   sequence_mode: "sequential" | "parallel";
   synthesizer_model: string | null;
   token_budget: number | null;
@@ -1989,6 +1990,7 @@ export interface AiReviewRuleReviewerInput {
 
 export interface AiReviewRuleInput {
   enabled: boolean;
+  trigger_mode: "title" | "tags";
   sequence_mode: "sequential" | "parallel";
   synthesizer_model: string | null;
   token_budget: number | null;
