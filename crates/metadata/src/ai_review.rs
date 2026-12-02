@@ -587,17 +587,26 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         repo_id: RepoId,
         mr_id: Uuid,
         head_sha: &str,
+        base_sha: &str,
+        selected_tag: &str,
+        process_id: Option<Uuid>,
+        process_version: Option<i32>,
         generation: i64,
     ) -> Result<Option<AiReviewRun>> {
-        let row: Option<(Uuid, Uuid, String, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
-            "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, generation) VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (repo_id, mr_id, head_sha, generation) DO NOTHING \
-             RETURNING id, mr_id, head_sha, generation, state, created_at, updated_at",
+        let row: Option<(Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+            "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (repo_id, mr_id, head_sha, base_sha, generation, selected_tag) DO NOTHING \
+             RETURNING id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
         )
         .bind(id)
         .bind(repo_id.as_uuid())
         .bind(mr_id)
         .bind(head_sha)
+        .bind(base_sha)
+        .bind(selected_tag)
+        .bind(process_id)
+        .bind(process_version)
         .bind(generation)
         .fetch_optional(&self.pool)
         .await
