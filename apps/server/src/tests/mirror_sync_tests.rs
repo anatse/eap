@@ -544,3 +544,54 @@ async fn a_manual_sync_is_idempotent_and_lands_in_history_once() {
     let (wrong_status, wrong_body) = post_json_as(&app, Some(&admin), &format!("/repos/{repo_id}/mirrors/{pull_id}/sync"), serde_json::json!({"direction": "push"})).await;
     assert_eq!(wrong_status, StatusCode::BAD_REQUEST, "a pull-only mirror cannot be pushed: {wrong_body}");
 }
+
+/// REQ-RMR-013: the repository list carries each mirror's direction and
+/// per-direction state in the same response; a repository without a mirror
+/// has no summary at all, and no remote URL or secret is exposed.
+#[tokio::test]
+async fn the_repository_list_carries_the_mirror_summary_in_bulk() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let (state, org_id, pull_repo) = mirror_test_state(repo_root.path(), "ListSummary").await;
+    let pool = state.db_pool.clone();
+    let push_repo = common::RepoId::generate();
+    let plain_repo = common::RepoId::generate();
+    for id in [push_repo, plain_repo] {
+        state
+            .metadata
+            .create_repository(
+                id,
+                common::RepoPath::new(format!("summary-{}", Uuid::new_v4().simple())).unwrap(),
+                Some(org_id.as_uuid()),
+                &state.storage.repo_dir(id).to_string_lossy(),
+            )
+            .await
+            .unwrap();
+    }
+    let pull_mirror = Uuid::new_v4();
+    let push_mirror = Uuid::new_v4();
+    state.mirrors.create_mirror(pull_mirror, pull_repo, MirrorDirection::Pull, "https://example.invalid/private-pull.git", None).await.unwrap();
+    state.mirrors.create_mirror(push_mirror, push_repo, MirrorDirection::Push, "https://example.invalid/private-push.git", None).await.unwrap();
+    state.mirrors.record_sync_result(pull_mirror, MirrorDirection::Pull, "success", chrono::Utc::now()).await.unwrap();
+    state.mirrors.record_sync_result(push_mirror, MirrorDirection::Push, "error: rejected", chrono::Utc::now()).await.unwrap();
+
+    let admin = authenticated_as(&pool, "mirror-push-admin").await;
+    let app = build_app(state);
+    let (status, body) = get_json_as(&app, Some(&admin), &format!("/repos?org_id={org_id}")).await;
+    assert_eq!(status, StatusCode::OK, "got {body}");
+    let rows = body.as_array().unwrap();
+    let row = |id: common::RepoId| rows.iter().find(|row| row["id"] == id.as_uuid().to_string()).unwrap_or_else(|| panic!("repo {id} in {body}"));
+
+    let pull = row(pull_repo);
+    assert_eq!(pull["mirror"]["mirrors"][0]["direction"], "pull");
+    assert_eq!(pull["mirror"]["mirrors"][0]["last_pull_status"], "success");
+    assert!(pull["mirror"]["mirrors"][0].get("remote_url").is_none(), "the summary never carries the remote URL");
+    assert!(pull["mirror"]["mirrors"][0].get("credentials_secret_id").is_none());
+
+    let push = row(push_repo);
+    assert_eq!(push["mirror"]["mirrors"][0]["direction"], "push");
+    assert_eq!(push["mirror"]["mirrors"][0]["last_push_status"], "error: rejected");
+    assert!(push["mirror"]["mirrors"][0]["last_pull_status"].is_null());
+
+    let plain = row(plain_repo);
+    assert!(plain.get("mirror").is_none(), "a repository without a mirror has no summary: {plain}");
+}
