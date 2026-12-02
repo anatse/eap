@@ -212,8 +212,7 @@ pub struct AiReviewGeneration {
     pub marker_present: bool,
 }
 
-/// One durable review run. `(repo_id, mr_id, head_sha, generation)` is its
-/// identity, enforced by a unique constraint rather than an in-memory set.
+/// One durable review run, pinned to both git sides and the selected process tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiReviewRun {
     pub id: Uuid,
