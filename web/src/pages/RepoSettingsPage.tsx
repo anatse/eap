@@ -67,6 +67,7 @@ function AiReviewRuleSection({ repoId }: { repoId: string }) {
       .then((rule) =>
         setDraft({
           enabled: rule.enabled,
+          trigger_mode: rule.trigger_mode,
           sequence_mode: rule.sequence_mode,
           synthesizer_model: rule.synthesizer_model,
           token_budget: rule.token_budget,
