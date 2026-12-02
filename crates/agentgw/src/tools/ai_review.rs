@@ -5,7 +5,7 @@
 //! and what makes a conversation session unnecessary.
 
 use crate::*;
-use metadata::AiReviewReviewerRepository as _;
+use metadata::{AiReviewProcessTaskRepository as _, AiReviewReviewerRepository as _};
 
 impl AgentGateway {
     pub(crate) async fn publish_reviewer_result_impl(&self, params: PublishReviewerResultParams, parts: http::request::Parts) -> Result<Json<PublishReviewerResultOutput>, McpError> {
