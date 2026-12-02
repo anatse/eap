@@ -25,7 +25,7 @@ use metadata::ai_review_policy::{
 };
 use metadata::{
     AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewSequenceMode, AiReviewTriggerMode, CatalogKind,
-    NewAiReviewReviewer, PostgresAiReviewRuleRepository,
+    MergeRequestStatus, NewAiReviewReviewer, PostgresAiReviewRuleRepository,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
