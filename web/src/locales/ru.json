@@ -147,6 +147,9 @@
     "no_match": "Ничего не найдено по запросу «{{filter}}».",
     "load_more": "Показать ещё",
     "showing_x_of_y": "Показано {{shown}} из {{total}}",
+    "mirror_badge": "Зеркало",
+    "mirror_history": "История синхронизаций",
+    "mirror_error": "ошибка",
     "create_dialog": {
       "title": "Новый репозиторий",
       "path_placeholder": "my-project",

@@ -170,4 +170,12 @@ test("creating a mirror with an org credential exposes its direction and sync hi
   await expect(page.getByRole("button", { name: "Close history" })).toBeVisible();
   await expect(page.getByText("No synchronization attempts yet.")).toBeVisible();
   await page.screenshot({ path: "test-results/mirror-sync-history.png", fullPage: true });
+
+  // REQ-RMR-013: the repository list shows the mirror badge from its own
+  // list response and expands to the per-direction summary.
+  await page.goto("/");
+  await page.getByPlaceholder(/Find a repository/).fill("mirror-ui");
+  await expect(page.getByText("Mirror", { exact: true }).first()).toBeVisible();
+  await page.getByText("Mirror", { exact: true }).first().click();
+  await expect(page.getByText("Sync history")).toBeVisible();
 });

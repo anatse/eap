@@ -24,6 +24,8 @@ export interface RepoSummary {
   /// means the repository has no mirror; the remote URL and secrets are never
   /// part of it.
   mirror?: RepoMirrorSummary;
+  /// Whether this caller may open the admin-only mirror history.
+  can_admin?: boolean;
 }
 
 export interface RepoMirrorSummary {
