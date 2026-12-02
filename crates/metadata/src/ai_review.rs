@@ -466,6 +466,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .map_err(|e| Error::Other(format!("failed to read the AI review rule: {e}")))?;
         let Some((
             enabled,
+            trigger_mode,
             sequence_mode,
             synthesizer_model,
             token_budget,
