@@ -45,19 +45,39 @@ pub struct ExternalOperation {
 
 impl ExternalOperation {
     /// Records the intent before any network request is made.
-    pub fn intent(operation_id: impl Into<String>, dedup_key: impl Into<String>, scope: impl Into<String>, permission: impl Into<String>, params_digest: impl Into<String>) -> Self {
-        Self { operation_id: operation_id.into(), dedup_key: dedup_key.into(), scope: scope.into(), permission: permission.into(), params_digest: params_digest.into(), status: ExternalOperationStatus::IntentRecorded, external_job_id: None, provenance: None }
+    pub fn intent(
+        operation_id: impl Into<String>,
+        dedup_key: impl Into<String>,
+        scope: impl Into<String>,
+        permission: impl Into<String>,
+        params_digest: impl Into<String>,
+    ) -> Self {
+        Self {
+            operation_id: operation_id.into(),
+            dedup_key: dedup_key.into(),
+            scope: scope.into(),
+            permission: permission.into(),
+            params_digest: params_digest.into(),
+            status: ExternalOperationStatus::IntentRecorded,
+            external_job_id: None,
+            provenance: None,
+        }
     }
     pub fn submitted(&mut self, external_job_id: impl Into<String>, provenance: impl Into<String>) {
         self.external_job_id = Some(external_job_id.into());
         self.provenance = Some(provenance.into());
         self.status = ExternalOperationStatus::Submitted;
     }
-    pub fn response_lost(&mut self) { self.status = ExternalOperationStatus::Unknown; }
+    pub fn response_lost(&mut self) {
+        self.status = ExternalOperationStatus::Unknown;
+    }
     /// A blind retry is never a valid recovery from an unknown outcome.
     pub fn reconcile(&mut self, result: ReconcileResult) -> ReconcileDecision {
         match result {
-            ReconcileResult::Confirmed { external_job_id, provenance } => {
+            ReconcileResult::Confirmed {
+                external_job_id,
+                provenance,
+            } => {
                 if provenance != self.operation_id && provenance != self.dedup_key {
                     self.status = ExternalOperationStatus::Blocked;
                     ReconcileDecision::Block("external result provenance mismatch".into())
@@ -68,8 +88,12 @@ impl ExternalOperation {
                     ReconcileDecision::Complete
                 }
             }
-            ReconcileResult::NotFound if self.status == ExternalOperationStatus::Unknown => ReconcileDecision::RetryWithSameDedupKey,
-            ReconcileResult::NotFound => ReconcileDecision::Block("operation is not in an unknown state".into()),
+            ReconcileResult::NotFound if self.status == ExternalOperationStatus::Unknown => {
+                ReconcileDecision::RetryWithSameDedupKey
+            }
+            ReconcileResult::NotFound => {
+                ReconcileDecision::Block("operation is not in an unknown state".into())
+            }
             ReconcileResult::Unavailable(_reason) => {
                 self.status = ExternalOperationStatus::Unknown;
                 ReconcileDecision::RetryWithSameDedupKey
@@ -82,11 +106,16 @@ impl ExternalOperation {
     }
     /// Repeated callbacks are accepted only for this operation and its recorded deduplication key.
     pub fn accept_callback(&mut self, dedup_key: &str, provenance: &str) -> CallbackDecision {
-        if dedup_key != self.dedup_key || (provenance != self.operation_id && provenance != self.dedup_key) {
+        if dedup_key != self.dedup_key
+            || (provenance != self.operation_id && provenance != self.dedup_key)
+        {
             self.status = ExternalOperationStatus::Blocked;
             return CallbackDecision::Reject("callback provenance mismatch".into());
         }
-        if matches!(self.status, ExternalOperationStatus::Succeeded | ExternalOperationStatus::Failed) {
+        if matches!(
+            self.status,
+            ExternalOperationStatus::Succeeded | ExternalOperationStatus::Failed
+        ) {
             return CallbackDecision::Duplicate;
         }
         self.provenance = Some(provenance.to_owned());
@@ -95,11 +124,27 @@ impl ExternalOperation {
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ReconcileResult { Confirmed { external_job_id: String, provenance: String }, NotFound, Unavailable(String), Unknown(String) }
+pub enum ReconcileResult {
+    Confirmed {
+        external_job_id: String,
+        provenance: String,
+    },
+    NotFound,
+    Unavailable(String),
+    Unknown(String),
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ReconcileDecision { Complete, RetryWithSameDedupKey, Block(String) }
+pub enum ReconcileDecision {
+    Complete,
+    RetryWithSameDedupKey,
+    Block(String),
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CallbackDecision { Apply, Duplicate, Reject(String) }
+pub enum CallbackDecision {
+    Apply,
+    Duplicate,
+    Reject(String),
+}
 
 /// `agent-work-continuity` task 2.6 (REQ-AWC-006): the bounded-reconciliation
 /// schedule for a run that released its own environment while waiting on
@@ -116,7 +161,11 @@ pub struct ReconcilePolicy {
 
 impl Default for ReconcilePolicy {
     fn default() -> Self {
-        Self { initial_backoff_secs: 30, max_backoff_secs: 3600, max_attempts: 20 }
+        Self {
+            initial_backoff_secs: 30,
+            max_backoff_secs: 3600,
+            max_attempts: 20,
+        }
     }
 }
 
@@ -185,14 +234,22 @@ mod reconcile_schedule_tests {
     use chrono::Duration;
 
     fn now() -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339("2026-09-16T00:00:00Z").unwrap().to_utc()
+        chrono::DateTime::parse_from_rfc3339("2026-09-16T00:00:00Z")
+            .unwrap()
+            .to_utc()
     }
 
     #[test]
     fn a_deadline_in_the_past_wins_even_with_attempts_and_schedule_left() {
         let policy = ReconcilePolicy::default();
         let now = now();
-        let schedule = reconcile_schedule(&policy, 0, Some(now - Duration::seconds(1)), Some(now - Duration::seconds(1)), now);
+        let schedule = reconcile_schedule(
+            &policy,
+            0,
+            Some(now - Duration::seconds(1)),
+            Some(now - Duration::seconds(1)),
+            now,
+        );
         assert_eq!(schedule, ReconcileSchedule::DeadlineExceeded);
     }
 
@@ -206,9 +263,18 @@ mod reconcile_schedule_tests {
 
     #[test]
     fn exhausting_the_attempt_limit_stops_the_wait_even_with_time_left() {
-        let policy = ReconcilePolicy { max_attempts: 3, ..ReconcilePolicy::default() };
+        let policy = ReconcilePolicy {
+            max_attempts: 3,
+            ..ReconcilePolicy::default()
+        };
         let now = now();
-        let schedule = reconcile_schedule(&policy, 3, Some(now - Duration::seconds(1)), Some(now + Duration::hours(1)), now);
+        let schedule = reconcile_schedule(
+            &policy,
+            3,
+            Some(now - Duration::seconds(1)),
+            Some(now + Duration::hours(1)),
+            now,
+        );
         assert_eq!(schedule, ReconcileSchedule::AttemptsExhausted);
     }
 
@@ -216,7 +282,13 @@ mod reconcile_schedule_tests {
     fn not_yet_due_when_the_schedule_is_still_in_the_future() {
         let policy = ReconcilePolicy::default();
         let now = now();
-        let schedule = reconcile_schedule(&policy, 0, Some(now + Duration::seconds(1)), Some(now + Duration::hours(1)), now);
+        let schedule = reconcile_schedule(
+            &policy,
+            0,
+            Some(now + Duration::seconds(1)),
+            Some(now + Duration::hours(1)),
+            now,
+        );
         assert_eq!(schedule, ReconcileSchedule::NotYetDue);
     }
 
@@ -224,13 +296,18 @@ mod reconcile_schedule_tests {
     fn due_once_the_schedule_arrives_with_time_and_attempts_left() {
         let policy = ReconcilePolicy::default();
         let now = now();
-        let schedule = reconcile_schedule(&policy, 1, Some(now), Some(now + Duration::hours(1)), now);
+        let schedule =
+            reconcile_schedule(&policy, 1, Some(now), Some(now + Duration::hours(1)), now);
         assert_eq!(schedule, ReconcileSchedule::Due);
     }
 
     #[test]
     fn backoff_doubles_per_attempt_and_the_first_attempt_is_unchanged() {
-        let policy = ReconcilePolicy { initial_backoff_secs: 30, max_backoff_secs: 3600, max_attempts: 20 };
+        let policy = ReconcilePolicy {
+            initial_backoff_secs: 30,
+            max_backoff_secs: 3600,
+            max_attempts: 20,
+        };
         assert_eq!(backoff_after_attempt(&policy, 0), Duration::seconds(30));
         assert_eq!(backoff_after_attempt(&policy, 1), Duration::seconds(60));
         assert_eq!(backoff_after_attempt(&policy, 2), Duration::seconds(120));
@@ -239,12 +316,19 @@ mod reconcile_schedule_tests {
 
     #[test]
     fn backoff_caps_at_the_policys_own_maximum_rather_than_overflowing() {
-        let policy = ReconcilePolicy { initial_backoff_secs: 30, max_backoff_secs: 3600, max_attempts: 20 };
+        let policy = ReconcilePolicy {
+            initial_backoff_secs: 30,
+            max_backoff_secs: 3600,
+            max_attempts: 20,
+        };
         assert_eq!(backoff_after_attempt(&policy, 10), Duration::seconds(3600));
         // Large enough to overflow a naive `1 << attempts` in i64/u64 --
         // must still cap cleanly rather than panicking or wrapping.
         assert_eq!(backoff_after_attempt(&policy, 63), Duration::seconds(3600));
-        assert_eq!(backoff_after_attempt(&policy, 1000), Duration::seconds(3600));
+        assert_eq!(
+            backoff_after_attempt(&policy, 1000),
+            Duration::seconds(3600)
+        );
     }
 }
 
@@ -256,15 +340,33 @@ pub enum IsolationClass {
     Kata,
 }
 
-fn profile_default_max_attempts() -> u32 { 3 }
-fn profile_default_escalation_depth() -> u32 { 1 }
-fn profile_default_advisor_consultations_per_attempt() -> u32 { 1 }
-fn profile_default_max_model_rounds() -> u32 { 32 }
-fn profile_default_max_tool_calls() -> u32 { 256 }
-fn profile_default_provider_retry_delay_seconds() -> u32 { 300 }
-fn profile_default_max_model_limit_wait_seconds() -> u32 { 172_800 }
-fn profile_default_idle_seconds() -> u64 { 900 }
-fn profile_default_hard_ceiling_seconds() -> u64 { 14_400 }
+fn profile_default_max_attempts() -> u32 {
+    3
+}
+fn profile_default_escalation_depth() -> u32 {
+    1
+}
+fn profile_default_advisor_consultations_per_attempt() -> u32 {
+    1
+}
+fn profile_default_max_model_rounds() -> u32 {
+    32
+}
+fn profile_default_max_tool_calls() -> u32 {
+    256
+}
+fn profile_default_provider_retry_delay_seconds() -> u32 {
+    300
+}
+fn profile_default_max_model_limit_wait_seconds() -> u32 {
+    172_800
+}
+fn profile_default_idle_seconds() -> u64 {
+    900
+}
+fn profile_default_hard_ceiling_seconds() -> u64 {
+    14_400
+}
 
 /// managed-agent-operability 6.11 (REQ-MAR-014): where a profile's effective round/tool budget came from.
 /// `Profile`: the body sets `max_model_rounds`/`max_tool_calls` explicitly, and a body without them is refused
@@ -431,15 +533,71 @@ impl ProcessDefinition {
             id: "built-in-default".into(),
             version: 0,
             stages: vec![
-                ProcessStage { name: "locate".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
+                ProcessStage {
+                    name: "locate".into(),
+                    kind: ProcessStageKind::Platform,
+                    skills: Vec::new(),
+                    tools: Vec::new(),
+                    variants: Default::default(),
+                    notes: Default::default(),
+                    check_every_n_edits: None,
+                },
                 // ACI28 path A: the attempt writes the task's evidence test and the platform sees it
                 // fail before any product code is edited (REQ-ACI-015).
-                ProcessStage { name: "write_test".into(), kind: ProcessStageKind::Model, skills: vec!["write_test".into()], tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
-                ProcessStage { name: "prove_red".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
-                ProcessStage { name: "plan".into(), kind: ProcessStageKind::Model, skills: vec!["plan".into()], tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
-                ProcessStage { name: "edit".into(), kind: ProcessStageKind::Model, skills: vec!["edit".into()], tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
-                ProcessStage { name: "verify".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
-                ProcessStage { name: "classify".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None },
+                ProcessStage {
+                    name: "write_test".into(),
+                    kind: ProcessStageKind::Model,
+                    skills: vec!["write_test".into()],
+                    tools: Vec::new(),
+                    variants: Default::default(),
+                    notes: Default::default(),
+                    check_every_n_edits: None,
+                },
+                ProcessStage {
+                    name: "prove_red".into(),
+                    kind: ProcessStageKind::Platform,
+                    skills: Vec::new(),
+                    tools: Vec::new(),
+                    variants: Default::default(),
+                    notes: Default::default(),
+                    check_every_n_edits: None,
+                },
+                ProcessStage {
+                    name: "plan".into(),
+                    kind: ProcessStageKind::Model,
+                    skills: vec!["plan".into()],
+                    tools: Vec::new(),
+                    variants: Default::default(),
+                    notes: Default::default(),
+                    check_every_n_edits: None,
+                },
+                ProcessStage {
+                    name: "edit".into(),
+                    kind: ProcessStageKind::Model,
+                    skills: vec!["edit".into()],
+                    tools: Vec::new(),
+                    variants: Default::default(),
+                    notes: Default::default(),
+                    check_every_n_edits: None,
+                },
+                ProcessStage {
+                    name: "verify".into(),
+                    kind: ProcessStageKind::Platform,
+                    skills: Vec::new(),
+                    tools: Vec::new(),
+                    variants: Default::default(),
+                    notes: Default::default(),
+                    check_every_n_edits: None,
+                },
+                ProcessStage {
+                    name: "classify".into(),
+                    kind: ProcessStageKind::Platform,
+                    skills: Vec::new(),
+                    tools: Vec::new(),
+                    variants: Default::default(),
+                    notes: Default::default(),
+                    check_every_n_edits: None,
+                },
             ],
         }
     }
@@ -468,6 +626,8 @@ pub enum ProfileRole {
     /// Read-only AI reviewer of a merge request (`managed-mr-ai-review`): it never writes git,
     /// opens a merge request or decides anything; its result is findings text.
     Reviewer,
+    /// Read-only synthesis profile that summarizes all reviewer findings for one stage.
+    Supervisor,
 }
 
 /// A reference to a secret in the platform SecretStore. It intentionally has
@@ -521,12 +681,19 @@ impl SkillProfile {
         if let Some(rounds) = self.write_deadline_rounds
             && !(1..propose::MAX_ROUNDS).contains(&rounds)
         {
-            return Err(format!("skills.write_deadline_rounds must be between 1 and {}", propose::MAX_ROUNDS - 1));
+            return Err(format!(
+                "skills.write_deadline_rounds must be between 1 and {}",
+                propose::MAX_ROUNDS - 1
+            ));
         }
         if let Some(chars) = self.file_page_chars
             && !FILE_PAGE_CHARS_RANGE.contains(&chars)
         {
-            return Err(format!("skills.file_page_chars must be between {} and {}", FILE_PAGE_CHARS_RANGE.start(), FILE_PAGE_CHARS_RANGE.end()));
+            return Err(format!(
+                "skills.file_page_chars must be between {} and {}",
+                FILE_PAGE_CHARS_RANGE.start(),
+                FILE_PAGE_CHARS_RANGE.end()
+            ));
         }
         Ok(())
     }
@@ -584,7 +751,10 @@ impl MaskingProfile {
 impl Default for MaskingProfile {
     /// The window the coding loop has always kept whole, and a result worth a pointer of about 300 characters.
     fn default() -> Self {
-        Self { window_rounds: 4, min_chars: 1000 }
+        Self {
+            window_rounds: 4,
+            min_chars: 1000,
+        }
     }
 }
 
@@ -605,7 +775,9 @@ impl InputBudgetProfile {
             return Err("input_budget.low_chars must be greater than zero".into());
         }
         if self.high_chars <= self.low_chars {
-            return Err("input_budget.high_chars must be greater than input_budget.low_chars".into());
+            return Err(
+                "input_budget.high_chars must be greater than input_budget.low_chars".into(),
+            );
         }
         Ok(())
     }
@@ -615,7 +787,10 @@ impl Default for InputBudgetProfile {
     /// 400 000 characters, about 100 000 tokens, was the limit of a coding request before the bound was a setting (it kept every request
     /// inside the context windows the coding role is admitted to); a step frees a quarter of it.
     fn default() -> Self {
-        Self { high_chars: 400_000, low_chars: 300_000 }
+        Self {
+            high_chars: 400_000,
+            low_chars: 300_000,
+        }
     }
 }
 
@@ -638,11 +813,15 @@ impl CommandOutputProfile {
 
 impl Default for CommandOutputProfile {
     fn default() -> Self {
-        Self { max_bytes: 64 * 1024 }
+        Self {
+            max_bytes: 64 * 1024,
+        }
     }
 }
 
-fn deserialize_input_budget_profile<'de, D>(deserializer: D) -> Result<Option<InputBudgetProfile>, D::Error>
+fn deserialize_input_budget_profile<'de, D>(
+    deserializer: D,
+) -> Result<Option<InputBudgetProfile>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -653,7 +832,9 @@ where
     Ok(profile)
 }
 
-fn deserialize_command_output_profile<'de, D>(deserializer: D) -> Result<Option<CommandOutputProfile>, D::Error>
+fn deserialize_command_output_profile<'de, D>(
+    deserializer: D,
+) -> Result<Option<CommandOutputProfile>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -702,8 +883,7 @@ impl SecretRef {
         if self.store.trim().is_empty() || self.name.trim().is_empty() {
             return Err("secret reference requires store and name".into());
         }
-        if self.store.chars().any(char::is_whitespace)
-            || self.name.chars().any(char::is_whitespace)
+        if self.store.chars().any(char::is_whitespace) || self.name.chars().any(char::is_whitespace)
         {
             return Err("secret reference cannot contain whitespace".into());
         }
@@ -732,10 +912,18 @@ pub struct ModelDeployment {
     #[serde(default, deserialize_with = "deserialize_masking_profile")]
     pub masking: Option<MaskingProfile>,
     /// Left out of the serialized deployment when absent, so a feed without the field stays what an older controller reads.
-    #[serde(default, deserialize_with = "deserialize_input_budget_profile", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_input_budget_profile",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub input_budget: Option<InputBudgetProfile>,
     /// The cut of the output of a command the model asks for (REQ-HTE-005). Left out of the serialized deployment when absent, as `input_budget`.
-    #[serde(default, deserialize_with = "deserialize_command_output_profile", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_command_output_profile",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub command_output: Option<CommandOutputProfile>,
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -941,12 +1129,20 @@ impl DispatchCatalog {
     /// Splits a task's tags (REQ-ARI-004): those in the dictionary of the task's organization become required stack capabilities, the
     /// others stay hints. When the organization is not known, every dictionary counts -- a stack tag is never relaxed into a hint just
     /// because the lookup failed. A tag in no dictionary (`urgent-fix`) limits nothing.
-    pub fn split_task_tags(&self, organization_id: Option<&str>, tags: &[String]) -> (Vec<String>, Vec<String>) {
-        let in_dictionary = |tag: &str| match organization_id.and_then(|org| self.stack_dictionaries.get(org)) {
-            Some(dictionary) => dictionary.iter().any(|known| known == tag),
-            None if organization_id.is_some() => false,
-            None => self.stack_dictionaries.values().any(|dictionary| dictionary.iter().any(|known| known == tag)),
-        };
+    pub fn split_task_tags(
+        &self,
+        organization_id: Option<&str>,
+        tags: &[String],
+    ) -> (Vec<String>, Vec<String>) {
+        let in_dictionary =
+            |tag: &str| match organization_id.and_then(|org| self.stack_dictionaries.get(org)) {
+                Some(dictionary) => dictionary.iter().any(|known| known == tag),
+                None if organization_id.is_some() => false,
+                None => self
+                    .stack_dictionaries
+                    .values()
+                    .any(|dictionary| dictionary.iter().any(|known| known == tag)),
+            };
         let (mut stacks, mut hints) = (Vec::new(), Vec::new());
         for tag in tags {
             if in_dictionary(tag) {
@@ -965,17 +1161,30 @@ impl DispatchCatalog {
     /// that is not a matter of waiting for a free slot but of the organization having no image of that stack. `None` when every
     /// required stack exists somewhere (a different reason then keeps the task back).
     pub fn missing_stack(&self, request: &DispatchRequest) -> Option<String> {
-        request.requirements.required_capabilities.iter().filter_map(|capability| capability.strip_prefix(STACK_CAPABILITY_PREFIX)).find(|stack| {
-            let wanted = format!("{STACK_CAPABILITY_PREFIX}{stack}");
-            !self.runtimes.iter().any(|runtime| {
-                runtime.role == request.role
-                    && self.assignment_allows(runtime, request)
-                    && self.profiles.iter().any(|profile| {
-                        profile.id == runtime.profile_id && profile.version == runtime.profile_version && profile.ready && profile.capabilities.contains(&wanted)
-                    })
-                    && self.deployments.iter().any(|deployment| deployment.id == runtime.deployment_id && deployment.version == runtime.deployment_version && deployment.ready)
+        request
+            .requirements
+            .required_capabilities
+            .iter()
+            .filter_map(|capability| capability.strip_prefix(STACK_CAPABILITY_PREFIX))
+            .find(|stack| {
+                let wanted = format!("{STACK_CAPABILITY_PREFIX}{stack}");
+                !self.runtimes.iter().any(|runtime| {
+                    runtime.role == request.role
+                        && self.assignment_allows(runtime, request)
+                        && self.profiles.iter().any(|profile| {
+                            profile.id == runtime.profile_id
+                                && profile.version == runtime.profile_version
+                                && profile.ready
+                                && profile.capabilities.contains(&wanted)
+                        })
+                        && self.deployments.iter().any(|deployment| {
+                            deployment.id == runtime.deployment_id
+                                && deployment.version == runtime.deployment_version
+                                && deployment.ready
+                        })
+                })
             })
-        }).map(str::to_owned)
+            .map(str::to_owned)
     }
 
     /// Restricts selection to one profile, retaining the shared dispatch rules.
@@ -989,9 +1198,9 @@ impl DispatchCatalog {
                 .max()
         });
         let mut eligible = self.clone();
-        eligible.profiles.retain(|profile| {
-            profile.id == profile_id && Some(profile.version) == version
-        });
+        eligible
+            .profiles
+            .retain(|profile| profile.id == profile_id && Some(profile.version) == version);
         eligible.runtimes.retain(|runtime| {
             runtime.profile_id == profile_id && Some(runtime.profile_version) == version
         });
@@ -1047,10 +1256,7 @@ impl DispatchCatalog {
     /// Selects one internal worker from the versioned profile/deployment
     /// catalog. Every rejection is retained so a queued task can explain
     /// whether it is unassigned, not ready, incompatible, or at capacity.
-    pub fn dispatch(
-        &self,
-        request: &DispatchRequest,
-    ) -> Result<DispatchSelection, DispatchError> {
+    pub fn dispatch(&self, request: &DispatchRequest) -> Result<DispatchSelection, DispatchError> {
         let mut runtimes = self.runtimes.clone();
         runtimes.sort_by(|left, right| {
             right
@@ -1090,7 +1296,11 @@ impl DispatchCatalog {
                 continue;
             }
             if !profile.ready || !deployment.ready {
-                let reason = if !profile.ready { profile.unready_reason.as_deref() } else { deployment.unready_reason.as_deref() };
+                let reason = if !profile.ready {
+                    profile.unready_reason.as_deref()
+                } else {
+                    deployment.unready_reason.as_deref()
+                };
                 excluded.push(format!("{key}:{}", reason.unwrap_or("not_ready")));
                 continue;
             }
@@ -1149,7 +1359,11 @@ impl DispatchCatalog {
     }
 
     fn assignment_allows(&self, runtime: &ProfileRuntime, request: &DispatchRequest) -> bool {
-        if runtime.organization_id.as_ref().is_some_and(|owner| request.organization_id.as_ref() != Some(owner)) {
+        if runtime
+            .organization_id
+            .as_ref()
+            .is_some_and(|owner| request.organization_id.as_ref() != Some(owner))
+        {
             return false;
         }
         let matches = self.assignments.iter().filter(|assignment| {
@@ -1291,7 +1505,10 @@ pub fn build_run_grant(
         .requested_tools
         .iter()
         .filter(|tool| {
-            profile.allowed_tools.iter().any(|allowed| allowed == "*" || allowed == *tool)
+            profile
+                .allowed_tools
+                .iter()
+                .any(|allowed| allowed == "*" || allowed == *tool)
                 && inputs
                     .task_allowed_tools
                     .iter()
@@ -1477,7 +1694,11 @@ pub fn agent_capability_tags(skill_tags: &[String]) -> Vec<String> {
     let mut named: Vec<String> = skill_tags
         .iter()
         .map(|tag| tag.trim().to_ascii_lowercase())
-        .filter(|tag| tag.starts_with(AGENT_TAG_PREFIX) && tag.len() > AGENT_TAG_PREFIX.len() && !ANY_MANAGED_AGENT_TAGS.contains(&tag.as_str()))
+        .filter(|tag| {
+            tag.starts_with(AGENT_TAG_PREFIX)
+                && tag.len() > AGENT_TAG_PREFIX.len()
+                && !ANY_MANAGED_AGENT_TAGS.contains(&tag.as_str())
+        })
         .collect();
     named.sort();
     named.dedup();
@@ -1617,51 +1838,110 @@ mod tests {
     #[test]
     fn a_stage_variant_follows_the_failure_class_and_never_the_turn() {
         let stage = ProcessStage {
-            name: "edit".into(), kind: ProcessStageKind::Model,
-            skills: vec!["edit-plain".into(), "edit-compiler".into(), "edit-tests".into()], tools: Vec::new(),
-            variants: [("compile_error".to_owned(), "edit-compiler".to_owned()), ("test_failed".to_owned(), "edit-tests".to_owned())].into(),
-            notes: [("edit-plain", "plain"), ("edit-compiler", "read the compiler output"), ("edit-tests", "read the failing test")].map(|(slug, notes)| (slug.to_owned(), notes.to_owned())).into(),
+            name: "edit".into(),
+            kind: ProcessStageKind::Model,
+            skills: vec![
+                "edit-plain".into(),
+                "edit-compiler".into(),
+                "edit-tests".into(),
+            ],
+            tools: Vec::new(),
+            variants: [
+                ("compile_error".to_owned(), "edit-compiler".to_owned()),
+                ("test_failed".to_owned(), "edit-tests".to_owned()),
+            ]
+            .into(),
+            notes: [
+                ("edit-plain", "plain"),
+                ("edit-compiler", "read the compiler output"),
+                ("edit-tests", "read the failing test"),
+            ]
+            .map(|(slug, notes)| (slug.to_owned(), notes.to_owned()))
+            .into(),
             check_every_n_edits: None,
         };
-        assert_eq!(stage.variant_for(Some("compile_error")), Some(("edit-compiler", "read the compiler output")));
-        assert_eq!(stage.variant_for(Some("test_failed")), Some(("edit-tests", "read the failing test")));
+        assert_eq!(
+            stage.variant_for(Some("compile_error")),
+            Some(("edit-compiler", "read the compiler output"))
+        );
+        assert_eq!(
+            stage.variant_for(Some("test_failed")),
+            Some(("edit-tests", "read the failing test"))
+        );
         // Unmapped classes and a first attempt take the default, the same each time -- not the next in the list.
         for class in [Some("no_edit"), Some("stuck"), Some("invalid_call"), None] {
-            assert_eq!(stage.variant_for(class), Some(("edit-plain", "plain")), "{class:?}");
+            assert_eq!(
+                stage.variant_for(class),
+                Some(("edit-plain", "plain")),
+                "{class:?}"
+            );
         }
-        let without_notes = ProcessStage { notes: Default::default(), ..stage };
+        let without_notes = ProcessStage {
+            notes: Default::default(),
+            ..stage
+        };
         assert_eq!(without_notes.variant_for(Some("compile_error")), None);
     }
 
     #[test]
     fn external_unknown_result_requires_same_key_reconcile() {
-        let mut operation = ExternalOperation::intent("op-1", "dedup-1", "dev", "deploy", "sha256:p");
+        let mut operation =
+            ExternalOperation::intent("op-1", "dedup-1", "dev", "deploy", "sha256:p");
         operation.response_lost();
-        assert_eq!(operation.reconcile(ReconcileResult::NotFound), ReconcileDecision::RetryWithSameDedupKey);
+        assert_eq!(
+            operation.reconcile(ReconcileResult::NotFound),
+            ReconcileDecision::RetryWithSameDedupKey
+        );
     }
 
     #[test]
     fn unavailable_reconcile_is_bounded_retryable_but_unknown_is_blocking() {
-        let mut operation = ExternalOperation::intent("op-1", "dedup-1", "dev", "deploy", "sha256:p");
+        let mut operation =
+            ExternalOperation::intent("op-1", "dedup-1", "dev", "deploy", "sha256:p");
         operation.submitted("job-1", "op-1");
-        assert_eq!(operation.reconcile(ReconcileResult::Unavailable("connection refused".into())), ReconcileDecision::RetryWithSameDedupKey);
+        assert_eq!(
+            operation.reconcile(ReconcileResult::Unavailable("connection refused".into())),
+            ReconcileDecision::RetryWithSameDedupKey
+        );
         assert_eq!(operation.status, ExternalOperationStatus::Unknown);
 
-        assert!(matches!(operation.reconcile(ReconcileResult::Unknown("provider committed but response was lost".into())), ReconcileDecision::Block(_)));
+        assert!(matches!(
+            operation.reconcile(ReconcileResult::Unknown(
+                "provider committed but response was lost".into()
+            )),
+            ReconcileDecision::Block(_)
+        ));
         assert_eq!(operation.status, ExternalOperationStatus::Unknown);
     }
     #[test]
     fn external_confirmation_and_duplicate_callback_are_idempotent() {
-        let mut operation = ExternalOperation::intent("op-1", "dedup-1", "dev", "deploy", "sha256:p");
+        let mut operation =
+            ExternalOperation::intent("op-1", "dedup-1", "dev", "deploy", "sha256:p");
         operation.response_lost();
-        assert_eq!(operation.reconcile(ReconcileResult::Confirmed { external_job_id: "job-7".into(), provenance: "op-1".into() }), ReconcileDecision::Complete);
-        assert_eq!(operation.accept_callback("dedup-1", "op-1"), CallbackDecision::Duplicate);
+        assert_eq!(
+            operation.reconcile(ReconcileResult::Confirmed {
+                external_job_id: "job-7".into(),
+                provenance: "op-1".into()
+            }),
+            ReconcileDecision::Complete
+        );
+        assert_eq!(
+            operation.accept_callback("dedup-1", "op-1"),
+            CallbackDecision::Duplicate
+        );
     }
     #[test]
     fn external_provenance_mismatch_is_blocked() {
-        let mut operation = ExternalOperation::intent("op-1", "dedup-1", "dev", "deploy", "sha256:p");
+        let mut operation =
+            ExternalOperation::intent("op-1", "dedup-1", "dev", "deploy", "sha256:p");
         operation.response_lost();
-        assert!(matches!(operation.reconcile(ReconcileResult::Confirmed { external_job_id: "job-7".into(), provenance: "other".into() }), ReconcileDecision::Block(_)));
+        assert!(matches!(
+            operation.reconcile(ReconcileResult::Confirmed {
+                external_job_id: "job-7".into(),
+                provenance: "other".into()
+            }),
+            ReconcileDecision::Block(_)
+        ));
     }
 
     use super::*;
@@ -1771,22 +2051,55 @@ mod tests {
         // No request: untagged, blank, a plan behind the task, another tag, a topic tag.
         assert!(config.plan_for(event(&[], false)).is_none());
         assert!(config.plan_for(event(&["  "], false)).is_none());
-        assert!(config.plan_for(event(&[], true)).is_none(), "a plan is not a request");
+        assert!(
+            config.plan_for(event(&[], true)).is_none(),
+            "a plan is not a request"
+        );
         assert!(config.plan_for(event(&["claude-manual"], true)).is_none());
-        assert!(config.plan_for(event(&["rust", "kubernetes"], false)).is_none());
-        assert!(config.plan_for(event(&["agent:"], false)).is_none(), "an empty agent name is no request");
+        assert!(
+            config
+                .plan_for(event(&["rust", "kubernetes"], false))
+                .is_none()
+        );
+        assert!(
+            config.plan_for(event(&["agent:"], false)).is_none(),
+            "an empty agent name is no request"
+        );
         // A request: an agent tag, the legacy coding, a role, a pinned profile.
-        for tags in [&["agent:managed"][..], &["agent:deepseek-v4-pro"], &["Agent:DeepSeek"], &["coding"], &["claude-manual", "coding"], &["explore"], &["propose"], &["product-process-profile:p@1"]] {
-            assert!(config.plan_for(event(tags, false)).is_some(), "{tags:?} asks for an agent");
+        for tags in [
+            &["agent:managed"][..],
+            &["agent:deepseek-v4-pro"],
+            &["Agent:DeepSeek"],
+            &["coding"],
+            &["claude-manual", "coding"],
+            &["explore"],
+            &["propose"],
+            &["product-process-profile:p@1"],
+        ] {
+            assert!(
+                config.plan_for(event(tags, false)).is_some(),
+                "{tags:?} asks for an agent"
+            );
         }
         let legacy = br#"{"task_id":"t","repo_id":"r","old_status":"created","new_status":"open"}"#;
-        assert!(config.plan_for(TaskStatusEvent::from_json(legacy).unwrap()).is_none());
+        assert!(
+            config
+                .plan_for(TaskStatusEvent::from_json(legacy).unwrap())
+                .is_none()
+        );
     }
 
     #[test]
     fn a_named_agent_tag_is_a_capability_and_the_generic_ones_are_not() {
         let tags = |list: &[&str]| list.iter().map(|tag| (*tag).to_owned()).collect::<Vec<_>>();
-        assert_eq!(agent_capability_tags(&tags(&["agent:deepseek-v4-pro", " Agent:DeepSeek-V4-Pro ", "rust"])), vec!["agent:deepseek-v4-pro"]);
+        assert_eq!(
+            agent_capability_tags(&tags(&[
+                "agent:deepseek-v4-pro",
+                " Agent:DeepSeek-V4-Pro ",
+                "rust"
+            ])),
+            vec!["agent:deepseek-v4-pro"]
+        );
         assert!(agent_capability_tags(&tags(&["agent:managed", "coding", "agent:"])).is_empty());
     }
 
@@ -1799,7 +2112,8 @@ mod tests {
     }
 
     fn profile(id: &str, version: u32, ready: bool, isolation: IsolationClass) -> AgentProfile {
-        AgentProfile { unready_reason: None,
+        AgentProfile {
+            unready_reason: None,
             id: id.into(),
             version,
             ready,
@@ -1817,7 +2131,12 @@ mod tests {
             max_model_rounds: 32,
             max_tool_calls: 256,
             budget_source: ProfileBudgetSource::Profile,
-            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 300, max_model_limit_wait_seconds: 172_800, idle_seconds: 900, hard_ceiling_seconds: 14_400,
+            process_ref: None,
+            advisor_deployment: None,
+            provider_retry_delay_seconds: 300,
+            max_model_limit_wait_seconds: 172_800,
+            idle_seconds: 900,
+            hard_ceiling_seconds: 14_400,
         }
     }
 
@@ -1828,29 +2147,53 @@ mod tests {
         let mut selected = profile("coding", 1, true, IsolationClass::Standard);
         selected.deadline_seconds = 1_800;
         selected.hard_ceiling_seconds = 14_400;
-        let selection = |profile: AgentProfile| ProfileSelection { profile, excluded: Vec::new(), unmatched_optional_capabilities: Vec::new() };
-        assert_eq!(build_job_spec("op", &selection(selected.clone())).unwrap().deadline_seconds, 14_400);
+        let selection = |profile: AgentProfile| ProfileSelection {
+            profile,
+            excluded: Vec::new(),
+            unmatched_optional_capabilities: Vec::new(),
+        };
+        assert_eq!(
+            build_job_spec("op", &selection(selected.clone()))
+                .unwrap()
+                .deadline_seconds,
+            14_400
+        );
         selected.hard_ceiling_seconds = 5_000;
         selected.idle_seconds = 1_234;
         let built = build_job_spec("op", &selection(selected.clone())).unwrap();
-        assert_eq!((built.deadline_seconds, built.idle_seconds), (5_000, 1_234), "the fields of the profile, not constants");
+        assert_eq!(
+            (built.deadline_seconds, built.idle_seconds),
+            (5_000, 1_234),
+            "the fields of the profile, not constants"
+        );
         selected.hard_ceiling_seconds = 0;
-        assert_eq!(build_job_spec("op", &selection(selected)).unwrap_err(), ProfileError::InvalidDeadline);
+        assert_eq!(
+            build_job_spec("op", &selection(selected)).unwrap_err(),
+            ProfileError::InvalidDeadline
+        );
     }
 
     /// A profile that names no limits runs with the defaults the change recommends (900 s without progress, a 4 hour ceiling).
     #[test]
     fn a_profile_that_names_no_run_limits_gets_the_defaults() {
-        let mut value = serde_json::to_value(profile("coding", 3, true, IsolationClass::Standard)).unwrap();
+        let mut value =
+            serde_json::to_value(profile("coding", 3, true, IsolationClass::Standard)).unwrap();
         value.as_object_mut().unwrap().remove("idle_seconds");
-        value.as_object_mut().unwrap().remove("hard_ceiling_seconds");
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("hard_ceiling_seconds");
         let parsed: AgentProfile = serde_json::from_value(value).unwrap();
-        assert_eq!((parsed.idle_seconds, parsed.hard_ceiling_seconds), (900, 14_400));
+        assert_eq!(
+            (parsed.idle_seconds, parsed.hard_ceiling_seconds),
+            (900, 14_400)
+        );
     }
 
     #[test]
     fn profile_loop_limits_are_deserialized_from_the_pinned_profile() {
-        let mut value = serde_json::to_value(profile("coding", 3, true, IsolationClass::Standard)).unwrap();
+        let mut value =
+            serde_json::to_value(profile("coding", 3, true, IsolationClass::Standard)).unwrap();
         value["max_model_rounds"] = serde_json::json!(24);
         value["max_tool_calls"] = serde_json::json!(96);
         let parsed: AgentProfile = serde_json::from_value(value).unwrap();
@@ -1906,11 +2249,16 @@ mod tests {
                     version: Some(3),
                 },
                 skills: None,
-            history: None, masking: None, input_budget: None, command_output: None, unready_reason: None,
+                history: None,
+                masking: None,
+                input_budget: None,
+                command_output: None,
+                unready_reason: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
-             request_timeout_seconds: None, }],
+                request_timeout_seconds: None,
+            }],
             runtimes: vec![ProfileRuntime {
                 profile_id: "coding".into(),
                 profile_version: 1,
@@ -1975,27 +2323,79 @@ mod tests {
             stacked.capabilities = vec![format!("{STACK_CAPABILITY_PREFIX}{stack}")];
             stacked
         };
-        let runtime = |id: &str, priority: i32| ProfileRuntime { profile_id: id.into(), profile_version: 1, organization_id: None, role: ProfileRole::Coding, deployment_id: "model".into(), deployment_version: 1, priority, max_concurrency: 4, allowed_networks: Vec::new() };
+        let runtime = |id: &str, priority: i32| ProfileRuntime {
+            profile_id: id.into(),
+            profile_version: 1,
+            organization_id: None,
+            role: ProfileRole::Coding,
+            deployment_id: "model".into(),
+            deployment_version: 1,
+            priority,
+            max_concurrency: 4,
+            allowed_networks: Vec::new(),
+        };
         DispatchCatalog {
-            profiles: vec![stack_profile("node-worker", "node"), stack_profile("java-worker", "java"), stack_profile("rust-worker", "rust")],
+            profiles: vec![
+                stack_profile("node-worker", "node"),
+                stack_profile("java-worker", "java"),
+                stack_profile("rust-worker", "rust"),
+            ],
             deployments: vec![ModelDeployment {
-                id: "model".into(), version: 1, provider: "internal".into(), model_id: "m".into(), base_url: "https://models.internal/v1".into(),
+                id: "model".into(),
+                version: 1,
+                provider: "internal".into(),
+                model_id: "m".into(),
+                base_url: "https://models.internal/v1".into(),
                 compatibility_profile: "openai-chat-completions-v1".into(),
-                credential_ref: SecretRef { store: "vault".into(), name: "models/coding".into(), version: None },
-                skills: None, history: None, masking: None, input_budget: None, command_output: None, capabilities: Vec::new(), ready: true, unready_reason: None, max_concurrency: 8,
-             request_timeout_seconds: None, }],
-            runtimes: vec![runtime("node-worker", 100), runtime("java-worker", 50), runtime("rust-worker", 10)],
-            stack_dictionaries: [("org-1".to_owned(), ["rust", "node", "java", "kotlin"].map(String::from).to_vec())].into(),
+                credential_ref: SecretRef {
+                    store: "vault".into(),
+                    name: "models/coding".into(),
+                    version: None,
+                },
+                skills: None,
+                history: None,
+                masking: None,
+                input_budget: None,
+                command_output: None,
+                capabilities: Vec::new(),
+                ready: true,
+                unready_reason: None,
+                max_concurrency: 8,
+                request_timeout_seconds: None,
+            }],
+            runtimes: vec![
+                runtime("node-worker", 100),
+                runtime("java-worker", 50),
+                runtime("rust-worker", 10),
+            ],
+            stack_dictionaries: [(
+                "org-1".to_owned(),
+                ["rust", "node", "java", "kotlin"]
+                    .map(String::from)
+                    .to_vec(),
+            )]
+            .into(),
             ..DispatchCatalog::default()
         }
     }
 
-    fn dispatch_for(catalog: &DispatchCatalog, organization: Option<&str>, tags: &[&str]) -> (Result<DispatchSelection, DispatchError>, Option<String>) {
+    fn dispatch_for(
+        catalog: &DispatchCatalog,
+        organization: Option<&str>,
+        tags: &[&str],
+    ) -> (Result<DispatchSelection, DispatchError>, Option<String>) {
         let tags: Vec<String> = tags.iter().map(|tag| (*tag).to_owned()).collect();
-        let (required_capabilities, optional_capabilities) = catalog.split_task_tags(organization, &tags);
+        let (required_capabilities, optional_capabilities) =
+            catalog.split_task_tags(organization, &tags);
         let request = DispatchRequest {
-            repo_id: "repo".into(), organization_id: organization.map(str::to_owned), role: ProfileRole::Coding,
-            requirements: TaskRequirements { required_capabilities, optional_capabilities, minimum_isolation: IsolationClass::Standard },
+            repo_id: "repo".into(),
+            organization_id: organization.map(str::to_owned),
+            role: ProfileRole::Coding,
+            requirements: TaskRequirements {
+                required_capabilities,
+                optional_capabilities,
+                minimum_isolation: IsolationClass::Standard,
+            },
             in_flight: std::collections::BTreeMap::new(),
         };
         (catalog.dispatch(&request), catalog.missing_stack(&request))
@@ -2011,19 +2411,46 @@ mod tests {
         assert_eq!(missing, None);
         // Two stacks are both required: nothing carries both, so nothing takes the task, and neither is missing on its own.
         let (selected, missing) = dispatch_for(&catalog, Some("org-1"), &["rust", "node"]);
-        assert!(matches!(selected, Err(DispatchError::NoEligibleProfile { .. })));
-        assert_eq!(missing, None, "each stack exists in some profile: this is not a missing stack");
+        assert!(matches!(
+            selected,
+            Err(DispatchError::NoEligibleProfile { .. })
+        ));
+        assert_eq!(
+            missing, None,
+            "each stack exists in some profile: this is not a missing stack"
+        );
         // `kotlin` is in the dictionary and no profile carries it: the task is not given to `java`, and the missing stack is named.
         let (selected, missing) = dispatch_for(&catalog, Some("org-1"), &["kotlin"]);
-        let Err(DispatchError::NoEligibleProfile { excluded }) = selected else { panic!("a kotlin task must not be dispatched") };
-        assert!(excluded.iter().all(|reason| reason.contains("missing_capability:stack:kotlin")), "{excluded:?}");
+        let Err(DispatchError::NoEligibleProfile { excluded }) = selected else {
+            panic!("a kotlin task must not be dispatched")
+        };
+        assert!(
+            excluded
+                .iter()
+                .all(|reason| reason.contains("missing_capability:stack:kotlin")),
+            "{excluded:?}"
+        );
         assert_eq!(missing.as_deref(), Some("kotlin"));
         // A tag the dictionary does not know limits nothing: the first profile by priority takes the task, the tag is an unmet hint.
         let (selected, missing) = dispatch_for(&catalog, Some("org-1"), &["urgent-fix"]);
         let selected = selected.unwrap();
-        assert_eq!((selected.profile.id.as_str(), selected.unmatched_optional_capabilities.as_slice(), missing), ("node-worker", ["urgent-fix".to_owned()].as_slice(), None));
+        assert_eq!(
+            (
+                selected.profile.id.as_str(),
+                selected.unmatched_optional_capabilities.as_slice(),
+                missing
+            ),
+            ("node-worker", ["urgent-fix".to_owned()].as_slice(), None)
+        );
         // A task with no tags is selected as before.
-        assert_eq!(dispatch_for(&catalog, Some("org-1"), &[]).0.unwrap().profile.id, "node-worker");
+        assert_eq!(
+            dispatch_for(&catalog, Some("org-1"), &[])
+                .0
+                .unwrap()
+                .profile
+                .id,
+            "node-worker"
+        );
     }
 
     /// D17: a profile the feed gives as not ready for want of an image (`unready_reason`) takes no task, and the refusal says why instead of
@@ -2031,21 +2458,56 @@ mod tests {
     #[test]
     fn a_profile_without_an_image_takes_no_task_and_the_refusal_says_why() {
         let mut catalog = stack_catalog();
-        let rust = catalog.profiles.iter_mut().find(|p| p.id == "rust-worker").unwrap();
+        let rust = catalog
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == "rust-worker")
+            .unwrap();
         rust.ready = false;
         rust.unready_reason = Some("no_image".into());
         let (selected, _) = dispatch_for(&catalog, Some("org-1"), &["rust"]);
-        let Err(DispatchError::NoEligibleProfile { excluded }) = selected else { panic!("a profile without an image must not take the task") };
-        assert!(excluded.iter().any(|reason| reason == "rust-worker@1:no_image"), "{excluded:?}");
+        let Err(DispatchError::NoEligibleProfile { excluded }) = selected else {
+            panic!("a profile without an image must not take the task")
+        };
+        assert!(
+            excluded
+                .iter()
+                .any(|reason| reason == "rust-worker@1:no_image"),
+            "{excluded:?}"
+        );
         // An operator-set `not ready` keeps its own word.
-        let rust = catalog.profiles.iter_mut().find(|p| p.id == "rust-worker").unwrap();
+        let rust = catalog
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == "rust-worker")
+            .unwrap();
         rust.unready_reason = None;
-        let Err(DispatchError::NoEligibleProfile { excluded }) = dispatch_for(&catalog, Some("org-1"), &["rust"]).0 else { panic!("not ready takes no task") };
-        assert!(excluded.iter().any(|reason| reason == "rust-worker@1:not_ready"), "{excluded:?}");
+        let Err(DispatchError::NoEligibleProfile { excluded }) =
+            dispatch_for(&catalog, Some("org-1"), &["rust"]).0
+        else {
+            panic!("not ready takes no task")
+        };
+        assert!(
+            excluded
+                .iter()
+                .any(|reason| reason == "rust-worker@1:not_ready"),
+            "{excluded:?}"
+        );
         // With its image the profile is ready and takes the task.
-        let rust = catalog.profiles.iter_mut().find(|p| p.id == "rust-worker").unwrap();
+        let rust = catalog
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == "rust-worker")
+            .unwrap();
         rust.ready = true;
-        assert_eq!(dispatch_for(&catalog, Some("org-1"), &["rust"]).0.unwrap().profile.id, "rust-worker");
+        assert_eq!(
+            dispatch_for(&catalog, Some("org-1"), &["rust"])
+                .0
+                .unwrap()
+                .profile
+                .id,
+            "rust-worker"
+        );
     }
 
     /// REQ-MAR-001: a deployment the feed gives as not ready for a profile the catalog could not parse (`unready_reason`) takes no task, the
@@ -2058,16 +2520,38 @@ mod tests {
             deployment.ready = false;
             deployment.unready_reason = Some("configuration:skills.future_field".into());
         }
-        let parsed = DispatchCatalog::from_json(&serde_json::to_vec(&catalog).unwrap()).expect("the feed with a reason parses");
-        assert!(DispatchCatalog::from_json(&document).is_ok(), "a feed without the field parses as before");
-        let Err(DispatchError::NoEligibleProfile { excluded }) = dispatch_for(&parsed, Some("org-1"), &["rust"]).0 else { panic!("a deployment with an unreadable profile must not take the task") };
-        assert!(excluded.iter().any(|reason| reason == "rust-worker@1:configuration:skills.future_field"), "{excluded:?}");
+        let parsed = DispatchCatalog::from_json(&serde_json::to_vec(&catalog).unwrap())
+            .expect("the feed with a reason parses");
+        assert!(
+            DispatchCatalog::from_json(&document).is_ok(),
+            "a feed without the field parses as before"
+        );
+        let Err(DispatchError::NoEligibleProfile { excluded }) =
+            dispatch_for(&parsed, Some("org-1"), &["rust"]).0
+        else {
+            panic!("a deployment with an unreadable profile must not take the task")
+        };
+        assert!(
+            excluded
+                .iter()
+                .any(|reason| reason == "rust-worker@1:configuration:skills.future_field"),
+            "{excluded:?}"
+        );
         // A deployment that is not ready without a reason keeps the general word.
         for deployment in &mut catalog.deployments {
             deployment.unready_reason = None;
         }
-        let Err(DispatchError::NoEligibleProfile { excluded }) = dispatch_for(&catalog, Some("org-1"), &["rust"]).0 else { panic!("not ready takes no task") };
-        assert!(excluded.iter().any(|reason| reason == "rust-worker@1:not_ready"), "{excluded:?}");
+        let Err(DispatchError::NoEligibleProfile { excluded }) =
+            dispatch_for(&catalog, Some("org-1"), &["rust"]).0
+        else {
+            panic!("not ready takes no task")
+        };
+        assert!(
+            excluded
+                .iter()
+                .any(|reason| reason == "rust-worker@1:not_ready"),
+            "{excluded:?}"
+        );
     }
 
     /// The dictionary is the organization's own. Another organization's `rust` is a hint; when the organization is not known, a tag in any
@@ -2075,12 +2559,30 @@ mod tests {
     #[test]
     fn the_dictionary_is_per_organization_and_an_unknown_organization_does_not_relax_it() {
         let mut catalog = stack_catalog();
-        catalog.stack_dictionaries.insert("org-2".to_owned(), vec!["go".to_owned()]);
+        catalog
+            .stack_dictionaries
+            .insert("org-2".to_owned(), vec!["go".to_owned()]);
         let tags = ["rust".to_owned(), "go".to_owned()];
-        assert_eq!(catalog.split_task_tags(Some("org-2"), &tags), (vec!["stack:go".to_owned()], vec!["rust".to_owned()]));
-        assert_eq!(catalog.split_task_tags(Some("org-3"), &tags), (Vec::<String>::new(), tags.to_vec()), "an organization with no dictionary has no stack tags");
-        assert_eq!(catalog.split_task_tags(None, &tags), (vec!["stack:rust".to_owned(), "stack:go".to_owned()], Vec::<String>::new()));
-        assert_eq!(dispatch_for(&catalog, None, &["kotlin"]).1.as_deref(), Some("kotlin"));
+        assert_eq!(
+            catalog.split_task_tags(Some("org-2"), &tags),
+            (vec!["stack:go".to_owned()], vec!["rust".to_owned()])
+        );
+        assert_eq!(
+            catalog.split_task_tags(Some("org-3"), &tags),
+            (Vec::<String>::new(), tags.to_vec()),
+            "an organization with no dictionary has no stack tags"
+        );
+        assert_eq!(
+            catalog.split_task_tags(None, &tags),
+            (
+                vec!["stack:rust".to_owned(), "stack:go".to_owned()],
+                Vec::<String>::new()
+            )
+        );
+        assert_eq!(
+            dispatch_for(&catalog, None, &["kotlin"]).1.as_deref(),
+            Some("kotlin")
+        );
     }
 
     #[test]
@@ -2102,11 +2604,16 @@ mod tests {
                     version: None,
                 },
                 skills: None,
-            history: None, masking: None, input_budget: None, command_output: None, unready_reason: None,
+                history: None,
+                masking: None,
+                input_budget: None,
+                command_output: None,
+                unready_reason: None,
                 capabilities: vec!["rust".into()],
                 ready: true,
                 max_concurrency: 1,
-             request_timeout_seconds: None, }],
+                request_timeout_seconds: None,
+            }],
             runtimes: vec![ProfileRuntime {
                 profile_id: "coding".into(),
                 profile_version: 1,
@@ -2168,28 +2675,74 @@ mod tests {
     #[test]
     fn dispatch_keeps_explore_and_coding_runtimes_separate() {
         let deployment = |id: &str, model_id: &str| ModelDeployment {
-            id: id.into(), version: 1, provider: "openai-compatible".into(),
-            model_id: model_id.into(), base_url: "http://model.internal/v1".into(),
+            id: id.into(),
+            version: 1,
+            provider: "openai-compatible".into(),
+            model_id: model_id.into(),
+            base_url: "http://model.internal/v1".into(),
             compatibility_profile: "openai-chat-completions-v1".into(),
-            credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
+            credential_ref: SecretRef {
+                store: "kubernetes".into(),
+                name: "agent-worker-model-credentials".into(),
+                version: Some(1),
+            },
             skills: None,
-            history: None, masking: None, input_budget: None, command_output: None,
-            capabilities: vec!["tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1,
-         request_timeout_seconds: None, };
+            history: None,
+            masking: None,
+            input_budget: None,
+            command_output: None,
+            capabilities: vec!["tool_calling".into()],
+            ready: true,
+            unready_reason: None,
+            max_concurrency: 1,
+            request_timeout_seconds: None,
+        };
         let catalog = DispatchCatalog {
             stack_dictionaries: Default::default(),
             processes: Vec::new(),
-            profiles: vec![profile("coding", 1, true, IsolationClass::Standard), profile("explore", 1, true, IsolationClass::Standard)],
-            deployments: vec![deployment("coding-model", "coding-model"), deployment("explore-model", "explore-model")],
+            profiles: vec![
+                profile("coding", 1, true, IsolationClass::Standard),
+                profile("explore", 1, true, IsolationClass::Standard),
+            ],
+            deployments: vec![
+                deployment("coding-model", "coding-model"),
+                deployment("explore-model", "explore-model"),
+            ],
             runtimes: vec![
-                ProfileRuntime { profile_id: "coding".into(), profile_version: 1, organization_id: None, role: ProfileRole::Coding, deployment_id: "coding-model".into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] },
-                ProfileRuntime { profile_id: "explore".into(), profile_version: 1, organization_id: None, role: ProfileRole::Explore, deployment_id: "explore-model".into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] },
+                ProfileRuntime {
+                    profile_id: "coding".into(),
+                    profile_version: 1,
+                    organization_id: None,
+                    role: ProfileRole::Coding,
+                    deployment_id: "coding-model".into(),
+                    deployment_version: 1,
+                    priority: 10,
+                    max_concurrency: 1,
+                    allowed_networks: vec!["platform-api".into()],
+                },
+                ProfileRuntime {
+                    profile_id: "explore".into(),
+                    profile_version: 1,
+                    organization_id: None,
+                    role: ProfileRole::Explore,
+                    deployment_id: "explore-model".into(),
+                    deployment_version: 1,
+                    priority: 10,
+                    max_concurrency: 1,
+                    allowed_networks: vec!["platform-api".into()],
+                },
             ],
             assignments: Vec::new(),
         };
         let request = |role| DispatchRequest {
-            repo_id: "repo-1".into(), organization_id: None, role,
-            requirements: TaskRequirements { required_capabilities: vec!["rust".into()], optional_capabilities: vec![], minimum_isolation: IsolationClass::Standard },
+            repo_id: "repo-1".into(),
+            organization_id: None,
+            role,
+            requirements: TaskRequirements {
+                required_capabilities: vec!["rust".into()],
+                optional_capabilities: vec![],
+                minimum_isolation: IsolationClass::Standard,
+            },
             in_flight: std::collections::BTreeMap::new(),
         };
         let coding = catalog.dispatch(&request(ProfileRole::Coding)).unwrap();
@@ -2198,8 +2751,23 @@ mod tests {
         let explore = catalog.dispatch(&request(ProfileRole::Explore)).unwrap();
         assert_eq!(explore.profile.id, "explore");
         assert_eq!(explore.deployment.model_id, "explore-model");
-        let coding_only = DispatchCatalog { runtimes: catalog.runtimes.iter().filter(|runtime| runtime.role == ProfileRole::Coding).cloned().collect(), ..catalog };
-        assert_eq!(coding_only.dispatch(&request(ProfileRole::Explore)).unwrap_err(), DispatchError::NoEligibleProfile { excluded: vec!["coding@1:role_mismatch".into()] });
+        let coding_only = DispatchCatalog {
+            runtimes: catalog
+                .runtimes
+                .iter()
+                .filter(|runtime| runtime.role == ProfileRole::Coding)
+                .cloned()
+                .collect(),
+            ..catalog
+        };
+        assert_eq!(
+            coding_only
+                .dispatch(&request(ProfileRole::Explore))
+                .unwrap_err(),
+            DispatchError::NoEligibleProfile {
+                excluded: vec!["coding@1:role_mismatch".into()]
+            }
+        );
     }
 
     /// `agent-authored-proposal`: a proposal is written by its own role, never by whichever
@@ -2207,30 +2775,95 @@ mod tests {
     #[test]
     fn the_propose_role_is_dispatched_to_a_propose_runtime_and_to_no_other() {
         let deployment = |id: &str| ModelDeployment {
-            id: id.into(), version: 1, provider: "openai-compatible".into(), model_id: format!("{id}-model"), base_url: "http://model.internal/v1".into(),
+            id: id.into(),
+            version: 1,
+            provider: "openai-compatible".into(),
+            model_id: format!("{id}-model"),
+            base_url: "http://model.internal/v1".into(),
             compatibility_profile: "openai-chat-completions-v1".into(),
-            credential_ref: SecretRef { store: "kubernetes".into(), name: "agent-worker-model-credentials".into(), version: Some(1) },
-            skills: None, history: None, masking: None, input_budget: None, command_output: None, capabilities: vec!["tool_calling".into()], ready: true, unready_reason: None, max_concurrency: 1,
-         request_timeout_seconds: None, };
-        let runtime = |profile: &str, role, deployment: &str| ProfileRuntime { profile_id: profile.into(), profile_version: 1, organization_id: None, role, deployment_id: deployment.into(), deployment_version: 1, priority: 10, max_concurrency: 1, allowed_networks: vec!["platform-api".into()] };
+            credential_ref: SecretRef {
+                store: "kubernetes".into(),
+                name: "agent-worker-model-credentials".into(),
+                version: Some(1),
+            },
+            skills: None,
+            history: None,
+            masking: None,
+            input_budget: None,
+            command_output: None,
+            capabilities: vec!["tool_calling".into()],
+            ready: true,
+            unready_reason: None,
+            max_concurrency: 1,
+            request_timeout_seconds: None,
+        };
+        let runtime = |profile: &str, role, deployment: &str| ProfileRuntime {
+            profile_id: profile.into(),
+            profile_version: 1,
+            organization_id: None,
+            role,
+            deployment_id: deployment.into(),
+            deployment_version: 1,
+            priority: 10,
+            max_concurrency: 1,
+            allowed_networks: vec!["platform-api".into()],
+        };
         let catalog = DispatchCatalog {
             stack_dictionaries: Default::default(),
             processes: Vec::new(),
-            profiles: vec![profile("coding", 1, true, IsolationClass::Standard), profile("explore", 1, true, IsolationClass::Standard), profile("propose", 1, true, IsolationClass::Standard)],
-            deployments: vec![deployment("coding"), deployment("explore"), deployment("propose")],
-            runtimes: vec![runtime("coding", ProfileRole::Coding, "coding"), runtime("explore", ProfileRole::Explore, "explore"), runtime("propose", ProfileRole::Propose, "propose")],
+            profiles: vec![
+                profile("coding", 1, true, IsolationClass::Standard),
+                profile("explore", 1, true, IsolationClass::Standard),
+                profile("propose", 1, true, IsolationClass::Standard),
+            ],
+            deployments: vec![
+                deployment("coding"),
+                deployment("explore"),
+                deployment("propose"),
+            ],
+            runtimes: vec![
+                runtime("coding", ProfileRole::Coding, "coding"),
+                runtime("explore", ProfileRole::Explore, "explore"),
+                runtime("propose", ProfileRole::Propose, "propose"),
+            ],
             assignments: Vec::new(),
         };
         let request = |role| DispatchRequest {
-            repo_id: "repo-1".into(), organization_id: None, role,
-            requirements: TaskRequirements { required_capabilities: vec!["rust".into()], optional_capabilities: vec![], minimum_isolation: IsolationClass::Standard },
+            repo_id: "repo-1".into(),
+            organization_id: None,
+            role,
+            requirements: TaskRequirements {
+                required_capabilities: vec!["rust".into()],
+                optional_capabilities: vec![],
+                minimum_isolation: IsolationClass::Standard,
+            },
             in_flight: std::collections::BTreeMap::new(),
         };
         let chosen = catalog.dispatch(&request(ProfileRole::Propose)).unwrap();
-        assert_eq!((chosen.profile.id.as_str(), chosen.deployment.model_id.as_str()), ("propose", "propose-model"));
-        let without = DispatchCatalog { runtimes: catalog.runtimes.iter().filter(|r| r.role != ProfileRole::Propose).cloned().collect(), ..catalog };
-        assert!(without.dispatch(&request(ProfileRole::Propose)).is_err(), "no propose runtime, no proposal: an explore or coding profile does not stand in");
-        assert_eq!(serde_json::to_string(&ProfileRole::Propose).unwrap(), "\"propose\"");
+        assert_eq!(
+            (
+                chosen.profile.id.as_str(),
+                chosen.deployment.model_id.as_str()
+            ),
+            ("propose", "propose-model")
+        );
+        let without = DispatchCatalog {
+            runtimes: catalog
+                .runtimes
+                .iter()
+                .filter(|r| r.role != ProfileRole::Propose)
+                .cloned()
+                .collect(),
+            ..catalog
+        };
+        assert!(
+            without.dispatch(&request(ProfileRole::Propose)).is_err(),
+            "no propose runtime, no proposal: an explore or coding profile does not stand in"
+        );
+        assert_eq!(
+            serde_json::to_string(&ProfileRole::Propose).unwrap(),
+            "\"propose\""
+        );
     }
 
     #[test]
@@ -2248,11 +2881,16 @@ mod tests {
                 version: Some(9),
             },
             skills: None,
-            history: None, masking: None, input_budget: None, command_output: None, unready_reason: None,
+            history: None,
+            masking: None,
+            input_budget: None,
+            command_output: None,
+            unready_reason: None,
             capabilities: vec!["tool_calling".into()],
             ready: true,
             max_concurrency: 2,
-         request_timeout_seconds: None, };
+            request_timeout_seconds: None,
+        };
         let encoded = serde_json::to_string(&deployment).unwrap();
         assert!(encoded.contains("model/token"));
         assert!(!encoded.contains("Bearer "));
@@ -2289,12 +2927,28 @@ mod tests {
     fn a_skill_profile_carries_notes_and_a_profile_without_them_serializes_as_before() {
         let with = r#"{"max_chars":4000,"form":"json-call","notes":"For requirements use the requirement search."}"#;
         let profile: SkillProfile = serde_json::from_str(with).unwrap();
-        assert_eq!(profile.notes.as_deref(), Some("For requirements use the requirement search."));
-        assert_eq!(serde_json::to_string(&profile).unwrap(), r#"{"max_chars":4000,"form":"json-call","tools":null,"notes":"For requirements use the requirement search."}"#);
-        let without: SkillProfile = serde_json::from_str(r#"{"max_chars":4000,"form":"json-call"}"#).unwrap();
+        assert_eq!(
+            profile.notes.as_deref(),
+            Some("For requirements use the requirement search.")
+        );
+        assert_eq!(
+            serde_json::to_string(&profile).unwrap(),
+            r#"{"max_chars":4000,"form":"json-call","tools":null,"notes":"For requirements use the requirement search."}"#
+        );
+        let without: SkillProfile =
+            serde_json::from_str(r#"{"max_chars":4000,"form":"json-call"}"#).unwrap();
         assert_eq!(without.notes, None);
-        assert!(!serde_json::to_string(&without).unwrap().contains("notes"), "no notes must not add a key to what the Job receives");
-        assert!(serde_json::from_str::<SkillProfile>(r#"{"max_chars":4000,"form":"json-call","note":"typo"}"#).is_err(), "an unknown key still fails");
+        assert!(
+            !serde_json::to_string(&without).unwrap().contains("notes"),
+            "no notes must not add a key to what the Job receives"
+        );
+        assert!(
+            serde_json::from_str::<SkillProfile>(
+                r#"{"max_chars":4000,"form":"json-call","note":"typo"}"#
+            )
+            .is_err(),
+            "an unknown key still fails"
+        );
     }
 
     #[test]
@@ -2305,12 +2959,27 @@ mod tests {
             "credential_ref":{"store":"kubernetes","name":"model-credentials"},
             "capabilities":[],"ready":true,"max_concurrency":1
         }"#;
-        assert_eq!(serde_json::from_str::<ModelDeployment>(base).unwrap().history, None, "no profile: no history");
-        let with = |history: &str| base.replace("\"capabilities\":[]", &format!("\"history\":{history},\"capabilities\":[]"));
+        assert_eq!(
+            serde_json::from_str::<ModelDeployment>(base)
+                .unwrap()
+                .history,
+            None,
+            "no profile: no history"
+        );
+        let with = |history: &str| {
+            base.replace(
+                "\"capabilities\":[]",
+                &format!("\"history\":{history},\"capabilities\":[]"),
+            )
+        };
         let ok: ModelDeployment = serde_json::from_str(&with(r#"{"max_chars":6000}"#)).unwrap();
         assert_eq!(ok.history, Some(HistoryProfile { max_chars: 6000 }));
         assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"max_chars":0}"#)).is_err());
-        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"max_chars":10,"turns":3}"#)).is_err(), "an unknown field must fail, not be ignored");
+        assert!(
+            serde_json::from_str::<ModelDeployment>(&with(r#"{"max_chars":10,"turns":3}"#))
+                .is_err(),
+            "an unknown field must fail, not be ignored"
+        );
         assert!(serde_json::from_str::<ModelDeployment>(&with("{}")).is_err());
     }
 
@@ -2322,15 +2991,51 @@ mod tests {
             "credential_ref":{"store":"kubernetes","name":"model-credentials"},
             "capabilities":[],"ready":true,"max_concurrency":1
         }"#;
-        assert_eq!(serde_json::from_str::<ModelDeployment>(base).unwrap().input_budget, None, "no field: the defaults apply");
-        let with = |budget: &str| base.replace("\"capabilities\":[]", &format!("\"input_budget\":{budget},\"capabilities\":[]"));
-        let ok: ModelDeployment = serde_json::from_str(&with(r#"{"high_chars":200000,"low_chars":150000}"#)).unwrap();
-        assert_eq!(ok.input_budget, Some(InputBudgetProfile { high_chars: 200_000, low_chars: 150_000 }));
-        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100,"low_chars":0}"#)).is_err());
-        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100,"low_chars":100}"#)).is_err(), "the low mark is under the high one");
+        assert_eq!(
+            serde_json::from_str::<ModelDeployment>(base)
+                .unwrap()
+                .input_budget,
+            None,
+            "no field: the defaults apply"
+        );
+        let with = |budget: &str| {
+            base.replace(
+                "\"capabilities\":[]",
+                &format!("\"input_budget\":{budget},\"capabilities\":[]"),
+            )
+        };
+        let ok: ModelDeployment =
+            serde_json::from_str(&with(r#"{"high_chars":200000,"low_chars":150000}"#)).unwrap();
+        assert_eq!(
+            ok.input_budget,
+            Some(InputBudgetProfile {
+                high_chars: 200_000,
+                low_chars: 150_000
+            })
+        );
+        assert!(
+            serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100,"low_chars":0}"#))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100,"low_chars":100}"#))
+                .is_err(),
+            "the low mark is under the high one"
+        );
         assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100}"#)).is_err());
-        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"high_chars":100,"low_chars":50,"extra":1}"#)).is_err());
-        assert_eq!(InputBudgetProfile::default(), InputBudgetProfile { high_chars: 400_000, low_chars: 300_000 });
+        assert!(
+            serde_json::from_str::<ModelDeployment>(&with(
+                r#"{"high_chars":100,"low_chars":50,"extra":1}"#
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            InputBudgetProfile::default(),
+            InputBudgetProfile {
+                high_chars: 400_000,
+                low_chars: 300_000
+            }
+        );
     }
 
     #[test]
@@ -2341,15 +3046,43 @@ mod tests {
             "credential_ref":{"store":"kubernetes","name":"model-credentials"},
             "capabilities":[],"ready":true,"max_concurrency":1
         }"#;
-        assert_eq!(serde_json::from_str::<ModelDeployment>(base).unwrap().command_output, None, "no field: the default limit applies");
-        let with = |limit: &str| base.replace("\"capabilities\":[]", &format!("\"command_output\":{limit},\"capabilities\":[]"));
+        assert_eq!(
+            serde_json::from_str::<ModelDeployment>(base)
+                .unwrap()
+                .command_output,
+            None,
+            "no field: the default limit applies"
+        );
+        let with = |limit: &str| {
+            base.replace(
+                "\"capabilities\":[]",
+                &format!("\"command_output\":{limit},\"capabilities\":[]"),
+            )
+        };
         let ok: ModelDeployment = serde_json::from_str(&with(r#"{"max_bytes":20000}"#)).unwrap();
-        assert_eq!(ok.command_output, Some(CommandOutputProfile { max_bytes: 20_000 }));
-        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"max_bytes":0}"#)).is_err(), "a limit of nothing keeps nothing");
+        assert_eq!(
+            ok.command_output,
+            Some(CommandOutputProfile { max_bytes: 20_000 })
+        );
+        assert!(
+            serde_json::from_str::<ModelDeployment>(&with(r#"{"max_bytes":0}"#)).is_err(),
+            "a limit of nothing keeps nothing"
+        );
         assert!(serde_json::from_str::<ModelDeployment>(&with("{}")).is_err());
-        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"max_bytes":100,"extra":1}"#)).is_err());
-        assert_eq!(CommandOutputProfile::default(), CommandOutputProfile { max_bytes: 65_536 });
-        assert!(!serde_json::to_string(&serde_json::from_str::<ModelDeployment>(base).unwrap()).unwrap().contains("command_output"), "no limit adds no key to the feed");
+        assert!(
+            serde_json::from_str::<ModelDeployment>(&with(r#"{"max_bytes":100,"extra":1}"#))
+                .is_err()
+        );
+        assert_eq!(
+            CommandOutputProfile::default(),
+            CommandOutputProfile { max_bytes: 65_536 }
+        );
+        assert!(
+            !serde_json::to_string(&serde_json::from_str::<ModelDeployment>(base).unwrap())
+                .unwrap()
+                .contains("command_output"),
+            "no limit adds no key to the feed"
+        );
     }
 
     #[test]
@@ -2360,15 +3093,56 @@ mod tests {
             "credential_ref":{"store":"kubernetes","name":"model-credentials"},
             "capabilities":[],"ready":true,"max_concurrency":1
         }"#;
-        assert_eq!(serde_json::from_str::<ModelDeployment>(base).unwrap().masking, None, "no field: the defaults apply");
-        let with = |masking: &str| base.replace("\"capabilities\":[]", &format!("\"masking\":{masking},\"capabilities\":[]"));
-        let ok: ModelDeployment = serde_json::from_str(&with(r#"{"window_rounds":2,"min_chars":500}"#)).unwrap();
-        assert_eq!(ok.masking, Some(MaskingProfile { window_rounds: 2, min_chars: 500 }));
-        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"window_rounds":0,"min_chars":500}"#)).is_err());
-        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"window_rounds":2,"min_chars":0}"#)).is_err());
-        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"window_rounds":2}"#)).is_err(), "both values are given");
-        assert!(serde_json::from_str::<ModelDeployment>(&with(r#"{"window_rounds":2,"min_chars":5,"max_chars":9}"#)).is_err(), "an unknown field must fail, not be ignored");
-        assert_eq!(MaskingProfile::default(), MaskingProfile { window_rounds: 4, min_chars: 1000 });
+        assert_eq!(
+            serde_json::from_str::<ModelDeployment>(base)
+                .unwrap()
+                .masking,
+            None,
+            "no field: the defaults apply"
+        );
+        let with = |masking: &str| {
+            base.replace(
+                "\"capabilities\":[]",
+                &format!("\"masking\":{masking},\"capabilities\":[]"),
+            )
+        };
+        let ok: ModelDeployment =
+            serde_json::from_str(&with(r#"{"window_rounds":2,"min_chars":500}"#)).unwrap();
+        assert_eq!(
+            ok.masking,
+            Some(MaskingProfile {
+                window_rounds: 2,
+                min_chars: 500
+            })
+        );
+        assert!(
+            serde_json::from_str::<ModelDeployment>(&with(
+                r#"{"window_rounds":0,"min_chars":500}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ModelDeployment>(&with(r#"{"window_rounds":2,"min_chars":0}"#))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ModelDeployment>(&with(r#"{"window_rounds":2}"#)).is_err(),
+            "both values are given"
+        );
+        assert!(
+            serde_json::from_str::<ModelDeployment>(&with(
+                r#"{"window_rounds":2,"min_chars":5,"max_chars":9}"#
+            ))
+            .is_err(),
+            "an unknown field must fail, not be ignored"
+        );
+        assert_eq!(
+            MaskingProfile::default(),
+            MaskingProfile {
+                window_rounds: 4,
+                min_chars: 1000
+            }
+        );
     }
 
     #[test]
@@ -2504,13 +3278,21 @@ mod tests {
         let payload = br#"{"profiles":[{"id":"p","version":1,"ready":true,"capabilities":[],"isolation":"kata","image_digest":"x@sha256:y","service_account":"sa","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":10}]}"#;
         let catalog = ProfileCatalog::from_json(payload).unwrap();
         assert_eq!(catalog.profiles[0].isolation, IsolationClass::Kata);
-        assert_eq!((catalog.profiles[0].max_attempts, catalog.profiles[0].escalation_depth, catalog.profiles[0].advisor_consultations_per_attempt), (3, 1, 1));
+        assert_eq!(
+            (
+                catalog.profiles[0].max_attempts,
+                catalog.profiles[0].escalation_depth,
+                catalog.profiles[0].advisor_consultations_per_attempt
+            ),
+            (3, 1, 1)
+        );
     }
 
     #[test]
     fn profile_catalog_preserves_iteration_limits() {
         let payload = br#"{"profiles":[{"id":"p","version":2,"ready":true,"capabilities":[],"isolation":"standard","image_digest":"x@sha256:y","service_account":"sa","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":10,"max_attempts":5,"escalation_depth":0,"advisor_consultations_per_attempt":2}]}"#;
-        let catalog = ProfileCatalog::from_json(payload).expect("profile iteration settings are part of the catalog contract");
+        let catalog = ProfileCatalog::from_json(payload)
+            .expect("profile iteration settings are part of the catalog contract");
         let profile = serde_json::to_value(&catalog.profiles[0]).unwrap();
         assert_eq!(profile["max_attempts"], 5);
         assert_eq!(profile["escalation_depth"], 0);
@@ -2524,8 +3306,23 @@ mod tests {
     #[test]
     fn built_in_default_process_matches_the_documented_stage_sequence() {
         let process = ProcessDefinition::built_in_default();
-        let names: Vec<&str> = process.stages.iter().map(|stage| stage.name.as_str()).collect();
-        assert_eq!(names, vec!["locate", "write_test", "prove_red", "plan", "edit", "verify", "classify"]);
+        let names: Vec<&str> = process
+            .stages
+            .iter()
+            .map(|stage| stage.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "locate",
+                "write_test",
+                "prove_red",
+                "plan",
+                "edit",
+                "verify",
+                "classify"
+            ]
+        );
         let kind_of = |name: &str| process.stages.iter().find(|s| s.name == name).unwrap().kind;
         assert_eq!(kind_of("locate"), ProcessStageKind::Platform);
         assert_eq!(kind_of("write_test"), ProcessStageKind::Model);
@@ -2544,7 +3341,15 @@ mod tests {
         let named = ProcessDefinition {
             id: "weak-model-cycle".into(),
             version: 3,
-            stages: vec![ProcessStage { name: "locate".into(), kind: ProcessStageKind::Platform, skills: Vec::new(), tools: Vec::new(), variants: Default::default(), notes: Default::default(), check_every_n_edits: None }],
+            stages: vec![ProcessStage {
+                name: "locate".into(),
+                kind: ProcessStageKind::Platform,
+                skills: Vec::new(),
+                tools: Vec::new(),
+                variants: Default::default(),
+                notes: Default::default(),
+                check_every_n_edits: None,
+            }],
         };
         let catalog = DispatchCatalog {
             stack_dictionaries: Default::default(),
@@ -2555,13 +3360,26 @@ mod tests {
             processes: vec![named.clone()],
         };
         let without_ref = profile("coding", 1, true, IsolationClass::Standard);
-        assert_eq!(catalog.process_for(&without_ref).into_owned(), ProcessDefinition::built_in_default());
+        assert_eq!(
+            catalog.process_for(&without_ref).into_owned(),
+            ProcessDefinition::built_in_default()
+        );
 
-        let with_ref = AgentProfile { process_ref: Some("weak-model-cycle".into()), ..profile("coding", 1, true, IsolationClass::Standard) };
+        let with_ref = AgentProfile {
+            process_ref: Some("weak-model-cycle".into()),
+            ..profile("coding", 1, true, IsolationClass::Standard)
+        };
         assert_eq!(catalog.process_for(&with_ref).into_owned(), named);
 
-        let dangling = AgentProfile { process_ref: Some("no-such-process".into()), ..profile("coding", 1, true, IsolationClass::Standard) };
-        assert_eq!(catalog.process_for(&dangling).into_owned(), ProcessDefinition::built_in_default(), "a dangling reference falls back defensively, though ordinary catalog writes cannot produce one");
+        let dangling = AgentProfile {
+            process_ref: Some("no-such-process".into()),
+            ..profile("coding", 1, true, IsolationClass::Standard)
+        };
+        assert_eq!(
+            catalog.process_for(&dangling).into_owned(),
+            ProcessDefinition::built_in_default(),
+            "a dangling reference falls back defensively, though ordinary catalog writes cannot produce one"
+        );
     }
 
     #[test]
@@ -2589,7 +3407,10 @@ mod tests {
     /// the task's and the policy's lists still decide.
     #[test]
     fn a_wildcard_profile_narrows_nothing_but_the_task_and_the_policy_still_do() {
-        let starred = AgentProfile { allowed_tools: vec!["*".into()], ..profile("agent", 3, true, IsolationClass::Standard) };
+        let starred = AgentProfile {
+            allowed_tools: vec!["*".into()],
+            ..profile("agent", 3, true, IsolationClass::Standard)
+        };
         let grant = build_run_grant(
             &starred,
             &GrantInputs {
@@ -2600,14 +3421,30 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(grant.tools, vec!["read_repo", "shell"], "a tool the profile never named is granted, one the policy lacks is not");
-        let named = AgentProfile { allowed_tools: vec!["read_repo".into()], ..profile("agent", 3, true, IsolationClass::Standard) };
+        assert_eq!(
+            grant.tools,
+            vec!["read_repo", "shell"],
+            "a tool the profile never named is granted, one the policy lacks is not"
+        );
+        let named = AgentProfile {
+            allowed_tools: vec!["read_repo".into()],
+            ..profile("agent", 3, true, IsolationClass::Standard)
+        };
         let narrow = build_run_grant(
             &named,
-            &GrantInputs { requested_tools: vec!["read_repo".into(), "shell".into()], task_allowed_tools: vec!["read_repo".into(), "shell".into()], policy_allowed_tools: vec!["read_repo".into(), "shell".into()], requested_deadline_seconds: 60 },
+            &GrantInputs {
+                requested_tools: vec!["read_repo".into(), "shell".into()],
+                task_allowed_tools: vec!["read_repo".into(), "shell".into()],
+                policy_allowed_tools: vec!["read_repo".into(), "shell".into()],
+                requested_deadline_seconds: 60,
+            },
         )
         .unwrap();
-        assert_eq!(narrow.tools, vec!["read_repo"], "without `*` the profile still narrows");
+        assert_eq!(
+            narrow.tools,
+            vec!["read_repo"],
+            "without `*` the profile still narrows"
+        );
     }
 
     #[test]
@@ -2645,15 +3482,30 @@ mod tests {
     /// `skills.file_page_chars` (`harness-token-economy`, D2): absent is the default, and a value outside the bounds is refused.
     #[test]
     fn a_file_page_size_must_be_inside_its_bounds() {
-        let skills = |page: &str| serde_json::from_str::<SkillProfile>(&format!(r#"{{"max_chars":4000,"form":"native"{page}}}"#)).unwrap();
+        let skills = |page: &str| {
+            serde_json::from_str::<SkillProfile>(&format!(
+                r#"{{"max_chars":4000,"form":"native"{page}}}"#
+            ))
+            .unwrap()
+        };
         assert!(skills("").validate().is_ok());
         assert_eq!(skills("").file_page_chars, None);
         assert!(skills(r#","file_page_chars":512"#).validate().is_ok());
         assert!(skills(r#","file_page_chars":65536"#).validate().is_ok());
         for refused in [0, 511, 65_537] {
-            let error = skills(&format!(r#","file_page_chars":{refused}"#)).validate().unwrap_err();
-            assert!(error.contains("file_page_chars must be between 512 and 65536"), "{error}");
+            let error = skills(&format!(r#","file_page_chars":{refused}"#))
+                .validate()
+                .unwrap_err();
+            assert!(
+                error.contains("file_page_chars must be between 512 and 65536"),
+                "{error}"
+            );
         }
-        assert!(!serde_json::to_string(&skills("")).unwrap().contains("file_page_chars"), "absent stays absent in the Job's profile");
+        assert!(
+            !serde_json::to_string(&skills(""))
+                .unwrap()
+                .contains("file_page_chars"),
+            "absent stays absent in the Job's profile"
+        );
     }
 }

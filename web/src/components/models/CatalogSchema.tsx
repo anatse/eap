@@ -18,6 +18,8 @@ export const ROLE_TONE: Record<Role, string> = {
   explore: "border-sky-500/60 text-sky-600 dark:text-sky-300",
   propose: "border-violet-500/60 text-violet-600 dark:text-violet-300",
   coding: "border-amber-500/60 text-amber-600 dark:text-amber-300",
+  reviewer: "border-emerald-500/60 text-emerald-600 dark:text-emerald-300",
+  supervisor: "border-teal-500/60 text-teal-600 dark:text-teal-300",
 };
 
 export function RoleChip({ role, dim }: { role: string; dim?: boolean }) {

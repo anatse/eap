@@ -47,7 +47,10 @@ pub mod code_chunks;
 
 use async_trait::async_trait;
 use common::{Error, Oid, RepoId, Result};
-use metadata::{CommitIndexRepository, IndexedCommit, MergeRequest, MergeRequestRepository, MrReview, MrReviewRepository, TaskReference, TaskReferenceRepository};
+use metadata::{
+    CommitIndexRepository, IndexedCommit, MergeRequest, MergeRequestRepository, MrReview,
+    MrReviewRepository, TaskReference, TaskReferenceRepository,
+};
 use protobuf::Message;
 use scip::types::{Index, SymbolRole};
 use sqlx::PgPool;
@@ -92,8 +95,14 @@ impl CodeIntelIndex {
     /// the same discipline `commit_index`/P2-6 already established for
     /// an analogous read-model. Returns the number of occurrences
     /// stored.
-    pub async fn index_scip_bytes(&self, repo_id: RepoId, commit_sha: &str, scip_bytes: &[u8]) -> Result<usize> {
-        let index = Index::parse_from_bytes(scip_bytes).map_err(|e| Error::InvalidInput(format!("failed to parse SCIP index: {e}")))?;
+    pub async fn index_scip_bytes(
+        &self,
+        repo_id: RepoId,
+        commit_sha: &str,
+        scip_bytes: &[u8],
+    ) -> Result<usize> {
+        let index = Index::parse_from_bytes(scip_bytes)
+            .map_err(|e| Error::InvalidInput(format!("failed to parse SCIP index: {e}")))?;
 
         // Phase 8, 8d-3 (plan §10.14): `relative_path` is set by whoever
         // uploaded the index, and it participates in path-glob matching
@@ -105,8 +114,13 @@ impl CodeIntelIndex {
         // one intact, the same `3-S4` discipline a malformed protobuf
         // already gets.
         for doc in &index.documents {
-            if doc.relative_path.starts_with('/') || doc.relative_path.split('/').any(|segment| segment == "..") {
-                return Err(Error::InvalidInput(format!("document path {:?} is absolute or contains '..'", doc.relative_path)));
+            if doc.relative_path.starts_with('/')
+                || doc.relative_path.split('/').any(|segment| segment == "..")
+            {
+                return Err(Error::InvalidInput(format!(
+                    "document path {:?} is absolute or contains '..'",
+                    doc.relative_path
+                )));
             }
         }
 
@@ -116,7 +130,9 @@ impl CodeIntelIndex {
                 if occ.symbol.is_empty() {
                     continue;
                 }
-                let Some((start_line, start_char, end_line, end_char)) = normalize_range(&occ.range) else {
+                let Some((start_line, start_char, end_line, end_char)) =
+                    normalize_range(&occ.range)
+                else {
                     continue;
                 };
                 let is_definition = occ.symbol_roles & (SymbolRole::Definition as i32) != 0;
@@ -125,20 +141,51 @@ impl CodeIntelIndex {
                 // model) -- a plain reference occurrence has no display
                 // name of its own, so this is `None` far more often than
                 // `Some`, by design, not a bug.
-                let display_name =
-                    doc.symbols.iter().find(|s| s.symbol == occ.symbol).map(|s| s.display_name.clone()).filter(|n| !n.is_empty());
-                rows.push((occ.symbol.clone(), display_name, doc.relative_path.clone(), is_definition, start_line, start_char, end_line, end_char));
+                let display_name = doc
+                    .symbols
+                    .iter()
+                    .find(|s| s.symbol == occ.symbol)
+                    .map(|s| s.display_name.clone())
+                    .filter(|n| !n.is_empty());
+                rows.push((
+                    occ.symbol.clone(),
+                    display_name,
+                    doc.relative_path.clone(),
+                    is_definition,
+                    start_line,
+                    start_char,
+                    end_line,
+                    end_char,
+                ));
             }
         }
 
-        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start transaction: {e}")))?;
+        let mut tx = self
+            .db_pool
+            .begin()
+            .await
+            .map_err(|e| Error::Other(format!("failed to start transaction: {e}")))?;
         sqlx::query("DELETE FROM code_symbol_occurrence WHERE repo_id = $1 AND commit_sha = $2")
             .bind(repo_id.as_uuid())
             .bind(commit_sha)
             .execute(&mut *tx)
             .await
-            .map_err(|e| Error::Other(format!("failed to clear the prior index for this commit: {e}")))?;
-        for (symbol, display_name, relative_path, is_definition, start_line, start_char, end_line, end_char) in &rows {
+            .map_err(|e| {
+                Error::Other(format!(
+                    "failed to clear the prior index for this commit: {e}"
+                ))
+            })?;
+        for (
+            symbol,
+            display_name,
+            relative_path,
+            is_definition,
+            start_line,
+            start_char,
+            end_line,
+            end_char,
+        ) in &rows
+        {
             sqlx::query(
                 "INSERT INTO code_symbol_occurrence \
                  (repo_id, commit_sha, symbol, display_name, relative_path, is_definition, start_line, start_char, end_line, end_char) \
@@ -158,7 +205,9 @@ impl CodeIntelIndex {
             .await
             .map_err(|e| Error::Other(format!("failed to store an occurrence: {e}")))?;
         }
-        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the index: {e}")))?;
+        tx.commit()
+            .await
+            .map_err(|e| Error::Other(format!("failed to commit the index: {e}")))?;
 
         Ok(rows.len())
     }
@@ -172,7 +221,12 @@ impl CodeIntelIndex {
     /// precise one. `only_definitions` narrows to definition sites only
     /// (`SymbolRole::Definition`); `false` returns every occurrence,
     /// definitions included — the practical shape of "find references."
-    pub async fn find_occurrences(&self, repo_id: RepoId, query: &str, only_definitions: bool) -> Result<Vec<Occurrence>> {
+    pub async fn find_occurrences(
+        &self,
+        repo_id: RepoId,
+        query: &str,
+        only_definitions: bool,
+    ) -> Result<Vec<Occurrence>> {
         let like_pattern = format!("%{query}%");
         let rows: Vec<Occurrence> = if only_definitions {
             sqlx::query_as(
@@ -212,7 +266,11 @@ impl CodeIntelIndex {
     /// symbol/name-search shape built for a human or agent typing a query,
     /// not a caller that already knows exactly which commit it's checking
     /// and wants everything.
-    pub async fn list_occurrences_for_commit(&self, repo_id: RepoId, commit_sha: &str) -> Result<Vec<Occurrence>> {
+    pub async fn list_occurrences_for_commit(
+        &self,
+        repo_id: RepoId,
+        commit_sha: &str,
+    ) -> Result<Vec<Occurrence>> {
         let rows: Vec<Occurrence> = sqlx::query_as(
             "SELECT symbol, display_name, relative_path, is_definition, start_line, start_char, end_line, end_char \
              FROM code_symbol_occurrence \
@@ -262,8 +320,18 @@ pub struct DecisionRecord {
 // convert by hand" shape `crates/metadata`'s own repositories already use
 // (e.g. `merge_request.rs::row_to_mr`), reused here rather than inventing
 // a different pattern for this crate's own new table.
-type DecisionRecordRow =
-    (Uuid, Uuid, String, String, String, Option<String>, Option<Uuid>, chrono::DateTime<chrono::Utc>, String, Option<f32>);
+type DecisionRecordRow = (
+    Uuid,
+    Uuid,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<Uuid>,
+    chrono::DateTime<chrono::Utc>,
+    String,
+    Option<f32>,
+);
 
 fn row_to_decision_record(row: DecisionRecordRow) -> Result<DecisionRecord> {
     Ok(DecisionRecord {
@@ -323,7 +391,13 @@ impl RationaleGraph {
         mr_reviews: Arc<dyn MrReviewRepository>,
         task_references: Arc<dyn TaskReferenceRepository>,
     ) -> Self {
-        Self { db_pool, commit_index, merge_requests, mr_reviews, task_references }
+        Self {
+            db_pool,
+            commit_index,
+            merge_requests,
+            mr_reviews,
+            task_references,
+        }
     }
 
     /// `commit_sha`/`mr_id`: at least one must be `Some` -- mirrors
@@ -348,7 +422,9 @@ impl RationaleGraph {
         confidence: Option<f32>,
     ) -> Result<DecisionRecord> {
         if commit_sha.is_none() && mr_id.is_none() {
-            return Err(Error::InvalidInput("a decision record must attach to a commit_sha, an mr_id, or both".to_string()));
+            return Err(Error::InvalidInput(
+                "a decision record must attach to a commit_sha, an mr_id, or both".to_string(),
+            ));
         }
         let row: DecisionRecordRow = sqlx::query_as(
             "INSERT INTO decision_record (id, repo_id, title, body, author_subject, commit_sha, mr_id, author_kind, confidence) \
@@ -377,21 +453,42 @@ impl RationaleGraph {
     /// [`MergeRequestRepository::find_by_merge_commit`]) -- that MR's
     /// reviews, its own decision records, and `sha`'s task references
     /// (via [`TaskReferenceRepository::list_references`]).
-    pub async fn rationale_for_commit(&self, repo_id: RepoId, sha: &Oid) -> Result<RationaleBundle> {
+    pub async fn rationale_for_commit(
+        &self,
+        repo_id: RepoId,
+        sha: &Oid,
+    ) -> Result<RationaleBundle> {
         let commit = self.commit_index.get_commit(repo_id, sha).await?;
         let decision_records = self.decision_records_for_commit(repo_id, sha).await?;
         let task_references = self.task_references.list_references(repo_id, sha).await?;
 
-        let merge_request = self.merge_requests.find_by_merge_commit(repo_id, sha).await?;
+        let merge_request = self
+            .merge_requests
+            .find_by_merge_commit(repo_id, sha)
+            .await?;
         let (mr_reviews, mr_decision_records) = match &merge_request {
-            Some(mr) => (self.mr_reviews.list_reviews(mr.id).await?, self.decision_records_for_mr(mr.id).await?),
+            Some(mr) => (
+                self.mr_reviews.list_reviews(mr.id).await?,
+                self.decision_records_for_mr(mr.id).await?,
+            ),
             None => (Vec::new(), Vec::new()),
         };
 
-        Ok(RationaleBundle { commit, decision_records, merge_request, mr_reviews, mr_decision_records, task_references })
+        Ok(RationaleBundle {
+            commit,
+            decision_records,
+            merge_request,
+            mr_reviews,
+            mr_decision_records,
+            task_references,
+        })
     }
 
-    async fn decision_records_for_commit(&self, repo_id: RepoId, sha: &Oid) -> Result<Vec<DecisionRecord>> {
+    async fn decision_records_for_commit(
+        &self,
+        repo_id: RepoId,
+        sha: &Oid,
+    ) -> Result<Vec<DecisionRecord>> {
         let rows: Vec<DecisionRecordRow> = sqlx::query_as(
             "SELECT id, repo_id, title, body, author_subject, commit_sha, mr_id, created_at, author_kind, confidence \
              FROM decision_record WHERE repo_id = $1 AND commit_sha = $2 ORDER BY created_at",
@@ -488,7 +585,9 @@ impl FastEmbedEmbedder {
     /// a mounted volume; this constructor never contacts Hugging Face and
     /// never creates a cache as a side effect.
     pub fn new(model_dir: std::path::PathBuf) -> Result<Self> {
-        let threads = std::thread::available_parallelism().map(|parallelism| parallelism.get().min(4)).unwrap_or(1);
+        let threads = std::thread::available_parallelism()
+            .map(|parallelism| parallelism.get().min(4))
+            .unwrap_or(1);
         Self::new_with_intra_threads(model_dir, threads)
     }
 
@@ -498,7 +597,10 @@ impl FastEmbedEmbedder {
     /// makes a background backfill look like a memory leak.  The server
     /// supplies this from `APP_EMBEDDING_INTRA_THREADS` so deployments can
     /// choose the throughput/memory trade-off for their own node size.
-    pub fn new_with_intra_threads(model_dir: std::path::PathBuf, intra_threads: usize) -> Result<Self> {
+    pub fn new_with_intra_threads(
+        model_dir: std::path::PathBuf,
+        intra_threads: usize,
+    ) -> Result<Self> {
         Self::new_with_options(model_dir, intra_threads, 1)
     }
 
@@ -508,9 +610,16 @@ impl FastEmbedEmbedder {
     /// is shaped by each dynamic batch, retaining a high-water mark when file
     /// lengths vary. The server exposes this as a deployment setting so a
     /// larger node may trade memory headroom for throughput deliberately.
-    pub fn new_with_options(model_dir: std::path::PathBuf, intra_threads: usize, batch_size: usize) -> Result<Self> {
+    pub fn new_with_options(
+        model_dir: std::path::PathBuf,
+        intra_threads: usize,
+        batch_size: usize,
+    ) -> Result<Self> {
         let model = load_local_embedding_model(&model_dir, intra_threads.max(1))?;
-        Ok(Self { model: Arc::new(std::sync::Mutex::new(model)), batch_size: batch_size.max(1) })
+        Ok(Self {
+            model: Arc::new(std::sync::Mutex::new(model)),
+            batch_size: batch_size.max(1),
+        })
     }
 }
 
@@ -520,7 +629,10 @@ impl FastEmbedEmbedder {
 /// the four tokenizer JSON files at its root. Every file is read explicitly,
 /// so a partial mount fails with the missing filename instead of triggering a
 /// hidden network download.
-fn load_local_embedding_model(model_dir: &Path, intra_threads: usize) -> Result<fastembed::TextEmbedding> {
+fn load_local_embedding_model(
+    model_dir: &Path,
+    intra_threads: usize,
+) -> Result<fastembed::TextEmbedding> {
     configure_onnx_runtime(intra_threads);
 
     fn read_required(model_dir: &Path, candidates: &[&str], label: &str) -> Result<Vec<u8>> {
@@ -529,7 +641,12 @@ fn load_local_embedding_model(model_dir: &Path, intra_threads: usize) -> Result<
             match std::fs::read(&path) {
                 Ok(bytes) => return Ok(bytes),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(Error::Other(format!("failed to read embedding model bundle file {}: {error}", path.display()))),
+                Err(error) => {
+                    return Err(Error::Other(format!(
+                        "failed to read embedding model bundle file {}: {error}",
+                        path.display()
+                    )));
+                }
             }
         }
         Err(Error::Other(format!(
@@ -540,18 +657,34 @@ fn load_local_embedding_model(model_dir: &Path, intra_threads: usize) -> Result<
     }
 
     let model = fastembed::UserDefinedEmbeddingModel::new(
-        read_required(model_dir, &["onnx/model.onnx", "model.onnx"], "the ONNX model")?,
+        read_required(
+            model_dir,
+            &["onnx/model.onnx", "model.onnx"],
+            "the ONNX model",
+        )?,
         fastembed::TokenizerFiles {
             tokenizer_file: read_required(model_dir, &["tokenizer.json"], "tokenizer.json")?,
             config_file: read_required(model_dir, &["config.json"], "config.json")?,
-            special_tokens_map_file: read_required(model_dir, &["special_tokens_map.json"], "special_tokens_map.json")?,
-            tokenizer_config_file: read_required(model_dir, &["tokenizer_config.json"], "tokenizer_config.json")?,
+            special_tokens_map_file: read_required(
+                model_dir,
+                &["special_tokens_map.json"],
+                "special_tokens_map.json",
+            )?,
+            tokenizer_config_file: read_required(
+                model_dir,
+                &["tokenizer_config.json"],
+                "tokenizer_config.json",
+            )?,
         },
     )
     .with_pooling(fastembed::Pooling::Mean);
     let options = fastembed::InitOptionsUserDefined::new().with_intra_threads(intra_threads);
-    fastembed::TextEmbedding::try_new_from_user_defined(model, options)
-        .map_err(|error| Error::Other(format!("failed to load the local embedding model bundle at {}: {error}", model_dir.display())))
+    fastembed::TextEmbedding::try_new_from_user_defined(model, options).map_err(|error| {
+        Error::Other(format!(
+            "failed to load the local embedding model bundle at {}: {error}",
+            model_dir.display()
+        ))
+    })
 }
 
 /// Configure the process-global ONNX Runtime pool before fastembed creates its
@@ -561,7 +694,9 @@ fn load_local_embedding_model(model_dir: &Path, intra_threads: usize) -> Result<
 fn configure_onnx_runtime(intra_threads: usize) {
     static CONFIGURED: std::sync::Once = std::sync::Once::new();
     CONFIGURED.call_once(|| {
-        let options = match ort::environment::GlobalThreadPoolOptions::default().with_intra_threads(intra_threads.max(1)) {
+        let options = match ort::environment::GlobalThreadPoolOptions::default()
+            .with_intra_threads(intra_threads.max(1))
+        {
             Ok(options) => options,
             Err(error) => {
                 tracing::warn!(%error, "failed to configure ONNX Runtime intra-op thread pool");
@@ -607,7 +742,9 @@ const ESTIMATED_BYTES_PER_TOKEN: usize = 2;
 
 /// How many token positions one passage will occupy in an inference chunk.
 fn estimated_tokens(text: &str) -> usize {
-    text.len().div_ceil(ESTIMATED_BYTES_PER_TOKEN).clamp(1, EMBEDDING_MAX_SEQUENCE_TOKENS)
+    text.len()
+        .div_ceil(ESTIMATED_BYTES_PER_TOKEN)
+        .clamp(1, EMBEDDING_MAX_SEQUENCE_TOKENS)
 }
 
 /// Splits `texts` into the inference chunks `fastembed` should actually be
@@ -685,19 +822,29 @@ fn plan_inference_batches(texts: &[String], batch_size: usize) -> Vec<Vec<usize>
 /// returning.
 fn restore_caller_order(order: &[usize], embedded: Vec<Vec<f32>>) -> Result<Vec<Vec<f32>>> {
     if embedded.len() != order.len() {
-        return Err(Error::Other(format!("embedding model returned {} vectors for {} passages", embedded.len(), order.len())));
+        return Err(Error::Other(format!(
+            "embedding model returned {} vectors for {} passages",
+            embedded.len(),
+            order.len()
+        )));
     }
-    let mut restored: Vec<Option<Vec<f32>>> = std::iter::repeat_with(|| None).take(order.len()).collect();
+    let mut restored: Vec<Option<Vec<f32>>> =
+        std::iter::repeat_with(|| None).take(order.len()).collect();
     for (position, embedding) in order.iter().zip(embedded) {
         let Some(slot) = restored.get_mut(*position) else {
-            return Err(Error::Other(format!("embedding order index {position} is out of range for {} passages", order.len())));
+            return Err(Error::Other(format!(
+                "embedding order index {position} is out of range for {} passages",
+                order.len()
+            )));
         };
         *slot = Some(embedding);
     }
     restored
         .into_iter()
         .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| Error::Other("embedding order did not cover every passage exactly once".to_string()))
+        .ok_or_else(|| {
+            Error::Other("embedding order did not cover every passage exactly once".to_string())
+        })
 }
 
 #[async_trait]
@@ -711,7 +858,9 @@ impl Embedder for FastEmbedEmbedder {
         // CPU-bound work in an async context needs regardless of how
         // fast a small batch usually is.
         tokio::task::spawn_blocking(move || {
-            let mut model = model.lock().map_err(|_| Error::Other("embedding model mutex poisoned".to_string()))?;
+            let mut model = model
+                .lock()
+                .map_err(|_| Error::Other("embedding model mutex poisoned".to_string()))?;
             // Chunking is done here, not delegated to `fastembed`'s own
             // count-based `chunks(batch_size)` -- see
             // `plan_inference_batches` for why a count is the wrong unit and
@@ -722,9 +871,14 @@ impl Embedder for FastEmbedEmbedder {
             let mut order: Vec<usize> = Vec::with_capacity(texts.len());
             let mut embedded: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
             for chunk in plan {
-                let refs: Vec<&str> = chunk.iter().filter_map(|&index| texts.get(index).map(String::as_str)).collect();
+                let refs: Vec<&str> = chunk
+                    .iter()
+                    .filter_map(|&index| texts.get(index).map(String::as_str))
+                    .collect();
                 let chunk_size = refs.len();
-                let mut vectors = model.embed(refs, Some(chunk_size.max(1))).map_err(|e| Error::Other(format!("embedding failed: {e}")))?;
+                let mut vectors = model
+                    .embed(refs, Some(chunk_size.max(1)))
+                    .map_err(|e| Error::Other(format!("embedding failed: {e}")))?;
                 embedded.append(&mut vectors);
                 order.extend(chunk);
             }
@@ -859,7 +1013,13 @@ pub trait VectorIndex: Send + Sync {
     /// just a stored column -- two models' vectors for the same
     /// `(repo_id, sha)` coexist rather than one silently overwriting the
     /// other, which is what makes a safe re-embed (NF-38) possible.
-    async fn upsert_commit_embedding(&self, repo_id: RepoId, sha: &str, model_id: &str, embedding: &[f32]) -> Result<()>;
+    async fn upsert_commit_embedding(
+        &self,
+        repo_id: RepoId,
+        sha: &str,
+        model_id: &str,
+        embedding: &[f32],
+    ) -> Result<()>;
 
     /// Nearest neighbors by cosine distance, ascending (closest first),
     /// narrowed to one repository (ACL-filtering happens one layer up,
@@ -869,7 +1029,13 @@ pub trait VectorIndex: Send + Sync {
     /// one model's vectors would return silently meaningless cross-model
     /// cosine distances -- always pass the *querying* embedder's own
     /// `model_id()`, never a caller-supplied one.
-    async fn search_commits(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticHit>>;
+    async fn search_commits(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<SemanticHit>>;
 }
 
 pub struct PgVectorIndex {
@@ -954,7 +1120,11 @@ impl PgVectorIndex {
     /// the two ways an unchanged blob can legitimately need re-embedding.
     /// [`Self::projection_is_current`] keeps its stricter whole-identity
     /// semantics for the projections whose entity really is a commit.
-    pub async fn file_coverage_snapshot(&self, repo_id: RepoId, model_id: &str) -> Result<HashMap<String, String>> {
+    pub async fn file_coverage_snapshot(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+    ) -> Result<HashMap<String, String>> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT entity_key, source_blob_oid FROM semantic_projection_coverage
              WHERE projection = $1 AND repo_id = $2 AND model_id = $3 AND schema_version = $4
@@ -966,7 +1136,11 @@ impl PgVectorIndex {
         .bind(SEMANTIC_PROJECTION_SCHEMA_VERSION)
         .fetch_all(&self.db_pool)
         .await
-        .map_err(|e| Error::Other(format!("failed to read semantic file projection coverage: {e}")))?;
+        .map_err(|e| {
+            Error::Other(format!(
+                "failed to read semantic file projection coverage: {e}"
+            ))
+        })?;
         Ok(rows.into_iter().collect())
     }
 
@@ -1008,7 +1182,15 @@ impl PgVectorIndex {
     /// Stores the embedding for the current content of one path. Replaying
     /// a push is safe: `(repo, path, model)` is the file-content identity,
     /// while `blob_oid` tells readers which exact content was embedded.
-    pub async fn upsert_file_embedding(&self, repo_id: RepoId, path: &str, source_sha: &str, blob_oid: &str, model_id: &str, embedding: &[f32]) -> Result<()> {
+    pub async fn upsert_file_embedding(
+        &self,
+        repo_id: RepoId,
+        path: &str,
+        source_sha: &str,
+        blob_oid: &str,
+        model_id: &str,
+        embedding: &[f32],
+    ) -> Result<()> {
         let vector = pgvector::Vector::from(embedding.to_vec());
         sqlx::query(
             "INSERT INTO file_embedding (repo_id, path, blob_oid, model_id, embedding) VALUES ($1, $2, $3, $4, $5) \
@@ -1022,7 +1204,15 @@ impl PgVectorIndex {
         .execute(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to store a file embedding: {e}")))?;
-        self.record_projection_coverage(PROJECTION_FILES, repo_id, path, Some(source_sha), Some(blob_oid), model_id).await
+        self.record_projection_coverage(
+            PROJECTION_FILES,
+            repo_id,
+            path,
+            Some(source_sha),
+            Some(blob_oid),
+            model_id,
+        )
+        .await
     }
 
     /// Removes all model versions of a path after a Git deletion.
@@ -1042,22 +1232,39 @@ impl PgVectorIndex {
             .bind(repo_id.as_uuid())
             .execute(&self.db_pool)
             .await
-            .map_err(|e| Error::Other(format!("failed to delete file embeddings for repository: {e}")))?;
+            .map_err(|e| {
+                Error::Other(format!(
+                    "failed to delete file embeddings for repository: {e}"
+                ))
+            })?;
         Ok(())
     }
 
     /// Replaces every window of `path` with `rows`, cut from the blob `blob_oid`; coverage is recorded only
     /// after the rows are stored. A changed file leaves none of its old windows behind (a shorter file must
     /// not keep the tail of a longer one), and a retry of the same call gives the same rows.
-    pub async fn replace_code_chunks(&self, repo_id: RepoId, path: &str, source_sha: &str, blob_oid: &str, model_id: &str, rows: &[CodeChunkRow]) -> Result<()> {
-        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start a code chunk replacement: {e}")))?;
-        sqlx::query("DELETE FROM code_chunk_embedding WHERE repo_id = $1 AND path = $2 AND model_id = $3")
-            .bind(repo_id.as_uuid())
-            .bind(path)
-            .bind(model_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Error::Other(format!("failed to remove the old code chunks: {e}")))?;
+    pub async fn replace_code_chunks(
+        &self,
+        repo_id: RepoId,
+        path: &str,
+        source_sha: &str,
+        blob_oid: &str,
+        model_id: &str,
+        rows: &[CodeChunkRow],
+    ) -> Result<()> {
+        let mut tx =
+            self.db_pool.begin().await.map_err(|e| {
+                Error::Other(format!("failed to start a code chunk replacement: {e}"))
+            })?;
+        sqlx::query(
+            "DELETE FROM code_chunk_embedding WHERE repo_id = $1 AND path = $2 AND model_id = $3",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(path)
+        .bind(model_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to remove the old code chunks: {e}")))?;
         for (index, row) in rows.iter().enumerate() {
             sqlx::query(
                 "INSERT INTO code_chunk_embedding (repo_id, path, chunk_index, blob_oid, model_id, start_line, end_line, preview, is_test, embedding) \
@@ -1077,8 +1284,18 @@ impl PgVectorIndex {
             .await
             .map_err(|e| Error::Other(format!("failed to store a code chunk: {e}")))?;
         }
-        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the code chunks of {path}: {e}")))?;
-        self.record_projection_coverage(PROJECTION_CODE_CHUNKS, repo_id, path, Some(source_sha), Some(blob_oid), model_id).await
+        tx.commit().await.map_err(|e| {
+            Error::Other(format!("failed to commit the code chunks of {path}: {e}"))
+        })?;
+        self.record_projection_coverage(
+            PROJECTION_CODE_CHUNKS,
+            repo_id,
+            path,
+            Some(source_sha),
+            Some(blob_oid),
+            model_id,
+        )
+        .await
     }
 
     /// Removes the windows (and the coverage record) of a path after a Git deletion, a rename, or when the
@@ -1107,14 +1324,20 @@ impl PgVectorIndex {
             .bind(repo_id.as_uuid())
             .execute(&self.db_pool)
             .await
-            .map_err(|e| Error::Other(format!("failed to delete code chunks for repository: {e}")))?;
+            .map_err(|e| {
+                Error::Other(format!("failed to delete code chunks for repository: {e}"))
+            })?;
         Ok(())
     }
 
     /// Every file whose windows are current for this model and passage schema, as `path -> blob_oid`; the
     /// cold-start backfill skips a file whose blob is in it. Same shape and reasons as
     /// [`Self::file_coverage_snapshot`].
-    pub async fn code_chunk_coverage_snapshot(&self, repo_id: RepoId, model_id: &str) -> Result<HashMap<String, String>> {
+    pub async fn code_chunk_coverage_snapshot(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+    ) -> Result<HashMap<String, String>> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT entity_key, source_blob_oid FROM semantic_projection_coverage
              WHERE projection = $1 AND repo_id = $2 AND model_id = $3 AND schema_version = $4
@@ -1132,19 +1355,50 @@ impl PgVectorIndex {
 
     /// The windows of code nearest to the query by cosine distance, at most `per_file` of any one file (a
     /// long file whose windows are all near must not fill the answer), nearest first.
-    pub async fn search_code_chunks(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64, per_file: i64, include_tests: bool) -> Result<Vec<SemanticCodeHit>> {
-        self.search_code_chunks_in(&[repo_id], model_id, query_embedding, limit, per_file, include_tests).await
+    pub async fn search_code_chunks(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+        per_file: i64,
+        include_tests: bool,
+    ) -> Result<Vec<SemanticCodeHit>> {
+        self.search_code_chunks_in(
+            &[repo_id],
+            model_id,
+            query_embedding,
+            limit,
+            per_file,
+            include_tests,
+        )
+        .await
     }
 
     /// The same search over several repositories in one query: the caller passes only the repositories it may read,
     /// and the repository filter and the `LIMIT` are in the same SQL, so a repository outside the list never competes for a place.
-    pub async fn search_code_chunks_in(&self, repo_ids: &[RepoId], model_id: &str, query_embedding: &[f32], limit: i64, per_file: i64, include_tests: bool) -> Result<Vec<SemanticCodeHit>> {
+    pub async fn search_code_chunks_in(
+        &self,
+        repo_ids: &[RepoId],
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+        per_file: i64,
+        include_tests: bool,
+    ) -> Result<Vec<SemanticCodeHit>> {
         let vector = pgvector::Vector::from(query_embedding.to_vec());
         // The HNSW index is approximate and the repository filter is applied after it: with the default search
         // width (40) the true nearest window of a repository can be missed, which a search over thousands of
         // similar windows of code does see. A wider search for this query only.
-        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start a code chunk search: {e}")))?;
-        sqlx::query("SET LOCAL hnsw.ef_search = 400").execute(&mut *tx).await.map_err(|e| Error::Other(format!("failed to widen the vector search: {e}")))?;
+        let mut tx = self
+            .db_pool
+            .begin()
+            .await
+            .map_err(|e| Error::Other(format!("failed to start a code chunk search: {e}")))?;
+        sqlx::query("SET LOCAL hnsw.ef_search = 400")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to widen the vector search: {e}")))?;
         type CodeHitRow = (Uuid, String, String, i32, i32, String, bool, f64);
         let rows: Vec<CodeHitRow> = sqlx::query_as(
             "SELECT repo_id, path, blob_oid, start_line, end_line, preview, is_test, distance FROM (
@@ -1163,16 +1417,41 @@ impl PgVectorIndex {
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| Error::Other(format!("failed to search code chunks: {e}")))?;
-        tx.commit().await.map_err(|e| Error::Other(format!("failed to finish a code chunk search: {e}")))?;
-        Ok(rows.into_iter().map(|(repo_id, path, blob_oid, start_line, end_line, preview, is_test, distance)| SemanticCodeHit { repo_id: RepoId::new(repo_id), path, blob_oid, start_line, end_line, preview, is_test, distance }).collect())
+        tx.commit()
+            .await
+            .map_err(|e| Error::Other(format!("failed to finish a code chunk search: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(repo_id, path, blob_oid, start_line, end_line, preview, is_test, distance)| {
+                    SemanticCodeHit {
+                        repo_id: RepoId::new(repo_id),
+                        path,
+                        blob_oid,
+                        start_line,
+                        end_line,
+                        preview,
+                        is_test,
+                        distance,
+                    }
+                },
+            )
+            .collect())
     }
 
     /// Finds current-file embeddings by cosine distance. ACL filtering is
     /// intentionally left to the MCP/API caller, exactly as for commit
     /// semantic search; this store has no authorization context.
     /// Finds current-file embeddings of one repository; see `search_files_in`.
-    pub async fn search_files(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticFileHit>> {
-        self.search_files_in(&[repo_id], model_id, query_embedding, limit).await
+    pub async fn search_files(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<SemanticFileHit>> {
+        self.search_files_in(&[repo_id], model_id, query_embedding, limit)
+            .await
     }
 
     /// The same search over several repositories in one query: the caller passes only the repositories it may read,
@@ -1196,14 +1475,22 @@ impl PgVectorIndex {
         .fetch_all(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to search file embeddings: {e}")))?;
-        Ok(rows.into_iter().map(|(repo_id, path, blob_oid, distance)| SemanticFileHit { repo_id: RepoId::new(repo_id), path, blob_oid, distance }).collect())
+        Ok(rows
+            .into_iter()
+            .map(|(repo_id, path, blob_oid, distance)| SemanticFileHit {
+                repo_id: RepoId::new(repo_id),
+                path,
+                blob_oid,
+                distance,
+            })
+            .collect())
     }
 
     /// Upserts the latest searchable representation of an MR. The model is
     /// part of the identity so re-embedding during a model migration never
     /// compares vectors from different spaces.
     #[allow(clippy::too_many_arguments)] // one production call site per indexer; a params-struct would just move the same field count into a second type the caller still fills in by hand.
-pub async fn upsert_merge_request_embedding(
+    pub async fn upsert_merge_request_embedding(
         &self,
         mr_id: Uuid,
         repo_id: RepoId,
@@ -1230,14 +1517,29 @@ pub async fn upsert_merge_request_embedding(
         .execute(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to store a Merge Request embedding: {e}")))?;
-        self.record_projection_coverage(PROJECTION_MERGE_REQUESTS, repo_id, &mr_id.to_string(), source_sha, None, model_id).await
+        self.record_projection_coverage(
+            PROJECTION_MERGE_REQUESTS,
+            repo_id,
+            &mr_id.to_string(),
+            source_sha,
+            None,
+            model_id,
+        )
+        .await
     }
 
     /// Semantic nearest-neighbor search over MR title and description,
     /// scoped to one repository. Authorization belongs to the caller.
     /// Finds Merge Request embeddings of one repository; see `search_merge_requests_in`.
-    pub async fn search_merge_requests(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticMergeRequestHit>> {
-        self.search_merge_requests_in(&[repo_id], model_id, query_embedding, limit).await
+    pub async fn search_merge_requests(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<SemanticMergeRequestHit>> {
+        self.search_merge_requests_in(&[repo_id], model_id, query_embedding, limit)
+            .await
     }
 
     /// The same search over several repositories in one query: the caller passes only the repositories it may read,
@@ -1264,14 +1566,18 @@ pub async fn upsert_merge_request_embedding(
         .map_err(|e| Error::Other(format!("failed to search Merge Request embeddings: {e}")))?;
         Ok(rows
             .into_iter()
-            .map(|(repo_id, mr_id, title, description, source_sha, distance)| SemanticMergeRequestHit {
-                repo_id: RepoId::new(repo_id),
-                mr_id,
-                title,
-                description,
-                source_sha,
-                distance,
-            })
+            .map(
+                |(repo_id, mr_id, title, description, source_sha, distance)| {
+                    SemanticMergeRequestHit {
+                        repo_id: RepoId::new(repo_id),
+                        mr_id,
+                        title,
+                        description,
+                        source_sha,
+                        distance,
+                    }
+                },
+            )
             .collect())
     }
 
@@ -1279,7 +1585,7 @@ pub async fn upsert_merge_request_embedding(
     /// requirement row is content-addressed by the spec importer, while the
     /// model remains part of the vector identity for safe re-embedding.
     #[allow(clippy::too_many_arguments)] // one production call site per indexer; a params-struct would just move the same field count into a second type the caller still fills in by hand.
-pub async fn upsert_spec_requirement_embedding(
+    pub async fn upsert_spec_requirement_embedding(
         &self,
         requirement_id: Uuid,
         repo_id: RepoId,
@@ -1310,14 +1616,29 @@ pub async fn upsert_spec_requirement_embedding(
         .execute(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to store an OpenSpec requirement embedding: {e}")))?;
-        self.record_projection_coverage(PROJECTION_SPEC_REQUIREMENTS, repo_id, &requirement_id.to_string(), Some(source_sha), None, model_id).await
+        self.record_projection_coverage(
+            PROJECTION_SPEC_REQUIREMENTS,
+            repo_id,
+            &requirement_id.to_string(),
+            Some(source_sha),
+            None,
+            model_id,
+        )
+        .await
     }
 
     /// Finds OpenSpec requirements by meaning in one repository. ACL
     /// filtering is intentionally performed by the MCP caller.
     /// Finds OpenSpec requirement embeddings of one repository; see `search_spec_requirements_in`.
-    pub async fn search_spec_requirements(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticSpecRequirementHit>> {
-        self.search_spec_requirements_in(&[repo_id], model_id, query_embedding, limit).await
+    pub async fn search_spec_requirements(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<SemanticSpecRequirementHit>> {
+        self.search_spec_requirements_in(&[repo_id], model_id, query_embedding, limit)
+            .await
     }
 
     /// The same search over several repositories in one query: the caller passes only the repositories it may read,
@@ -1346,16 +1667,27 @@ pub async fn upsert_spec_requirement_embedding(
         .map_err(|e| Error::Other(format!("failed to search OpenSpec requirement embeddings: {e}")))?;
         Ok(rows
             .into_iter()
-            .map(|(repo_id, requirement_id, capability_key, requirement_key, name, text, source_sha, distance)| SemanticSpecRequirementHit {
-                repo_id: RepoId::new(repo_id),
-                requirement_id,
-                capability_key,
-                requirement_key,
-                name,
-                text,
-                source_sha,
-                distance,
-            })
+            .map(
+                |(
+                    repo_id,
+                    requirement_id,
+                    capability_key,
+                    requirement_key,
+                    name,
+                    text,
+                    source_sha,
+                    distance,
+                )| SemanticSpecRequirementHit {
+                    repo_id: RepoId::new(repo_id),
+                    requirement_id,
+                    capability_key,
+                    requirement_key,
+                    name,
+                    text,
+                    source_sha,
+                    distance,
+                },
+            )
             .collect())
     }
 
@@ -1363,7 +1695,7 @@ pub async fn upsert_spec_requirement_embedding(
     /// element row id is stable across reimports when architecture.yaml
     /// carries a stable_id, and the model stays part of the vector identity.
     #[allow(clippy::too_many_arguments)] // one production call site per indexer; a params-struct would just move the same field count into a second type the caller still fills in by hand.
-pub async fn upsert_architecture_element_embedding(
+    pub async fn upsert_architecture_element_embedding(
         &self,
         element_id: Uuid,
         repo_id: RepoId,
@@ -1392,13 +1724,28 @@ pub async fn upsert_architecture_element_embedding(
         .execute(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to store an architecture element embedding: {e}")))?;
-        self.record_projection_coverage(PROJECTION_ARCHITECTURE_ELEMENTS, repo_id, &element_id.to_string(), Some(source_sha), None, model_id).await
+        self.record_projection_coverage(
+            PROJECTION_ARCHITECTURE_ELEMENTS,
+            repo_id,
+            &element_id.to_string(),
+            Some(source_sha),
+            None,
+            model_id,
+        )
+        .await
     }
 
     /// Finds architecture model elements by meaning in one repository.
     /// Finds architecture element embeddings of one repository; see `search_architecture_elements_in`.
-    pub async fn search_architecture_elements(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticArchitectureElementHit>> {
-        self.search_architecture_elements_in(&[repo_id], model_id, query_embedding, limit).await
+    pub async fn search_architecture_elements(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<SemanticArchitectureElementHit>> {
+        self.search_architecture_elements_in(&[repo_id], model_id, query_embedding, limit)
+            .await
     }
 
     /// The same search over several repositories in one query: the caller passes only the repositories it may read,
@@ -1426,15 +1773,19 @@ pub async fn upsert_architecture_element_embedding(
         .map_err(|e| Error::Other(format!("failed to search architecture element embeddings: {e}")))?;
         Ok(rows
             .into_iter()
-            .map(|(repo_id, element_id, stable_id, name, kind, source_sha, distance)| SemanticArchitectureElementHit {
-                repo_id: RepoId::new(repo_id),
-                element_id,
-                stable_id,
-                name,
-                kind,
-                source_sha,
-                distance,
-            })
+            .map(
+                |(repo_id, element_id, stable_id, name, kind, source_sha, distance)| {
+                    SemanticArchitectureElementHit {
+                        repo_id: RepoId::new(repo_id),
+                        element_id,
+                        stable_id,
+                        name,
+                        kind,
+                        source_sha,
+                        distance,
+                    }
+                },
+            )
             .collect())
     }
 
@@ -1442,7 +1793,7 @@ pub async fn upsert_architecture_element_embedding(
     /// ordinary platform facts, so a semantic hit can be followed to the
     /// exact commit or Merge Request that motivated the decision.
     #[allow(clippy::too_many_arguments)] // one production call site per indexer; a params-struct would just move the same field count into a second type the caller still fills in by hand.
-pub async fn upsert_decision_record_embedding(
+    pub async fn upsert_decision_record_embedding(
         &self,
         decision_id: Uuid,
         repo_id: RepoId,
@@ -1475,13 +1826,28 @@ pub async fn upsert_decision_record_embedding(
         .execute(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to store a decision record embedding: {e}")))?;
-        self.record_projection_coverage(PROJECTION_DECISIONS, repo_id, &decision_id.to_string(), commit_sha, None, model_id).await
+        self.record_projection_coverage(
+            PROJECTION_DECISIONS,
+            repo_id,
+            &decision_id.to_string(),
+            commit_sha,
+            None,
+            model_id,
+        )
+        .await
     }
 
     /// Finds ADR-like decisions by meaning in one repository.
     /// Finds decision record embeddings of one repository; see `search_decision_records_in`.
-    pub async fn search_decision_records(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticDecisionRecordHit>> {
-        self.search_decision_records_in(&[repo_id], model_id, query_embedding, limit).await
+    pub async fn search_decision_records(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<SemanticDecisionRecordHit>> {
+        self.search_decision_records_in(&[repo_id], model_id, query_embedding, limit)
+            .await
     }
 
     /// The same search over several repositories in one query: the caller passes only the repositories it may read,
@@ -1494,7 +1860,17 @@ pub async fn upsert_decision_record_embedding(
         limit: i64,
     ) -> Result<Vec<SemanticDecisionRecordHit>> {
         let vector = pgvector::Vector::from(query_embedding.to_vec());
-        type DecisionRow = (Uuid, Uuid, String, String, Option<String>, Option<Uuid>, String, chrono::DateTime<chrono::Utc>, f64);
+        type DecisionRow = (
+            Uuid,
+            Uuid,
+            String,
+            String,
+            Option<String>,
+            Option<Uuid>,
+            String,
+            chrono::DateTime<chrono::Utc>,
+            f64,
+        );
         let rows: Vec<DecisionRow> = sqlx::query_as(
             "SELECT repo_id, decision_id, title, body, commit_sha, mr_id, author_kind, created_at, (embedding <=> $3) AS distance \
              FROM decision_record_embedding WHERE repo_id = ANY($1) AND model_id = $2 \
@@ -1509,24 +1885,42 @@ pub async fn upsert_decision_record_embedding(
         .map_err(|e| Error::Other(format!("failed to search decision record embeddings: {e}")))?;
         Ok(rows
             .into_iter()
-            .map(|(repo_id, decision_id, title, body, commit_sha, mr_id, author_kind, created_at, distance)| SemanticDecisionRecordHit {
-                repo_id: RepoId::new(repo_id),
-                decision_id,
-                title,
-                body,
-                commit_sha,
-                mr_id,
-                author_kind,
-                created_at,
-                distance,
-            })
+            .map(
+                |(
+                    repo_id,
+                    decision_id,
+                    title,
+                    body,
+                    commit_sha,
+                    mr_id,
+                    author_kind,
+                    created_at,
+                    distance,
+                )| SemanticDecisionRecordHit {
+                    repo_id: RepoId::new(repo_id),
+                    decision_id,
+                    title,
+                    body,
+                    commit_sha,
+                    mr_id,
+                    author_kind,
+                    created_at,
+                    distance,
+                },
+            )
             .collect())
     }
 }
 
 #[async_trait]
 impl VectorIndex for PgVectorIndex {
-    async fn upsert_commit_embedding(&self, repo_id: RepoId, sha: &str, model_id: &str, embedding: &[f32]) -> Result<()> {
+    async fn upsert_commit_embedding(
+        &self,
+        repo_id: RepoId,
+        sha: &str,
+        model_id: &str,
+        embedding: &[f32],
+    ) -> Result<()> {
         let vector = pgvector::Vector::from(embedding.to_vec());
         sqlx::query(
             "INSERT INTO commit_embedding (repo_id, sha, model_id, embedding) VALUES ($1, $2, $3, $4) \
@@ -1539,18 +1933,32 @@ impl VectorIndex for PgVectorIndex {
         .execute(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to store a commit embedding: {e}")))?;
-        self.record_projection_coverage(PROJECTION_COMMITS, repo_id, sha, Some(sha), None, model_id).await
+        self.record_projection_coverage(PROJECTION_COMMITS, repo_id, sha, Some(sha), None, model_id)
+            .await
     }
 
-    async fn search_commits(&self, repo_id: RepoId, model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticHit>> {
-        self.search_commits_in(&[repo_id], model_id, query_embedding, limit).await
+    async fn search_commits(
+        &self,
+        repo_id: RepoId,
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<SemanticHit>> {
+        self.search_commits_in(&[repo_id], model_id, query_embedding, limit)
+            .await
     }
 }
 
 impl PgVectorIndex {
     /// The same search over several repositories in one query: the caller passes only the repositories it may read,
     /// and the repository filter and the `LIMIT` are in the same SQL, so a repository outside the list never competes for a place.
-    pub async fn search_commits_in(&self, repo_ids: &[RepoId], model_id: &str, query_embedding: &[f32], limit: i64) -> Result<Vec<SemanticHit>> {
+    pub async fn search_commits_in(
+        &self,
+        repo_ids: &[RepoId],
+        model_id: &str,
+        query_embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<SemanticHit>> {
         let vector = pgvector::Vector::from(query_embedding.to_vec());
         // NF-3: `model_id = $2` is a post-filter over the HNSW ANN scan
         // (pgvector's HNSW indexes `embedding` alone, not `(embedding,
@@ -1568,7 +1976,14 @@ impl PgVectorIndex {
         .fetch_all(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to search commit embeddings: {e}")))?;
-        Ok(rows.into_iter().map(|(repo_id, sha, distance)| SemanticHit { repo_id: RepoId::new(repo_id), sha, distance }).collect())
+        Ok(rows
+            .into_iter()
+            .map(|(repo_id, sha, distance)| SemanticHit {
+                repo_id: RepoId::new(repo_id),
+                sha,
+                distance,
+            })
+            .collect())
     }
 }
 
@@ -1580,8 +1995,12 @@ impl PgVectorIndex {
 /// index shouldn't sink the rest.
 fn normalize_range(range: &[i32]) -> Option<(i32, i32, i32, i32)> {
     match range {
-        [start_line, start_char, end_char] => Some((*start_line, *start_char, *start_line, *end_char)),
-        [start_line, start_char, end_line, end_char] => Some((*start_line, *start_char, *end_line, *end_char)),
+        [start_line, start_char, end_char] => {
+            Some((*start_line, *start_char, *start_line, *end_char))
+        }
+        [start_line, start_char, end_line, end_char] => {
+            Some((*start_line, *start_char, *end_line, *end_char))
+        }
         _ => None,
     }
 }
@@ -1635,7 +2054,9 @@ mod tests {
 
         let mut index = Index::new();
         index.documents = vec![doc];
-        index.write_to_bytes().expect("a freshly built Index should always serialize")
+        index
+            .write_to_bytes()
+            .expect("a freshly built Index should always serialize")
     }
 
     #[tokio::test]
@@ -1644,20 +2065,46 @@ mod tests {
         let intel = CodeIntelIndex::new(pool.clone());
         let repo_id = make_repo(&pool).await;
 
-        let stored = intel.index_scip_bytes(repo_id, "abc123", &fixture_scip_bytes()).await.unwrap();
-        assert_eq!(stored, 2, "expected both the definition and the reference occurrence to be stored");
+        let stored = intel
+            .index_scip_bytes(repo_id, "abc123", &fixture_scip_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            stored, 2,
+            "expected both the definition and the reference occurrence to be stored"
+        );
 
-        let all = intel.find_occurrences(repo_id, "Widget", false).await.unwrap();
-        assert_eq!(all.len(), 2, "the display_name ILIKE fallback should find both occurrences of the symbol it names");
+        let all = intel
+            .find_occurrences(repo_id, "Widget", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            all.len(),
+            2,
+            "the display_name ILIKE fallback should find both occurrences of the symbol it names"
+        );
 
-        let defs_only = intel.find_occurrences(repo_id, "Widget", true).await.unwrap();
+        let defs_only = intel
+            .find_occurrences(repo_id, "Widget", true)
+            .await
+            .unwrap();
         assert_eq!(defs_only.len(), 1);
         assert!(defs_only[0].is_definition);
         assert_eq!(defs_only[0].start_line, 10);
-        assert_eq!(defs_only[0].end_line, 10, "a 3-element range's end line must be inferred equal to the start line");
+        assert_eq!(
+            defs_only[0].end_line, 10,
+            "a 3-element range's end line must be inferred equal to the start line"
+        );
 
-        let exact_symbol = intel.find_occurrences(repo_id, "rust-analyzer cargo fixture 0.0.0 Widget#", false).await.unwrap();
-        assert_eq!(exact_symbol.len(), 2, "an exact SCIP symbol string should match both occurrences directly, no ILIKE needed");
+        let exact_symbol = intel
+            .find_occurrences(repo_id, "rust-analyzer cargo fixture 0.0.0 Widget#", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            exact_symbol.len(),
+            2,
+            "an exact SCIP symbol string should match both occurrences directly, no ILIKE needed"
+        );
     }
 
     /// The real DoD, proven adversarially: re-indexing the identical
@@ -1671,11 +2118,24 @@ mod tests {
         let intel = CodeIntelIndex::new(pool.clone());
         let repo_id = make_repo(&pool).await;
 
-        intel.index_scip_bytes(repo_id, "abc123", &fixture_scip_bytes()).await.unwrap();
-        intel.index_scip_bytes(repo_id, "abc123", &fixture_scip_bytes()).await.unwrap();
+        intel
+            .index_scip_bytes(repo_id, "abc123", &fixture_scip_bytes())
+            .await
+            .unwrap();
+        intel
+            .index_scip_bytes(repo_id, "abc123", &fixture_scip_bytes())
+            .await
+            .unwrap();
 
-        let all = intel.find_occurrences(repo_id, "Widget", false).await.unwrap();
-        assert_eq!(all.len(), 2, "re-indexing the same commit must not accumulate duplicate rows");
+        let all = intel
+            .find_occurrences(repo_id, "Widget", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            all.len(),
+            2,
+            "re-indexing the same commit must not accumulate duplicate rows"
+        );
     }
 
     /// Task 8d-4b: unlike `find_occurrences`, no query string narrows the
@@ -1688,16 +2148,36 @@ mod tests {
         let intel = CodeIntelIndex::new(pool.clone());
         let repo_id = make_repo(&pool).await;
 
-        intel.index_scip_bytes(repo_id, "sha-a", &fixture_scip_bytes()).await.unwrap();
-        intel.index_scip_bytes(repo_id, "sha-b", &fixture_scip_bytes()).await.unwrap();
+        intel
+            .index_scip_bytes(repo_id, "sha-a", &fixture_scip_bytes())
+            .await
+            .unwrap();
+        intel
+            .index_scip_bytes(repo_id, "sha-b", &fixture_scip_bytes())
+            .await
+            .unwrap();
 
-        let for_a = intel.list_occurrences_for_commit(repo_id, "sha-a").await.unwrap();
-        assert_eq!(for_a.len(), 2, "both the definition and the reference occurrence for sha-a should come back, unfiltered");
+        let for_a = intel
+            .list_occurrences_for_commit(repo_id, "sha-a")
+            .await
+            .unwrap();
+        assert_eq!(
+            for_a.len(),
+            2,
+            "both the definition and the reference occurrence for sha-a should come back, unfiltered"
+        );
         assert!(for_a.iter().any(|o| o.is_definition));
         assert!(for_a.iter().any(|o| !o.is_definition));
 
-        let for_missing = intel.list_occurrences_for_commit(repo_id, "sha-nonexistent").await.unwrap();
-        assert_eq!(for_missing, vec![], "an unindexed commit has no occurrences, not an error");
+        let for_missing = intel
+            .list_occurrences_for_commit(repo_id, "sha-nonexistent")
+            .await
+            .unwrap();
+        assert_eq!(
+            for_missing,
+            vec![],
+            "an unindexed commit has no occurrences, not an error"
+        );
     }
 
     fn fixture_scip_bytes_with_path(relative_path: &str) -> Vec<u8> {
@@ -1712,7 +2192,9 @@ mod tests {
 
         let mut index = Index::new();
         index.documents = vec![doc];
-        index.write_to_bytes().expect("a freshly built Index should always serialize")
+        index
+            .write_to_bytes()
+            .expect("a freshly built Index should always serialize")
     }
 
     /// `S-25`, plan §10.14: an absolute path or a `..` segment in an
@@ -1721,20 +2203,37 @@ mod tests {
     /// checked directly, not assumed from "the whole call returned
     /// `Err`, so presumably nothing was written."
     #[tokio::test]
-    async fn an_absolute_path_or_dot_dot_in_an_uploaded_index_is_refused_and_leaves_the_previous_index_intact() {
+    async fn an_absolute_path_or_dot_dot_in_an_uploaded_index_is_refused_and_leaves_the_previous_index_intact()
+     {
         let pool = test_support::ephemeral_db_pool().await;
         let intel = CodeIntelIndex::new(pool.clone());
         let repo_id = make_repo(&pool).await;
 
-        intel.index_scip_bytes(repo_id, "good-sha", &fixture_scip_bytes()).await.unwrap();
+        intel
+            .index_scip_bytes(repo_id, "good-sha", &fixture_scip_bytes())
+            .await
+            .unwrap();
 
         for bad_path in ["/etc/passwd", "../../etc/passwd", "src/../../secret.rs"] {
-            let err = intel.index_scip_bytes(repo_id, "good-sha", &fixture_scip_bytes_with_path(bad_path)).await.unwrap_err();
-            assert!(matches!(err, Error::InvalidInput(_)), "{bad_path:?}: {err:?}");
+            let err = intel
+                .index_scip_bytes(repo_id, "good-sha", &fixture_scip_bytes_with_path(bad_path))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput(_)),
+                "{bad_path:?}: {err:?}"
+            );
         }
 
-        let all = intel.find_occurrences(repo_id, "Widget", false).await.unwrap();
-        assert_eq!(all.len(), 2, "the previous good index must be untouched by every rejected upload");
+        let all = intel
+            .find_occurrences(repo_id, "Widget", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            all.len(),
+            2,
+            "the previous good index must be untouched by every rejected upload"
+        );
     }
 
     #[tokio::test]
@@ -1744,16 +2243,26 @@ mod tests {
         let repo_a = make_repo(&pool).await;
         let repo_b = make_repo(&pool).await;
 
-        intel.index_scip_bytes(repo_a, "abc123", &fixture_scip_bytes()).await.unwrap();
+        intel
+            .index_scip_bytes(repo_a, "abc123", &fixture_scip_bytes())
+            .await
+            .unwrap();
 
-        let in_b = intel.find_occurrences(repo_b, "Widget", false).await.unwrap();
-        assert!(in_b.is_empty(), "an occurrence indexed for repo_a must never show up when querying repo_b");
+        let in_b = intel
+            .find_occurrences(repo_b, "Widget", false)
+            .await
+            .unwrap();
+        assert!(
+            in_b.is_empty(),
+            "an occurrence indexed for repo_a must never show up when querying repo_b"
+        );
     }
 
     mod rationale_graph {
         use super::*;
         use metadata::{
-            MergeRequestRepository, MrReviewRepository, PostgresCommitIndexRepository, PostgresMergeRequestRepository, PostgresMrReviewRepository,
+            MergeRequestRepository, MrReviewRepository, PostgresCommitIndexRepository,
+            PostgresMergeRequestRepository, PostgresMrReviewRepository,
             PostgresTaskReferenceRepository, ReviewState, TaskReferenceRepository,
         };
 
@@ -1806,13 +2315,28 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            g.create_decision_record(Uuid::new_v4(), repo_id, "Why this shape", "because X", "alice", Some(&sha), None, "human", None).await.unwrap();
+            g.create_decision_record(
+                Uuid::new_v4(),
+                repo_id,
+                "Why this shape",
+                "because X",
+                "alice",
+                Some(&sha),
+                None,
+                "human",
+                None,
+            )
+            .await
+            .unwrap();
 
             let bundle = g.rationale_for_commit(repo_id, &sha).await.unwrap();
             assert_eq!(bundle.commit.map(|c| c.sha), Some(sha));
             assert_eq!(bundle.decision_records.len(), 1);
             assert_eq!(bundle.decision_records[0].title, "Why this shape");
-            assert_eq!(bundle.merge_request, None, "a commit that was never a merge commit must resolve no MR");
+            assert_eq!(
+                bundle.merge_request, None,
+                "a commit that was never a merge commit must resolve no MR"
+            );
             assert!(bundle.mr_reviews.is_empty());
             assert!(bundle.mr_decision_records.is_empty());
         }
@@ -1831,14 +2355,51 @@ mod tests {
             let task_repo = PostgresTaskReferenceRepository::new(pool.clone());
             let g = graph(pool.clone());
 
-            let mr = mr_repo.create(Uuid::new_v4(), target, "main", source, "feature", "Add widget", "desc", "alice", false, None).await.unwrap();
-            let merge_sha = Oid::new("f".repeat(40)).unwrap();
-            mr_repo.merge_into(mr.id, merge_sha.clone()).await.unwrap();
-            review_repo.submit_review(Uuid::new_v4(), mr.id, "bob", ReviewState::Approved, metadata::ReviewAuthorKind::Human, None).await.unwrap();
-            task_repo.upsert_reference(Uuid::new_v4(), target, &merge_sha, "ACME-42", "acme").await.unwrap();
-            g.create_decision_record(Uuid::new_v4(), target, "Commit-level rationale", "why this diff", "alice", Some(&merge_sha), None, "human", None)
+            let mr = mr_repo
+                .create(
+                    Uuid::new_v4(),
+                    target,
+                    "main",
+                    source,
+                    "feature",
+                    "Add widget",
+                    "desc",
+                    "alice",
+                    false,
+                    None,
+                )
                 .await
                 .unwrap();
+            let merge_sha = Oid::new("f".repeat(40)).unwrap();
+            mr_repo.merge_into(mr.id, merge_sha.clone()).await.unwrap();
+            review_repo
+                .submit_review(
+                    Uuid::new_v4(),
+                    mr.id,
+                    "bob",
+                    ReviewState::Approved,
+                    metadata::ReviewAuthorKind::Human,
+                    None,
+                )
+                .await
+                .unwrap();
+            task_repo
+                .upsert_reference(Uuid::new_v4(), target, &merge_sha, "ACME-42", "acme")
+                .await
+                .unwrap();
+            g.create_decision_record(
+                Uuid::new_v4(),
+                target,
+                "Commit-level rationale",
+                "why this diff",
+                "alice",
+                Some(&merge_sha),
+                None,
+                "human",
+                None,
+            )
+            .await
+            .unwrap();
             // NF-4: a real agent-authored decision, with a real
             // self-reported confidence, threaded through and round-tripped
             // below -- proves both new columns, not just that the call
@@ -1858,13 +2419,25 @@ mod tests {
             .unwrap();
 
             let bundle = g.rationale_for_commit(target, &merge_sha).await.unwrap();
-            assert_eq!(bundle.merge_request.map(|m| m.id), Some(mr.id), "a real merge commit must resolve the MR it came through");
+            assert_eq!(
+                bundle.merge_request.map(|m| m.id),
+                Some(mr.id),
+                "a real merge commit must resolve the MR it came through"
+            );
             assert_eq!(bundle.mr_reviews.len(), 1);
             assert_eq!(bundle.mr_reviews[0].reviewer_subject, "bob");
-            assert_eq!(bundle.decision_records.len(), 1, "only the sha-attached record, not the MR-attached one");
+            assert_eq!(
+                bundle.decision_records.len(),
+                1,
+                "only the sha-attached record, not the MR-attached one"
+            );
             assert_eq!(bundle.decision_records[0].title, "Commit-level rationale");
             assert_eq!(bundle.decision_records[0].author_kind, "human");
-            assert_eq!(bundle.mr_decision_records.len(), 1, "only the MR-attached record, not the sha-attached one");
+            assert_eq!(
+                bundle.mr_decision_records.len(),
+                1,
+                "only the MR-attached record, not the sha-attached one"
+            );
             assert_eq!(bundle.mr_decision_records[0].title, "MR-level rationale");
             assert_eq!(bundle.mr_decision_records[0].author_kind, "agent");
             assert_eq!(bundle.mr_decision_records[0].confidence, Some(0.8));
@@ -1882,7 +2455,20 @@ mod tests {
             let repo_id = make_repo(&pool).await;
             let g = graph(pool);
 
-            let err = g.create_decision_record(Uuid::new_v4(), repo_id, "orphan", "body", "alice", None, None, "human", None).await.unwrap_err();
+            let err = g
+                .create_decision_record(
+                    Uuid::new_v4(),
+                    repo_id,
+                    "orphan",
+                    "body",
+                    "alice",
+                    None,
+                    None,
+                    "human",
+                    None,
+                )
+                .await
+                .unwrap_err();
             assert!(matches!(err, Error::InvalidInput(_)));
         }
     }
@@ -1897,7 +2483,10 @@ mod tests {
         fn test_model_dir() -> Option<std::path::PathBuf> {
             let dir = std::env::var_os("APP_EMBEDDING_MODEL_DIR")
                 .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/fastembed-test-cache"));
+                .unwrap_or_else(|| {
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../target/fastembed-test-cache")
+                });
             let required = [
                 "tokenizer.json",
                 "config.json",
@@ -1910,7 +2499,10 @@ mod tests {
 
         #[test]
         fn fast_embed_embedder_rejects_missing_local_bundle_without_network_fallback() {
-            let missing = std::env::temp_dir().join(format!("egp-missing-embedding-model-{}", std::process::id()));
+            let missing = std::env::temp_dir().join(format!(
+                "egp-missing-embedding-model-{}",
+                std::process::id()
+            ));
             // Not `.expect_err(...)`: that requires the `Ok` type (here
             // `FastEmbedEmbedder`, whose fields wrap `fastembed`/`ort`
             // types that don't implement `Debug`) to be `Debug` too, since
@@ -1946,16 +2538,26 @@ mod tests {
         /// calls.
         #[tokio::test]
         #[ignore = "requires an explicitly provisioned offline model bundle"]
-        async fn fast_embed_embedder_produces_real_384_dim_vectors_that_distinguish_different_sentences() {
-            let embedder = FastEmbedEmbedder::new(test_model_dir().expect("set APP_EMBEDDING_MODEL_DIR to run real inference")).unwrap();
+        async fn fast_embed_embedder_produces_real_384_dim_vectors_that_distinguish_different_sentences()
+         {
+            let embedder = FastEmbedEmbedder::new(
+                test_model_dir().expect("set APP_EMBEDDING_MODEL_DIR to run real inference"),
+            )
+            .unwrap();
             assert_eq!(embedder.dimensions(), 384);
 
-            let texts = vec!["fix a null pointer bug in the authentication middleware".to_string(), "add support for exporting reports as PDF".to_string()];
+            let texts = vec![
+                "fix a null pointer bug in the authentication middleware".to_string(),
+                "add support for exporting reports as PDF".to_string(),
+            ];
             let vectors = embedder.embed(&texts).await.unwrap();
             assert_eq!(vectors.len(), 2);
             assert_eq!(vectors[0].len(), 384);
             assert_eq!(vectors[1].len(), 384);
-            assert_ne!(vectors[0], vectors[1], "two unrelated sentences must not embed to the same vector");
+            assert_ne!(
+                vectors[0], vectors[1],
+                "two unrelated sentences must not embed to the same vector"
+            );
         }
 
         /// NF-38's own named red-first test: confirmed failing against the
@@ -1971,14 +2573,27 @@ mod tests {
         /// output; this test is exactly about what a real model produces.
         #[tokio::test]
         #[ignore = "requires an explicitly provisioned offline model bundle"]
-        async fn a_russian_query_is_nearer_its_own_russian_commit_message_than_an_unrelated_english_one() {
-            let embedder = FastEmbedEmbedder::new(test_model_dir().expect("set APP_EMBEDDING_MODEL_DIR to run real inference")).unwrap();
+        async fn a_russian_query_is_nearer_its_own_russian_commit_message_than_an_unrelated_english_one()
+         {
+            let embedder = FastEmbedEmbedder::new(
+                test_model_dir().expect("set APP_EMBEDDING_MODEL_DIR to run real inference"),
+            )
+            .unwrap();
 
             let russian_query = "исправление ошибки авторизации".to_string();
-            let russian_commit_message = "исправлена ошибка null pointer в middleware авторизации".to_string();
-            let unrelated_english_commit_message = "add support for exporting reports as PDF".to_string();
+            let russian_commit_message =
+                "исправлена ошибка null pointer в middleware авторизации".to_string();
+            let unrelated_english_commit_message =
+                "add support for exporting reports as PDF".to_string();
 
-            let vectors = embedder.embed(&[russian_query, russian_commit_message, unrelated_english_commit_message]).await.unwrap();
+            let vectors = embedder
+                .embed(&[
+                    russian_query,
+                    russian_commit_message,
+                    unrelated_english_commit_message,
+                ])
+                .await
+                .unwrap();
             let (query_vec, russian_vec, english_vec) = (&vectors[0], &vectors[1], &vectors[2]);
 
             let distance_to_russian = cosine_distance(query_vec, russian_vec);
@@ -2018,22 +2633,51 @@ mod tests {
             let mut far = vec![0.0_f32; 384];
             far[383] = 1.0;
 
-            index.upsert_commit_embedding(repo_id, "near-sha", "test-model", &near).await.unwrap();
-            index.upsert_commit_embedding(repo_id, "close-sha", "test-model", &close_but_not_closest).await.unwrap();
-            index.upsert_commit_embedding(repo_id, "far-sha", "test-model", &far).await.unwrap();
+            index
+                .upsert_commit_embedding(repo_id, "near-sha", "test-model", &near)
+                .await
+                .unwrap();
+            index
+                .upsert_commit_embedding(repo_id, "close-sha", "test-model", &close_but_not_closest)
+                .await
+                .unwrap();
+            index
+                .upsert_commit_embedding(repo_id, "far-sha", "test-model", &far)
+                .await
+                .unwrap();
 
             let other_repo = make_repo(&pool).await;
-            index.upsert_commit_embedding(other_repo, "other-repo-near-sha", "test-model", &near).await.unwrap();
+            index
+                .upsert_commit_embedding(other_repo, "other-repo-near-sha", "test-model", &near)
+                .await
+                .unwrap();
 
             let query = near.clone();
-            let hits = index.search_commits(repo_id, "test-model", &query, 10).await.unwrap();
+            let hits = index
+                .search_commits(repo_id, "test-model", &query, 10)
+                .await
+                .unwrap();
 
-            assert_eq!(hits.len(), 3, "must not include the other repository's own row, got {hits:?}");
-            assert_eq!(hits[0].sha, "near-sha", "the identical vector must rank first, got {hits:?}");
-            assert!(hits[0].distance < 0.0001, "an identical vector's cosine distance should be ~0, got {}", hits[0].distance);
+            assert_eq!(
+                hits.len(),
+                3,
+                "must not include the other repository's own row, got {hits:?}"
+            );
+            assert_eq!(
+                hits[0].sha, "near-sha",
+                "the identical vector must rank first, got {hits:?}"
+            );
+            assert!(
+                hits[0].distance < 0.0001,
+                "an identical vector's cosine distance should be ~0, got {}",
+                hits[0].distance
+            );
             assert_eq!(hits[1].sha, "close-sha");
             assert_eq!(hits[2].sha, "far-sha");
-            assert!(hits[0].distance < hits[1].distance && hits[1].distance < hits[2].distance, "distances must be ascending, got {hits:?}");
+            assert!(
+                hits[0].distance < hits[1].distance && hits[1].distance < hits[2].distance,
+                "distances must be ascending, got {hits:?}"
+            );
 
             // Sanity-check the query's own real pgvector distance against
             // a hand-computed cosine distance for the identical case --
@@ -2053,15 +2697,31 @@ mod tests {
 
             let mut first = vec![0.0_f32; 384];
             first[0] = 1.0;
-            index.upsert_commit_embedding(repo_id, "sha1", "test-model", &first).await.unwrap();
+            index
+                .upsert_commit_embedding(repo_id, "sha1", "test-model", &first)
+                .await
+                .unwrap();
 
             let mut second = vec![0.0_f32; 384];
             second[1] = 1.0;
-            index.upsert_commit_embedding(repo_id, "sha1", "test-model", &second).await.unwrap();
+            index
+                .upsert_commit_embedding(repo_id, "sha1", "test-model", &second)
+                .await
+                .unwrap();
 
-            let hits = index.search_commits(repo_id, "test-model", &second, 10).await.unwrap();
-            assert_eq!(hits.len(), 1, "re-embedding the same sha must overwrite, not add a second row, got {hits:?}");
-            assert!(hits[0].distance < 0.0001, "the stored vector must be the second (latest) one, got {hits:?}");
+            let hits = index
+                .search_commits(repo_id, "test-model", &second, 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                hits.len(),
+                1,
+                "re-embedding the same sha must overwrite, not add a second row, got {hits:?}"
+            );
+            assert!(
+                hits[0].distance < 0.0001,
+                "the stored vector must be the second (latest) one, got {hits:?}"
+            );
         }
 
         /// NF-3's own real correctness requirement, red-first: two
@@ -2083,26 +2743,61 @@ mod tests {
 
             // Same repo_id, same sha, two different models -- must both
             // land as real, separate rows, not one overwriting the other.
-            index.upsert_commit_embedding(repo_id, "shared-sha", "model-a", &model_a_vector).await.unwrap();
-            index.upsert_commit_embedding(repo_id, "shared-sha", "model-b", &model_b_vector).await.unwrap();
+            index
+                .upsert_commit_embedding(repo_id, "shared-sha", "model-a", &model_a_vector)
+                .await
+                .unwrap();
+            index
+                .upsert_commit_embedding(repo_id, "shared-sha", "model-b", &model_b_vector)
+                .await
+                .unwrap();
 
-            let hits_a = index.search_commits(repo_id, "model-a", &model_a_vector, 10).await.unwrap();
-            assert_eq!(hits_a.len(), 1, "model-a's own search must see exactly its own row, got {hits_a:?}");
+            let hits_a = index
+                .search_commits(repo_id, "model-a", &model_a_vector, 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                hits_a.len(),
+                1,
+                "model-a's own search must see exactly its own row, got {hits_a:?}"
+            );
             assert_eq!(hits_a[0].sha, "shared-sha");
-            assert!(hits_a[0].distance < 0.0001, "model-a's query against its own identical vector should be ~0, got {}", hits_a[0].distance);
+            assert!(
+                hits_a[0].distance < 0.0001,
+                "model-a's query against its own identical vector should be ~0, got {}",
+                hits_a[0].distance
+            );
 
-            let hits_b = index.search_commits(repo_id, "model-b", &model_b_vector, 10).await.unwrap();
-            assert_eq!(hits_b.len(), 1, "model-b's own search must see exactly its own row, not model-a's, got {hits_b:?}");
+            let hits_b = index
+                .search_commits(repo_id, "model-b", &model_b_vector, 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                hits_b.len(),
+                1,
+                "model-b's own search must see exactly its own row, not model-a's, got {hits_b:?}"
+            );
             assert_eq!(hits_b[0].sha, "shared-sha");
-            assert!(hits_b[0].distance < 0.0001, "model-b's query against its own identical vector should be ~0, got {}", hits_b[0].distance);
+            assert!(
+                hits_b[0].distance < 0.0001,
+                "model-b's query against its own identical vector should be ~0, got {}",
+                hits_b[0].distance
+            );
 
             // The decisive cross-model check: searching under model-a
             // with model-b's own vector must not somehow surface
             // model-b's row (proves the filter is a real WHERE clause,
             // not merely "the closest row across everything happens to
             // be right").
-            let cross = index.search_commits(repo_id, "model-a", &model_b_vector, 10).await.unwrap();
-            assert_eq!(cross.len(), 1, "model-a's own vector space must still only contain model-a's row, got {cross:?}");
+            let cross = index
+                .search_commits(repo_id, "model-a", &model_b_vector, 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                cross.len(),
+                1,
+                "model-a's own vector space must still only contain model-a's row, got {cross:?}"
+            );
             assert_eq!(cross[0].sha, "shared-sha");
         }
 
@@ -2113,14 +2808,21 @@ mod tests {
         }
 
         fn window(start: i32, end: i32, preview: &str, embedding: Vec<f32>) -> CodeChunkRow {
-            CodeChunkRow { start_line: start, end_line: end, preview: preview.to_owned(), is_test: false, embedding }
+            CodeChunkRow {
+                start_line: start,
+                end_line: end,
+                preview: preview.to_owned(),
+                is_test: false,
+                embedding,
+            }
         }
 
         /// The windows of a source file: stored whole and replaced whole (a shorter file keeps no tail of the
         /// longer one), found by the nearest vector with their line ranges, at most so many per file, kept apart
         /// by model, and removed with the file and with the repository.
         #[tokio::test]
-        async fn code_chunks_are_replaced_whole_searched_by_meaning_capped_per_file_and_cleaned_up() {
+        async fn code_chunks_are_replaced_whole_searched_by_meaning_capped_per_file_and_cleaned_up()
+        {
             let pool = test_support::ephemeral_db_pool().await;
             let repo_id = make_repo(&pool).await;
             let index = PgVectorIndex::new(pool);
@@ -2130,52 +2832,211 @@ mod tests {
                 v
             };
             index
-                .replace_code_chunks(repo_id, "src/a.rs", "tip-1", "blob-a1", "model-a", &[window(1, 40, "fn first()", axis(0)), window(36, 80, "fn second()", near_zero.clone()), window(76, 120, "fn third()", axis(2))])
+                .replace_code_chunks(
+                    repo_id,
+                    "src/a.rs",
+                    "tip-1",
+                    "blob-a1",
+                    "model-a",
+                    &[
+                        window(1, 40, "fn first()", axis(0)),
+                        window(36, 80, "fn second()", near_zero.clone()),
+                        window(76, 120, "fn third()", axis(2)),
+                    ],
+                )
                 .await
                 .unwrap();
-            index.replace_code_chunks(repo_id, "src/b.rs", "tip-1", "blob-b1", "model-a", &[window(1, 30, "fn other()", axis(1))]).await.unwrap();
+            index
+                .replace_code_chunks(
+                    repo_id,
+                    "src/b.rs",
+                    "tip-1",
+                    "blob-b1",
+                    "model-a",
+                    &[window(1, 30, "fn other()", axis(1))],
+                )
+                .await
+                .unwrap();
 
-            let hits = index.search_code_chunks(repo_id, "model-a", &axis(0), 10, 2, true).await.unwrap();
-            let found: Vec<(&str, i32, i32)> = hits.iter().map(|h| (h.path.as_str(), h.start_line, h.end_line)).collect();
-            assert_eq!(&found[..2], &[("src/a.rs", 1, 40), ("src/a.rs", 36, 80)], "nearest first, with the lines of the window: {hits:?}");
-            assert_eq!((hits[0].preview.as_str(), hits[0].blob_oid.as_str()), ("fn first()", "blob-a1"));
-            assert!(hits[0].distance < 0.0001 && hits[1].distance < hits[2].distance, "ascending distance: {hits:?}");
+            let hits = index
+                .search_code_chunks(repo_id, "model-a", &axis(0), 10, 2, true)
+                .await
+                .unwrap();
+            let found: Vec<(&str, i32, i32)> = hits
+                .iter()
+                .map(|h| (h.path.as_str(), h.start_line, h.end_line))
+                .collect();
+            assert_eq!(
+                &found[..2],
+                &[("src/a.rs", 1, 40), ("src/a.rs", 36, 80)],
+                "nearest first, with the lines of the window: {hits:?}"
+            );
+            assert_eq!(
+                (hits[0].preview.as_str(), hits[0].blob_oid.as_str()),
+                ("fn first()", "blob-a1")
+            );
+            assert!(
+                hits[0].distance < 0.0001 && hits[1].distance < hits[2].distance,
+                "ascending distance: {hits:?}"
+            );
 
             // Test code is left out unless asked for.
             index
-                .replace_code_chunks(repo_id, "tests/it.rs", "tip-1", "blob-t1", "model-a", &[CodeChunkRow { is_test: true, ..window(1, 20, "fn a_test()", axis(0)) }])
+                .replace_code_chunks(
+                    repo_id,
+                    "tests/it.rs",
+                    "tip-1",
+                    "blob-t1",
+                    "model-a",
+                    &[CodeChunkRow {
+                        is_test: true,
+                        ..window(1, 20, "fn a_test()", axis(0))
+                    }],
+                )
                 .await
                 .unwrap();
-            let without_tests = index.search_code_chunks(repo_id, "model-a", &axis(0), 10, 2, false).await.unwrap();
-            assert!(without_tests.iter().all(|h| h.path != "tests/it.rs" && !h.is_test), "a window of test code is left out by default: {without_tests:?}");
-            let with_tests = index.search_code_chunks(repo_id, "model-a", &axis(0), 10, 2, true).await.unwrap();
-            assert!(with_tests.iter().any(|h| h.path == "tests/it.rs" && h.is_test), "and found when asked: {with_tests:?}");
-            index.delete_code_chunks(repo_id, "tests/it.rs").await.unwrap();
+            let without_tests = index
+                .search_code_chunks(repo_id, "model-a", &axis(0), 10, 2, false)
+                .await
+                .unwrap();
+            assert!(
+                without_tests
+                    .iter()
+                    .all(|h| h.path != "tests/it.rs" && !h.is_test),
+                "a window of test code is left out by default: {without_tests:?}"
+            );
+            let with_tests = index
+                .search_code_chunks(repo_id, "model-a", &axis(0), 10, 2, true)
+                .await
+                .unwrap();
+            assert!(
+                with_tests
+                    .iter()
+                    .any(|h| h.path == "tests/it.rs" && h.is_test),
+                "and found when asked: {with_tests:?}"
+            );
+            index
+                .delete_code_chunks(repo_id, "tests/it.rs")
+                .await
+                .unwrap();
 
-            let capped = index.search_code_chunks(repo_id, "model-a", &axis(0), 10, 1, true).await.unwrap();
-            assert_eq!(capped.iter().filter(|h| h.path == "src/a.rs").count(), 1, "one window per file when asked: {capped:?}");
-            assert!(capped.iter().any(|h| h.path == "src/b.rs"), "another file gets its place: {capped:?}");
-            assert_eq!(index.search_code_chunks(repo_id, "model-a", &axis(0), 1, 2, true).await.unwrap().len(), 1, "the limit holds");
+            let capped = index
+                .search_code_chunks(repo_id, "model-a", &axis(0), 10, 1, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                capped.iter().filter(|h| h.path == "src/a.rs").count(),
+                1,
+                "one window per file when asked: {capped:?}"
+            );
+            assert!(
+                capped.iter().any(|h| h.path == "src/b.rs"),
+                "another file gets its place: {capped:?}"
+            );
+            assert_eq!(
+                index
+                    .search_code_chunks(repo_id, "model-a", &axis(0), 1, 2, true)
+                    .await
+                    .unwrap()
+                    .len(),
+                1,
+                "the limit holds"
+            );
 
-            assert!(index.search_code_chunks(repo_id, "model-b", &axis(0), 10, 2, true).await.unwrap().is_empty(), "another model's space has none of these");
-            assert_eq!(index.code_chunk_coverage_snapshot(repo_id, "model-a").await.unwrap().get("src/a.rs").map(String::as_str), Some("blob-a1"));
-            assert!(index.code_chunk_coverage_snapshot(repo_id, "model-b").await.unwrap().is_empty());
+            assert!(
+                index
+                    .search_code_chunks(repo_id, "model-b", &axis(0), 10, 2, true)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "another model's space has none of these"
+            );
+            assert_eq!(
+                index
+                    .code_chunk_coverage_snapshot(repo_id, "model-a")
+                    .await
+                    .unwrap()
+                    .get("src/a.rs")
+                    .map(String::as_str),
+                Some("blob-a1")
+            );
+            assert!(
+                index
+                    .code_chunk_coverage_snapshot(repo_id, "model-b")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
 
             // The file changes and gets shorter: one window, no tail of the old three.
-            index.replace_code_chunks(repo_id, "src/a.rs", "tip-2", "blob-a2", "model-a", &[window(1, 10, "fn only()", axis(5))]).await.unwrap();
-            let after = index.search_code_chunks(repo_id, "model-a", &axis(2), 10, 5, true).await.unwrap();
-            assert!(after.iter().all(|h| h.path != "src/a.rs" || h.preview == "fn only()"), "a window of the old version is left: {after:?}");
-            assert_eq!(index.code_chunk_coverage_snapshot(repo_id, "model-a").await.unwrap().get("src/a.rs").map(String::as_str), Some("blob-a2"), "coverage follows the new blob");
+            index
+                .replace_code_chunks(
+                    repo_id,
+                    "src/a.rs",
+                    "tip-2",
+                    "blob-a2",
+                    "model-a",
+                    &[window(1, 10, "fn only()", axis(5))],
+                )
+                .await
+                .unwrap();
+            let after = index
+                .search_code_chunks(repo_id, "model-a", &axis(2), 10, 5, true)
+                .await
+                .unwrap();
+            assert!(
+                after
+                    .iter()
+                    .all(|h| h.path != "src/a.rs" || h.preview == "fn only()"),
+                "a window of the old version is left: {after:?}"
+            );
+            assert_eq!(
+                index
+                    .code_chunk_coverage_snapshot(repo_id, "model-a")
+                    .await
+                    .unwrap()
+                    .get("src/a.rs")
+                    .map(String::as_str),
+                Some("blob-a2"),
+                "coverage follows the new blob"
+            );
             let (windows,): (i64,) = sqlx::query_as("SELECT count(*) FROM code_chunk_embedding WHERE repo_id = $1 AND path = 'src/a.rs'").bind(repo_id.as_uuid()).fetch_one(&index.db_pool).await.unwrap();
             assert_eq!(windows, 1);
 
             index.delete_code_chunks(repo_id, "src/a.rs").await.unwrap();
-            assert!(index.search_code_chunks(repo_id, "model-a", &axis(5), 10, 5, true).await.unwrap().iter().all(|h| h.path != "src/a.rs"));
-            assert!(!index.code_chunk_coverage_snapshot(repo_id, "model-a").await.unwrap().contains_key("src/a.rs"), "a deleted file is no longer covered");
-            assert!(index.code_chunk_coverage_snapshot(repo_id, "model-a").await.unwrap().contains_key("src/b.rs"), "another file's coverage stays");
+            assert!(
+                index
+                    .search_code_chunks(repo_id, "model-a", &axis(5), 10, 5, true)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|h| h.path != "src/a.rs")
+            );
+            assert!(
+                !index
+                    .code_chunk_coverage_snapshot(repo_id, "model-a")
+                    .await
+                    .unwrap()
+                    .contains_key("src/a.rs"),
+                "a deleted file is no longer covered"
+            );
+            assert!(
+                index
+                    .code_chunk_coverage_snapshot(repo_id, "model-a")
+                    .await
+                    .unwrap()
+                    .contains_key("src/b.rs"),
+                "another file's coverage stays"
+            );
 
             index.delete_code_chunks_for_repo(repo_id).await.unwrap();
-            assert!(index.search_code_chunks(repo_id, "model-a", &axis(1), 10, 5, true).await.unwrap().is_empty());
+            assert!(
+                index
+                    .search_code_chunks(repo_id, "model-a", &axis(1), 10, 5, true)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         }
 
         /// OpenSpec task 3.2: coverage is an explicit freshness record, not
@@ -2189,13 +3050,68 @@ mod tests {
             let index = PgVectorIndex::new(pool);
 
             index
-                .record_projection_coverage(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-a"), Some("blob-a"), "model-a")
+                .record_projection_coverage(
+                    PROJECTION_FILES,
+                    repo_id,
+                    "src/lib.rs",
+                    Some("tip-a"),
+                    Some("blob-a"),
+                    "model-a",
+                )
                 .await
                 .unwrap();
-            assert!(index.projection_is_current(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-a"), Some("blob-a"), "model-a").await.unwrap());
-            assert!(!index.projection_is_current(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-b"), Some("blob-a"), "model-a").await.unwrap());
-            assert!(!index.projection_is_current(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-a"), Some("blob-b"), "model-a").await.unwrap());
-            assert!(!index.projection_is_current(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-a"), Some("blob-a"), "model-b").await.unwrap());
+            assert!(
+                index
+                    .projection_is_current(
+                        PROJECTION_FILES,
+                        repo_id,
+                        "src/lib.rs",
+                        Some("tip-a"),
+                        Some("blob-a"),
+                        "model-a"
+                    )
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !index
+                    .projection_is_current(
+                        PROJECTION_FILES,
+                        repo_id,
+                        "src/lib.rs",
+                        Some("tip-b"),
+                        Some("blob-a"),
+                        "model-a"
+                    )
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !index
+                    .projection_is_current(
+                        PROJECTION_FILES,
+                        repo_id,
+                        "src/lib.rs",
+                        Some("tip-a"),
+                        Some("blob-b"),
+                        "model-a"
+                    )
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !index
+                    .projection_is_current(
+                        PROJECTION_FILES,
+                        repo_id,
+                        "src/lib.rs",
+                        Some("tip-a"),
+                        Some("blob-a"),
+                        "model-b"
+                    )
+                    .await
+                    .unwrap()
+            );
         }
 
         /// `REQ-OPS-004`/`REQ-OPS-007`: the file-content freshness key is the
@@ -2213,12 +3129,25 @@ mod tests {
             // Recorded the way a real embedding pass records it: the tip that
             // happened to be current, plus the blob actually embedded.
             index
-                .record_projection_coverage(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-a"), Some("blob-a"), "model-a")
+                .record_projection_coverage(
+                    PROJECTION_FILES,
+                    repo_id,
+                    "src/lib.rs",
+                    Some("tip-a"),
+                    Some("blob-a"),
+                    "model-a",
+                )
                 .await
                 .unwrap();
 
-            let covered = index.file_coverage_snapshot(repo_id, "model-a").await.unwrap();
-            assert_eq!(covered.get("src/lib.rs").map(String::as_str), Some("blob-a"));
+            let covered = index
+                .file_coverage_snapshot(repo_id, "model-a")
+                .await
+                .unwrap();
+            assert_eq!(
+                covered.get("src/lib.rs").map(String::as_str),
+                Some("blob-a")
+            );
 
             // The decisive assertion, and the whole reason this method exists
             // beside `projection_is_current`: the tip is not part of the key,
@@ -2226,29 +3155,73 @@ mod tests {
             // covered. `projection_is_current` disagrees, deliberately, and
             // that disagreement is what cost a full re-embed per restart.
             assert!(
-                !index.projection_is_current(PROJECTION_FILES, repo_id, "src/lib.rs", Some("tip-b"), Some("blob-a"), "model-a").await.unwrap(),
+                !index
+                    .projection_is_current(
+                        PROJECTION_FILES,
+                        repo_id,
+                        "src/lib.rs",
+                        Some("tip-b"),
+                        Some("blob-a"),
+                        "model-a"
+                    )
+                    .await
+                    .unwrap(),
                 "the strict whole-identity check is still tip-sensitive -- this test is only meaningful while that stays true"
             );
 
             // Real content change: the blob oid moves, so the snapshot no
             // longer matches and the file is re-embedded.
             index
-                .record_projection_coverage(PROJECTION_FILES, repo_id, "src/main.rs", Some("tip-a"), Some("blob-m1"), "model-a")
+                .record_projection_coverage(
+                    PROJECTION_FILES,
+                    repo_id,
+                    "src/main.rs",
+                    Some("tip-a"),
+                    Some("blob-m1"),
+                    "model-a",
+                )
                 .await
                 .unwrap();
-            let covered = index.file_coverage_snapshot(repo_id, "model-a").await.unwrap();
-            assert_ne!(covered.get("src/main.rs").map(String::as_str), Some("blob-m2"), "a changed blob must not read as covered");
+            let covered = index
+                .file_coverage_snapshot(repo_id, "model-a")
+                .await
+                .unwrap();
+            assert_ne!(
+                covered.get("src/main.rs").map(String::as_str),
+                Some("blob-m2"),
+                "a changed blob must not read as covered"
+            );
 
             // A different model has its own coverage; nothing leaks across.
-            assert!(index.file_coverage_snapshot(repo_id, "model-b").await.unwrap().is_empty());
+            assert!(
+                index
+                    .file_coverage_snapshot(repo_id, "model-b")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
 
             // Other projections' rows must not appear in the file snapshot,
             // since `entity_key` means something different in each of them.
             index
-                .record_projection_coverage(PROJECTION_DECISIONS, repo_id, "src/lib.rs", Some("tip-a"), Some("blob-a"), "model-a")
+                .record_projection_coverage(
+                    PROJECTION_DECISIONS,
+                    repo_id,
+                    "src/lib.rs",
+                    Some("tip-a"),
+                    Some("blob-a"),
+                    "model-a",
+                )
                 .await
                 .unwrap();
-            assert_eq!(index.file_coverage_snapshot(repo_id, "model-a").await.unwrap().len(), 2);
+            assert_eq!(
+                index
+                    .file_coverage_snapshot(repo_id, "model-a")
+                    .await
+                    .unwrap()
+                    .len(),
+                2
+            );
         }
 
         /// The number of token positions `fastembed` actually runs the model
@@ -2262,10 +3235,21 @@ mod tests {
         /// `PaddingStrategy::BatchLongest` with truncation at `max_length`
         /// (512 for this bundle). Everything past `max_length` is discarded
         /// by the tokenizer, so a longer passage costs no more than 512.
-        fn padded_token_positions(passage_lengths: &[usize], batch_size: usize, max_length: usize) -> usize {
+        fn padded_token_positions(
+            passage_lengths: &[usize],
+            batch_size: usize,
+            max_length: usize,
+        ) -> usize {
             passage_lengths
                 .chunks(batch_size.max(1))
-                .map(|chunk| chunk.len() * chunk.iter().map(|len| (*len).min(max_length)).max().unwrap_or(0))
+                .map(|chunk| {
+                    chunk.len()
+                        * chunk
+                            .iter()
+                            .map(|len| (*len).min(max_length))
+                            .max()
+                            .unwrap_or(0)
+                })
                 .sum()
         }
 
@@ -2273,7 +3257,12 @@ mod tests {
         fn plan_cost(texts: &[String], plan: &[Vec<usize>]) -> usize {
             plan.iter()
                 .map(|chunk| {
-                    let longest = chunk.iter().filter_map(|index| texts.get(*index)).map(|text| estimated_tokens(text)).max().unwrap_or(0);
+                    let longest = chunk
+                        .iter()
+                        .filter_map(|index| texts.get(*index))
+                        .map(|text| estimated_tokens(text))
+                        .max()
+                        .unwrap_or(0);
                     chunk.len() * longest
                 })
                 .sum()
@@ -2285,7 +3274,15 @@ mod tests {
         /// overwhelmingly the latter, which is precisely the distribution
         /// that punishes count-based batching hardest.
         fn heterogeneous_corpus() -> Vec<String> {
-            (0..64).map(|index| if index % 8 == 0 { "x".repeat(4_000) } else { "x".repeat(30) }).collect()
+            (0..64)
+                .map(|index| {
+                    if index % 8 == 0 {
+                        "x".repeat(4_000)
+                    } else {
+                        "x".repeat(30)
+                    }
+                })
+                .collect()
         }
 
         /// `REQ-OPS-008`, and the instrumental half of the 2026-09-06
@@ -2307,7 +3304,8 @@ mod tests {
             let lengths: Vec<usize> = texts.iter().map(|text| estimated_tokens(text)).collect();
 
             let batch_1 = padded_token_positions(&lengths, 1, EMBEDDING_MAX_SEQUENCE_TOKENS);
-            let count_batched_32 = padded_token_positions(&lengths, 32, EMBEDDING_MAX_SEQUENCE_TOKENS);
+            let count_batched_32 =
+                padded_token_positions(&lengths, 32, EMBEDDING_MAX_SEQUENCE_TOKENS);
             assert!(
                 count_batched_32 > batch_1,
                 "the live regression must reproduce in the cost model: a count-based batch of 32 cost {count_batched_32} positions vs {batch_1} at batch 1"
@@ -2318,7 +3316,10 @@ mod tests {
             let mut sorted = lengths.clone();
             sorted.sort_unstable();
             let sorted_only_32 = padded_token_positions(&sorted, 32, EMBEDDING_MAX_SEQUENCE_TOKENS);
-            assert!(sorted_only_32 < count_batched_32, "sorting must help: {sorted_only_32} vs {count_batched_32}");
+            assert!(
+                sorted_only_32 < count_batched_32,
+                "sorting must help: {sorted_only_32} vs {count_batched_32}"
+            );
             assert!(
                 sorted_only_32 > batch_1,
                 "sorting alone must NOT be enough ({sorted_only_32} vs {batch_1}) -- if this ever becomes false, the token budget's justification needs rechecking"
@@ -2347,7 +3348,12 @@ mod tests {
                 let budget = batch_size * EMBEDDING_MAX_SEQUENCE_TOKENS;
                 for texts in &corpora {
                     for chunk in plan_inference_batches(texts, batch_size) {
-                        let longest = chunk.iter().filter_map(|index| texts.get(*index)).map(|text| estimated_tokens(text)).max().unwrap_or(0);
+                        let longest = chunk
+                            .iter()
+                            .filter_map(|index| texts.get(*index))
+                            .map(|text| estimated_tokens(text))
+                            .max()
+                            .unwrap_or(0);
                         assert!(
                             chunk.len() * longest <= budget || chunk.len() == 1,
                             "chunk of {} x {longest} positions exceeds the {budget}-position budget at batch_size {batch_size}",
@@ -2365,9 +3371,16 @@ mod tests {
         fn a_plan_covers_every_passage_exactly_once() {
             let texts = heterogeneous_corpus();
             for batch_size in [1usize, 4, 32] {
-                let mut seen: Vec<usize> = plan_inference_batches(&texts, batch_size).into_iter().flatten().collect();
+                let mut seen: Vec<usize> = plan_inference_batches(&texts, batch_size)
+                    .into_iter()
+                    .flatten()
+                    .collect();
                 seen.sort_unstable();
-                assert_eq!(seen, (0..texts.len()).collect::<Vec<_>>(), "plan at batch_size {batch_size} did not cover every passage once");
+                assert_eq!(
+                    seen,
+                    (0..texts.len()).collect::<Vec<_>>(),
+                    "plan at batch_size {batch_size} did not cover every passage once"
+                );
             }
         }
 
@@ -2378,10 +3391,23 @@ mod tests {
         fn the_default_batch_size_packs_short_passages_without_raising_the_ceiling() {
             let texts: Vec<String> = (0..64).map(|_| "x".repeat(30)).collect();
             let plan = plan_inference_batches(&texts, 1);
-            assert!(plan.len() < texts.len(), "short passages must share a chunk at the default, got {} chunks for {} passages", plan.len(), texts.len());
+            assert!(
+                plan.len() < texts.len(),
+                "short passages must share a chunk at the default, got {} chunks for {} passages",
+                plan.len(),
+                texts.len()
+            );
             for chunk in &plan {
-                let longest = chunk.iter().filter_map(|index| texts.get(*index)).map(|text| estimated_tokens(text)).max().unwrap_or(0);
-                assert!(chunk.len() * longest <= EMBEDDING_MAX_SEQUENCE_TOKENS, "the default's peak chunk must stay at one full-length sequence");
+                let longest = chunk
+                    .iter()
+                    .filter_map(|index| texts.get(*index))
+                    .map(|text| estimated_tokens(text))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    chunk.len() * longest <= EMBEDDING_MAX_SEQUENCE_TOKENS,
+                    "the default's peak chunk must stay at one full-length sequence"
+                );
             }
         }
 
@@ -2392,17 +3418,38 @@ mod tests {
         /// file — corruption that no type would catch.
         #[test]
         fn length_grouping_is_undone_before_the_caller_sees_the_vectors() {
-            let texts: Vec<String> = ["ccc", "a", "eeeee", "dddd", "bb"].iter().map(|s| (*s).to_string()).collect();
-            let order: Vec<usize> = plan_inference_batches(&texts, 1).into_iter().flatten().collect();
-            assert_eq!(order, vec![1, 4, 0, 3, 2], "passages must reach the model shortest-first");
+            let texts: Vec<String> = ["ccc", "a", "eeeee", "dddd", "bb"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            let order: Vec<usize> = plan_inference_batches(&texts, 1)
+                .into_iter()
+                .flatten()
+                .collect();
+            assert_eq!(
+                order,
+                vec![1, 4, 0, 3, 2],
+                "passages must reach the model shortest-first"
+            );
 
             // Tag each vector with the length of the passage it was computed
             // from, so a mis-restored order is detectable by value.
-            let embedded: Vec<Vec<f32>> = order.iter().filter_map(|index| texts.get(*index)).map(|text| vec![text.len() as f32]).collect();
+            let embedded: Vec<Vec<f32>> = order
+                .iter()
+                .filter_map(|index| texts.get(*index))
+                .map(|text| vec![text.len() as f32])
+                .collect();
             let restored = restore_caller_order(&order, embedded).unwrap();
 
-            let restored_lengths: Vec<f32> = restored.iter().filter_map(|vector| vector.first().copied()).collect();
-            assert_eq!(restored_lengths, vec![3.0, 1.0, 5.0, 4.0, 2.0], "each vector must land back on its own passage");
+            let restored_lengths: Vec<f32> = restored
+                .iter()
+                .filter_map(|vector| vector.first().copied())
+                .collect();
+            assert_eq!(
+                restored_lengths,
+                vec![3.0, 1.0, 5.0, 4.0, 2.0],
+                "each vector must land back on its own passage"
+            );
         }
 
         #[test]
@@ -2429,10 +3476,22 @@ mod tests {
         /// every other test in this module already budgets against.
         #[test]
         fn estimated_tokens_never_exceeds_the_truncation_ceiling_no_matter_how_long_the_text() {
-            assert_eq!(estimated_tokens(""), 1, "even empty text occupies at least one position");
+            assert_eq!(
+                estimated_tokens(""),
+                1,
+                "even empty text occupies at least one position"
+            );
             assert_eq!(estimated_tokens("x"), 1);
-            assert_eq!(estimated_tokens(&"x".repeat(2_000)), EMBEDDING_MAX_SEQUENCE_TOKENS, "a text well past the ceiling must clamp to it, not just approach it");
-            assert_eq!(estimated_tokens(&"x".repeat(50_000_000)), EMBEDDING_MAX_SEQUENCE_TOKENS, "the clamp must hold regardless of how far past the ceiling the real text goes");
+            assert_eq!(
+                estimated_tokens(&"x".repeat(2_000)),
+                EMBEDDING_MAX_SEQUENCE_TOKENS,
+                "a text well past the ceiling must clamp to it, not just approach it"
+            );
+            assert_eq!(
+                estimated_tokens(&"x".repeat(50_000_000)),
+                EMBEDDING_MAX_SEQUENCE_TOKENS,
+                "the clamp must hold regardless of how far past the ceiling the real text goes"
+            );
         }
 
         /// The end-to-end form of `REQ-OPS-008`'s own scenario, against the
@@ -2453,8 +3512,17 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires an explicitly provisioned offline model bundle"]
         async fn a_raised_batch_size_is_not_slower_than_the_default_on_a_heterogeneous_corpus() {
-            let model_dir = test_model_dir().expect("set APP_EMBEDDING_MODEL_DIR to run real inference");
-            let passages: Vec<String> = (0..64).map(|index| if index % 8 == 0 { "fn main() { println!(\"hello\"); }\n".repeat(120) } else { "# readme\n".to_string() }).collect();
+            let model_dir =
+                test_model_dir().expect("set APP_EMBEDDING_MODEL_DIR to run real inference");
+            let passages: Vec<String> = (0..64)
+                .map(|index| {
+                    if index % 8 == 0 {
+                        "fn main() { println!(\"hello\"); }\n".repeat(120)
+                    } else {
+                        "# readme\n".to_string()
+                    }
+                })
+                .collect();
 
             let single = FastEmbedEmbedder::new_with_options(model_dir.clone(), 4, 1).unwrap();
             let started = std::time::Instant::now();

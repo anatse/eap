@@ -20,35 +20,37 @@
 //! is a write boundary; git's own on-disk refs are the CAS boundary
 //! (ratified 2026-07-28, see the method's own doc).
 
+pub mod agent_run;
+pub mod agent_run_action_budget;
+pub mod agent_run_path_policy;
 pub mod agent_task;
 pub mod agent_task_event;
 pub mod dispatch_wait;
+pub mod dyn_system_param;
 pub mod model_limit_wait;
-pub mod agent_run;
-pub mod agent_run_path_policy;
-pub mod agent_run_action_budget;
 pub mod validation_autostart;
 pub mod validation_execution;
-pub mod dyn_system_param;
-pub use validation_execution::{validation_job_name, NewValidationExecution, PostgresValidationExecutionRepository, ValidationExecution, ValidationExecutionLease, ValidationExecutionReservation, CancelOutcome, ValidationExecutionSummary, ValidationExecutionView};
+pub use validation_execution::{
+    CancelOutcome, NewValidationExecution, PostgresValidationExecutionRepository,
+    ValidationExecution, ValidationExecutionLease, ValidationExecutionReservation,
+    ValidationExecutionSummary, ValidationExecutionView, validation_job_name,
+};
+pub mod agent_catalog;
+pub mod agent_run_feedback;
 pub mod agent_write_trace_policy;
 pub mod ai_review;
+pub mod ai_review_follow_up;
 pub mod ai_review_reviewer;
 pub mod ai_review_summary;
-pub mod ai_review_follow_up;
-pub mod agent_catalog;
 pub mod architecture_conformance;
-pub mod agent_run_feedback;
 pub mod branch_protection;
-pub mod working_agreement;
 pub mod check_run;
-pub mod evidence;
-pub mod context_pack;
 pub mod checkpoint;
 pub mod commit_comment;
 pub mod commit_index;
+pub mod context_pack;
 pub mod conversation;
-pub mod model_catalog;
+pub mod evidence;
 pub mod external_issue;
 pub mod external_operation;
 pub mod lfs;
@@ -56,19 +58,21 @@ pub mod mcp_audit;
 pub mod merge_gate;
 pub mod merge_request;
 pub mod mirror;
-pub mod outbox;
+pub mod model_catalog;
 pub mod mr_requested_reviewer;
 pub mod mr_review;
 pub mod organization;
+pub mod outbox;
 pub mod release;
 pub mod repo_default_reviewer;
 pub mod repo_star;
-pub mod role_binding;
 pub mod risk_policy;
+pub mod role_binding;
+pub mod stats;
 pub mod system_repository;
 pub mod task_reference;
-pub mod stats;
 pub mod task_tracker;
+pub mod working_agreement;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -77,65 +81,140 @@ use sqlx::PgPool;
 use std::fmt;
 use uuid::Uuid;
 
-pub use agent_task::{cancel_pending_retries, validate_start_not_before, MAX_START_DELAY_DAYS, AgentTask, AgentTaskBlockedReason, EvidenceBindingUpdate, AgentTaskPriority, AgentTaskPage, AgentTaskPageFilters, AgentTaskRepository, AgentTaskStatus, PostgresAgentTaskRepository};
-pub use agent_run::{AgentRun, AgentRunFailure, AgentRunRepository, AgentRunStatus, AgentRunUsageReport, NewAgentRun, PostgresAgentRunRepository};
 pub use agent_run::JournalEntryRow;
-pub use agent_run::{validate_failure, FAILURE_CLASSES, MAX_FAILURE_DATA_BYTES};
-pub use agent_run_feedback::{AgentRunFeedbackEvent, AgentRunFeedbackRepository, NewAgentRunFeedbackEvent, PostgresAgentRunFeedbackRepository};
-pub use validation_autostart::{PostgresValidationAutostartRepository, ValidationAutostart};
-pub use dyn_system_param::{DynParamKind, DynSystemParamDefinition, DynSystemParamView, DynSystemParams, DYNAMIC_PARAMETERS, VALIDATION_AUTOMATIC_MAX_ACTIVE, VALIDATION_OPERATOR_MAX_ACTIVE};
-pub use agent_run_action_budget::{AgentRunActionBudgetOverrides, AgentRunActionBudgetRepository, PostgresAgentRunActionBudgetRepository};
-pub use branch_protection::{
-    matching_rule, BranchProtection, BranchProtectionRepository, InheritedBranchProtectionDefault,
-    OrgBranchProtectionDefault, PostgresBranchProtectionRepository,
+pub use agent_run::{
+    AgentRun, AgentRunFailure, AgentRunRepository, AgentRunStatus, AgentRunUsageReport,
+    NewAgentRun, PostgresAgentRunRepository,
 };
-pub use ai_review::{
-    AiReviewGeneration, AiReviewReviewer, AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewRun, AiReviewRunState, AiReviewSequenceMode, NewAiReviewReviewer,
-    PostgresAiReviewRuleRepository, MAX_REVIEWERS,
+pub use agent_run::{FAILURE_CLASSES, MAX_FAILURE_DATA_BYTES, validate_failure};
+pub use agent_run_action_budget::{
+    AgentRunActionBudgetOverrides, AgentRunActionBudgetRepository,
+    PostgresAgentRunActionBudgetRepository,
 };
-pub use ai_review_reviewer::{
-    AiReviewReviewerJob, AiReviewReviewerKind, AiReviewReviewerRepository, AiReviewReviewerResult, PostgresAiReviewReviewerRepository,
-};
-pub use ai_review_follow_up::{AiReviewFollowUpKey, AiReviewFollowUpRepository, PostgresAiReviewFollowUpRepository};
-pub use ai_review_summary::{AiReviewSummary, AiReviewSummaryRepository, PostgresAiReviewSummaryRepository};
-pub use agent_write_trace_policy::{
-    AgentWriteTracePolicyRepository, PostgresAgentWriteTracePolicyRepository, ResolvedTracePolicy, TracePolicySource,
+pub use agent_run_feedback::{
+    AgentRunFeedbackEvent, AgentRunFeedbackRepository, NewAgentRunFeedbackEvent,
+    PostgresAgentRunFeedbackRepository,
 };
 pub use agent_run_path_policy::{
-    AgentRunPathPolicyRepository, PathPolicySource, PostgresAgentRunPathPolicyRepository, ResolvedPathPolicy,
+    AgentRunPathPolicyRepository, PathPolicySource, PostgresAgentRunPathPolicyRepository,
+    ResolvedPathPolicy,
 };
-pub use working_agreement::{
-    PlatformAgreementLayer, PostgresWorkingAgreementDeclarationRepository, WorkingAgreementDeclarationRepository,
+pub use agent_task::{
+    AgentTask, AgentTaskBlockedReason, AgentTaskPage, AgentTaskPageFilters, AgentTaskPriority,
+    AgentTaskRepository, AgentTaskStatus, EvidenceBindingUpdate, MAX_START_DELAY_DAYS,
+    PostgresAgentTaskRepository, cancel_pending_retries, validate_start_not_before,
 };
-pub use check_run::{Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, NewAnnotation, PostgresCheckRunRepository};
-pub use context_pack::{ContextPack, ContextPackRepository, NewContextPack, PostgresContextPackRepository};
-pub use checkpoint::{canonical_json_bytes, Checkpoint, CheckpointArtifact, CheckpointRepository, CheckpointState, NewCheckpoint, PostgresCheckpointRepository};
+pub use agent_write_trace_policy::{
+    AgentWriteTracePolicyRepository, PostgresAgentWriteTracePolicyRepository, ResolvedTracePolicy,
+    TracePolicySource,
+};
+pub use ai_review::{
+    AiReviewGeneration, AiReviewProcess, AiReviewProcessConfig, AiReviewProcessStage,
+    AiReviewReviewer, AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewRun,
+    AiReviewRunState, AiReviewSequenceMode, MAX_REVIEWERS, NewAiReviewReviewer,
+    PostgresAiReviewRuleRepository,
+};
+pub use ai_review_follow_up::{
+    AiReviewFollowUpKey, AiReviewFollowUpRepository, PostgresAiReviewFollowUpRepository,
+};
+pub use ai_review_reviewer::{
+    AiReviewReviewerJob, AiReviewReviewerKind, AiReviewReviewerRepository, AiReviewReviewerResult,
+    PostgresAiReviewReviewerRepository,
+};
+pub use ai_review_summary::{
+    AiReviewSummary, AiReviewSummaryRepository, PostgresAiReviewSummaryRepository,
+};
+pub use branch_protection::{
+    BranchProtection, BranchProtectionRepository, InheritedBranchProtectionDefault,
+    OrgBranchProtectionDefault, PostgresBranchProtectionRepository, matching_rule,
+};
+pub use check_run::{
+    Annotation, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus, NewAnnotation,
+    PostgresCheckRunRepository,
+};
+pub use checkpoint::{
+    Checkpoint, CheckpointArtifact, CheckpointRepository, CheckpointState, NewCheckpoint,
+    PostgresCheckpointRepository, canonical_json_bytes,
+};
 pub use commit_comment::{
-    CommentAttribution, CommentCategory, CommentSeverity, CommentTarget, CommitComment, CommitCommentRepository, DiffAnchor, DiffSide, PostgresCommitCommentRepository, ReplyTo, ReviewTaskHistory, ReviewTaskState, is_unresolved_blocking_review_task, validate_review_task_transition,
+    CommentAttribution, CommentCategory, CommentSeverity, CommentTarget, CommitComment,
+    CommitCommentRepository, DiffAnchor, DiffSide, PostgresCommitCommentRepository, ReplyTo,
+    ReviewTaskHistory, ReviewTaskState, is_unresolved_blocking_review_task,
+    validate_review_task_transition,
 };
-pub use commit_index::{BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit, PostgresCommitIndexRepository};
-pub use model_catalog::rehash_standing_checks;
-pub use model_catalog::{CatalogEntity, CatalogKind, ModelCatalogRepository, PostgresModelCatalogRepository};
-pub use conversation::{ConversationEvent, ConversationMode, ConversationRepository, ConversationSession, ConversationVersionApproval, ConversationVisibility, ExploreRequest, ExploreTurn, NewConversationEvent, QUESTION_STUCK_AFTER_SECS, QuestionRow, QuestionStatus, question_status, NewConversationSession, PostgresConversationRepository, refuse_reserved_shapes_on_plain_append};
-pub use external_issue::{ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository, PostgresExternalIssueRepository};
-pub use external_operation::{ExternalOperation, ExternalOperationRepository, ExternalOperationStatus, PostgresExternalOperationRepository};
+pub use commit_index::{
+    BranchMetadataRow, CommitIndexRepository, IndexedCommit, NewCommit,
+    PostgresCommitIndexRepository,
+};
+pub use context_pack::{
+    ContextPack, ContextPackRepository, NewContextPack, PostgresContextPackRepository,
+};
+pub use conversation::{
+    ConversationEvent, ConversationMode, ConversationRepository, ConversationSession,
+    ConversationVersionApproval, ConversationVisibility, ExploreRequest, ExploreTurn,
+    NewConversationEvent, NewConversationSession, PostgresConversationRepository,
+    QUESTION_STUCK_AFTER_SECS, QuestionRow, QuestionStatus, question_status,
+    refuse_reserved_shapes_on_plain_append,
+};
+pub use dyn_system_param::{
+    DYNAMIC_PARAMETERS, DynParamKind, DynSystemParamDefinition, DynSystemParamView,
+    DynSystemParams, VALIDATION_AUTOMATIC_MAX_ACTIVE, VALIDATION_OPERATOR_MAX_ACTIVE,
+};
+pub use external_issue::{
+    ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository,
+    PostgresExternalIssueRepository,
+};
+pub use external_operation::{
+    ExternalOperation, ExternalOperationRepository, ExternalOperationStatus,
+    PostgresExternalOperationRepository,
+};
 pub use lfs::{LfsObjectMeta, LfsObjectMetaRepository, PostgresLfsObjectMetaRepository};
 pub use mcp_audit::McpAuditPublisher;
-pub use merge_request::{MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresMergeRequestRepository};
+pub use merge_request::{
+    MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresMergeRequestRepository,
+};
 pub use mirror::{MirrorConfig, MirrorDirection, MirrorRepository, PostgresMirrorRepository};
-pub use mr_requested_reviewer::{MrRequestedReviewerRepository, PostgresMrRequestedReviewerRepository};
-pub use mr_review::{required_approvals_satisfied, required_human_approvals_satisfied, MrReview, MrReviewRepository, PostgresMrReviewRepository, ReviewAuthorKind, ReviewState};
-pub use organization::{AgentRunJournalSettings, Organization, OrganizationRepository, OrgKind, PostgresOrganizationRepository};
+pub use model_catalog::rehash_standing_checks;
+pub use model_catalog::{
+    CatalogEntity, CatalogKind, ModelCatalogRepository, PostgresModelCatalogRepository,
+};
+pub use mr_requested_reviewer::{
+    MrRequestedReviewerRepository, PostgresMrRequestedReviewerRepository,
+};
+pub use mr_review::{
+    MrReview, MrReviewRepository, PostgresMrReviewRepository, ReviewAuthorKind, ReviewState,
+    required_approvals_satisfied, required_human_approvals_satisfied,
+};
+pub use organization::{
+    AgentRunJournalSettings, OrgKind, Organization, OrganizationRepository,
+    PostgresOrganizationRepository,
+};
 pub use release::{PostgresReleaseRepository, Release, ReleaseAsset, ReleaseRepository};
-pub use repo_default_reviewer::{PostgresRepoDefaultReviewerRepository, RepoDefaultReviewerRepository};
+pub use repo_default_reviewer::{
+    PostgresRepoDefaultReviewerRepository, RepoDefaultReviewerRepository,
+};
 pub use repo_star::{PostgresRepoStarRepository, RepoStarRepository};
+pub use risk_policy::{
+    RISK_POLICY_VERSION, RiskClass, RiskDecision, RiskFacts, evaluate as evaluate_risk,
+    observe_changed_paths,
+};
 pub use role_binding::{
     Effect, PolicyLine, PostgresRoleBindingRepository, Role, RoleBinding, RoleBindingRepository,
 };
-pub use risk_policy::{evaluate as evaluate_risk, observe_changed_paths, RiskClass, RiskDecision, RiskFacts, RISK_POLICY_VERSION};
-pub use system_repository::{PostgresSystemRepositoryRepository, SystemRepository, SystemRepositoryRepository, SystemRepositoryRole};
-pub use task_reference::{extract_references, resolve_reference_url, PostgresTaskReferenceRepository, TaskReference, TaskReferencePattern, TaskReferenceRepository};
+pub use system_repository::{
+    PostgresSystemRepositoryRepository, SystemRepository, SystemRepositoryRepository,
+    SystemRepositoryRole,
+};
+pub use task_reference::{
+    PostgresTaskReferenceRepository, TaskReference, TaskReferencePattern, TaskReferenceRepository,
+    extract_references, resolve_reference_url,
+};
 pub use task_tracker::{HttpTaskTrackerConnector, TaskTrackerConnector};
+pub use validation_autostart::{PostgresValidationAutostartRepository, ValidationAutostart};
+pub use working_agreement::{
+    PlatformAgreementLayer, PostgresWorkingAgreementDeclarationRepository,
+    WorkingAgreementDeclarationRepository,
+};
 
 /// A repository's visibility (NF-9, `tasks/new_features_plan.md` §3.1).
 ///
@@ -179,9 +258,9 @@ impl RepoVisibility {
             "private" => Ok(RepoVisibility::Private),
             "internal" => Ok(RepoVisibility::Internal),
             "public" => Ok(RepoVisibility::Public),
-            other => {
-                Err(Error::InvalidInput(format!("unknown visibility {other:?} (expected `private`, `internal`, or `public`)")))
-            }
+            other => Err(Error::InvalidInput(format!(
+                "unknown visibility {other:?} (expected `private`, `internal`, or `public`)"
+            ))),
         }
     }
 }
@@ -359,12 +438,19 @@ pub trait MetadataRepository: Send + Sync {
     /// absent from the returned map — the caller falls back to
     /// `Repository::created_at`, the same "no activity yet" answer a
     /// brand-new repo actually has.
-    async fn last_activity_at(&self, repo_ids: &[RepoId]) -> Result<std::collections::HashMap<RepoId, DateTime<Utc>>>;
+    async fn last_activity_at(
+        &self,
+        repo_ids: &[RepoId],
+    ) -> Result<std::collections::HashMap<RepoId, DateTime<Utc>>>;
 
     /// NF-9: sets a repository's visibility. Returns the updated row so
     /// the caller (`repos.rs`) can respond with the real post-write state
     /// rather than assuming the write matched what was asked.
-    async fn set_repository_visibility(&self, id: RepoId, visibility: RepoVisibility) -> Result<Repository>;
+    async fn set_repository_visibility(
+        &self,
+        id: RepoId,
+        visibility: RepoVisibility,
+    ) -> Result<Repository>;
 
     /// NF-9b: archives or unarchives a repository. `archived_at` is set to
     /// the current time on archive, `NULL` on unarchive — never
@@ -374,7 +460,11 @@ pub trait MetadataRepository: Send + Sync {
 
     /// Backlog item 2: sets (or, given `None`, clears) a repository's
     /// description.
-    async fn set_repository_description(&self, id: RepoId, description: Option<&str>) -> Result<Repository>;
+    async fn set_repository_description(
+        &self,
+        id: RepoId,
+        description: Option<&str>,
+    ) -> Result<Repository>;
 
     /// NF-37: whether any *other* repository's `fork_network_id` points
     /// at `id` — the one fact `repos::delete_repo` needs to refuse
@@ -495,10 +585,12 @@ impl MetadataRepository for PostgresMetadataRepository {
                     .fetch_optional(&self.pool)
                     .await
             }
-            None => sqlx::query_as("SELECT id FROM repository WHERE org_id IS NULL AND path = $1")
-                .bind(path.as_str())
-                .fetch_optional(&self.pool)
-                .await,
+            None => {
+                sqlx::query_as("SELECT id FROM repository WHERE org_id IS NULL AND path = $1")
+                    .bind(path.as_str())
+                    .fetch_optional(&self.pool)
+                    .await
+            }
         }
         .map_err(|e| Error::Other(e.to_string()))?;
 
@@ -628,29 +720,41 @@ impl MetadataRepository for PostgresMetadataRepository {
     }
 
     async fn list_repository_ids_by_org(&self, org_id: Uuid) -> Result<Vec<RepoId>> {
-        let rows: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM repository WHERE org_id = $1 ORDER BY id")
-            .bind(org_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| Error::Other(e.to_string()))?;
+        let rows: Vec<(Uuid,)> =
+            sqlx::query_as("SELECT id FROM repository WHERE org_id = $1 ORDER BY id")
+                .bind(org_id)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?;
         Ok(rows.into_iter().map(|(id,)| RepoId::new(id)).collect())
     }
 
-    async fn last_activity_at(&self, repo_ids: &[RepoId]) -> Result<std::collections::HashMap<RepoId, DateTime<Utc>>> {
+    async fn last_activity_at(
+        &self,
+        repo_ids: &[RepoId],
+    ) -> Result<std::collections::HashMap<RepoId, DateTime<Utc>>> {
         if repo_ids.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
         let ids: Vec<Uuid> = repo_ids.iter().map(|id| id.as_uuid()).collect();
-        let rows: Vec<(Uuid, DateTime<Utc>)> =
-            sqlx::query_as("SELECT repo_id, MAX(updated_at) FROM ref WHERE repo_id = ANY($1) GROUP BY repo_id")
-                .bind(&ids)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| Error::Other(e.to_string()))?;
-        Ok(rows.into_iter().map(|(id, at)| (RepoId::new(id), at)).collect())
+        let rows: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT repo_id, MAX(updated_at) FROM ref WHERE repo_id = ANY($1) GROUP BY repo_id",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, at)| (RepoId::new(id), at))
+            .collect())
     }
 
-    async fn set_repository_visibility(&self, id: RepoId, visibility: RepoVisibility) -> Result<Repository> {
+    async fn set_repository_visibility(
+        &self,
+        id: RepoId,
+        visibility: RepoVisibility,
+    ) -> Result<Repository> {
         let row: Option<RepositoryRow> = sqlx::query_as(
             "UPDATE repository SET visibility = $2 WHERE id = $1 \
              RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at, description",
@@ -680,7 +784,11 @@ impl MetadataRepository for PostgresMetadataRepository {
         row_to_repository(row.ok_or_else(|| Error::NotFound(format!("repository {id}")))?)
     }
 
-    async fn set_repository_description(&self, id: RepoId, description: Option<&str>) -> Result<Repository> {
+    async fn set_repository_description(
+        &self,
+        id: RepoId,
+        description: Option<&str>,
+    ) -> Result<Repository> {
         let row: Option<RepositoryRow> = sqlx::query_as(
             "UPDATE repository SET description = $2 WHERE id = $1 \
              RETURNING id, org_id, path, disk_path, created_at, fork_parent_id, fork_network_id, visibility, archived_at, description",
@@ -695,16 +803,21 @@ impl MetadataRepository for PostgresMetadataRepository {
     }
 
     async fn is_fork_network_root_with_live_forks(&self, id: RepoId) -> Result<bool> {
-        let (exists,): (bool,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM repository WHERE fork_network_id = $1)")
-            .bind(id.as_uuid())
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| Error::Other(e.to_string()))?;
+        let (exists,): (bool,) =
+            sqlx::query_as("SELECT EXISTS(SELECT 1 FROM repository WHERE fork_network_id = $1)")
+                .bind(id.as_uuid())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?;
         Ok(exists)
     }
 
     async fn delete_repository(&self, id: RepoId) -> Result<()> {
-        sqlx::query("DELETE FROM repository WHERE id = $1").bind(id.as_uuid()).execute(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        sqlx::query("DELETE FROM repository WHERE id = $1")
+            .bind(id.as_uuid())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
         Ok(())
     }
 }
@@ -724,8 +837,14 @@ mod tests {
         let path = unique_path("meta");
 
         let id = RepoId::generate();
-        let created = repo.create_repository(id, path.clone(), None, "/data/repos/meta.git").await.unwrap();
-        assert_eq!(created.id, id, "the stored id must be the caller-generated RepoId, not a DB-minted one");
+        let created = repo
+            .create_repository(id, path.clone(), None, "/data/repos/meta.git")
+            .await
+            .unwrap();
+        assert_eq!(
+            created.id, id,
+            "the stored id must be the caller-generated RepoId, not a DB-minted one"
+        );
         assert_eq!(created.path, path);
         assert_eq!(created.org_id, None);
         assert_eq!(created.disk_path, "/data/repos/meta.git");
@@ -733,7 +852,10 @@ mod tests {
         let fetched = repo.get_repository(created.id).await.unwrap();
         assert_eq!(fetched.id, created.id);
         assert_eq!(fetched.disk_path, created.disk_path);
-        assert_eq!(fetched.fork_parent_id, None, "a normal repository must not carry fork lineage");
+        assert_eq!(
+            fetched.fork_parent_id, None,
+            "a normal repository must not carry fork lineage"
+        );
         assert_eq!(fetched.fork_network_id, None);
     }
 
@@ -749,16 +871,51 @@ mod tests {
         let repo = PostgresMetadataRepository::new(pool);
 
         let root_id = RepoId::generate();
-        repo.create_repository(root_id, unique_path("root"), None, "/data/repos/root.git").await.unwrap();
+        repo.create_repository(root_id, unique_path("root"), None, "/data/repos/root.git")
+            .await
+            .unwrap();
         let fork_id = RepoId::generate();
-        repo.create_fork_repository(fork_id, unique_path("fork"), None, "/data/repos/fork.git", root_id, root_id).await.unwrap();
+        repo.create_fork_repository(
+            fork_id,
+            unique_path("fork"),
+            None,
+            "/data/repos/fork.git",
+            root_id,
+            root_id,
+        )
+        .await
+        .unwrap();
 
-        assert!(repo.is_fork_network_root_with_live_forks(root_id).await.unwrap(), "the network root has a real, live fork");
-        assert!(!repo.is_fork_network_root_with_live_forks(fork_id).await.unwrap(), "the fork itself has no forks of its own");
+        assert!(
+            repo.is_fork_network_root_with_live_forks(root_id)
+                .await
+                .unwrap(),
+            "the network root has a real, live fork"
+        );
+        assert!(
+            !repo
+                .is_fork_network_root_with_live_forks(fork_id)
+                .await
+                .unwrap(),
+            "the fork itself has no forks of its own"
+        );
 
         let never_forked_id = RepoId::generate();
-        repo.create_repository(never_forked_id, unique_path("standalone"), None, "/data/repos/standalone.git").await.unwrap();
-        assert!(!repo.is_fork_network_root_with_live_forks(never_forked_id).await.unwrap(), "an ordinary repository has no forks");
+        repo.create_repository(
+            never_forked_id,
+            unique_path("standalone"),
+            None,
+            "/data/repos/standalone.git",
+        )
+        .await
+        .unwrap();
+        assert!(
+            !repo
+                .is_fork_network_root_with_live_forks(never_forked_id)
+                .await
+                .unwrap(),
+            "an ordinary repository has no forks"
+        );
     }
 
     /// NF-37: `delete_repository` actually removes the row, and does so
@@ -771,10 +928,20 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo = PostgresMetadataRepository::new(pool);
         let id = RepoId::generate();
-        repo.create_repository(id, unique_path("todelete"), None, "/data/repos/todelete.git").await.unwrap();
+        repo.create_repository(
+            id,
+            unique_path("todelete"),
+            None,
+            "/data/repos/todelete.git",
+        )
+        .await
+        .unwrap();
 
         repo.delete_repository(id).await.unwrap();
-        assert!(matches!(repo.get_repository(id).await, Err(Error::NotFound(_))), "the row must actually be gone");
+        assert!(
+            matches!(repo.get_repository(id).await, Err(Error::NotFound(_))),
+            "the row must actually be gone"
+        );
 
         repo.delete_repository(id).await.unwrap();
     }
@@ -783,7 +950,8 @@ mod tests {
     /// in at compile time so a moved/renamed migration file is a build
     /// failure for this test, not a silent skip
     /// (`IMPLEMENTATION_PRINCIPLES.md` §4b).
-    const MIGRATION_0034: &str = include_str!("../../../db/changelogs/0034-unclaimed-org-repo-backfill.sql");
+    const MIGRATION_0034: &str =
+        include_str!("../../../db/changelogs/0034-unclaimed-org-repo-backfill.sql");
 
     /// NF-11 (`tasks/new_features_plan.md`): the DoD's own test, "no
     /// repository row has a null org_id after the backfill," proven by
@@ -801,7 +969,8 @@ mod tests {
     /// `unclaimed`, an already org-scoped repo is left alone, and no
     /// `org_id` is null afterward.
     #[tokio::test]
-    async fn the_nf11_backfill_query_assigns_every_org_less_repo_to_unclaimed_and_leaves_scoped_ones_alone() {
+    async fn the_nf11_backfill_query_assigns_every_org_less_repo_to_unclaimed_and_leaves_scoped_ones_alone()
+     {
         let pool = test_support::ephemeral_db_pool().await;
         let repo = PostgresMetadataRepository::new(pool.clone());
         let orgs = PostgresOrganizationRepository::new(pool.clone());
@@ -817,32 +986,63 @@ mod tests {
             .unwrap();
 
         let org_less_id = RepoId::generate();
-        repo.create_repository(org_less_id, unique_path("orgless"), None, "/data/repos/orgless.git").await.unwrap();
+        repo.create_repository(
+            org_less_id,
+            unique_path("orgless"),
+            None,
+            "/data/repos/orgless.git",
+        )
+        .await
+        .unwrap();
         let scoped_id = RepoId::generate();
-        repo.create_repository(scoped_id, unique_path("scoped"), Some(real_org.id.as_uuid()), "/data/repos/scoped.git")
-            .await
-            .unwrap();
+        repo.create_repository(
+            scoped_id,
+            unique_path("scoped"),
+            Some(real_org.id.as_uuid()),
+            "/data/repos/scoped.git",
+        )
+        .await
+        .unwrap();
 
         // The migration file's own two changesets -- read from disk (via
         // `include_str!` above), not retyped -- run exactly as written.
-        let create_unclaimed_org =
-            test_support::extract_changeset(MIGRATION_0034, "ai-author:0034-unclaimed-org-repo-backfill-create-org");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(create_unclaimed_org)).execute(&pool).await.unwrap();
-        let assign_org_less_repos =
-            test_support::extract_changeset(MIGRATION_0034, "ai-author:0034-unclaimed-org-repo-backfill-assign-repos");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(assign_org_less_repos)).execute(&pool).await.unwrap();
+        let create_unclaimed_org = test_support::extract_changeset(
+            MIGRATION_0034,
+            "ai-author:0034-unclaimed-org-repo-backfill-create-org",
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(create_unclaimed_org))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let assign_org_less_repos = test_support::extract_changeset(
+            MIGRATION_0034,
+            "ai-author:0034-unclaimed-org-repo-backfill-assign-repos",
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(assign_org_less_repos))
+            .execute(&pool)
+            .await
+            .unwrap();
 
-        let (unclaimed_id,): (Uuid,) =
-            sqlx::query_as("SELECT id FROM organization WHERE slug = 'unclaimed' AND parent_id IS NULL")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let (unclaimed_id,): (Uuid,) = sqlx::query_as(
+            "SELECT id FROM organization WHERE slug = 'unclaimed' AND parent_id IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
 
         let backfilled = repo.get_repository(org_less_id).await.unwrap();
-        assert_eq!(backfilled.org_id, Some(unclaimed_id), "an org-less repo must be assigned to 'unclaimed'");
+        assert_eq!(
+            backfilled.org_id,
+            Some(unclaimed_id),
+            "an org-less repo must be assigned to 'unclaimed'"
+        );
 
         let untouched = repo.get_repository(scoped_id).await.unwrap();
-        assert_eq!(untouched.org_id, Some(real_org.id.as_uuid()), "an already org-scoped repo must not be reassigned");
+        assert_eq!(
+            untouched.org_id,
+            Some(real_org.id.as_uuid()),
+            "an already org-scoped repo must not be reassigned"
+        );
 
         // Scoped to this test's own two repos, not a bare `WHERE org_id IS
         // NULL` -- a real flake found by hand: every test in this crate
@@ -858,7 +1058,10 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(remaining_null, 0, "no repository row should have a null org_id after the backfill");
+        assert_eq!(
+            remaining_null, 0,
+            "no repository row should have a null org_id after the backfill"
+        );
     }
 
     #[tokio::test]
@@ -866,9 +1069,14 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo = PostgresMetadataRepository::new(pool);
         let network_root_id = RepoId::generate();
-        repo.create_repository(network_root_id, unique_path("upstream"), None, "/data/repos/upstream.git")
-            .await
-            .unwrap();
+        repo.create_repository(
+            network_root_id,
+            unique_path("upstream"),
+            None,
+            "/data/repos/upstream.git",
+        )
+        .await
+        .unwrap();
 
         let fork_id = RepoId::generate();
         let fork = repo
@@ -901,12 +1109,21 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo = PostgresMetadataRepository::new(pool);
         let root_id = RepoId::generate();
-        repo.create_repository(root_id, unique_path("root"), None, "/data/repos/root.git").await.unwrap();
-
-        let fork_a_id = RepoId::generate();
-        repo.create_fork_repository(fork_a_id, unique_path("fork-a"), None, "/data/repos/fork-a.git", root_id, root_id)
+        repo.create_repository(root_id, unique_path("root"), None, "/data/repos/root.git")
             .await
             .unwrap();
+
+        let fork_a_id = RepoId::generate();
+        repo.create_fork_repository(
+            fork_a_id,
+            unique_path("fork-a"),
+            None,
+            "/data/repos/fork-a.git",
+            root_id,
+            root_id,
+        )
+        .await
+        .unwrap();
         // A fork of fork-a: fork_parent_id is fork-a, but fork_network_id
         // is still the *root* -- the whole point of the column being
         // separate from fork_parent_id.
@@ -925,9 +1142,14 @@ mod tests {
         // An unrelated repository, and an unrelated fork network, must not
         // show up in this network's listing.
         let unrelated_root_id = RepoId::generate();
-        repo.create_repository(unrelated_root_id, unique_path("unrelated"), None, "/data/repos/unrelated.git")
-            .await
-            .unwrap();
+        repo.create_repository(
+            unrelated_root_id,
+            unique_path("unrelated"),
+            None,
+            "/data/repos/unrelated.git",
+        )
+        .await
+        .unwrap();
         let unrelated_fork_id = RepoId::generate();
         repo.create_fork_repository(
             unrelated_fork_id,
@@ -945,11 +1167,22 @@ mod tests {
         let mut expected_ids = vec![root_id, fork_a_id, fork_of_fork_id];
         expected_ids.sort_by_key(|id| id.as_uuid());
         let actual_ids: Vec<RepoId> = network.iter().map(|r| r.id).collect();
-        assert_eq!(actual_ids, expected_ids, "the network listing must be exactly the root plus its two forks, no more, no less");
+        assert_eq!(
+            actual_ids, expected_ids,
+            "the network listing must be exactly the root plus its two forks, no more, no less"
+        );
 
         let fork_of_fork = network.iter().find(|r| r.id == fork_of_fork_id).unwrap();
-        assert_eq!(fork_of_fork.fork_parent_id, Some(fork_a_id), "a fork-of-a-fork's parent is the intermediate fork");
-        assert_eq!(fork_of_fork.fork_network_id, Some(root_id), "but its network is still the root, not the intermediate fork");
+        assert_eq!(
+            fork_of_fork.fork_parent_id,
+            Some(fork_a_id),
+            "a fork-of-a-fork's parent is the intermediate fork"
+        );
+        assert_eq!(
+            fork_of_fork.fork_network_id,
+            Some(root_id),
+            "but its network is still the root, not the intermediate fork"
+        );
     }
 
     /// P3-3: the gc scheduler's own discovery query. Unlike
@@ -964,13 +1197,33 @@ mod tests {
         let repo = PostgresMetadataRepository::new(pool);
 
         let id_a = RepoId::generate();
-        repo.create_repository(id_a, unique_path("list-all-a"), None, "/data/repos/list-all-a.git").await.unwrap();
+        repo.create_repository(
+            id_a,
+            unique_path("list-all-a"),
+            None,
+            "/data/repos/list-all-a.git",
+        )
+        .await
+        .unwrap();
         let id_b = RepoId::generate();
-        repo.create_repository(id_b, unique_path("list-all-b"), None, "/data/repos/list-all-b.git").await.unwrap();
+        repo.create_repository(
+            id_b,
+            unique_path("list-all-b"),
+            None,
+            "/data/repos/list-all-b.git",
+        )
+        .await
+        .unwrap();
 
         let all_ids = repo.list_all_repository_ids().await.unwrap();
-        assert!(all_ids.contains(&id_a), "list_all_repository_ids must include a just-created repository");
-        assert!(all_ids.contains(&id_b), "list_all_repository_ids must include every just-created repository, not just the first");
+        assert!(
+            all_ids.contains(&id_a),
+            "list_all_repository_ids must include a just-created repository"
+        );
+        assert!(
+            all_ids.contains(&id_b),
+            "list_all_repository_ids must include every just-created repository, not just the first"
+        );
     }
 
     /// "Наброски" idea #1: a real "Project" view listing just its own
@@ -983,19 +1236,61 @@ mod tests {
         let orgs = crate::organization::PostgresOrganizationRepository::new(pool);
 
         let org_a = common::OrgId::generate();
-        orgs.create_organization(org_a, None, "Org A", common::OrgSlug::new(format!("orga{}", uuid::Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        orgs.create_organization(
+            org_a,
+            None,
+            "Org A",
+            common::OrgSlug::new(format!("orga{}", uuid::Uuid::new_v4().simple())).unwrap(),
+        )
+        .await
+        .unwrap();
         let org_b = common::OrgId::generate();
-        orgs.create_organization(org_b, None, "Org B", common::OrgSlug::new(format!("orgb{}", uuid::Uuid::new_v4().simple())).unwrap()).await.unwrap();
+        orgs.create_organization(
+            org_b,
+            None,
+            "Org B",
+            common::OrgSlug::new(format!("orgb{}", uuid::Uuid::new_v4().simple())).unwrap(),
+        )
+        .await
+        .unwrap();
 
         let id_a = RepoId::generate();
-        repo.create_repository(id_a, unique_path("byorg-a"), Some(org_a.as_uuid()), "/data/repos/byorg-a.git").await.unwrap();
+        repo.create_repository(
+            id_a,
+            unique_path("byorg-a"),
+            Some(org_a.as_uuid()),
+            "/data/repos/byorg-a.git",
+        )
+        .await
+        .unwrap();
         let id_b = RepoId::generate();
-        repo.create_repository(id_b, unique_path("byorg-b"), Some(org_b.as_uuid()), "/data/repos/byorg-b.git").await.unwrap();
+        repo.create_repository(
+            id_b,
+            unique_path("byorg-b"),
+            Some(org_b.as_uuid()),
+            "/data/repos/byorg-b.git",
+        )
+        .await
+        .unwrap();
         let id_orgless = RepoId::generate();
-        repo.create_repository(id_orgless, unique_path("byorg-none"), None, "/data/repos/byorg-none.git").await.unwrap();
+        repo.create_repository(
+            id_orgless,
+            unique_path("byorg-none"),
+            None,
+            "/data/repos/byorg-none.git",
+        )
+        .await
+        .unwrap();
 
-        let for_a = repo.list_repository_ids_by_org(org_a.as_uuid()).await.unwrap();
-        assert_eq!(for_a, vec![id_a], "org_b's and the org-less repo must not leak into org_a's own list");
+        let for_a = repo
+            .list_repository_ids_by_org(org_a.as_uuid())
+            .await
+            .unwrap();
+        assert_eq!(
+            for_a,
+            vec![id_a],
+            "org_b's and the org-less repo must not leak into org_a's own list"
+        );
     }
 
     /// UI: `last_activity_at`'s real signal is `ref.updated_at`
@@ -1010,9 +1305,23 @@ mod tests {
         let repo = PostgresMetadataRepository::new(pool.clone());
 
         let active_id = RepoId::generate();
-        repo.create_repository(active_id, unique_path("activity-active"), None, "/data/repos/activity-active.git").await.unwrap();
+        repo.create_repository(
+            active_id,
+            unique_path("activity-active"),
+            None,
+            "/data/repos/activity-active.git",
+        )
+        .await
+        .unwrap();
         let untouched_id = RepoId::generate();
-        repo.create_repository(untouched_id, unique_path("activity-untouched"), None, "/data/repos/activity-untouched.git").await.unwrap();
+        repo.create_repository(
+            untouched_id,
+            unique_path("activity-untouched"),
+            None,
+            "/data/repos/activity-untouched.git",
+        )
+        .await
+        .unwrap();
 
         // A real ref row, inserted directly (this crate's own boundary --
         // `refs::reconcile` is `apps/server`'s job) with a timestamp well
@@ -1027,12 +1336,18 @@ mod tests {
             .await
             .unwrap();
 
-        let activity = repo.last_activity_at(&[active_id, untouched_id]).await.unwrap();
+        let activity = repo
+            .last_activity_at(&[active_id, untouched_id])
+            .await
+            .unwrap();
         // Postgres `TIMESTAMPTZ` is microsecond-precision, `Utc::now()`
         // is nanosecond -- a real, expected round-trip truncation, not a
         // bug, so this compares within a millisecond rather than for
         // exact equality.
-        let reported = activity.get(&active_id).copied().expect("the active repo must have a reported last-activity time");
+        let reported = activity
+            .get(&active_id)
+            .copied()
+            .expect("the active repo must have a reported last-activity time");
         assert!(
             (reported - ref_time).num_milliseconds().abs() < 1,
             "must report the real ref update time, not created_at: got {reported}, expected {ref_time}"
@@ -1050,7 +1365,9 @@ mod tests {
         let path = unique_path("resolvable");
 
         let id = RepoId::generate();
-        repo.create_repository(id, path.clone(), None, "/data/repos/resolvable.git").await.unwrap();
+        repo.create_repository(id, path.clone(), None, "/data/repos/resolvable.git")
+            .await
+            .unwrap();
         let resolved = repo.resolve_path(path, None).await.unwrap();
         assert_eq!(resolved, id);
     }
@@ -1069,7 +1386,10 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo = PostgresMetadataRepository::new(pool);
 
-        let err = repo.resolve_path(unique_path("missing"), None).await.unwrap_err();
+        let err = repo
+            .resolve_path(unique_path("missing"), None)
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::NotFound(_)));
     }
 
@@ -1086,24 +1406,56 @@ mod tests {
         let org_b = Uuid::new_v4();
 
         // Two distinct orgs may each own a repo at the same path.
-        repo.create_repository(RepoId::generate(), path.clone(), Some(org_a), "/data/repos/a.git").await.unwrap();
-        repo.create_repository(RepoId::generate(), path.clone(), Some(org_b), "/data/repos/b.git").await.unwrap();
+        repo.create_repository(
+            RepoId::generate(),
+            path.clone(),
+            Some(org_a),
+            "/data/repos/a.git",
+        )
+        .await
+        .unwrap();
+        repo.create_repository(
+            RepoId::generate(),
+            path.clone(),
+            Some(org_b),
+            "/data/repos/b.git",
+        )
+        .await
+        .unwrap();
 
         // The same org, same path, twice: rejected.
         let err = repo
-            .create_repository(RepoId::generate(), path.clone(), Some(org_a), "/data/repos/a2.git")
+            .create_repository(
+                RepoId::generate(),
+                path.clone(),
+                Some(org_a),
+                "/data/repos/a2.git",
+            )
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::Other(_)), "expected a uniqueness violation, got {err:?}");
+        assert!(
+            matches!(err, Error::Other(_)),
+            "expected a uniqueness violation, got {err:?}"
+        );
 
         // NULL-org (today's only case) still enforces global uniqueness.
         let global_path = unique_path("global");
-        repo.create_repository(RepoId::generate(), global_path.clone(), None, "/data/repos/g.git").await.unwrap();
+        repo.create_repository(
+            RepoId::generate(),
+            global_path.clone(),
+            None,
+            "/data/repos/g.git",
+        )
+        .await
+        .unwrap();
         let err = repo
             .create_repository(RepoId::generate(), global_path, None, "/data/repos/g2.git")
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::Other(_)), "expected a uniqueness violation, got {err:?}");
+        assert!(
+            matches!(err, Error::Other(_)),
+            "expected a uniqueness violation, got {err:?}"
+        );
     }
 
     /// P1-5: a repository outside the org tree has no policy attached to
@@ -1116,7 +1468,14 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let repo = PostgresMetadataRepository::new(pool);
         let id = RepoId::generate();
-        repo.create_repository(id, unique_path("unscoped"), None, "/data/repos/unscoped.git").await.unwrap();
+        repo.create_repository(
+            id,
+            unique_path("unscoped"),
+            None,
+            "/data/repos/unscoped.git",
+        )
+        .await
+        .unwrap();
 
         assert_eq!(repo.list_permissions(id).await.unwrap(), vec![]);
     }
@@ -1127,7 +1486,9 @@ mod tests {
     #[tokio::test]
     async fn list_permissions_returns_inherited_bindings_most_specific_first() {
         use crate::organization::{OrganizationRepository, PostgresOrganizationRepository};
-        use crate::role_binding::{Effect, PostgresRoleBindingRepository, Role, RoleBindingRepository};
+        use crate::role_binding::{
+            Effect, PostgresRoleBindingRepository, Role, RoleBindingRepository,
+        };
         use common::{OrgId, OrgSlug};
 
         let pool = test_support::ephemeral_db_pool().await;
@@ -1137,23 +1498,50 @@ mod tests {
 
         let slug = |p: &str| OrgSlug::new(format!("{p}_{}", Uuid::new_v4().simple())).unwrap();
         let root = OrgId::generate();
-        orgs.create_organization(root, None, "Root", slug("root")).await.unwrap();
+        orgs.create_organization(root, None, "Root", slug("root"))
+            .await
+            .unwrap();
         let child = OrgId::generate();
-        let child_org = orgs.create_organization(child, Some(root), "Child", slug("child")).await.unwrap();
-
-        let repo_id = RepoId::generate();
-        repo.create_repository(repo_id, unique_path("scoped"), Some(child.as_uuid()), "/data/repos/scoped.git")
+        let child_org = orgs
+            .create_organization(child, Some(root), "Child", slug("child"))
             .await
             .unwrap();
 
-        bindings.create_binding(Uuid::new_v4(), root, "alice", Role::Reader, Effect::Allow).await.unwrap();
-        bindings.create_binding(Uuid::new_v4(), child, "alice", Role::Reader, Effect::Deny).await.unwrap();
+        let repo_id = RepoId::generate();
+        repo.create_repository(
+            repo_id,
+            unique_path("scoped"),
+            Some(child.as_uuid()),
+            "/data/repos/scoped.git",
+        )
+        .await
+        .unwrap();
+
+        bindings
+            .create_binding(Uuid::new_v4(), root, "alice", Role::Reader, Effect::Allow)
+            .await
+            .unwrap();
+        bindings
+            .create_binding(Uuid::new_v4(), child, "alice", Role::Reader, Effect::Deny)
+            .await
+            .unwrap();
 
         let perms = repo.list_permissions(repo_id).await.unwrap();
-        assert_eq!(perms.len(), 2, "both the direct and the inherited binding apply: {perms:?}");
-        assert_eq!(perms[0].org_path, child_org.path, "the repo's own org node must come first");
+        assert_eq!(
+            perms.len(),
+            2,
+            "both the direct and the inherited binding apply: {perms:?}"
+        );
+        assert_eq!(
+            perms[0].org_path, child_org.path,
+            "the repo's own org node must come first"
+        );
         assert_eq!(perms[0].effect, Effect::Deny);
-        assert_eq!(perms[1].effect, Effect::Allow, "the inherited ancestor grant is still listed, just second");
+        assert_eq!(
+            perms[1].effect,
+            Effect::Allow,
+            "the inherited ancestor grant is still listed, just second"
+        );
     }
 
     /// NF-25 follow-up: a repo-scoped binding (on the repository's own
@@ -1166,7 +1554,9 @@ mod tests {
     #[tokio::test]
     async fn list_permissions_includes_a_repo_scoped_binding_ahead_of_org_level_ones() {
         use crate::organization::{OrganizationRepository, PostgresOrganizationRepository};
-        use crate::role_binding::{Effect, PostgresRoleBindingRepository, Role, RoleBindingRepository};
+        use crate::role_binding::{
+            Effect, PostgresRoleBindingRepository, Role, RoleBindingRepository,
+        };
         use common::{OrgId, OrgSlug};
 
         let pool = test_support::ephemeral_db_pool().await;
@@ -1176,22 +1566,52 @@ mod tests {
 
         let acme = OrgId::generate();
         let acme_slug = OrgSlug::new(format!("acme_{}", Uuid::new_v4().simple())).unwrap();
-        let acme_org = orgs.create_organization(acme, None, "Acme", acme_slug).await.unwrap();
-
-        let repo_id = RepoId::generate();
-        repo.create_repository(repo_id, unique_path("scoped-repo"), Some(acme.as_uuid()), "/data/repos/scoped-repo.git")
+        let acme_org = orgs
+            .create_organization(acme, None, "Acme", acme_slug)
             .await
             .unwrap();
 
-        bindings.create_binding(Uuid::new_v4(), acme, "carol", Role::Developer, Effect::Allow).await.unwrap();
+        let repo_id = RepoId::generate();
+        repo.create_repository(
+            repo_id,
+            unique_path("scoped-repo"),
+            Some(acme.as_uuid()),
+            "/data/repos/scoped-repo.git",
+        )
+        .await
+        .unwrap();
+
+        bindings
+            .create_binding(
+                Uuid::new_v4(),
+                acme,
+                "carol",
+                Role::Developer,
+                Effect::Allow,
+            )
+            .await
+            .unwrap();
         let node = orgs.get_or_create_repo_node(repo_id, acme).await.unwrap();
-        bindings.create_binding(Uuid::new_v4(), node.id, "carol", Role::Reader, Effect::Deny).await.unwrap();
+        bindings
+            .create_binding(Uuid::new_v4(), node.id, "carol", Role::Reader, Effect::Deny)
+            .await
+            .unwrap();
 
         let perms = repo.list_permissions(repo_id).await.unwrap();
-        assert_eq!(perms.len(), 2, "both the repo-scoped and the org-level binding must be listed: {perms:?}");
-        assert_eq!(perms[0].org_path, node.path, "the repo's own synthetic node must come first, ahead of its real org");
+        assert_eq!(
+            perms.len(),
+            2,
+            "both the repo-scoped and the org-level binding must be listed: {perms:?}"
+        );
+        assert_eq!(
+            perms[0].org_path, node.path,
+            "the repo's own synthetic node must come first, ahead of its real org"
+        );
         assert_eq!(perms[0].effect, Effect::Deny);
-        assert_eq!(perms[1].org_path, acme_org.path, "sanity: still the real org path");
+        assert_eq!(
+            perms[1].org_path, acme_org.path,
+            "sanity: still the real org path"
+        );
         assert_eq!(perms[1].effect, Effect::Allow);
     }
 
@@ -1208,18 +1628,35 @@ mod tests {
 
         let slug = |p: &str| OrgSlug::new(format!("{p}_{}", Uuid::new_v4().simple())).unwrap();
         let root = OrgId::generate();
-        orgs.create_organization(root, None, "Acme", slug("acme")).await.unwrap();
+        orgs.create_organization(root, None, "Acme", slug("acme"))
+            .await
+            .unwrap();
         let child = OrgId::generate();
-        let child_org = orgs.create_organization(child, Some(root), "Platform", slug("platform")).await.unwrap();
+        let child_org = orgs
+            .create_organization(child, Some(root), "Platform", slug("platform"))
+            .await
+            .unwrap();
 
         let repo_id = RepoId::generate();
         let repo_path = RepoPath::new("backend").unwrap();
-        repo.create_repository(repo_id, repo_path, Some(child.as_uuid()), "/data/repos/backend.git").await.unwrap();
+        repo.create_repository(
+            repo_id,
+            repo_path,
+            Some(child.as_uuid()),
+            "/data/repos/backend.git",
+        )
+        .await
+        .unwrap();
 
         let address = format!("{}/backend", child_org.path.replace('.', "/"));
-        assert_eq!(repo.resolve_org_qualified_path(&address).await.unwrap(), repo_id);
+        assert_eq!(
+            repo.resolve_org_qualified_path(&address).await.unwrap(),
+            repo_id
+        );
         assert!(matches!(
-            repo.resolve_org_qualified_path("nope/nothing/here").await.unwrap_err(),
+            repo.resolve_org_qualified_path("nope/nothing/here")
+                .await
+                .unwrap_err(),
             Error::NotFound(_)
         ));
     }
@@ -1233,7 +1670,9 @@ mod tests {
         let old = Oid::new("0000000000000000000000000000000000000000").unwrap();
         let new = Oid::new("1111111111111111111111111111111111111111").unwrap();
         assert!(matches!(
-            repo.cas_update_ref(id, "refs/heads/main", old, new).await.unwrap_err(),
+            repo.cas_update_ref(id, "refs/heads/main", old, new)
+                .await
+                .unwrap_err(),
             Error::NotImplemented(_)
         ));
     }
