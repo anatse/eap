@@ -1132,9 +1132,13 @@ rules:
             "repo_id": fx.repo_id.as_uuid(), "mr_id": mr_id, "tags": ["AI Review: deep"]
         })).await;
         assert_eq!(retagged["result"]["structuredContent"]["tags"], serde_json::json!(["AI Review: deep"]));
+        let editor = format!("mr-tag-editor-{}", Uuid::new_v4());
+        bind_and_invalidate(&fx.state, fx.org_id, &editor, metadata::Role::Developer, metadata::Effect::Allow).await;
+        let editor_pat = auth::pat::create(&fx.state.db_pool, &editor, "MR tag editor", None).await.unwrap();
+        let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", editor_pat.token)));
         let (status, renamed) = patch_json_as(
             &fx.app,
-            Some(&fx.bearer),
+            Some(&basic),
             &format!("/repos/{}/merge-requests/{mr_id}", fx.repo_id),
             serde_json::json!({ "title": "Renamed MR" }),
         ).await;
