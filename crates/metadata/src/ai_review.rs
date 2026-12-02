@@ -457,8 +457,8 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
     }
 
     async fn get_rule(&self, repo_id: RepoId) -> Result<Option<AiReviewRule>> {
-        let row: Option<(bool, String, Option<String>, Option<i64>, bool, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT enabled, sequence_mode, synthesizer_model, token_budget, follow_up_tasks, updated_at FROM ai_review_rule WHERE repo_id = $1",
+        let row: Option<(bool, String, String, Option<String>, Option<i64>, bool, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT enabled, trigger_mode, sequence_mode, synthesizer_model, token_budget, follow_up_tasks, updated_at FROM ai_review_rule WHERE repo_id = $1",
         )
         .bind(repo_id.as_uuid())
         .fetch_optional(&self.pool)
