@@ -592,7 +592,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
     ) -> Result<AiReviewGeneration> {
         let (generation, marker_present): (i64, bool) = sqlx::query_as(
             "INSERT INTO ai_review_generation (repo_id, mr_id, generation, marker_present, trigger_mode, selected_tag, process_id) \
-             VALUES ($1, $2, CASE WHEN $7 THEN 1 ELSE 0 END, $7, $3, $4, $5) \
+             VALUES ($1, $2, CASE WHEN $6 THEN 1 ELSE 0 END, $6, $3, $4, $5) \
              ON CONFLICT (repo_id, mr_id) DO UPDATE SET \
                generation = ai_review_generation.generation + CASE WHEN EXCLUDED.marker_present AND ( \
                  NOT ai_review_generation.marker_present OR \
