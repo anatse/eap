@@ -189,23 +189,23 @@ impl MirrorSyncLease {
 }
 
 fn host_key(remote_url: &str) -> String {
-    if let Ok(url) = Url::parse(remote_url) {
-        if let Some(host) = url.host_str() {
-            let port = url
-                .port_or_known_default()
-                .or_else(|| (url.scheme() == "ssh").then_some(22))
-                .map(|port| format!(":{port}"))
-                .unwrap_or_default();
-            return format!("{}{}", host.to_ascii_lowercase(), port);
-        }
+    if let Ok(url) = Url::parse(remote_url)
+        && let Some(host) = url.host_str()
+    {
+        let port = url
+            .port_or_known_default()
+            .or_else(|| (url.scheme() == "ssh").then_some(22))
+            .map(|port| format!(":{port}"))
+            .unwrap_or_default();
+        return format!("{}{}", host.to_ascii_lowercase(), port);
     }
 
     let authority = remote_url.rsplit_once('@').map(|(_, value)| value).unwrap_or(remote_url);
     let authority = authority.split('/').next().unwrap_or_default();
-    if let Some((host, _path)) = authority.split_once(':') {
-        if !host.is_empty() {
-            return format!("{}:22", host.to_ascii_lowercase());
-        }
+    if let Some((host, _path)) = authority.split_once(':')
+        && !host.is_empty()
+    {
+        return format!("{}:22", host.to_ascii_lowercase());
     }
     if !authority.is_empty() {
         return authority.to_ascii_lowercase();
@@ -285,7 +285,6 @@ mod tests {
 
         for index in 0..6 {
             let limiter = if index % 2 == 0 { first.clone() } else { second.clone() };
-            let credential = credential;
             workers.spawn(async move {
                 let remote = format!("https://host{index}.example/repo.git");
                 limiter.acquire(Uuid::new_v4(), &remote, Some(credential)).await

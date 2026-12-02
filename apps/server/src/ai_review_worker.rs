@@ -65,7 +65,13 @@ impl AiReviewExecutor for GatewayAiReviewExecutor {
         if !status.is_success() {
             return Err(format!("the model gateway answered {status}: {}", body.get("error").cloned().unwrap_or(Value::Null)));
         }
-        body["choices"][0]["message"]["content"].as_str().map(str::to_owned).ok_or_else(|| "the model gateway answer has no message content".to_owned())
+        body.get("choices")
+            .and_then(|choices| choices.get(0))
+            .and_then(|choice| choice.get("message"))
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "the model gateway answer has no message content".to_owned())
     }
 }
 
@@ -224,7 +230,15 @@ pub(crate) fn spawn(state: crate::AppState) {
             };
             match drain_one(&deps).await {
                 Ok(AiReviewDrainOutcome::Nothing) => tokio::time::sleep(DRAIN_IDLE).await,
-                Ok(outcome) => tracing::info!(?outcome, "AI review run drained"),
+                Ok(AiReviewDrainOutcome::Published { run_id, comment_id }) => {
+                    tracing::info!(%run_id, %comment_id, "AI review run published")
+                }
+                Ok(AiReviewDrainOutcome::Refused { run_id, reason }) => {
+                    tracing::info!(%run_id, %reason, "AI review run refused; nothing was published")
+                }
+                Ok(AiReviewDrainOutcome::Failed { run_id, reason }) => {
+                    tracing::warn!(%run_id, %reason, "AI review run failed")
+                }
                 Err(error) => {
                     tracing::warn!(error = %error, "AI review drain failed; retrying after the idle interval");
                     tokio::time::sleep(DRAIN_IDLE).await;

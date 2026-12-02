@@ -243,6 +243,7 @@ async fn call(executor: &dyn AiReviewExecutor, model: &str, request: &Value, dea
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use metadata::{AiReviewReviewer, AiReviewSequenceMode};
