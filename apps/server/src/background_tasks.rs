@@ -184,11 +184,13 @@ pub(crate) fn spawn_all(cfg: &AppConfig, state: &AppState) {
         &cfg.kafka_brokers,
         push_mirror_indexer::PRODUCTION_GROUP_ID,
         state.db_pool.clone(),
-        state.git_backend.clone(),
-        state.mirrors.clone(),
-        state.secret_store.clone(),
-        state.mirror_sync_limiter.clone(),
-        state.availability.clone(),
+        push_mirror_indexer::PushMirrorDeps {
+            git_backend: state.git_backend.clone(),
+            mirrors: state.mirrors.clone(),
+            secret_store: state.secret_store.clone(),
+            limiter: state.mirror_sync_limiter.clone(),
+            availability: state.availability.clone(),
+        },
     );
     // P3-4: cluster membership -- this node self-registers into
     // `cluster_node` and renews its heartbeat for as long as this process

@@ -69,16 +69,23 @@ fn full_mirror_refspecs() -> Vec<RefSpec> {
     vec![RefSpec("refs/heads/*:refs/heads/*".to_string()), RefSpec("refs/tags/*:refs/tags/*".to_string())]
 }
 
+/// The long-lived handles every pushed event's sync needs; grouped so the
+/// consumer entry point stays small and its caller stays readable.
+#[derive(Clone)]
+pub struct PushMirrorDeps {
+    pub git_backend: Arc<dyn GitBackend>,
+    pub mirrors: Arc<dyn MirrorRepository>,
+    pub secret_store: Arc<dyn SecretStore>,
+    pub limiter: Arc<MirrorSyncLimiter>,
+    pub availability: Arc<AvailabilityMetrics>,
+}
+
 #[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
 pub fn spawn_consumer(
     brokers: &str,
     group_id: &str,
     pool: PgPool,
-    git_backend: Arc<dyn GitBackend>,
-    mirrors: Arc<dyn MirrorRepository>,
-    secret_store: Arc<dyn SecretStore>,
-    limiter: Arc<MirrorSyncLimiter>,
-    availability: Arc<AvailabilityMetrics>,
+    deps: PushMirrorDeps,
 ) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
@@ -92,20 +99,16 @@ pub fn spawn_consumer(
     let brokers = brokers.to_string();
     tokio::spawn(async move {
         run_with_dlq(consumer, &brokers, PUSH_MIRROR_DLQ_TOPIC.to_string(), MAX_RETRIES, move |_topic, payload, _attempt| {
-            let git_backend = git_backend.clone();
-            let mirrors = mirrors.clone();
-            let secret_store = secret_store.clone();
-            let limiter = limiter.clone();
-            let availability = availability.clone();
+            let deps = deps.clone();
             let pool = pool.clone();
             async move {
                 push_mirrors_for_event(
                     &pool,
-                    git_backend.as_ref(),
-                    mirrors.as_ref(),
-                    secret_store.as_ref(),
-                    limiter.as_ref(),
-                    availability.as_ref(),
+                    deps.git_backend.as_ref(),
+                    deps.mirrors.as_ref(),
+                    deps.secret_store.as_ref(),
+                    deps.limiter.as_ref(),
+                    deps.availability.as_ref(),
                     &payload,
                 )
                 .await

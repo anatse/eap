@@ -10,7 +10,7 @@
 use crate::ai_review_findings::{FindingSeverity, ValidatedFinding, normalize_title};
 use crate::ai_review_trigger::title_carries_marker;
 use crate::merge_requests::resolve_branch_tip;
-use common::{Error, RepoId};
+use common::Error;
 use git::GitBackend;
 use metadata::{
     AgentTaskPriority, AgentTaskRepository, AiReviewFollowUpKey, AiReviewFollowUpRepository, AiReviewRuleRepository, AiReviewRun, AiReviewRunState, AiReviewSummary, AiReviewSummaryRepository,
@@ -201,6 +201,7 @@ fn short_sha(sha: &str) -> &str {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::ai_review_findings::FindingCategory;
@@ -208,7 +209,7 @@ mod tests {
         AiReviewRuleConfig, AiReviewRuleRepository, AiReviewSequenceMode, NewAiReviewReviewer, PostgresAiReviewFollowUpRepository, PostgresAiReviewRuleRepository,
         PostgresAiReviewSummaryRepository,
     };
-    use common::Oid;
+    use common::{Oid, RepoId};
 
     struct Fixture {
         state: crate::AppState,

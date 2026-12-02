@@ -242,7 +242,6 @@ fn proposal_request(row: ProposalRequestRow) -> ProposalRequest {
 #[allow(clippy::too_many_arguments)]
 pub async fn request_proposal(
     pool: &PgPool,
-    conversations: &dyn ConversationRepository,
     tasks: &dyn AgentTaskRepository,
     repo_id: RepoId,
     session_id: Uuid,

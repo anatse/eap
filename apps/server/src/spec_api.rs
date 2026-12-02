@@ -2029,6 +2029,7 @@ fn adoption_source(state: &AppState) -> agentgw::adoption::AdoptionSourceCtx<'_>
         spec: &state.spec,
         metadata: state.metadata.as_ref(),
         agent_tasks: state.agent_tasks.as_ref(),
+        merge_requests: state.merge_requests.as_ref(),
         git_backend: state.git_backend.as_ref(),
         db_pool: &state.db_pool,
     }

@@ -239,6 +239,7 @@ pub(crate) fn normalize_title(title: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use git::{ChangeKind, DiffHunk, DiffLine, DiffLineKind, FileChange};

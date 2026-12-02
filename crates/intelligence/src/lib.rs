@@ -330,7 +330,6 @@ impl RationaleGraph {
     /// `decision_record_must_attach_to_something`, checked here first so
     /// a caller sees [`Error::InvalidInput`], not a raw Postgres
     /// constraint-violation string.
-    #[allow(clippy::too_many_arguments)]
     /// NF-4: `author_kind` is always caller-derived from a real
     /// `TokenKind` (`crates/agentgw::record_decision`'s own doc explains
     /// why), never taken on faith from arbitrary input -- callers within

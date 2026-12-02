@@ -143,7 +143,7 @@ export function AdoptionPreview({
   );
 }
 
-function IdentityLine({ identity }: { identity: { approved_commit: string | null; navigation: string; proposal_merge_request_id: string | null } | null }) {
+function IdentityLine({ identity }: { identity: { source_commit?: string | null; source_merge_request_id?: string | null; approved_commit: string | null; navigation: string; proposal_merge_request_id: string | null } | null }) {
   const { t } = useTranslation();
   if (!identity) {
     return <div data-testid="adoption-preview-identity" className="text-muted-foreground">{t("repo_spec_page.adoption_preview.identity_none")}</div>;
@@ -152,15 +152,25 @@ function IdentityLine({ identity }: { identity: { approved_commit: string | null
   return (
     <div data-testid="adoption-preview-identity" className="flex flex-wrap items-center gap-2 text-[11px]">
       <span className="text-muted-foreground">{t("repo_spec_page.adoption_preview.identity")}</span>
-      {identity.approved_commit && (
-        <Badge variant="outline" className="font-mono text-[10px]">
-          {identity.approved_commit.slice(0, 7)}
+      {identity.source_commit && (
+        <Badge variant="outline" className="font-mono text-[10px]" title={t("repo_spec_page.adoption_preview.source_snapshot")}>
+          {identity.source_commit.slice(0, 7)}
         </Badge>
       )}
       {navigationLabel && <span>{navigationLabel}</span>}
-      {identity.proposal_merge_request_id && (
-        <Badge variant="secondary" className="font-mono text-[10px]">
-          MR {identity.proposal_merge_request_id.slice(0, 8)}
+      {identity.source_merge_request_id && (
+        <Badge variant="secondary" className="font-mono text-[10px]" title={t("repo_spec_page.adoption_preview.source_merge_request")}>
+          MR {identity.source_merge_request_id.slice(0, 8)}
+        </Badge>
+      )}
+      {identity.approved_commit && (
+        <Badge variant="outline" className="font-mono text-[10px]" title={t("repo_spec_page.adoption_preview.original_approval")}>
+          {t("repo_spec_page.adoption_preview.approval_badge", { commit: identity.approved_commit.slice(0, 7) })}
+        </Badge>
+      )}
+      {identity.proposal_merge_request_id && identity.proposal_merge_request_id !== identity.source_merge_request_id && (
+        <Badge variant="secondary" className="font-mono text-[10px]" title={t("repo_spec_page.adoption_preview.proposal_merge_request")}>
+          {t("repo_spec_page.adoption_preview.proposal_merge_request_badge", { id: identity.proposal_merge_request_id.slice(0, 8) })}
         </Badge>
       )}
     </div>
