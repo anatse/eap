@@ -1014,7 +1014,7 @@ mod tests {
         let unseen_mr = make_mr(&rules.pool, repo_id).await;
         assert!(
             rules
-                .enqueue_run(Uuid::new_v4(), repo_id, unseen_mr, &head, 1)
+                .enqueue_run(Uuid::new_v4(), repo_id, unseen_mr, &head, "base", "AI Review", None, None, 1)
                 .await
                 .is_err(),
             "a run must name a generation the repository has already observed"
