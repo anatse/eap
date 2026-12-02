@@ -706,6 +706,8 @@ pub struct AiReviewReviewerRequest {
 #[derive(Debug, Deserialize)]
 pub struct AiReviewRuleRequest {
     pub enabled: bool,
+    #[serde(default)]
+    pub trigger_mode: Option<String>,
     pub sequence_mode: String,
     #[serde(default)]
     pub synthesizer_model: Option<String>,
