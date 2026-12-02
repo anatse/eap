@@ -426,6 +426,43 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             .collect()
     }
 
+    async fn get_process_version(&self, id: Uuid, version: i32) -> Result<Option<AiReviewProcess>> {
+        let row: Option<(serde_json::Value, String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT config, changed_by, changed_at FROM ai_review_process_history WHERE process_id = $1 AND version = $2",
+        )
+        .bind(id)
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read AI review process version: {error}")))?;
+        let Some((config, updated_by, updated_at)) = row else {
+            return Ok(None);
+        };
+        let uuid_field = |name: &str| -> Result<Option<Uuid>> {
+            config.get(name).and_then(serde_json::Value::as_str)
+                .map(Uuid::parse_str)
+                .transpose()
+                .map_err(|error| Error::Other(format!("invalid {name} in AI review process history: {error}")))
+        };
+        let tag = config.get("tag").and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::Other("AI review process history has no tag".to_owned()))?;
+        let stages = serde_json::from_value(config.get("stages").cloned().unwrap_or_default())
+            .map_err(|error| Error::Other(format!("invalid AI review process history stages: {error}")))?;
+        let supervisor_profile_id = uuid_field("supervisor_profile_id")?
+            .ok_or_else(|| Error::Other("AI review process history has no supervisor profile".to_owned()))?;
+        Ok(Some(AiReviewProcess {
+            id,
+            org_id: uuid_field("org_id")?,
+            repo_id: uuid_field("repo_id")?.map(RepoId::new),
+            tag: tag.to_owned(),
+            stages,
+            supervisor_profile_id,
+            version,
+            updated_by,
+            updated_at,
+        }))
+    }
+
     async fn save_process(&self, config: AiReviewProcessConfig) -> Result<AiReviewProcess> {
         let tag = config.tag.trim();
         if tag.is_empty()
