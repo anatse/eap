@@ -26,16 +26,12 @@
 //! `commit_indexer`) — a push-mirror only needs to react to activity from
 //! here forward, not replay this broker's entire historical backlog.
 
-use crate::availability::{AvailabilityMetrics, MirrorSyncDirection};
 use crate::dlq::{run_with_dlq, HandlerOutcome};
-use crate::mirror_concurrency::MirrorSyncLimiter;
 use crate::events::{self, RepositoryUpdated};
 use common::RepoId;
-use git::{GitBackend, RefSpec};
+use git::RefSpec;
 use metadata::{MirrorDirection, MirrorRepository};
 use rdkafka::consumer::{Consumer, StreamConsumer};
-use secrets::SecretStore;
-use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -65,28 +61,15 @@ pub const PRODUCTION_GROUP_ID: &str = "push-mirror-indexer";
 /// refspec pair (P3-7) — a push-mirror's job is "keep the far side
 /// current with everything," the same scope a pull-mirror already
 /// assumes in the other direction, not a partial/selective sync.
-fn full_mirror_refspecs() -> Vec<RefSpec> {
+pub(crate) fn full_mirror_refspecs() -> Vec<RefSpec> {
     vec![RefSpec("refs/heads/*:refs/heads/*".to_string()), RefSpec("refs/tags/*:refs/tags/*".to_string())]
 }
 
-/// The long-lived handles every pushed event's sync needs; grouped so the
-/// consumer entry point stays small and its caller stays readable.
-#[derive(Clone)]
-pub struct PushMirrorDeps {
-    pub git_backend: Arc<dyn GitBackend>,
-    pub mirrors: Arc<dyn MirrorRepository>,
-    pub secret_store: Arc<dyn SecretStore>,
-    pub limiter: Arc<MirrorSyncLimiter>,
-    pub availability: Arc<AvailabilityMetrics>,
-}
-
 #[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
-#[allow(clippy::too_many_arguments)] // Composition-root worker inputs are kept explicit at the existing call site.
 pub fn spawn_consumer(
     brokers: &str,
     group_id: &str,
-    pool: PgPool,
-    deps: PushMirrorDeps,
+    mirrors: Arc<dyn MirrorRepository>,
 ) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
@@ -100,34 +83,18 @@ pub fn spawn_consumer(
     let brokers = brokers.to_string();
     tokio::spawn(async move {
         run_with_dlq(consumer, &brokers, PUSH_MIRROR_DLQ_TOPIC.to_string(), MAX_RETRIES, move |_topic, payload, _attempt| {
-            let deps = deps.clone();
-            let pool = pool.clone();
-            async move {
-                push_mirrors_for_event(
-                    &pool,
-                    deps.git_backend.as_ref(),
-                    deps.mirrors.as_ref(),
-                    deps.secret_store.as_ref(),
-                    deps.limiter.as_ref(),
-                    deps.availability.as_ref(),
-                    &payload,
-                )
-                .await
-            }
+            let mirrors = mirrors.clone();
+            async move { push_mirrors_for_event(mirrors.as_ref(), &payload).await }
         })
         .await;
     })
 }
 
-pub(crate) async fn push_mirrors_for_event(
-    pool: &PgPool,
-    git_backend: &dyn GitBackend,
-    mirrors: &dyn MirrorRepository,
-    secret_store: &dyn SecretStore,
-    limiter: &MirrorSyncLimiter,
-    availability: &AvailabilityMetrics,
-    payload: &[u8],
-) -> HandlerOutcome {
+/// REQ-RMR-010: an event does not push inline. It records (or coalesces) one
+/// durable push per mirror; the scheduler's push loop performs the transfer and
+/// retries it with backoff, so a broker redelivery limit no longer decides
+/// whether a failed push is lost.
+pub(crate) async fn push_mirrors_for_event(mirrors: &dyn MirrorRepository, payload: &[u8]) -> HandlerOutcome {
     let value: serde_json::Value = match serde_json::from_slice(payload) {
         Ok(value) => value,
         Err(e) => return HandlerOutcome::Poison(format!("malformed RepositoryUpdated payload: {e}")),
@@ -147,63 +114,13 @@ pub(crate) async fn push_mirrors_for_event(
         Err(e) => return HandlerOutcome::Retry(format!("failed to list mirror configs for repo {repo_id}: {e}")),
     };
     let push_mirrors: Vec<_> = configs.into_iter().filter(|m| matches!(m.direction, MirrorDirection::Push | MirrorDirection::Both)).collect();
-    if push_mirrors.is_empty() {
-        return HandlerOutcome::Handled;
-    }
-
-    let refspecs = full_mirror_refspecs();
     for mirror in push_mirrors {
         if should_skip_echo(mirror.id, origin_mirror_id) {
             tracing::debug!(mirror_id = %mirror.id, repo_id = %repo_id, "push-mirror indexer: skipped update originating from this mirror");
             continue;
         }
-        let attempt_id = match crate::mirror_sync_history::start(pool, mirror.id, MirrorDirection::Push.as_str()).await {
-            Ok(id) => id,
-            Err(error) => {
-                tracing::error!(error = %error, mirror_id = %mirror.id, "push-mirror indexer: failed to create attempt history row");
-                Uuid::new_v4()
-            }
-        };
-        let creds = match crate::mirror_credentials::resolve_for_repo(pool, secret_store, repo_id, mirror.credentials_secret_id).await {
-            Ok(credentials) => credentials,
-            Err(error) => {
-                let _ = crate::mirror_sync_history::finish(pool, attempt_id, "error", &[], &[], Some("configured credentials are unavailable")).await;
-                if let Err(record_error) = mirrors.record_sync_result(mirror.id, MirrorDirection::Push, &format!("error: {error}"), chrono::Utc::now()).await {
-                    tracing::error!(error = %record_error, mirror_id = %mirror.id, "push-mirror indexer: failed to record unavailable credential status");
-                }
-                return HandlerOutcome::Retry(format!("configured credentials unavailable for mirror {}: {error}", mirror.id));
-            }
-        };
-        let sync_lease = match limiter.acquire_wait(mirror.id, &mirror.remote_url, mirror.credentials_secret_id).await {
-            Ok(lease) => lease,
-            Err(error) => return HandlerOutcome::Retry(format!("failed to acquire mirror concurrency slots: {error}")),
-        };
-        let started = std::time::Instant::now();
-        let push_result = sync_lease.run(git_backend.push_to_remote(repo_id, &mirror.remote_url, creds, &refspecs)).await;
-        availability.observe_mirror_sync_duration(MirrorSyncDirection::Push, started.elapsed());
-        if let Err(error) = sync_lease.release().await {
-            tracing::warn!(error = %error, mirror_id = %mirror.id, "push-mirror indexer: failed to release concurrency slots");
-        }
-        match push_result {
-            Ok(report) => {
-                tracing::info!(mirror_id = %mirror.id, repo_id = %repo_id, updated = report.updated_refs.len(), "push-mirror indexer: pushed");
-                let refs: Vec<_> = report.updated_refs.iter().map(|reference| reference.name.clone()).collect();
-                // Nothing new to send is its own state, not a fresh success.
-                let status = if refs.is_empty() { "nothing" } else { "success" };
-                let _ = crate::mirror_sync_history::finish(pool, attempt_id, status, &refs, &[], None).await;
-                if let Err(e) = mirrors.record_sync_result(mirror.id, MirrorDirection::Push, status, chrono::Utc::now()).await {
-                    tracing::error!(error = %e, mirror_id = %mirror.id, "push-mirror indexer: failed to record sync result");
-                }
-            }
-            Err(e) => {
-                let error_text = e.to_string();
-                let rejected: Vec<_> = error_text.lines().filter(|line| line.trim_start().starts_with('!')).map(str::trim).map(str::to_owned).collect();
-                let _ = crate::mirror_sync_history::finish(pool, attempt_id, "error", &[], &rejected, Some(&error_text)).await;
-                if let Err(record_err) = mirrors.record_sync_result(mirror.id, MirrorDirection::Push, &format!("error: {e}"), chrono::Utc::now()).await {
-                    tracing::error!(error = %record_err, mirror_id = %mirror.id, "push-mirror indexer: failed to record sync result");
-                }
-                return HandlerOutcome::Retry(format!("push_to_remote failed for mirror {} (repo {repo_id}): {e}", mirror.id));
-            }
+        if let Err(error) = mirrors.enqueue_push_work(mirror.id, chrono::Utc::now()).await {
+            return HandlerOutcome::Retry(format!("failed to enqueue push work for mirror {} (repo {repo_id}): {error}", mirror.id));
         }
     }
 

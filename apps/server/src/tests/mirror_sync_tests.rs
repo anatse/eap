@@ -200,12 +200,7 @@ async fn both_pull_records_safe_history_and_correlated_events_skip_the_real_push
     .await
     .unwrap();
     let outcome = crate::push_mirror_indexer::push_mirrors_for_event(
-        &pool,
-        state.git_backend.as_ref(),
         state.mirrors.as_ref(),
-        state.secret_store.as_ref(),
-        state.mirror_sync_limiter.as_ref(),
-        state.availability.as_ref(),
         &serde_json::to_vec(&event).unwrap(),
     )
     .await;
@@ -255,19 +250,22 @@ async fn both_pull_records_safe_history_and_correlated_events_skip_the_real_push
         "new": local_head,
     });
     let push_outcome = crate::push_mirror_indexer::push_mirrors_for_event(
-        &pool,
-        state.git_backend.as_ref(),
         state.mirrors.as_ref(),
-        state.secret_store.as_ref(),
-        state.mirror_sync_limiter.as_ref(),
-        state.availability.as_ref(),
         &serde_json::to_vec(&push_event).unwrap(),
     )
     .await;
     assert!(
-        matches!(push_outcome, crate::dlq::HandlerOutcome::Retry(_)),
-        "a rejected non-fast-forward push must stay retryable: {push_outcome:?}"
+        matches!(push_outcome, crate::dlq::HandlerOutcome::Handled),
+        "a repository event records durable push work: {push_outcome:?}"
     );
+    let workers = crate::mirror_scheduler::MirrorSyncDeps {
+        git_backend: state.git_backend.clone(),
+        mirrors: state.mirrors.clone(),
+        secret_store: state.secret_store.clone(),
+        limiter: state.mirror_sync_limiter.clone(),
+        availability: state.availability.clone(),
+    };
+    crate::mirror_scheduler::run_push_once(&pool, &workers, std::time::Duration::from_secs(10), std::time::Duration::from_secs(35)).await;
 
     let (list_status, mirrors_body) = get_json_as(&app, Some(&admin), &format!("/repos/{repo_id}/mirrors")).await;
     assert_eq!(list_status, StatusCode::OK, "got {mirrors_body}");
@@ -365,4 +363,123 @@ async fn an_unchanged_pull_is_reported_as_nothing_to_transfer() {
     assert_eq!(history[0]["direction"], "pull");
     assert_eq!(history[0]["status"], "nothing");
     assert_eq!(history[0]["updated_refs"].as_array().unwrap().len(), 0);
+}
+
+async fn mirror_test_state(repo_root: &std::path::Path, label: &str) -> (crate::AppState, common::OrgId, common::RepoId) {
+    let state = authz_test_state(repo_root, "http://127.0.0.1:0".to_owned()).await;
+    let org_id = common::OrgId::generate();
+    let org_name = format!("Mirror {label}");
+    state
+        .organizations
+        .create_organization(org_id, None, &org_name, common::OrgSlug::new(format!("mirror_{}_{}", label, Uuid::new_v4().simple())).unwrap())
+        .await
+        .unwrap();
+    bind_and_invalidate(&state, org_id, "mirror-push-admin", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+    let repo_id = common::RepoId::generate();
+    state
+        .metadata
+        .create_repository(
+            repo_id,
+            common::RepoPath::new(format!("mirror-{}-{}", label.to_lowercase(), Uuid::new_v4().simple())).unwrap(),
+            Some(org_id.as_uuid()),
+            &state.storage.repo_dir(repo_id).to_string_lossy(),
+        )
+        .await
+        .unwrap();
+    state.git_backend.create_repo(repo_id).await.unwrap();
+    (state, org_id, repo_id)
+}
+
+fn mirror_workers(state: &crate::AppState) -> crate::mirror_scheduler::MirrorSyncDeps {
+    crate::mirror_scheduler::MirrorSyncDeps {
+        git_backend: state.git_backend.clone(),
+        mirrors: state.mirrors.clone(),
+        secret_store: state.secret_store.clone(),
+        limiter: state.mirror_sync_limiter.clone(),
+        availability: state.availability.clone(),
+    }
+}
+
+/// REQ-RMR-010: creating a push mirror on a repository that already has
+/// history fills the external remote without a new platform commit.
+#[tokio::test]
+async fn a_new_push_mirror_sends_existing_history_without_a_new_commit() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let (state, _org, repo_id) = mirror_test_state(repo_root.path(), "PushInitial").await;
+    let pool = state.db_pool.clone();
+
+    let work = tempfile::tempdir().unwrap();
+    run_git(&["init", "--initial-branch=main"], work.path());
+    run_git(&["config", "user.email", "mirror-push@example.test"], work.path());
+    run_git(&["config", "user.name", "Mirror Push"], work.path());
+    std::fs::write(work.path().join("README.md"), b"history before the mirror\n").unwrap();
+    run_git(&["add", "README.md"], work.path());
+    run_git(&["commit", "-m", "pre-mirror commit"], work.path());
+    let platform_head = run_git(&["rev-parse", "HEAD"], work.path());
+    run_git(&["push", state.storage.repo_dir(repo_id).to_str().unwrap(), "main"], work.path());
+
+    let upstream = repo_root.path().join("push-upstream.git");
+    run_git(&["init", "--bare", "--initial-branch=main", upstream.to_str().unwrap()], repo_root.path());
+    let mirror_id = Uuid::new_v4();
+    state
+        .mirrors
+        .create_mirror(mirror_id, repo_id, MirrorDirection::Push, upstream.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    crate::mirror_scheduler::run_push_once(&pool, &mirror_workers(&state), std::time::Duration::from_secs(10), std::time::Duration::from_secs(35)).await;
+
+    let remote_head = run_git(&["--git-dir", upstream.to_str().unwrap(), "rev-parse", "refs/heads/main"], repo_root.path());
+    assert_eq!(remote_head, platform_head, "the mirror must send the refs the repository already had");
+    let work_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM mirror_sync_work WHERE mirror_id = $1 AND direction = 'push'")
+        .bind(mirror_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(work_rows, 0, "a successful initial push clears its durable work");
+    let status: Option<String> = sqlx::query_scalar("SELECT last_push_status FROM mirror_config WHERE id = $1")
+        .bind(mirror_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status.as_deref(), Some("success"));
+}
+
+/// REQ-RMR-010: a temporarily unavailable external host leaves the push in the
+/// durable queue with a later due time and a real diagnostic, not a lost event.
+#[tokio::test]
+async fn an_unavailable_push_host_is_retried_later_instead_of_lost() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let (state, _org, repo_id) = mirror_test_state(repo_root.path(), "PushRetry").await;
+    let pool = state.db_pool.clone();
+    let mirror_id = Uuid::new_v4();
+    state
+        .mirrors
+        .create_mirror(mirror_id, repo_id, MirrorDirection::Push, "http://127.0.0.1:1/unreachable.git", None)
+        .await
+        .unwrap();
+
+    let before = chrono::Utc::now();
+    crate::mirror_scheduler::run_push_once(&pool, &mirror_workers(&state), std::time::Duration::from_secs(10), std::time::Duration::from_secs(35)).await;
+
+    let (due_at, lease_until, attempts, last_error): (chrono::DateTime<chrono::Utc>, Option<chrono::DateTime<chrono::Utc>>, i32, Option<String>) = sqlx::query_as(
+        "SELECT due_at, lease_until, attempts, last_error FROM mirror_sync_work WHERE mirror_id = $1 AND direction = 'push'",
+    )
+    .bind(mirror_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(due_at > before + chrono::Duration::seconds(5), "the retry is scheduled in the future: {due_at}");
+    assert!(lease_until.is_none(), "the failed attempt releases its lease");
+    assert_eq!(attempts, 1);
+    assert!(last_error.as_deref().is_some_and(|error| !error.is_empty()), "the failure keeps its real diagnostic");
+
+    // A second pass before the retry is due claims nothing: the backoff is real,
+    // not a hot loop on the same broken host.
+    crate::mirror_scheduler::run_push_once(&pool, &mirror_workers(&state), std::time::Duration::from_secs(10), std::time::Duration::from_secs(35)).await;
+    let attempts_after: i32 = sqlx::query_scalar("SELECT attempts FROM mirror_sync_work WHERE mirror_id = $1 AND direction = 'push'")
+        .bind(mirror_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts_after, 1, "a not-yet-due retry is not claimed early");
 }

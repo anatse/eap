@@ -264,4 +264,5 @@
     <include file="0243-merge-request-tags.sql" relativeToChangelogFile="true"/>
     <include file="0244-ai-review-process.sql" relativeToChangelogFile="true"/>
     <include file="0245-mirror-direction-status.sql" relativeToChangelogFile="true"/>
+    <include file="0246-mirror-push-work-generation.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
