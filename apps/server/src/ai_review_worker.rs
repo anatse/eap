@@ -225,6 +225,8 @@ pub(crate) struct AiReviewWorkerDeps<'a> {
     pub comments: &'a dyn CommitCommentRepository,
     pub summaries: &'a dyn AiReviewSummaryRepository,
     pub agent_tasks: &'a dyn AgentTaskRepository,
+    pub process_tasks: &'a dyn AiReviewProcessTaskRepository,
+    pub pool: &'a PgPool,
     pub follow_ups: &'a dyn AiReviewFollowUpRepository,
     pub executor: &'a dyn AiReviewExecutor,
     /// The separate permission D4 requires for follow-up tasks (the admin gate of the rule's own
