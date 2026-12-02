@@ -493,6 +493,8 @@ pub(crate) fn spawn(state: crate::AppState) {
                 comments: state.commit_comments.as_ref(),
                 summaries: &summaries,
                 agent_tasks: state.agent_tasks.as_ref(),
+                process_tasks: &process_tasks,
+                pool: &state.db_pool,
                 follow_ups: &follow_ups,
                 executor: &executor,
                 follow_up_allowed: true,
