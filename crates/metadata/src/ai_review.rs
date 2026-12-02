@@ -190,6 +190,7 @@ pub struct AiReviewRule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiReviewRuleConfig {
     pub enabled: bool,
+    pub trigger_mode: AiReviewTriggerMode,
     pub sequence_mode: AiReviewSequenceMode,
     pub synthesizer_model: Option<String>,
     pub token_budget: Option<i64>,
