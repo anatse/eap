@@ -161,7 +161,11 @@ test("creating a mirror with an org credential exposes its direction and sync hi
   await page.getByPlaceholder("Token").fill("ui-test-token-never-rendered-back");
   await page.getByRole("button", { name: "Create" }).last().click();
   await expect(page.getByText("https://example.invalid/private.git")).toBeVisible();
-  await expect(page.getByText(/^Bidirectional ·/)).toBeVisible();
+  await expect(page.getByText("Bidirectional", { exact: true })).toBeVisible();
+  // REQ-RMR-009: the row names each direction's state separately, so a
+  // rejected push can stay visible next to a successful pull.
+  await expect(page.getByText("Pull changes", { exact: true })).toBeVisible();
+  await expect(page.getByText("Push changes", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Sync history" }).click();
   await expect(page.getByRole("button", { name: "Close history" })).toBeVisible();
   await expect(page.getByText("No synchronization attempts yet.")).toBeVisible();

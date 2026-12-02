@@ -13,7 +13,7 @@
 //!
 //! **Shared `group.id`, not per-node** — same reasoning `semantic_indexer.rs`
 //! already gives for the identical shape: `mirror_config`/its
-//! `last_sync_status` bookkeeping is real, durable Postgres, not an
+//! pull-and-push status bookkeeping is real, durable Postgres, not an
 //! in-memory per-node structure, so a `RepositoryUpdated` only needs to
 //! trigger one real push per mirror, not N (one per node). A shared
 //! group means Kafka delivers each event to exactly one node in the
@@ -157,7 +157,7 @@ pub(crate) async fn push_mirrors_for_event(
             tracing::debug!(mirror_id = %mirror.id, repo_id = %repo_id, "push-mirror indexer: skipped update originating from this mirror");
             continue;
         }
-        let attempt_id = match crate::mirror_sync_history::start(pool, mirror.id, mirror.direction.as_str()).await {
+        let attempt_id = match crate::mirror_sync_history::start(pool, mirror.id, MirrorDirection::Push.as_str()).await {
             Ok(id) => id,
             Err(error) => {
                 tracing::error!(error = %error, mirror_id = %mirror.id, "push-mirror indexer: failed to create attempt history row");
@@ -168,7 +168,7 @@ pub(crate) async fn push_mirrors_for_event(
             Ok(credentials) => credentials,
             Err(error) => {
                 let _ = crate::mirror_sync_history::finish(pool, attempt_id, "error", &[], &[], Some("configured credentials are unavailable")).await;
-                if let Err(record_error) = mirrors.record_sync_result(mirror.id, &format!("error: {error}"), chrono::Utc::now()).await {
+                if let Err(record_error) = mirrors.record_sync_result(mirror.id, MirrorDirection::Push, &format!("error: {error}"), chrono::Utc::now()).await {
                     tracing::error!(error = %record_error, mirror_id = %mirror.id, "push-mirror indexer: failed to record unavailable credential status");
                 }
                 return HandlerOutcome::Retry(format!("configured credentials unavailable for mirror {}: {error}", mirror.id));
@@ -188,8 +188,10 @@ pub(crate) async fn push_mirrors_for_event(
             Ok(report) => {
                 tracing::info!(mirror_id = %mirror.id, repo_id = %repo_id, updated = report.updated_refs.len(), "push-mirror indexer: pushed");
                 let refs: Vec<_> = report.updated_refs.iter().map(|reference| reference.name.clone()).collect();
-                let _ = crate::mirror_sync_history::finish(pool, attempt_id, "success", &refs, &[], None).await;
-                if let Err(e) = mirrors.record_sync_result(mirror.id, "success", chrono::Utc::now()).await {
+                // Nothing new to send is its own state, not a fresh success.
+                let status = if refs.is_empty() { "nothing" } else { "success" };
+                let _ = crate::mirror_sync_history::finish(pool, attempt_id, status, &refs, &[], None).await;
+                if let Err(e) = mirrors.record_sync_result(mirror.id, MirrorDirection::Push, status, chrono::Utc::now()).await {
                     tracing::error!(error = %e, mirror_id = %mirror.id, "push-mirror indexer: failed to record sync result");
                 }
             }
@@ -197,7 +199,7 @@ pub(crate) async fn push_mirrors_for_event(
                 let error_text = e.to_string();
                 let rejected: Vec<_> = error_text.lines().filter(|line| line.trim_start().starts_with('!')).map(str::trim).map(str::to_owned).collect();
                 let _ = crate::mirror_sync_history::finish(pool, attempt_id, "error", &[], &rejected, Some(&error_text)).await;
-                if let Err(record_err) = mirrors.record_sync_result(mirror.id, &format!("error: {e}"), chrono::Utc::now()).await {
+                if let Err(record_err) = mirrors.record_sync_result(mirror.id, MirrorDirection::Push, &format!("error: {e}"), chrono::Utc::now()).await {
                     tracing::error!(error = %record_err, mirror_id = %mirror.id, "push-mirror indexer: failed to record sync result");
                 }
                 return HandlerOutcome::Retry(format!("push_to_remote failed for mirror {} (repo {repo_id}): {e}", mirror.id));

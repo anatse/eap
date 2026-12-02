@@ -96,7 +96,7 @@ pub async fn sync_one(
     secret_store: &dyn SecretStore,
     mirror: &MirrorConfig,
 ) -> Result<FetchReport> {
-    let attempt_id = match crate::mirror_sync_history::start(pool, mirror.id, mirror.direction.as_str()).await {
+    let attempt_id = match crate::mirror_sync_history::start(pool, mirror.id, MirrorDirection::Pull.as_str()).await {
         Ok(id) => id,
         Err(error) => {
             tracing::error!(error = %error, mirror_id = %mirror.id, "mirror sync: failed to create attempt history row");
@@ -107,7 +107,7 @@ pub async fn sync_one(
         Ok(credentials) => credentials,
         Err(error) => {
             tracing::error!(error = %error, mirror_id = %mirror.id, "mirror sync: configured credentials are unavailable");
-            if let Err(record_error) = mirrors.record_sync_result(mirror.id, &format!("error: {error}"), chrono::Utc::now()).await {
+            if let Err(record_error) = mirrors.record_sync_result(mirror.id, MirrorDirection::Pull, &format!("error: {error}"), chrono::Utc::now()).await {
                 tracing::error!(error = %record_error, mirror_id = %mirror.id, "mirror sync: failed to record unavailable credential status");
             }
             let _ = crate::mirror_sync_history::finish(pool, attempt_id, "error", &[], &[], Some("configured credentials are unavailable")).await;
@@ -137,11 +137,23 @@ pub async fn sync_one(
                 }
             }
             let updated: Vec<_> = report.updated_refs.iter().map(|reference| reference.name.clone()).collect();
-            let status = if report.diverged_refs.is_empty() { "success" } else { "partial" };
-            let summary = if report.diverged_refs.is_empty() { "success".to_string() } else { format!("partial; diverged refs: {}", report.diverged_refs.join(", ")) };
+            // REQ-RMR-009: a fetch that brought nothing is "nothing to transfer",
+            // never a success badge that hides an idle mirror.
+            let status = if !report.diverged_refs.is_empty() {
+                "partial"
+            } else if report.updated_refs.is_empty() {
+                "nothing"
+            } else {
+                "success"
+            };
+            let summary = if report.diverged_refs.is_empty() {
+                status.to_string()
+            } else {
+                format!("partial; diverged refs: {}", report.diverged_refs.join(", "))
+            };
             let _ = crate::mirror_sync_history::finish(pool, attempt_id, status, &updated, &report.diverged_refs, None).await;
             tracing::info!(mirror_id = %mirror.id, repo_id = %mirror.repo_id, updated = report.updated_refs.len(), diverged = report.diverged_refs.len(), "mirror sync: synced");
-            if let Err(e) = mirrors.record_sync_result(mirror.id, &summary, chrono::Utc::now()).await {
+            if let Err(e) = mirrors.record_sync_result(mirror.id, MirrorDirection::Pull, &summary, chrono::Utc::now()).await {
                 tracing::error!(error = %e, mirror_id = %mirror.id, "mirror sync: failed to record sync result");
             }
             Ok(report)
@@ -149,7 +161,7 @@ pub async fn sync_one(
         Err(e) => {
             tracing::error!(error = %e, mirror_id = %mirror.id, "mirror sync: fetch_from_remote failed");
             let _ = crate::mirror_sync_history::finish(pool, attempt_id, "error", &[], &[], Some(&e.to_string())).await;
-            if let Err(record_err) = mirrors.record_sync_result(mirror.id, &format!("error: {e}"), chrono::Utc::now()).await {
+            if let Err(record_err) = mirrors.record_sync_result(mirror.id, MirrorDirection::Pull, &format!("error: {e}"), chrono::Utc::now()).await {
                 tracing::error!(error = %record_err, mirror_id = %mirror.id, "mirror sync: failed to record sync result");
             }
             Err(e)

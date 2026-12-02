@@ -96,7 +96,7 @@ pub struct ImportRepoResponse {
     /// with a default branch this fetch didn't need to move), not an
     /// error; a caller wanting to distinguish "synced, nothing to bring
     /// over" from "hasn't synced yet" reads this rather than guessing
-    /// from `last_synced_at` alone.
+    /// from `last_pull_synced_at` alone.
     pub updated_refs: usize,
 }
 
