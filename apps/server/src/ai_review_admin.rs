@@ -24,7 +24,7 @@ use metadata::ai_review_policy::{
     AiReviewDataPolicy, AiReviewDataPolicyConfig, PostgresAiReviewDataPolicyRepository,
 };
 use metadata::{
-    AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewSequenceMode, CatalogKind,
+    AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewSequenceMode, AiReviewTriggerMode, CatalogKind,
     NewAiReviewReviewer, PostgresAiReviewRuleRepository,
 };
 use serde::{Deserialize, Serialize};
