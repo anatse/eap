@@ -4,7 +4,7 @@
 -- cannot hide a rejected push (and the other way round). Existing single-
 -- direction mirrors keep their last state; a `both` mirror had no way to say
 -- which direction the old row described, so both sides inherit it.
---changeset ai-author:0244-mirror-direction-status
+--changeset ai-author:0245-mirror-direction-status
 ALTER TABLE mirror_config ADD COLUMN last_pull_status TEXT NULL;
 ALTER TABLE mirror_config ADD COLUMN last_pull_synced_at TIMESTAMPTZ NULL;
 ALTER TABLE mirror_config ADD COLUMN last_push_status TEXT NULL;
