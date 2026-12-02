@@ -183,6 +183,7 @@ export interface BranchProtectionListing {
 }
 
 export interface MergeRequestInfo {
+  tags?: string[];
   id: string;
   target_repo_id: string;
   target_branch: string;

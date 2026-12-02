@@ -153,6 +153,7 @@ pub struct MergeRequestResponse {
     pub source_branch: String,
     pub title: String,
     pub description: String,
+    pub tags: Vec<String>,
     pub author_subject: String,
     pub status: &'static str,
     pub is_draft: bool,
@@ -174,6 +175,7 @@ impl From<MergeRequest> for MergeRequestResponse {
             source_branch: mr.source_branch,
             title: mr.title,
             description: mr.description,
+            tags: mr.tags,
             author_subject: mr.author_subject,
             status: mr.status.as_str(),
             is_draft: mr.is_draft,
@@ -332,6 +334,8 @@ pub struct CreateMergeRequestRequest {
     pub title: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub draft: bool,
     /// When set, `target_branch` above is ignored and computed instead
@@ -555,7 +559,7 @@ pub async fn create_merge_request(
 
     match state
         .merge_requests
-        .create(Uuid::new_v4(), target_repo_id, &target_branch, source_repo_id, &req.source_branch, &req.title, &req.description, &claims.subject, req.draft, req.stacked_on_mr_id)
+        .create_with_tags(Uuid::new_v4(), target_repo_id, &target_branch, source_repo_id, &req.source_branch, &req.title, &req.description, &claims.subject, req.draft, req.stacked_on_mr_id, &req.tags)
         .await
     {
         Ok(mr) => {
@@ -712,6 +716,7 @@ pub async fn get_merge_request(State(state): State<AppState>, headers: HeaderMap
 pub struct UpdateMergeRequestRequest {
     pub title: Option<String>,
     pub description: Option<String>,
+    pub tags: Option<Vec<String>>,
 }
 
 pub async fn update_merge_request(
@@ -731,7 +736,7 @@ pub async fn update_merge_request(
     if req.title.as_deref() == Some("") {
         return error_response(Error::InvalidInput("title must not be empty".to_string()));
     }
-    match state.merge_requests.update_fields(mr_id, req.title.as_deref(), req.description.as_deref()).await {
+    match state.merge_requests.update_fields_with_tags(mr_id, req.title.as_deref(), req.description.as_deref(), req.tags.as_deref()).await {
         Ok(mr) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, "merge request updated");
             publish_mr_updated(&state, &mr).await;

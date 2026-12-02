@@ -6178,6 +6178,12 @@
         "status": {
           "type": "string"
         },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "target_branch": {
           "type": "string"
         },
@@ -6201,6 +6207,7 @@
         "source_branch",
         "title",
         "description",
+        "tags",
         "author_subject",
         "status",
         "is_draft",
@@ -6558,6 +6565,12 @@
             "status": {
               "type": "string"
             },
+            "tags": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "target_branch": {
               "type": "string"
             },
@@ -6581,6 +6594,7 @@
             "source_branch",
             "title",
             "description",
+            "tags",
             "author_subject",
             "status",
             "is_draft",
@@ -12665,6 +12679,13 @@
             "null"
           ]
         },
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "target_branch": {
           "default": "",
           "description": "Empty means the repository's own default branch.",
@@ -17607,6 +17628,220 @@
         "author_subject",
         "body",
         "created_at"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Replace the tags of an open Merge Request. Pass an empty list to clear the tags.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "agent_run_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agent_task_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mr_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repository_change_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tags": {
+          "description": "Replaces all tags. An empty list removes every tag.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "repo_id",
+        "mr_id",
+        "tags"
+      ],
+      "type": "object"
+    },
+    "name": "update_merge_request_tags",
+    "outputSchema": {
+      "$defs": {
+        "BlockedByBaseInfo": {
+          "description": "Field-for-field mirror of `apps/server::merge_requests::BlockedByBase`\n-- caught by `mcp_get_merge_request_feedback_reports_the_same_real_conflict_as_rest`\n(`mr-mergeability-status`, REQ-CR-005) diverging on shape (a bare\n`blocked_by_base_mr_id` first, before this struct existed) rather than\njust content.",
+          "properties": {
+            "merge_request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "status": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "merge_request_id",
+            "status"
+          ],
+          "type": "object"
+        },
+        "MergeabilityInfo": {
+          "description": "`openspec/changes/mr-mergeability-status`, REQ-CR-001/002/006 --\nmirrors `apps/server::merge_requests::MergeabilityDecision`\nfield-for-field (see [`AgentGateway::evaluate_mergeability`]'s own doc\nfor why this crate can't call that function directly). `status` is\none of `\"MERGEABLE\"`, `\"CONFLICT\"`, `\"GATE_BLOCKED\"`, `\"UNKNOWN\"` --\nthe same strings REST's `MergeabilityStatus` serializes to.",
+          "properties": {
+            "blocked_by_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BlockedByBaseInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "conflicting_paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "gate_reasons": {
+              "description": "Non-empty only when `status == \"GATE_BLOCKED\"`.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "status": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "conflicting_paths",
+            "gate_reasons"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "author_subject": {
+          "type": "string"
+        },
+        "closed_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "is_draft": {
+          "type": "boolean"
+        },
+        "merge_commit_oid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mergeability": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MergeabilityInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`openspec/changes/mr-mergeability-status`, REQ-CR-001/005. `None`\non every nested reference (this same type doubles as `stacked_on`/\n`children` in `GetMergeRequestFeedbackOutput`) -- only the merge\nrequest actually requested pays the real `merge_trees` cost, the\nsame N+1 boundary REST draws around its own `mergeability` field."
+        },
+        "merged_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_branch": {
+          "type": "string"
+        },
+        "source_repo_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "stacked_on_mr_id": {
+          "description": "Flat only -- an agent wanting the parent's own detail calls\n`get_merge_request` again; REST's richer nested `stacked_on`/\n`children` shape is the human-UI-facing one.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "target_branch": {
+          "type": "string"
+        },
+        "target_repo_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "target_repo_id",
+        "target_branch",
+        "source_repo_id",
+        "source_branch",
+        "title",
+        "description",
+        "tags",
+        "author_subject",
+        "status",
+        "is_draft",
+        "created_at",
+        "updated_at"
       ],
       "type": "object"
     }

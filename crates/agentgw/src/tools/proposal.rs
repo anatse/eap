@@ -716,7 +716,7 @@ impl AgentGateway {
                         &claims,
                         kind,
                         "submit_proposal",
-                        OpenMergeRequestSpec { repo_id, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: &title, description: &description, is_draft: true },
+                        OpenMergeRequestSpec { repo_id, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: &title, description: &description, tags: &[], is_draft: true },
                         meta,
                     )
                     .await?;

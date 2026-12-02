@@ -41,6 +41,7 @@ impl AgentGateway {
                     stacked_on_mr_id: params.stacked_on_mr_id,
                     title: &params.title,
                     description: &params.description,
+                    tags: &params.tags,
                     is_draft: params.is_draft,
                 },
                 meta,
@@ -48,6 +49,45 @@ impl AgentGateway {
             .await?;
 
         Ok(Json(OpenMergeRequestOutput { id: mr.id, is_draft: mr.is_draft }))
+    }
+
+    pub(crate) async fn update_merge_request_tags_impl(
+        &self,
+        params: UpdateMergeRequestTagsParams,
+        parts: http::request::Parts,
+    ) -> Result<Json<MergeRequestDetail>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let repo_id = RepoId::new(params.repo_id);
+        let action = "update_merge_request_tags";
+        self.authorize_tool(&claims, repo_id, Action::Write, action, None).await?;
+        self.validate_agent_run(repo_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
+        if let Some(run_id) = params.agent_run_id {
+            self.enforce_run_policy(run_id, &claims.subject, action, &[], false, false, false).await?;
+        }
+        self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
+        let trace_policy_source = self.enforce_agent_write_trace(repo_id, kind, params.agent_run_id, params.repository_change_id, params.agent_task_id).await?;
+        self.owned_mr(repo_id, params.mr_id).await?;
+        let mr = self.merge_requests.update_fields_with_tags(params.mr_id, None, None, Some(&params.tags)).await.map_err(|e| match e {
+            common::Error::NotFound(msg) | common::Error::Conflict(msg) => McpError::invalid_request(msg, None),
+            e => McpError::internal_error(format!("failed to update merge request tags: {e}"), None),
+        })?;
+        let mr_id = mr.id.to_string();
+        let meta = ProvenanceMeta {
+            session_id: Self::session_id_header(&parts),
+            agent_run_id: params.agent_run_id,
+            repository_change_id: params.repository_change_id,
+            agent_task_id: params.agent_task_id,
+            trace_policy_source,
+            ..Default::default()
+        };
+        self.record_provenance(repo_id, &claims.subject, kind, action, &mr_id, None, &meta).await;
+        self.record_feedback_event(
+            repo_id,
+            "merge-request-updated",
+            &mr_id,
+            serde_json::json!({ "mr_id": mr_id, "repo_id": params.repo_id, "status": mr.status.as_str() }),
+        ).await;
+        Ok(Json(MergeRequestDetail::from(mr)))
     }
 
     /// Reads the current repository's OpenSpec change inputs for the
@@ -226,7 +266,7 @@ impl AgentGateway {
 
         let mr = self
             .merge_requests
-            .create(
+            .create_with_tags(
                 Uuid::new_v4(),
                 repo_id,
                 &target_branch,
@@ -237,6 +277,7 @@ impl AgentGateway {
                 &claims.subject,
                 spec.is_draft,
                 spec.stacked_on_mr_id,
+                spec.tags,
             )
             .await
             .map_err(|e| McpError::internal_error(format!("failed to open the merge request: {e}"), None))?;

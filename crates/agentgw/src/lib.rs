@@ -1709,6 +1709,7 @@ struct OpenMergeRequestSpec<'a> {
     stacked_on_mr_id: Option<Uuid>,
     title: &'a str,
     description: &'a str,
+    tags: &'a [String],
     is_draft: bool,
 }
 
@@ -2384,7 +2385,7 @@ const AGENT_RUN_TOOLS: &[&str] = &[
     "get_spec_change", "get_change_trace", "list_evidence", "preview_spec_change_adoption", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "get_work_graph", "get_change_set", "list_product_process_executions", "explain_change_release",
     "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
     "get_context_pack",
-    "propose_file_change", "commit_workspace_changes", "open_merge_request", "mark_ready", "list_agent_activity",
+    "propose_file_change", "commit_workspace_changes", "open_merge_request", "update_merge_request_tags", "mark_ready", "list_agent_activity",
     "index_repository", "find_code_references", "search_code", "semantic_search_code", "explain_commit", "record_decision",
     "semantic_search_commits", "semantic_search_files", "semantic_search_specifications",
     "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests",
@@ -2437,6 +2438,7 @@ const SEMANTIC_SEARCH_ARCH_DEFAULT_LIMIT: i64 = 10;impl From<MergeRequest> for M
             source_branch: mr.source_branch,
             title: mr.title,
             description: mr.description,
+            tags: mr.tags,
             author_subject: mr.author_subject,
             status: mr.status.as_str(),
             is_draft: mr.is_draft,
@@ -3160,6 +3162,15 @@ impl AgentGateway {
         self.open_merge_request_impl(params, parts).await
     }
 
+
+    #[tool(name = "update_merge_request_tags", description = "Replace the tags of an open Merge Request. Pass an empty list to clear the tags.")]
+    async fn update_merge_request_tags(
+        &self,
+        Parameters(params): Parameters<UpdateMergeRequestTagsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<MergeRequestDetail>, McpError> {
+        self.update_merge_request_tags_impl(params, parts).await
+    }
 
     /// `agent-task-orchestration` task 3.2 (design.md, Развилка 9): the
     /// agent-reachable half of the `merge`/`mark_ready` split -- an agent

@@ -209,6 +209,7 @@ pub fn evaluate(facts: &RiskFacts) -> RiskDecision {
                 "propose_file_change".to_string(),
                 "commit_workspace_changes".to_string(),
                 "open_merge_request".to_string(),
+                "update_merge_request_tags".to_string(),
                 "validate_proposed_change".to_string(),
                 // The same validation, started without waiting for the Job (durable-validation-runtime REQ-VAL-001).
                 "start_validation".to_string(),

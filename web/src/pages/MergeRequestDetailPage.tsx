@@ -375,6 +375,13 @@ export function MergeRequestDetailPage() {
                 {resolveDisplayName(usersBySub, mr.author_subject)} {t("mr_detail_page.wants_to_merge")} <span className="font-mono font-medium">{mr.source_branch}</span> {t("mr_detail_page.into")}{" "}
                 <span className="font-mono font-medium">{mr.target_branch}</span>
               </p>
+              {!!mr.tags?.length && (
+                <ul className="mt-2 flex flex-wrap gap-1.5">
+                  {mr.tags.map((tag, index) => (
+                    <li className="rounded-md border px-2 py-0.5 text-xs" key={index}>{tag}</li>
+                  ))}
+                </ul>
+              )}
               {mr.stacked_on && (
                 <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
                   <Layers className="size-3" />
