@@ -78,9 +78,17 @@ pub(crate) fn spawn_consumer(
         run_with_dlq(consumer, &brokers, AI_REVIEW_TRIGGER_DLQ_TOPIC.to_string(), MAX_RETRIES, move |topic, payload, _attempt| {
             let git_backend = git_backend.clone();
             let merge_requests = merge_requests.clone();
+            let metadata = metadata.clone();
+            let organizations = organizations.clone();
             let rules = rules.clone();
             async move {
-                let deps = AiReviewTriggerDeps { rules: rules.as_ref(), merge_requests: merge_requests.as_ref(), git_backend: git_backend.as_ref() };
+                let deps = AiReviewTriggerDeps {
+                    rules: rules.as_ref(),
+                    merge_requests: merge_requests.as_ref(),
+                    git_backend: git_backend.as_ref(),
+                    metadata: metadata.as_ref(),
+                    organizations: organizations.as_ref(),
+                };
                 handle(&deps, &topic, &payload).await
             }
         })
