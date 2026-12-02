@@ -12,7 +12,8 @@ use axum::Json;
 use axum::routing::post;
 use metadata::{
     AiReviewRuleConfig, AiReviewRuleRepository, AiReviewRunState, AiReviewSequenceMode, NewAiReviewReviewer,
-    PostgresAiReviewFollowUpRepository, PostgresAiReviewRuleRepository, PostgresAiReviewSummaryRepository,
+    PostgresAiReviewFollowUpRepository, PostgresAiReviewProcessTaskRepository, PostgresAiReviewRuleRepository,
+    PostgresAiReviewSummaryRepository,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -150,6 +151,7 @@ impl Fixture {
     async fn drain(&self) -> AiReviewDrainOutcome {
         let runs = PostgresAiReviewRuleRepository::new(self.pool.clone());
         let summaries = PostgresAiReviewSummaryRepository::new(self.pool.clone());
+        let process_tasks = PostgresAiReviewProcessTaskRepository::new(self.pool.clone());
         let follow_ups = PostgresAiReviewFollowUpRepository::new(self.pool.clone());
         let deps = AiReviewWorkerDeps {
             repo: Some(self.repo),
@@ -159,6 +161,8 @@ impl Fixture {
             comments: self.state.commit_comments.as_ref(),
             summaries: &summaries,
             agent_tasks: self.state.agent_tasks.as_ref(),
+            process_tasks: &process_tasks,
+            pool: &self.pool,
             follow_ups: &follow_ups,
             executor: &self.executor,
             follow_up_allowed: true,
