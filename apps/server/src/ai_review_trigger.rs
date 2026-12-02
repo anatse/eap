@@ -172,7 +172,7 @@ async fn apply(deps: &AiReviewTriggerDeps<'_>, mr: &MergeRequest, head_hint: Opt
             Err(e) => return HandlerOutcome::Retry(format!("failed to resolve the source branch tip of merge request {}: {e}", mr.id)),
         },
     };
-    match deps.rules.enqueue_run(Uuid::new_v4(), repo_id, mr.id, &head_sha, generation.generation).await {
+    match deps.rules.enqueue_run(Uuid::new_v4(), repo_id, mr.id, &head_sha, "", "AI Review", None, None, generation.generation).await {
         Ok(_) => {}
         Err(e) => return HandlerOutcome::Retry(format!("failed to enqueue the AI review of merge request {}: {e}", mr.id)),
     }
