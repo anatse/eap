@@ -49,6 +49,30 @@ pub struct AiReviewProcessConfig {
     pub updated_by: String,
 }
 
+/// Which user-controlled signal opts a merge request into AI review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiReviewTriggerMode {
+    Title,
+    Tags,
+}
+
+impl AiReviewTriggerMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Tags => "tags",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "title" => Ok(Self::Title),
+            "tags" => Ok(Self::Tags),
+            other => Err(Error::Other(format!("unknown ai_review_rule.trigger_mode {other:?} in a stored row"))),
+        }
+    }
+}
+
 /// How the reviewer agents of one run are executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiReviewSequenceMode {
