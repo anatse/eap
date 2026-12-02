@@ -11,6 +11,7 @@
 //! repository with no rule answers the disabled default rather than 404: that *is* its setting.
 
 use crate::authn;
+use crate::merge_requests::resolve_branch_tip;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
