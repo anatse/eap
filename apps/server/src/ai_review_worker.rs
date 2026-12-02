@@ -21,11 +21,12 @@ use async_trait::async_trait;
 use common::{Error, RepoId};
 use git::{DiffLineKind, GitBackend, TreeDiff};
 use metadata::{
-    AgentTaskPriority, AgentTaskRepository, AiReviewFollowUpRepository, AiReviewProcessTask,
-    AiReviewProcessTaskKind, AiReviewProcessTaskRepository, AiReviewRuleRepository, AiReviewRun,
-    AiReviewRunState, AiReviewSequenceMode, AiReviewSummaryRepository, CommitCommentRepository,
-    MergeRequestRepository, MergeRequestStatus, PostgresAiReviewFollowUpRepository,
-    PostgresAiReviewProcessTaskRepository, PostgresAiReviewRuleRepository, PostgresAiReviewSummaryRepository,
+    AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, AiReviewFollowUpRepository,
+    AiReviewProcess, AiReviewProcessTask, AiReviewProcessTaskKind, AiReviewProcessTaskRepository,
+    AiReviewRuleRepository, AiReviewRun, AiReviewRunState, AiReviewSequenceMode,
+    AiReviewSummaryRepository, AiReviewTriggerMode, CommitCommentRepository, MergeRequestRepository,
+    MergeRequestStatus, PostgresAiReviewFollowUpRepository, PostgresAiReviewProcessTaskRepository,
+    PostgresAiReviewRuleRepository, PostgresAiReviewSummaryRepository,
 };
 use serde_json::Value;
 use sqlx::PgPool;
@@ -295,13 +296,14 @@ pub(crate) async fn drain_one(
     if mr.status != MergeRequestStatus::Open {
         return cancel(deps, &run, "the merge request is not open").await;
     }
-    if !title_carries_marker(&mr.title) {
-        return cancel(
-            deps,
-            &run,
-            "the merge request title no longer carries the AI Review marker",
-        )
-        .await;
+    match rule.trigger_mode {
+        AiReviewTriggerMode::Title if !title_carries_marker(&mr.title) => {
+            return cancel(deps, &run, "the merge request title no longer carries the AI Review marker").await;
+        }
+        AiReviewTriggerMode::Tags if !mr.tags.iter().any(|tag| tag == &run.selected_tag) => {
+            return cancel(deps, &run, "the selected AI review tag is no longer present").await;
+        }
+        _ => {}
     }
     let source =
         match resolve_branch_tip(deps.git_backend, mr.source_repo_id, &mr.source_branch).await {
@@ -360,6 +362,14 @@ pub(crate) async fn drain_one(
         )
         .await;
     }
+    if base.as_str() != run.base_sha {
+        return cancel(
+            deps,
+            &run,
+            "the merge request merge base moved since this run was queued",
+        )
+        .await;
+    }
     let diff = match deps
         .git_backend
         .diff_tree(mr.target_repo_id, base, source, git::DiffBudget::default())
@@ -369,6 +379,9 @@ pub(crate) async fn drain_one(
         Err(error) => return fail(deps, &run, &format!("the diff cannot be read: {error}")).await,
     };
     let rendered = render_diff(&diff);
+    if rule.trigger_mode == AiReviewTriggerMode::Tags {
+        return drain_managed_process(deps, &run, &mr, &diff, &rendered).await;
+    }
     let subject = AiReviewSubject {
         title: &mr.title,
         description: &mr.description,
@@ -412,6 +425,141 @@ pub(crate) async fn drain_one(
             reason,
         }),
     }
+}
+
+async fn drain_managed_process(
+    deps: &AiReviewWorkerDeps<'_>,
+    run: &AiReviewRun,
+    mr: &metadata::MergeRequest,
+    diff: &TreeDiff,
+    rendered_diff: &str,
+) -> Result<AiReviewDrainOutcome, Error> {
+    let (Some(process_id), Some(process_version)) = (run.process_id, run.process_version) else {
+        return fail(deps, run, "tag-triggered run has no pinned process version").await;
+    };
+    let Some(process) = deps.runs.get_process_version(process_id, process_version).await? else {
+        return fail(deps, run, "the pinned AI review process version is unavailable").await;
+    };
+    let stage_index = usize::try_from(run.current_stage)
+        .map_err(|_| Error::Other("AI review stage index is negative".to_owned()))?;
+    let Some(stage) = process.stages.get(stage_index) else {
+        return fail(deps, run, "the pinned AI review process has no current stage").await;
+    };
+
+    let mut reviewer_results = Vec::with_capacity(stage.profiles.len());
+    let mut reviewers_pending = false;
+    for (position, profile_id) in stage.profiles.iter().enumerate() {
+        let position = i16::try_from(position)
+            .map_err(|_| Error::Other("AI review stage has too many reviewer profiles".to_owned()))?;
+        let (binding, task) = ensure_process_task(
+            deps, run, mr, &process, run.current_stage,
+            AiReviewProcessTaskKind::Reviewer, position, *profile_id, rendered_diff, "",
+        ).await?;
+        if task.status != AgentTaskStatus::Done {
+            reviewers_pending = true;
+            if stage.mode == AiReviewSequenceMode::Sequential { break; }
+            continue;
+        }
+        let Some(result) = binding.result_body else {
+            reviewers_pending = true;
+            if stage.mode == AiReviewSequenceMode::Sequential { break; }
+            continue;
+        };
+        reviewer_results.push((position, result));
+    }
+    if reviewers_pending || reviewer_results.len() != stage.profiles.len() {
+        return defer_run(deps, run).await;
+    }
+
+    let reviewer_summary = reviewer_results.iter()
+        .map(|(position, result)| format!("Reviewer {position}:\n{result}"))
+        .collect::<Vec<_>>().join("\n\n");
+    let (supervisor, supervisor_task) = ensure_process_task(
+        deps, run, mr, &process, run.current_stage,
+        AiReviewProcessTaskKind::Supervisor, 0, process.supervisor_profile_id,
+        rendered_diff, &reviewer_summary,
+    ).await?;
+    if supervisor_task.status != AgentTaskStatus::Done {
+        return defer_run(deps, run).await;
+    }
+    let Some(supervisor_result) = supervisor.result_body else {
+        return defer_run(deps, run).await;
+    };
+
+    if stage_index + 1 < process.stages.len() {
+        if !deps.process_tasks.advance_stage(run.id, run.current_stage).await? {
+            return Ok(AiReviewDrainOutcome::Nothing);
+        }
+        deps.runs.set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Queued).await?;
+        return Ok(AiReviewDrainOutcome::Nothing);
+    }
+    let reviewer_output = [(0_i16, supervisor_result.as_str())];
+    let (findings, _rejected) = validate_and_reject(&reviewer_output, diff);
+    let publish_deps = AiReviewPublishDeps {
+        runs: deps.runs, merge_requests: deps.merge_requests, git_backend: deps.git_backend,
+        comments: deps.comments, summaries: deps.summaries, agent_tasks: deps.agent_tasks,
+        follow_ups: deps.follow_ups,
+    };
+    match publish_review(&publish_deps, run.id, &mr.author_subject, &findings, deps.follow_up_allowed).await? {
+        AiReviewPublishOutcome::Published(summary) => Ok(AiReviewDrainOutcome::Published {
+            run_id: run.id, comment_id: summary.comment_id,
+        }),
+        AiReviewPublishOutcome::Refused { reason } => Ok(AiReviewDrainOutcome::Refused { run_id: run.id, reason }),
+    }
+}
+
+async fn ensure_process_task(
+    deps: &AiReviewWorkerDeps<'_>, run: &AiReviewRun, mr: &metadata::MergeRequest,
+    process: &AiReviewProcess, stage: i16, kind: AiReviewProcessTaskKind, position: i16,
+    profile_id: uuid::Uuid, rendered_diff: &str, reviewer_summary: &str,
+) -> Result<(AiReviewProcessTask, metadata::AgentTask), Error> {
+    let existing = deps.process_tasks.list_stage(run.id, stage).await?.into_iter()
+        .find(|task| task.kind == kind && task.position == position);
+    let task_id = existing.as_ref().map_or_else(
+        || metadata::deterministic_process_task_id(run.id, stage, kind, position),
+        |task| task.agent_task_id,
+    );
+    let task = match deps.agent_tasks.get(task_id).await {
+        Ok(task) => task,
+        Err(Error::NotFound(_)) => {
+            let profile_version: Option<i32> = sqlx::query_scalar(
+                "SELECT current_version FROM catalog_entity WHERE id = $1 AND kind = 'profile'",
+            ).bind(profile_id).fetch_optional(deps.pool).await
+                .map_err(|error| Error::Other(format!("failed to resolve AI review profile version: {error}")))?;
+            let profile_version = profile_version.ok_or_else(|| Error::NotFound(format!("AI review profile {profile_id} is unavailable")))?;
+            let role = match kind {
+                AiReviewProcessTaskKind::Reviewer => "reviewer",
+                AiReviewProcessTaskKind::Supervisor => "supervisor",
+            };
+            let tags = vec![role.to_owned(), format!("product-process-profile:{profile_id}@{profile_version}")];
+            let task_title = format!("AI review {} for MR {}", kind.as_str(), mr.id);
+            let description = format!(
+                "Review merge request {} at head {} and base {}.\nTag: {}.\nProcess {} version {}, stage {}.\nRole: {}.\n\nTitle: {}\n\nDescription:\n{}\n\nDiff:\n{}\n\nReviewer results:\n{}",
+                mr.id, run.head_sha, run.base_sha, run.selected_tag, process.id, process.version,
+                stage, role, mr.title, mr.description, rendered_diff, reviewer_summary,
+            );
+            deps.agent_tasks.create(
+                task_id, run.repo_id, &task_title, &description, AgentTaskPriority::Normal,
+                "ai-review", Some(mr.id), None, &tags,
+            ).await?
+        }
+        Err(error) => return Err(error),
+    };
+    let binding = match existing {
+        Some(binding) => binding,
+        None => deps.process_tasks.bind_task(&AiReviewProcessTask {
+            review_run_id: run.id, stage, kind, position, profile_id,
+            agent_task_id: task_id, result_body: None,
+        }).await?,
+    };
+    Ok((binding, task))
+}
+
+async fn defer_run(
+    deps: &AiReviewWorkerDeps<'_>, run: &AiReviewRun,
+) -> Result<AiReviewDrainOutcome, Error> {
+    deps.runs.set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Queued).await?;
+    Ok(AiReviewDrainOutcome::Nothing)
 }
 
 async fn cancel(
