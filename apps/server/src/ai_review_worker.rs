@@ -21,10 +21,11 @@ use async_trait::async_trait;
 use common::{Error, RepoId};
 use git::{DiffLineKind, GitBackend, TreeDiff};
 use metadata::{
-    AgentTaskRepository, AiReviewFollowUpRepository, AiReviewRuleRepository, AiReviewRun,
-    AiReviewRunState, AiReviewSummaryRepository, CommitCommentRepository, MergeRequestRepository,
-    MergeRequestStatus, PostgresAiReviewFollowUpRepository, PostgresAiReviewRuleRepository,
-    PostgresAiReviewSummaryRepository,
+    AgentTaskPriority, AgentTaskRepository, AiReviewFollowUpRepository, AiReviewProcessTask,
+    AiReviewProcessTaskKind, AiReviewProcessTaskRepository, AiReviewRuleRepository, AiReviewRun,
+    AiReviewRunState, AiReviewSequenceMode, AiReviewSummaryRepository, CommitCommentRepository,
+    MergeRequestRepository, MergeRequestStatus, PostgresAiReviewFollowUpRepository,
+    PostgresAiReviewProcessTaskRepository, PostgresAiReviewRuleRepository, PostgresAiReviewSummaryRepository,
 };
 use serde_json::Value;
 use sqlx::PgPool;
