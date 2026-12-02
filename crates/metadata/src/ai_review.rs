@@ -238,6 +238,7 @@ pub trait AiReviewRuleRepository: Send + Sync {
         repo_id: Option<RepoId>,
     ) -> Result<Vec<AiReviewProcess>>;
     async fn save_process(&self, config: AiReviewProcessConfig) -> Result<AiReviewProcess>;
+    async fn get_process_version(&self, id: Uuid, version: i32) -> Result<Option<AiReviewProcess>>;
     /// `None` means the repository has no configured rule — the default,
     /// disabled state.
     async fn get_rule(&self, repo_id: RepoId) -> Result<Option<AiReviewRule>>;
