@@ -124,11 +124,15 @@ Git transport MUST передавать HTTPS secrets через askpass/credent
 Платформа MUST хранить и показывать статус pull и push раздельно. Успешный pull MUST NOT перетирать ошибку push. Попытка MUST называть фактически выполненное направление. Пустой перенос MUST отображаться как «нечего переносить», а не как успешная синхронизация.
 
 #### Scenario: Push падает, pull успешен
+<!-- acceptance: required -->
+<!-- verify: context=ci/mirror-direction-status; command=cargo test --locked -p server mirror_sync_tests::both_pull_records_safe_history_and_correlated_events_skip_the_real_push_consumer -->
 - **WHEN** у `both`-зеркала pull каждые пять минут успешен, а push отклонён
 - **THEN** API и UI показывают ошибку push, а не общий success
 - **AND** отклонённые refs видны в истории
 
 #### Scenario: Переносить нечего
+<!-- acceptance: required -->
+<!-- verify: context=ci/mirror-direction-status; command=cargo test --locked -p server mirror_sync_tests::an_unchanged_pull_is_reported_as_nothing_to_transfer -->
 - **WHEN** у репозитория нет refs для передачи
 - **THEN** статус говорит «нечего переносить», а не «синхронизировано»
 

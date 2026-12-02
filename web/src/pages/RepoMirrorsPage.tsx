@@ -130,11 +130,17 @@ export function RepoMirrorsPage() {
                 <div className="min-w-0 flex-1">
                   <p className="truncate font-mono text-sm">{mirror.remote_url}</p>
                   <p className="mt-0.5 text-xs text-muted-foreground">
-                    {t(`repo_mirrors_page.directions.${mirror.direction}`, { defaultValue: mirror.direction })} · {" "}
-                    {mirror.last_synced_at ? t("repo_mirrors_page.last_synced", { date: new Date(mirror.last_synced_at).toLocaleString(i18n.language) }) : t("repo_mirrors_page.never_synced")}
+                    {t(`repo_mirrors_page.directions.${mirror.direction}`, { defaultValue: mirror.direction })}
                   </p>
+                  <div className="mt-1 flex flex-col gap-1">
+                    {(mirror.direction === "pull" || mirror.direction === "both") && (
+                      <DirectionSyncStatus label={t("repo_mirrors_page.directions.pull")} status={mirror.last_pull_status} at={mirror.last_pull_synced_at} />
+                    )}
+                    {(mirror.direction === "push" || mirror.direction === "both") && (
+                      <DirectionSyncStatus label={t("repo_mirrors_page.directions.push")} status={mirror.last_push_status} at={mirror.last_push_synced_at} />
+                    )}
+                  </div>
                 </div>
-                <SyncStatusBadge status={mirror.last_sync_status} />
                 <Button variant="ghost" size="sm" onClick={() => void showHistory(mirror.id)} title={t("repo_mirrors_page.history")}>
                   <History className="size-3.5" /> {t("repo_mirrors_page.history")}
                 </Button>
@@ -171,8 +177,22 @@ export function RepoMirrorsPage() {
   );
 }
 
-/// `last_sync_status` is a free-form operator string (`"success"` or
-/// `"error: ..."`), not a closed enum (`MirrorRepository`'s own doc) --
+/// One direction's own state: status and the time of *that* direction's
+/// last attempt. A `both` mirror renders two of these, so a rejected push
+/// stays visible next to a successful pull (REQ-RMR-009).
+function DirectionSyncStatus({ label, status, at }: { label: string; status?: string; at?: string }) {
+  const { t, i18n } = useTranslation();
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-xs">
+      <span className="text-muted-foreground">{label}</span>
+      <SyncStatusBadge status={status} />
+      {at && <span className="text-muted-foreground">{t("repo_mirrors_page.last_synced", { date: new Date(at).toLocaleString(i18n.language) })}</span>}
+    </div>
+  );
+}
+
+/// `last_*_status` is a free-form operator string (`"success"`, `"nothing"`
+/// or `"error: ..."`), not a closed enum (`MirrorRepository`'s own doc) --
 /// matched by prefix rather than exact equality. An error string is real
 /// `git` stderr output, unbounded in length (found live: a real failed
 /// fetch's own message overflowed the card entirely) -- truncated with
@@ -182,6 +202,9 @@ function SyncStatusBadge({ status }: { status?: string }) {
   const { t } = useTranslation();
   if (!status) {
     return <Badge variant="outline">{t("repo_mirrors_page.pending")}</Badge>;
+  }
+  if (status === "nothing") {
+    return <Badge variant="outline" className="gap-1 text-muted-foreground">{t("repo_mirrors_page.nothing_to_transfer")}</Badge>;
   }
   if (status.startsWith("error")) {
     return (

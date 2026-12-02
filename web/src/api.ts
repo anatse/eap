@@ -556,16 +556,19 @@ export interface ClusterNode {
 }
 
 /// UI-6: `mirror_config`'s own real sync bookkeeping, over the wire for
-/// the first time -- `last_sync_status`/`last_synced_at` are both `null`
-/// until `mirror_scheduler.rs`'s own first sync attempt.
+/// the first time. Pull and push are separate (REQ-RMR-009), so a
+/// successful pull cannot hide a rejected push; each timestamp is `null`
+/// until that direction has been attempted.
 export interface MirrorInfo {
   id: string;
   repo_id: string;
   direction: string;
   remote_url: string;
   credentials_secret_id?: string;
-  last_sync_status?: string;
-  last_synced_at?: string;
+  last_pull_status?: string;
+  last_pull_synced_at?: string;
+  last_push_status?: string;
+  last_push_synced_at?: string;
 }
 
 export interface MirrorSyncAttempt {

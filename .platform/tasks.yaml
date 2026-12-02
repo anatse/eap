@@ -159,6 +159,11 @@ tasks:
     contexts: [ci/mirror-sync-slot-leases]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "mirror_concurrency::tests", "--", "--test-threads=1"]
+  - id: mirror-direction-status
+    type: test
+    contexts: [ci/mirror-direction-status]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "mirror_sync_tests::", "--", "--test-threads=1"]
   - id: architecture-conformance
     type: test
     contexts: [architecture/conformance]

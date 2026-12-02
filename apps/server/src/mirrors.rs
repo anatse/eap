@@ -19,9 +19,9 @@
 //! now -- `MirrorRepository::list_all_mirrors` (unscoped/global, used by
 //! the scheduler) was the only list query, and `POST`'s own response was
 //! the only way a caller ever saw a mirror's row, with no way to see it
-//! again afterward, let alone its `last_sync_status`/`last_synced_at`
-//! (real fields, populated by `mirror_scheduler.rs`, but with no route
-//! that ever returned them back out).
+//! again afterward, let alone its `last_pull_status`/`last_push_status`
+//! (real fields, populated by `mirror_scheduler.rs` and the push
+//! indexer, but with no route that ever returned them back out).
 //!
 //! **NF-33 closes `DELETE`, this module's own previously-deferred gap**
 //! — the "detach" half of "import via mirror-then-detach"
@@ -96,12 +96,14 @@ pub struct MirrorResponse {
     pub direction: String,
     pub remote_url: String,
     pub credentials_secret_id: Option<Uuid>,
-    /// `None` on a mirror the scheduler hasn't attempted yet -- distinct
-    /// from a real `"success"`/`"error: ..."` string (`MirrorRepository`'s
-    /// own doc on `record_sync_result`), so a UI can tell "never synced"
-    /// from "synced and it worked" without guessing from a null timestamp.
-    pub last_sync_status: Option<String>,
-    pub last_synced_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// `None` on a direction the scheduler hasn't attempted yet -- distinct
+    /// from a real `"success"`/`"nothing"`/`"error: ..."` string, so a UI can
+    /// tell "never synced" from "synced and it worked" without guessing from
+    /// a null timestamp. Pull and push are kept apart (REQ-RMR-009).
+    pub last_pull_status: Option<String>,
+    pub last_pull_synced_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_push_status: Option<String>,
+    pub last_push_synced_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl From<metadata::MirrorConfig> for MirrorResponse {
@@ -112,8 +114,10 @@ impl From<metadata::MirrorConfig> for MirrorResponse {
             direction: m.direction.as_str().to_string(),
             remote_url: sanitize_remote_url(&m.remote_url),
             credentials_secret_id: m.credentials_secret_id.map(|s| s.as_uuid()),
-            last_sync_status: m.last_sync_status,
-            last_synced_at: m.last_synced_at,
+            last_pull_status: m.last_pull_status,
+            last_pull_synced_at: m.last_pull_synced_at,
+            last_push_status: m.last_push_status,
+            last_push_synced_at: m.last_push_synced_at,
         }
     }
 }

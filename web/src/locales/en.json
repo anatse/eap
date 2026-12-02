@@ -1083,6 +1083,7 @@
     "rejected_refs": "Rejected refs",
     "last_synced": "last synced {{date}}",
     "never_synced": "never synced yet",
+    "nothing_to_transfer": "nothing to transfer",
     "detach_title": "Stop syncing from the remote and make this an ordinary, independently-owned repository",
     "detaching": "Detaching…",
     "detach": "Detach",
