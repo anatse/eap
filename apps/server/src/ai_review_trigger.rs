@@ -44,6 +44,8 @@ pub(crate) struct AiReviewTriggerDeps<'a> {
     pub rules: &'a dyn AiReviewRuleRepository,
     pub merge_requests: &'a dyn MergeRequestRepository,
     pub git_backend: &'a dyn GitBackend,
+    pub metadata: &'a dyn MetadataRepository,
+    pub organizations: &'a dyn OrganizationRepository,
 }
 
 pub(crate) fn title_carries_marker(title: &str) -> bool {
