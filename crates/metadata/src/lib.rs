@@ -119,6 +119,10 @@ pub use ai_review::{
 pub use ai_review_follow_up::{
     AiReviewFollowUpKey, AiReviewFollowUpRepository, PostgresAiReviewFollowUpRepository,
 };
+pub use ai_review_process_task::{
+    AiReviewProcessTask, AiReviewProcessTaskKind, AiReviewProcessTaskRepository,
+    PostgresAiReviewProcessTaskRepository, deterministic_process_task_id,
+};
 pub use ai_review_reviewer::{
     AiReviewReviewerJob, AiReviewReviewerKind, AiReviewReviewerRepository, AiReviewReviewerResult,
     PostgresAiReviewReviewerRepository,
