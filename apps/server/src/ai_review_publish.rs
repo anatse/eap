@@ -450,6 +450,7 @@ mod tests {
                     self.repo,
                     AiReviewRuleConfig {
                         enabled: true,
+                        trigger_mode: metadata::AiReviewTriggerMode::Title,
                         sequence_mode: AiReviewSequenceMode::Sequential,
                         synthesizer_model: Some("synth".to_owned()),
                         token_budget: Some(10_000),

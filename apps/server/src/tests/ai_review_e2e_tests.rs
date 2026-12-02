@@ -119,6 +119,7 @@ async fn fixture(budget: i64) -> Fixture {
             repo,
             AiReviewRuleConfig {
                 enabled: true,
+                trigger_mode: metadata::AiReviewTriggerMode::Title,
                 sequence_mode: AiReviewSequenceMode::Sequential,
                 synthesizer_model: Some(synthesizer),
                 token_budget: Some(budget),

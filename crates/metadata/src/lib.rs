@@ -112,7 +112,7 @@ pub use agent_write_trace_policy::{
 pub use ai_review::{
     AiReviewGeneration, AiReviewProcess, AiReviewProcessConfig, AiReviewProcessStage,
     AiReviewReviewer, AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewRun,
-    AiReviewRunState, AiReviewSequenceMode, MAX_REVIEWERS, NewAiReviewReviewer,
+    AiReviewRunState, AiReviewSequenceMode, AiReviewTriggerMode, MAX_REVIEWERS, NewAiReviewReviewer,
     PostgresAiReviewRuleRepository,
 };
 pub use ai_review_follow_up::{

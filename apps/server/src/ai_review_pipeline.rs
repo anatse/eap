@@ -430,6 +430,7 @@ mod tests {
         AiReviewRule {
             repo_id: common::RepoId::generate(),
             enabled: true,
+            trigger_mode: metadata::AiReviewTriggerMode::Title,
             sequence_mode: mode,
             synthesizer_model: Some("synthesizer".to_owned()),
             token_budget: budget,
