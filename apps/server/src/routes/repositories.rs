@@ -132,6 +132,10 @@ pub(super) fn routes() -> Router<AppState> {
             "/repos/{id}/mirrors/{mirror_id}/syncs",
             get(mirrors::list_syncs),
         )
+        .route(
+            "/repos/{id}/mirrors/{mirror_id}/sync",
+            post(mirrors::manual_sync),
+        )
         // NF-33: "detach" -- see `mirrors::delete_mirror`'s own doc.
         .route(
             "/repos/{id}/mirrors/{mirror_id}",

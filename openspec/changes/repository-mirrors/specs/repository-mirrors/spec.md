@@ -158,6 +158,8 @@ Git transport MUST передавать HTTPS secrets через askpass/credent
 Администратор MUST иметь возможность поставить в очередь синхронизацию выбранного направления идемпотентно: повторный запрос до выполнения MUST возвращать ту же работу, а не запускать второй процесс мимо очереди.
 
 #### Scenario: Повторный клик
+<!-- acceptance: required -->
+<!-- verify: context=ci/mirror-manual-sync; command=cargo test --locked -p server mirror_sync_tests::a_manual_sync_is_idempotent_and_lands_in_history_once -->
 - **WHEN** администратор дважды запрашивает синхронизацию одного направления
 - **THEN** в очереди остаётся одна работа, и в истории видна одна попытка
 

@@ -2439,6 +2439,14 @@ export async function listMirrorSyncs(repoId: string, mirrorId: string): Promise
   return (await res.json()) as MirrorSyncAttempt[];
 }
 
+/// REQ-RMR-011: queue one direction for an existing mirror. The server only
+/// records the durable work; the scheduler's worker performs it, so a double
+/// click is one queue row, not two parallel syncs.
+export async function manualMirrorSync(repoId: string, mirrorId: string, direction: "pull" | "push"): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/mirrors/${mirrorId}/sync`, "POST", { direction });
+  await expectOk(res, "POST manual mirror sync");
+}
+
 export async function listMirrorCredentials(orgId: string): Promise<MirrorCredentialInfo[]> {
   const res = await expectOk(await apiFetch(`/orgs/${orgId}/mirror-credentials`), "GET mirror credentials");
   return (await res.json()) as MirrorCredentialInfo[];

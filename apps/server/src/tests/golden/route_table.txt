@@ -264,6 +264,7 @@ POST /repos/{id}/merge-requests/{mr_id}/requested-reviewers -> 422 [text/plain; 
 POST /repos/{id}/merge-requests/{mr_id}/rerun-verification -> 404 [text/plain; charset=utf-8] repository <uuid>
 POST /repos/{id}/merge-requests/{mr_id}/reviews -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 POST /repos/{id}/mirrors -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
+POST /repos/{id}/mirrors/{mirror_id}/sync -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 POST /repos/{id}/product-process-executions/{execution_id}/cancellation-confirmation -> 404 [text/plain; charset=utf-8] repository <uuid>
 POST /repos/{id}/product-process-executions/{execution_id}/pause-confirmation -> 404 [text/plain; charset=utf-8] repository <uuid>
 POST /repos/{id}/releases -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
