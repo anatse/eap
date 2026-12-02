@@ -60,6 +60,25 @@ async fn the_rule_is_readable_saved_by_an_admin_and_refused_to_a_developer() {
     let owner = authenticated_as(&pool, "owner").await;
     let app = build_app(state.clone());
 
+    let suffix = Uuid::new_v4().simple().to_string();
+    let provider_slug = format!("review-provider-{suffix}");
+    let provider = state.model_catalog.create(
+        org_id.as_uuid(),
+        metadata::CatalogKind::Provider,
+        &provider_slug,
+        &serde_json::json!({"display_name":"Review provider","kind":"openai-compatible","base_url":"http://127.0.0.1:11434/v1","secret_ref":{"store":"platform","name":"review-key"},"external":false,"enabled":true,"data_residency":"us-east"}),
+        "owner",
+    ).await.unwrap();
+    for (slug, model_id) in [("opus", "model-opus"), ("synth", "model-synth")] {
+        state.model_catalog.create(
+            org_id.as_uuid(),
+            metadata::CatalogKind::Deployment,
+            slug,
+            &serde_json::json!({"provider":provider_slug,"model_id":model_id,"compatibility_profile":"openai-chat-completions-v1","max_concurrency":1,"enabled":true}),
+            "owner",
+        ).await.unwrap();
+    }
+
     let (status, rule) = get_json_as(
         &app,
         Some(&developer),
@@ -81,6 +100,52 @@ async fn the_rule_is_readable_saved_by_an_admin_and_refused_to_a_developer() {
         "follow_up_tasks": true,
         "reviewers": [{ "model": "opus", "focus": "correctness", "skills": ["review"] }],
     });
+    let (status, blocked) = put_json_as(
+        &app,
+        Some(&owner),
+        &format!("/repos/{}/ai-review-rule", repo_id.as_uuid()),
+        body.clone(),
+    ).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "review cannot be enabled before its organization policy: {blocked}");
+    assert!(blocked.to_string().contains("no AI review data policy"), "{blocked}");
+
+    let (status, empty_policy) = get_json_as(
+        &app,
+        Some(&owner),
+        &format!("/orgs/{}/ai-review-data-policy", org_id.as_uuid()),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{empty_policy}");
+    assert_eq!(empty_policy["configured"], false);
+    let (status, saved_policy) = put_json_as(
+        &app,
+        Some(&owner),
+        &format!("/orgs/{}/ai-review-data-policy", org_id.as_uuid()),
+        serde_json::json!({"provider_ids":[provider.id],"allowed_regions":["us-east"]}),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{saved_policy}");
+    assert_eq!(saved_policy["configured"], true);
+
+    let policies = metadata::ai_review_policy::PostgresAiReviewDataPolicyRepository::new(pool.clone());
+
+    policies.save(org_id.as_uuid(), metadata::ai_review_policy::AiReviewDataPolicyConfig {
+        provider_ids: vec![provider.id],
+        allowed_regions: vec!["eu-west".to_owned()],
+        updated_by: "owner".to_owned(),
+    }).await.unwrap();
+    let (status, blocked) = put_json_as(
+        &app,
+        Some(&owner),
+        &format!("/repos/{}/ai-review-rule", repo_id.as_uuid()),
+        body.clone(),
+    ).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a provider in a disallowed region cannot enable review: {blocked}");
+    assert!(blocked.to_string().contains("residency is not allowed"), "{blocked}");
+    policies.save(org_id.as_uuid(), metadata::ai_review_policy::AiReviewDataPolicyConfig {
+        provider_ids: vec![provider.id],
+        allowed_regions: vec!["us-east".to_owned()],
+        updated_by: "owner".to_owned(),
+    }).await.unwrap();
+
     let (status, refused) = put_json_as(
         &app,
         Some(&developer),

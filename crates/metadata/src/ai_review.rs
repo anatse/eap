@@ -316,6 +316,11 @@ fn validate(config: &AiReviewRuleConfig) -> Result<()> {
     Ok(())
 }
 
+/// Performs the deterministic rule-shape checks before provider admission work.
+pub fn validate_ai_review_rule(config: &AiReviewRuleConfig) -> Result<()> {
+    validate(config)
+}
+
 #[async_trait]
 impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
     async fn list_processes(

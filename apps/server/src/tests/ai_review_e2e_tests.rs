@@ -48,6 +48,7 @@ async fn fake_gateway() -> (String, Arc<AtomicUsize>) {
 struct Fixture {
     state: AppState,
     pool: sqlx::PgPool,
+    org_id: common::OrgId,
     repo: RepoId,
     mr: Uuid,
     head: String,
@@ -60,7 +61,15 @@ async fn fixture(budget: i64) -> Fixture {
     let repo_root = tempfile::tempdir().unwrap();
     let state = test_state_real_db(repo_root.path()).await;
     let pool = state.db_pool.clone();
-    let (repo, disk) = create_test_repo(&state, &format!("e2e-{}", Uuid::new_v4().simple())).await;
+    let org_id = common::OrgId::generate();
+    state.organizations.create_organization(
+        org_id,
+        None,
+        "Review E2E",
+        common::OrgSlug::new(format!("review_e2e_{}", Uuid::new_v4().simple())).unwrap(),
+    ).await.unwrap();
+    let repo = create_repo_in_org(&state, org_id, &format!("e2e-{}", Uuid::new_v4().simple())).await;
+    let disk = state.storage.repo_dir(repo);
     seed_bare_repo(&disk).await;
     let main = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo, "main").await.unwrap();
     let tree = state
@@ -76,18 +85,47 @@ async fn fixture(budget: i64) -> Fixture {
     state.git_backend.update_ref(repo, "refs/heads/feature", common::Oid::new("0".repeat(40)).unwrap(), head.clone()).await.unwrap();
     let mr = Uuid::new_v4();
     state.merge_requests.create(mr, repo, "main", repo, "feature", "AI Review", "", "alice", false, None).await.unwrap();
+    let provider_slug = format!("review-provider-{}", Uuid::new_v4().simple());
+    let provider = state.model_catalog.create(
+        org_id.as_uuid(),
+        metadata::CatalogKind::Provider,
+        &provider_slug,
+        &serde_json::json!({"display_name":"Review provider","kind":"openai-compatible","base_url":"http://127.0.0.1:11434/v1","secret_ref":{"store":"platform","name":"review-key"},"external":false,"enabled":true,"data_residency":"us-east"}),
+        "test",
+    ).await.unwrap();
+    let first_reviewer = format!("reviewer-{}", Uuid::new_v4().simple());
+    let second_reviewer = format!("reviewer-{}", Uuid::new_v4().simple());
+    let synthesizer = format!("synthesizer-{}", Uuid::new_v4().simple());
+    let models = [first_reviewer.clone(), second_reviewer.clone(), synthesizer.clone()];
+    for (index, model) in models.iter().enumerate() {
+        state.model_catalog.create(
+            org_id.as_uuid(),
+            metadata::CatalogKind::Deployment,
+            model,
+            &serde_json::json!({"provider":provider_slug,"model_id":format!("model-{index}"),"compatibility_profile":"openai-chat-completions-v1","max_concurrency":1,"enabled":true}),
+            "test",
+        ).await.unwrap();
+    }
+    metadata::ai_review_policy::PostgresAiReviewDataPolicyRepository::new(pool.clone()).save(
+        org_id.as_uuid(),
+        metadata::ai_review_policy::AiReviewDataPolicyConfig {
+            provider_ids: vec![provider.id],
+            allowed_regions: vec!["us-east".to_owned()],
+            updated_by: "test".to_owned(),
+        },
+    ).await.unwrap();
     PostgresAiReviewRuleRepository::new(pool.clone())
         .save_rule(
             repo,
             AiReviewRuleConfig {
                 enabled: true,
                 sequence_mode: AiReviewSequenceMode::Sequential,
-                synthesizer_model: Some(Uuid::new_v4().to_string()),
+                synthesizer_model: Some(synthesizer),
                 token_budget: Some(budget),
                 follow_up_tasks: true,
                 reviewers: vec![
-                    NewAiReviewReviewer { model: Uuid::new_v4().to_string(), focus: "correctness".to_owned(), skills: vec![] },
-                    NewAiReviewReviewer { model: Uuid::new_v4().to_string(), focus: "tests".to_owned(), skills: vec![] },
+                    NewAiReviewReviewer { model: first_reviewer, focus: "correctness".to_owned(), skills: vec![] },
+                    NewAiReviewReviewer { model: second_reviewer, focus: "tests".to_owned(), skills: vec![] },
                 ],
             },
         )
@@ -95,7 +133,7 @@ async fn fixture(budget: i64) -> Fixture {
         .unwrap();
     let (base, calls) = fake_gateway().await;
     let executor = GatewayAiReviewExecutor::new(base, "token", pool.clone());
-    Fixture { state, pool, repo, mr, head: head.to_string(), executor, calls, _repo_root: repo_root }
+    Fixture { state, pool, org_id, repo, mr, head: head.to_string(), executor, calls, _repo_root: repo_root }
 }
 
 impl Fixture {
@@ -148,11 +186,43 @@ async fn a_published_run_is_real_model_calls_one_summary_and_a_retry_does_nothin
         other => panic!("expected a published review, got {other:?}"),
     }
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 3, "two reviewers and one synthesizer made real HTTP calls");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_event WHERE event_type = 'managed-review-model-call' AND payload->>'run_id' = $1",
+    )
+    .bind(run.to_string())
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 3, "each outbound provider call has its own audit event");
     assert_eq!(fixture.comments().await, 1, "one summary comment");
     assert_eq!(fixture.run_state(run).await, AiReviewRunState::Published);
 
     assert!(matches!(fixture.drain().await, AiReviewDrainOutcome::Nothing), "a drained queue has nothing to do");
     assert_eq!(fixture.comments().await, 1, "a retry creates no second summary");
+}
+
+#[tokio::test]
+async fn a_policy_change_after_rule_enablement_blocks_the_run_before_any_model_call() {
+    let fixture = fixture(10_000_000).await;
+    sqlx::query("UPDATE ai_review_data_policy SET allowed_regions = ARRAY['eu-west'] WHERE org_id = $1")
+        .bind(fixture.org_id.as_uuid())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let rules = PostgresAiReviewRuleRepository::new(fixture.pool.clone());
+    let generation = rules.observe_title(fixture.repo, fixture.mr, true).await.unwrap().generation;
+    let run = fixture.enqueue(generation, &fixture.head).await;
+
+    let outcome = fixture.drain().await;
+    let reason = match outcome {
+        AiReviewDrainOutcome::Refused { run_id, reason } => {
+            assert_eq!(run_id, run);
+            reason
+        }
+        other => format!("unexpected outcome: {other:?}"),
+    };
+    assert!(reason.contains("residency is not allowed"), "{reason}");
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0, "a policy violation is rejected before HTTP");
 }
 
 #[tokio::test]

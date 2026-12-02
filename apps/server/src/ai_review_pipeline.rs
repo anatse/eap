@@ -19,6 +19,7 @@
 //! findings.
 
 use async_trait::async_trait;
+use common::RepoId;
 use metadata::{AiReviewRule, AiReviewSequenceMode, MAX_REVIEWERS};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -36,7 +37,14 @@ pub const SYNTHESIZER_MAX_OUTPUT_TOKENS: u64 = 4_096;
 /// Runs one complete model request and returns the assistant's text.
 #[async_trait]
 pub trait AiReviewExecutor: Send + Sync {
-    async fn execute(&self, request: &Value) -> Result<String, String>;
+    async fn authorize(&self, repo_id: RepoId, model: &str) -> Result<(), String>;
+    async fn execute(
+        &self,
+        run_id: uuid::Uuid,
+        repo_id: RepoId,
+        request: &Value,
+        redacted_values: usize,
+    ) -> Result<String, String>;
 }
 
 /// What the review is about. `diff` is untrusted input and is never treated as
@@ -57,7 +65,10 @@ pub struct AiReviewLimits {
 
 impl AiReviewLimits {
     pub fn production() -> Self {
-        Self { max_duration: AI_REVIEW_MAX_DURATION, max_reviewers: MAX_REVIEWERS }
+        Self {
+            max_duration: AI_REVIEW_MAX_DURATION,
+            max_reviewers: MAX_REVIEWERS,
+        }
     }
 }
 
@@ -82,23 +93,46 @@ pub enum AiReviewFailure {
     BudgetUnconfirmed,
     BudgetExceeded { estimated: u64, budget: i64 },
     TimedOut,
+    RedactionUnavailable,
     ModelFailed { model: String, detail: String },
 }
 
 impl std::fmt::Display for AiReviewFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AiReviewFailure::TooManyReviewers { count, max } => write!(f, "the rule names {count} reviewers; at most {max} are allowed"),
-            AiReviewFailure::BudgetUnconfirmed => write!(f, "the run cannot confirm a finite total token budget"),
-            AiReviewFailure::BudgetExceeded { estimated, budget } => write!(f, "the estimated run ({estimated} tokens) exceeds the token budget {budget}"),
+            AiReviewFailure::TooManyReviewers { count, max } => write!(
+                f,
+                "the rule names {count} reviewers; at most {max} are allowed"
+            ),
+            AiReviewFailure::BudgetUnconfirmed => {
+                write!(f, "the run cannot confirm a finite total token budget")
+            }
+            AiReviewFailure::BudgetExceeded { estimated, budget } => write!(
+                f,
+                "the estimated run ({estimated} tokens) exceeds the token budget {budget}"
+            ),
             AiReviewFailure::TimedOut => write!(f, "the review exceeded its wall-clock deadline"),
-            AiReviewFailure::ModelFailed { model, detail } => write!(f, "model {model} failed: {detail}"),
+            AiReviewFailure::RedactionUnavailable => {
+                write!(f, "the review request could not be safely redacted")
+            }
+            AiReviewFailure::ModelFailed { model, detail } => {
+                write!(f, "model {model} failed: {detail}")
+            }
         }
     }
 }
 
-fn reviewer_request(model: &str, focus: &str, skills: &[String], subject: &AiReviewSubject<'_>) -> Value {
-    let skills = if skills.is_empty() { "none".to_owned() } else { skills.join(", ") };
+fn reviewer_request(
+    model: &str,
+    focus: &str,
+    skills: &[String],
+    subject: &AiReviewSubject<'_>,
+) -> Value {
+    let skills = if skills.is_empty() {
+        "none".to_owned()
+    } else {
+        skills.join(", ")
+    };
     json!({
         "model": model,
         "max_tokens": REVIEWER_MAX_OUTPUT_TOKENS,
@@ -126,13 +160,22 @@ fn reviewer_request(model: &str, focus: &str, skills: &[String], subject: &AiRev
     })
 }
 
-fn synthesizer_request(model: &str, subject: &AiReviewSubject<'_>, outputs: &[ReviewerOutput]) -> Value {
+fn synthesizer_request(
+    model: &str,
+    subject: &AiReviewSubject<'_>,
+    outputs: &[ReviewerOutput],
+) -> Value {
     let reviews = if outputs.is_empty() {
         "(no reviewer output yet)".to_owned()
     } else {
         outputs
             .iter()
-            .map(|output| format!("Reviewer {} ({}) said:\n{}", output.position, output.model, output.text))
+            .map(|output| {
+                format!(
+                    "Reviewer {} ({}) said:\n{}",
+                    output.position, output.model, output.text
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n\n")
     };
@@ -167,13 +210,25 @@ fn request_tokens(request: &Value) -> Result<u64, AiReviewFailure> {
 /// plus its output reserve, and the synthesizer's base input plus its reserve.
 /// Reviewer outputs are already covered by their own reserves, so this is an
 /// upper bound of what the run consumes.
-fn estimated_run_tokens(rule: &AiReviewRule, subject: &AiReviewSubject<'_>) -> Result<u64, AiReviewFailure> {
+fn estimated_run_tokens(
+    rule: &AiReviewRule,
+    subject: &AiReviewSubject<'_>,
+) -> Result<u64, AiReviewFailure> {
     let mut total = 0_u64;
     for reviewer in &rule.reviewers {
-        total = total.saturating_add(request_tokens(&reviewer_request(&reviewer.model, &reviewer.focus, &reviewer.skills, subject))?);
+        total = total.saturating_add(request_tokens(&reviewer_request(
+            &reviewer.model,
+            &reviewer.focus,
+            &reviewer.skills,
+            subject,
+        ))?);
         total = total.saturating_add(REVIEWER_MAX_OUTPUT_TOKENS);
     }
-    total = total.saturating_add(request_tokens(&synthesizer_request(rule.synthesizer_model.as_deref().unwrap_or_default(), subject, &[]))?);
+    total = total.saturating_add(request_tokens(&synthesizer_request(
+        rule.synthesizer_model.as_deref().unwrap_or_default(),
+        subject,
+        &[],
+    ))?);
     total = total.saturating_add(SYNTHESIZER_MAX_OUTPUT_TOKENS);
     Ok(total)
 }
@@ -183,12 +238,17 @@ fn estimated_run_tokens(rule: &AiReviewRule, subject: &AiReviewSubject<'_>) -> R
 /// leaves the executor untouched.
 pub async fn run_review(
     rule: &AiReviewRule,
+    run_id: uuid::Uuid,
+    repo_id: RepoId,
     executor: &dyn AiReviewExecutor,
     subject: &AiReviewSubject<'_>,
     limits: AiReviewLimits,
 ) -> Result<AiReviewOutcome, AiReviewFailure> {
     if rule.reviewers.len() > limits.max_reviewers {
-        return Err(AiReviewFailure::TooManyReviewers { count: rule.reviewers.len(), max: limits.max_reviewers });
+        return Err(AiReviewFailure::TooManyReviewers {
+            count: rule.reviewers.len(),
+            max: limits.max_reviewers,
+        });
     }
     let Some(budget) = rule.token_budget else {
         return Err(AiReviewFailure::BudgetUnconfirmed);
@@ -199,22 +259,57 @@ pub async fn run_review(
     }
 
     let deadline = Instant::now() + limits.max_duration;
-    let mut outputs = run_reviewers(rule, executor, subject, deadline).await?;
+    let mut outputs = run_reviewers(rule, run_id, repo_id, executor, subject, deadline).await?;
 
-    let synthesis_request = synthesizer_request(rule.synthesizer_model.as_deref().unwrap_or_default(), subject, &outputs);
-    let synthesis = call(executor, rule.synthesizer_model.as_deref().unwrap_or_default(), &synthesis_request, deadline).await?;
+    let synthesis_request = synthesizer_request(
+        rule.synthesizer_model.as_deref().unwrap_or_default(),
+        subject,
+        &outputs,
+    );
+    let synthesis = call(
+        run_id,
+        repo_id,
+        executor,
+        rule.synthesizer_model.as_deref().unwrap_or_default(),
+        &synthesis_request,
+        deadline,
+    )
+    .await?;
     outputs.sort_by_key(|output| output.position);
-    Ok(AiReviewOutcome { reviewers: outputs, synthesis })
+    Ok(AiReviewOutcome {
+        reviewers: outputs,
+        synthesis,
+    })
 }
 
-async fn run_reviewers(rule: &AiReviewRule, executor: &dyn AiReviewExecutor, subject: &AiReviewSubject<'_>, deadline: Instant) -> Result<Vec<ReviewerOutput>, AiReviewFailure> {
+async fn run_reviewers(
+    rule: &AiReviewRule,
+    run_id: uuid::Uuid,
+    repo_id: RepoId,
+    executor: &dyn AiReviewExecutor,
+    subject: &AiReviewSubject<'_>,
+    deadline: Instant,
+) -> Result<Vec<ReviewerOutput>, AiReviewFailure> {
     match rule.sequence_mode {
         AiReviewSequenceMode::Sequential => {
             let mut outputs = Vec::with_capacity(rule.reviewers.len());
             for (index, reviewer) in rule.reviewers.iter().enumerate() {
-                let request = reviewer_request(&reviewer.model, &reviewer.focus, &reviewer.skills, subject);
-                let text = call(executor, &reviewer.model, &request, deadline).await?;
-                outputs.push(ReviewerOutput { position: i16::try_from(index + 1).unwrap_or(i16::MAX), model: reviewer.model.clone(), text });
+                let request =
+                    reviewer_request(&reviewer.model, &reviewer.focus, &reviewer.skills, subject);
+                let text = call(
+                    run_id,
+                    repo_id,
+                    executor,
+                    &reviewer.model,
+                    &request,
+                    deadline,
+                )
+                .await?;
+                outputs.push(ReviewerOutput {
+                    position: i16::try_from(index + 1).unwrap_or(i16::MAX),
+                    model: reviewer.model.clone(),
+                    text,
+                });
             }
             Ok(outputs)
         }
@@ -222,28 +317,58 @@ async fn run_reviewers(rule: &AiReviewRule, executor: &dyn AiReviewExecutor, sub
             // Every reviewer starts before any of them has to finish: a sequential
             // implementation cannot satisfy this join within the deadline.
             let calls = rule.reviewers.iter().enumerate().map(|(index, reviewer)| {
-                let request = reviewer_request(&reviewer.model, &reviewer.focus, &reviewer.skills, subject);
+                let request =
+                    reviewer_request(&reviewer.model, &reviewer.focus, &reviewer.skills, subject);
                 async move {
-                    let text = call(executor, &reviewer.model, &request, deadline).await?;
-                    Ok::<_, AiReviewFailure>(ReviewerOutput { position: i16::try_from(index + 1).unwrap_or(i16::MAX), model: reviewer.model.clone(), text })
+                    let text = call(
+                        run_id,
+                        repo_id,
+                        executor,
+                        &reviewer.model,
+                        &request,
+                        deadline,
+                    )
+                    .await?;
+                    Ok::<_, AiReviewFailure>(ReviewerOutput {
+                        position: i16::try_from(index + 1).unwrap_or(i16::MAX),
+                        model: reviewer.model.clone(),
+                        text,
+                    })
                 }
             });
-            let outputs: Vec<Result<ReviewerOutput, AiReviewFailure>> = futures::future::join_all(calls).await;
+            let outputs: Vec<Result<ReviewerOutput, AiReviewFailure>> =
+                futures::future::join_all(calls).await;
             outputs.into_iter().collect()
         }
     }
 }
 
-async fn call(executor: &dyn AiReviewExecutor, model: &str, request: &Value, deadline: Instant) -> Result<String, AiReviewFailure> {
-    match timeout_at(deadline, executor.execute(request)).await {
+async fn call(
+    run_id: uuid::Uuid,
+    repo_id: RepoId,
+    executor: &dyn AiReviewExecutor,
+    model: &str,
+    request: &Value,
+    deadline: Instant,
+) -> Result<String, AiReviewFailure> {
+    let (redacted, redacted_values) = crate::ai_review_redaction::redact_request(request)
+        .map_err(|_| AiReviewFailure::RedactionUnavailable)?;
+    match timeout_at(
+        deadline,
+        executor.execute(run_id, repo_id, &redacted, redacted_values),
+    )
+    .await
+    {
         Ok(Ok(text)) => Ok(text),
-        Ok(Err(detail)) => Err(AiReviewFailure::ModelFailed { model: model.to_owned(), detail }),
+        Ok(Err(detail)) => Err(AiReviewFailure::ModelFailed {
+            model: model.to_owned(),
+            detail,
+        }),
         Err(_) => Err(AiReviewFailure::TimedOut),
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use metadata::{AiReviewReviewer, AiReviewSequenceMode};
@@ -252,6 +377,7 @@ mod tests {
 
     struct Fake {
         calls: Mutex<Vec<String>>,
+        requests: Mutex<Vec<Value>>,
         reviewer_barrier: Option<Arc<Barrier>>,
         delay: Duration,
         fail: Option<String>,
@@ -259,15 +385,32 @@ mod tests {
 
     impl Fake {
         fn new() -> Self {
-            Self { calls: Mutex::new(Vec::new()), reviewer_barrier: None, delay: Duration::ZERO, fail: None }
+            Self {
+                calls: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
+                reviewer_barrier: None,
+                delay: Duration::ZERO,
+                fail: None,
+            }
         }
     }
 
     #[async_trait]
     impl AiReviewExecutor for Fake {
-        async fn execute(&self, request: &Value) -> Result<String, String> {
+        async fn authorize(&self, _repo_id: RepoId, _model: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn execute(
+            &self,
+            _run_id: uuid::Uuid,
+            _repo_id: RepoId,
+            request: &Value,
+            _redacted_values: usize,
+        ) -> Result<String, String> {
             let model = request["model"].as_str().unwrap_or_default().to_owned();
             self.calls.lock().await.push(model.clone());
+            self.requests.lock().await.push(request.clone());
             if let Some(fail) = &self.fail {
                 return Err(fail.clone());
             }
@@ -304,11 +447,18 @@ mod tests {
     }
 
     fn subject() -> AiReviewSubject<'static> {
-        AiReviewSubject { title: "A change", description: "why", diff: "+ let x = 1;" }
+        AiReviewSubject {
+            title: "A change",
+            description: "why",
+            diff: "+ let x = 1;",
+        }
     }
 
     fn limits() -> AiReviewLimits {
-        AiReviewLimits { max_duration: AI_REVIEW_MAX_DURATION, max_reviewers: MAX_REVIEWERS }
+        AiReviewLimits {
+            max_duration: AI_REVIEW_MAX_DURATION,
+            max_reviewers: MAX_REVIEWERS,
+        }
     }
 
     #[test]
@@ -320,28 +470,135 @@ mod tests {
     async fn a_run_that_cannot_confirm_or_fit_the_budget_makes_no_model_call() {
         let fake = Fake::new();
         let unconfirmed = rule(AiReviewSequenceMode::Sequential, 1, None);
-        assert_eq!(run_review(&unconfirmed, &fake, &subject(), limits()).await, Err(AiReviewFailure::BudgetUnconfirmed));
-        assert!(fake.calls.lock().await.is_empty(), "a missing budget must be refused before the first call");
+        assert_eq!(
+            run_review(
+                &unconfirmed,
+                uuid::Uuid::new_v4(),
+                RepoId::generate(),
+                &fake,
+                &subject(),
+                limits()
+            )
+            .await,
+            Err(AiReviewFailure::BudgetUnconfirmed)
+        );
+        assert!(
+            fake.calls.lock().await.is_empty(),
+            "a missing budget must be refused before the first call"
+        );
 
         let too_small = rule(AiReviewSequenceMode::Sequential, 2, Some(10));
-        assert!(matches!(run_review(&too_small, &fake, &subject(), limits()).await, Err(AiReviewFailure::BudgetExceeded { .. })));
-        assert!(fake.calls.lock().await.is_empty(), "an over-budget run must be refused before the first call");
+        assert!(matches!(
+            run_review(
+                &too_small,
+                uuid::Uuid::new_v4(),
+                RepoId::generate(),
+                &fake,
+                &subject(),
+                limits()
+            )
+            .await,
+            Err(AiReviewFailure::BudgetExceeded { .. })
+        ));
+        assert!(
+            fake.calls.lock().await.is_empty(),
+            "an over-budget run must be refused before the first call"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_files_and_read_only_tool_results_are_redacted_before_executor_call() {
+        let fake = Fake::new();
+        let request = json!({
+            "model": "reviewer-0",
+            "messages": [{"role": "system", "content": "owner=bob@example.com"}],
+            "context_pack": {"files": [{"content": "api_key=secret-value"}]},
+            "tool_outputs": [{"content": "Bearer abc.def.ghi"}],
+            "stage_summaries": ["owner phone +1 (212) 555-0100"]
+        });
+
+        call(
+            uuid::Uuid::new_v4(),
+            RepoId::generate(),
+            &fake,
+            "reviewer-0",
+            &request,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("redaction should not prevent the model call");
+
+        let requests = fake.requests.lock().await;
+        let outbound = requests
+            .first()
+            .expect("the executor must receive one request")
+            .to_string();
+        for sensitive in [
+            "bob@example.com",
+            "secret-value",
+            "abc.def.ghi",
+            "+1 (212) 555-0100",
+        ] {
+            assert!(
+                !outbound.contains(sensitive),
+                "executor received unredacted data: {sensitive}"
+            );
+        }
+        assert!(outbound.contains("[REDACTED_SECRET]"));
+        assert!(outbound.contains("[REDACTED_PII]"));
     }
 
     #[tokio::test]
     async fn a_rule_over_the_reviewer_limit_is_refused_before_any_call() {
         let fake = Fake::new();
-        let over = rule(AiReviewSequenceMode::Parallel, MAX_REVIEWERS + 1, Some(i64::MAX));
-        assert_eq!(run_review(&over, &fake, &subject(), limits()).await, Err(AiReviewFailure::TooManyReviewers { count: MAX_REVIEWERS + 1, max: MAX_REVIEWERS }));
+        let over = rule(
+            AiReviewSequenceMode::Parallel,
+            MAX_REVIEWERS + 1,
+            Some(i64::MAX),
+        );
+        assert_eq!(
+            run_review(
+                &over,
+                uuid::Uuid::new_v4(),
+                RepoId::generate(),
+                &fake,
+                &subject(),
+                limits()
+            )
+            .await,
+            Err(AiReviewFailure::TooManyReviewers {
+                count: MAX_REVIEWERS + 1,
+                max: MAX_REVIEWERS
+            })
+        );
         assert!(fake.calls.lock().await.is_empty());
     }
 
     #[tokio::test]
     async fn sequential_runs_the_reviewers_in_order_and_then_the_synthesizer() {
         let fake = Fake::new();
-        let outcome = run_review(&rule(AiReviewSequenceMode::Sequential, 2, Some(i64::MAX)), &fake, &subject(), limits()).await.expect("test operation succeeds");
-        assert_eq!(*fake.calls.lock().await, vec!["reviewer-0", "reviewer-1", "synthesizer"]);
-        assert_eq!(outcome.reviewers.iter().map(|r| r.position).collect::<Vec<_>>(), vec![1, 2]);
+        let outcome = run_review(
+            &rule(AiReviewSequenceMode::Sequential, 2, Some(i64::MAX)),
+            uuid::Uuid::new_v4(),
+            RepoId::generate(),
+            &fake,
+            &subject(),
+            limits(),
+        )
+        .await
+        .expect("test operation succeeds");
+        assert_eq!(
+            *fake.calls.lock().await,
+            vec!["reviewer-0", "reviewer-1", "synthesizer"]
+        );
+        assert_eq!(
+            outcome
+                .reviewers
+                .iter()
+                .map(|r| r.position)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
         assert_eq!(outcome.synthesis, "output of synthesizer");
     }
 
@@ -354,8 +611,18 @@ mod tests {
         // forever on the first reviewer and hit the pipeline's own deadline.
         let rule = rule(AiReviewSequenceMode::Parallel, 2, Some(i64::MAX));
         let subject = subject();
-        let pipeline = run_review(&rule, &fake, &subject, limits());
-        let outcome = tokio::time::timeout(Duration::from_secs(5), pipeline).await.expect("the parallel run must not deadlock on the barrier").expect("test operation succeeds");
+        let pipeline = run_review(
+            &rule,
+            uuid::Uuid::new_v4(),
+            RepoId::generate(),
+            &fake,
+            &subject,
+            limits(),
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), pipeline)
+            .await
+            .expect("the parallel run must not deadlock on the barrier")
+            .expect("test operation succeeds");
         assert_eq!(outcome.reviewers.len(), 2);
         assert_eq!(outcome.synthesis, "output of synthesizer");
     }
@@ -364,9 +631,23 @@ mod tests {
     async fn a_run_that_passes_its_deadline_is_stopped() {
         let mut fake = Fake::new();
         fake.delay = Duration::from_millis(200);
-        let tight = AiReviewLimits { max_duration: Duration::from_millis(20), max_reviewers: MAX_REVIEWERS };
+        let tight = AiReviewLimits {
+            max_duration: Duration::from_millis(20),
+            max_reviewers: MAX_REVIEWERS,
+        };
         let rule = rule(AiReviewSequenceMode::Sequential, 1, Some(i64::MAX));
         let subject = subject();
-        assert_eq!(run_review(&rule, &fake, &subject, tight).await, Err(AiReviewFailure::TimedOut));
+        assert_eq!(
+            run_review(
+                &rule,
+                uuid::Uuid::new_v4(),
+                RepoId::generate(),
+                &fake,
+                &subject,
+                tight
+            )
+            .await,
+            Err(AiReviewFailure::TimedOut)
+        );
     }
 }

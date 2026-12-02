@@ -20,6 +20,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use common::{Error, RepoId};
+use metadata::ai_review_policy::{
+    AiReviewDataPolicy, AiReviewDataPolicyConfig, PostgresAiReviewDataPolicyRepository,
+};
 use metadata::{
     AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewSequenceMode, CatalogKind,
     NewAiReviewReviewer, PostgresAiReviewRuleRepository,
@@ -279,7 +282,7 @@ pub struct AiReviewProcessResponse {
     pub tag: String,
     pub org_id: Option<Uuid>,
     pub repo_id: Option<Uuid>,
-    pub stages: Vec<metadata::AiReviewProcessStage>,
+    pub stages: Vec<metadata::ai_review::AiReviewProcessStage>,
     pub supervisor_profile_id: Uuid,
     pub version: i32,
     pub updated_by: String,
@@ -342,7 +345,7 @@ pub async fn get_ai_review_processes(
     Json(effective.into_values().collect::<Vec<_>>()).into_response()
 }
 
-fn process_json(process: metadata::AiReviewProcess, inherited: bool) -> AiReviewProcessResponse {
+fn process_json(process: metadata::ai_review::AiReviewProcess, inherited: bool) -> AiReviewProcessResponse {
     AiReviewProcessResponse {
         id: process.id,
         tag: process.tag,
@@ -423,7 +426,7 @@ pub async fn put_ai_review_process(
     if let Err(e) = validate_process_profiles(&state, profile_org_id, true, &body).await {
         return error_response(e);
     }
-    let config = metadata::AiReviewProcessConfig {
+    let config = metadata::ai_review::AiReviewProcessConfig {
         org_id: None,
         repo_id: Some(repo),
         tag: body.tag,
@@ -443,7 +446,7 @@ pub async fn put_ai_review_process(
 #[derive(Debug, Deserialize)]
 pub struct AiReviewProcessRequest {
     pub tag: String,
-    pub stages: Vec<metadata::AiReviewProcessStage>,
+    pub stages: Vec<metadata::ai_review::AiReviewProcessStage>,
     pub supervisor_profile_id: Uuid,
 }
 
@@ -483,7 +486,7 @@ pub async fn put_org_ai_review_process(
     if let Err(e) = validate_process_profiles(&state, Some(id), false, &body).await {
         return error_response(e);
     }
-    let config = metadata::AiReviewProcessConfig {
+    let config = metadata::ai_review::AiReviewProcessConfig {
         org_id: Some(id),
         repo_id: None,
         tag: body.tag,
@@ -711,6 +714,98 @@ pub struct AiReviewRuleRequest {
     pub reviewers: Vec<AiReviewReviewerRequest>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct AiReviewDataPolicyResponse {
+    pub configured: bool,
+    pub provider_ids: Vec<Uuid>,
+    pub allowed_regions: Vec<String>,
+    pub updated_by: Option<String>,
+    pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl From<AiReviewDataPolicy> for AiReviewDataPolicyResponse {
+    fn from(policy: AiReviewDataPolicy) -> Self {
+        Self {
+            configured: true,
+            provider_ids: policy.provider_ids,
+            allowed_regions: policy.allowed_regions,
+            updated_by: Some(policy.updated_by),
+            updated_at: Some(policy.updated_at),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AiReviewDataPolicyRequest {
+    pub provider_ids: Vec<Uuid>,
+    pub allowed_regions: Vec<String>,
+}
+
+pub async fn get_org_ai_review_data_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Err(response) = authorize_org(&state, &headers, id, Action::Read).await {
+        return response;
+    }
+    match PostgresAiReviewDataPolicyRepository::new(state.db_pool.clone())
+        .get(id)
+        .await
+    {
+        Ok(Some(policy)) => Json(AiReviewDataPolicyResponse::from(policy)).into_response(),
+        Ok(None) => Json(AiReviewDataPolicyResponse {
+            configured: false,
+            provider_ids: Vec::new(),
+            allowed_regions: Vec::new(),
+            updated_by: None,
+            updated_at: None,
+        })
+        .into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+pub async fn put_org_ai_review_data_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(request): Json<AiReviewDataPolicyRequest>,
+) -> Response {
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(response) = state
+        .authorizer
+        .enforce(
+            &claims,
+            Resource::Organization(common::OrgId::new(id)),
+            Action::Admin,
+        )
+        .await
+        .map_err(authn::forbidden)
+    {
+        return response;
+    }
+    let config = AiReviewDataPolicyConfig {
+        provider_ids: request.provider_ids,
+        allowed_regions: request
+            .allowed_regions
+            .into_iter()
+            .map(|region| region.trim().to_ascii_lowercase())
+            .collect(),
+        updated_by: claims.subject,
+    };
+    match PostgresAiReviewDataPolicyRepository::new(state.db_pool.clone())
+        .save(id, config)
+        .await
+    {
+        Ok(policy) => Json(AiReviewDataPolicyResponse::from(policy)).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
 pub async fn put_ai_review_rule(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -753,6 +848,30 @@ pub async fn put_ai_review_rule(
             })
             .collect(),
     };
+    if let Err(error) = metadata::ai_review::validate_ai_review_rule(&config) {
+        return error_response(error);
+    }
+    if config.enabled {
+        if !crate::ai_review_redaction::is_available() {
+            return error_response(Error::Conflict(
+                "managed review cannot be enabled because request redaction is unavailable".into(),
+            ));
+        }
+        let models = config
+            .reviewers
+            .iter()
+            .map(|reviewer| reviewer.model.as_str())
+            .chain(config.synthesizer_model.iter().map(String::as_str));
+        for model in models {
+            if let Err(reason) =
+                crate::ai_review_worker::resolve_deployment(&state.db_pool, repo_id, model).await
+            {
+                return error_response(Error::InvalidInput(format!(
+                    "managed review cannot be enabled: {reason}"
+                )));
+            }
+        }
+    }
     match PostgresAiReviewRuleRepository::new(state.db_pool.clone())
         .save_rule(repo_id, config)
         .await
