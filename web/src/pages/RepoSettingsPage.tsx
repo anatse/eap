@@ -131,6 +131,17 @@ function AiReviewRuleSection({ repoId }: { repoId: string }) {
           </label>
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="text-sm">
+              {t("repo_settings_page.ai_review_trigger_mode")}
+              <select
+                className="mt-1 block h-8 w-full rounded-md border bg-background px-2 text-sm"
+                value={draft.trigger_mode}
+                onChange={(e) => update({ trigger_mode: e.target.value === "tags" ? "tags" : "title" })}
+              >
+                <option value="title">{t("repo_settings_page.ai_review_title_mode")}</option>
+                <option value="tags">{t("repo_settings_page.ai_review_tags_mode")}</option>
+              </select>
+            </label>
+            <label className="text-sm">
               {t("repo_settings_page.ai_review_sequence")}
               <select
                 className="mt-1 block h-8 w-full rounded-md border bg-background px-2 text-sm"
