@@ -666,6 +666,7 @@ impl From<AiReviewRule> for AiReviewRuleResponse {
 fn disabled_default() -> AiReviewRuleResponse {
     AiReviewRuleResponse {
         enabled: false,
+        trigger_mode: "title".to_owned(),
         sequence_mode: "sequential".to_owned(),
         synthesizer_model: None,
         token_budget: None,
