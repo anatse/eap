@@ -218,44 +218,84 @@ fn tag_specificity(pattern: &str, tag: &str) -> Option<(bool, usize)> {
 /// resolved from the source ref, and the merge base is always recomputed live.
 async fn apply(deps: &AiReviewTriggerDeps<'_>, mr: &MergeRequest, head_hint: Option<&str>) -> HandlerOutcome {
     let repo_id = mr.target_repo_id;
-    match deps.rules.get_rule(repo_id).await {
-        Ok(Some(rule)) if rule.enabled => {}
-        Ok(_) => return HandlerOutcome::Handled, // no configured (or a disabled) rule: nothing to dispatch
-        Err(e) => return HandlerOutcome::Retry(format!("failed to read the AI review rule of repo {repo_id}: {e}")),
-    }
+    let rule = match deps.rules.get_rule(repo_id).await {
+        Ok(Some(rule)) if rule.enabled => rule,
+        Ok(_) => return cancel(deps, repo_id, mr.id, None).await,
+        Err(error) => return HandlerOutcome::Retry(format!("failed to read the AI review rule of repo {repo_id}: {error}")),
+    };
     if mr.source_repo_id != mr.target_repo_id {
-        return HandlerOutcome::Handled; // v1 reviews same-repository merge requests only
+        return HandlerOutcome::Handled;
     }
     if mr.status != MergeRequestStatus::Open {
         return cancel(deps, repo_id, mr.id, None).await;
     }
-    let marker = title_carries_marker(&mr.title);
-    let generation = match deps.rules.observe_title(repo_id, mr.id, marker).await {
-        Ok(generation) => generation,
-        Err(e) => return HandlerOutcome::Retry(format!("failed to record the AI review marker of merge request {}: {e}", mr.id)),
+
+    let (selected_tag, process) = match rule.trigger_mode {
+        AiReviewTriggerMode::Title => {
+            let active = title_carries_marker(&mr.title);
+            (active.then_some(AI_REVIEW_TITLE_TAG.to_owned()), None)
+        }
+        AiReviewTriggerMode::Tags => {
+            match select_tagged_process(deps, repo_id, &mr.tags).await {
+                Ok(Some((process, tag))) => (Some(tag), Some(process)),
+                Ok(None) => (None, None),
+                Err(error) => return HandlerOutcome::Retry(format!("failed to select the AI review process for merge request {}: {error}", mr.id)),
+            }
+        }
     };
-    if !marker {
-        // The marker is gone: the old review no longer describes what the MR
-        // asks for. The generation is deliberately unchanged (D2).
+    let active = selected_tag.is_some();
+    let process_id = process.as_ref().map(|process| process.id);
+    let generation = match deps.rules.observe_selection(
+        repo_id,
+        mr.id,
+        rule.trigger_mode,
+        selected_tag.as_deref(),
+        process_id,
+        active,
+    ).await {
+        Ok(generation) => generation,
+        Err(error) => return HandlerOutcome::Retry(format!("failed to record the AI review selection of merge request {}: {error}", mr.id)),
+    };
+    if !active || mr.is_draft {
         return cancel(deps, repo_id, mr.id, None).await;
     }
-    if mr.is_draft {
-        return HandlerOutcome::Handled; // a draft is not reviewed; mark_ready publishes an update
-    }
-    let head_sha = match head_hint {
-        Some(sha) => sha.to_owned(),
-        None => match resolve_branch_tip(deps.git_backend, mr.source_repo_id, &mr.source_branch).await {
-            Ok(oid) => oid.to_string(),
-            Err(e) => return HandlerOutcome::Retry(format!("failed to resolve the source branch tip of merge request {}: {e}", mr.id)),
-        },
+
+    let source = match resolve_branch_tip(deps.git_backend, mr.source_repo_id, &mr.source_branch).await {
+        Ok(oid) => oid,
+        Err(error) => return HandlerOutcome::Retry(format!("failed to resolve the source branch tip of merge request {}: {error}", mr.id)),
     };
-    match deps.rules.enqueue_run(Uuid::new_v4(), repo_id, mr.id, &head_sha, "", "AI Review", None, None, generation.generation).await {
-        Ok(_) => {}
-        Err(e) => return HandlerOutcome::Retry(format!("failed to enqueue the AI review of merge request {}: {e}", mr.id)),
+    if head_hint.is_some_and(|hint| hint != source.as_str()) {
+        tracing::debug!(mr_id = %mr.id, event_head = ?head_hint, live_head = %source, "AI review trigger observed a superseded push event");
     }
-    // A newer head supersedes the runs of the older ones; the run just
-    // enqueued is the only one that may still publish.
-    cancel(deps, repo_id, mr.id, Some(&head_sha)).await
+    let target = match resolve_branch_tip(deps.git_backend, mr.target_repo_id, &mr.target_branch).await {
+        Ok(oid) => oid,
+        Err(error) => return HandlerOutcome::Retry(format!("failed to resolve the target branch tip of merge request {}: {error}", mr.id)),
+    };
+    let base = match deps.git_backend.merge_base(mr.target_repo_id, target, source.clone(), None).await {
+        Ok(base) => base,
+        Err(error) => return HandlerOutcome::Retry(format!("failed to resolve the merge base of merge request {}: {error}", mr.id)),
+    };
+
+    let selected_tag = selected_tag.expect("active review selection has a tag");
+    let process_id = process.as_ref().map(|process| process.id);
+    let process_version = process.as_ref().map(|process| process.version);
+    if let Err(error) = deps.rules.enqueue_run(
+        Uuid::new_v4(),
+        repo_id,
+        mr.id,
+        source.as_str(),
+        base.as_str(),
+        &selected_tag,
+        process_id,
+        process_version,
+        generation.generation,
+    ).await {
+        return HandlerOutcome::Retry(format!("failed to enqueue the AI review of merge request {}: {error}", mr.id));
+    }
+    match deps.rules.cancel_runs_except_identity(repo_id, mr.id, source.as_str(), base.as_str(), generation.generation, &selected_tag).await {
+        Ok(_) => HandlerOutcome::Handled,
+        Err(error) => HandlerOutcome::Retry(format!("failed to cancel superseded AI review runs of merge request {}: {error}", mr.id)),
+    }
 }
 
 async fn cancel(deps: &AiReviewTriggerDeps<'_>, repo_id: RepoId, mr_id: Uuid, keep_head_sha: Option<&str>) -> HandlerOutcome {
