@@ -338,6 +338,107 @@ impl PostgresAiReviewRuleRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+
+    /// Creates one new generation for a human rerun, idempotent by caller key.
+    pub async fn manual_rerun(
+        &self,
+        id: Uuid,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        idempotency_key: &str,
+        trigger_mode: AiReviewTriggerMode,
+        head_sha: &str,
+        base_sha: &str,
+        selected_tag: &str,
+        process_id: Option<Uuid>,
+        process_version: Option<i32>,
+    ) -> Result<AiReviewRun> {
+        if idempotency_key.trim().is_empty() || idempotency_key.len() > 200 {
+            return Err(Error::InvalidInput("Idempotency-Key must contain 1 to 200 characters".to_owned()));
+        }
+        let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
+        let lock_key = format!("ai-review-rerun:{repo_id}:{mr_id}:{idempotency_key}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| Error::Other(format!("failed to lock AI review rerun key: {error}")))?;
+        let existing: Option<(Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT run.id, run.repo_id, run.mr_id, run.head_sha, run.base_sha, run.selected_tag, run.process_id, run.process_version, run.current_stage, run.generation, run.state, run.created_at, run.updated_at \
+             FROM ai_review_manual_request request JOIN ai_review_run run ON run.id = request.review_run_id \
+             WHERE request.repo_id = $1 AND request.mr_id = $2 AND request.idempotency_key = $3",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read AI review rerun key: {error}")))?;
+        if let Some(row) = existing {
+            tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+            return run_from_manual_row(row);
+        }
+        let generation: i64 = sqlx::query_scalar(
+            "INSERT INTO ai_review_generation (repo_id, mr_id, generation, marker_present, trigger_mode, selected_tag, process_id, process_version) \
+             VALUES ($1, $2, 1, true, $3, $4, $5, COALESCE($6, 0)) \
+             ON CONFLICT (repo_id, mr_id) DO UPDATE SET generation = ai_review_generation.generation + 1, \
+               marker_present = true, trigger_mode = EXCLUDED.trigger_mode, selected_tag = EXCLUDED.selected_tag, \
+               process_id = EXCLUDED.process_id, process_version = EXCLUDED.process_version, updated_at = now() \
+             RETURNING generation",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(trigger_mode.as_str())
+        .bind(selected_tag)
+        .bind(process_id)
+        .bind(process_version)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to advance AI review generation: {error}")))?;
+        let row: (Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+            "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             RETURNING id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
+        )
+        .bind(id)
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(head_sha)
+        .bind(base_sha)
+        .bind(selected_tag)
+        .bind(process_id)
+        .bind(process_version)
+        .bind(generation)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to create manual AI review run: {error}")))?;
+        sqlx::query("INSERT INTO ai_review_manual_request (repo_id, mr_id, idempotency_key, review_run_id) VALUES ($1, $2, $3, $4)")
+            .bind(repo_id.as_uuid()).bind(mr_id).bind(idempotency_key).bind(id)
+            .execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to store AI review rerun key: {error}")))?;
+        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+        run_from_manual_row(row)
+    }
+}
+
+fn run_from_manual_row(
+    row: (Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>),
+) -> Result<AiReviewRun> {
+    Ok(AiReviewRun {
+        id: row.0,
+        repo_id: RepoId::new(row.1),
+        mr_id: row.2,
+        head_sha: row.3,
+        base_sha: row.4,
+        selected_tag: row.5,
+        process_id: row.6,
+        process_version: row.7,
+        current_stage: row.8,
+        generation: row.9,
+        state: AiReviewRunState::parse(&row.10)?,
+        created_at: row.11,
+        updated_at: row.12,
+    })
 }
 
 fn validate(config: &AiReviewRuleConfig) -> Result<()> {
