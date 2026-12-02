@@ -278,9 +278,9 @@ async fn apply(deps: &AiReviewTriggerDeps<'_>, mr: &MergeRequest, head_hint: Opt
         Err(error) => return HandlerOutcome::Retry(format!("failed to resolve the merge base of merge request {}: {error}", mr.id)),
     };
 
-    let selected_tag = selected_tag.expect("active review selection has a tag");
-    let process_id = process.as_ref().map(|process| process.id);
-    let process_version = process.as_ref().map(|process| process.version);
+    let Some(selected_tag) = selected_tag else {
+        return cancel(deps, repo_id, mr.id, None).await;
+    };
     if let Err(error) = deps.rules.enqueue_run(
         Uuid::new_v4(),
         repo_id,
