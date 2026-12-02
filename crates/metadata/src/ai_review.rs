@@ -984,11 +984,11 @@ mod tests {
         let head = "a".repeat(40);
 
         let first = rules
-            .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, generation)
+            .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, "base", "AI Review", None, None, generation)
             .await
             .unwrap();
         let duplicate = rules
-            .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, generation)
+            .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, "base", "AI Review", None, None, generation)
             .await
             .unwrap();
         assert!(first.is_some());
