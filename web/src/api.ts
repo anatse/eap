@@ -1640,6 +1640,11 @@ export async function getOrgDescendants(orgId: string): Promise<OrgSummary[]> {
   return (await res.json()) as OrgSummary[];
 }
 
+export async function getOrgAncestors(orgId: string): Promise<OrgSummary[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/ancestors`), "GET org ancestors");
+  return (await res.json()) as OrgSummary[];
+}
+
 /// `POST /orgs` -- `parentId` omitted creates a root org (open to any
 /// authenticated caller, auto-granted Owner); otherwise requires `admin`
 /// on `parentId`, enforced server-side.
@@ -1986,6 +1991,66 @@ export async function saveAiReviewRule(repoId: string, rule: AiReviewRuleInput):
   const res = await apiMutate(`/repos/${repoId}/ai-review-rule`, "PUT", rule);
   await expectOk(res, "PUT AI review rule");
   return (await res.json()) as AiReviewRule;
+}
+
+export interface AiReviewProcessStage {
+  profiles: string[];
+  mode: "sequential" | "parallel";
+}
+
+export interface AiReviewProcess {
+  id: string;
+  tag: string;
+  org_id: string | null;
+  repo_id: string | null;
+  stages: AiReviewProcessStage[];
+  supervisor_profile_id: string;
+  version: number;
+  updated_by: string;
+  updated_at: string;
+  inherited: boolean;
+}
+
+export interface AiReviewProcessInput {
+  tag: string;
+  stages: AiReviewProcessStage[];
+  supervisor_profile_id: string;
+}
+
+export async function listOrgAiReviewProcesses(orgId: string): Promise<AiReviewProcess[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/ai-review-processes`), "GET organization AI review processes");
+  return (await res.json()) as AiReviewProcess[];
+}
+
+export async function saveOrgAiReviewProcess(orgId: string, process: AiReviewProcessInput): Promise<AiReviewProcess> {
+  const res = await apiMutate(`/orgs/${orgId}/ai-review-processes`, "PUT", process);
+  await expectOk(res, "PUT organization AI review process");
+  return (await res.json()) as AiReviewProcess;
+}
+
+export interface AiReviewPresetProfile {
+  id: string;
+  slug: string;
+  display_name: string;
+  role: "reviewer" | "supervisor";
+  origin: "predefined";
+}
+
+export async function installOrgAiReviewProfilePresets(orgId: string): Promise<AiReviewPresetProfile[]> {
+  const res = await apiMutate(`/orgs/${orgId}/ai-review-processes/predefined-profiles`, "POST", {});
+  await expectOk(res, "POST organization AI review profile presets");
+  return (await res.json()) as AiReviewPresetProfile[];
+}
+
+export async function listRepoAiReviewProcesses(repoId: string): Promise<AiReviewProcess[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/ai-review-processes`), "GET repository AI review processes");
+  return (await res.json()) as AiReviewProcess[];
+}
+
+export async function saveRepoAiReviewProcess(repoId: string, process: AiReviewProcessInput): Promise<AiReviewProcess> {
+  const res = await apiMutate(`/repos/${repoId}/ai-review-processes`, "PUT", process);
+  await expectOk(res, "PUT repository AI review process");
+  return (await res.json()) as AiReviewProcess;
 }
 
 /// `GET /orgs/{id}/branch-protection-defaults` -- requires `admin` on the org.

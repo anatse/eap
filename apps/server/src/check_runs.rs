@@ -157,7 +157,12 @@ fn bound_build_log_details(context: &str, details: &mut serde_json::Value) {
         let omitted = records.len() - BUILD_LOG_HEAD_RECORDS - BUILD_LOG_TAIL_RECORDS;
         let mut kept = Vec::with_capacity(BUILD_LOG_HEAD_RECORDS + BUILD_LOG_TAIL_RECORDS);
         kept.extend(records.iter().take(BUILD_LOG_HEAD_RECORDS).copied());
-        kept.extend(records.iter().skip(records.len().saturating_sub(BUILD_LOG_TAIL_RECORDS)).copied());
+        kept.extend(
+            records
+                .iter()
+                .skip(records.len().saturating_sub(BUILD_LOG_TAIL_RECORDS))
+                .copied(),
+        );
         (kept.join("\n"), true, omitted)
     } else {
         (logs.to_owned(), false, 0)

@@ -13,7 +13,7 @@ import type { CatalogEntity, CatalogKind } from "@/api";
  * coding role use, and does it work?" had no answer on the page.
  */
 
-export const ROLES = ["explore", "propose", "coding"] as const;
+export const ROLES = ["explore", "propose", "coding", "reviewer", "supervisor"] as const;
 export type Role = (typeof ROLES)[number];
 
 const text = (body: Record<string, unknown>, key: string): string => (typeof body[key] === "string" ? (body[key] as string) : "");

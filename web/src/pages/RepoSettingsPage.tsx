@@ -27,6 +27,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { OrgAiReviewProcessesPanel } from "@/components/OrgAiReviewProcessesPanel";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
 
@@ -222,11 +223,15 @@ export function RepoSettingsPage() {
   // instead of widening the shared hook" precedent that hook's own doc
   // already establishes for `RepoBrowsePage`'s org_id need.
   const [realPath, setRealPath] = useState<string | null>(null);
+  const [orgId, setOrgId] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
     void getRepo(repoId)
       .then((repo) => {
-        if (!cancelled) setRealPath(repo.path);
+        if (!cancelled) {
+          setRealPath(repo.path);
+          setOrgId(repo.org_id ?? null);
+        }
       })
       .catch(() => {
         // Non-fatal: the breadcrumb above already shows a name (or a
@@ -297,6 +302,7 @@ export function RepoSettingsPage() {
       <ValidationAutostartSection repoId={repoId} />
       <AgentRunActionBudgetSection repoId={repoId} />
       <AgentRunPathPolicySection repoId={repoId} />
+      {orgId && <Card className="mb-4 p-4"><OrgAiReviewProcessesPanel orgId={orgId} repoId={repoId} /></Card>}
       <AiReviewRuleSection repoId={repoId} />
 
       <Card className="border-destructive/50 p-4">
