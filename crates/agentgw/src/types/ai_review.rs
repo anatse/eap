@@ -25,5 +25,7 @@ pub struct PublishReviewerResultOutput {
     /// `reviewer` or `synthesis`.
     pub kind: String,
     pub position: i16,
+    /// Present for a managed process stage task.
+    pub stage: Option<i16>,
     pub body_bytes: usize,
 }
