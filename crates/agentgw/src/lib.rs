@@ -4099,7 +4099,7 @@ impl AgentGateway {
 
     #[tool(
         name = "preview_spec_change_adoption",
-        description = "Preview what adopting a System change's checklist into one repository would do -- the original conversation approval, when present, and the selected source snapshot, plus the DAG diff and blockers. The selected source snapshot is the exact merge commit of an accepted MR; the read-only answer adopt_spec_change applies, and its pinned_commit is the CAS pin."
+        description = "Preview what adopting a System change's checklist into one repository would do -- the original conversation approval, when present, and the selected source snapshot, plus the DAG diff and blockers. The selected source snapshot is the merge commit of the accepted MR, or the imported commit of a direct push that has none; the read-only answer adopt_spec_change applies, and its pinned_commit is the CAS pin."
     )]
     async fn preview_spec_change_adoption(
         &self,
@@ -4111,7 +4111,7 @@ impl AgentGateway {
 
     #[tool(
         name = "adopt_spec_change",
-        description = "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This makes tasks appear under their checklist lines; create_task does not. For a conversation proposal, adoption preserves and verifies its original approved commit. For an external change without conversation provenance, no session or conversation approval is needed: the selected tasks.md snapshot must be the exact merge commit of an accepted MR. In either case, task content must match that snapshot, and the caller needs System Write authorization. When scope.yaml declares several repositories, every tasks.md line must bind to its repository by path and adoption is per repository. Optionally pass pinned_commit from preview_spec_change_adoption; a different source commit is refused."
+        description = "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This makes tasks appear under their checklist lines; create_task does not. For a conversation proposal, adoption preserves and verifies its original approved commit. For an external change without conversation provenance, no session or conversation approval is needed: the selected tasks.md snapshot must be the exact merge commit of an accepted MR. In either case, task content must match that snapshot, and the caller needs System Write authorization. A direct push import without a merge request keeps its imported commit. When scope.yaml declares several repositories, every tasks.md line must bind to its repository by path and adoption is per repository. Optionally pass pinned_commit from preview_spec_change_adoption; a different source commit is refused."
     )]
     async fn adopt_spec_change(
         &self,

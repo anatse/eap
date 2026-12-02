@@ -1657,6 +1657,8 @@
       "source_merge_request": "принятый merge request-источник",
       "original_approval": "исходное подтверждение диалога",
       "proposal_merge_request": "merge request исходного предложения",
+      "approval_badge": "подтверждение {{commit}}",
+      "proposal_merge_request_badge": "MR предложения {{id}}",
       "blockers": "Блокеры",
       "depends_on": "зависит от {{numbers}}",
       "orphaned": "осиротевшие строки очереди:",

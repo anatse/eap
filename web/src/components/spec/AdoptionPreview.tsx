@@ -165,12 +165,12 @@ function IdentityLine({ identity }: { identity: { source_commit?: string | null;
       )}
       {identity.approved_commit && (
         <Badge variant="outline" className="font-mono text-[10px]" title={t("repo_spec_page.adoption_preview.original_approval")}>
-          approval {identity.approved_commit.slice(0, 7)}
+          {t("repo_spec_page.adoption_preview.approval_badge", { commit: identity.approved_commit.slice(0, 7) })}
         </Badge>
       )}
       {identity.proposal_merge_request_id && identity.proposal_merge_request_id !== identity.source_merge_request_id && (
         <Badge variant="secondary" className="font-mono text-[10px]" title={t("repo_spec_page.adoption_preview.proposal_merge_request")}>
-          proposal MR {identity.proposal_merge_request_id.slice(0, 8)}
+          {t("repo_spec_page.adoption_preview.proposal_merge_request_badge", { id: identity.proposal_merge_request_id.slice(0, 8) })}
         </Badge>
       )}
     </div>

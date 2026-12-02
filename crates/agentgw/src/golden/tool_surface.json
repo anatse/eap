@@ -233,7 +233,7 @@
     }
   },
   {
-    "description": "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This makes tasks appear under their checklist lines; create_task does not. For a conversation proposal, adoption preserves and verifies its original approved commit. For an external change without conversation provenance, no session or conversation approval is needed: the selected tasks.md snapshot must be the exact merge commit of an accepted MR. In either case, task content must match that snapshot, and the caller needs System Write authorization. When scope.yaml declares several repositories, every tasks.md line must bind to its repository by path and adoption is per repository. Optionally pass pinned_commit from preview_spec_change_adoption; a different source commit is refused.",
+    "description": "Adopt a System change's ALREADY-PUSHED openspec/changes/<slug>/tasks.md checklist into one repository's claimable agent task queue, and start that repository's change lifecycle. This makes tasks appear under their checklist lines; create_task does not. For a conversation proposal, adoption preserves and verifies its original approved commit. For an external change without conversation provenance, no session or conversation approval is needed: the selected tasks.md snapshot must be the exact merge commit of an accepted MR. In either case, task content must match that snapshot, and the caller needs System Write authorization. A direct push import without a merge request keeps its imported commit. When scope.yaml declares several repositories, every tasks.md line must bind to its repository by path and adoption is per repository. Optionally pass pinned_commit from preview_spec_change_adoption; a different source commit is refused.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -13111,7 +13111,7 @@
     }
   },
   {
-    "description": "Preview what adopting a System change's checklist into one repository would do -- the original conversation approval, when present, and the selected source snapshot, plus the DAG diff and blockers. The selected source snapshot is the exact merge commit of an accepted MR; the read-only answer adopt_spec_change applies, and its pinned_commit is the CAS pin.",
+    "description": "Preview what adopting a System change's checklist into one repository would do -- the original conversation approval, when present, and the selected source snapshot, plus the DAG diff and blockers. The selected source snapshot is the merge commit of the accepted MR, or the imported commit of a direct push that has none; the read-only answer adopt_spec_change applies, and its pinned_commit is the CAS pin.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -13140,7 +13140,7 @@
         "AdoptionBlocker": {
           "properties": {
             "code": {
-              "description": "Stable code a caller keys on: `proposal_not_merged`, `merge_commit_missing`,\n`approved_commit_not_in_merge`, `proposal_content_changed_after_merge`,\n`approval_missing`, `source_content_unavailable`, `source_out_of_sync`,\n`task_binding_refused`, `no_tasks_bound`.",
+              "description": "Stable code a caller keys on, including source lookup and MR/change association failures.\nSee the OpenSpec change for the complete blocker contract.",
               "type": "string"
             },
             "detail": {
@@ -13178,6 +13178,7 @@
         "AdoptionIdentity": {
           "properties": {
             "approved_commit": {
+              "description": "The original conversationally approved proposal commit, when one exists.",
               "type": [
                 "string",
                 "null"
@@ -14042,6 +14043,79 @@
       "required": [
         "session_id",
         "sequences"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Publish a read-only reviewer run's findings for the merge request, head SHA and generation its task was bound to. The identity comes from the run's own task, not from arguments; a retry replaces the same result.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "agent_run_id": {
+          "description": "The reviewer (or synthesizer) run publishing. Its task is what binds the result to one\nmerge request, head SHA and generation.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "body": {
+          "description": "The findings text. Empty text is refused; a retry replaces the same result row.",
+          "type": "string"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id",
+        "agent_run_id",
+        "body"
+      ],
+      "type": "object"
+    },
+    "name": "publish_reviewer_result",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "body_bytes": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "generation": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "kind": {
+          "description": "`reviewer` or `synthesis`.",
+          "type": "string"
+        },
+        "mr_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "position": {
+          "format": "int16",
+          "maximum": 32767,
+          "minimum": -32768,
+          "type": "integer"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id",
+        "mr_id",
+        "head_sha",
+        "generation",
+        "kind",
+        "position",
+        "body_bytes"
       ],
       "type": "object"
     }

@@ -463,61 +463,24 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         approved_intent_sha: None,
         approved_spec_sha: None,
     };
-    let source_merge_request = match Oid::new(change.created_from_sha.clone()) {
-        Ok(commit) => match source.merge_requests.find_by_merge_commit(change.source_repo_id, &commit).await {
-            Ok(mr) => mr,
-            Err(error) => {
-                blockers.push(AdoptionBlocker {
-                    code: "source_lookup_failed".to_owned(),
-                    detail: format!("the source merge request could not be resolved: {error}"),
-                });
-                None
-            }
-        },
-        Err(error) => {
-            blockers.push(AdoptionBlocker {
-                code: "source_content_unavailable".to_owned(),
-                detail: format!("source commit {} is invalid: {error}", change.created_from_sha),
-            });
-            None
-        }
-    };
-    let source_merge_request_id = source_merge_request.as_ref().map(|mr| mr.id);
-    if let Some(mr) = source_merge_request.as_ref() {
-        match merge_changed_path(source, &change.source_repo_id, mr, &format!("openspec/changes/{}/tasks.md", change.slug)).await {
-            Ok(true) => {}
-            Ok(false) => blockers.push(AdoptionBlocker {
-                code: "source_merge_request_unrelated".to_owned(),
-                detail: format!("merge request {} did not change openspec/changes/{}/tasks.md", mr.id, change.slug),
-            }),
-            Err(error) => blockers.push(AdoptionBlocker {
-                code: "source_lookup_failed".to_owned(),
-                detail: format!("the source merge diff could not be verified: {error}"),
-            }),
-        }
-    }
-
-    let proposal_row: Result<Option<ProposalProvenanceRow>, sqlx::Error> =
-        if let Some(source_mr_id) = source_merge_request_id {
-            sqlx::query_as(
-                "SELECT ce.session_id AS session_id, ce.payload->>'action' AS action, ce.payload->>'branch' AS branch, ce.payload->>'commit' AS proposal_commit, ce.payload->>'intent_sha' AS intent_sha, ce.payload->>'spec_sha' AS spec_sha, mr.status AS mr_status, mr.id AS mr_id \
-                 FROM conversation_event ce \
-                 JOIN conversation_session cs ON cs.id = ce.session_id \
-                 JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid \
-                 WHERE cs.repo_id = $1 AND mr.id = $3 AND ce.kind = 'provenance' \
-                   AND ce.payload->>'action' IN ('proposal_created', 'proposal_updated') \
-                   AND COALESCE(ce.payload->>'change_slug', substring(ce.payload->>'branch' from '^agent/proposal/[^/]+/([^/]+)')) = $2 \
-                   AND ce.id = (SELECT latest.id FROM conversation_event latest WHERE latest.session_id = cs.id AND latest.kind = 'provenance' AND latest.payload->>'merge_request_id' = mr.id::text AND latest.payload->>'action' IN ('proposal_created', 'proposal_updated') ORDER BY latest.sequence DESC LIMIT 1) \
-                 LIMIT 1",
-            )
-            .bind(change.source_repo_id.as_uuid())
-            .bind(&change.slug)
-            .bind(source_mr_id)
-            .fetch_optional(source.db_pool)
-            .await
-        } else {
-            Ok(None)
-        };
+    // A conversation-produced change is fenced by its own provenance, never by
+    // `created_from_sha`: the importer rewrites that column on every push to the default
+    // branch, so keying the MR off it would lose the proposal after any later merge.
+    let proposal_row: Result<Option<ProposalProvenanceRow>, sqlx::Error> = sqlx::query_as(
+        "SELECT ce.session_id AS session_id, ce.payload->>'action' AS action, ce.payload->>'branch' AS branch, ce.payload->>'commit' AS proposal_commit, ce.payload->>'intent_sha' AS intent_sha, ce.payload->>'spec_sha' AS spec_sha, mr.status AS mr_status, mr.id AS mr_id \
+         FROM conversation_event ce \
+         JOIN conversation_session cs ON cs.id = ce.session_id \
+         JOIN merge_request mr ON mr.id = (ce.payload->>'merge_request_id')::uuid \
+         WHERE cs.repo_id = $1 AND ce.kind = 'provenance' \
+           AND ce.payload->>'action' IN ('proposal_created', 'proposal_updated') \
+           AND COALESCE(ce.payload->>'change_slug', substring(ce.payload->>'branch' from '^agent/proposal/[^/]+/([^/]+)')) = $2 \
+           AND ce.id = (SELECT latest.id FROM conversation_event latest WHERE latest.session_id = cs.id AND latest.kind = 'provenance' AND latest.payload->>'merge_request_id' = mr.id::text AND latest.payload->>'action' IN ('proposal_created', 'proposal_updated') ORDER BY latest.sequence DESC LIMIT 1) \
+         ORDER BY ce.created_at DESC, ce.sequence DESC LIMIT 1",
+    )
+    .bind(change.source_repo_id.as_uuid())
+    .bind(&change.slug)
+    .fetch_optional(source.db_pool)
+    .await;
     let proposal_row = match proposal_row {
         Ok(row) => row,
         Err(error) => {
@@ -530,9 +493,42 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     };
 
     let Some(ProposalProvenanceRow { session_id, action, branch, proposal_commit, intent_sha: proposal_intent_sha, spec_sha: proposal_spec_sha, mr_status, mr_id }) = proposal_row else {
-        // No proposal provenance: the source import sha is the pin, and the identity says so
-        // instead of pretending an approval fence exists (the legacy path both surfaces keep).
-        // Direct push imports predate MR-backed adoption and keep their imported SHA as pin.
+        // No conversation produced this change: the source import is the only provenance, and
+        // the identity says so instead of pretending an approval fence exists. An imported
+        // merge commit is an accepted source only when that merge changed this change's file.
+        let source_merge_request = match Oid::new(change.created_from_sha.clone()) {
+            Ok(commit) => match source.merge_requests.find_by_merge_commit(change.source_repo_id, &commit).await {
+                Ok(mr) => mr,
+                Err(error) => {
+                    blockers.push(AdoptionBlocker {
+                        code: "source_lookup_failed".to_owned(),
+                        detail: format!("the source merge request could not be resolved: {error}"),
+                    });
+                    None
+                }
+            },
+            Err(error) => {
+                blockers.push(AdoptionBlocker {
+                    code: "source_content_unavailable".to_owned(),
+                    detail: format!("source commit {} is invalid: {error}", change.created_from_sha),
+                });
+                None
+            }
+        };
+        let source_merge_request_id = source_merge_request.as_ref().map(|mr| mr.id);
+        if let Some(mr) = source_merge_request.as_ref() {
+            match merge_changed_path(source, &change.source_repo_id, mr, &format!("openspec/changes/{}/tasks.md", change.slug)).await {
+                Ok(true) => {}
+                Ok(false) => blockers.push(AdoptionBlocker {
+                    code: "source_merge_request_unrelated".to_owned(),
+                    detail: format!("merge request {} did not change openspec/changes/{}/tasks.md", mr.id, change.slug),
+                }),
+                Err(error) => blockers.push(AdoptionBlocker {
+                    code: "source_lookup_failed".to_owned(),
+                    detail: format!("the source merge diff could not be verified: {error}"),
+                }),
+            }
+        }
         fence.identity = Some(AdoptionIdentity {
             source_repo_id: change.source_repo_id.as_uuid(),
             branch: None,
@@ -590,6 +586,19 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         approval
     };
 
+    // The proposal version carried by this MR must be part of the merge that adopted it;
+    // an amendment's content review does not overwrite the original conversation approval.
+    let merge_commit = match source.merge_requests.get(mr_id).await {
+        Ok(mr) => mr.merge_commit_oid.map(|oid| oid.to_string()),
+        Err(error) => {
+            blockers.push(AdoptionBlocker {
+                code: "source_lookup_failed".to_owned(),
+                detail: format!("proposal merge request {mr_id} could not be read: {error}"),
+            });
+            None
+        }
+    };
+
     let navigation = if mr_status != "merged" {
         blockers.push(AdoptionBlocker {
             code: "proposal_not_merged".to_owned(),
@@ -597,19 +606,7 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         });
         "branch_unmerged".to_owned()
     } else {
-        // The proposal version carried by this MR must be part of the merge that adopted it;
-        // an amendment's content review does not overwrite the original conversation approval.
-        let merge_commit = match source.merge_requests.get(mr_id).await {
-            Ok(mr) => mr.merge_commit_oid.map(|oid| oid.to_string()),
-            Err(error) => {
-                blockers.push(AdoptionBlocker {
-                    code: "source_lookup_failed".to_owned(),
-                    detail: format!("proposal merge request {mr_id} could not be read: {error}"),
-                });
-                None
-            }
-        };
-        match (merge_commit, Oid::new(proposal_commit.clone())) {
+        match (merge_commit.clone(), Oid::new(proposal_commit.clone())) {
             (Some(merge_hex), Ok(proposal_oid)) => match Oid::new(merge_hex.clone()) {
                 Ok(merge_oid) => match source.git_backend.merge_base(change.source_repo_id, proposal_oid.clone(), merge_oid, None).await {
                     Ok(base) if base == proposal_oid => {}
@@ -660,11 +657,9 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     // The authorized System Write adoption call is the explicit approval to enqueue its tasks;
     // no Conversation approval row is required for imported or conversation-originated changes.
 
-    let source_commit = if source_merge_request_id.is_some() {
-        change.created_from_sha.clone()
-    } else {
-        approved_commit.clone()
-    };
+    // The pin is the accepted merge snapshot, not the moving `created_from_sha` the importer
+    // writes on every push; the original approval stays visible beside it.
+    let source_commit = merge_commit.unwrap_or_else(|| change.created_from_sha.clone());
     fence.pinned_commit = Some(source_commit.clone());
     fence.approved_commit = Some(approved_commit.clone());
     fence.approved_intent_sha = Some(intent_sha.clone());
@@ -673,7 +668,7 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         source_repo_id: change.source_repo_id.as_uuid(),
         branch: Some(branch),
         source_commit: Some(source_commit),
-        source_merge_request_id,
+        source_merge_request_id: Some(mr_id),
         approved_commit: Some(approved_commit),
         navigation,
         intent_sha: Some(intent_sha),

@@ -21,6 +21,7 @@ struct FencedChange {
     slug: String,
     spec_change_id: Uuid,
     approved_commit: String,
+    merge_commit: String,
     branch: String,
     _repo_root: tempfile::TempDir,
     _checkout: tempfile::TempDir,
@@ -127,6 +128,11 @@ async fn fenced_change_from(tasks_md: String, extra_files: Vec<(String, Vec<u8>)
         &app, Some(&human), &format!("/repos/{repo}/merge-requests/{merge_request_id}/merge"), serde_json::json!({}),
     ).await;
     assert_eq!(merge_status, StatusCode::OK, "the normal merge route performs the proposal merge: {merge_response}");
+    let merge_commit: String = sqlx::query_scalar("SELECT merge_commit_oid FROM merge_request WHERE id = $1")
+        .bind(merge_request_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
 
     state.conversations.append_event(metadata::NewConversationEvent {
         session_id: session.id, client_event_id: "proposal-created".to_string(), kind: "provenance".to_string(),
@@ -139,7 +145,7 @@ async fn fenced_change_from(tasks_md: String, extra_files: Vec<(String, Vec<u8>)
     }).await.unwrap();
 
     FencedChange {
-        state, pool, system_id, repo, slug, spec_change_id, approved_commit: approved_commit.to_string(), branch,
+        state, pool, system_id, repo, slug, spec_change_id, approved_commit: approved_commit.to_string(), merge_commit, branch,
         _repo_root: repo_root, _checkout: checkout,
     }
 }
@@ -148,18 +154,21 @@ impl FencedChange {
     async fn numbers_adopted(&self) -> Vec<String> {
         sqlx::query_scalar(
             "SELECT sct.number FROM agent_task t JOIN spec_change_task sct ON sct.id = t.spec_change_task_id \
-             WHERE t.repo_id = $1 AND sct.spec_change_id = $2 AND sct.number IS NOT NULL ORDER BY sct.number",
+             JOIN spec_change sc ON sc.id = sct.spec_change_id \
+             WHERE t.repo_id = $1 AND sc.slug = $2 AND sct.number IS NOT NULL ORDER BY sct.number",
         )
         .bind(self.repo.as_uuid())
-        .bind(self.spec_change_id)
+        .bind(&self.slug)
         .fetch_all(&self.pool)
         .await
         .unwrap()
     }
 
     async fn adopted_task_count(&self) -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE repository_change_id IN (SELECT id FROM repository_change WHERE spec_change_id = $1)")
-            .bind(self.spec_change_id)
+        sqlx::query_scalar(
+            "SELECT count(*) FROM agent_task WHERE repository_change_id IN (SELECT rc.id FROM repository_change rc JOIN spec_change sc ON sc.id = rc.spec_change_id WHERE sc.slug = $1)",
+        )
+            .bind(&self.slug)
             .fetch_one(&self.pool)
             .await
             .unwrap()
@@ -338,6 +347,9 @@ async fn a_merged_external_proposal_uses_its_merge_commit_without_approval() {
         .unwrap();
 
     let tasks_md = checklist(&[("1.1", "Write the gateway")]);
+    // The importer keeps created_from_sha for an unchanged projection, so make this the change's
+    // first import: the accepted merge commit really is the source snapshot it came from.
+    sqlx::query("DELETE FROM spec_change WHERE id = $1").bind(change.spec_change_id).execute(&change.pool).await.unwrap();
     change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
         slug: change.slug.clone(),
         title: Some("An externally reviewed change".to_string()),
@@ -418,6 +430,8 @@ async fn a_legacy_import_without_merge_request_keeps_its_created_from_pin() {
     sqlx::query("DELETE FROM conversation_session WHERE id = $1").bind(session_id).execute(&change.pool).await.unwrap();
 
     let tasks_md = checklist(&[("1.1", "Write the gateway")]);
+    // First import of this change: the direct push commit is the only provenance it has.
+    sqlx::query("DELETE FROM spec_change WHERE id = $1").bind(change.spec_change_id).execute(&change.pool).await.unwrap();
     change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
         slug: change.slug.clone(),
         title: Some("Legacy imported change".to_string()),
@@ -475,6 +489,9 @@ async fn an_unrelated_merged_request_cannot_approve_a_change_tasks_file() {
     assert_eq!(merge_status, StatusCode::OK, "the unrelated MR must merge through the normal route: {merge_body}");
     let merge_commit: String = sqlx::query_scalar("SELECT merge_commit_oid FROM merge_request WHERE id = $1")
         .bind(mr_id).fetch_one(&change.pool).await.unwrap();
+    // The importer keeps created_from_sha when the projection is unchanged, so make this the
+    // change's first import: the unrelated merge commit really is the source it came from.
+    sqlx::query("DELETE FROM spec_change WHERE id = $1").bind(change.spec_change_id).execute(&change.pool).await.unwrap();
 
     let tasks_md = checklist(&[("1.1", "Write the gateway")]);
     change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
@@ -586,7 +603,7 @@ async fn adoption_by_system_writer_does_not_require_conversation_approval() {
         .collect();
     assert!(!blockers.contains(&"approval_missing"), "explicit System Write adoption needs no conversation approval: {preview}");
 
-    let (apply_status, body) = change.adopt(serde_json::json!({ "pinned_commit": change.approved_commit } )).await;
+    let (apply_status, body) = change.adopt(serde_json::json!({ "pinned_commit": change.merge_commit } )).await;
     assert_eq!(apply_status, StatusCode::OK, "the exact merged source commit remains adoptable: {body}");
     assert_eq!(change.numbers_adopted().await, vec!["1.1"]);
 }
@@ -631,8 +648,8 @@ async fn the_apply_refuses_a_pin_that_is_not_the_current_approved_commit() {
     assert_eq!(status, StatusCode::CONFLICT, "a stale or foreign pin must be refused: {body}");
     assert!(serde_json::to_string(&body).unwrap_or_default().contains("pinned") || body.as_str().map(|s| s.contains("pinned")).unwrap_or(false), "the refusal names the pin (CAS), not the branch: {body}");
     assert_eq!(change.adopted_task_count().await, 0);
-    let (status_ok, body_ok) = change.adopt(serde_json::json!({ "pinned_commit": change.approved_commit })).await;
-    assert_eq!(status_ok, StatusCode::OK, "the actual approved commit applies: {body_ok}");
+    let (status_ok, body_ok) = change.adopt(serde_json::json!({ "pinned_commit": change.merge_commit })).await;
+    assert_eq!(status_ok, StatusCode::OK, "the actual source commit applies: {body_ok}");
     assert_eq!(change.numbers_adopted().await, vec!["1.1", "1.2"]);
 }
 

@@ -1629,6 +1629,8 @@
       "source_merge_request": "accepted source merge request",
       "original_approval": "original conversation approval",
       "proposal_merge_request": "proposal approval merge request",
+      "approval_badge": "approval {{commit}}",
+      "proposal_merge_request_badge": "proposal MR {{id}}",
       "blockers": "Blockers",
       "depends_on": "depends on {{numbers}}",
       "orphaned": "orphaned queue rows:",

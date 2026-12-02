@@ -1124,6 +1124,18 @@ pub struct SpecStore {
     ancestry: Option<Arc<dyn CommitAncestry>>,
 }
 
+/// The projected `spec_change` row a reimport compares against, to keep
+/// `created_from_sha` pointing at the commit the content actually came from.
+#[derive(sqlx::FromRow)]
+struct StoredChangeHeader {
+    id: Uuid,
+    repo_id: Uuid,
+    title: Option<String>,
+    proposal: Option<String>,
+    created_from_sha: String,
+    archived_at: Option<DateTime<Utc>>,
+}
+
 impl SpecStore {
     pub fn new(db_pool: PgPool) -> Self {
         Self { db_pool, ancestry: None }
@@ -3172,6 +3184,67 @@ impl SpecStore {
             .map_err(|e| Error::Other(format!("failed to remove deleted changes: {e}")))?;
 
         for change in changes {
+            // `created_from_sha` says which commit this change's content came from. The importer
+            // runs on every push to the default branch, so rewriting it for an unchanged change
+            // would move the documented source with each unrelated merge -- and the adoption
+            // fence reads the merge commit of the MR that produced this exact content. Keep the
+            // previous commit unless the projection below actually changes.
+            let stored: Option<StoredChangeHeader> = sqlx::query_as(
+                "SELECT id, repo_id, title, proposal, created_from_sha, archived_at FROM spec_change \
+                 WHERE system_id = $1 AND slug = $2 FOR UPDATE",
+            )
+            .bind(system_id)
+            .bind(&change.slug)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to read the stored change {:?}: {e}", change.slug)))?;
+            let created_from_sha = match &stored {
+                Some(stored)
+                    if stored.repo_id == repo_id.as_uuid()
+                        && stored.title == change.title
+                        && stored.proposal == change.proposal
+                        && stored.archived_at == change.archived_at =>
+                {
+                    let deltas: Vec<(String, String, String, String, String)> = sqlx::query_as(
+                        "SELECT capability_key, requirement_key, operation, name, text FROM spec_change_delta \
+                         WHERE spec_change_id = $1 ORDER BY position",
+                    )
+                    .bind(stored.id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Other(format!("failed to read stored deltas of {:?}: {e}", change.slug)))?;
+                    let tasks: Vec<(Option<String>, Option<String>, String, bool)> = sqlx::query_as(
+                        "SELECT section, number, text, done FROM spec_change_task \
+                         WHERE spec_change_id = $1 ORDER BY position",
+                    )
+                    .bind(stored.id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Other(format!("failed to read stored tasks of {:?}: {e}", change.slug)))?;
+                    let scope: Vec<Uuid> = sqlx::query_scalar(
+                        "SELECT repo_id FROM repository_change WHERE spec_change_id = $1 ORDER BY position, repo_id",
+                    )
+                    .bind(stored.id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Other(format!("failed to read stored scope of {:?}: {e}", change.slug)))?;
+                    let same_content = deltas.len() == change.deltas.len()
+                        && deltas.iter().zip(&change.deltas).all(|(row, delta)| {
+                            row.0 == delta.capability_key
+                                && row.1 == delta.requirement_key
+                                && row.2 == delta.operation.as_db_str()
+                                && row.3 == delta.name
+                                && row.4 == delta.text
+                        })
+                        && tasks.len() == change.tasks.len()
+                        && tasks.iter().zip(&change.tasks).all(|(row, task)| {
+                            row.0 == task.section && row.1 == task.number && row.2 == task.text && row.3 == task.done
+                        })
+                        && scope == change.repository_ids;
+                    if same_content { stored.created_from_sha.clone() } else { change.created_from_sha.clone() }
+                }
+                _ => change.created_from_sha.clone(),
+            };
             let change_id: Uuid = sqlx::query_scalar(
                 "INSERT INTO spec_change (id, system_id, repo_id, slug, title, proposal, created_from_sha, archived_at) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
@@ -3186,7 +3259,7 @@ impl SpecStore {
             .bind(&change.slug)
             .bind(&change.title)
             .bind(&change.proposal)
-            .bind(&change.created_from_sha)
+            .bind(&created_from_sha)
             .bind(change.archived_at)
             .fetch_one(&mut *tx)
             .await
@@ -4975,6 +5048,47 @@ mod tests {
         let row = store.list_repository_changes(system_id, "lifecycle-test").await.unwrap().pop().unwrap();
         assert_eq!(row.id, repository_change_id);
         assert_eq!(row.status, RepositoryChangeStatus::InProgress);
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_change_keeps_the_commit_its_content_came_from_across_reimports() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, system_id, implementation_repo, _, _) = lifecycle_fixture(&pool).await;
+        let spec_repo = RepoId::new(
+            sqlx::query_scalar("SELECT repo_id FROM spec_change WHERE slug = 'lifecycle-test' AND system_id = $1")
+                .bind(system_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+        );
+        let unchanged = |sha: &str| ParsedChangeInput {
+            slug: "lifecycle-test".to_string(),
+            title: None,
+            proposal: None,
+            created_from_sha: sha.to_string(),
+            archived_at: None,
+            repository_ids: vec![implementation_repo.as_uuid()],
+            deltas: vec![],
+            tasks: vec![ChangeTask::new(Some("Implementation".to_string()), Some("1.1".to_string()), "Implement lifecycle".to_string(), true, None)],
+        };
+        let source_sha = move |pool: &sqlx::PgPool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT created_from_sha FROM spec_change WHERE slug = 'lifecycle-test' AND system_id = $1")
+                    .bind(system_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        store.replace_changes(spec_repo, system_id, &[unchanged("later-merge-commit")]).await.unwrap();
+        assert_eq!(source_sha(&pool).await, "spec-sha", "an unrelated push must not move the commit the change's content came from");
+
+        let mut edited = unchanged("another-merge-commit");
+        edited.tasks[0].text = "Implement lifecycle differently".to_string();
+        store.replace_changes(spec_repo, system_id, &[edited]).await.unwrap();
+        assert_eq!(source_sha(&pool).await, "another-merge-commit", "a real content change takes the commit that carries it");
     }
 
     /// User-reported (2026-09-11): a change's own list-page summary and its
