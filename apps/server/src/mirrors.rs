@@ -89,6 +89,11 @@ impl From<MirrorDirectionRequest> for MirrorDirection {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ManualSyncRequest {
+    pub direction: MirrorDirectionRequest,
+}
+
 #[derive(Debug, Serialize)]
 pub struct MirrorResponse {
     pub id: Uuid,
@@ -236,6 +241,53 @@ pub async fn list_mirrors(State(state): State<AppState>, headers: HeaderMap, Pat
     match state.mirrors.list_mirrors_for_repo(repo_id).await {
         Ok(mirrors) => Json(mirrors.into_iter().map(MirrorResponse::from).collect::<Vec<_>>()).into_response(),
         Err(e) => error_response(e),
+    }
+}
+
+/// REQ-RMR-011: queue one chosen direction for an existing mirror. It never
+/// runs the sync inline — the scheduler's own worker claims the same durable
+/// work — and the queue row is the idempotency key: two clicks before the run
+/// are one piece of work.
+pub async fn manual_sync(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mirror_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<ManualSyncRequest>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id).await {
+        return response;
+    }
+    let mirror = match state.mirrors.list_mirrors_for_repo(repo_id).await {
+        Ok(mirrors) => mirrors.into_iter().find(|mirror| mirror.id == mirror_id),
+        Err(error) => return error_response(error),
+    };
+    let Some(mirror) = mirror else {
+        return error_response(Error::NotFound("mirror not found".into()));
+    };
+    let requested = match req.direction {
+        MirrorDirectionRequest::Pull => MirrorDirection::Pull,
+        MirrorDirectionRequest::Push => MirrorDirection::Push,
+        MirrorDirectionRequest::Both => {
+            return error_response(Error::InvalidInput("a manual sync must name pull or push, not both".into()));
+        }
+    };
+    let allowed = matches!(
+        (mirror.direction, requested),
+        (MirrorDirection::Pull, MirrorDirection::Pull) | (MirrorDirection::Push, MirrorDirection::Push) | (MirrorDirection::Both, _)
+    );
+    if !allowed {
+        return error_response(Error::InvalidInput(format!("mirror {mirror_id} is configured for {} only", mirror.direction.as_str())));
+    }
+    let now = chrono::Utc::now();
+    let queued = if requested == MirrorDirection::Pull {
+        state.mirrors.enqueue_pull_work(mirror_id, now).await
+    } else {
+        state.mirrors.enqueue_push_work(mirror_id, now).await.map(|_| ())
+    };
+    match queued {
+        Ok(()) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "mirror_id": mirror_id, "direction": requested.as_str() }))).into_response(),
+        Err(error) => error_response(error),
     }
 }
 

@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, CheckCircle2, GitFork, History, KeyRound, Pencil, Plus, Unlink, XCircle } from "lucide-react";
+import { AlertCircle, CheckCircle2, GitFork, History, KeyRound, Pencil, Plus, RefreshCw, Unlink, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
-import { createMirror, createMirrorCredential, deleteMirror, getRepo, listMirrorCredentials, listMirrors, listMirrorSyncs, revokeMirrorCredential, updateMirrorCredential, type MirrorCredentialInfo, type MirrorInfo, type MirrorSyncAttempt } from "@/api";
+import { createMirror, createMirrorCredential, deleteMirror, getRepo, listMirrorCredentials, listMirrors, listMirrorSyncs, manualMirrorSync, revokeMirrorCredential, updateMirrorCredential, type MirrorCredentialInfo, type MirrorInfo, type MirrorSyncAttempt } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
@@ -31,6 +31,7 @@ export function RepoMirrorsPage() {
   const [orgId, setOrgId] = useState<string | null>(null);
   const [historyFor, setHistoryFor] = useState<string | null>(null);
   const [syncs, setSyncs] = useState<MirrorSyncAttempt[]>([]);
+  const [syncing, setSyncing] = useState<string | null>(null);
 
   async function load() {
     try {
@@ -50,6 +51,22 @@ export function RepoMirrorsPage() {
     setError(null);
     setHistoryFor(mirrorId);
     try { setSyncs(await listMirrorSyncs(repoId, mirrorId)); } catch (e) { setError(String(e)); }
+  }
+
+  /// REQ-RMR-011: queue one direction; the scheduler performs it. Reloading
+  /// the list and the open history shows the queued state, not a local sync.
+  async function syncNow(mirrorId: string, direction: "pull" | "push") {
+    setError(null);
+    setSyncing(`${mirrorId}:${direction}`);
+    try {
+      await manualMirrorSync(repoId, mirrorId, direction);
+      await load();
+      if (historyFor === mirrorId) await showHistory(mirrorId);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSyncing(null);
+    }
   }
 
   /// NF-33's "detach" — same "no confirm dialog, admin-only access is
@@ -141,6 +158,30 @@ export function RepoMirrorsPage() {
                     )}
                   </div>
                 </div>
+                {(mirror.direction === "pull" || mirror.direction === "both") && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={syncing !== null}
+                    onClick={() => void syncNow(mirror.id, "pull")}
+                    title={t("repo_mirrors_page.sync_pull_now")}
+                  >
+                    <RefreshCw className={syncing === `${mirror.id}:pull` ? "size-3.5 animate-spin" : "size-3.5"} />
+                    {mirror.direction === "both" ? t("repo_mirrors_page.pull_now") : t("repo_mirrors_page.sync_now")}
+                  </Button>
+                )}
+                {(mirror.direction === "push" || mirror.direction === "both") && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={syncing !== null}
+                    onClick={() => void syncNow(mirror.id, "push")}
+                    title={t("repo_mirrors_page.sync_push_now")}
+                  >
+                    <RefreshCw className={syncing === `${mirror.id}:push` ? "size-3.5 animate-spin" : "size-3.5"} />
+                    {mirror.direction === "both" ? t("repo_mirrors_page.push_now") : t("repo_mirrors_page.sync_now")}
+                  </Button>
+                )}
                 <Button variant="ghost" size="sm" onClick={() => void showHistory(mirror.id)} title={t("repo_mirrors_page.history")}>
                   <History className="size-3.5" /> {t("repo_mirrors_page.history")}
                 </Button>

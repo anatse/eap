@@ -483,3 +483,64 @@ async fn an_unavailable_push_host_is_retried_later_instead_of_lost() {
         .unwrap();
     assert_eq!(attempts_after, 1, "a not-yet-due retry is not claimed early");
 }
+
+/// REQ-RMR-011: two clicks before the run are one piece of work and one
+/// history attempt; a direction the mirror does not serve is refused.
+#[tokio::test]
+async fn a_manual_sync_is_idempotent_and_lands_in_history_once() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let (state, _org, repo_id) = mirror_test_state(repo_root.path(), "ManualSync").await;
+    let pool = state.db_pool.clone();
+
+    let work = tempfile::tempdir().unwrap();
+    run_git(&["init", "--initial-branch=main"], work.path());
+    run_git(&["config", "user.email", "manual-sync@example.test"], work.path());
+    run_git(&["config", "user.name", "Manual Sync"], work.path());
+    std::fs::write(work.path().join("README.md"), b"manual sync history\n").unwrap();
+    run_git(&["add", "README.md"], work.path());
+    run_git(&["commit", "-m", "pre-manual-sync"], work.path());
+    let platform_head = run_git(&["rev-parse", "HEAD"], work.path());
+    run_git(&["push", state.storage.repo_dir(repo_id).to_str().unwrap(), "main"], work.path());
+
+    let upstream = repo_root.path().join("manual-upstream.git");
+    run_git(&["init", "--bare", "--initial-branch=main", upstream.to_str().unwrap()], repo_root.path());
+    let mirror_id = Uuid::new_v4();
+    state
+        .mirrors
+        .create_mirror(mirror_id, repo_id, MirrorDirection::Push, upstream.to_str().unwrap(), None)
+        .await
+        .unwrap();
+
+    let admin = authenticated_as(&pool, "mirror-push-admin").await;
+    let app = build_app(state.clone());
+    let endpoint = format!("/repos/{repo_id}/mirrors/{mirror_id}/sync");
+    let (first, first_body) = post_json_as(&app, Some(&admin), &endpoint, serde_json::json!({"direction": "push"})).await;
+    let (second, second_body) = post_json_as(&app, Some(&admin), &endpoint, serde_json::json!({"direction": "push"})).await;
+    assert_eq!(first, StatusCode::ACCEPTED, "the first click queues: {first_body}");
+    assert_eq!(second, StatusCode::ACCEPTED, "the repeated click queues the same work: {second_body}");
+    let work_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM mirror_sync_work WHERE mirror_id = $1 AND direction = 'push'")
+        .bind(mirror_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(work_rows, 1, "two clicks are one durable work row");
+
+    crate::mirror_scheduler::run_push_once(&pool, &mirror_workers(&state), std::time::Duration::from_secs(10), std::time::Duration::from_secs(35)).await;
+    let remote_head = run_git(&["--git-dir", upstream.to_str().unwrap(), "rev-parse", "refs/heads/main"], repo_root.path());
+    assert_eq!(remote_head, platform_head, "the worker performed the queued push");
+    let (history_status, history) = get_json_as(&app, Some(&admin), &format!("/repos/{repo_id}/mirrors/{mirror_id}/syncs")).await;
+    assert_eq!(history_status, StatusCode::OK, "got {history}");
+    let attempts = history.as_array().unwrap();
+    assert_eq!(attempts.len(), 1, "two clicks produced one attempt: {history}");
+    assert_eq!(attempts[0]["direction"], "push");
+    assert_eq!(attempts[0]["status"], "success");
+
+    let pull_id = Uuid::new_v4();
+    state
+        .mirrors
+        .create_mirror(pull_id, repo_id, MirrorDirection::Pull, upstream.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let (wrong_status, wrong_body) = post_json_as(&app, Some(&admin), &format!("/repos/{repo_id}/mirrors/{pull_id}/sync"), serde_json::json!({"direction": "push"})).await;
+    assert_eq!(wrong_status, StatusCode::BAD_REQUEST, "a pull-only mirror cannot be pushed: {wrong_body}");
+}

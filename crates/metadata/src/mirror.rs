@@ -111,6 +111,11 @@ pub trait MirrorRepository: Send + Sync {
     /// Retain a failed pull as durable work with its retry time and diagnostic.
     async fn fail_pull_work(&self, mirror_id: Uuid, due_at: DateTime<Utc>, error: &str) -> Result<()>;
 
+    /// Record a pending pull for one mirror. A manual sync and the periodic
+    /// schedule share this row, so a repeated request is the same work, not a
+    /// second process beside the queue.
+    async fn enqueue_pull_work(&self, mirror_id: Uuid, due_at: DateTime<Utc>) -> Result<()>;
+
     /// Record a pending push for one mirror. `due_at` is coalesced with any
     /// pending (or leased) push: several repository events become one work
     /// item, and a later event never pushes the due time further out.
@@ -303,6 +308,21 @@ impl MirrorRepository for PostgresMirrorRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to retain failed mirror pull work: {e}")))?;
+        Ok(())
+    }
+
+    async fn enqueue_pull_work(&self, mirror_id: Uuid, due_at: DateTime<Utc>) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO mirror_sync_work (mirror_id, direction, due_at) VALUES ($1, 'pull', $2) \
+             ON CONFLICT (mirror_id, direction) DO UPDATE SET \
+               due_at = LEAST(mirror_sync_work.due_at, EXCLUDED.due_at), \
+               last_error = NULL",
+        )
+        .bind(mirror_id)
+        .bind(due_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to enqueue mirror pull work: {e}")))?;
         Ok(())
     }
 
@@ -775,4 +795,23 @@ mod tests {
         assert_eq!(work[0].3, 1, "the attempt count drives the backoff");
         assert_eq!(work[0].4.as_deref(), Some("upstream unavailable"));
     }
+    /// REQ-RMR-011: a manual pull and the scheduled pull share one work row;
+    /// the earlier due time wins and a repeat click cannot create a second row.
+    #[tokio::test]
+    async fn manual_pull_work_coalesces_into_one_due_row() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = a_repo(&pool).await;
+        let mirrors = PostgresMirrorRepository::new(pool.clone());
+        let id = Uuid::new_v4();
+        mirrors.create_mirror(id, repo_id, MirrorDirection::Pull, "https://example.invalid/pull.git", None).await.unwrap();
+        let now = Utc::now();
+        mirrors.enqueue_pull_work(id, now + Duration::minutes(1)).await.unwrap();
+        mirrors.enqueue_pull_work(id, now).await.unwrap();
+        let work = work_rows(&pool, id).await;
+        assert_eq!(work.len(), 1, "two manual requests are one queue row");
+        assert!(work[0].1 <= now, "the earlier due time wins");
+        let claimed = mirrors.claim_due_pull_work(now, now + Duration::minutes(5), 8).await.unwrap();
+        assert_eq!(claimed.iter().filter(|item| item.mirror.id == id).count(), 1);
+    }
+
 }
