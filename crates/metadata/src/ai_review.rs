@@ -594,6 +594,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             AiReviewTriggerMode::Title,
             marker_present.then_some("AI Review"),
             None,
+            None,
             marker_present,
         ).await
     }
@@ -605,20 +606,23 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         trigger_mode: AiReviewTriggerMode,
         selected_tag: Option<&str>,
         process_id: Option<Uuid>,
+        process_version: Option<i32>,
         active: bool,
     ) -> Result<AiReviewGeneration> {
         let (generation, marker_present): (i64, bool) = sqlx::query_as(
-            "INSERT INTO ai_review_generation (repo_id, mr_id, generation, marker_present, trigger_mode, selected_tag, process_id) \
-             VALUES ($1, $2, CASE WHEN $6 THEN 1 ELSE 0 END, $6, $3, $4, $5) \
+            "INSERT INTO ai_review_generation (repo_id, mr_id, generation, marker_present, trigger_mode, selected_tag, process_id, process_version) \
+             VALUES ($1, $2, CASE WHEN $7 THEN 1 ELSE 0 END, $7, $3, $4, $5, COALESCE($6, 0)) \
              ON CONFLICT (repo_id, mr_id) DO UPDATE SET \
                generation = ai_review_generation.generation + CASE WHEN EXCLUDED.marker_present AND ( \
                  NOT ai_review_generation.marker_present OR \
                  ai_review_generation.trigger_mode <> EXCLUDED.trigger_mode OR \
                  ai_review_generation.selected_tag IS DISTINCT FROM EXCLUDED.selected_tag OR \
-                 ai_review_generation.process_id IS DISTINCT FROM EXCLUDED.process_id \
+                 ai_review_generation.process_id IS DISTINCT FROM EXCLUDED.process_id OR \
+                 ai_review_generation.process_version <> EXCLUDED.process_version \
                ) THEN 1 ELSE 0 END, \
                marker_present = EXCLUDED.marker_present, trigger_mode = EXCLUDED.trigger_mode, \
-               selected_tag = EXCLUDED.selected_tag, process_id = EXCLUDED.process_id, updated_at = now() \
+               selected_tag = EXCLUDED.selected_tag, process_id = EXCLUDED.process_id, \
+               process_version = EXCLUDED.process_version, updated_at = now() \
              RETURNING generation, marker_present",
         )
         .bind(repo_id.as_uuid())
@@ -626,7 +630,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .bind(trigger_mode.as_str())
         .bind(selected_tag)
         .bind(process_id)
-        .bind(active)
+        .bind(process_version)
         .bind(active)
         .fetch_one(&self.pool)
         .await
