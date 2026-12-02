@@ -1112,6 +1112,41 @@ rules:
         }
     }
 
+    #[tokio::test]
+    async fn mcp_merge_request_tags_round_trip_and_clear() {
+        let fx = MergeFixture::new("tags").await;
+        let made = fx.propose(serde_json::json!({
+            "new_branch": "tagged", "base_ref": "main",
+            "files": [{"path": "notes.txt", "content": "notes\n"}], "message": "seed"
+        })).await;
+        assert!(!is_error(&made), "{made}");
+        let opened = fx.call("open_merge_request", serde_json::json!({
+            "repo_id": fx.repo_id.as_uuid(), "source_branch": "tagged", "target_branch": "main",
+            "title": "Tagged MR", "tags": ["AI Review"], "is_draft": false
+        })).await;
+        let mr_id = opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("{opened}"));
+        let read = fx.call("get_merge_request", serde_json::json!({ "repo_id": fx.repo_id.as_uuid(), "mr_id": mr_id })).await;
+        assert_eq!(read["result"]["structuredContent"]["tags"], serde_json::json!(["AI Review"]));
+
+        let retagged = fx.call("update_merge_request_tags", serde_json::json!({
+            "repo_id": fx.repo_id.as_uuid(), "mr_id": mr_id, "tags": ["AI Review: deep"]
+        })).await;
+        assert_eq!(retagged["result"]["structuredContent"]["tags"], serde_json::json!(["AI Review: deep"]));
+        let (status, renamed) = patch_json_as(
+            &fx.app,
+            Some(&fx.bearer),
+            &format!("/repos/{}/merge-requests/{mr_id}", fx.repo_id),
+            serde_json::json!({ "title": "Renamed MR" }),
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{renamed}");
+        assert_eq!(renamed["tags"], serde_json::json!(["AI Review: deep"]));
+        let cleared = fx.call("update_merge_request_tags", serde_json::json!({
+            "repo_id": fx.repo_id.as_uuid(), "mr_id": mr_id, "tags": []
+        })).await;
+        assert_eq!(cleared["result"]["structuredContent"]["tags"], serde_json::json!([]));
+        assert_eq!(cleared["result"]["structuredContent"]["title"], "Renamed MR");
+    }
+
     fn is_error(reply: &serde_json::Value) -> bool {
         reply["error"].is_object() || reply["result"]["isError"] == serde_json::json!(true)
     }

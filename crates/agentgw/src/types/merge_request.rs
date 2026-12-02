@@ -15,6 +15,8 @@ pub struct OpenMergeRequestParams {
     pub title: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     /// **Defaults to `true`** — deliberately stricter than
     /// `POST /repos/{id}/merge-requests`'s own REST default (`false`).
     /// An MR's `is_draft` isn't cosmetic: `MergeRequestRepository::merge`
@@ -55,6 +57,17 @@ pub struct OpenMergeRequestOutput {
     pub is_draft: bool,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UpdateMergeRequestTagsParams {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+    /// Replaces all tags. An empty list removes every tag.
+    pub tags: Vec<String>,
+    pub agent_run_id: Option<Uuid>,
+    pub repository_change_id: Option<Uuid>,
+    pub agent_task_id: Option<Uuid>,
+}
+
 /// `agent-task-orchestration` task 3.2 (design.md, Развилка 9): the
 /// split this tool exists for -- an agent may declare its own work
 /// *presented* (`mark_ready`), never *accepted* (`merge`, which this
@@ -91,6 +104,7 @@ pub struct MergeRequestDetail {
     pub source_branch: String,
     pub title: String,
     pub description: String,
+    pub tags: Vec<String>,
     pub author_subject: String,
     pub status: &'static str,
     pub is_draft: bool,
