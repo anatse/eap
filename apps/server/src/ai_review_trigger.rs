@@ -159,7 +159,7 @@ fn parse_mr_id(topic: &str, payload: &[u8]) -> Result<Uuid, HandlerOutcome> {
 /// Selects the process with the most specific tag, then the nearest org scope,
 /// then the lexically smallest matched tag. Repository overrides replace the
 /// inherited definition for the same pattern.
-async fn select_tagged_process(
+pub(crate) async fn select_tagged_process(
     deps: &AiReviewTriggerDeps<'_>,
     repo_id: RepoId,
     tags: &[String],
