@@ -266,6 +266,7 @@ pub trait AiReviewRuleRepository: Send + Sync {
         trigger_mode: AiReviewTriggerMode,
         selected_tag: Option<&str>,
         process_id: Option<Uuid>,
+        process_version: Option<i32>,
         active: bool,
     ) -> Result<AiReviewGeneration>;
 
