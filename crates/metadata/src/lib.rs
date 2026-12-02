@@ -173,7 +173,7 @@ pub use mcp_audit::McpAuditPublisher;
 pub use merge_request::{
     MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresMergeRequestRepository,
 };
-pub use mirror::{MirrorConfig, MirrorDirection, MirrorRepository, PostgresMirrorRepository};
+pub use mirror::{MirrorConfig, MirrorDirection, MirrorRepository, MirrorSyncWork, PostgresMirrorRepository};
 pub use model_catalog::rehash_standing_checks;
 pub use model_catalog::{
     CatalogEntity, CatalogKind, ModelCatalogRepository, PostgresModelCatalogRepository,

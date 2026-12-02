@@ -26,9 +26,13 @@
 //! Periodic success schedules the next pull with jitter, and failures retain
 //! the work with capped exponential backoff.
 //!
-//! **Push remains event-driven** through `push_mirror_indexer`. This
-//! scheduler only claims pull work; durable push enqueue/retry is handled
-//! by the separate push-queue slice.
+//! **Push is durable too** (REQ-RMR-010): `push_mirror_indexer` only enqueues
+//! coalesced push work on `RepositoryUpdated`, and this scheduler's own push
+//! loop claims it with the same lease/backoff discipline as pull, so a failed
+//! push survives restarts and retries instead of dying in the DLQ.
+//!
+//! Push remains event-driven through `push_mirror_indexer`; this scheduler
+//! claims the durable work that consumer records.
 
 use crate::availability::{AvailabilityMetrics, MirrorSyncDirection};
 use crate::lease;
@@ -36,7 +40,7 @@ use crate::outbox;
 use crate::mirror_concurrency::MirrorSyncLimiter;
 use common::Result;
 use git::{FetchReport, GitBackend};
-use metadata::{MirrorConfig, MirrorDirection, MirrorRepository};
+use metadata::{MirrorConfig, MirrorDirection, MirrorRepository, MirrorSyncWork};
 use secrets::SecretStore;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -67,11 +71,25 @@ pub fn spawn_scheduler(
     failure_backoff_base: Duration,
     failure_backoff_max: Duration,
 ) -> tokio::task::JoinHandle<()> {
+    let pull_workers = MirrorSyncDeps {
+        git_backend: git_backend.clone(),
+        mirrors: mirrors.clone(),
+        secret_store: secret_store.clone(),
+        limiter: limiter.clone(),
+        availability: availability.clone(),
+    };
+    let push_workers = MirrorSyncDeps { git_backend, mirrors, secret_store, limiter, availability };
+    let push_pool = pool.clone();
     tokio::spawn(async move {
-        let workers = MirrorSyncDeps { git_backend, mirrors, secret_store, limiter, availability };
         loop {
             tokio::time::sleep(PULL_QUEUE_POLL_INTERVAL).await;
-            run_once_with_backoff(&pool, &workers, &node_id, interval, failure_backoff_base, failure_backoff_max).await;
+            run_once_with_backoff(&pool, &pull_workers, &node_id, interval, failure_backoff_base, failure_backoff_max).await;
+        }
+    });
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(PUSH_QUEUE_POLL_INTERVAL).await;
+            run_push_once(&push_pool, &push_workers, failure_backoff_base, failure_backoff_max).await;
         }
     })
 }
@@ -169,6 +187,116 @@ pub async fn sync_one(
     }
 }
 
+/// One pass over the durable push queue: claim due work, push it, and either
+/// clear the work (nothing newer arrived) or retain it with capped backoff.
+pub async fn run_push_once(pool: &PgPool, workers: &MirrorSyncDeps, failure_backoff_base: Duration, failure_backoff_max: Duration) {
+    let now = chrono::Utc::now();
+    let lease_until = due_at_after(now, PUSH_WORK_LEASE);
+    let work = match workers.mirrors.claim_due_push_work(now, lease_until, PUSH_WORKER_COUNT as i64).await {
+        Ok(work) => work,
+        Err(error) => {
+            tracing::error!(error = %error, "mirror push scheduler: failed to claim durable push work");
+            return;
+        }
+    };
+    let mut workers_set = JoinSet::new();
+    for item in work {
+        let pool = pool.clone();
+        let git_backend = workers.git_backend.clone();
+        let mirrors = workers.mirrors.clone();
+        let secret_store = workers.secret_store.clone();
+        let limiter = workers.limiter.clone();
+        let availability = workers.availability.clone();
+        workers_set.spawn(async move {
+            push_one(&pool, git_backend.as_ref(), mirrors.as_ref(), secret_store.as_ref(), limiter.as_ref(), availability.as_ref(), item, failure_backoff_base, failure_backoff_max).await;
+        });
+    }
+    while let Some(result) = workers_set.join_next().await {
+        if let Err(error) = result {
+            tracing::error!(error = %error, "mirror push scheduler: worker task failed");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // one worker's own composition; MirrorSyncDeps already groups the long-lived handles.
+async fn push_one(
+    pool: &PgPool,
+    git_backend: &dyn GitBackend,
+    mirrors: &dyn MirrorRepository,
+    secret_store: &dyn SecretStore,
+    limiter: &MirrorSyncLimiter,
+    availability: &AvailabilityMetrics,
+    work: MirrorSyncWork,
+    failure_backoff_base: Duration,
+    failure_backoff_max: Duration,
+) {
+    let mirror = &work.mirror;
+    let attempt_id = match crate::mirror_sync_history::start(pool, mirror.id, MirrorDirection::Push.as_str()).await {
+        Ok(id) => id,
+        Err(error) => {
+            tracing::error!(error = %error, mirror_id = %mirror.id, "mirror push scheduler: failed to create attempt history row");
+            Uuid::new_v4()
+        }
+    };
+    let retry_at = || due_at_after(chrono::Utc::now(), jittered_backoff_delay(retry_delay(work.attempts, failure_backoff_base, failure_backoff_max), failure_backoff_max));
+    let creds = match crate::mirror_credentials::resolve_for_repo(pool, secret_store, mirror.repo_id, mirror.credentials_secret_id).await {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            let _ = crate::mirror_sync_history::finish(pool, attempt_id, "error", &[], &[], Some("configured credentials are unavailable")).await;
+            if let Err(record_error) = mirrors.record_sync_result(mirror.id, MirrorDirection::Push, &format!("error: {error}"), chrono::Utc::now()).await {
+                tracing::error!(error = %record_error, mirror_id = %mirror.id, "mirror push scheduler: failed to record unavailable credential status");
+            }
+            if let Err(record_error) = mirrors.fail_push_work(mirror.id, work.generation, retry_at(), &error.to_string()).await {
+                tracing::error!(error = %record_error, mirror_id = %mirror.id, "mirror push scheduler: failed to retain unavailable credential work");
+            }
+            return;
+        }
+    };
+    let sync_lease = match limiter.acquire_wait(mirror.id, &mirror.remote_url, mirror.credentials_secret_id).await {
+        Ok(lease) => lease,
+        Err(error) => {
+            let _ = crate::mirror_sync_history::finish(pool, attempt_id, "error", &[], &[], Some("concurrency lease unavailable")).await;
+            if let Err(record_error) = mirrors.fail_push_work(mirror.id, work.generation, retry_at(), &error.to_string()).await {
+                tracing::error!(error = %record_error, mirror_id = %mirror.id, "mirror push scheduler: failed to retain work after concurrency lease error");
+            }
+            return;
+        }
+    };
+    let started = std::time::Instant::now();
+    let push_result = sync_lease
+        .run(git_backend.push_to_remote(mirror.repo_id, &mirror.remote_url, creds, &crate::push_mirror_indexer::full_mirror_refspecs()))
+        .await;
+    availability.observe_mirror_sync_duration(MirrorSyncDirection::Push, started.elapsed());
+    if let Err(error) = sync_lease.release().await {
+        tracing::warn!(error = %error, mirror_id = %mirror.id, "mirror push scheduler: failed to release concurrency slots");
+    }
+    match push_result {
+        Ok(report) => {
+            let refs: Vec<_> = report.updated_refs.iter().map(|reference| reference.name.clone()).collect();
+            let status = if refs.is_empty() { "nothing" } else { "success" };
+            tracing::info!(mirror_id = %mirror.id, repo_id = %mirror.repo_id, updated = report.updated_refs.len(), "mirror push scheduler: pushed");
+            let _ = crate::mirror_sync_history::finish(pool, attempt_id, status, &refs, &[], None).await;
+            if let Err(error) = mirrors.record_sync_result(mirror.id, MirrorDirection::Push, status, chrono::Utc::now()).await {
+                tracing::error!(error = %error, mirror_id = %mirror.id, "mirror push scheduler: failed to record sync result");
+            }
+            if let Err(error) = mirrors.complete_push_work(mirror.id, work.generation).await {
+                tracing::error!(error = %error, mirror_id = %mirror.id, "mirror push scheduler: failed to complete push work");
+            }
+        }
+        Err(error) => {
+            let error_text = error.to_string();
+            let rejected: Vec<_> = error_text.lines().filter(|line| line.trim_start().starts_with('!')).map(str::trim).map(str::to_owned).collect();
+            let _ = crate::mirror_sync_history::finish(pool, attempt_id, "error", &[], &rejected, Some(&error_text)).await;
+            if let Err(record_error) = mirrors.record_sync_result(mirror.id, MirrorDirection::Push, &format!("error: {error}"), chrono::Utc::now()).await {
+                tracing::error!(error = %record_error, mirror_id = %mirror.id, "mirror push scheduler: failed to record sync result");
+            }
+            if let Err(record_error) = mirrors.fail_push_work(mirror.id, work.generation, retry_at(), &error_text).await {
+                tracing::error!(error = %record_error, mirror_id = %mirror.id, "mirror push scheduler: failed to retain failed push work");
+            }
+        }
+    }
+}
+
 fn retry_delay(consecutive_failures: i32, base: Duration, max: Duration) -> Duration {
     if consecutive_failures <= 0 || base.is_zero() || max.is_zero() {
         return Duration::ZERO;
@@ -181,6 +309,9 @@ fn retry_delay(consecutive_failures: i32, base: Duration, max: Duration) -> Dura
 const PULL_WORKER_COUNT: usize = 16;
 const PULL_WORK_LEASE: Duration = Duration::from_secs(300);
 const PULL_QUEUE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const PUSH_WORKER_COUNT: usize = 16;
+const PUSH_WORK_LEASE: Duration = Duration::from_secs(300);
+const PUSH_QUEUE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 fn jittered_delay(delay: Duration) -> Duration {
     let base_ms = delay.as_millis().min(u64::MAX as u128) as u64;

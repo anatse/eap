@@ -76,6 +76,10 @@ pub struct MirrorSyncWork {
     pub mirror: MirrorConfig,
     pub direction: MirrorDirection,
     pub attempts: i32,
+    /// Monotonic per-work-row counter: an event enqueued while a worker holds
+    /// the lease bumps it, so that worker's completion clears only the work it
+    /// actually pushed for.
+    pub generation: i64,
 }
 
 #[async_trait]
@@ -106,6 +110,21 @@ pub trait MirrorRepository: Send + Sync {
 
     /// Retain a failed pull as durable work with its retry time and diagnostic.
     async fn fail_pull_work(&self, mirror_id: Uuid, due_at: DateTime<Utc>, error: &str) -> Result<()>;
+
+    /// Record a pending push for one mirror. `due_at` is coalesced with any
+    /// pending (or leased) push: several repository events become one work
+    /// item, and a later event never pushes the due time further out.
+    async fn enqueue_push_work(&self, mirror_id: Uuid, due_at: DateTime<Utc>) -> Result<i64>;
+
+    /// Atomically claim due push work across scheduler replicas.
+    async fn claim_due_push_work(&self, now: DateTime<Utc>, lease_until: DateTime<Utc>, limit: i64) -> Result<Vec<MirrorSyncWork>>;
+
+    /// Clear the push work this attempt actually pushed for; a newer generation
+    /// enqueued during the attempt leaves the row in place to run again.
+    async fn complete_push_work(&self, mirror_id: Uuid, generation: i64) -> Result<()>;
+
+    /// Retain a failed push as durable work with its retry time and diagnostic.
+    async fn fail_push_work(&self, mirror_id: Uuid, generation: i64, due_at: DateTime<Utc>, error: &str) -> Result<()>;
 
     /// Every mirror config on one repository — UI-6's own real gap:
     /// `list_all_mirrors` is the scheduler's unscoped discovery query,
@@ -151,12 +170,13 @@ impl PostgresMirrorRepository {
 // `branch_protection.rs`/`role_binding.rs`.
 type Row = (Uuid, Uuid, String, String, Option<Uuid>, Option<String>, Option<DateTime<Utc>>, Option<String>, Option<DateTime<Utc>>, i32, DateTime<Utc>);
 
-type WorkRow = (Uuid, Uuid, String, String, Option<Uuid>, Option<String>, Option<DateTime<Utc>>, Option<String>, Option<DateTime<Utc>>, i32, DateTime<Utc>, i32);
+type WorkRow = (Uuid, Uuid, String, String, Option<Uuid>, Option<String>, Option<DateTime<Utc>>, Option<String>, Option<DateTime<Utc>>, i32, DateTime<Utc>, i32, i64);
 
-fn row_to_work(row: WorkRow) -> Result<MirrorSyncWork> {
+fn row_to_work(row: WorkRow, direction: MirrorDirection) -> Result<MirrorSyncWork> {
     let attempts = row.11;
+    let generation = row.12;
     let config = row_to_config((row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10))?;
-    Ok(MirrorSyncWork { mirror: config, direction: MirrorDirection::Pull, attempts })
+    Ok(MirrorSyncWork { mirror: config, direction, attempts, generation })
 }
 
 fn row_to_config(row: Row) -> Result<MirrorConfig> {
@@ -208,6 +228,20 @@ impl MirrorRepository for PostgresMirrorRepository {
             .await
             .map_err(|e| Error::Other(format!("failed to enqueue initial mirror pull: {e}")))?;
         }
+        // REQ-RMR-010: a new push/both mirror must send the refs it already has,
+        // not wait for the next repository event.
+        if direction != MirrorDirection::Pull {
+            sqlx::query(
+                "INSERT INTO mirror_sync_work (mirror_id, direction, due_at, generation) VALUES ($1, 'push', NOW(), 1) \
+                 ON CONFLICT (mirror_id, direction) DO UPDATE SET \
+                   due_at = LEAST(mirror_sync_work.due_at, EXCLUDED.due_at), \
+                   generation = mirror_sync_work.generation + 1",
+            )
+            .bind(id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|e| Error::Other(format!("failed to enqueue initial mirror push: {e}")))?;
+        }
         transaction.commit().await.map_err(|e| Error::Other(format!("failed to commit mirror creation: {e}")))?;
         row_to_config(row)
     }
@@ -234,7 +268,7 @@ impl MirrorRepository for PostgresMirrorRepository {
              FROM due JOIN mirror_config mirror ON mirror.id = due.mirror_id \
              WHERE work.mirror_id = due.mirror_id AND work.direction = 'pull' \
              RETURNING mirror.id, mirror.repo_id, mirror.direction, mirror.remote_url, mirror.credentials_secret_id, \
-                       mirror.last_pull_status, mirror.last_pull_synced_at, mirror.last_push_status, mirror.last_push_synced_at, mirror.consecutive_failures, mirror.created_at, work.attempts",
+                       mirror.last_pull_status, mirror.last_pull_synced_at, mirror.last_push_status, mirror.last_push_synced_at, mirror.consecutive_failures, mirror.created_at, work.attempts, work.generation",
         )
         .bind(now)
         .bind(limit)
@@ -242,7 +276,7 @@ impl MirrorRepository for PostgresMirrorRepository {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to claim due mirror pull work: {e}")))?;
-        rows.into_iter().map(row_to_work).collect()
+        rows.into_iter().map(|row| row_to_work(row, MirrorDirection::Pull)).collect()
     }
 
     async fn complete_pull_work(&self, mirror_id: Uuid, due_at: DateTime<Utc>) -> Result<()> {
@@ -269,6 +303,85 @@ impl MirrorRepository for PostgresMirrorRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to retain failed mirror pull work: {e}")))?;
+        Ok(())
+    }
+
+    async fn enqueue_push_work(&self, mirror_id: Uuid, due_at: DateTime<Utc>) -> Result<i64> {
+        let generation: i64 = sqlx::query_scalar(
+            "INSERT INTO mirror_sync_work (mirror_id, direction, due_at, generation) VALUES ($1, 'push', $2, 1) \
+             ON CONFLICT (mirror_id, direction) DO UPDATE SET \
+               due_at = LEAST(mirror_sync_work.due_at, EXCLUDED.due_at), \
+               generation = mirror_sync_work.generation + 1 \
+             RETURNING generation",
+        )
+        .bind(mirror_id)
+        .bind(due_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to enqueue mirror push work: {e}")))?;
+        Ok(generation)
+    }
+
+    async fn claim_due_push_work(&self, now: DateTime<Utc>, lease_until: DateTime<Utc>, limit: i64) -> Result<Vec<MirrorSyncWork>> {
+        let rows: Vec<WorkRow> = sqlx::query_as(
+            "WITH due AS ( \
+                 SELECT mirror_id FROM mirror_sync_work \
+                 WHERE direction = 'push' AND due_at <= $1 AND (lease_until IS NULL OR lease_until <= $1) \
+                 ORDER BY due_at, mirror_id FOR UPDATE SKIP LOCKED LIMIT $2 \
+             ) \
+             UPDATE mirror_sync_work work SET lease_until = $3, attempts = work.attempts + 1 \
+             FROM due JOIN mirror_config mirror ON mirror.id = due.mirror_id \
+             WHERE work.mirror_id = due.mirror_id AND work.direction = 'push' \
+             RETURNING mirror.id, mirror.repo_id, mirror.direction, mirror.remote_url, mirror.credentials_secret_id, \
+                       mirror.last_pull_status, mirror.last_pull_synced_at, mirror.last_push_status, mirror.last_push_synced_at, mirror.consecutive_failures, mirror.created_at, work.attempts, work.generation",
+        )
+        .bind(now)
+        .bind(limit)
+        .bind(lease_until)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to claim due mirror push work: {e}")))?;
+        rows.into_iter().map(|row| row_to_work(row, MirrorDirection::Push)).collect()
+    }
+
+    async fn complete_push_work(&self, mirror_id: Uuid, generation: i64) -> Result<()> {
+        // A newer event arrived while this attempt ran: release the lease so the
+        // newer generation is claimable at once, but keep its work row.
+        sqlx::query(
+            "UPDATE mirror_sync_work SET lease_until = NULL \
+             WHERE mirror_id = $1 AND direction = 'push' AND generation <> $2",
+        )
+        .bind(mirror_id)
+        .bind(generation)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to release mirror push work lease: {e}")))?;
+        sqlx::query(
+            "DELETE FROM mirror_sync_work \
+             WHERE mirror_id = $1 AND direction = 'push' AND generation = $2",
+        )
+        .bind(mirror_id)
+        .bind(generation)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to complete mirror push work: {e}")))?;
+        Ok(())
+    }
+
+    async fn fail_push_work(&self, mirror_id: Uuid, generation: i64, due_at: DateTime<Utc>, error: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE mirror_sync_work SET \
+                 due_at = CASE WHEN generation = $2 THEN $3 ELSE due_at END, \
+                 lease_until = NULL, last_error = $4 \
+             WHERE mirror_id = $1 AND direction = 'push'",
+        )
+        .bind(mirror_id)
+        .bind(generation)
+        .bind(due_at)
+        .bind(error)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to retain failed mirror push work: {e}")))?;
         Ok(())
     }
 
@@ -333,6 +446,7 @@ impl MirrorRepository for PostgresMirrorRepository {
 mod tests {
     use super::*;
     use crate::MetadataRepository;
+    use chrono::Duration;
 
     async fn a_repo(pool: &PgPool) -> RepoId {
         let repo = crate::PostgresMetadataRepository::new(pool.clone());
@@ -561,5 +675,104 @@ mod tests {
         mirrors.complete_pull_work(id, next_run).await.unwrap();
         let before_next_run = mirrors.claim_due_pull_work(retry_at + chrono::Duration::seconds(2), next_run, 8).await.unwrap();
         assert!(before_next_run.is_empty(), "success schedules the next periodic run");
+    }
+
+    async fn work_rows(pool: &PgPool, mirror_id: Uuid) -> Vec<(String, DateTime<Utc>, Option<DateTime<Utc>>, i32, Option<String>, i64)> {
+        sqlx::query_as(
+            "SELECT direction, due_at, lease_until, attempts, last_error, generation \
+             FROM mirror_sync_work WHERE mirror_id = $1 ORDER BY direction",
+        )
+        .bind(mirror_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// REQ-RMR-010: creating a push mirror sends what the repository already has,
+    /// and pull-only mirrors do not grow a push row.
+    #[tokio::test]
+    async fn creating_a_push_or_both_mirror_enqueues_initial_push_work() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = a_repo(&pool).await;
+        let mirrors = PostgresMirrorRepository::new(pool.clone());
+
+        let pull_id = Uuid::new_v4();
+        mirrors.create_mirror(pull_id, repo_id, MirrorDirection::Pull, "https://example.invalid/pull.git", None).await.unwrap();
+        let pull_work = work_rows(&pool, pull_id).await;
+        assert_eq!(pull_work.len(), 1, "a pull mirror has only pull work");
+        assert_eq!(pull_work[0].0, "pull");
+
+        let push_id = Uuid::new_v4();
+        mirrors.create_mirror(push_id, repo_id, MirrorDirection::Push, "https://example.invalid/push.git", None).await.unwrap();
+        let push_work = work_rows(&pool, push_id).await;
+        assert_eq!(push_work.len(), 1, "a push mirror is enqueued without waiting for an event");
+        assert_eq!(push_work[0].0, "push");
+        assert!(push_work[0].1 <= Utc::now(), "the initial push is due at once");
+
+        let both_id = Uuid::new_v4();
+        mirrors.create_mirror(both_id, repo_id, MirrorDirection::Both, "https://example.invalid/both.git", None).await.unwrap();
+        let both_work = work_rows(&pool, both_id).await;
+        assert_eq!(both_work.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(), vec!["pull", "push"]);
+    }
+
+    /// Several repository events for one mirror are one durable push; a newer
+    /// event never pushes the due time out, and a completion clears only the
+    /// generation it actually pushed for.
+    #[tokio::test]
+    async fn push_events_coalesce_and_a_newer_generation_survives_completion() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = a_repo(&pool).await;
+        let mirrors = PostgresMirrorRepository::new(pool.clone());
+        let id = Uuid::new_v4();
+        mirrors.create_mirror(id, repo_id, MirrorDirection::Push, "https://example.invalid/push.git", None).await.unwrap();
+        // The initial work from creation is already one row.
+        let now = Utc::now();
+        let first = mirrors.enqueue_push_work(id, now + Duration::minutes(1)).await.unwrap();
+        let second = mirrors.enqueue_push_work(id, now).await.unwrap();
+        assert_eq!(second, first + 1, "each event bumps the generation");
+        let work = work_rows(&pool, id).await;
+        assert_eq!(work.len(), 1, "two events are one push work row");
+        assert!(work[0].1 <= now, "the earlier due time wins");
+
+        let claimed = mirrors.claim_due_push_work(now, now + Duration::minutes(5), 8).await.unwrap();
+        let claim = claimed.iter().find(|item| item.mirror.id == id).expect("the due push is claimed");
+        assert_eq!(claim.direction, MirrorDirection::Push);
+        assert_eq!(claim.generation, second);
+        assert_eq!(claim.attempts, 1);
+
+        // An event arrives while that push is leased: it must not be lost by the
+        // completion of the older generation.
+        let newer = mirrors.enqueue_push_work(id, Utc::now()).await.unwrap();
+        assert!(newer > claim.generation);
+        mirrors.complete_push_work(id, claim.generation).await.unwrap();
+        let remaining = work_rows(&pool, id).await;
+        assert_eq!(remaining.len(), 1, "the newer event keeps the work row alive");
+        assert_eq!(remaining[0].5, newer);
+        assert!(remaining[0].2.is_none(), "the lease is released");
+
+        let reclaimed = mirrors.claim_due_push_work(Utc::now() + Duration::minutes(10), Utc::now() + Duration::minutes(15), 8).await.unwrap();
+        let next = reclaimed.iter().find(|item| item.mirror.id == id).expect("the newer generation is claimed");
+        mirrors.complete_push_work(id, next.generation).await.unwrap();
+        assert!(work_rows(&pool, id).await.is_empty(), "the last generation clears the row");
+    }
+
+    #[tokio::test]
+    async fn failed_push_work_is_retained_with_its_retry_time_and_diagnostic() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = a_repo(&pool).await;
+        let mirrors = PostgresMirrorRepository::new(pool.clone());
+        let id = Uuid::new_v4();
+        mirrors.create_mirror(id, repo_id, MirrorDirection::Push, "https://example.invalid/push.git", None).await.unwrap();
+        let now = Utc::now();
+        let claimed = mirrors.claim_due_push_work(now, now + Duration::minutes(5), 8).await.unwrap();
+        let claim = claimed.iter().find(|item| item.mirror.id == id).unwrap();
+        let retry_at = now + Duration::minutes(1);
+        mirrors.fail_push_work(id, claim.generation, retry_at, "upstream unavailable").await.unwrap();
+        let work = work_rows(&pool, id).await;
+        assert_eq!(work.len(), 1, "a failed push is not lost");
+        assert!((work[0].1 - retry_at).num_milliseconds().abs() < 1000, "the retry time is the failed attempt's backoff: {}", work[0].1);
+        assert!(work[0].2.is_none());
+        assert_eq!(work[0].3, 1, "the attempt count drives the backoff");
+        assert_eq!(work[0].4.as_deref(), Some("upstream unavailable"));
     }
 }

@@ -164,6 +164,11 @@ tasks:
     contexts: [ci/mirror-direction-status]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "mirror_sync_tests::", "--", "--test-threads=1"]
+  - id: mirror-push-queue
+    type: test
+    contexts: [ci/mirror-push-queue]
+    services: [postgres-vector]
+    command: ["sh", "-lc", "cargo test --locked -p server mirror_sync_tests::a_new_push_mirror_sends_existing_history_without_a_new_commit -- --test-threads=1 && cargo test --locked -p server mirror_sync_tests::an_unavailable_push_host_is_retried_later_instead_of_lost -- --test-threads=1"]
   - id: architecture-conformance
     type: test
     contexts: [architecture/conformance]

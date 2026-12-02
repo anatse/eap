@@ -141,10 +141,14 @@ Git transport MUST передавать HTTPS secrets через askpass/credent
 Создание push или both зеркала MUST ставить в очередь начальную передачу существующих refs, не дожидаясь нового события репозитория. Неудачная передача MUST оставаться в очереди и повторяться с backoff; потеря из-за временной недоступности внешней системы MUST NOT считаться окончательной. События одного репозитория MAY коалесцироваться в одну работу.
 
 #### Scenario: Зеркало создано на репозиторий с историей
+<!-- acceptance: required -->
+<!-- verify: context=ci/mirror-push-queue; command=cargo test --locked -p server mirror_sync_tests::a_new_push_mirror_sends_existing_history_without_a_new_commit -->
 - **WHEN** администратор создаёт push-зеркало на непустой репозиторий
 - **THEN** внешний remote получает существующие ветки без нового коммита в платформе
 
 #### Scenario: Внешний хост недоступен
+<!-- acceptance: required -->
+<!-- verify: context=ci/mirror-push-queue; command=cargo test --locked -p server mirror_sync_tests::an_unavailable_push_host_is_retried_later_instead_of_lost -->
 - **WHEN** push не удался из-за временной ошибки
 - **THEN** работа остаётся в очереди и повторяется позже
 - **AND** её состояние видно в истории
