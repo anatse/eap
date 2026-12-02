@@ -329,9 +329,9 @@ impl PostgresAiReviewRuleRepository {
 }
 
 fn validate(config: &AiReviewRuleConfig) -> Result<()> {
-    if config.reviewers.is_empty() {
+    if config.trigger_mode == AiReviewTriggerMode::Title && config.reviewers.is_empty() {
         return Err(Error::InvalidInput(
-            "an AI review rule needs at least one reviewer".to_owned(),
+            "a title-triggered AI review rule needs at least one reviewer".to_owned(),
         ));
     }
     if config.reviewers.len() > MAX_REVIEWERS {
@@ -353,9 +353,15 @@ fn validate(config: &AiReviewRuleConfig) -> Result<()> {
             "the token budget must be positive".to_owned(),
         ));
     }
-    if config.enabled && (config.synthesizer_model.is_none() || config.token_budget.is_none()) {
+    if config.enabled && config.token_budget.is_none() {
+        return Err(Error::InvalidInput("an enabled AI review rule needs a positive token budget".to_owned()));
+    }
+    if config.enabled
+        && config.trigger_mode == AiReviewTriggerMode::Title
+        && config.synthesizer_model.is_none()
+    {
         return Err(Error::InvalidInput(
-            "an enabled AI review rule needs a synthesizer model and a token budget".to_owned(),
+            "a title-triggered AI review rule needs a synthesizer model".to_owned(),
         ));
     }
     Ok(())
