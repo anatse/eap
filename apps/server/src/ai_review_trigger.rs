@@ -245,12 +245,14 @@ async fn apply(deps: &AiReviewTriggerDeps<'_>, mr: &MergeRequest, head_hint: Opt
     };
     let active = selected_tag.is_some();
     let process_id = process.as_ref().map(|process| process.id);
+    let process_version = process.as_ref().map(|process| process.version);
     let generation = match deps.rules.observe_selection(
         repo_id,
         mr.id,
         rule.trigger_mode,
         selected_tag.as_deref(),
         process_id,
+        process_version,
         active,
     ).await {
         Ok(generation) => generation,
