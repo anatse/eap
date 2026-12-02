@@ -753,7 +753,7 @@ pub struct AgentGateway {
     /// process-wide shared state (this whole struct is cheap-cloned once
     /// per MCP session, `Arc` makes every clone see the same map). See
     /// [`try_acquire_validation_slot`] for the acquire/release mechanics.
-    validation_in_flight: Arc<Mutex<HashMap<String, ()>>>,
+    validation_in_flight: Arc<Mutex<HashMap<String, usize>>>,
     /// `None`: validation Jobs run on Kubernetes (see [`ValidationJobRunner`]).
     validation_job_runner: Option<ValidationJobRunner>,
     external_mcp_secret_resolver: Option<Arc<dyn ExternalMcpSecretResolver>>,
@@ -1414,7 +1414,7 @@ fn inject_credential(url: &str, token: &str) -> String {
     }
 }
 
-/// NF-1 (`tasks/new_features_plan.md`): holds one principal's slot in
+/// NF-1 (`tasks/new_features_plan.md`): holds one of a principal's slots in
 /// [`AgentGateway::validation_in_flight`] for as long as this guard is
 /// alive — released on drop, so every exit path out of
 /// `validate_proposed_change` (success, a mid-job error, an early `?`)
@@ -1422,28 +1422,37 @@ fn inject_credential(url: &str, token: &str) -> String {
 /// panic or a forgotten explicit release.
 struct InFlightGuard {
     subject: String,
-    in_flight: Arc<Mutex<HashMap<String, ()>>>,
+    in_flight: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.in_flight.lock().expect("validation_in_flight mutex poisoned").remove(&self.subject);
+        let mut in_flight = self.in_flight.lock().expect("validation_in_flight mutex poisoned");
+        if let Some(count) = in_flight.get_mut(&self.subject) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                in_flight.remove(&self.subject);
+            }
+        }
     }
 }
 
-/// Refuses a second concurrent `validate_proposed_change` for the same
-/// principal — a burst of calls from one caller should fail fast, not
-/// each independently consume a real Kubernetes Job's worth of cluster
-/// resources. `None` means the subject already holds the one slot it's
-/// allowed.
-fn try_acquire_validation_slot(in_flight: &Arc<Mutex<HashMap<String, ()>>>, subject: &str) -> Option<InFlightGuard> {
+/// Refuses a held validation beyond the configured per-principal limit —
+/// the same `validation.concurrent.operator_max_active` the durable quota
+/// reads, so the in-memory guard and the quota cannot disagree. `None`
+/// means the subject already holds `max_active` slots.
+fn try_acquire_validation_slot(
+    in_flight: &Arc<Mutex<HashMap<String, usize>>>,
+    subject: &str,
+    max_active: usize,
+) -> Option<InFlightGuard> {
     let mut guard = in_flight.lock().expect("validation_in_flight mutex poisoned");
-    if guard.contains_key(subject) {
-        None
-    } else {
-        guard.insert(subject.to_string(), ());
-        Some(InFlightGuard { subject: subject.to_string(), in_flight: Arc::clone(in_flight) })
+    let count = guard.entry(subject.to_string()).or_insert(0);
+    if *count >= max_active.max(1) {
+        return None;
     }
+    *count += 1;
+    Some(InFlightGuard { subject: subject.to_string(), in_flight: Arc::clone(in_flight) })
 }
 
 fn recover_validation_job_after_create_error(

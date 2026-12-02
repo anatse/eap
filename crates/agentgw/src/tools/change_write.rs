@@ -361,8 +361,9 @@ impl AgentGateway {
         // NF-1: refuse a second concurrent validation for this same principal before doing any real work (minting a credential).
         // Held by the caller for the rest of its call via RAII; the asynchronous start holds none, its limit is the durable quota.
         let validation_slot = if hold_slot {
-            Some(try_acquire_validation_slot(&self.validation_in_flight, subject)
-                .ok_or_else(|| McpError::invalid_request("a validation is already running for this principal; wait for it to finish before starting another", None))?)
+            let max_in_flight = usize::try_from(max_active_per_principal).unwrap_or(1).max(1);
+            Some(try_acquire_validation_slot(&self.validation_in_flight, subject, max_in_flight)
+                .ok_or_else(|| McpError::invalid_request(format!("the principal already holds {max_in_flight} concurrent validations; wait for one to finish before starting another"), None))?)
         } else {
             None
         };
