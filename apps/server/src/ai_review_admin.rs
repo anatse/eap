@@ -632,6 +632,7 @@ pub struct AiReviewReviewerResponse {
 #[derive(Debug, Serialize)]
 pub struct AiReviewRuleResponse {
     pub enabled: bool,
+    pub trigger_mode: String,
     pub sequence_mode: String,
     pub synthesizer_model: Option<String>,
     pub token_budget: Option<i64>,
