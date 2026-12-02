@@ -140,6 +140,10 @@ pub trait MirrorRepository: Send + Sync {
     /// happens to return at creation time.
     async fn list_mirrors_for_repo(&self, repo_id: RepoId) -> Result<Vec<MirrorConfig>>;
 
+    /// REQ-RMR-013: every mirror config for a page of repositories in one
+    /// query, so the repository list never asks the admin API once per row.
+    async fn list_mirrors_for_repos(&self, repo_ids: &[RepoId]) -> Result<Vec<MirrorConfig>>;
+
     /// Records the outcome of the most recent sync attempt for one real
     /// direction — `status` is a short human string (`"success"`,
     /// `"nothing"`, or `"error: <message>"`), not a closed enum: this is
@@ -414,6 +418,22 @@ impl MirrorRepository for PostgresMirrorRepository {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to list mirror configs for repo {repo_id}: {e}")))?;
+        rows.into_iter().map(row_to_config).collect()
+    }
+
+    async fn list_mirrors_for_repos(&self, repo_ids: &[RepoId]) -> Result<Vec<MirrorConfig>> {
+        if repo_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = repo_ids.iter().map(|repo_id| repo_id.as_uuid()).collect();
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, repo_id, direction, remote_url, credentials_secret_id, last_pull_status, last_pull_synced_at, last_push_status, last_push_synced_at, consecutive_failures, created_at \
+             FROM mirror_config WHERE repo_id = ANY($1) ORDER BY repo_id, id",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to list mirror configs for {} repositories: {e}", repo_ids.len())))?;
         rows.into_iter().map(row_to_config).collect()
     }
 
@@ -812,6 +832,26 @@ mod tests {
         assert!(work[0].1 <= now, "the earlier due time wins");
         let claimed = mirrors.claim_due_pull_work(now, now + Duration::minutes(5), 8).await.unwrap();
         assert_eq!(claimed.iter().filter(|item| item.mirror.id == id).count(), 1);
+    }
+
+    /// REQ-RMR-013: the repository list resolves every visible mirror in one
+    /// bulk call, scoped to the ids it asked for.
+    #[tokio::test]
+    async fn list_mirrors_for_repos_is_one_bulk_query_scoped_to_the_page() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_a = a_repo(&pool).await;
+        let repo_b = a_repo(&pool).await;
+        let repo_c = a_repo(&pool).await;
+        let mirrors = PostgresMirrorRepository::new(pool.clone());
+        let a_id = Uuid::new_v4();
+        let b_id = Uuid::new_v4();
+        mirrors.create_mirror(a_id, repo_a, MirrorDirection::Pull, "https://example.invalid/a.git", None).await.unwrap();
+        mirrors.create_mirror(b_id, repo_b, MirrorDirection::Push, "https://example.invalid/b.git", None).await.unwrap();
+
+        let page = mirrors.list_mirrors_for_repos(&[repo_a, repo_b, repo_c]).await.unwrap();
+        assert_eq!(page.iter().filter(|mirror| mirror.repo_id == repo_a || mirror.repo_id == repo_b).count(), 2);
+        assert!(page.iter().all(|mirror| mirror.repo_id == repo_a || mirror.repo_id == repo_b), "the query is scoped to the page");
+        assert!(mirrors.list_mirrors_for_repos(&[]).await.unwrap().is_empty());
     }
 
 }

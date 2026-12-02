@@ -174,6 +174,11 @@ tasks:
     contexts: [ci/mirror-manual-sync]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "mirror_sync_tests::a_manual_sync_is_idempotent_and_lands_in_history_once", "--", "--test-threads=1"]
+  - id: mirror-list-summary
+    type: test
+    contexts: [ci/mirror-list-summary]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "mirror_sync_tests::the_repository_list_carries_the_mirror_summary_in_bulk", "--", "--test-threads=1"]
   - id: architecture-conformance
     type: test
     contexts: [architecture/conformance]

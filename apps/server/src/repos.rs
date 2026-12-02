@@ -143,6 +143,26 @@ pub struct RepoResponse {
     /// `path` alone is the repository's own name and does not resolve; set only by `get_repo`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clone_path: Option<String>,
+    /// REQ-RMR-013: the mirror summary the repository list needs, resolved in
+    /// one bulk query for the whole page. `None` means "no mirror"; it never
+    /// carries the remote URL or any credential value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<RepoMirrorSummary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RepoMirrorSummary {
+    pub mirrors: Vec<RepoMirrorEntry>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RepoMirrorEntry {
+    pub mirror_id: Uuid,
+    pub direction: String,
+    pub last_pull_status: Option<String>,
+    pub last_pull_synced_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_push_status: Option<String>,
+    pub last_push_synced_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl From<metadata::Repository> for RepoResponse {
@@ -160,6 +180,7 @@ impl From<metadata::Repository> for RepoResponse {
             description: repository.description,
             default_branch: None,
             clone_path: None,
+            mirror: None,
         }
     }
 }
@@ -914,6 +935,30 @@ pub async fn list_repos(State(state): State<AppState>, headers: HeaderMap, Query
             // worth logging, not worth failing the whole listing over.
             tracing::error!(error = %e, "failed to look up real repository last-activity times; list_repos falling back to created_at for all rows");
         }
+    }
+
+    // REQ-RMR-013: one bulk query for the whole page. Never the admin-only
+    // per-mirror route once per row, and never the remote URL or a secret.
+    match state.mirrors.list_mirrors_for_repos(&visible_ids).await {
+        Ok(configs) => {
+            let mut by_repo: std::collections::HashMap<Uuid, Vec<RepoMirrorEntry>> = std::collections::HashMap::new();
+            for mirror in configs {
+                by_repo.entry(mirror.repo_id.as_uuid()).or_default().push(RepoMirrorEntry {
+                    mirror_id: mirror.id,
+                    direction: mirror.direction.as_str().to_string(),
+                    last_pull_status: mirror.last_pull_status,
+                    last_pull_synced_at: mirror.last_pull_synced_at,
+                    last_push_status: mirror.last_push_status,
+                    last_push_synced_at: mirror.last_push_synced_at,
+                });
+            }
+            for repo in &mut repos {
+                if let Some(mirrors) = by_repo.remove(&repo.id) {
+                    repo.mirror = Some(RepoMirrorSummary { mirrors });
+                }
+            }
+        }
+        Err(e) => return error_response(e),
     }
 
     Json(repos).into_response()

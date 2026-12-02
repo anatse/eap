@@ -182,10 +182,14 @@ Git transport MUST передавать HTTPS secrets через askpass/credent
 Список репозиториев MUST показывать, подключено ли к репозиторию зеркало, его направление(я), статус по каждому направлению и время последней попытки, получая сводку вместе со списком, а не отдельным запросом на строку. Сводка MUST NOT содержать remote URL и значения секретов; расширенные данные зеркала остаются администратору. Отсутствие зеркала и «никогда не синхронизировалось» MUST отличаться от успешной синхронизации. Детали MUST открываться из списка без перехода в админский раздел.
 
 #### Scenario: Репозиторий с зеркалом в списке
+<!-- acceptance: required -->
+<!-- verify: context=ci/mirror-list-summary; command=cargo test --locked -p server mirror_sync_tests::the_repository_list_carries_the_mirror_summary_in_bulk -->
 - **WHEN** читатель открывает список репозиториев организации
 - **THEN** у репозитория с зеркалом видно направление и статус последней синхронизации
 - **AND** можно раскрыть сводку и перейти к истории
 
 #### Scenario: Репозиторий без зеркала
+<!-- acceptance: required -->
+<!-- verify: context=ci/mirror-list-summary; command=cargo test --locked -p server mirror_sync_tests::the_repository_list_carries_the_mirror_summary_in_bulk -->
 - **WHEN** у репозитория нет зеркала
 - **THEN** список не показывает бейдж зеркала и не делает отдельный запрос за ним

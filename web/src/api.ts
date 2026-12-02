@@ -20,6 +20,23 @@ export interface RepoSummary {
   /// the newest real ref update for a repo something has pushed to,
   /// falling back to creation time for one nothing has.
   updated_at: string;
+  /// REQ-RMR-013: bulk mirror summary from the same list response. Absent
+  /// means the repository has no mirror; the remote URL and secrets are never
+  /// part of it.
+  mirror?: RepoMirrorSummary;
+}
+
+export interface RepoMirrorSummary {
+  mirrors: RepoMirrorEntry[];
+}
+
+export interface RepoMirrorEntry {
+  mirror_id: string;
+  direction: string;
+  last_pull_status?: string;
+  last_pull_synced_at?: string;
+  last_push_status?: string;
+  last_push_synced_at?: string;
 }
 
 export interface TreeEntry {
