@@ -2028,6 +2028,25 @@ export async function saveOrgAiReviewProcess(orgId: string, process: AiReviewPro
   return (await res.json()) as AiReviewProcess;
 }
 
+export interface AiReviewDataPolicy {
+  configured: boolean;
+  provider_ids: string[];
+  allowed_regions: string[];
+  updated_by?: string | null;
+  updated_at?: string | null;
+}
+
+export async function getOrgAiReviewDataPolicy(orgId: string): Promise<AiReviewDataPolicy> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/ai-review-data-policy`), "GET organization AI review data policy");
+  return (await res.json()) as AiReviewDataPolicy;
+}
+
+export async function saveOrgAiReviewDataPolicy(orgId: string, policy: Pick<AiReviewDataPolicy, "provider_ids" | "allowed_regions">): Promise<AiReviewDataPolicy> {
+  const res = await apiMutate(`/orgs/${orgId}/ai-review-data-policy`, "PUT", policy);
+  await expectOk(res, "PUT organization AI review data policy");
+  return (await res.json()) as AiReviewDataPolicy;
+}
+
 export interface AiReviewPresetProfile {
   id: string;
   slug: string;

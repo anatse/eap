@@ -62,29 +62,126 @@ impl GatewayAiReviewExecutor {
     }
 }
 
-/// The rule names a model, the gateway addresses a deployment. A UUID is taken as the deployment id
-/// itself (tests and a caller that has one); anything else is a deployment slug in the catalog.
-/// shortcut: the slug lookup is platform-wide, so two organizations with the same deployment slug
-/// resolve to the newest one; resolve within the run's organization when that ambiguity is real.
-async fn resolve_deployment(pool: &PgPool, model: &str) -> Result<uuid::Uuid, String> {
-    if let Ok(id) = uuid::Uuid::parse_str(model.trim()) {
-        return Ok(id);
+/// Resolves the deployment within the MR repository's organization and fails closed unless its
+/// provider and declared data region are allowed by that organization's current policy.
+pub(crate) async fn resolve_deployment(
+    pool: &PgPool,
+    repo_id: RepoId,
+    model: &str,
+) -> Result<(uuid::Uuid, uuid::Uuid, String), String> {
+    let org_id: Option<uuid::Uuid> = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1")
+        .bind(repo_id.as_uuid())
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| format!("the review organization could not be read: {error}"))?
+        .flatten();
+    let org_id = org_id.ok_or_else(|| "managed review requires an organization-owned repository".to_owned())?;
+    let deployment_id = uuid::Uuid::parse_str(model.trim()).ok();
+    let deployment: Option<(uuid::Uuid, serde_json::Value)> = if let Some(deployment_id) = deployment_id {
+        sqlx::query_as(
+            "SELECT e.id, v.body FROM catalog_entity e \
+             JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version \
+             WHERE e.org_id = $1 AND e.kind = 'deployment' AND e.id = $2",
+        )
+        .bind(org_id)
+        .bind(deployment_id)
+        .fetch_optional(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT e.id, v.body FROM catalog_entity e \
+             JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version \
+             WHERE e.org_id = $1 AND e.kind = 'deployment' AND e.slug = $2",
+        )
+        .bind(org_id)
+        .bind(model.trim())
+        .fetch_optional(pool)
+        .await
     }
-    let id: Option<uuid::Uuid> = sqlx::query_scalar(
-        "SELECT id FROM catalog_entity WHERE kind = 'deployment' AND slug = $1 ORDER BY current_version DESC LIMIT 1",
+    .map_err(|error| format!("the organization model catalog could not be read: {error}"))?;
+    let (deployment_id, deployment_body) = deployment
+        .ok_or_else(|| "the selected review deployment does not belong to the repository organization".to_owned())?;
+    if deployment_body.get("enabled").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err("the selected review deployment is disabled".to_owned());
+    }
+    let provider_slug = deployment_body
+        .get("provider")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "the review deployment has no provider".to_owned())?;
+    let provider: Option<(uuid::Uuid, serde_json::Value)> = sqlx::query_as(
+        "SELECT e.id, v.body FROM catalog_entity e \
+         JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version \
+         WHERE e.org_id = $1 AND e.kind = 'provider' AND e.slug = $2",
     )
-    .bind(model.trim())
+    .bind(org_id)
+    .bind(provider_slug)
     .fetch_optional(pool)
     .await
-    .map_err(|error| format!("the model catalog could not be read: {error}"))?;
-    id.ok_or_else(|| format!("no deployment {model:?} in the model catalog"))
+    .map_err(|error| format!("the organization provider catalog could not be read: {error}"))?;
+    let (provider_id, provider_body) = provider.ok_or_else(|| "the review provider is missing".to_owned())?;
+    if provider_body.get("enabled").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err("the review provider is disabled".to_owned());
+    }
+    let region = provider_body
+        .get("data_residency")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "the review provider has no declared data residency".to_owned())?;
+    let policy: Option<(Vec<String>,)> = sqlx::query_as(
+        "SELECT allowed_regions FROM ai_review_data_policy WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| format!("the organization review policy could not be read: {error}"))?;
+    let Some((allowed_regions,)) = policy else {
+        return Err("the organization has no AI review data policy".to_owned());
+    };
+    if !allowed_regions.iter().any(|allowed| allowed == region) {
+        return Err("the review provider data residency is not allowed".to_owned());
+    }
+    let provider_allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM ai_review_allowed_provider WHERE org_id = $1 AND provider_id = $2)",
+    )
+    .bind(org_id)
+    .bind(provider_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| format!("the organization review provider allowlist could not be read: {error}"))?;
+    if !provider_allowed {
+        return Err("the review provider is not allowed by the organization".to_owned());
+    }
+    Ok((deployment_id, provider_id, region.to_owned()))
 }
 
 #[async_trait]
 impl AiReviewExecutor for GatewayAiReviewExecutor {
-    async fn execute(&self, request: &Value) -> Result<String, String> {
+    async fn authorize(&self, repo_id: RepoId, model: &str) -> Result<(), String> {
+        resolve_deployment(&self.pool, repo_id, model).await.map(|_| ())
+    }
+
+    async fn execute(
+        &self,
+        run_id: uuid::Uuid,
+        repo_id: RepoId,
+        request: &Value,
+        redacted_values: usize,
+    ) -> Result<String, String> {
         let model = request["model"].as_str().unwrap_or_default();
-        let deployment_id = resolve_deployment(&self.pool, model).await?;
+        let (deployment_id, provider_id, data_residency) =
+            resolve_deployment(&self.pool, repo_id, model).await?;
+        let audit_payload = serde_json::json!({
+            "run_id": run_id,
+            "repo_id": repo_id.as_uuid(),
+            "deployment_id": deployment_id,
+            "provider_id": provider_id,
+            "data_residency": data_residency,
+            "redacted_values": redacted_values,
+        });
+        sqlx::query("INSERT INTO audit_event (event_type, payload) VALUES ('managed-review-model-call', $1)")
+            .bind(audit_payload)
+            .execute(&self.pool)
+            .await
+            .map_err(|_| "the model-call audit could not be recorded; refusing the provider request".to_owned())?;
         let origin = "ai_review";
         let operation_id = uuid::Uuid::new_v4();
         let response = self
@@ -167,6 +264,21 @@ pub(crate) async fn drain_one(
     };
     if !rule.enabled {
         return cancel(deps, &run, "the AI review rule is disabled").await;
+    }
+    let models = rule
+        .reviewers
+        .iter()
+        .map(|reviewer| reviewer.model.as_str())
+        .chain(rule.synthesizer_model.iter().map(String::as_str));
+    for model in models {
+        if let Err(reason) = deps.executor.authorize(run.repo_id, model).await {
+            return cancel(
+                deps,
+                &run,
+                &format!("the run is not admitted by the current provider policy: {reason}"),
+            )
+            .await;
+        }
     }
     let mr = deps.merge_requests.get(run.mr_id).await?;
     if mr.target_repo_id != run.repo_id {
@@ -252,7 +364,7 @@ pub(crate) async fn drain_one(
         diff: &rendered,
     };
     let outcome =
-        match run_review(&rule, deps.executor, &subject, AiReviewLimits::production()).await {
+        match run_review(&rule, run.id, run.repo_id, deps.executor, &subject, AiReviewLimits::production()).await {
             Ok(outcome) => outcome,
             Err(failure) => return fail(deps, &run, &failure.to_string()).await,
         };
@@ -387,7 +499,7 @@ pub(crate) fn spawn(state: crate::AppState) {
                     tracing::info!(%run_id, %comment_id, "AI review run published")
                 }
                 Ok(AiReviewDrainOutcome::Refused { run_id, reason }) => {
-                    tracing::info!(%run_id, %reason, "AI review run refused; nothing was published")
+                    tracing::info!(%run_id, %reason, "AI review run refused")
                 }
                 Ok(AiReviewDrainOutcome::Failed { run_id, reason }) => {
                     tracing::warn!(%run_id, %reason, "AI review run failed")

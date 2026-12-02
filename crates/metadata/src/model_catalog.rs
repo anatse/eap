@@ -164,6 +164,8 @@ struct ProviderBody {
     secret_ref: SecretRefBody,
     external: bool,
     enabled: bool,
+    #[serde(default)]
+    data_residency: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -843,6 +845,9 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             }
             if !(body.base_url.starts_with("http://") || body.base_url.starts_with("https://")) {
                 return Err(invalid("provider base_url must be an http(s) URL"));
+            }
+            if body.data_residency.as_deref().is_some_and(|region| !crate::ai_review_policy::valid_region(region)) {
+                return Err(invalid("provider data_residency must be a canonical region identifier"));
             }
             non_empty("secret_ref.store", &body.secret_ref.store)?;
             non_empty("secret_ref.name", &body.secret_ref.name)?;

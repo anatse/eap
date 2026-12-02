@@ -18,6 +18,7 @@ import {
 import { useRoleStatuses } from "@/components/models/useRoleStatuses";
 import { OrgBranchProtectionDefaultsPanel } from "@/components/OrgBranchProtectionDefaultsPanel";
 import { OrgAiReviewProcessesPanel } from "@/components/OrgAiReviewProcessesPanel";
+import { OrgAiReviewDataPolicyPanel } from "@/components/OrgAiReviewDataPolicyPanel";
 import { OrgReposPanel } from "@/components/OrgReposPanel";
 import { OrgRunJournalPanel } from "@/components/OrgRunJournalPanel";
 import { OrgValidationsPanel } from "@/components/OrgValidationsPanel";
@@ -222,6 +223,7 @@ export function OrgDetailPage() {
       {org && tab === "review" && (
         <Card className="max-w-4xl p-4">
           <OrgAiReviewProcessesPanel orgId={org.id} />
+          <OrgAiReviewDataPolicyPanel orgId={org.id} />
         </Card>
       )}
 

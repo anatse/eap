@@ -39,6 +39,7 @@ pub mod agent_catalog;
 pub mod agent_run_feedback;
 pub mod agent_write_trace_policy;
 pub mod ai_review;
+pub mod ai_review_policy;
 pub mod ai_review_follow_up;
 pub mod ai_review_reviewer;
 pub mod ai_review_summary;

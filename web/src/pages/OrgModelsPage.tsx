@@ -766,6 +766,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [advisorDeployment, setAdvisorDeployment] = useState(text(body, "advisor_deployment"));
   const [providerRetryDelay, setProviderRetryDelay] = useState(String(num(body, "provider_retry_delay_seconds", 300)));
   const [baseUrl, setBaseUrl] = useState(text(body, "base_url"));
+  const [dataResidency, setDataResidency] = useState(text(body, "data_residency"));
   const existingRef = body.secret_ref as { store?: string; name?: string } | undefined;
   const [keyMode, setKeyMode] = useState<"new" | "reference">(existingRef && existingRef.store !== "platform" ? "reference" : "new");
   const [apiKey, setApiKey] = useState("");
@@ -875,7 +876,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
         } else {
           secretRef = { store: refStore, name: refName, version: 1 };
         }
-        next = { display_name: displayName, kind: "openai-compatible", base_url: baseUrl, secret_ref: secretRef, external, enabled };
+        next = { display_name: displayName, kind: "openai-compatible", base_url: baseUrl, secret_ref: secretRef, external, enabled, ...(dataResidency.trim() ? { data_residency: dataResidency.trim().toLowerCase() } : {}) };
       } else if (kind === "deployment") {
         if (tokenBudgetEnabled && !validTokenBudget) {
           setError(t("org_models.budget_validation"));
@@ -996,6 +997,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
             <>
               <Field label={t("org_models.display_name")}><Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} /></Field>
               <Field label={t("org_models.base_url")}><Input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="http://qwen-ollama:11434/v1" /></Field>
+              <Field label={t("org_models.data_residency")} hint={t("org_models.data_residency_hint")}><Input value={dataResidency} onChange={(e) => setDataResidency(e.target.value)} placeholder="eu-west" /></Field>
               {external && <Alert variant="destructive"><AlertCircle /><AlertDescription>{t("org_models.external_warning")}</AlertDescription></Alert>}
               <div className="flex gap-4 text-sm">
                 <label className="flex items-center gap-1.5"><input type="radio" checked={keyMode === "new"} onChange={() => setKeyMode("new")} />{t("org_models.key_mode_new")}</label>
