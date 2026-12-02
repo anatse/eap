@@ -571,25 +571,50 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         mr_id: Uuid,
         marker_present: bool,
     ) -> Result<AiReviewGeneration> {
+        self.observe_selection(
+            repo_id,
+            mr_id,
+            AiReviewTriggerMode::Title,
+            marker_present.then_some("AI Review"),
+            None,
+            marker_present,
+        ).await
+    }
+
+    async fn observe_selection(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        trigger_mode: AiReviewTriggerMode,
+        selected_tag: Option<&str>,
+        process_id: Option<Uuid>,
+        active: bool,
+    ) -> Result<AiReviewGeneration> {
         let (generation, marker_present): (i64, bool) = sqlx::query_as(
-            "INSERT INTO ai_review_generation (repo_id, mr_id, generation, marker_present) \
-             VALUES ($1, $2, CASE WHEN $3 THEN 1 ELSE 0 END, $3) \
+            "INSERT INTO ai_review_generation (repo_id, mr_id, generation, marker_present, trigger_mode, selected_tag, process_id) \
+             VALUES ($1, $2, CASE WHEN $7 THEN 1 ELSE 0 END, $7, $3, $4, $5) \
              ON CONFLICT (repo_id, mr_id) DO UPDATE SET \
-               generation = ai_review_generation.generation + \
-                 CASE WHEN EXCLUDED.marker_present AND NOT ai_review_generation.marker_present THEN 1 ELSE 0 END, \
-               marker_present = EXCLUDED.marker_present, updated_at = now() \
+               generation = ai_review_generation.generation + CASE WHEN EXCLUDED.marker_present AND ( \
+                 NOT ai_review_generation.marker_present OR \
+                 ai_review_generation.trigger_mode <> EXCLUDED.trigger_mode OR \
+                 ai_review_generation.selected_tag IS DISTINCT FROM EXCLUDED.selected_tag OR \
+                 ai_review_generation.process_id IS DISTINCT FROM EXCLUDED.process_id \
+               ) THEN 1 ELSE 0 END, \
+               marker_present = EXCLUDED.marker_present, trigger_mode = EXCLUDED.trigger_mode, \
+               selected_tag = EXCLUDED.selected_tag, process_id = EXCLUDED.process_id, updated_at = now() \
              RETURNING generation, marker_present",
         )
         .bind(repo_id.as_uuid())
         .bind(mr_id)
-        .bind(marker_present)
+        .bind(trigger_mode.as_str())
+        .bind(selected_tag)
+        .bind(process_id)
+        .bind(active)
+        .bind(active)
         .fetch_one(&self.pool)
         .await
-        .map_err(|e| Error::Other(format!("failed to record the AI review marker: {e}")))?;
-        Ok(AiReviewGeneration {
-            generation,
-            marker_present,
-        })
+        .map_err(|e| Error::Other(format!("failed to record the AI review selection: {e}")))?;
+        Ok(AiReviewGeneration { generation, marker_present })
     }
 
     async fn enqueue_run(
