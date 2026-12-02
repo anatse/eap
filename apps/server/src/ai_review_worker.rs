@@ -21,12 +21,14 @@ use async_trait::async_trait;
 use common::{Error, RepoId};
 use git::{DiffLineKind, GitBackend, TreeDiff};
 use metadata::{
-    AgentTaskRepository, AiReviewFollowUpRepository, AiReviewRuleRepository, AiReviewRun, AiReviewRunState, AiReviewSummaryRepository, CommitCommentRepository, MergeRequestRepository,
-    MergeRequestStatus, PostgresAiReviewFollowUpRepository, PostgresAiReviewRuleRepository, PostgresAiReviewSummaryRepository,
+    AgentTaskRepository, AiReviewFollowUpRepository, AiReviewRuleRepository, AiReviewRun,
+    AiReviewRunState, AiReviewSummaryRepository, CommitCommentRepository, MergeRequestRepository,
+    MergeRequestStatus, PostgresAiReviewFollowUpRepository, PostgresAiReviewRuleRepository,
+    PostgresAiReviewSummaryRepository,
 };
 use serde_json::Value;
-use std::time::Duration;
 use sqlx::PgPool;
+use std::time::Duration;
 
 /// A run left `running` longer than this is treated as a crashed attempt and claimed again.
 const CLAIM_STALE_AFTER_SECONDS: i64 = 600;
@@ -46,8 +48,17 @@ pub(crate) struct GatewayAiReviewExecutor {
 }
 
 impl GatewayAiReviewExecutor {
-    pub(crate) fn new(base_url: impl Into<String>, service_token: impl Into<String>, pool: PgPool) -> Self {
-        Self { client: reqwest::Client::new(), base_url: base_url.into().trim_end_matches('/').to_owned(), service_token: service_token.into(), pool }
+    pub(crate) fn new(
+        base_url: impl Into<String>,
+        service_token: impl Into<String>,
+        pool: PgPool,
+    ) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            service_token: service_token.into(),
+            pool,
+        }
     }
 }
 
@@ -85,11 +96,24 @@ impl AiReviewExecutor for GatewayAiReviewExecutor {
             .await
             .map_err(|error| format!("the model gateway could not be reached: {error}"))?;
         let status = response.status();
-        let body: Value = response.json().await.map_err(|error| format!("the model gateway answer is not JSON: {error}"))?;
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|error| format!("the model gateway answer is not JSON: {error}"))?;
         if !status.is_success() {
-            return Err(format!("the model gateway answered {status}: {}", body.get("error").cloned().unwrap_or(Value::Null)));
+            return Err(format!(
+                "the model gateway answered {status}: {}",
+                body.get("error").cloned().unwrap_or(Value::Null)
+            ));
         }
-        body["choices"][0]["message"]["content"].as_str().map(str::to_owned).ok_or_else(|| "the model gateway answer has no message content".to_owned())
+        body.get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("message"))
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "the model gateway answer has no message content".to_owned())
     }
 }
 
@@ -113,14 +137,29 @@ pub(crate) struct AiReviewWorkerDeps<'a> {
 #[derive(Debug)]
 pub(crate) enum AiReviewDrainOutcome {
     Nothing,
-    Published { run_id: uuid::Uuid, comment_id: uuid::Uuid },
-    Refused { run_id: uuid::Uuid, reason: String },
-    Failed { run_id: uuid::Uuid, reason: String },
+    Published {
+        run_id: uuid::Uuid,
+        comment_id: uuid::Uuid,
+    },
+    Refused {
+        run_id: uuid::Uuid,
+        reason: String,
+    },
+    Failed {
+        run_id: uuid::Uuid,
+        reason: String,
+    },
 }
 
 /// One pass over the queue: claims at most one run and takes it to a terminal state.
-pub(crate) async fn drain_one(deps: &AiReviewWorkerDeps<'_>) -> Result<AiReviewDrainOutcome, Error> {
-    let Some(run) = deps.runs.claim_run(deps.repo, CLAIM_STALE_AFTER_SECONDS).await? else {
+pub(crate) async fn drain_one(
+    deps: &AiReviewWorkerDeps<'_>,
+) -> Result<AiReviewDrainOutcome, Error> {
+    let Some(run) = deps
+        .runs
+        .claim_run(deps.repo, CLAIM_STALE_AFTER_SECONDS)
+        .await?
+    else {
         return Ok(AiReviewDrainOutcome::Nothing);
     };
     let Some(rule) = deps.runs.get_rule(run.repo_id).await? else {
@@ -131,42 +170,97 @@ pub(crate) async fn drain_one(deps: &AiReviewWorkerDeps<'_>) -> Result<AiReviewD
     }
     let mr = deps.merge_requests.get(run.mr_id).await?;
     if mr.target_repo_id != run.repo_id {
-        return cancel(deps, &run, "the run's merge request belongs to another repository").await;
+        return cancel(
+            deps,
+            &run,
+            "the run's merge request belongs to another repository",
+        )
+        .await;
     }
     if mr.status != MergeRequestStatus::Open {
         return cancel(deps, &run, "the merge request is not open").await;
     }
     if !title_carries_marker(&mr.title) {
-        return cancel(deps, &run, "the merge request title no longer carries the AI Review marker").await;
+        return cancel(
+            deps,
+            &run,
+            "the merge request title no longer carries the AI Review marker",
+        )
+        .await;
     }
-    let source = match resolve_branch_tip(deps.git_backend, mr.source_repo_id, &mr.source_branch).await {
-        Ok(oid) => oid,
-        Err(error) => return fail(deps, &run, &format!("the source branch cannot be resolved: {error}")).await,
-    };
+    let source =
+        match resolve_branch_tip(deps.git_backend, mr.source_repo_id, &mr.source_branch).await {
+            Ok(oid) => oid,
+            Err(error) => {
+                return fail(
+                    deps,
+                    &run,
+                    &format!("the source branch cannot be resolved: {error}"),
+                )
+                .await;
+            }
+        };
     if source.as_str() != run.head_sha {
         // A newer head has its own run queued (the trigger enqueues it); this one reviews a state
         // that is not the merge request any more.
-        return cancel(deps, &run, "the merge request head moved since this run was queued").await;
+        return cancel(
+            deps,
+            &run,
+            "the merge request head moved since this run was queued",
+        )
+        .await;
     }
-    let target = match resolve_branch_tip(deps.git_backend, mr.target_repo_id, &mr.target_branch).await {
+    let target =
+        match resolve_branch_tip(deps.git_backend, mr.target_repo_id, &mr.target_branch).await {
+            Ok(oid) => oid,
+            Err(error) => {
+                return fail(
+                    deps,
+                    &run,
+                    &format!("the target branch cannot be resolved: {error}"),
+                )
+                .await;
+            }
+        };
+    let base = match deps
+        .git_backend
+        .merge_base(mr.target_repo_id, target, source.clone(), None)
+        .await
+    {
         Ok(oid) => oid,
-        Err(error) => return fail(deps, &run, &format!("the target branch cannot be resolved: {error}")).await,
+        Err(error) => {
+            return fail(
+                deps,
+                &run,
+                &format!("the merge base cannot be resolved: {error}"),
+            )
+            .await;
+        }
     };
-    let base = match deps.git_backend.merge_base(mr.target_repo_id, target, source.clone(), None).await {
-        Ok(oid) => oid,
-        Err(error) => return fail(deps, &run, &format!("the merge base cannot be resolved: {error}")).await,
-    };
-    let diff = match deps.git_backend.diff_tree(mr.target_repo_id, base, source, git::DiffBudget::default()).await {
+    let diff = match deps
+        .git_backend
+        .diff_tree(mr.target_repo_id, base, source, git::DiffBudget::default())
+        .await
+    {
         Ok(diff) => diff,
         Err(error) => return fail(deps, &run, &format!("the diff cannot be read: {error}")).await,
     };
     let rendered = render_diff(&diff);
-    let subject = AiReviewSubject { title: &mr.title, description: &mr.description, diff: &rendered };
-    let outcome = match run_review(&rule, deps.executor, &subject, AiReviewLimits::production()).await {
-        Ok(outcome) => outcome,
-        Err(failure) => return fail(deps, &run, &failure.to_string()).await,
+    let subject = AiReviewSubject {
+        title: &mr.title,
+        description: &mr.description,
+        diff: &rendered,
     };
-    let reviewers: Vec<(i16, &str)> = outcome.reviewers.iter().map(|reviewer| (reviewer.position, reviewer.text.as_str())).collect();
+    let outcome =
+        match run_review(&rule, deps.executor, &subject, AiReviewLimits::production()).await {
+            Ok(outcome) => outcome,
+            Err(failure) => return fail(deps, &run, &failure.to_string()).await,
+        };
+    let reviewers: Vec<(i16, &str)> = outcome
+        .reviewers
+        .iter()
+        .map(|reviewer| (reviewer.position, reviewer.text.as_str()))
+        .collect();
     let (findings, _rejected) = validate_and_reject(&reviewers, &diff);
     let publish_deps = AiReviewPublishDeps {
         runs: deps.runs,
@@ -177,20 +271,52 @@ pub(crate) async fn drain_one(deps: &AiReviewWorkerDeps<'_>) -> Result<AiReviewD
         agent_tasks: deps.agent_tasks,
         follow_ups: deps.follow_ups,
     };
-    match publish_review(&publish_deps, run.id, &mr.author_subject, &findings, deps.follow_up_allowed).await? {
-        AiReviewPublishOutcome::Published(summary) => Ok(AiReviewDrainOutcome::Published { run_id: run.id, comment_id: summary.comment_id }),
-        AiReviewPublishOutcome::Refused { reason } => Ok(AiReviewDrainOutcome::Refused { run_id: run.id, reason }),
+    match publish_review(
+        &publish_deps,
+        run.id,
+        &mr.author_subject,
+        &findings,
+        deps.follow_up_allowed,
+    )
+    .await?
+    {
+        AiReviewPublishOutcome::Published(summary) => Ok(AiReviewDrainOutcome::Published {
+            run_id: run.id,
+            comment_id: summary.comment_id,
+        }),
+        AiReviewPublishOutcome::Refused { reason } => Ok(AiReviewDrainOutcome::Refused {
+            run_id: run.id,
+            reason,
+        }),
     }
 }
 
-async fn cancel(deps: &AiReviewWorkerDeps<'_>, run: &AiReviewRun, reason: &str) -> Result<AiReviewDrainOutcome, Error> {
-    deps.runs.set_run_state(run.id, None, AiReviewRunState::Cancelled).await?;
-    Ok(AiReviewDrainOutcome::Refused { run_id: run.id, reason: reason.to_owned() })
+async fn cancel(
+    deps: &AiReviewWorkerDeps<'_>,
+    run: &AiReviewRun,
+    reason: &str,
+) -> Result<AiReviewDrainOutcome, Error> {
+    deps.runs
+        .set_run_state(run.id, None, AiReviewRunState::Cancelled)
+        .await?;
+    Ok(AiReviewDrainOutcome::Refused {
+        run_id: run.id,
+        reason: reason.to_owned(),
+    })
 }
 
-async fn fail(deps: &AiReviewWorkerDeps<'_>, run: &AiReviewRun, reason: &str) -> Result<AiReviewDrainOutcome, Error> {
-    deps.runs.set_run_state(run.id, None, AiReviewRunState::Failed).await?;
-    Ok(AiReviewDrainOutcome::Failed { run_id: run.id, reason: reason.to_owned() })
+async fn fail(
+    deps: &AiReviewWorkerDeps<'_>,
+    run: &AiReviewRun,
+    reason: &str,
+) -> Result<AiReviewDrainOutcome, Error> {
+    deps.runs
+        .set_run_state(run.id, None, AiReviewRunState::Failed)
+        .await?;
+    Ok(AiReviewDrainOutcome::Failed {
+        run_id: run.id,
+        reason: reason.to_owned(),
+    })
 }
 
 /// The diff as the reviewers read it: every new-side line carries its number, so an anchor the
@@ -200,7 +326,10 @@ pub(crate) fn render_diff(diff: &TreeDiff) -> String {
     for file in &diff.files {
         out.push_str(&format!("--- a/{}\n+++ b/{}\n", file.path, file.path));
         for hunk in &file.hunks {
-            out.push_str(&format!("@@ -{},{} +{},{} @@\n", hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines));
+            out.push_str(&format!(
+                "@@ -{},{} +{},{} @@\n",
+                hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+            ));
             let mut new_line = hunk.new_start;
             for line in &hunk.lines {
                 let prefix = match line.kind {
@@ -227,8 +356,14 @@ pub(crate) fn render_diff(diff: &TreeDiff) -> String {
 /// The production drain: one pass every idle interval, using the configured model gateway. Without
 /// a gateway no reviewer can run, so the task is not started at all (the runs wait in the queue).
 pub(crate) fn spawn(state: crate::AppState) {
-    let Some(gateway) = state.model_gateway.clone() else { return };
-    let executor = GatewayAiReviewExecutor::new(gateway.base_url, gateway.service_token, state.db_pool.clone());
+    let Some(gateway) = state.model_gateway.clone() else {
+        return;
+    };
+    let executor = GatewayAiReviewExecutor::new(
+        gateway.base_url,
+        gateway.service_token,
+        state.db_pool.clone(),
+    );
     tokio::spawn(async move {
         loop {
             let runs = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
@@ -248,7 +383,15 @@ pub(crate) fn spawn(state: crate::AppState) {
             };
             match drain_one(&deps).await {
                 Ok(AiReviewDrainOutcome::Nothing) => tokio::time::sleep(DRAIN_IDLE).await,
-                Ok(outcome) => tracing::info!(?outcome, "AI review run drained"),
+                Ok(AiReviewDrainOutcome::Published { run_id, comment_id }) => {
+                    tracing::info!(%run_id, %comment_id, "AI review run published")
+                }
+                Ok(AiReviewDrainOutcome::Refused { run_id, reason }) => {
+                    tracing::info!(%run_id, %reason, "AI review run refused")
+                }
+                Ok(AiReviewDrainOutcome::Failed { run_id, reason }) => {
+                    tracing::warn!(%run_id, %reason, "AI review run failed")
+                }
                 Err(error) => {
                     tracing::warn!(error = %error, "AI review drain failed; retrying after the idle interval");
                     tokio::time::sleep(DRAIN_IDLE).await;

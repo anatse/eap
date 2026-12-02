@@ -13,11 +13,41 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use common::{Error, RepoId, Result};
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 /// The maximum number of reviewer agents one rule may declare.
 pub const MAX_REVIEWERS: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiReviewProcessStage {
+    pub profiles: Vec<Uuid>,
+    pub mode: AiReviewSequenceMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiReviewProcess {
+    pub id: Uuid,
+    pub org_id: Option<Uuid>,
+    pub repo_id: Option<RepoId>,
+    pub tag: String,
+    pub stages: Vec<AiReviewProcessStage>,
+    pub supervisor_profile_id: Uuid,
+    pub version: i32,
+    pub updated_by: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiReviewProcessConfig {
+    pub org_id: Option<Uuid>,
+    pub repo_id: Option<RepoId>,
+    pub tag: String,
+    pub stages: Vec<AiReviewProcessStage>,
+    pub supervisor_profile_id: Uuid,
+    pub updated_by: String,
+}
 
 /// How the reviewer agents of one run are executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +72,25 @@ impl AiReviewSequenceMode {
                 "unknown ai_review_rule.sequence_mode {other:?} in a stored row"
             ))),
         }
+    }
+}
+
+impl Serialize for AiReviewSequenceMode {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for AiReviewSequenceMode {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).map_err(serde::de::Error::custom)
     }
 }
 
@@ -153,6 +202,12 @@ pub struct AiReviewRun {
 
 #[async_trait]
 pub trait AiReviewRuleRepository: Send + Sync {
+    async fn list_processes(
+        &self,
+        org_id: Option<Uuid>,
+        repo_id: Option<RepoId>,
+    ) -> Result<Vec<AiReviewProcess>>;
+    async fn save_process(&self, config: AiReviewProcessConfig) -> Result<AiReviewProcess>;
     /// `None` means the repository has no configured rule — the default,
     /// disabled state.
     async fn get_rule(&self, repo_id: RepoId) -> Result<Option<AiReviewRule>>;
@@ -189,14 +244,23 @@ pub trait AiReviewRuleRepository: Send + Sync {
     /// Claims the oldest run that is due: `queued`, or left `running` for longer than
     /// `stale_after_seconds` (a crashed attempt). A claimed run is `running`; `None` means the
     /// queue has nothing to do. `FOR UPDATE SKIP LOCKED` keeps two workers from taking one run.
-    async fn claim_run(&self, repo_id: Option<RepoId>, stale_after_seconds: i64) -> Result<Option<AiReviewRun>>;
+    async fn claim_run(
+        &self,
+        repo_id: Option<RepoId>,
+        stale_after_seconds: i64,
+    ) -> Result<Option<AiReviewRun>>;
 
     /// Cancels the queued/running runs of one `(repo, MR)`, sparing the run
     /// whose `head_sha` is `keep_head_sha` (the one just enqueued for the
     /// current push). `None` cancels every outstanding run — the marker was
     /// removed, or the merge request closed/merged. Best effort: a model call
     /// already in flight still has to lose the publish gate.
-    async fn cancel_outstanding_runs(&self, repo_id: RepoId, mr_id: Uuid, keep_head_sha: Option<&str>) -> Result<u64>;
+    async fn cancel_outstanding_runs(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        keep_head_sha: Option<&str>,
+    ) -> Result<u64>;
 
     /// Compare-and-swap on the run state: `expected: None` always applies.
     /// Returns `false` when the row is in another state (or absent), so two
@@ -254,6 +318,105 @@ fn validate(config: &AiReviewRuleConfig) -> Result<()> {
 
 #[async_trait]
 impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
+    async fn list_processes(
+        &self,
+        org_id: Option<Uuid>,
+        repo_id: Option<RepoId>,
+    ) -> Result<Vec<AiReviewProcess>> {
+        let rows: Vec<(Uuid, Option<Uuid>, Option<Uuid>, String, serde_json::Value, Uuid, i32, String, DateTime<Utc>)> =
+            sqlx::query_as("SELECT id, org_id, repo_id, tag, stages, supervisor_profile_id, version, updated_by, updated_at FROM ai_review_process WHERE ($1::uuid IS NULL OR org_id = $1) AND ($2::uuid IS NULL OR repo_id = $2) ORDER BY tag")
+                .bind(org_id).bind(repo_id.map(|id| id.as_uuid())).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
+        rows.into_iter()
+            .map(
+                |(
+                    id,
+                    org_id,
+                    repo_id,
+                    tag,
+                    stages,
+                    supervisor_profile_id,
+                    version,
+                    updated_by,
+                    updated_at,
+                )| {
+                    let stages = serde_json::from_value(stages).map_err(|e| {
+                        Error::Other(format!("invalid stored AI review stages: {e}"))
+                    })?;
+                    Ok(AiReviewProcess {
+                        id,
+                        org_id,
+                        repo_id: repo_id.map(RepoId::new),
+                        tag,
+                        stages,
+                        supervisor_profile_id,
+                        version,
+                        updated_by,
+                        updated_at,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    async fn save_process(&self, config: AiReviewProcessConfig) -> Result<AiReviewProcess> {
+        let tag = config.tag.trim();
+        if tag.is_empty()
+            || config.org_id.is_some() == config.repo_id.is_some()
+            || config.stages.is_empty()
+            || config.updated_by.trim().is_empty()
+            || config.stages.iter().any(|stage| stage.profiles.is_empty())
+        {
+            return Err(Error::InvalidInput(
+                "AI review process needs exactly one scope, a tag, and non-empty stages".to_owned(),
+            ));
+        }
+        let stages =
+            serde_json::to_value(&config.stages).map_err(|e| Error::Other(e.to_string()))?;
+        let id = Uuid::new_v4();
+        let query = if let Some(org_id) = config.org_id {
+            sqlx::query_as("INSERT INTO ai_review_process (id, org_id, repo_id, tag, stages, supervisor_profile_id, updated_by) VALUES ($1, $2, NULL, $3, $4, $5, $6) ON CONFLICT (org_id, tag) WHERE org_id IS NOT NULL DO UPDATE SET stages = EXCLUDED.stages, supervisor_profile_id = EXCLUDED.supervisor_profile_id, version = ai_review_process.version + 1, updated_by = EXCLUDED.updated_by, updated_at = now() RETURNING id, org_id, repo_id, tag, stages, supervisor_profile_id, version, updated_by, updated_at")
+                .bind(id).bind(org_id).bind(tag).bind(stages).bind(config.supervisor_profile_id).bind(&config.updated_by)
+        } else {
+            sqlx::query_as("INSERT INTO ai_review_process (id, org_id, repo_id, tag, stages, supervisor_profile_id, updated_by) VALUES ($1, NULL, $2, $3, $4, $5, $6) ON CONFLICT (repo_id, tag) WHERE repo_id IS NOT NULL DO UPDATE SET stages = EXCLUDED.stages, supervisor_profile_id = EXCLUDED.supervisor_profile_id, version = ai_review_process.version + 1, updated_by = EXCLUDED.updated_by, updated_at = now() RETURNING id, org_id, repo_id, tag, stages, supervisor_profile_id, version, updated_by, updated_at")
+                .bind(id).bind(config.repo_id.map(|repo_id| repo_id.as_uuid())).bind(tag).bind(stages).bind(config.supervisor_profile_id).bind(&config.updated_by)
+        };
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        let row: (
+            Uuid,
+            Option<Uuid>,
+            Option<Uuid>,
+            String,
+            serde_json::Value,
+            Uuid,
+            i32,
+            String,
+            DateTime<Utc>,
+        ) = query
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        let history_config = serde_json::json!({"tag": &row.3, "org_id": row.1, "repo_id": row.2, "stages": &row.4, "supervisor_profile_id": row.5});
+        sqlx::query("INSERT INTO ai_review_process_history (process_id, version, config, changed_by) VALUES ($1, $2, $3, $4)")
+            .bind(row.0).bind(row.6).bind(history_config).bind(&config.updated_by).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        let stages = serde_json::from_value(row.4).map_err(|e| Error::Other(e.to_string()))?;
+        Ok(AiReviewProcess {
+            id: row.0,
+            org_id: row.1,
+            repo_id: row.2.map(RepoId::new),
+            tag: row.3,
+            stages,
+            supervisor_profile_id: row.5,
+            version: row.6,
+            updated_by: row.7,
+            updated_at: row.8,
+        })
+    }
+
     async fn get_rule(&self, repo_id: RepoId) -> Result<Option<AiReviewRule>> {
         let row: Option<(bool, String, Option<String>, Option<i64>, bool, DateTime<Utc>)> = sqlx::query_as(
             "SELECT enabled, sequence_mode, synthesizer_model, token_budget, follow_up_tasks, updated_at FROM ai_review_rule WHERE repo_id = $1",
@@ -262,7 +425,14 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to read the AI review rule: {e}")))?;
-        let Some((enabled, sequence_mode, synthesizer_model, token_budget, follow_up_tasks, updated_at)) = row
+        let Some((
+            enabled,
+            sequence_mode,
+            synthesizer_model,
+            token_budget,
+            follow_up_tasks,
+            updated_at,
+        )) = row
         else {
             return Ok(None);
         };
@@ -432,7 +602,11 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .transpose()
     }
 
-    async fn claim_run(&self, repo_id: Option<RepoId>, stale_after_seconds: i64) -> Result<Option<AiReviewRun>> {
+    async fn claim_run(
+        &self,
+        repo_id: Option<RepoId>,
+        stale_after_seconds: i64,
+    ) -> Result<Option<AiReviewRun>> {
         let row: Option<(Uuid, Uuid, Uuid, String, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "UPDATE ai_review_run SET state = 'running', updated_at = now() \
              WHERE id = ( \
@@ -448,13 +622,29 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to claim an AI review run: {e}")))?;
-        row.map(|(id, repo_id, mr_id, head_sha, generation, state, created_at, updated_at)| {
-            Ok(AiReviewRun { id, repo_id: RepoId::new(repo_id), mr_id, head_sha, generation, state: AiReviewRunState::parse(&state)?, created_at, updated_at })
-        })
+        row.map(
+            |(id, repo_id, mr_id, head_sha, generation, state, created_at, updated_at)| {
+                Ok(AiReviewRun {
+                    id,
+                    repo_id: RepoId::new(repo_id),
+                    mr_id,
+                    head_sha,
+                    generation,
+                    state: AiReviewRunState::parse(&state)?,
+                    created_at,
+                    updated_at,
+                })
+            },
+        )
         .transpose()
     }
 
-    async fn cancel_outstanding_runs(&self, repo_id: RepoId, mr_id: Uuid, keep_head_sha: Option<&str>) -> Result<u64> {
+    async fn cancel_outstanding_runs(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        keep_head_sha: Option<&str>,
+    ) -> Result<u64> {
         let updated = sqlx::query(
             "UPDATE ai_review_run SET state = 'cancelled', updated_at = now() \
              WHERE repo_id = $1 AND mr_id = $2 AND state IN ('queued', 'running') AND ($3::text IS NULL OR head_sha <> $3)",
@@ -770,6 +960,116 @@ mod tests {
         assert_eq!(
             rules.get_run(run.id).await.unwrap().unwrap().state,
             AiReviewRunState::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn review_process_schema_is_applied_by_registered_migrations() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let exists: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.ai_review_process') IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            exists,
+            "the registered migration chain must create ai_review_process"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_process_round_trips_ordered_stages_for_organization_and_repository() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let org_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO organization (id, name, slug) VALUES ($1, 'Review', $2)")
+            .bind(org_id)
+            .bind(format!("review_{}", &org_id.simple().to_string()[..8]))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1")
+            .bind(repo_id.as_uuid())
+            .bind(org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let profile = sqlx::query_scalar::<_, Uuid>("INSERT INTO catalog_entity (org_id, kind, slug, current_version, created_by) VALUES ($1, 'profile', $2, 1, 'test') RETURNING id")
+            .bind(org_id).bind(format!("reviewer-{}", &org_id.simple().to_string()[..8])).fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 1, '{}'::jsonb, 'test')")
+            .bind(profile).execute(&pool).await.unwrap();
+        let repo = PostgresAiReviewRuleRepository::new(pool.clone());
+        let saved = repo
+            .save_process(AiReviewProcessConfig {
+                org_id: Some(org_id),
+                repo_id: None,
+                tag: "AI Review".into(),
+                stages: vec![
+                    AiReviewProcessStage {
+                        profiles: vec![profile],
+                        mode: AiReviewSequenceMode::Parallel,
+                    },
+                    AiReviewProcessStage {
+                        profiles: vec![profile],
+                        mode: AiReviewSequenceMode::Sequential,
+                    },
+                ],
+                supervisor_profile_id: profile,
+                updated_by: "tester".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.list_processes(Some(org_id), None).await.unwrap(),
+            vec![saved.clone()]
+        );
+        let updated = repo
+            .save_process(AiReviewProcessConfig {
+                org_id: Some(org_id),
+                repo_id: None,
+                tag: "AI Review".into(),
+                stages: vec![AiReviewProcessStage {
+                    profiles: vec![profile],
+                    mode: AiReviewSequenceMode::Sequential,
+                }],
+                supervisor_profile_id: profile,
+                updated_by: "editor".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.id, saved.id,
+            "editing a tag updates its process instead of creating a duplicate"
+        );
+        assert_eq!(updated.version, 2, "editing a process appends a version");
+        assert_eq!(updated.updated_by, "editor");
+        assert_eq!(
+            updated.stages,
+            vec![AiReviewProcessStage {
+                profiles: vec![profile],
+                mode: AiReviewSequenceMode::Sequential
+            }]
+        );
+        assert_eq!(
+            repo.list_processes(Some(org_id), None).await.unwrap(),
+            vec![updated]
+        );
+        let history_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM ai_review_process_history WHERE process_id = $1",
+        )
+        .bind(saved.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            history_count, 2,
+            "each saved version leaves an audit snapshot"
+        );
+        assert!(
+            repo.list_processes(None, Some(repo_id))
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

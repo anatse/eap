@@ -279,14 +279,14 @@ mod tests {
         let reviewers = [(1, inside.as_str())];
         let (validated, rejected) = validate_and_reject(&reviewers, &diff());
         assert_eq!(validated.len(), 1);
-        assert_eq!(validated[0].line, Some(11));
+        assert_eq!(validated.first().expect("one finding remains").line, Some(11));
         assert!(rejected.is_empty());
 
         let outside = body(serde_json::json!([finding("correctness", "major", "src/a.rs", Some(99), "a line the diff never shows")]));
         let (validated, rejected) = validate_and_reject(&[(1, outside.as_str())], &diff());
         assert!(validated.is_empty(), "a correctness finding with a line outside the diff must not publish: {validated:?}");
         assert_eq!(rejected.len(), 1);
-        assert!(rejected[0].reason.contains("outside the current diff"));
+        assert!(rejected.first().expect("one finding is rejected").reason.contains("outside the current diff"));
     }
 
     #[test]
@@ -294,13 +294,13 @@ mod tests {
         let file_level = body(serde_json::json!([finding("tests", "major", "src/a.rs", None, "No test covers the new branch")]));
         let (validated, rejected) = validate_and_reject(&[(2, file_level.as_str())], &diff());
         assert_eq!(validated.len(), 1, "a missing-test finding is allowed at file level: {rejected:?}");
-        assert_eq!(validated[0].line, None);
-        assert_eq!(validated[0].provenance, vec![2]);
+        assert_eq!(validated.first().expect("one file-level finding remains").line, None);
+        assert_eq!(validated.first().expect("one file-level finding remains").provenance, vec![2]);
 
         let outside_line = body(serde_json::json!([finding("tests", "minor", "src/a.rs", Some(99), "No test covers this line")]));
         let (validated, rejected) = validate_and_reject(&[(1, outside_line.as_str())], &diff());
         assert_eq!(validated.len(), 1);
-        assert_eq!(validated[0].line, None, "an out-of-diff line on a missing-test finding demotes to file level");
+        assert_eq!(validated.first().expect("one finding remains").line, None, "an out-of-diff line on a missing-test finding demotes to file level");
         assert!(rejected.is_empty());
     }
 
@@ -326,8 +326,8 @@ mod tests {
         let (validated, rejected) = validate_and_reject(&[(1, first.as_str()), (2, second.as_str())], &diff());
         assert!(rejected.is_empty());
         assert_eq!(validated.len(), 1, "one problem is one finding: {validated:?}");
-        assert_eq!(validated[0].severity, FindingSeverity::Critical);
-        assert_eq!(validated[0].provenance, vec![1, 2], "both reviewers keep their provenance");
+        assert_eq!(validated.first().expect("one finding remains").severity, FindingSeverity::Critical);
+        assert_eq!(validated.first().expect("one finding remains").provenance, vec![1, 2], "both reviewers keep their provenance");
     }
 
     #[test]

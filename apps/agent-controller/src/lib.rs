@@ -1678,6 +1678,8 @@ fn dispatch_role(skill_tags: &[String]) -> agent_controller_core::ProfileRole {
         agent_controller_core::ProfileRole::Explore
     } else if tagged("reviewer") {
         agent_controller_core::ProfileRole::Reviewer
+    } else if tagged("supervisor") {
+        agent_controller_core::ProfileRole::Supervisor
     } else if tagged("propose") {
         agent_controller_core::ProfileRole::Propose
     } else {
@@ -1839,6 +1841,7 @@ fn worker_mode_for(role: agent_controller_core::ProfileRole) -> &'static str {
         agent_controller_core::ProfileRole::Explore => "explore",
         agent_controller_core::ProfileRole::Propose => "propose",
         agent_controller_core::ProfileRole::Reviewer => "review",
+        agent_controller_core::ProfileRole::Supervisor => "review",
     }
 }
 
@@ -5585,6 +5588,7 @@ mod tests {
         assert_eq!(worker_mode_for(ProfileRole::Explore), "explore");
         assert_eq!(worker_mode_for(ProfileRole::Coding), "coding");
         assert_eq!(worker_mode_for(ProfileRole::Reviewer), "review", "the reviewer role gets its own read-only worker mode, never coding");
+        assert_eq!(worker_mode_for(ProfileRole::Supervisor), "review", "the synthesizer uses the same read-only worker mode");
     }
 
     fn recovery_worker_config(recovery: &ResumedAgentRun) -> ManagedWorkerConfig {
@@ -5991,6 +5995,7 @@ mod tests {
     fn a_task_tagged_propose_is_a_proposal_and_runs_in_its_own_worker_mode() {
         assert_eq!(dispatch_role(&["propose".into()]), agent_controller_core::ProfileRole::Propose);
         assert_eq!(dispatch_role(&["reviewer".into()]), agent_controller_core::ProfileRole::Reviewer);
+        assert_eq!(dispatch_role(&["supervisor".into()]), agent_controller_core::ProfileRole::Supervisor);
         assert_eq!(dispatch_role(&[" Reviewer ".into(), "rust".into()]), agent_controller_core::ProfileRole::Reviewer, "the reviewer tag is case-insensitive");
         assert_eq!(dispatch_role(&[" Propose ".into(), "rust".into()]), agent_controller_core::ProfileRole::Propose);
         assert_eq!(dispatch_role(&["coding".into()]), agent_controller_core::ProfileRole::Coding, "every other task stays coding");

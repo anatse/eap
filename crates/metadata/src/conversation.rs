@@ -3,10 +3,10 @@
 //! The database is the source of truth: browser reconnects re-read the event
 //! log, and a client event id is an idempotency key rather than a UI hint.
 
+use crate::agent_task::{AgentTask, AgentTaskPriority, AgentTaskRepository};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use common::{Error, RepoId, Result};
-use crate::agent_task::{AgentTask, AgentTaskPriority, AgentTaskRepository};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -32,7 +32,9 @@ impl ConversationMode {
         match value {
             "explore" => Ok(Self::Explore),
             "intent" => Ok(Self::Intent),
-            other => Err(Error::InvalidInput(format!("conversation mode must be \"explore\" or \"intent\", got {other:?}"))),
+            other => Err(Error::InvalidInput(format!(
+                "conversation mode must be \"explore\" or \"intent\", got {other:?}"
+            ))),
         }
     }
 }
@@ -57,7 +59,9 @@ impl ConversationVisibility {
         match value {
             "private" => Ok(Self::Private),
             "public" => Ok(Self::Public),
-            other => Err(Error::InvalidInput(format!("conversation visibility must be \"private\" or \"public\", got {other:?}"))),
+            other => Err(Error::InvalidInput(format!(
+                "conversation visibility must be \"private\" or \"public\", got {other:?}"
+            ))),
         }
     }
 }
@@ -150,15 +154,19 @@ pub async fn request_explore(
 ) -> Result<(ConversationEvent, AgentTask, bool)> {
     let question = question.trim();
     if question.is_empty() || client_event_id.trim().is_empty() {
-        return Err(Error::InvalidInput("question and client_event_id must not be empty".to_string()));
+        return Err(Error::InvalidInput(
+            "question and client_event_id must not be empty".to_string(),
+        ));
     }
-    let (event, _) = conversations.append_event(NewConversationEvent {
-        session_id,
-        client_event_id: client_event_id.to_string(),
-        kind: "message".to_string(),
-        actor_subject: actor_subject.to_string(),
-        payload: serde_json::json!({ "text": question }),
-    }).await?;
+    let (event, _) = conversations
+        .append_event(NewConversationEvent {
+            session_id,
+            client_event_id: client_event_id.to_string(),
+            kind: "message".to_string(),
+            actor_subject: actor_subject.to_string(),
+            payload: serde_json::json!({ "text": question }),
+        })
+        .await?;
 
     let task_id: Uuid = sqlx::query_scalar(
         "SELECT md5('enterprise-git-platform:explore-task:v1:' || $1::text || ':' || $2)::uuid",
@@ -168,9 +176,14 @@ pub async fn request_explore(
     .fetch_one(pool)
     .await
     .map_err(|e| Error::Other(format!("failed to derive explore task id: {e}")))?;
-    if let Some(existing) = conversations.find_explore_request(session_id, client_event_id).await? {
+    if let Some(existing) = conversations
+        .find_explore_request(session_id, client_event_id)
+        .await?
+    {
         if existing.question != question || existing.requested_by != actor_subject {
-            return Err(Error::Conflict("client_event_id was already used for a different explore request".to_string()));
+            return Err(Error::Conflict(
+                "client_event_id was already used for a different explore request".to_string(),
+            ));
         }
         let task = tasks.get(existing.agent_task_id).await?;
         return Ok((event, task, false));
@@ -180,26 +193,50 @@ pub async fn request_explore(
     let tags = vec!["explore".to_string()];
     let task = match tasks.get(task_id).await {
         Ok(task) => task,
-        Err(Error::NotFound(_)) => match tasks.create(
-            task_id, repo_id, &title, question, AgentTaskPriority::Normal,
-            actor_subject, None, Some(repository_change_id), &tags,
-        ).await {
+        Err(Error::NotFound(_)) => match tasks
+            .create(
+                task_id,
+                repo_id,
+                &title,
+                question,
+                AgentTaskPriority::Normal,
+                actor_subject,
+                None,
+                Some(repository_change_id),
+                &tags,
+            )
+            .await
+        {
             Ok(task) => task,
             Err(create_error) => tasks.get(task_id).await.map_err(|_| create_error)?,
         },
         Err(error) => return Err(error),
     };
-    if task.repo_id != repo_id || task.author_subject != actor_subject || task.title != title ||
-        task.description != question || task.repository_change_id != Some(repository_change_id) ||
-        task.skill_tags != tags {
-        return Err(Error::Conflict("deterministic explore task id is already bound to different task data".to_string()));
+    if task.repo_id != repo_id
+        || task.author_subject != actor_subject
+        || task.title != title
+        || task.description != question
+        || task.repository_change_id != Some(repository_change_id)
+        || task.skill_tags != tags
+    {
+        return Err(Error::Conflict(
+            "deterministic explore task id is already bound to different task data".to_string(),
+        ));
     }
 
-    let (link, inserted) = conversations.create_explore_request(
-        session_id, task_id, client_event_id, actor_subject, question,
-    ).await?;
+    let (link, inserted) = conversations
+        .create_explore_request(
+            session_id,
+            task_id,
+            client_event_id,
+            actor_subject,
+            question,
+        )
+        .await?;
     if link.agent_task_id != task_id {
-        return Err(Error::Conflict("explore request is linked to a different task".to_string()));
+        return Err(Error::Conflict(
+            "explore request is linked to a different task".to_string(),
+        ));
     }
     Ok((event, task, inserted))
 }
@@ -226,11 +263,33 @@ pub struct ProposalRevisionTarget {
     pub request_mode: String,
 }
 
-type ProposalRequestRow = (Uuid, Uuid, Uuid, String, String, String, String, Option<Uuid>, Option<String>, DateTime<Utc>);
+type ProposalRequestRow = (
+    Uuid,
+    Uuid,
+    Uuid,
+    String,
+    String,
+    String,
+    String,
+    Option<Uuid>,
+    Option<String>,
+    DateTime<Utc>,
+);
 const PROPOSAL_REQUEST_COLUMNS: &str = "id, session_id, agent_task_id, client_event_id, requested_by, instruction, request_mode, target_merge_request_id, expected_base_sha, created_at";
 
 fn proposal_request(row: ProposalRequestRow) -> ProposalRequest {
-    ProposalRequest { id: row.0, session_id: row.1, agent_task_id: row.2, client_event_id: row.3, requested_by: row.4, instruction: row.5, request_mode: row.6, target_merge_request_id: row.7, expected_base_sha: row.8, created_at: row.9 }
+    ProposalRequest {
+        id: row.0,
+        session_id: row.1,
+        agent_task_id: row.2,
+        client_event_id: row.3,
+        requested_by: row.4,
+        instruction: row.5,
+        request_mode: row.6,
+        target_merge_request_id: row.7,
+        expected_base_sha: row.8,
+        created_at: row.9,
+    }
 }
 
 /// Idempotently records a request for a proposal and its queue task (tag `propose`), and
@@ -242,7 +301,6 @@ fn proposal_request(row: ProposalRequestRow) -> ProposalRequest {
 #[allow(clippy::too_many_arguments)]
 pub async fn request_proposal(
     pool: &PgPool,
-    conversations: &dyn ConversationRepository,
     tasks: &dyn AgentTaskRepository,
     repo_id: RepoId,
     session_id: Uuid,
@@ -254,9 +312,15 @@ pub async fn request_proposal(
 ) -> Result<(AgentTask, ProposalRequest, bool)> {
     let instruction = instruction.trim();
     if instruction.is_empty() || client_event_id.trim().is_empty() {
-        return Err(Error::InvalidInput("instruction and client_event_id must not be empty".to_string()));
+        return Err(Error::InvalidInput(
+            "instruction and client_event_id must not be empty".to_string(),
+        ));
     }
-    let mut tx = pool.begin().await.map_err(|e| Error::Other(format!("failed to start the proposal request transaction: {e}")))?;
+    let mut tx = pool.begin().await.map_err(|e| {
+        Error::Other(format!(
+            "failed to start the proposal request transaction: {e}"
+        ))
+    })?;
     let session_row: Option<SessionRow> = sqlx::query_as(
         "SELECT id, repo_id, subject, title, mode, visibility, intent_sha, spec_sha, status, next_sequence, created_at, updated_at FROM conversation_session WHERE id = $1 FOR SHARE",
     )
@@ -268,14 +332,23 @@ pub async fn request_proposal(
         .map(session)
         .ok_or_else(|| Error::NotFound(format!("conversation session {session_id} not found")))?;
     if session.repo_id != repo_id {
-        return Err(Error::NotFound("conversation session does not belong to this repository".to_string()));
+        return Err(Error::NotFound(
+            "conversation session does not belong to this repository".to_string(),
+        ));
     }
     if session.mode != ConversationMode::Intent {
         return Err(Error::Conflict("a proposal is written from an intent conversation; this conversation explores the repository".to_string()));
     }
     let request_mode = if let Some(target) = revision_target {
-        if target.expected_base_sha.len() != 40 || !target.expected_base_sha.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) {
-            return Err(Error::InvalidInput("expected_base_sha must be a lowercase 40-character commit SHA".to_string()));
+        if target.expected_base_sha.len() != 40
+            || !target
+                .expected_base_sha
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(Error::InvalidInput(
+                "expected_base_sha must be a lowercase 40-character commit SHA".to_string(),
+            ));
         }
         let target_proposal: Option<(String, String)> = sqlx::query_as(
             "SELECT mr.status, event.payload->>'commit'
@@ -295,9 +368,16 @@ pub async fn request_proposal(
         .bind(session_id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|error| Error::Other(format!("failed to verify the proposal revision target: {error}")))?;
+        .map_err(|error| {
+            Error::Other(format!(
+                "failed to verify the proposal revision target: {error}"
+            ))
+        })?;
         let Some((status, current_base)) = target_proposal else {
-            return Err(Error::Conflict("the selected merge request is not a proposal belonging to this conversation".to_string()));
+            return Err(Error::Conflict(
+                "the selected merge request is not a proposal belonging to this conversation"
+                    .to_string(),
+            ));
         };
         if current_base != target.expected_base_sha {
             return Err(Error::Conflict("the selected proposal base is stale; reopen the current merge request and request a new revision".to_string()));
@@ -324,18 +404,30 @@ pub async fn request_proposal(
         if existing.instruction != instruction
             || existing.requested_by != actor_subject
             || existing.request_mode != request_mode
-            || existing.target_merge_request_id != revision_target.map(|target| target.merge_request_id)
-            || existing.expected_base_sha.as_deref() != revision_target.map(|target| target.expected_base_sha.as_str())
+            || existing.target_merge_request_id
+                != revision_target.map(|target| target.merge_request_id)
+            || existing.expected_base_sha.as_deref()
+                != revision_target.map(|target| target.expected_base_sha.as_str())
         {
-            return Err(Error::Conflict("client_event_id was already used for a different proposal request".to_string()));
+            return Err(Error::Conflict(
+                "client_event_id was already used for a different proposal request".to_string(),
+            ));
         }
         let task = tasks.get(existing.agent_task_id).await?;
-        tx.commit().await.map_err(|e| Error::Other(format!("failed to finish the existing proposal request read: {e}")))?;
+        tx.commit().await.map_err(|e| {
+            Error::Other(format!(
+                "failed to finish the existing proposal request read: {e}"
+            ))
+        })?;
         return Ok((task, existing, false));
     }
 
-    let (Some(intent_sha), Some(spec_sha)) = (session.intent_sha.as_deref(), session.spec_sha.as_deref()) else {
-        return Err(Error::Conflict("proposal work requires human approval for the current intent/spec version".to_string()));
+    let (Some(intent_sha), Some(spec_sha)) =
+        (session.intent_sha.as_deref(), session.spec_sha.as_deref())
+    else {
+        return Err(Error::Conflict(
+            "proposal work requires human approval for the current intent/spec version".to_string(),
+        ));
     };
     let has_current_human_approval: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3 AND approved_kind = 'human')",
@@ -347,27 +439,59 @@ pub async fn request_proposal(
     .await
     .map_err(|e| Error::Other(format!("failed to check current proposal approval: {e}")))?;
     if !has_current_human_approval {
-        return Err(Error::Conflict("proposal work requires human approval for the current intent/spec version".to_string()));
+        return Err(Error::Conflict(
+            "proposal work requires human approval for the current intent/spec version".to_string(),
+        ));
     }
 
-    let task_id: Uuid = sqlx::query_scalar("SELECT md5('enterprise-git-platform:proposal-task:v1:' || $1::text || ':' || $2)::uuid")
-        .bind(session_id)
-        .bind(client_event_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| Error::Other(format!("failed to derive the proposal task id: {e}")))?;
-    let title = format!("{}: {}", match request_mode { "revision" => "Revise", "amendment" => "Amend", _ => "Propose" }, instruction.chars().take(80).collect::<String>());
+    let task_id: Uuid = sqlx::query_scalar(
+        "SELECT md5('enterprise-git-platform:proposal-task:v1:' || $1::text || ':' || $2)::uuid",
+    )
+    .bind(session_id)
+    .bind(client_event_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| Error::Other(format!("failed to derive the proposal task id: {e}")))?;
+    let title = format!(
+        "{}: {}",
+        match request_mode {
+            "revision" => "Revise",
+            "amendment" => "Amend",
+            _ => "Propose",
+        },
+        instruction.chars().take(80).collect::<String>()
+    );
     let tags = vec!["propose".to_string()];
     let task = match tasks.get(task_id).await {
         Ok(task) => task,
-        Err(Error::NotFound(_)) => match tasks.create(task_id, repo_id, &title, instruction, AgentTaskPriority::Normal, actor_subject, None, Some(repository_change_id), &tags).await {
+        Err(Error::NotFound(_)) => match tasks
+            .create(
+                task_id,
+                repo_id,
+                &title,
+                instruction,
+                AgentTaskPriority::Normal,
+                actor_subject,
+                None,
+                Some(repository_change_id),
+                &tags,
+            )
+            .await
+        {
             Ok(task) => task,
             Err(create_error) => tasks.get(task_id).await.map_err(|_| create_error)?,
         },
         Err(error) => return Err(error),
     };
-    if task.repo_id != repo_id || task.author_subject != actor_subject || task.title != title || task.description != instruction || task.skill_tags != tags {
-        return Err(Error::Conflict("deterministic proposal task id is already bound to different task data".to_string()));
+    if task.repo_id != repo_id
+        || task.author_subject != actor_subject
+        || task.title != title
+        || task.description != instruction
+        || task.skill_tags != tags
+    {
+        return Err(Error::Conflict(
+            "deterministic proposal task id is already bound to different task data".to_string(),
+        ));
     }
     let inserted: Option<ProposalRequestRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO conversation_proposal_request (session_id, agent_task_id, client_event_id, requested_by, instruction, request_mode, target_merge_request_id, expected_base_sha) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
@@ -399,7 +523,9 @@ pub async fn request_proposal(
         .execute(&mut *tx)
         .await
         .map_err(|e| Error::Other(format!("failed to enqueue the proposal task dispatch: {e}")))?;
-        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the proposal request: {e}")))?;
+        tx.commit()
+            .await
+            .map_err(|e| Error::Other(format!("failed to commit the proposal request: {e}")))?;
         return Ok((task, proposal_request(row), true));
     }
     let existing: ProposalRequestRow = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {PROPOSAL_REQUEST_COLUMNS} FROM conversation_proposal_request WHERE session_id = $1 AND client_event_id = $2")))
@@ -408,23 +534,31 @@ pub async fn request_proposal(
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| Error::Other(format!("failed to read the existing proposal request: {e}")))?;
-    tx.commit().await.map_err(|e| Error::Other(format!("failed to end the proposal request read: {e}")))?;
+    tx.commit()
+        .await
+        .map_err(|e| Error::Other(format!("failed to end the proposal request read: {e}")))?;
     let existing = proposal_request(existing);
     if existing.instruction != instruction
         || existing.requested_by != actor_subject
         || existing.agent_task_id != task_id
         || existing.request_mode != request_mode
         || existing.target_merge_request_id != revision_target.map(|target| target.merge_request_id)
-        || existing.expected_base_sha.as_deref() != revision_target.map(|target| target.expected_base_sha.as_str())
+        || existing.expected_base_sha.as_deref()
+            != revision_target.map(|target| target.expected_base_sha.as_str())
     {
-        return Err(Error::Conflict("client_event_id was already used for a different proposal request".to_string()));
+        return Err(Error::Conflict(
+            "client_event_id was already used for a different proposal request".to_string(),
+        ));
     }
     Ok((task, existing, false))
 }
 
 /// The proposal request a task carries out, if it is one. A run finds its conversation
 /// through this, never through anything it states itself.
-pub async fn proposal_request_for_task(pool: &PgPool, agent_task_id: Uuid) -> Result<Option<ProposalRequest>> {
+pub async fn proposal_request_for_task(
+    pool: &PgPool,
+    agent_task_id: Uuid,
+) -> Result<Option<ProposalRequest>> {
     let row: Option<ProposalRequestRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {PROPOSAL_REQUEST_COLUMNS} FROM conversation_proposal_request WHERE agent_task_id = $1")))
         .bind(agent_task_id)
         .fetch_optional(pool)
@@ -470,12 +604,19 @@ pub const QUESTION_STUCK_AFTER_SECS: i64 = 120;
 
 /// The status of one question from its task's status, its latest run's status,
 /// whether an answer was published, and how long it has been waiting.
-pub fn question_status(task_status: &str, run_status: Option<&str>, answered: bool, age_seconds: i64) -> QuestionStatus {
+pub fn question_status(
+    task_status: &str,
+    run_status: Option<&str>,
+    answered: bool,
+    age_seconds: i64,
+) -> QuestionStatus {
     if answered {
         return QuestionStatus::Answered;
     }
     match run_status {
-        Some("created" | "running" | "waiting_feedback" | "waiting_human" | "waiting_external") => QuestionStatus::Answering,
+        Some("created" | "running" | "waiting_feedback" | "waiting_human" | "waiting_external") => {
+            QuestionStatus::Answering
+        }
         Some(_) => QuestionStatus::Failed,
         None => match task_status {
             "open" | "blocked" if age_seconds >= QUESTION_STUCK_AFTER_SECS => QuestionStatus::Stuck,
@@ -547,14 +688,26 @@ pub fn refuse_reserved_shapes_on_plain_append(kind: &str, payload: &Value) -> Re
 #[async_trait]
 pub trait ConversationRepository: Send + Sync {
     async fn create_session(&self, input: NewConversationSession) -> Result<ConversationSession>;
-    async fn create_session_idempotent(&self, input: NewConversationSession, client_key: &str) -> Result<ConversationSession>;
+    async fn create_session_idempotent(
+        &self,
+        input: NewConversationSession,
+        client_key: &str,
+    ) -> Result<ConversationSession>;
     async fn get_session(&self, session_id: Uuid) -> Result<ConversationSession>;
     /// Gives a conversation its name (a person could not, and every conversation stayed untitled).
     /// A blank name clears it. The caller decides who may rename.
-    async fn rename_session(&self, session_id: Uuid, title: Option<&str>) -> Result<ConversationSession>;
+    async fn rename_session(
+        &self,
+        session_id: Uuid,
+        title: Option<&str>,
+    ) -> Result<ConversationSession>;
     /// Makes a conversation private or public (public-dialogs, REQ-DLG-017). Not conversation activity, so `updated_at` -- which orders the
     /// list -- stays. The caller decides who may.
-    async fn set_visibility(&self, session_id: Uuid, visibility: ConversationVisibility) -> Result<ConversationSession>;
+    async fn set_visibility(
+        &self,
+        session_id: Uuid,
+        visibility: ConversationVisibility,
+    ) -> Result<ConversationSession>;
     /// Deletes a conversation with its events and requests. Refused while an agent still works on it,
     /// and while a person's approval of one of its versions exists (that record must outlive the
     /// dialogue it came from). What is left of its queued requests is cancelled, so no agent starts on
@@ -563,7 +716,12 @@ pub trait ConversationRepository: Send + Sync {
     /// Newest-first, for the UI's own "your conversations" list -- a
     /// durable store a human can never navigate back to is durable in
     /// name only.
-    async fn list_sessions(&self, repo_id: RepoId, subject: &str, limit: i64) -> Result<Vec<ConversationSession>>;
+    async fn list_sessions(
+        &self,
+        repo_id: RepoId,
+        subject: &str,
+        limit: i64,
+    ) -> Result<Vec<ConversationSession>>;
     /// Returns `(event, inserted)`. A duplicate client event returns the
     /// original event with `inserted = false`, never a second sequence.
     async fn append_event(&self, input: NewConversationEvent) -> Result<(ConversationEvent, bool)>;
@@ -588,28 +746,64 @@ pub trait ConversationRepository: Send + Sync {
         applicable_task_ids: &[Uuid],
     ) -> Result<(ConversationEvent, ConversationVersionApproval, bool)>;
     /// Returns whether immutable human approval exists for this exact pair.
-    async fn has_version_approval(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<bool>;
+    async fn has_version_approval(
+        &self,
+        session_id: Uuid,
+        intent_sha: &str,
+        spec_sha: &str,
+    ) -> Result<bool>;
     /// The approval row of one exact pair, whatever its kind -- the session read shows it to a
     /// person: who approved, when, and whether it counts (`approved_kind`).
-    async fn current_version_approval(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<Option<ConversationVersionApproval>>;
+    async fn current_version_approval(
+        &self,
+        session_id: Uuid,
+        intent_sha: &str,
+        spec_sha: &str,
+    ) -> Result<Option<ConversationVersionApproval>>;
     /// Names the version an agent's proposal put forward as the session's current one, without
     /// approving it (`agent-authored-proposal`): a person approves that exact pair afterwards, or
     /// nothing downstream (adoption) accepts it. A pair that differs from an approved one leaves the
     /// old approval standing but no longer matching, which is what makes an edit invalidate it.
-    async fn propose_version(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<()>;
-    async fn list_events(&self, session_id: Uuid, after_sequence: i64, limit: i64) -> Result<Vec<ConversationEvent>>;
+    async fn propose_version(
+        &self,
+        session_id: Uuid,
+        intent_sha: &str,
+        spec_sha: &str,
+    ) -> Result<()>;
+    async fn list_events(
+        &self,
+        session_id: Uuid,
+        after_sequence: i64,
+        limit: i64,
+    ) -> Result<Vec<ConversationEvent>>;
     /// Links a session to the agent task that answers a question asked in it.
     /// Idempotent per `(session_id, client_event_id)`: the same question asked
     /// again returns the first request (`inserted = false`), never a second task.
-    async fn create_explore_request(&self, session_id: Uuid, agent_task_id: Uuid, client_event_id: &str, requested_by: &str, question: &str) -> Result<(ExploreRequest, bool)>;
-    async fn find_explore_request(&self, session_id: Uuid, client_event_id: &str) -> Result<Option<ExploreRequest>>;
+    async fn create_explore_request(
+        &self,
+        session_id: Uuid,
+        agent_task_id: Uuid,
+        client_event_id: &str,
+        requested_by: &str,
+        question: &str,
+    ) -> Result<(ExploreRequest, bool)>;
+    async fn find_explore_request(
+        &self,
+        session_id: Uuid,
+        client_event_id: &str,
+    ) -> Result<Option<ExploreRequest>>;
     /// The session a task publishes into -- how a run is allowed to write to
     /// a conversation at all.
-    async fn explore_request_for_task(&self, agent_task_id: Uuid) -> Result<Option<ExploreRequest>>;
+    async fn explore_request_for_task(&self, agent_task_id: Uuid)
+    -> Result<Option<ExploreRequest>>;
     /// The answered questions asked in the same session *before* the one this
     /// task answers, oldest first, at most `limit` (the newest ones). The
     /// session comes from the task's own request, never from a caller.
-    async fn explore_history_before_task(&self, agent_task_id: Uuid, limit: i64) -> Result<Vec<ExploreTurn>>;
+    async fn explore_history_before_task(
+        &self,
+        agent_task_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<ExploreTurn>>;
     /// Every question this session asked of an explorer, oldest first, with what the
     /// platform already knows about it: its task, the latest run, whether an answer
     /// was published (`question-status`).
@@ -678,7 +872,8 @@ fn session(row: SessionRow) -> ConversationSession {
         title: row.title,
         mode: ConversationMode::parse(&row.mode).unwrap_or(ConversationMode::Explore),
         // The table allows only the two words; a value that is neither is read as the closed one, never as the open one.
-        visibility: ConversationVisibility::parse(&row.visibility).unwrap_or(ConversationVisibility::Private),
+        visibility: ConversationVisibility::parse(&row.visibility)
+            .unwrap_or(ConversationVisibility::Private),
         intent_sha: row.intent_sha,
         spec_sha: row.spec_sha,
         status: row.status,
@@ -741,10 +936,12 @@ fn explore(row: ExploreRow) -> ExploreRequest {
     }
 }
 
-const EXPLORE_COLUMNS: &str = "id, session_id, agent_task_id, client_event_id, requested_by, question, created_at";
+const EXPLORE_COLUMNS: &str =
+    "id, session_id, agent_task_id, client_event_id, requested_by, question, created_at";
 
 const SESSION_COLUMNS: &str = "id, repo_id, subject, title, mode, visibility, intent_sha, spec_sha, status, next_sequence, created_at, updated_at";
-const EVENT_COLUMNS: &str = "id, session_id, sequence, client_event_id, kind, actor_subject, payload, created_at";
+const EVENT_COLUMNS: &str =
+    "id, session_id, sequence, client_event_id, kind, actor_subject, payload, created_at";
 
 #[async_trait]
 impl ConversationRepository for PostgresConversationRepository {
@@ -764,10 +961,16 @@ impl ConversationRepository for PostgresConversationRepository {
         Ok(session(row))
     }
 
-    async fn create_session_idempotent(&self, input: NewConversationSession, client_key: &str) -> Result<ConversationSession> {
+    async fn create_session_idempotent(
+        &self,
+        input: NewConversationSession,
+        client_key: &str,
+    ) -> Result<ConversationSession> {
         let client_key = client_key.trim();
         if client_key.is_empty() || client_key.len() > 200 {
-            return Err(Error::InvalidInput("client_key must contain 1 to 200 bytes".to_string()));
+            return Err(Error::InvalidInput(
+                "client_key must contain 1 to 200 bytes".to_string(),
+            ));
         }
         let inserted: Option<SessionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO conversation_session (repo_id, subject, title, mode, intent_sha, spec_sha, client_key) \
@@ -777,7 +980,9 @@ impl ConversationRepository for PostgresConversationRepository {
         .bind(input.mode.as_str()).bind(&input.intent_sha).bind(&input.spec_sha).bind(client_key)
         .fetch_optional(&self.pool).await
         .map_err(|error| Error::Other(format!("failed to prepare conversation session: {error}")))?;
-        if let Some(row) = inserted { return Ok(session(row)); }
+        if let Some(row) = inserted {
+            return Ok(session(row));
+        }
         let row: SessionRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {SESSION_COLUMNS} FROM conversation_session WHERE repo_id = $1 AND subject = $2 AND client_key = $3"
         )))
@@ -786,9 +991,14 @@ impl ConversationRepository for PostgresConversationRepository {
         .map_err(|error| Error::Other(format!("failed to recover prepared conversation session: {error}")))?
         .ok_or_else(|| Error::Conflict("client_key collided with another session constraint".to_string()))?;
         let existing = session(row);
-        if existing.mode != input.mode || existing.title != input.title ||
-            existing.intent_sha != input.intent_sha || existing.spec_sha != input.spec_sha {
-            return Err(Error::Conflict("client_key was already used for a different conversation context".to_string()));
+        if existing.mode != input.mode
+            || existing.title != input.title
+            || existing.intent_sha != input.intent_sha
+            || existing.spec_sha != input.spec_sha
+        {
+            return Err(Error::Conflict(
+                "client_key was already used for a different conversation context".to_string(),
+            ));
         }
         Ok(existing)
     }
@@ -805,10 +1015,16 @@ impl ConversationRepository for PostgresConversationRepository {
         Ok(session(row))
     }
 
-    async fn rename_session(&self, session_id: Uuid, title: Option<&str>) -> Result<ConversationSession> {
+    async fn rename_session(
+        &self,
+        session_id: Uuid,
+        title: Option<&str>,
+    ) -> Result<ConversationSession> {
         let title = title.map(str::trim).filter(|t| !t.is_empty());
         if title.is_some_and(|t| t.chars().count() > 120) {
-            return Err(Error::InvalidInput("a conversation name is at most 120 characters".to_string()));
+            return Err(Error::InvalidInput(
+                "a conversation name is at most 120 characters".to_string(),
+            ));
         }
         let row: SessionRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "UPDATE conversation_session SET title = $2, updated_at = now() WHERE id = $1 RETURNING {SESSION_COLUMNS}"
@@ -822,7 +1038,11 @@ impl ConversationRepository for PostgresConversationRepository {
         Ok(session(row))
     }
 
-    async fn set_visibility(&self, session_id: Uuid, visibility: ConversationVisibility) -> Result<ConversationSession> {
+    async fn set_visibility(
+        &self,
+        session_id: Uuid,
+        visibility: ConversationVisibility,
+    ) -> Result<ConversationSession> {
         let row: SessionRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "UPDATE conversation_session SET visibility = $2 WHERE id = $1 RETURNING {SESSION_COLUMNS}"
         )))
@@ -837,12 +1057,29 @@ impl ConversationRepository for PostgresConversationRepository {
 
     async fn delete_session(&self, session_id: Uuid) -> Result<()> {
         let db = |what: &str, e: sqlx::Error| Error::Other(format!("failed to {what}: {e}"));
-        let mut tx = self.pool.begin().await.map_err(|e| db("start the conversation deletion", e))?;
-        let found: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM conversation_session WHERE id = $1 FOR UPDATE").bind(session_id).fetch_optional(&mut *tx).await.map_err(|e| db("lock the conversation", e))?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| db("start the conversation deletion", e))?;
+        let found: Option<(Uuid,)> =
+            sqlx::query_as("SELECT id FROM conversation_session WHERE id = $1 FOR UPDATE")
+                .bind(session_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| db("lock the conversation", e))?;
         if found.is_none() {
-            return Err(Error::NotFound(format!("conversation session {session_id} not found")));
+            return Err(Error::NotFound(format!(
+                "conversation session {session_id} not found"
+            )));
         }
-        let (approvals,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_version_approval WHERE session_id = $1").bind(session_id).fetch_one(&mut *tx).await.map_err(|e| db("count the approvals", e))?;
+        let (approvals,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM conversation_version_approval WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| db("count the approvals", e))?;
         if approvals > 0 {
             return Err(Error::Conflict("a version of this conversation was approved by a person; that record is kept, so the conversation cannot be deleted".to_string()));
         }
@@ -865,11 +1102,22 @@ impl ConversationRepository for PostgresConversationRepository {
         .execute(&mut *tx)
         .await
         .map_err(|e| db("cancel the queued requests", e))?;
-        sqlx::query("DELETE FROM conversation_session WHERE id = $1").bind(session_id).execute(&mut *tx).await.map_err(|e| db("delete the conversation", e))?;
-        tx.commit().await.map_err(|e| db("commit the conversation deletion", e))
+        sqlx::query("DELETE FROM conversation_session WHERE id = $1")
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db("delete the conversation", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| db("commit the conversation deletion", e))
     }
 
-    async fn list_sessions(&self, repo_id: RepoId, subject: &str, limit: i64) -> Result<Vec<ConversationSession>> {
+    async fn list_sessions(
+        &self,
+        repo_id: RepoId,
+        subject: &str,
+        limit: i64,
+    ) -> Result<Vec<ConversationSession>> {
         let rows: Vec<SessionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {SESSION_COLUMNS} FROM conversation_session WHERE repo_id = $1 AND subject = $2 ORDER BY updated_at DESC LIMIT $3"
         )))
@@ -883,7 +1131,10 @@ impl ConversationRepository for PostgresConversationRepository {
     }
 
     async fn append_event(&self, input: NewConversationEvent) -> Result<(ConversationEvent, bool)> {
-        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(format!("failed to start conversation transaction: {e}")))?;
+        let mut tx =
+            self.pool.begin().await.map_err(|e| {
+                Error::Other(format!("failed to start conversation transaction: {e}"))
+            })?;
         let row: Option<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "WITH locked AS (SELECT id, next_sequence FROM conversation_session WHERE id = $1 FOR UPDATE) \
              INSERT INTO conversation_event (session_id, sequence, client_event_id, kind, actor_subject, payload) \
@@ -905,7 +1156,9 @@ impl ConversationRepository for PostgresConversationRepository {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| Error::Other(format!("failed to advance conversation sequence: {e}")))?;
-            tx.commit().await.map_err(|e| Error::Other(format!("failed to commit conversation event: {e}")))?;
+            tx.commit()
+                .await
+                .map_err(|e| Error::Other(format!("failed to commit conversation event: {e}")))?;
             return Ok((event(row), true));
         }
 
@@ -918,10 +1171,20 @@ impl ConversationRepository for PostgresConversationRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to read duplicate conversation event: {e}")))?
         .ok_or_else(|| Error::NotFound(format!("conversation session {} not found", input.session_id)))?;
-        if row.kind != input.kind || row.actor_subject != input.actor_subject || row.payload != input.payload {
-            return Err(Error::Conflict(format!("client_event_id {:?} was already used for a different conversation event", input.client_event_id)));
+        if row.kind != input.kind
+            || row.actor_subject != input.actor_subject
+            || row.payload != input.payload
+        {
+            return Err(Error::Conflict(format!(
+                "client_event_id {:?} was already used for a different conversation event",
+                input.client_event_id
+            )));
         }
-        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit duplicate conversation event: {e}")))?;
+        tx.commit().await.map_err(|e| {
+            Error::Other(format!(
+                "failed to commit duplicate conversation event: {e}"
+            ))
+        })?;
         Ok((event(row), false))
     }
 
@@ -939,7 +1202,9 @@ impl ConversationRepository for PostgresConversationRepository {
         impact: &Value,
         applicable_task_ids: &[Uuid],
     ) -> Result<(ConversationEvent, ConversationVersionApproval, bool)> {
-        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(format!("failed to start version approval transaction: {e}")))?;
+        let mut tx = self.pool.begin().await.map_err(|e| {
+            Error::Other(format!("failed to start version approval transaction: {e}"))
+        })?;
         let session: Option<(Option<String>, Option<String>, i64)> = sqlx::query_as(
             "SELECT intent_sha, spec_sha, next_sequence FROM conversation_session WHERE id = $1 FOR UPDATE",
         )
@@ -947,7 +1212,9 @@ impl ConversationRepository for PostgresConversationRepository {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| Error::Other(format!("failed to lock conversation session: {e}")))?;
-        let (current_intent, current_spec, next_sequence) = session.ok_or_else(|| Error::NotFound(format!("conversation session {session_id} not found")))?;
+        let (current_intent, current_spec, next_sequence) = session.ok_or_else(|| {
+            Error::NotFound(format!("conversation session {session_id} not found"))
+        })?;
         // Idempotency is checked before the current-version CAS: a retry can
         // legitimately arrive after the first request advanced the pointer.
         if let Some(row) = sqlx::query_as::<_, EventRow>(sqlx::AssertSqlSafe(format!(
@@ -980,11 +1247,17 @@ impl ConversationRepository for PostgresConversationRepository {
             tx.commit().await.map_err(|e| Error::Other(format!("failed to commit duplicate version approval: {e}")))?;
             return Ok((event(row), approval, false));
         }
-        if current_intent.as_deref() != Some(expected_intent_sha) || current_spec.as_deref() != Some(expected_spec_sha) {
-            return Err(Error::Conflict("conversation approval version is stale".to_string()));
+        if current_intent.as_deref() != Some(expected_intent_sha)
+            || current_spec.as_deref() != Some(expected_spec_sha)
+        {
+            return Err(Error::Conflict(
+                "conversation approval version is stale".to_string(),
+            ));
         }
         if intent_sha.trim().is_empty() || spec_sha.trim().is_empty() {
-            return Err(Error::InvalidInput("approved intent_sha and spec_sha must not be empty".to_string()));
+            return Err(Error::InvalidInput(
+                "approved intent_sha and spec_sha must not be empty".to_string(),
+            ));
         }
 
         let payload = serde_json::json!({
@@ -1036,7 +1309,9 @@ impl ConversationRepository for PostgresConversationRepository {
             .await
             .map(approval)
             .map_err(|e| Error::Other(format!("failed to persist version approval: {e}")))?;
-            tx.commit().await.map_err(|e| Error::Other(format!("failed to commit version approval: {e}")))?;
+            tx.commit()
+                .await
+                .map_err(|e| Error::Other(format!("failed to commit version approval: {e}")))?;
             return Ok((event(row), approval, true));
         }
 
@@ -1048,7 +1323,9 @@ impl ConversationRepository for PostgresConversationRepository {
             .map_err(|e| Error::Other(format!("failed to read duplicate approval event: {e}")))?
             .ok_or_else(|| Error::NotFound(format!("conversation event {client_event_id} not found")))?;
         if row.kind != "request" || row.actor_subject != approved_by || row.payload != payload {
-            return Err(Error::Conflict(format!("client_event_id {client_event_id:?} was already used for a different approval")));
+            return Err(Error::Conflict(format!(
+                "client_event_id {client_event_id:?} was already used for a different approval"
+            )));
         }
         let approval_row: ApprovalRow = sqlx::query_as(
             "SELECT id, session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, approved_kind, clarification_event_id, impact, applicable_task_ids, created_at FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3",
@@ -1060,11 +1337,18 @@ impl ConversationRepository for PostgresConversationRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to read duplicate version approval: {e}")))?;
         let approval = approval(approval_row);
-        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit duplicate version approval: {e}")))?;
+        tx.commit().await.map_err(|e| {
+            Error::Other(format!("failed to commit duplicate version approval: {e}"))
+        })?;
         Ok((event(row), approval, false))
     }
 
-    async fn list_events(&self, session_id: Uuid, after_sequence: i64, limit: i64) -> Result<Vec<ConversationEvent>> {
+    async fn list_events(
+        &self,
+        session_id: Uuid,
+        after_sequence: i64,
+        limit: i64,
+    ) -> Result<Vec<ConversationEvent>> {
         let rows: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {EVENT_COLUMNS} FROM conversation_event WHERE session_id = $1 AND sequence > $2 ORDER BY sequence ASC LIMIT $3"
         )))
@@ -1076,7 +1360,12 @@ impl ConversationRepository for PostgresConversationRepository {
         .map_err(|e| Error::Other(format!("failed to list conversation events: {e}")))?;
         Ok(rows.into_iter().map(event).collect())
     }
-    async fn propose_version(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<()> {
+    async fn propose_version(
+        &self,
+        session_id: Uuid,
+        intent_sha: &str,
+        spec_sha: &str,
+    ) -> Result<()> {
         let updated = sqlx::query("UPDATE conversation_session SET intent_sha = $2, spec_sha = $3, updated_at = now() WHERE id = $1")
             .bind(session_id)
             .bind(intent_sha)
@@ -1085,12 +1374,19 @@ impl ConversationRepository for PostgresConversationRepository {
             .await
             .map_err(|e| Error::Other(format!("failed to record the proposed conversation version: {e}")))?;
         if updated.rows_affected() == 0 {
-            return Err(Error::NotFound(format!("conversation session {session_id} not found")));
+            return Err(Error::NotFound(format!(
+                "conversation session {session_id} not found"
+            )));
         }
         Ok(())
     }
 
-    async fn has_version_approval(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<bool> {
+    async fn has_version_approval(
+        &self,
+        session_id: Uuid,
+        intent_sha: &str,
+        spec_sha: &str,
+    ) -> Result<bool> {
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3 AND approved_kind = 'human')")
             .bind(session_id)
             .bind(intent_sha)
@@ -1100,7 +1396,12 @@ impl ConversationRepository for PostgresConversationRepository {
             .map_err(|e| Error::Other(format!("failed to check conversation version approval: {e}")))
     }
 
-    async fn current_version_approval(&self, session_id: Uuid, intent_sha: &str, spec_sha: &str) -> Result<Option<ConversationVersionApproval>> {
+    async fn current_version_approval(
+        &self,
+        session_id: Uuid,
+        intent_sha: &str,
+        spec_sha: &str,
+    ) -> Result<Option<ConversationVersionApproval>> {
         let row: Option<ApprovalRow> = sqlx::query_as(
             "SELECT id, session_id, previous_intent_sha, previous_spec_sha, intent_sha, spec_sha, approved_by, approved_kind, clarification_event_id, impact, applicable_task_ids, created_at FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3",
         )
@@ -1112,8 +1413,17 @@ impl ConversationRepository for PostgresConversationRepository {
         .map_err(|e| Error::Other(format!("failed to read conversation version approval: {e}")))?;
         Ok(row.map(approval))
     }
-    async fn create_explore_request(&self, session_id: Uuid, agent_task_id: Uuid, client_event_id: &str, requested_by: &str, question: &str) -> Result<(ExploreRequest, bool)> {
-        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(format!("failed to start explore request transaction: {e}")))?;
+    async fn create_explore_request(
+        &self,
+        session_id: Uuid,
+        agent_task_id: Uuid,
+        client_event_id: &str,
+        requested_by: &str,
+        question: &str,
+    ) -> Result<(ExploreRequest, bool)> {
+        let mut tx = self.pool.begin().await.map_err(|e| {
+            Error::Other(format!("failed to start explore request transaction: {e}"))
+        })?;
         let inserted: Option<ExploreRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO conversation_explore_request (session_id, agent_task_id, client_event_id, requested_by, question) VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (session_id, client_event_id) DO NOTHING RETURNING {EXPLORE_COLUMNS}"
@@ -1141,7 +1451,9 @@ impl ConversationRepository for PostgresConversationRepository {
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Other(format!("failed to enqueue explore task dispatch: {e}")))?;
-            tx.commit().await.map_err(|e| Error::Other(format!("failed to commit explore request: {e}")))?;
+            tx.commit()
+                .await
+                .map_err(|e| Error::Other(format!("failed to commit explore request: {e}")))?;
             return Ok((explore(row), true));
         }
 
@@ -1154,11 +1466,19 @@ impl ConversationRepository for PostgresConversationRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to read duplicate explore request: {e}")))?
         .ok_or_else(|| Error::Other("explore request vanished after a conflicting insert".to_string()))?;
-        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit duplicate explore request read: {e}")))?;
+        tx.commit().await.map_err(|e| {
+            Error::Other(format!(
+                "failed to commit duplicate explore request read: {e}"
+            ))
+        })?;
         Ok((explore(row), false))
     }
 
-    async fn find_explore_request(&self, session_id: Uuid, client_event_id: &str) -> Result<Option<ExploreRequest>> {
+    async fn find_explore_request(
+        &self,
+        session_id: Uuid,
+        client_event_id: &str,
+    ) -> Result<Option<ExploreRequest>> {
         let row: Option<ExploreRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {EXPLORE_COLUMNS} FROM conversation_explore_request WHERE session_id = $1 AND client_event_id = $2"
         )))
@@ -1170,14 +1490,21 @@ impl ConversationRepository for PostgresConversationRepository {
         Ok(row.map(explore))
     }
 
-    async fn explore_request_for_task(&self, agent_task_id: Uuid) -> Result<Option<ExploreRequest>> {
+    async fn explore_request_for_task(
+        &self,
+        agent_task_id: Uuid,
+    ) -> Result<Option<ExploreRequest>> {
         let row: Option<ExploreRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {EXPLORE_COLUMNS} FROM conversation_explore_request WHERE agent_task_id = $1"
         )))
         .bind(agent_task_id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| Error::Other(format!("failed to read the explore request for a task: {e}")))?;
+        .map_err(|e| {
+            Error::Other(format!(
+                "failed to read the explore request for a task: {e}"
+            ))
+        })?;
         Ok(row.map(explore))
     }
 
@@ -1200,11 +1527,26 @@ impl ConversationRepository for PostgresConversationRepository {
         .map_err(|e| Error::Other(format!("failed to read the questions of a session: {e}")))?;
         Ok(rows
             .into_iter()
-            .map(|(client_event_id, agent_task_id, asked_at, task_status, run_status, answered)| QuestionRow { client_event_id, agent_task_id, asked_at, task_status, run_status, answered })
+            .map(
+                |(client_event_id, agent_task_id, asked_at, task_status, run_status, answered)| {
+                    QuestionRow {
+                        client_event_id,
+                        agent_task_id,
+                        asked_at,
+                        task_status,
+                        run_status,
+                        answered,
+                    }
+                },
+            )
             .collect())
     }
 
-    async fn explore_history_before_task(&self, agent_task_id: Uuid, limit: i64) -> Result<Vec<ExploreTurn>> {
+    async fn explore_history_before_task(
+        &self,
+        agent_task_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<ExploreTurn>> {
         // An answer is the `message` published under the run's own client event
         // id; a question with no such message is not finished and is not history.
         // Several runs of one task (a retry): the latest answer wins.
@@ -1221,9 +1563,18 @@ impl ConversationRepository for PostgresConversationRepository {
             .map(|(question, asked_at, answer, provenance)| ExploreTurn {
                 question,
                 asked_at,
-                answer: answer.get("text").and_then(Value::as_str).unwrap_or_default().to_owned(),
-                grounded: answer.get("grounded").and_then(Value::as_bool).unwrap_or(false),
-                sources: provenance.and_then(|p| p.get("sources").cloned()).unwrap_or_else(|| Value::Array(Vec::new())),
+                answer: answer
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                grounded: answer
+                    .get("grounded")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                sources: provenance
+                    .and_then(|p| p.get("sources").cloned())
+                    .unwrap_or_else(|| Value::Array(Vec::new())),
             })
             .collect();
         turns.reverse();
@@ -1233,7 +1584,10 @@ impl ConversationRepository for PostgresConversationRepository {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConversationRepository, NewConversationEvent, NewConversationSession, PostgresConversationRepository};
+    use super::{
+        ConversationRepository, NewConversationEvent, NewConversationSession,
+        PostgresConversationRepository,
+    };
     use common::{RepoId, Result};
     use serde_json::json;
     use uuid::Uuid;
@@ -1250,7 +1604,8 @@ mod tests {
         id
     }
 
-    const MIGRATION_0199: &str = include_str!("../../../db/changelogs/0199-conversation-visibility.sql");
+    const MIGRATION_0199: &str =
+        include_str!("../../../db/changelogs/0199-conversation-visibility.sql");
 
     /// public-dialogs 1.1 (REQ-DLG-016): the migration file itself, run on conversations that already exist, makes every one of them private; the
     /// default is in the table (a row written without naming the column is private too), and the column takes neither NULL nor a third word.
@@ -1267,36 +1622,92 @@ mod tests {
         let schema = format!("mig_dlg_1_1_{}", Uuid::new_v4().simple());
         for statement in [
             format!("CREATE SCHEMA {schema}"),
-            format!("CREATE TABLE {schema}.conversation_session (LIKE public.conversation_session INCLUDING DEFAULTS INCLUDING CONSTRAINTS)"),
+            format!(
+                "CREATE TABLE {schema}.conversation_session (LIKE public.conversation_session INCLUDING DEFAULTS INCLUDING CONSTRAINTS)"
+            ),
             format!("ALTER TABLE {schema}.conversation_session DROP COLUMN visibility"),
             // The scratch table first, so the migration's unqualified name finds it; `public` stays for the types and functions.
             format!("SET search_path TO {schema}, public"),
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&mut *conn).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
         }
         let old_session = |subject: &'static str| {
-            let query = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!("INSERT INTO {schema}.conversation_session (repo_id, subject) VALUES ($1, $2) RETURNING id")));
+            let query = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO {schema}.conversation_session (repo_id, subject) VALUES ($1, $2) RETURNING id"
+            )));
             query.bind(repo_id.as_uuid()).bind(subject)
         };
-        let (first, second) = (old_session("alice").fetch_one(&mut *conn).await.unwrap(), old_session("bob").fetch_one(&mut *conn).await.unwrap());
+        let (first, second) = (
+            old_session("alice").fetch_one(&mut *conn).await.unwrap(),
+            old_session("bob").fetch_one(&mut *conn).await.unwrap(),
+        );
         // The migration file's own statements, as written.
-        let migration = test_support::extract_changeset(MIGRATION_0199, "ai-author:0199-conversation-visibility");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(migration)).execute(&mut *conn).await.unwrap();
+        let migration = test_support::extract_changeset(
+            MIGRATION_0199,
+            "ai-author:0199-conversation-visibility",
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(migration))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
 
-        let visibility = |id: Uuid| sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!("SELECT visibility FROM {schema}.conversation_session WHERE id = $1"))).bind(id);
-        assert_eq!((visibility(first).fetch_one(&mut *conn).await.unwrap(), visibility(second).fetch_one(&mut *conn).await.unwrap()), ("private".to_owned(), "private".to_owned()), "conversations that existed are private");
+        let visibility = |id: Uuid| {
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+                "SELECT visibility FROM {schema}.conversation_session WHERE id = $1"
+            )))
+            .bind(id)
+        };
+        assert_eq!(
+            (
+                visibility(first).fetch_one(&mut *conn).await.unwrap(),
+                visibility(second).fetch_one(&mut *conn).await.unwrap()
+            ),
+            ("private".to_owned(), "private".to_owned()),
+            "conversations that existed are private"
+        );
         // A row written without naming the column (the path that does not know about visibility) is private: the default is the table's.
         let carol = old_session("carol").fetch_one(&mut *conn).await.unwrap();
-        assert_eq!(visibility(carol).fetch_one(&mut *conn).await.unwrap(), "private");
+        assert_eq!(
+            visibility(carol).fetch_one(&mut *conn).await.unwrap(),
+            "private"
+        );
         // The two words are the whole vocabulary, and the column has a value.
-        let set = |value: &'static str| sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {schema}.conversation_session SET visibility = $1"))).bind(value);
-        assert!(set("secret").execute(&mut *conn).await.is_err(), "a third word is refused");
-        assert!(sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {schema}.conversation_session SET visibility = NULL"))).execute(&mut *conn).await.is_err(), "NULL is refused");
+        let set = |value: &'static str| {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {schema}.conversation_session SET visibility = $1"
+            )))
+            .bind(value)
+        };
+        assert!(
+            set("secret").execute(&mut *conn).await.is_err(),
+            "a third word is refused"
+        );
+        assert!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {schema}.conversation_session SET visibility = NULL"
+            )))
+            .execute(&mut *conn)
+            .await
+            .is_err(),
+            "NULL is refused"
+        );
         assert!(set("public").execute(&mut *conn).await.is_ok());
-        assert_eq!(visibility(first).fetch_one(&mut *conn).await.unwrap(), "public");
+        assert_eq!(
+            visibility(first).fetch_one(&mut *conn).await.unwrap(),
+            "public"
+        );
 
-        sqlx::query("SET search_path TO public").execute(&mut *conn).await.unwrap();
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&mut *conn).await.unwrap();
+        sqlx::query("SET search_path TO public")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
     }
 
     /// public-dialogs 1.2: a visibility that is neither word (the table refuses one, so only a bug elsewhere could produce it) is read as the closed
@@ -1304,13 +1715,35 @@ mod tests {
     #[test]
     fn a_visibility_that_is_neither_word_is_read_as_private() {
         let row = |visibility: &str| super::SessionRow {
-            id: Uuid::new_v4(), repo_id: Uuid::new_v4(), subject: "alice".into(), title: None, mode: "intent".into(), visibility: visibility.into(),
-            intent_sha: None, spec_sha: None, status: "open".into(), next_sequence: 1, created_at: chrono::Utc::now(), updated_at: chrono::Utc::now(),
+            id: Uuid::new_v4(),
+            repo_id: Uuid::new_v4(),
+            subject: "alice".into(),
+            title: None,
+            mode: "intent".into(),
+            visibility: visibility.into(),
+            intent_sha: None,
+            spec_sha: None,
+            status: "open".into(),
+            next_sequence: 1,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
         };
-        assert_eq!(super::session(row("public")).visibility, crate::ConversationVisibility::Public);
-        assert_eq!(super::session(row("private")).visibility, crate::ConversationVisibility::Private);
-        assert_eq!(super::session(row("PUBLIC ")).visibility, crate::ConversationVisibility::Private);
-        assert_eq!(super::session(row("")).visibility, crate::ConversationVisibility::Private);
+        assert_eq!(
+            super::session(row("public")).visibility,
+            crate::ConversationVisibility::Public
+        );
+        assert_eq!(
+            super::session(row("private")).visibility,
+            crate::ConversationVisibility::Private
+        );
+        assert_eq!(
+            super::session(row("PUBLIC ")).visibility,
+            crate::ConversationVisibility::Private
+        );
+        assert_eq!(
+            super::session(row("")).visibility,
+            crate::ConversationVisibility::Private
+        );
     }
 
     #[tokio::test]
@@ -1356,7 +1789,14 @@ mod tests {
         assert!(inserted);
         assert_eq!(event.payload["intent_sha"], "intent-v2");
         assert_eq!(approval.previous_intent_sha.as_deref(), Some("intent-v1"));
-        assert_eq!(conversations.get_session(session.id).await?.intent_sha.as_deref(), Some("intent-v2"));
+        assert_eq!(
+            conversations
+                .get_session(session.id)
+                .await?
+                .intent_sha
+                .as_deref(),
+            Some("intent-v2")
+        );
 
         let (_, duplicate, inserted) = conversations
             .approve_version(
@@ -1375,11 +1815,13 @@ mod tests {
             .await?;
         assert!(!inserted);
         assert_eq!(duplicate.id, approval.id);
-        let approvals: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation_version_approval WHERE session_id = $1")
-            .bind(session.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let approvals: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM conversation_version_approval WHERE session_id = $1",
+        )
+        .bind(session.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(approvals, 1);
         Ok(())
     }
@@ -1398,25 +1840,141 @@ mod question_status_tests {
         use QuestionStatus::*;
         type QuestionCase<'a> = (&'a str, Option<&'a str>, bool, i64, QuestionStatus, &'a str);
         let cases: &[QuestionCase<'_>] = &[
-            ("open", None, false, 5, Queued, "asked a moment ago, nobody has taken it"),
-            ("open", None, false, QUESTION_STUCK_AFTER_SECS - 1, Queued, "still inside the bound"),
-            ("open", None, false, QUESTION_STUCK_AFTER_SECS, Stuck, "not taken within the bound: the dispatcher dropped it (409 at capacity)"),
-            ("blocked", None, false, 600, Stuck, "a blocked task never started either"),
-            ("in_progress", None, false, 30, Answering, "claimed, its run about to exist"),
-            ("in_progress", Some("created"), false, 30, Answering, "run created, worker starting"),
-            ("in_progress", Some("running"), false, 90, Answering, "the model is working"),
-            ("in_progress", Some("waiting_human"), false, 90, Answering, "still not finished"),
-            ("done", Some("completed"), true, 100, Answered, "the answer is in the conversation"),
-            ("in_progress", Some("running"), true, 100, Answered, "an answer wins over a status that lags behind it"),
-            ("done", Some("completed"), false, 100, Failed, "completed but nothing was published"),
-            ("in_progress", Some("failed"), false, 100, Failed, "the run failed"),
-            ("in_progress", Some("timed_out"), false, 100, Failed, "the run timed out"),
-            ("in_progress", Some("cancelled"), false, 100, Failed, "the run was cancelled"),
-            ("done", None, false, 100, Failed, "closed without ever having a run"),
-            ("cancelled", None, false, 100, Failed, "the task was cancelled"),
+            (
+                "open",
+                None,
+                false,
+                5,
+                Queued,
+                "asked a moment ago, nobody has taken it",
+            ),
+            (
+                "open",
+                None,
+                false,
+                QUESTION_STUCK_AFTER_SECS - 1,
+                Queued,
+                "still inside the bound",
+            ),
+            (
+                "open",
+                None,
+                false,
+                QUESTION_STUCK_AFTER_SECS,
+                Stuck,
+                "not taken within the bound: the dispatcher dropped it (409 at capacity)",
+            ),
+            (
+                "blocked",
+                None,
+                false,
+                600,
+                Stuck,
+                "a blocked task never started either",
+            ),
+            (
+                "in_progress",
+                None,
+                false,
+                30,
+                Answering,
+                "claimed, its run about to exist",
+            ),
+            (
+                "in_progress",
+                Some("created"),
+                false,
+                30,
+                Answering,
+                "run created, worker starting",
+            ),
+            (
+                "in_progress",
+                Some("running"),
+                false,
+                90,
+                Answering,
+                "the model is working",
+            ),
+            (
+                "in_progress",
+                Some("waiting_human"),
+                false,
+                90,
+                Answering,
+                "still not finished",
+            ),
+            (
+                "done",
+                Some("completed"),
+                true,
+                100,
+                Answered,
+                "the answer is in the conversation",
+            ),
+            (
+                "in_progress",
+                Some("running"),
+                true,
+                100,
+                Answered,
+                "an answer wins over a status that lags behind it",
+            ),
+            (
+                "done",
+                Some("completed"),
+                false,
+                100,
+                Failed,
+                "completed but nothing was published",
+            ),
+            (
+                "in_progress",
+                Some("failed"),
+                false,
+                100,
+                Failed,
+                "the run failed",
+            ),
+            (
+                "in_progress",
+                Some("timed_out"),
+                false,
+                100,
+                Failed,
+                "the run timed out",
+            ),
+            (
+                "in_progress",
+                Some("cancelled"),
+                false,
+                100,
+                Failed,
+                "the run was cancelled",
+            ),
+            (
+                "done",
+                None,
+                false,
+                100,
+                Failed,
+                "closed without ever having a run",
+            ),
+            (
+                "cancelled",
+                None,
+                false,
+                100,
+                Failed,
+                "the task was cancelled",
+            ),
         ];
         for (task, run, answered, age, want, why) in cases {
-            assert_eq!(question_status(task, *run, *answered, *age), *want, "{task}/{run:?}/answered={answered}/age={age}: {why}");
+            assert_eq!(
+                question_status(task, *run, *answered, *age),
+                *want,
+                "{task}/{run:?}/answered={answered}/age={age}: {why}"
+            );
         }
     }
 }

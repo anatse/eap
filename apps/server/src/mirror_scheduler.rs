@@ -186,6 +186,7 @@ fn due_at_after(now: chrono::DateTime<chrono::Utc>, delay: Duration) -> chrono::
     now + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::MAX)
 }
 
+#[allow(clippy::too_many_arguments)] // Composition-root worker inputs are kept explicit at the existing call site.
 pub async fn run_once_with_backoff(
     pool: &PgPool,
     git_backend: Arc<dyn GitBackend>,
@@ -221,9 +222,6 @@ pub async fn run_once_with_backoff(
         let limiter = limiter.clone();
         let availability = availability.clone();
         let node_id = node_id.to_owned();
-        let interval = interval;
-        let failure_backoff_base = failure_backoff_base;
-        let failure_backoff_max = failure_backoff_max;
         workers.spawn(async move {
             let mirror = item.mirror;
             let job_kind = lease::mirror_job_kind(mirror.id);

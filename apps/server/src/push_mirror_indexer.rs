@@ -70,6 +70,7 @@ fn full_mirror_refspecs() -> Vec<RefSpec> {
 }
 
 #[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable process/consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning (fail fast and loud, there is no sensible Result-returning caller to hand this to).
+#[allow(clippy::too_many_arguments)] // Composition-root worker inputs are kept explicit at the existing call site.
 pub fn spawn_consumer(
     brokers: &str,
     group_id: &str,

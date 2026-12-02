@@ -292,7 +292,7 @@ mod tests {
             follow_up_tasks: false,
             reviewers: (0..reviewers)
                 .map(|index| AiReviewReviewer {
-                    position: i16::try_from(index + 1).unwrap(),
+                    position: i16::try_from(index + 1).expect("test operation succeeds"),
                     model: format!("reviewer-{index}"),
                     focus: "correctness".to_owned(),
                     skills: vec![],
@@ -338,7 +338,7 @@ mod tests {
     #[tokio::test]
     async fn sequential_runs_the_reviewers_in_order_and_then_the_synthesizer() {
         let fake = Fake::new();
-        let outcome = run_review(&rule(AiReviewSequenceMode::Sequential, 2, Some(i64::MAX)), &fake, &subject(), limits()).await.unwrap();
+        let outcome = run_review(&rule(AiReviewSequenceMode::Sequential, 2, Some(i64::MAX)), &fake, &subject(), limits()).await.expect("test operation succeeds");
         assert_eq!(*fake.calls.lock().await, vec!["reviewer-0", "reviewer-1", "synthesizer"]);
         assert_eq!(outcome.reviewers.iter().map(|r| r.position).collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(outcome.synthesis, "output of synthesizer");
@@ -354,7 +354,7 @@ mod tests {
         let rule = rule(AiReviewSequenceMode::Parallel, 2, Some(i64::MAX));
         let subject = subject();
         let pipeline = run_review(&rule, &fake, &subject, limits());
-        let outcome = tokio::time::timeout(Duration::from_secs(5), pipeline).await.expect("the parallel run must not deadlock on the barrier").unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), pipeline).await.expect("the parallel run must not deadlock on the barrier").expect("test operation succeeds");
         assert_eq!(outcome.reviewers.len(), 2);
         assert_eq!(outcome.synthesis, "output of synthesizer");
     }

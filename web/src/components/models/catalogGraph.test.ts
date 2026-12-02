@@ -20,11 +20,15 @@ const spare = e("image", "spare", { registry: "stand" });
 const explorer = e("profile", "explorer", { ready: true, image: "wrk-1" });
 const proposer = e("profile", "proposer", { ready: true, image: "wrk-1" });
 const coder = e("profile", "coder", { ready: true, image: "wrk-1" });
+const reviewer = e("profile", "reviewer", { ready: true, image: "wrk-1" });
+const supervisor = e("profile", "supervisor", { ready: true, image: "wrk-1" });
 const rExplore = e("runtime", "r-explore", { role: "explore", profile_id: "explorer", deployment: "flash", enabled: true });
 const rPropose = e("runtime", "r-propose", { role: "propose", profile_id: "proposer", deployment: "flash", enabled: true });
 const rCoding = e("runtime", "r-coding", { role: "coding", profile_id: "coder", deployment: "flash", enabled: false });
+const rReviewer = e("runtime", "r-reviewer", { role: "reviewer", profile_id: "reviewer", deployment: "flash", enabled: true });
+const rSupervisor = e("runtime", "r-supervisor", { role: "supervisor", profile_id: "supervisor", deployment: "flash", enabled: true });
 const skills = e("skillset", "plan", {});
-const all = [provider, offProvider, flash, pro, qwen, registry, image, spare, explorer, proposer, coder, rExplore, rPropose, rCoding, skills];
+const all = [provider, offProvider, flash, pro, qwen, registry, image, spare, explorer, proposer, coder, reviewer, supervisor, rExplore, rPropose, rCoding, rReviewer, rSupervisor, skills];
 const allReady = { ready: () => true, admitted: () => true };
 
 test("a role is served when an enabled runtime has a whole chain", () => {
@@ -33,6 +37,12 @@ test("a role is served when an enabled runtime has a whole chain", () => {
   assert.equal(explore.state, "ok");
   assert.equal(explore.deployment?.slug, "flash");
   assert.equal(explore.profile?.slug, "explorer");
+});
+
+test("reviewer and supervisor are separate catalog roles", () => {
+  const graph = buildGraph(all);
+  assert.equal(roleStatus(graph, "reviewer", allReady).profile?.slug, "reviewer");
+  assert.equal(roleStatus(graph, "supervisor", allReady).profile?.slug, "supervisor");
 });
 
 test("a role whose runtimes are all switched off is not served and says how many are off", () => {

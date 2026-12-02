@@ -43,7 +43,7 @@ use super::*;
     /// agent, as the controller's run would. `request_proposal_input` parks exactly that task.
     async fn with_a_run_carrying_the_proposal_request(fixture: ProposalFixture) -> ProposalFixture {
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
-        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, fixture.session_id, "ask-1", &fixture.subject, "Write the proposal", operations.id, None).await.unwrap();
+        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.agent_tasks.as_ref(), fixture.repo_id, fixture.session_id, "ask-1", &fixture.subject, "Write the proposal", operations.id, None).await.unwrap();
         let sid = mcp_initialize(&fixture.app).await;
         let claimed = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "claim_task", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "task_id": task.id })).await;
         assert!(claimed["result"]["structuredContent"].is_object(), "{claimed}");
@@ -750,7 +750,7 @@ use super::*;
     async fn asking_for_a_proposal_requires_exact_approval_and_creates_one_linked_task() {
         let unapproved = proposal_fixture(false).await;
         let operations = unapproved.state.spec.ensure_operations_change(unapproved.repo_id).await.unwrap();
-        let refused = metadata::conversation::request_proposal(&unapproved.pool, unapproved.state.conversations.as_ref(), unapproved.state.agent_tasks.as_ref(), unapproved.repo_id, unapproved.session_id, "ask-1", &unapproved.subject, "Write the proposal", operations.id, None).await;
+        let refused = metadata::conversation::request_proposal(&unapproved.pool, unapproved.state.agent_tasks.as_ref(), unapproved.repo_id, unapproved.session_id, "ask-1", &unapproved.subject, "Write the proposal", operations.id, None).await;
         assert!(matches!(refused, Err(common::Error::Conflict(_))), "an unapproved conversation cannot launch proposal work");
 
         let (requests,): (i64,) = sqlx::query_as("SELECT count(*) FROM conversation_proposal_request WHERE session_id = $1").bind(unapproved.session_id).fetch_one(&unapproved.pool).await.unwrap();
@@ -762,7 +762,7 @@ use super::*;
         let ask = |instruction: &'static str| {
             let f = &fixture;
             let operations = operations.id;
-            async move { metadata::conversation::request_proposal(&f.pool, f.state.conversations.as_ref(), f.state.agent_tasks.as_ref(), f.repo_id, f.session_id, "ask-1", &f.subject, instruction, operations, None).await }
+            async move { metadata::conversation::request_proposal(&f.pool, f.state.agent_tasks.as_ref(), f.repo_id, f.session_id, "ask-1", &f.subject, instruction, operations, None).await }
         };
         let (task, link, created) = ask("Write the proposal").await.unwrap();
         assert!(created);
@@ -804,7 +804,7 @@ use super::*;
         assert!(stranger.to_string().contains("not found"), "another person's private conversation is not told to exist: {stranger}");
 
         // The person asks; the platform makes one task and links it.
-        let (task, _link, created) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal", operations.id, None).await.unwrap();
+        let (task, _link, created) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal", operations.id, None).await.unwrap();
         assert!(created);
         let sid = mcp_initialize(&fixture.app).await;
         let created_run = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": task.id, "repository_change_id": operations.id })).await;
@@ -888,7 +888,7 @@ use super::*;
         fixture.state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: owner.to_string(), payload: serde_json::json!({ "text": "Show the model" }) }).await.unwrap();
         fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "human", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
-        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal", operations.id, None).await.unwrap();
+        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal", operations.id, None).await.unwrap();
         let sid = mcp_initialize(&fixture.app).await;
         let claimed = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "claim_task", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "task_id": task.id })).await;
         assert!(claimed["result"]["structuredContent"].is_object(), "{claimed}");
@@ -982,7 +982,7 @@ use super::*;
     async fn the_grant_of_a_proposal_run_cannot_write_git_and_can_take_ids_from_the_platform_by_repository() {
         let fixture = proposal_fixture(true).await;
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
-        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, fixture.session_id, "ask-1", &fixture.subject, "Write the proposal", operations.id, None).await.unwrap();
+        let (task, _link, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.agent_tasks.as_ref(), fixture.repo_id, fixture.session_id, "ask-1", &fixture.subject, "Write the proposal", operations.id, None).await.unwrap();
         let profile_slug = format!("grant-test-{}", Uuid::new_v4().simple());
         let profile_entity_id = Uuid::new_v4();
         let profile_org_id: Uuid = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1")
@@ -1076,7 +1076,7 @@ use super::*;
         fixture.state.conversations.append_event(metadata::NewConversationEvent { session_id: session.id, client_event_id: "message-1".to_string(), kind: "message".to_string(), actor_subject: owner.to_string(), payload: serde_json::json!({ "text": "Show the model under an answer" }) }).await.unwrap();
         fixture.state.conversations.approve_version(session.id, "intent-v1", "spec-v1", "intent-v1", "spec-v1", "human-reviewer", "human", "approval-o", None, &serde_json::json!({}), &[]).await.unwrap();
         let operations = fixture.state.spec.ensure_operations_change(fixture.repo_id).await.unwrap();
-        let (task, _, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.conversations.as_ref(), fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal for the model display", operations.id, None).await.unwrap();
+        let (task, _, _) = metadata::conversation::request_proposal(&fixture.pool, fixture.state.agent_tasks.as_ref(), fixture.repo_id, session.id, "ask-1", owner, "Write the proposal for the model display", operations.id, None).await.unwrap();
         let sid = mcp_initialize(&fixture.app).await;
         let made = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": fixture.repo_id.as_uuid(), "harness": "propose-test", "agent_task_id": task.id, "repository_change_id": operations.id })).await;
         let run = made["result"]["structuredContent"].clone();
