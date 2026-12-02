@@ -173,6 +173,7 @@ pub struct AiReviewReviewer {
 pub struct AiReviewRule {
     pub repo_id: RepoId,
     pub enabled: bool,
+    pub trigger_mode: AiReviewTriggerMode,
     pub sequence_mode: AiReviewSequenceMode,
     pub synthesizer_model: Option<String>,
     /// The finite total token budget one run may spend, checked before the
