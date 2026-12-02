@@ -22,7 +22,10 @@ use crate::events::{self, RepositoryUpdated};
 use crate::merge_requests::resolve_branch_tip;
 use common::RepoId;
 use git::GitBackend;
-use metadata::{AiReviewRuleRepository, MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresAiReviewRuleRepository};
+use metadata::{
+    AiReviewProcess, AiReviewRuleRepository, AiReviewTriggerMode, MergeRequest, MergeRequestRepository,
+    MergeRequestStatus, MetadataRepository, OrganizationRepository, PostgresAiReviewRuleRepository,
+};
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use sqlx::PgPool;
 use std::sync::Arc;
