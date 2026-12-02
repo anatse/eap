@@ -307,6 +307,16 @@ pub trait AiReviewRuleRepository: Send + Sync {
         keep_head_sha: Option<&str>,
     ) -> Result<u64>;
 
+    async fn cancel_runs_except_identity(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        head_sha: &str,
+        base_sha: &str,
+        generation: i64,
+        selected_tag: &str,
+    ) -> Result<u64>;
+
     /// Compare-and-swap on the run state: `expected: None` always applies.
     /// Returns `false` when the row is in another state (or absent), so two
     /// schedulers cannot both move the same run.
