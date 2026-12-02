@@ -26,6 +26,7 @@ use metadata::{
 };
 use serde_json::Value;
 use std::time::Duration;
+use sqlx::PgPool;
 
 /// A run left `running` longer than this is treated as a crashed attempt and claimed again.
 const CLAIM_STALE_AFTER_SECONDS: i64 = 600;
@@ -41,20 +42,43 @@ pub(crate) struct GatewayAiReviewExecutor {
     client: reqwest::Client,
     base_url: String,
     service_token: String,
+    pool: PgPool,
 }
 
 impl GatewayAiReviewExecutor {
-    pub(crate) fn new(base_url: impl Into<String>, service_token: impl Into<String>) -> Self {
-        Self { client: reqwest::Client::new(), base_url: base_url.into().trim_end_matches('/').to_owned(), service_token: service_token.into() }
+    pub(crate) fn new(base_url: impl Into<String>, service_token: impl Into<String>, pool: PgPool) -> Self {
+        Self { client: reqwest::Client::new(), base_url: base_url.into().trim_end_matches('/').to_owned(), service_token: service_token.into(), pool }
     }
+}
+
+/// The rule names a model, the gateway addresses a deployment. A UUID is taken as the deployment id
+/// itself (tests and a caller that has one); anything else is a deployment slug in the catalog.
+/// shortcut: the slug lookup is platform-wide, so two organizations with the same deployment slug
+/// resolve to the newest one; resolve within the run's organization when that ambiguity is real.
+async fn resolve_deployment(pool: &PgPool, model: &str) -> Result<uuid::Uuid, String> {
+    if let Ok(id) = uuid::Uuid::parse_str(model.trim()) {
+        return Ok(id);
+    }
+    let id: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM catalog_entity WHERE kind = 'deployment' AND slug = $1 ORDER BY current_version DESC LIMIT 1",
+    )
+    .bind(model.trim())
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| format!("the model catalog could not be read: {error}"))?;
+    id.ok_or_else(|| format!("no deployment {model:?} in the model catalog"))
 }
 
 #[async_trait]
 impl AiReviewExecutor for GatewayAiReviewExecutor {
     async fn execute(&self, request: &Value) -> Result<String, String> {
+        let model = request["model"].as_str().unwrap_or_default();
+        let deployment_id = resolve_deployment(&self.pool, model).await?;
+        let origin = "ai_review";
+        let operation_id = uuid::Uuid::new_v4();
         let response = self
             .client
-            .post(format!("{}/chat/completions", self.base_url))
+            .post(format!("{}/v1/deployments/{deployment_id}/diagnostics/{operation_id}/{origin}/chat/completions", self.base_url))
             .bearer_auth(&self.service_token)
             .json(request)
             .send()
@@ -204,7 +228,7 @@ pub(crate) fn render_diff(diff: &TreeDiff) -> String {
 /// a gateway no reviewer can run, so the task is not started at all (the runs wait in the queue).
 pub(crate) fn spawn(state: crate::AppState) {
     let Some(gateway) = state.model_gateway.clone() else { return };
-    let executor = GatewayAiReviewExecutor::new(gateway.base_url, gateway.service_token);
+    let executor = GatewayAiReviewExecutor::new(gateway.base_url, gateway.service_token, state.db_pool.clone());
     tokio::spawn(async move {
         loop {
             let runs = PostgresAiReviewRuleRepository::new(state.db_pool.clone());

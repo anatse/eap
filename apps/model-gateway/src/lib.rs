@@ -79,7 +79,9 @@ async fn healthz() -> StatusCode {
 }
 
 /// The origins a diagnostic may name: what the control plane's verifications call themselves in the diagnostic ledger.
-const DIAGNOSTIC_ORIGINS: [&str; 3] = ["model_verification", "propose_verification", "coding_verification"];
+// `ai_review` is the managed AI review's read-only reviewer calls: the control plane's own
+// diagnostic path, admitted against the deployment's quota, not a run grant.
+const DIAGNOSTIC_ORIGINS: [&str; 4] = ["model_verification", "propose_verification", "coding_verification", "ai_review"];
 
 /// Whether the caller is the control plane. The comparison takes the same time whatever the guess, so the token cannot be found out by timing.
 fn is_control_plane(state: &GatewayState, headers: &HeaderMap) -> bool {
