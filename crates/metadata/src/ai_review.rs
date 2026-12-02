@@ -634,8 +634,8 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
     }
 
     async fn get_run(&self, id: Uuid) -> Result<Option<AiReviewRun>> {
-        let row: Option<(Uuid, Uuid, Uuid, String, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT id, repo_id, mr_id, head_sha, generation, state, created_at, updated_at FROM ai_review_run WHERE id = $1",
+        let row: Option<(Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at FROM ai_review_run WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
