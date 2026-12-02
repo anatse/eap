@@ -684,12 +684,17 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to claim an AI review run: {e}")))?;
         row.map(
-            |(id, repo_id, mr_id, head_sha, generation, state, created_at, updated_at)| {
+            |(id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at)| {
                 Ok(AiReviewRun {
                     id,
                     repo_id: RepoId::new(repo_id),
                     mr_id,
                     head_sha,
+                    base_sha,
+                    selected_tag,
+                    process_id,
+                    process_version,
+                    current_stage,
                     generation,
                     state: AiReviewRunState::parse(&state)?,
                     created_at,
