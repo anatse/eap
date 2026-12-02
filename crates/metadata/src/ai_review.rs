@@ -512,9 +512,9 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             ))
         })?;
         sqlx::query(
-            "INSERT INTO ai_review_rule (repo_id, enabled, sequence_mode, synthesizer_model, token_budget, follow_up_tasks) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
-             ON CONFLICT (repo_id) DO UPDATE SET enabled = EXCLUDED.enabled, sequence_mode = EXCLUDED.sequence_mode, \
+            "INSERT INTO ai_review_rule (repo_id, enabled, trigger_mode, sequence_mode, synthesizer_model, token_budget, follow_up_tasks) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT (repo_id) DO UPDATE SET enabled = EXCLUDED.enabled, trigger_mode = EXCLUDED.trigger_mode, sequence_mode = EXCLUDED.sequence_mode, \
                synthesizer_model = EXCLUDED.synthesizer_model, token_budget = EXCLUDED.token_budget, \
                follow_up_tasks = EXCLUDED.follow_up_tasks, updated_at = now()",
         )
