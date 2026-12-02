@@ -840,6 +840,7 @@ pub async fn put_ai_review_rule(
     };
     let config = AiReviewRuleConfig {
         enabled: req.enabled,
+        trigger_mode,
         sequence_mode,
         synthesizer_model: req
             .synthesizer_model
