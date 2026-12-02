@@ -53,6 +53,7 @@ struct Fixture {
     repo: RepoId,
     mr: Uuid,
     head: String,
+    base: String,
     executor: GatewayAiReviewExecutor,
     calls: Arc<AtomicUsize>,
     _repo_root: tempfile::TempDir,
@@ -135,13 +136,17 @@ async fn fixture(budget: i64) -> Fixture {
         .unwrap();
     let (base, calls) = fake_gateway().await;
     let executor = GatewayAiReviewExecutor::new(base, "token", pool.clone());
-    Fixture { state, pool, org_id, repo, mr, head: head.to_string(), executor, calls, _repo_root: repo_root }
+    Fixture { state, pool, org_id, repo, mr, head: head.to_string(), base: main.to_string(), executor, calls, _repo_root: repo_root }
 }
 
 impl Fixture {
     async fn enqueue(&self, generation: i64, head: &str) -> Uuid {
+        self.enqueue_with_base(generation, head, &self.base).await
+    }
+
+    async fn enqueue_with_base(&self, generation: i64, head: &str, base: &str) -> Uuid {
         PostgresAiReviewRuleRepository::new(self.pool.clone())
-            .enqueue_run(Uuid::new_v4(), self.repo, self.mr, head, "base", "AI Review", None, None, generation)
+            .enqueue_run(Uuid::new_v4(), self.repo, self.mr, head, base, "AI Review", None, None, generation)
             .await
             .unwrap()
             .expect("a fresh identity enqueues one run")
@@ -204,6 +209,18 @@ async fn a_published_run_is_real_model_calls_one_summary_and_a_retry_does_nothin
 
     assert!(matches!(fixture.drain().await, AiReviewDrainOutcome::Nothing), "a drained queue has nothing to do");
     assert_eq!(fixture.comments().await, 1, "a retry creates no second summary");
+}
+
+#[tokio::test]
+async fn a_changed_merge_base_cancels_a_run_even_when_the_head_is_unchanged() {
+    let fixture = fixture(10_000_000).await;
+    let rules = PostgresAiReviewRuleRepository::new(fixture.pool.clone());
+    let generation = rules.observe_title(fixture.repo, fixture.mr, true).await.unwrap().generation;
+    let run = fixture.enqueue_with_base(generation, &fixture.head, "different-base").await;
+
+    assert!(matches!(fixture.drain().await, AiReviewDrainOutcome::Refused { run_id, .. } if run_id == run));
+    assert_eq!(fixture.run_state(run).await, AiReviewRunState::Cancelled);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0, "a run pinned to an old merge base makes no model calls");
 }
 
 #[tokio::test]
