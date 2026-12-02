@@ -23,8 +23,8 @@ async function loginAndCreateOrg(page: import("@playwright/test").Page, orgName:
   await page.getByRole("link", { name: "Organizations" }).click();
   await expect(page).toHaveURL(/\/orgs$/);
   await page.getByRole("button", { name: "New organization" }).click();
-  await page.getByPlaceholder("Name").fill(orgName);
-  await page.getByPlaceholder("Slug").fill(orgSlug);
+  await page.getByPlaceholder("Name", { exact: true }).fill(orgName);
+  await page.getByPlaceholder("Slug", { exact: true }).fill(orgSlug);
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page.getByText(orgName)).toBeVisible();
 
@@ -35,6 +35,34 @@ async function loginAndCreateOrg(page: import("@playwright/test").Page, orgName:
   if (!org) throw new Error(`expected to find the just-created org ${orgName} in GET /orgs`);
   return { accessToken: accessToken!, orgId: org.id };
 }
+
+test("merge request tags survive a title-only edit", async ({ page, request }) => {
+  const suffix = Date.now();
+  const { accessToken, orgId } = await loginAndCreateOrg(page, `MR Tags ${suffix}`, `mr_tags_${suffix}`);
+  const fixture = await seedMrFixture(accessToken, orgId);
+  const url = `${API_BASE}/repos/${fixture.repoId}/merge-requests`;
+  const headers = { Authorization: `Bearer ${accessToken}` };
+  const created = await request.post(url, { headers, data: {
+    source_repo_id: fixture.repoId, source_branch: fixture.sourceBranch,
+    target_branch: fixture.targetBranch, title: "Initial title", tags: ["AI Review"],
+  } });
+  expect(created.ok()).toBeTruthy();
+  const mr = await created.json();
+  expect(mr.tags).toEqual(["AI Review"]);
+
+  const retagged = await request.patch(`${url}/${mr.id}`, { headers, data: { tags: ["AI Review: deep"] } });
+  expect(retagged.ok()).toBeTruthy();
+  const renamed = await request.patch(`${url}/${mr.id}`, { headers, data: { title: "Updated title" } });
+  expect(renamed.ok()).toBeTruthy();
+  expect((await renamed.json()).tags).toEqual(["AI Review: deep"]);
+
+  await page.goto(`/repos/${fixture.repoId}/merge-requests/${mr.id}`);
+  await expect(page.getByText("AI Review: deep", { exact: true })).toBeVisible();
+
+  const cleared = await request.patch(`${url}/${mr.id}`, { headers, data: { tags: [] } });
+  expect(cleared.ok()).toBeTruthy();
+  expect((await cleared.json()).tags).toEqual([]);
+});
 
 test("full merge request review flow: create, diff, review, inline comment, merge", async ({ page }) => {
   const suffix = Date.now();
