@@ -777,6 +777,33 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         Ok(updated)
     }
 
+    async fn cancel_runs_except_identity(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        head_sha: &str,
+        base_sha: &str,
+        generation: i64,
+        selected_tag: &str,
+    ) -> Result<u64> {
+        let updated = sqlx::query(
+            "UPDATE ai_review_run SET state = 'cancelled', updated_at = now() \
+             WHERE repo_id = $1 AND mr_id = $2 AND state IN ('queued', 'running') \
+               AND NOT (head_sha = $3 AND base_sha = $4 AND generation = $5 AND selected_tag = $6)",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(head_sha)
+        .bind(base_sha)
+        .bind(generation)
+        .bind(selected_tag)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to cancel superseded AI review runs: {e}")))?
+        .rows_affected();
+        Ok(updated)
+    }
+
     async fn set_run_state(
         &self,
         id: Uuid,
