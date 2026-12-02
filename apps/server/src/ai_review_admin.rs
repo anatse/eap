@@ -644,6 +644,7 @@ impl From<AiReviewRule> for AiReviewRuleResponse {
     fn from(rule: AiReviewRule) -> Self {
         Self {
             enabled: rule.enabled,
+            trigger_mode: rule.trigger_mode.as_str().to_owned(),
             sequence_mode: rule.sequence_mode.as_str().to_owned(),
             synthesizer_model: rule.synthesizer_model,
             token_budget: rule.token_budget,
