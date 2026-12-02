@@ -156,9 +156,66 @@ fn parse_mr_id(topic: &str, payload: &[u8]) -> Result<Uuid, HandlerOutcome> {
     Err(HandlerOutcome::Poison(format!("ai-review-trigger received an unexpected topic {topic:?}")))
 }
 
+/// Selects the process with the most specific tag, then the nearest org scope,
+/// then the lexically smallest matched tag. Repository overrides replace the
+/// inherited definition for the same pattern.
+async fn select_tagged_process(
+    deps: &AiReviewTriggerDeps<'_>,
+    repo_id: RepoId,
+    tags: &[String],
+) -> Result<Option<(AiReviewProcess, String)>, String> {
+    let repository = deps.metadata.get_repository(repo_id).await.map_err(|error| error.to_string())?;
+    let Some(org_id) = repository.org_id else {
+        return Ok(None);
+    };
+    let mut orgs = deps.organizations.list_ancestors(common::OrgId::new(org_id)).await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|org| org.id.as_uuid())
+        .collect::<Vec<_>>();
+    orgs.push(org_id);
+
+    let mut scoped = std::collections::BTreeMap::<String, (AiReviewProcess, usize)>::new();
+    for (index, scope_id) in orgs.iter().enumerate() {
+        let distance = orgs.len() - index;
+        for process in deps.rules.list_processes(Some(*scope_id), None).await.map_err(|error| error.to_string())? {
+            scoped.insert(process.tag.clone(), (process, distance));
+        }
+    }
+    for process in deps.rules.list_processes(None, Some(repo_id)).await.map_err(|error| error.to_string())? {
+        scoped.insert(process.tag.clone(), (process, 0));
+    }
+
+    let mut candidates = Vec::new();
+    for tag in tags {
+        for (pattern, (process, distance)) in &scoped {
+            let Some((exact, specificity)) = tag_specificity(pattern, tag) else {
+                continue;
+            };
+            candidates.push((exact, specificity, *distance, tag.clone(), process.clone()));
+        }
+    }
+    candidates.sort_by(|left, right| {
+        right.0.cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| left.2.cmp(&right.2))
+            .then_with(|| left.3.cmp(&right.3))
+            .then_with(|| left.4.tag.cmp(&right.4.tag))
+    });
+    Ok(candidates.into_iter().next().map(|(_, _, _, selected_tag, process)| (process, selected_tag)))
+}
+
+fn tag_specificity(pattern: &str, tag: &str) -> Option<(bool, usize)> {
+    if pattern == tag {
+        return Some((true, pattern.len()));
+    }
+    let prefix = pattern.strip_suffix('*')?;
+    (!prefix.is_empty() && tag.starts_with(prefix)).then_some((false, prefix.len()))
+}
+
 /// Decides what the current state of `mr` deserves. `head_hint` is the pushed
 /// SHA for a `repository-updated` event; on a title/status event the head is
-/// read from the source branch, because that state is what the event is about.
+/// resolved from the source ref, and the merge base is always recomputed live.
 async fn apply(deps: &AiReviewTriggerDeps<'_>, mr: &MergeRequest, head_hint: Option<&str>) -> HandlerOutcome {
     let repo_id = mr.target_repo_id;
     match deps.rules.get_rule(repo_id).await {
