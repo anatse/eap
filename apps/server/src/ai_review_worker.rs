@@ -352,6 +352,14 @@ pub(crate) async fn drain_one(
             .await;
         }
     };
+    if base.as_str() != run.base_sha {
+        return cancel(
+            deps,
+            &run,
+            "the merge request merge base moved since this run was queued",
+        )
+        .await;
+    }
     let diff = match deps
         .git_backend
         .diff_tree(mr.target_repo_id, base, source, git::DiffBudget::default())
