@@ -25,7 +25,7 @@
 ### Requirement: Внешний change подтверждается merge MR без искусственного диалога
 <!-- id: REQ-CAA-002 -->
 
-Для change без внутреннего intent/spec conversation provenance платформа MUST NOT создавать conversation session или требовать conversation approval. Review и merge MR MUST быть подтверждением человека. Принятый MR считается относящимся к change, только если его first-parent diff изменил `openspec/changes/<slug>/tasks.md`; посторонний MR MUST NOT подтверждать этот change. Adoption MUST закрепить tasks.md на merge commit такого MR и MUST сверить материализуемый список задач с содержимым этого commit. Изменения tasks.md вне принятого merge snapshot MUST блокировать adoption до следующего review и merge MR. Исторический импорт из обычного push без MR MUST сохранять `created_from_sha` как pin и MUST NOT приписывать этому пути approval MR. REST и MCP MUST применять одинаковую классификацию и выбор source pin. Платформа MUST NOT создавать synthetic approvals.
+Для change без внутреннего intent/spec conversation provenance платформа MUST NOT создавать conversation session или требовать conversation approval. Review и merge MR MUST быть подтверждением человека. Принятый MR считается относящимся к change, только если его first-parent diff изменил `openspec/changes/<slug>/tasks.md`; посторонний MR MUST NOT подтверждать этот change и MUST NOT становиться source pin. Если последний импортированный commit — merge-коммит постороннего MR, adoption MUST выбрать последний подходящий merged MR, а при его отсутствии — сохранить `created_from_sha` как push-import pin. Adoption MUST закрепить tasks.md на merge commit такого MR и MUST сверить материализуемый список задач с содержимым этого commit. Изменения tasks.md вне принятого merge snapshot MUST блокировать adoption до следующего review и merge MR. Исторический импорт из обычного push без MR MUST сохранять `created_from_sha` как pin и MUST NOT приписывать этому пути approval MR. REST и MCP MUST применять одинаковую классификацию и выбор source pin. Платформа MUST NOT создавать synthetic approvals.
 Источник: message:1
 
 #### Scenario: Внешний proposal принимается по merge MR
@@ -44,10 +44,10 @@
 
 #### Scenario: Посторонний merge не подтверждает tasks.md change
 <!-- acceptance: required -->
-<!-- verify: context=ci/change-adoption-approval-external-pin; command=cargo test --locked -p server spec_adoption_preview_tests::an_unrelated_merged_request_cannot_approve_a_change_tasks_file -->
-- **WHEN** импортированный SHA является merge-коммитом MR, first-parent diff которого не менял tasks.md этого change
-- **THEN** adoption блокируется с source_merge_request_unrelated
-- **AND** очередь остаётся без новых задач
+<!-- verify: context=ci/change-adoption-approval-external-pin; command=cargo test --locked -p server spec_adoption_preview_tests::a_later_unrelated_merge_does_not_become_the_source_snapshot -->
+- **WHEN** импортированный SHA является merge-коммитом постороннего MR, first-parent diff которого не менял tasks.md этого change
+- **THEN** adoption не использует этот MR как source pin
+- **AND** источником остаётся последний merged MR, изменивший tasks.md, либо created_from_sha для push-import без MR
 
 #### Scenario: Legacy push-import сохраняет исходный pin
 <!-- acceptance: required -->

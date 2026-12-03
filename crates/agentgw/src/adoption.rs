@@ -493,49 +493,24 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     };
 
     let Some(ProposalProvenanceRow { session_id, action, branch, proposal_commit, intent_sha: proposal_intent_sha, spec_sha: proposal_spec_sha, mr_status, mr_id }) = proposal_row else {
-        // No conversation produced this change: the source import is the only provenance, and
-        // the identity says so instead of pretending an approval fence exists. An imported
-        // merge commit is an accepted source only when that merge changed this change's file.
-        let source_merge_request = match Oid::new(change.created_from_sha.clone()) {
-            Ok(commit) => match source.merge_requests.find_by_merge_commit(change.source_repo_id, &commit).await {
-                Ok(mr) => mr,
-                Err(error) => {
-                    blockers.push(AdoptionBlocker {
-                        code: "source_lookup_failed".to_owned(),
-                        detail: format!("the source merge request could not be resolved: {error}"),
-                    });
-                    None
-                }
-            },
-            Err(error) => {
-                blockers.push(AdoptionBlocker {
-                    code: "source_content_unavailable".to_owned(),
-                    detail: format!("source commit {} is invalid: {error}", change.created_from_sha),
-                });
-                None
-            }
-        };
-        let source_merge_request_id = source_merge_request.as_ref().map(|mr| mr.id);
-        if let Some(mr) = source_merge_request.as_ref() {
-            match merge_changed_path(source, &change.source_repo_id, mr, &format!("openspec/changes/{}/tasks.md", change.slug)).await {
-                Ok(true) => {}
-                Ok(false) => blockers.push(AdoptionBlocker {
-                    code: "source_merge_request_unrelated".to_owned(),
-                    detail: format!("merge request {} did not change openspec/changes/{}/tasks.md", mr.id, change.slug),
-                }),
-                Err(error) => blockers.push(AdoptionBlocker {
-                    code: "source_lookup_failed".to_owned(),
-                    detail: format!("the source merge diff could not be verified: {error}"),
-                }),
-            }
-        }
+        // No conversation produced this change. The accepted source is the latest
+        // merged MR that actually changed this change's tasks.md; the commit the
+        // importer last saw is often just the newest unrelated merge on the branch.
+        // A direct push import without such an MR keeps created_from_sha.
+        let path = format!("openspec/changes/{}/tasks.md", change.slug);
+        let (source_commit, source_merge_request_id, navigation) =
+            match latest_accepted_tasks_snapshot(source, &change.source_repo_id, &change.created_from_sha, &path).await {
+                Some((commit, id)) => (commit, Some(id), "accepted_merge_request"),
+                None => (change.created_from_sha.clone(), None, "created_from_sha"),
+            };
+        fence.pinned_commit = Some(source_commit.clone());
         fence.identity = Some(AdoptionIdentity {
             source_repo_id: change.source_repo_id.as_uuid(),
             branch: None,
-            source_commit: Some(change.created_from_sha.clone()),
+            source_commit: Some(source_commit),
             source_merge_request_id,
             approved_commit: None,
-            navigation: if source_merge_request_id.is_some() { "accepted_merge_request" } else { "created_from_sha" }.to_owned(),
+            navigation: navigation.to_owned(),
             intent_sha: None,
             spec_sha: None,
             proposal_merge_request_id: None,
