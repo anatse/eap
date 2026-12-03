@@ -146,11 +146,8 @@ async fn a_thousand_mirrors_drain_and_one_hanging_host_does_not_stop_the_others(
     let addr = listener.local_addr().unwrap();
     let hang = tokio::spawn(async move {
         let mut held = Vec::new();
-        loop {
-            match listener.accept().await {
-                Ok((stream, _)) => held.push(stream),
-                Err(_) => break,
-            }
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
         }
     });
     let hang_id = Uuid::new_v4();

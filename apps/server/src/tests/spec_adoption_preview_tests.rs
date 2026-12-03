@@ -367,6 +367,43 @@ async fn a_later_merged_change_mr_pins_the_stored_tasks_without_a_proposal_updat
     assert_eq!(change.numbers_adopted().await, vec!["1.1", "1.2"]);
 }
 
+/// A line renumbered after adoption (`1a.2` -> `1.6`) leaves the old row behind.
+/// It is the same checklist line, not source drift, and must not block adoption.
+#[tokio::test]
+async fn a_renumbered_checklist_line_does_not_block_adoption() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let stale_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) \
+         VALUES ($1, $2, '1. Plan', NULL, '1a.1 Write the gateway (GPT-6; REQ-X-001)', false, 1)",
+    )
+    .bind(stale_id)
+    .bind(change.spec_change_id)
+    .execute(&change.pool)
+    .await
+    .unwrap();
+    let repository_change_id: Uuid = sqlx::query_scalar("SELECT id FROM repository_change WHERE spec_change_id = $1 LIMIT 1")
+        .bind(change.spec_change_id)
+        .fetch_one(&change.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_task (id, repo_id, title, status, priority, author_subject, spec_change_task_id, repository_change_id) \
+         VALUES ($1, $2, 'stale renumbered line', 'open', 'normal', 'mirror-test', $3, $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(change.repo.as_uuid())
+    .bind(stale_id)
+    .bind(repository_change_id)
+    .execute(&change.pool)
+    .await
+    .unwrap();
+
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "a renumbered line is not drift: {preview}");
+}
+
 /// An external proposal uses the real accepted MR merge commit and never needs conversation approval.
 #[tokio::test]
 async fn a_merged_external_proposal_uses_its_merge_commit_without_approval() {

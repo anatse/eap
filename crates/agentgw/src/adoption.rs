@@ -888,6 +888,19 @@ async fn repository_label(source: &AdoptionSourceCtx<'_>, id: Uuid) -> String {
     }
 }
 
+/// A checklist line the parser could not number keeps its ordinal in the text
+/// (`1a.2 ...`). When a later commit renumbers it (`1.6 ...`), the stored row is
+/// the same line, not drift.
+fn normalized_line_text(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    let Some((token, rest)) = trimmed.split_once(char::is_whitespace) else { return trimmed };
+    let mut parts = token.split('.');
+    let (Some(major), Some(minor), None) = (parts.next(), parts.next(), parts.next()) else { return trimmed };
+    let major_ok = !major.is_empty() && major.chars().all(|character| character.is_ascii_alphanumeric()) && major.chars().any(|character| character.is_ascii_digit());
+    let minor_ok = !minor.is_empty() && minor.chars().all(|character| character.is_ascii_digit());
+    if major_ok && minor_ok { rest.trim_start() } else { trimmed }
+}
+
 async fn pin_content_blockers(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid, source_repo_id: &RepoId, slug: &str, pinned: &str) -> Vec<AdoptionBlocker> {
     let path = format!("openspec/changes/{slug}/tasks.md");
     let Ok(pin_oid) = Oid::new(pinned.to_owned()) else {
@@ -935,7 +948,17 @@ async fn pin_content_blockers(source: &AdoptionSourceCtx<'_>, spec_change_id: Uu
         .iter()
         .filter(|task| !retired.contains(&(task.section.as_deref(), task.number.as_deref())))
         .collect();
-    let stored: Vec<_> = rows.iter().filter(|row| !row.retired).collect();
+    let parsed_texts: HashSet<&str> = visible.iter().map(|task| normalized_line_text(&task.text)).collect();
+    let stored: Vec<_> = rows
+        .iter()
+        .filter(|row| !row.retired)
+        .filter(|row| {
+            // A row the pinned file no longer carries under this number, but whose
+            // text is still present, is a renumbered line, not a dropped one.
+            let number_present = visible.iter().any(|task| task.number.as_deref() == row.number.as_deref());
+            number_present || !parsed_texts.contains(normalized_line_text(&row.text))
+        })
+        .collect();
     let mismatch = visible.len() != stored.len()
         || visible
             .iter()
