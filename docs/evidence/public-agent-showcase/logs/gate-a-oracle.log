@@ -8,7 +8,7 @@ failures:
 
 ---- rejects_expired_session stdout ----
 
-thread 'rejects_expired_session' (43) panicked at /work/oracle_current.rs:10:5:
+thread 'rejects_expired_session' (44) panicked at /work/oracle_current.rs:10:5:
 assertion failed: !candidate::is_valid(90, 100)
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
@@ -47,7 +47,7 @@ failures:
 
 ---- rejects_expired_session stdout ----
 
-thread 'rejects_expired_session' (169) panicked at /work/oracle_fixed.rs:3:5:
+thread 'rejects_expired_session' (173) panicked at /work/oracle_fixed.rs:10:5:
 assertion failed: !candidate::is_valid(90, 100)
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
@@ -77,7 +77,7 @@ failures:
 
 ---- rejects_expired_session stdout ----
 
-thread 'rejects_expired_session' (273) panicked at /work/oracle_fixed.rs:3:5:
+thread 'rejects_expired_session' (279) panicked at /work/oracle_fixed.rs:10:5:
 assertion failed: !candidate::is_valid(90, 100)
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
