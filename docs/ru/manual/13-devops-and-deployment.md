@@ -203,7 +203,7 @@ controller/worker; dev-stack также имеет Kubernetes-профиль. В
 
 Сами git-пакфайлы и loose-объекты (`RepositoryStorage`, `APP_REPO_ROOT`
 ниже) в объектное хранилище никогда не попадают — только LFS-объекты и
-артефакты релизов, см. `ARCHITECTURE.md` §4.9.
+артефакты релизов.
 
 ### Задачи (task tracker)
 

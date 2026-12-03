@@ -1,12 +1,8 @@
 # Kubernetes manifests — Kata Containers `runtimeClass` readiness (P4-4)
 
-**What this directory is:** the real design artifact `DELIVERY_PLAN.md`'s
-Phase 4 asks for — a `runtimeClassName`-bearing Kubernetes `Job` manifest
-matching `ARCHITECTURE.md` §2.4's own framing ("still an ordinary
-Kubernetes Job from the controller's point of view, no bespoke
-VM-executor code required"). It is the shape a Phase 6 CI Controller's
-Kubernetes Job Executor would emit per pipeline job triggered from an
-untrusted source (a public fork's MR, §2.4's own example).
+This directory includes a Kubernetes Job manifest with a Kata Containers
+`runtimeClassName`. It shows how a CI controller can request VM isolation
+for jobs that run contributions from public forks.
 
 **Update, 2026-08-16 — no longer design-only.** The user granted
 passwordless sudo specifically to revisit this, superseding the

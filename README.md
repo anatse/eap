@@ -62,6 +62,6 @@ The three address different parts of the same work. You can start with the same 
 
 The Linux Compose demo gives you the running UI, a seeded repository, and a merge request to inspect. Managed execution and Kubernetes validation require their own infrastructure and configuration.
 
-The project direction extends this workflow from an engineering intent to deployment in a target environment, with explicit evidence at each transition. The architecture describes how the platform is put together.
+The project direction extends this workflow from an engineering intent to deployment in a target environment, with explicit evidence at each transition.
 
-[Demo installation](DEMO.md) · [Docker Hub images](https://hub.docker.com/r/anatolse/entegit) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Business Source License 1.1](LICENSE)
+[Demo installation](DEMO.md) · [Docker Hub images](https://hub.docker.com/r/anatolse/entegit) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Business Source License 1.1](LICENSE)
