@@ -12,7 +12,7 @@ use crate::ai_review_worker::{AiReviewDrainOutcome, AiReviewWorkerDeps, GatewayA
 use axum::Json;
 use axum::routing::post;
 use metadata::{
-    AiReviewRuleConfig, AiReviewRuleRepository, AiReviewRunState, AiReviewSequenceMode, NewAiReviewReviewer,
+    AiReviewProcessTaskRepository, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewRunState, AiReviewSequenceMode, NewAiReviewReviewer,
     PostgresAiReviewFollowUpRepository, PostgresAiReviewProcessTaskRepository, PostgresAiReviewRuleRepository,
     PostgresAiReviewSummaryRepository,
 };
@@ -370,13 +370,17 @@ async fn review_tasks_share_one_pinned_context_pack_and_block_without_goals() {
                 review_run_id: review_id, stage: 0, kind, position: 0, profile_id,
                 agent_task_id: task_id, result_body: None,
             }).await.unwrap();
+            let claimed = mcp_as(app, caller, "claim_task", serde_json::json!({
+                "repo_id": f.repo.as_uuid(), "task_id": task_id,
+            })).await;
+            assert!(claimed["error"].is_null(), "review task claim failed: {claimed}");
             let run = mcp_as(app, caller, "create_agent_run", serde_json::json!({
                 "repo_id": f.repo.as_uuid(), "harness": "review-test", "agent_task_id": task_id,
                 "repository_change_id": trace,
             })).await;
             let run = &run["result"]["structuredContent"];
             let grant = format!("Bearer {}", run["grant_token"].as_str().expect("review grant"));
-            (run["id"].clone(), grant)
+            (task_id, run["id"].clone(), grant)
         }
     };
     let create_pack = |id: serde_json::Value, grant: String| {
@@ -388,7 +392,7 @@ async fn review_tasks_share_one_pinned_context_pack_and_block_without_goals() {
         }
     };
     use metadata::AiReviewProcessTaskKind::{Reviewer, Supervisor};
-    let (id, grant) = start(incomplete, Reviewer).await;
+    let (_, id, grant) = start(incomplete, Reviewer).await;
     let blocked = create_pack(id, grant).await;
     assert!(blocked.to_string().contains("review context blocked"), "{blocked}");
     let blocker: String = sqlx::query_scalar("SELECT context_blocker FROM ai_review_run WHERE id = $1")
@@ -412,7 +416,7 @@ async fn review_tasks_share_one_pinned_context_pack_and_block_without_goals() {
         selected_tag: "AI Review", process_id: None, process_version: None, idempotency_key: "new-goals",
         trigger_mode: metadata::AiReviewTriggerMode::Title,
     }).await.unwrap().id;
-    let (reviewer_id, reviewer_grant) = start(review_id, Reviewer).await;
+    let (reviewer_task_id, reviewer_id, reviewer_grant) = start(review_id, Reviewer).await;
     let first = create_pack(reviewer_id.clone(), reviewer_grant.clone()).await;
     let manifest = &first["result"]["structuredContent"]["manifest"];
     assert_eq!(manifest["schema_version"], 3, "the review uses the standard compiled pack");
@@ -460,18 +464,166 @@ async fn review_tasks_share_one_pinned_context_pack_and_block_without_goals() {
     // Later stages retain the snapshot even when the MR description changes.
     sqlx::query("UPDATE merge_request SET description = 'edited after snapshot' WHERE id = $1")
         .bind(f.mr).execute(&f.pool).await.unwrap();
-    let (supervisor_id, supervisor_grant) = start(review_id, Supervisor).await;
+    let (_, supervisor_id, supervisor_grant) = start(review_id, Supervisor).await;
     let second = create_pack(supervisor_id, supervisor_grant).await;
     let first = &first["result"]["structuredContent"];
     let second = &second["result"]["structuredContent"];
     assert_eq!(second["manifest"], first["manifest"]);
     assert_eq!(second["manifest_hash"], first["manifest_hash"]);
     assert_ne!(second["id"], first["id"], "each AgentRun has its own Context Pack record");
-    let repeated = create_pack(reviewer_id, reviewer_grant.clone()).await;
+    let repeated = create_pack(reviewer_id.clone(), reviewer_grant.clone()).await;
     assert_eq!(repeated["result"]["structuredContent"]["id"], first["id"]);
 
     let read = mcp_as(&app, &reviewer_grant, "get_file_content", serde_json::json!({
         "repo_id": f.repo.as_uuid(), "ref": head.as_str(), "path": "a.rs",
     })).await;
     assert_eq!(read["result"]["structuredContent"]["content"], "work\n");
+
+    let result = mcp_as(&app, &reviewer_grant, "publish_reviewer_result", serde_json::json!({
+        "repo_id": f.repo.as_uuid(), "agent_run_id": reviewer_id, "body": FINDINGS,
+    })).await;
+    assert!(result["error"].is_null(), "publishing reviewer result failed: {result}");
+    assert_eq!(f.state.agent_tasks.get(reviewer_task_id).await.unwrap().status, metadata::AgentTaskStatus::Done);
+    let repeated = mcp_as(&app, &reviewer_grant, "publish_reviewer_result", serde_json::json!({
+        "repo_id": f.repo.as_uuid(), "agent_run_id": reviewer_id, "body": FINDINGS,
+    })).await;
+    assert!(repeated["error"].is_null(), "repeated publication failed: {repeated}");
+}
+
+async fn add_process_profile(pool: &sqlx::PgPool, org_id: common::OrgId, slug: &str) -> Uuid {
+    let profile = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO catalog_entity (org_id, kind, slug, current_version, created_by) \
+         VALUES ($1, 'profile', $2, 1, 'test') RETURNING id",
+    )
+    .bind(org_id.as_uuid())
+    .bind(slug)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) \
+         VALUES ($1, 1, '{\"ready\":true}'::jsonb, 'test')",
+    )
+    .bind(profile)
+    .execute(pool)
+    .await
+    .unwrap();
+    profile
+}
+
+async fn publish_process_stage(
+    f: &Fixture,
+    app: &axum::Router,
+    caller: &str,
+    run_id: Uuid,
+    stage: i16,
+    kind: metadata::AiReviewProcessTaskKind,
+    expected_count: usize,
+    body: &str,
+) {
+    let process_tasks = PostgresAiReviewProcessTaskRepository::new(f.pool.clone());
+    let tasks = process_tasks.list_stage(run_id, stage).await.unwrap();
+    let tasks: Vec<_> = tasks.into_iter().filter(|task| task.kind == kind).collect();
+    assert_eq!(tasks.len(), expected_count, "stage {stage} {kind:?} task count");
+    let trace = f.state.spec.ensure_operations_change(f.repo).await.unwrap();
+    for process_task in tasks {
+        let task = f.state.agent_tasks.get(process_task.agent_task_id).await.unwrap();
+        assert!(task.skill_tags.iter().any(|tag| tag == &format!(
+            "product-process-profile:{}@1", process_task.profile_id,
+        )), "the process task must pin its profile version: {:?}", task.skill_tags);
+        let claimed = mcp_as(app, caller, "claim_task", serde_json::json!({
+            "repo_id": f.repo.as_uuid(), "task_id": process_task.agent_task_id,
+        })).await;
+        assert!(claimed["error"].is_null(), "review task claim failed: {claimed}");
+        let run = mcp_as(app, caller, "create_agent_run", serde_json::json!({
+            "repo_id": f.repo.as_uuid(), "harness": "review-test",
+            "agent_task_id": process_task.agent_task_id, "repository_change_id": trace.id,
+        })).await;
+        let run = &run["result"]["structuredContent"];
+        let run_id = run["id"].as_str().expect("review AgentRun id");
+        let grant = format!("Bearer {}", run["grant_token"].as_str().expect("review grant"));
+        let pack = mcp_as(app, &grant, "create_context_pack", serde_json::json!({
+            "repo_id": f.repo.as_uuid(), "run_id": run_id,
+        })).await;
+        assert!(pack["error"].is_null(), "review Context Pack failed: {pack}");
+        let result = mcp_as(app, &grant, "publish_reviewer_result", serde_json::json!({
+            "repo_id": f.repo.as_uuid(), "agent_run_id": run_id, "body": body,
+        })).await;
+        assert!(result["error"].is_null(), "review result publication failed: {result}");
+        assert_eq!(
+            f.state.agent_tasks.get(process_task.agent_task_id).await.unwrap().status,
+            metadata::AgentTaskStatus::Done,
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_tagged_managed_process_drains_both_parallel_stages_through_the_supervisors() {
+    let f = fixture(100_000).await;
+    bind_and_invalidate(&f.state, f.org_id, "process-reviewer", metadata::Role::Developer, metadata::Effect::Allow).await;
+    let agent = auth::pat::create_agent(&f.pool, "process-reviewer", "process-reviewer", None).await.unwrap();
+    let caller = format!("Bearer {}", agent.token);
+    let app = build_app(f.state.clone());
+    let tag = "AI Review";
+    let business_description = "## Business goals\n\nValidate managed review stages.\n";
+    f.state.merge_requests.update_fields_with_tags(
+        f.mr, None, Some(business_description), Some(&[tag.to_owned()]),
+    ).await.unwrap();
+    let original_head = common::Oid::new(f.head.clone()).unwrap();
+    let tasks_yaml = "tasks:\n  - id: review-context\n    type: test\n    command: [\"true\"]\n";
+    let tree = f.state.git_backend.write_tree_with_files(f.repo, original_head.clone(), &[git::FileOp::Write {
+        path: ".platform/tasks.yaml".into(), mode: git::FileMode::Regular, content: tasks_yaml.as_bytes().to_vec(),
+    }]).await.unwrap();
+    let head = f.state.git_backend.create_commit(f.repo, tree, std::slice::from_ref(&original_head),
+        git::Signature { name: "T".into(), email: "t@example.invalid".into() }, "Add review checks",
+    ).await.unwrap();
+    f.state.git_backend.update_ref(f.repo, "refs/heads/feature", original_head, head.clone()).await.unwrap();
+
+    let profiles = ["dba", "architect", "support", "cybersec", "supervisor"];
+    let mut profile_ids = Vec::with_capacity(profiles.len());
+    for name in profiles {
+        profile_ids.push(add_process_profile(&f.pool, f.org_id, &format!("{name}-{}", Uuid::new_v4().simple())).await);
+    }
+    let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
+    let process = rules.save_process(metadata::AiReviewProcessConfig {
+        org_id: None,
+        repo_id: Some(f.repo),
+        tag: tag.to_owned(),
+        stages: vec![
+            metadata::AiReviewProcessStage { profiles: profile_ids[..2].to_vec(), mode: AiReviewSequenceMode::Parallel },
+            metadata::AiReviewProcessStage { profiles: profile_ids[2..4].to_vec(), mode: AiReviewSequenceMode::Parallel },
+        ],
+        supervisor_profile_id: profile_ids[4],
+        updated_by: "test".to_owned(),
+    }).await.unwrap();
+    sqlx::query("UPDATE ai_review_rule SET trigger_mode = 'tags' WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
+    let generation = rules.observe_selection(metadata::AiReviewSelection {
+        repo_id: f.repo,
+        mr_id: f.mr,
+        trigger_mode: metadata::AiReviewTriggerMode::Tags,
+        selected_tag: Some(tag),
+        process_id: Some(process.id),
+        process_version: Some(process.version),
+        active: true,
+    }).await.unwrap().generation;
+    let run_id = rules.enqueue_run(metadata::NewAiReviewRun {
+        id: Uuid::new_v4(), repo_id: f.repo, mr_id: f.mr, head_sha: head.as_str(), base_sha: &f.base,
+        selected_tag: tag, process_id: Some(process.id), process_version: Some(process.version), generation,
+    }).await.unwrap().unwrap().id;
+
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
+    publish_process_stage(&f, &app, &caller, run_id, 0, metadata::AiReviewProcessTaskKind::Reviewer, 2, FINDINGS).await;
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
+    publish_process_stage(&f, &app, &caller, run_id, 0, metadata::AiReviewProcessTaskKind::Supervisor, 1, FINDINGS).await;
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
+    assert_eq!(rules.get_run(run_id).await.unwrap().unwrap().current_stage, 1);
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
+    publish_process_stage(&f, &app, &caller, run_id, 1, metadata::AiReviewProcessTaskKind::Reviewer, 2, FINDINGS).await;
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
+    publish_process_stage(&f, &app, &caller, run_id, 1, metadata::AiReviewProcessTaskKind::Supervisor, 1, FINDINGS).await;
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Published { run_id: published, .. } if published == run_id));
+    assert_eq!(f.run_state(run_id).await, AiReviewRunState::Published);
+    assert_eq!(f.comments().await, 1);
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0, "tag-triggered review uses managed process tasks, not direct gateway calls");
 }

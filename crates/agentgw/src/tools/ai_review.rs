@@ -22,7 +22,7 @@ impl AgentGateway {
         }
 
         let run = self.agent_runs.get(params.agent_run_id).await.map_err(Self::map_agent_run_error)?;
-        if run.repo_id != repo_id {
+        if run.repo_id != repo_id || run.subject != claims.subject {
             return Err(McpError::invalid_request("run is not in this repository", None));
         }
         let task_id = run.agent_task_id.ok_or_else(|| McpError::invalid_request("this run is not a reviewer of an AI review", None))?;
@@ -75,10 +75,26 @@ impl AgentGateway {
         if job_repo != repo_id.as_uuid() {
             return Err(McpError::invalid_request("this process task belongs to another repository", None));
         }
+        let agent_task = self.agent_tasks.get(task_id).await.map_err(Self::map_task_error)?;
+        if agent_task.repo_id != repo_id
+            || agent_task.claimed_by.as_deref() != Some(claims.subject.as_str())
+            || !matches!(agent_task.status, metadata::AgentTaskStatus::InProgress | metadata::AgentTaskStatus::Done)
+        {
+            return Err(McpError::invalid_request("this process task is not claimed by the reviewer run", None));
+        }
+        if agent_task.status == metadata::AgentTaskStatus::Done && task.result_body.as_deref() != Some(body.as_str()) {
+            return Err(McpError::invalid_request("a completed process task cannot publish a different result", None));
+        }
         let result = process_tasks
             .record_result(task_id, &body)
             .await
             .map_err(|error| McpError::internal_error(format!("failed to record the process task result: {error}"), None))?;
+        if agent_task.status == metadata::AgentTaskStatus::InProgress {
+            let completed = self.agent_tasks.complete_with_merge_request(task_id, &claims.subject, None)
+                .await.map_err(Self::map_task_error)?;
+            self.publish_task_status_changed(&completed, metadata::AgentTaskStatus::InProgress.as_str()).await;
+            self.announce_unblocked_dependents(task_id).await;
+        }
         Ok(Json(PublishReviewerResultOutput {
             repo_id: job_repo,
             mr_id,
