@@ -39,6 +39,8 @@ pub struct AiReviewProcessTask {
     pub result_body: Option<String>,
 }
 
+type ProcessTaskRow = (Uuid, i16, String, i16, Uuid, Uuid, Option<String>);
+
 #[async_trait]
 pub trait AiReviewProcessTaskRepository: Send + Sync {
     async fn bind_task(&self, task: &AiReviewProcessTask) -> Result<AiReviewProcessTask>;
@@ -58,7 +60,7 @@ impl PostgresAiReviewProcessTaskRepository {
     }
 
     async fn row_by_task(&self, agent_task_id: Uuid) -> Result<Option<AiReviewProcessTask>> {
-        let row: Option<(Uuid, i16, String, i16, Uuid, Uuid, Option<String>)> = sqlx::query_as(
+        let row: Option<ProcessTaskRow> = sqlx::query_as(
             "SELECT review_run_id, stage, kind, position, profile_id, agent_task_id, result_body \
              FROM ai_review_process_task WHERE agent_task_id = $1",
         )
@@ -70,9 +72,7 @@ impl PostgresAiReviewProcessTaskRepository {
     }
 }
 
-fn parse_row(
-    row: (Uuid, i16, String, i16, Uuid, Uuid, Option<String>),
-) -> Result<AiReviewProcessTask> {
+fn parse_row(row: ProcessTaskRow) -> Result<AiReviewProcessTask> {
     Ok(AiReviewProcessTask {
         review_run_id: row.0,
         stage: row.1,

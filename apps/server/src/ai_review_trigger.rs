@@ -246,15 +246,15 @@ async fn apply(deps: &AiReviewTriggerDeps<'_>, mr: &MergeRequest, head_hint: Opt
     let active = selected_tag.is_some();
     let process_id = process.as_ref().map(|process| process.id);
     let process_version = process.as_ref().map(|process| process.version);
-    let generation = match deps.rules.observe_selection(
+    let generation = match deps.rules.observe_selection(metadata::AiReviewSelection {
         repo_id,
-        mr.id,
-        rule.trigger_mode,
-        selected_tag.as_deref(),
+        mr_id: mr.id,
+        trigger_mode: rule.trigger_mode,
+        selected_tag: selected_tag.as_deref(),
         process_id,
         process_version,
         active,
-    ).await {
+    }).await {
         Ok(generation) => generation,
         Err(error) => return HandlerOutcome::Retry(format!("failed to record the AI review selection of merge request {}: {error}", mr.id)),
     };
@@ -281,17 +281,17 @@ async fn apply(deps: &AiReviewTriggerDeps<'_>, mr: &MergeRequest, head_hint: Opt
     let Some(selected_tag) = selected_tag else {
         return cancel(deps, repo_id, mr.id, None).await;
     };
-    if let Err(error) = deps.rules.enqueue_run(
-        Uuid::new_v4(),
+    if let Err(error) = deps.rules.enqueue_run(metadata::NewAiReviewRun {
+        id: Uuid::new_v4(),
         repo_id,
-        mr.id,
-        source.as_str(),
-        base.as_str(),
-        &selected_tag,
+        mr_id: mr.id,
+        head_sha: source.as_str(),
+        base_sha: base.as_str(),
+        selected_tag: &selected_tag,
         process_id,
         process_version,
-        generation.generation,
-    ).await {
+        generation: generation.generation,
+    }).await {
         return HandlerOutcome::Retry(format!("failed to enqueue the AI review of merge request {}: {error}", mr.id));
     }
     match deps.rules.cancel_runs_except_identity(repo_id, mr.id, source.as_str(), base.as_str(), generation.generation, &selected_tag).await {

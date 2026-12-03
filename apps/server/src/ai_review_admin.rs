@@ -957,18 +957,18 @@ pub async fn rerun_ai_review(
     };
     let process_id = process.as_ref().map(|process| process.id);
     let process_version = process.as_ref().map(|process| process.version);
-    let run = match rules.manual_rerun(
-        Uuid::new_v4(),
+    let run = match rules.manual_rerun(metadata::ManualAiReviewRerun {
+        id: Uuid::new_v4(),
         repo_id,
         mr_id,
-        key,
-        rule.trigger_mode,
-        head.as_str(),
-        base.as_str(),
-        &selected_tag,
+        idempotency_key: key,
+        trigger_mode: rule.trigger_mode,
+        head_sha: head.as_str(),
+        base_sha: base.as_str(),
+        selected_tag: &selected_tag,
         process_id,
         process_version,
-    ).await {
+    }).await {
         Ok(run) => run,
         Err(error) => return error_response(error),
     };
