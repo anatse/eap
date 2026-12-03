@@ -186,6 +186,7 @@ export function RepoListPage() {
 
   function RecentRow({ repo }: { repo: RepoSummary }) {
     const org = orgPath(repo);
+    const mirrorTone = repo.mirror && repo.mirror.mirrors.length > 0 ? mirrorAggregate(repo.mirror.mirrors) : null;
     return (
       <Link
         to={`/repos/${repo.id}/tree`}
@@ -197,14 +198,14 @@ export function RepoListPage() {
         </span>
         <span className="min-w-0 flex-1 truncate font-mono text-sm">{repo.path}</span>
         {org && <Badge variant="outline" className="shrink-0">{org}</Badge>}
-        {repo.mirror && repo.mirror.mirrors.length > 0 && (
+        {mirrorTone && (
           <Badge
             variant="outline"
-            className="shrink-0 gap-1 text-[10px] text-muted-foreground"
-            title={repo.mirror.mirrors.map((mirror) => `${mirror.direction}: pull ${mirror.last_pull_status ?? "never"} / push ${mirror.last_push_status ?? "never"}`).join("; ")}
+            className={cn("shrink-0 gap-1 text-[10px]", mirrorTone.badge)}
+            title={repo.mirror?.mirrors.map((mirror) => `${mirror.direction}: pull ${mirror.last_pull_status ?? "never"} / push ${mirror.last_push_status ?? "never"}`).join("; ")}
           >
             <GitFork className="size-3" />
-            {t("repo_list_page.mirror_badge")}
+            {t("repo_list_page.mirror_badge")} · {mirrorTone.label}
           </Badge>
         )}
         <span className="shrink-0 text-xs text-muted-foreground" title={new Date(repo.updated_at).toISOString()}>
@@ -412,15 +413,30 @@ export function RepoListPage() {
 /// from the repository list response -- no admin-only request per row. The
 /// history link is shown only when the caller may open that admin page; the
 /// summary itself is safe for every reader (no URL, no secret).
+function mirrorAggregate(mirrors: NonNullable<RepoSummary["mirror"]>["mirrors"]): { label: string; badge: string } {
+  const statuses = mirrors.flatMap((mirror) => [
+    ...(mirror.direction === "pull" || mirror.direction === "both" ? [mirror.last_pull_status] : []),
+    ...(mirror.direction === "push" || mirror.direction === "both" ? [mirror.last_push_status] : []),
+  ]);
+  if (statuses.some((status) => status?.startsWith("error"))) return { label: "error", badge: "border-red-300 text-red-700" };
+  if (statuses.some((status) => status === "partial")) return { label: "partial", badge: "border-amber-300 text-amber-700" };
+  if (statuses.some((status) => status === "success")) return { label: "success", badge: "border-green-300 text-green-700" };
+  if (statuses.some((status) => status === "nothing")) return { label: "—", badge: "text-muted-foreground" };
+  return { label: "never", badge: "text-muted-foreground" };
+}
+
 function MirrorSummary({ repo }: { repo: RepoSummary }) {
   const { t } = useTranslation();
   const mirrors = repo.mirror?.mirrors ?? [];
   if (mirrors.length === 0) return null;
+  const tone = mirrorAggregate(mirrors);
   return (
     <details className="mt-1" onClick={(event) => event.stopPropagation()}>
-      <summary className="inline-flex cursor-pointer list-none items-center gap-1 text-[11px] text-muted-foreground">
-        <GitFork className="size-3.5" />
-        {t("repo_list_page.mirror_badge")}
+      <summary className="inline-flex cursor-pointer list-none">
+        <Badge variant="outline" className={cn("gap-1 text-[11px]", tone.badge)}>
+          <GitFork className="size-3" />
+          {t("repo_list_page.mirror_badge")} · {tone.label}
+        </Badge>
       </summary>
       <div className="mt-1 flex flex-col gap-1 rounded border bg-muted/40 p-2 text-[11px]">
         {mirrors.map((mirror) => (
