@@ -1280,6 +1280,28 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         Ok(paths)
     }
 
+    async fn first_parent_commits_touching_path(&self, id: RepoId, start: Oid, path: &str) -> Result<Vec<Oid>> {
+        let dir = self.storage.repo_dir(id);
+        let output = tokio::process::Command::new(&self.git_binary)
+            .args(["--git-dir", ".", "log", "--first-parent", "--format=%H", start.as_str(), "--", path])
+            .current_dir(&dir)
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "git log --first-parent {} -- {path} failed: {}",
+                start.as_str(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| Oid::new(line.to_owned()))
+            .collect()
+    }
+
     async fn read_blob_at_path(&self, id: RepoId, commit_or_tree: Oid, path: &str) -> Result<Option<Vec<u8>>> {
         let dir = self.storage.repo_dir(id);
         let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
@@ -5545,6 +5567,55 @@ mod tests {
         let (backend, id, oids) = ui2a_fixture_repo().await;
         let page = backend.commit_log_page(id, oids[4].clone(), 2).await.unwrap();
         assert_eq!(page.len(), 2, "a limit of 2 against a 5-commit history must stop at exactly 2, not walk the rest");
+    }
+
+    /// Adoption asks "which commits on this branch's own line touched this
+    /// file". A branch commit that touched it arrives at the merge, so the
+    /// merge commit is a hit and the branch's own commit is not: the walk
+    /// stays on first parents.
+    #[tokio::test]
+    async fn first_parent_commits_touching_path_stays_on_the_branch_line() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+
+        std::fs::write(w.join("tasks.md"), b"one\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "touch tasks"], w).await;
+        let first = Oid::new(rev_parse(w, "main").await).unwrap();
+
+        std::fs::write(w.join("other.txt"), b"x\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "unrelated"], w).await;
+
+        run_git(&["checkout", "-b", "feature"], w).await;
+        std::fs::write(w.join("tasks.md"), b"one\ntwo\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "branch touches tasks"], w).await;
+        run_git(&["checkout", "main"], w).await;
+        run_git(&["merge", "--no-ff", "-m", "merge feature", "feature"], w).await;
+        let merge = Oid::new(rev_parse(w, "main").await).unwrap();
+
+        std::fs::write(w.join("tasks.md"), b"one\ntwo\nthree\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "touch tasks again"], w).await;
+        let latest = Oid::new(rev_parse(w, "main").await).unwrap();
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+
+        let touching = backend.first_parent_commits_touching_path(id, latest.clone(), "tasks.md").await.unwrap();
+        assert_eq!(touching, vec![latest, merge, first], "newest first, and the feature branch's own commit is not on the first-parent line");
+
+        std::mem::forget(root);
+        std::mem::forget(work);
     }
 
     /// Two branches, `main` and `feature`, diverging at a shared `c1` --
