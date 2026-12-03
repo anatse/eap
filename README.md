@@ -1,18 +1,18 @@
 # EAP
 
-**Self-hosted engineering agents, with evidence at each delivery gate.**
+**One specification. A team of agents. A result you can verify.**
 
-Give EAP an engineering change with a goal, requirements, and acceptance scenarios. Agents get tasks with the context and permissions they need. Reviewers can follow a result back to the task, the run that produced it, and the checks on the commit they are about to accept.
+EAP is a self-hosted development platform for teams that use several coding agents on the same engineering change. An external agent can work from a developer’s existing harness through MCP while a managed agent runs as a Kubernetes Job. They can work in parallel on separate packages of the same OpenSpec change, with dependencies for work that must run in order.
 
-EAP is built for teams that want agents to carry out engineering work inside their own infrastructure. Managed workers can use privately hosted models, and external agents can connect through MCP. The platform keeps work, permissions, and verification records in one place across both execution paths.
+EAP connects the specification to the assigned tasks, agent runs, code, and verification for the candidate revision. The team can see what changed, who or what produced it, and which conditions must be met to move it forward.
 
 **English · [Русский](README.ru.md)**
 
-[Try the Docker Compose demo](DEMO.md) · [Download the demo](https://github.com/anatse/eap/releases/latest/download/eap-demo.tar.gz) · [Compare OpenSpec, Orca, and EAP](#openspec-orca-and-eap)
+[Run the Compose demo](DEMO.md) · [Download the demo](https://github.com/anatse/eap/releases/latest/download/eap-demo.tar.gz) · [Compare OpenSpec, Orca, and EAP](#openspec-orca-and-eap)
 
-![Current EAP interface showing a completed managed run, its linked task and specification, token use, and the run journal](docs/images/eap-agent-run.png)
+![OpenSpec in the current EAP interface, showing a stable requirement ID and acceptance scenarios](docs/images/eap-specification.png)
 
-*Current interface rendered in Playwright with sample data. The run links back to the task and OpenSpec change. The journal shows the model round and tool call.*
+*The repository’s specification view shows the behavior both agents are working toward. All screenshots on this page use sample data in the current interface.*
 
 ## How a change moves through EAP
 
@@ -25,7 +25,9 @@ EAP is built for teams that want agents to carry out engineering work inside the
 
 ## Example · Reject expired sessions
 
-A session service accepts requests using expired tokens. In OpenSpec, `REQ-AUTH-001` defines two cases: reject an expired session and allow a valid session to reach the protected resource. The coding task implements the change and covers both cases. Reviewers inspect the proposed diff and the recorded validation result for its revision. If a required scenario fails, the configured gate can keep the candidate from advancing.
+A session service accepts expired sessions. The team records `REQ-AUTH-001` in OpenSpec with two acceptance scenarios: reject an expired session and allow a current session. An external agent in a developer’s harness can take the authentication task while a managed worker handles the regression tests on a separate branch or repository. Both tasks stay linked to the same engineering change.
+
+Run the repository’s declared tests against the candidate in an isolated Kubernetes Job, or collect checks from an existing CI pipeline. Reviewers see the diff, the linked runs, and the checks for the candidate revision. If an obligatory scenario fails or its evidence is missing, a configured gate can stop the candidate from advancing.
 
 ![Current change view showing tasks, agent runs, an open merge request, and a successful validation check](docs/images/eap-change-checks.png)
 
@@ -33,28 +35,45 @@ A session service accepts requests using expired tokens. In OpenSpec, `REQ-AUTH-
 
 [Walk through the scenario](docs/agent-delivery.md) · [Read the OpenSpec fixture](demo/fixtures/agent-showcase/openspec/specs/session-authentication/spec.md)
 
-## What the platform provides
+## What EAP brings together
 
-| Area | Capabilities |
+| Tool or layer | What it does in the workflow |
 | --- | --- |
-| **Agent execution** | Managed workers with configurable images, models, and skills. External agents connect through MCP with scoped grants. Task and run history let operators inspect attempts and their results. |
-| **Model access** | An organization catalog for providers, deployments, and runtime assignments. Model Gateway applies configured budgets to managed calls and records reported usage. |
-| **Context for agents** | Context packs for a task, OpenSpec requirements, semantic search, and code navigation. Agents can retrieve repository context through MCP under the same access rules. |
-| **Change coordination** | Engineering changes with dependent work packages, task state, linked runs and artifacts, and a change set for related merge requests across repositories. |
-| **Verification and control** | Repository-defined checks, isolated Kubernetes validation jobs when configured, evidence gates, human approvals, and a record of how a candidate was accepted. |
-| **Source and integration** | Git storage, branch protection, merge requests, and CI webhooks connect the change to versioned code and existing build infrastructure. |
+| **OpenSpec and the work graph** | Store versioned requirements and scenarios. Break a change into packages across repositories, record dependencies, and let independent work proceed in parallel. |
+| **External agents over MCP** | Developers keep their familiar harness. EAP lets an authorized agent read context, take a task, propose code, and report results within its assigned scope. |
+| **Managed agents in Kubernetes** | The controller dispatches managed workers using configured images, models, and skills. Runs record task links, activity, and reported usage. |
+| **Git and merge requests** | Keep the code, diffs, and candidate revisions. Protect branches, require reviews and checks, and track related merge requests as a change set. |
+| **Kubernetes validation jobs** | Run declared build, test, and acceptance commands in an isolated job and attach results to the candidate. |
+| **Jenkins and existing CI** | Send events through webhooks and consume check results from external automation. A deployment adapter can drive a configured Jenkins job and collect development environment verification. |
+| **Model Gateway and context** | Managed calls use a configured model deployment and its budget. Context packs can bring requirements, linked files, and search results to a task under its access rules. |
 
-[Managed execution](openspec/specs/managed-agent-execution/spec.md) · [Context Fabric](openspec/specs/context-fabric/spec.md) · [Model Gateway](openspec/specs/model-gateway/spec.md) · [Run journal](openspec/specs/agent-run-journal/spec.md)
+[Managed execution](openspec/specs/managed-agent-execution/spec.md) · [Acceptance scenarios](openspec/specs/acceptance-scenario-execution/spec.md) · [Jenkins verification](openspec/specs/architecture-driven-dev-verification/spec.md)
+
+## Where teams set the rules
+
+**Organizations and systems.** Use organizations to manage teams, role grants, repositories, and the model catalog. Register related repositories in a system when they share a product specification or a change spans several codebases. This lets teams coordinate work while keeping permissions and worker availability explicit.
+
+**Models and workers.** Configure providers and model deployments, including privately hosted inference. Bind a model and a worker profile to a role such as exploration or coding. Managed calls go through Model Gateway, where configured budgets and usage records give operators visibility.
+
+![Organization models and agents settings showing a private provider, a model deployment, and managed worker roles](docs/images/eap-model-settings.png)
+
+**Architecture and environments.** Keep components, dependencies, and deployment bindings in versioned `architecture.yaml`. A configured development environment can be verified against the expected component versions and settings, with the result linked to the change. The current workflow covers checks and development verification. Automated promotion across environments is on the roadmap.
+
+[Architecture-driven development verification](openspec/specs/architecture-driven-dev-verification/spec.md) · [Model Gateway](openspec/specs/model-gateway/spec.md)
+
+![Managed agent run in the current EAP interface with task, specification, and journal](docs/images/eap-agent-run.png)
 
 ## OpenSpec, Orca, and EAP
 
-The three address different parts of the same work. You can start with the same requirement to reject expired sessions.
+Choose based on what you want to make repeatable: writing requirements, coordinating agent sessions, or delivering a change across a team.
 
-| | Primary role | How the team reviews the result |
+| Choose | When it fits | Example |
 | --- | --- | --- |
-| **OpenSpec** | Version requirements, proposals, and tasks in the repository so a person or coding assistant can implement a defined change. | The team runs its tests and uses its Git host and CI to review the change. |
-| **Orca by StablyAI** | Coordinate coding agents in an IDE and isolate their work in Git worktrees. An agent can work from OpenSpec when configured for it. | Inspect the resulting PR and its checks. The Git host or CI records the check results. |
-| **EAP** | Run engineering work as tracked packages with access policies, managed execution, and external MCP agents. Use OpenSpec as the specification layer. | Follow the requirement, task, run, and candidate revision in the change view. Enforce configured gates with recorded evidence. |
+| **OpenSpec** | Your repository and CI workflow already suit the team. You want a shared format for requirements, proposed changes, and tasks. | One developer writes the expected session behavior, hands the proposal to a coding assistant, and reviews a PR in the existing workflow. |
+| **Orca by StablyAI** | Developers want a place to launch and supervise several agent sessions with separate Git worktrees. | Run one agent on the session fix and another on test coverage, then review their changes and checks with the Git host and CI. |
+| **EAP** | Several people and execution environments share a specification, and you need the platform to track assignments, control permissions, and record the evidence for acceptance. | A developer’s external MCP agent implements the fix while a Kubernetes worker handles regression tests. The team reviews both runs, the candidate revision, its checks, and any required approval in the same change. |
+
+EAP uses OpenSpec for requirements. A developer can keep using an external harness while the team uses EAP to dispatch managed work and account for the result.
 
 [Detailed comparison on one change](docs/spec-workflows.md) · [OpenSpec](https://github.com/Fission-AI/OpenSpec) · [Orca](https://github.com/stablyai/orca)
 
