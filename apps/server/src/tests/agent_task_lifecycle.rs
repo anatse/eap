@@ -1,0 +1,407 @@
+//! Backlog item 9: the agent task queue (`agent_tasks.rs`). Real
+//! Postgres, real HTTP -- the REST half of the same `state.agent_tasks`
+//! trait object `crates/agentgw`'s own MCP tools use (see the MCP
+//! tests near `mcp_open_merge_request_tool_...` for that other half).
+        use super::*;
+
+        fn unique(prefix: &str) -> String {
+            format!("{prefix}-{}", Uuid::new_v4().simple())
+        }
+
+        #[tokio::test]
+        async fn create_then_get_then_list_round_trip_over_real_http() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (status, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/tasks"),
+                serde_json::json!({ "title": "Fix the flaky test", "description": "Fails on retry #3", "priority": "high" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            assert_eq!(created["status"], "open");
+            assert_eq!(created["priority"], "high");
+            assert!(created["claimed_by"].is_null());
+            let task_id = created["id"].as_str().unwrap();
+
+            let (status, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}")).await;
+            assert_eq!(status, StatusCode::OK, "{fetched}");
+            assert_eq!(fetched, created);
+
+            let (status, list) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(list.as_array().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn create_rejects_an_empty_title_and_an_unknown_priority() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (status, body) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "" })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+            let (status, body) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "x", "priority": "urgent!!" })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        #[tokio::test]
+        async fn claim_is_atomic_a_second_claim_gets_a_clean_409() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let bob = authenticated_as(&state.db_pool, "bob").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Task" })).await;
+            let task_id = created["id"].as_str().unwrap();
+
+            let (status, claimed) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/claim"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{claimed}");
+            assert_eq!(claimed["status"], "in_progress");
+
+            let (status, body) = post_json_as(&app, Some(&bob), &format!("/repos/{repo_id}/tasks/{task_id}/claim"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        }
+
+        #[tokio::test]
+        async fn release_and_complete_are_restricted_to_the_current_claimant() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let bob = authenticated_as(&state.db_pool, "bob").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Task" })).await;
+            let task_id = created["id"].as_str().unwrap();
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/claim"), serde_json::json!({})).await;
+
+            let (status, body) = post_json_as(&app, Some(&bob), &format!("/repos/{repo_id}/tasks/{task_id}/release"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            let (status, body) = post_json_as(&app, Some(&bob), &format!("/repos/{repo_id}/tasks/{task_id}/complete"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+            let (status, completed) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/complete"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{completed}");
+            assert_eq!(completed["status"], "done");
+            assert!(completed["completed_at"].is_string());
+        }
+
+        /// A plain task created by hand announces `coding_ready: false`, so
+        /// the controller does not start a coding agent for it.
+        #[tokio::test]
+        async fn a_plain_task_announces_that_it_is_not_coding_ready() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("plain-ready")).await;
+            let app = build_app(state);
+            let (status, plain) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "plain task" })).await;
+            assert_eq!(status, StatusCode::CREATED, "{plain}");
+            let payload: serde_json::Value = sqlx::query_scalar("SELECT payload FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1 ORDER BY created_at DESC LIMIT 1")
+                .bind(plain["id"].as_str().unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(payload["coding_ready"], serde_json::json!(false), "{payload}");
+        }
+
+        /// task-webhooks 1.5 (REQ-TWH-004): `GET .../tasks` and
+        /// `GET .../tasks/{id}` resolve and return the same identifying
+        /// OpenSpec linkage `RepoSpecPage.tsx` already shows from the
+        /// spec side -- a real database join, not a bare id the frontend
+        /// would have no way to label -- and a plain task carries none.
+        #[tokio::test]
+        async fn list_and_get_resolve_openspec_linkage_for_an_adopted_task_and_omit_it_for_a_plain_one() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("twh-task-link")).await;
+            let app = build_app(state);
+
+            let system_id = Uuid::new_v4();
+            let spec_change_id = Uuid::new_v4();
+            let spec_change_task_id = Uuid::new_v4();
+            let repository_change_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+                .bind(system_id)
+                .bind(format!("twh-task-link-system-{system_id}"))
+                .bind(format!("twh_task_link_sys_{}", &system_id.simple().to_string()[..16]))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+                .bind(repo_id.as_uuid())
+                .bind(system_id)
+                .bind("a".repeat(40))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'twh-task-link-change', $4)")
+                .bind(spec_change_id)
+                .bind(system_id)
+                .bind(repo_id.as_uuid())
+                .bind("a".repeat(40))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) \
+                 VALUES ($1, $2, 'Delivery', '1.5', 'Show the linkage on the task itself', false, 0)",
+            )
+            .bind(spec_change_task_id)
+            .bind(spec_change_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')")
+                .bind(repository_change_id)
+                .bind(spec_change_id)
+                .bind(repo_id.as_uuid())
+                .execute(&pool)
+                .await
+                .unwrap();
+            let adopted_task_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO agent_task (id, repo_id, title, author_subject, spec_change_task_id, repository_change_id) \
+                 VALUES ($1, $2, 'adopted task', 'alice', $3, $4)",
+            )
+            .bind(adopted_task_id)
+            .bind(repo_id.as_uuid())
+            .bind(spec_change_task_id)
+            .bind(repository_change_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            // A plain, ad-hoc task, side by side, to prove it gets no linkage.
+            let (status, plain) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "plain task" })).await;
+            assert_eq!(status, StatusCode::CREATED, "{plain}");
+
+            let (status, listed) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks")).await;
+            assert_eq!(status, StatusCode::OK);
+            let tasks = listed.as_array().unwrap();
+            let adopted_in_list =
+                tasks.iter().find(|t| t["id"] == serde_json::json!(adopted_task_id)).unwrap_or_else(|| panic!("adopted task missing from list: {listed}"));
+            assert_eq!(adopted_in_list["openspec"]["change_slug"], serde_json::json!("twh-task-link-change"));
+            assert_eq!(adopted_in_list["openspec"]["section"], serde_json::json!("Delivery"));
+            assert_eq!(adopted_in_list["openspec"]["number"], serde_json::json!("1.5"));
+            let plain_in_list = tasks.iter().find(|t| t["title"] == "plain task").unwrap();
+            assert!(plain_in_list.get("openspec").is_none(), "a plain task must not carry a made-up linkage: {plain_in_list}");
+
+            let (status, fetched) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{adopted_task_id}")).await;
+            assert_eq!(status, StatusCode::OK, "{fetched}");
+            assert_eq!(fetched["openspec"]["change_slug"], serde_json::json!("twh-task-link-change"));
+            assert_eq!(fetched["openspec"]["number"], serde_json::json!("1.5"));
+        }
+
+        #[tokio::test]
+        async fn a_released_task_can_be_claimed_by_someone_else() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let bob = authenticated_as(&state.db_pool, "bob").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Task" })).await;
+            let task_id = created["id"].as_str().unwrap();
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/claim"), serde_json::json!({})).await;
+
+            let (status, released) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/release"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{released}");
+            assert_eq!(released["status"], "open");
+
+            let (status, claimed) = post_json_as(&app, Some(&bob), &format!("/repos/{repo_id}/tasks/{task_id}/claim"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{claimed}");
+        }
+
+        #[tokio::test]
+        async fn cancel_has_no_claimant_restriction() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let bob = authenticated_as(&state.db_pool, "bob").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Task" })).await;
+            let task_id = created["id"].as_str().unwrap();
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}/claim"), serde_json::json!({})).await;
+
+            let (status, cancelled) = post_json_as(&app, Some(&bob), &format!("/repos/{repo_id}/tasks/{task_id}/cancel"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{cancelled}");
+            assert_eq!(cancelled["status"], "cancelled");
+        }
+
+        #[tokio::test]
+        async fn list_filters_by_status_query_param() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (_, t1) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Open one" })).await;
+            let (_, t2) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Claimed one" })).await;
+            let t2_id = t2["id"].as_str().unwrap();
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{t2_id}/claim"), serde_json::json!({})).await;
+
+            let (status, open_only) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?status=open")).await;
+            assert_eq!(status, StatusCode::OK);
+            let open_ids: Vec<&str> = open_only.as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+            assert_eq!(open_ids, vec![t1["id"].as_str().unwrap()]);
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?status=bogus")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        /// Backlog item 10 (tasks/improve_25-08.md): `?merge_request_id=`
+        /// narrows the same repo-scoped list to one MR's own linked tasks
+        /// -- what the MR detail page's Tasks tab calls. The MR row itself
+        /// is created directly against the trait (bypassing real git
+        /// branches, which aren't what this test is about -- same fixture
+        /// shape `architecture_conformance_trigger.rs`'s own tests use).
+        #[tokio::test]
+        async fn list_filters_by_merge_request_id_query_param() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let mr = state.merge_requests.create(Uuid::new_v4(), repo_id, "main", repo_id, "feature", "Title", "Desc", "alice", false, None).await.unwrap();
+            let app = build_app(state);
+
+            let (_, linked) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/tasks"),
+                serde_json::json!({ "title": "Linked", "merge_request_id": mr.id }),
+            )
+            .await;
+            post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Unlinked" })).await;
+
+            let (status, filtered) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?merge_request_id={}", mr.id)).await;
+            assert_eq!(status, StatusCode::OK, "{filtered}");
+            let ids: Vec<&str> = filtered.as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, vec![linked["id"].as_str().unwrap()], "the unlinked task must not appear: {filtered}");
+        }
+
+        #[tokio::test]
+        async fn patch_only_touches_the_field_given() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (_, created) =
+                post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Title", "description": "Desc" })).await;
+            let task_id = created["id"].as_str().unwrap();
+
+            let (status, updated) = patch_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}"), serde_json::json!({ "priority": "urgent" })).await;
+            assert_eq!(status, StatusCode::OK, "{updated}");
+            assert_eq!(updated["priority"], "urgent");
+            assert_eq!(updated["title"], "Title", "title should be unchanged when not given");
+            assert_eq!(updated["description"], "Desc");
+        }
+
+        #[tokio::test]
+        async fn delete_removes_the_task() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo")).await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": "Task" })).await;
+            let task_id = created["id"].as_str().unwrap();
+
+            let (status, body) = delete_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}")).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+            let (status, _) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks/{task_id}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn a_task_is_not_reachable_through_a_different_repos_url() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_a, _) = create_test_repo(&state, &unique("task-repo-a")).await;
+            let (repo_b, _) = create_test_repo(&state, &unique("task-repo-b")).await;
+            let app = build_app(state);
+
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_a}/tasks"), serde_json::json!({ "title": "Task" })).await;
+            let task_id = created["id"].as_str().unwrap();
+
+            let (status, _) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_b}/tasks/{task_id}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        /// The task queue is paged, searched and counted in the database: a long-lived queue no longer
+        /// ships every task and every description to the browser, while the search still sees all of it.
+        #[tokio::test]
+        async fn task_list_pages_searches_and_counts_without_sending_the_whole_queue() {
+            use tower::ServiceExt as _;
+
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let alice = authenticated_as(&state.db_pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("task-repo-page")).await;
+            let app = build_app(state);
+
+            for (title, tags) in [("alpha one", serde_json::json!([])), ("beta two", serde_json::json!([])), ("explore it", serde_json::json!(["explore"]))] {
+                let (status, body) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({ "title": title, "skill_tags": tags })).await;
+                assert_eq!(status, StatusCode::CREATED, "{body}");
+            }
+
+            // A page is bounded; the totals the page's own filters need come in headers, not as a second list.
+            let request = axum::http::Request::builder()
+                .uri(format!("/repos/{repo_id}/tasks?limit=2"))
+                .header("authorization", &alice)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers().get("x-total-count").and_then(|value| value.to_str().ok()), Some("3"));
+            let counts: serde_json::Value = serde_json::from_str(
+                response.headers().get("x-task-kind-counts").and_then(|value| value.to_str().ok()).expect("kind counts header"),
+            )
+            .unwrap();
+            assert_eq!(counts["explore"], 1, "{counts}");
+            assert_eq!(counts["other"], 2, "{counts}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(page.as_array().unwrap().len(), 2, "{page}");
+
+            // The search is literal and case-insensitive, and it reaches a task the page does not hold.
+            let (status, found) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?q=BETA")).await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+            assert_eq!(found[0]["title"], "beta two");
+
+            // A kind the UI can choose narrows in the database, with the same meaning as the browser's own rule.
+            let (status, explore) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?kind=explore")).await;
+            assert_eq!(status, StatusCode::OK, "{explore}");
+            assert_eq!(explore.as_array().unwrap().len(), 1, "{explore}");
+            assert_eq!(explore[0]["title"], "explore it");
+            let (status, without) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?kind=without_explore")).await;
+            assert_eq!(status, StatusCode::OK, "{without}");
+            assert_eq!(without.as_array().unwrap().len(), 2, "{without}");
+
+            let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?kind=bogus")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }

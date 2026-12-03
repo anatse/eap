@@ -1,0 +1,117 @@
+ARG VALIDATION_BASE_IMAGE=clux/muslrust:1.98.1-stable
+FROM node:22-bookworm-slim AS node-runtime
+FROM ${VALIDATION_BASE_IMAGE} AS dependencies
+
+USER root
+
+# The validator runs one repository task graph in a single image. Keep the
+# Rust toolchain and Node/Playwright runtime together so mixed workspaces work.
+COPY --from=node-runtime /usr/local/ /usr/local/
+ENV HOME=/tmp/validation-home \
+    NPM_CONFIG_CACHE=/tmp/npm-cache \
+    PLAYWRIGHT_BROWSERS_PATH=/tmp/playwright-browsers
+RUN npx --yes playwright@1.62.1 install-deps chromium
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        clang \
+        git \
+        libclang-dev \
+        libssl-dev \
+        llvm \
+        llvm-dev \
+        lsb-release \
+        make \
+        musl-tools \
+        pkg-config \
+        software-properties-common \
+        wget \
+        xz-utils \
+        build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN wget -q https://musl.cc/x86_64-linux-musl-cross.tgz && \
+    tar -xzf x86_64-linux-musl-cross.tgz -C /opt && \
+    ln -sf /opt/x86_64-linux-musl-cross/bin/x86_64-linux-musl-g++ /usr/bin/x86_64-linux-musl-g++ && \
+    ln -sf /opt/x86_64-linux-musl-cross/bin/x86_64-linux-musl-gcc /usr/bin/x86_64-linux-musl-gcc && \
+    rm -f x86_64-linux-musl-cross.tgz
+
+FROM dependencies AS builder
+
+ARG ORT_RUNTIME_URL=https://cdn.pyke.io/0/pyke:ort-rs/ms@1.28.0/x86_64-unknown-linux-gnu.tar.lzma2
+ARG ORT_RUNTIME_SHA256=e454f710f8a49f53aa5b4ff51e3454ae1835777e431c6c35c5255ce6f205fd68
+
+# The validation job runs the GNU target because ort-sys ships the ONNX
+# Runtime binary for glibc, not musl. Keep the archive pinned and unpack it
+# into a stable path that the validator supplies through ORT_LIB_PATH.
+RUN mkdir -p /opt/onnxruntime && \
+    wget -q -O /tmp/onnxruntime.tar.lzma2 "$ORT_RUNTIME_URL" && \
+    echo "$ORT_RUNTIME_SHA256 /tmp/onnxruntime.tar.lzma2" | sha256sum -c - && \
+    tar --extract --file /tmp/onnxruntime.tar.lzma2 \
+        --use-compress-program="xz --format=raw --lzma2=dict=64MiB" \
+        --directory /opt/onnxruntime && \
+    test -s /opt/onnxruntime/libonnxruntime.a && \
+    rm -f /tmp/onnxruntime.tar.lzma2
+
+ENV PREFIX=/musl \
+    SSL_VER=4.0.2 \
+    BZIP2_VER=1.0.8 \
+    PQ_LIB_STATIC_X86_64_UNKNOWN_LINUX_MUSL=true \
+    BZIP2_STATIC=1 \
+    BZIP2_LIB_DIR=/musl/lib \
+    BZIP2_INCLUDE_DIR=/musl/include \
+    OPENSSL_STATIC=1 \
+    OPENSSL_DIR=/musl \
+    LIBCLANG_PATH=/usr/lib/llvm-21/lib \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    SSL_CERT_DIR=/etc/ssl/certs \
+    RUSTFLAGS="-C target-feature=+crt-static" \
+    CC_x86_64_unknown_linux_musl=musl-gcc \
+    CXX_x86_64_unknown_linux_musl=musl-g++ \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+    PATH=/opt/x86_64-linux-musl-cross/bin:$PATH
+
+RUN echo "$PREFIX/lib" >> /etc/ld-musl-x86_64.path && \
+    mkdir -p /usr/include/x86_64-linux-musl && \
+    ln -s /usr/include/x86_64-linux-gnu/asm /usr/include/x86_64-linux-musl/asm && \
+    ln -s /usr/include/asm-generic /usr/include/x86_64-linux-musl/asm-generic && \
+    ln -s /usr/include/linux /usr/include/x86_64-linux-musl/linux
+
+RUN mkdir -p /tmp/builds "$PREFIX/lib" "$PREFIX/include" && \
+    cd /tmp/builds && \
+    wget -q https://github.com/openssl/openssl/releases/download/openssl-$SSL_VER/openssl-$SSL_VER.tar.gz && \
+    tar xzf openssl-$SSL_VER.tar.gz && \
+    wget -q https://sourceware.org/pub/bzip2/bzip2-$BZIP2_VER.tar.gz && \
+    tar xzf bzip2-$BZIP2_VER.tar.gz && \
+    cd openssl-$SSL_VER && \
+    ./Configure no-zlib no-shared -fPIC --prefix=$PREFIX --openssldir=$PREFIX/ssl linux-x86_64 && \
+    env C_INCLUDE_PATH=$PREFIX/include make depend 2>/dev/null && \
+    make -j$(nproc) && \
+    make install_sw && \
+    cd ../bzip2-$BZIP2_VER && \
+    make clean && \
+    CC=musl-gcc CFLAGS="-static -fPIC" make -j$(nproc) && \
+    cp libbz2.a "$PREFIX/lib/" && \
+    cp bzlib.h "$PREFIX/include/" && \
+    cd / && rm -rf /tmp/builds
+
+RUN rustup target add x86_64-unknown-linux-musl && \
+    env CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTFLAGS= cargo install --locked cargo-deny && \
+    env CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTFLAGS= cargo install wasm-pack && \
+    rustup component add clippy rustfmt && \
+    rustup toolchain install nightly && \
+    rustup +nightly component add miri && \
+    env CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTFLAGS= cargo install cargo-audit cargo-auditable cargo-fuzz && \
+    rm -rf "$RUSTUP_HOME/toolchains/"*/share/doc \
+           "$RUSTUP_HOME/toolchains/"*/share/man \
+           "$CARGO_HOME/registry/cache"
+
+RUN npx --yes playwright@1.62.1 install chromium
+
+RUN mkdir -p "$HOME" "$NPM_CONFIG_CACHE" "$PLAYWRIGHT_BROWSERS_PATH" && \
+    chown -R 1000:1000 "$HOME" "$NPM_CONFIG_CACHE" "$PLAYWRIGHT_BROWSERS_PATH"
+
+WORKDIR /workspace
+
+CMD ["sh", "-c", "echo 'Ready to build! Use: cargo build --target x86_64-unknown-linux-musl --release' && rustc --version && echo 'Available libraries:' && ls -la $PREFIX/lib/ && echo 'OpenSSL version:' && $PREFIX/bin/openssl version"]

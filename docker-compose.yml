@@ -1,0 +1,260 @@
+# Phase 0 (P0-0) dev stack — the real target infra, per
+# IMPLEMENTATION_PRINCIPLES.md §1 ("target stack from day 0, not a
+# throwaway substitute"). Compose-spec file, works with either engine:
+#
+#   docker compose up -d      # if using Docker
+#   podman compose up -d      # if using Podman (this project's dev machine: Podman 5.x)
+#
+# Then check health with `docker compose ps` / `podman compose ps` — wait
+# for all four to report healthy.
+#
+# THEN run the schema migration (deliberately NOT automated into the
+# above — schema migration is its own step, matching how it'd run as a
+# separate job in a real deploy pipeline, not baked into service startup):
+#
+#   ./scripts/migrate.sh
+#
+# Only then is `cargo test --workspace` expected to pass — P0-4/P0-6's
+# tests need the `repository` table to already exist.
+#
+# NOTE (see tasks/phase-0-context.md): these healthchecks were authored
+# without a local container engine to verify against. Keycloak's in
+# particular may need a first-run tweak (its image may not ship bash/curl).
+# If a healthcheck misbehaves, check logs first (`docker compose logs
+# <service>` / `podman compose logs <service>`), then tell me what you
+# see — this file gets corrected from real results.
+#
+# All image references below are FULLY QUALIFIED (explicit registry host,
+# e.g. docker.io/library/postgres, not just postgres). This isn't just
+# Podman hygiene: an unqualified name's resolution depends on the local
+# machine's registry search order (/etc/containers/registries.conf on
+# Podman), which varies per machine — e.g. Fedora tries
+# registry.fedoraproject.org first, which doesn't mirror Docker Hub, so
+# `postgres:17` and `redpandadata/redpanda:latest` failed with "manifest
+# unknown" on this dev machine until qualified. Fully qualifying removes
+# the ambiguity everywhere, for everyone, regardless of engine or distro.
+
+services:
+  postgres:
+    image: docker.io/library/postgres:17
+    environment:
+      POSTGRES_USER: platform
+      POSTGRES_PASSWORD: platform
+      POSTGRES_DB: platform
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U platform -d platform"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redpanda:
+    image: docker.io/redpandadata/redpanda:v26.1.2
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=1G
+      - --overprovisioned
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=PLAINTEXT://0.0.0.0:9092
+      - --advertise-kafka-addr=PLAINTEXT://localhost:9092
+      - --pandaproxy-addr=PLAINTEXT://0.0.0.0:8082
+      - --advertise-pandaproxy-addr=PLAINTEXT://localhost:8082
+    ports:
+      - "9092:9092"   # Kafka protocol
+      - "9644:9644"   # rpk / admin API
+      - "8082:8082"   # Pandaproxy (HTTP)
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    # --import-realm: reproducible realm/client setup from version-controlled
+    # JSON (P0-6), not one-off manual admin-console/API clicks that would be
+    # lost on container recreate and undocumented for the next session.
+    command: start-dev --import-realm
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ./keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:Z
+    ports:
+      - "8081:8080" # 8080 is used by our own API gateway later; keep Keycloak off it
+      - "9010:9000" # management interface (health/metrics) — 9000 is MinIO's API port, so remapped host-side
+    healthcheck:
+      # Keycloak's image may lack curl/wget; this uses bash's /dev/tcp as a
+      # dependency-free fallback. UNVERIFIED locally — see the note above.
+      # Checks the container's own port 9000 (unaffected by the host remap above).
+      test:
+        [
+          "CMD-SHELL",
+          "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && grep -q '200' <&3",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  minio:
+    image: docker.io/minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: platform
+      MINIO_ROOT_PASSWORD: platform123
+    ports:
+      - "9000:9000" # S3 API
+      - "9001:9001" # MinIO console
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Phase 1 (P1-11, ARCHITECTURE.md §4.10): dev KMS for SecretStore's
+  # KMS-envelope impl. Dev-mode only (in-memory storage, auto-unsealed,
+  # fixed root token) -- never the target for a real deployment, where
+  # SecretStore's other impl (real Vault, or a cloud KMS) is what's
+  # actually used. Chosen over a LocalStack KMS or a static dev KEK file
+  # (see tasks/phase-1-context.md) because it dual-purposes as the target
+  # for `SecretStore`'s eventual real-Vault implementation -- the same
+  # Transit engine, just not in dev mode.
+  #
+  # The `transit` secrets engine and the KEK itself are NOT auto-created by
+  # dev mode -- provisioned by ./scripts/init-vault-transit.sh, same
+  # deliberate separate-step convention as scripts/migrate.sh and
+  # scripts/init-minio-bucket.sh.
+  vault:
+    image: docker.io/hashicorp/vault:1.18
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: platform-dev-root-token
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+      VAULT_ADDR: http://127.0.0.1:8200
+    ports:
+      - "8200:8200"
+    healthcheck:
+      # Dev mode is always unsealed and initialized, so a plain `vault
+      # status` succeeding (exit 0) is a sufficient liveness signal --
+      # unlike a real Vault deployment, no seal/init dance to wait out.
+      test: ["CMD", "vault", "status"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Phase 3 (P3-2, `tasks/phase-3-scale-out.md`): the actual pooled
+  # connection setup PFIX-7's lease pattern (`apps/server/src/lease.rs`)
+  # gets proven against in **transaction** pooling mode -- the mode that
+  # actually stresses session-scoped assumptions (a client's "connection"
+  # may hop to a different real backend connection between statements,
+  # unlike session mode). Availability confirmed for real (`podman pull
+  # docker.io/edoburu/pgbouncer:latest` succeeded) before committing to
+  # this shape, matching P2-11/P2-12's own "check feasibility, don't
+  # assume" discipline.
+  #
+  # `DATABASE_URL` deliberately carries NO database name (a trailing `/`,
+  # nothing after it) -- `entrypoint.sh`'s own `parse_url` then leaves
+  # `DB_NAME` empty, which its `${DB_NAME:-*}` default turns into a
+  # **wildcard** `[databases] * = host=postgres port=5432` entry. That
+  # matters because `test-support`'s own ephemeral-database-per-test-binary
+  # scheme (`platform_test_<timestamp>_<uuid>`) creates a *new* database
+  # name every run — a single named `platform` entry would only ever
+  # proxy the one persistent dev database, never those.
+  pgbouncer:
+    image: docker.io/edoburu/pgbouncer:latest
+    environment:
+      DATABASE_URL: postgres://platform:platform@postgres:5432/
+      POOL_MODE: transaction
+      AUTH_TYPE: plain
+      LISTEN_PORT: "6432"
+      ADMIN_USERS: platform
+      MAX_CLIENT_CONN: "1000"
+      DEFAULT_POOL_SIZE: "10"
+      # Verified for real (P3-2 spike, `apps/xtask`'s own throwaway
+      # `pgbouncer_probe`): sqlx's default named-prepared-statement
+      # caching (`PgConnectOptions::statement_cache_capacity`, default
+      # 100) is the classic PgBouncer-transaction-mode gotcha waiting to
+      # happen -- a statement PREPAREd against one backend connection
+      # doesn't exist on whichever different backend PgBouncer reassigns
+      # for the next transaction. Explicitly setting this nonzero (rather
+      # than relying on this image/PgBouncer version's own unstated
+      # default, which happened to already make the probe pass) turns on
+      # PgBouncer 1.21+'s own prepared-statement tracking/replay onto a
+      # newly assigned backend -- confirmed by breaking it
+      # (`MAX_PREPARED_STATEMENTS=0` reproduced real, repeatable "prepared
+      # statement ... already exists" / "does not exist" errors under 200
+      # concurrent queries against a deliberately tiny 3-connection
+      # backend pool) and then un-breaking it.
+      MAX_PREPARED_STATEMENTS: "100"
+    ports:
+      - "6432:6432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # This image is minimal (no pg_isready/psql) -- same /dev/tcp
+      # dependency-free liveness check `keycloak`'s own healthcheck above
+      # already uses.
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/6432 && exec 3<&-"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Phase 3 (P3-4, `tasks/phase-3-scale-out.md`): the observability
+  # backend the cluster-service's own membership events (and, from here
+  # on, this platform's own request tracing) are actually "reflected"
+  # through -- user's call, 2026-08-13: OpenObserve instead of a separate
+  # Prometheus+Grafana pair (one real container instead of two, and it
+  # speaks OTLP/gRPC logs+traces natively out of the box) -- metrics
+  # deliberately deferred, logs+traces only for this pass.
+  #
+  # A single binary, single container: real HTTP API + web UI on 5080,
+  # real OTLP gRPC ingestion (traces AND logs, verified for real against
+  # this exact image before committing to this shape -- both `SELECT *
+  # FROM <stream>` queries returned real rows, not just "the container
+  # started") on 5081. `ZO_ROOT_USER_PASSWORD` has a real enforced
+  # strength rule (upper+lower+digit+special, 8-128 chars) -- confirmed
+  # by hand: a weak dev password made the whole process panic on boot
+  # rather than silently accepting it.
+  openobserve:
+    image: docker.io/openobserve/openobserve:latest
+    environment:
+      ZO_ROOT_USER_EMAIL: admin@platform.dev
+      ZO_ROOT_USER_PASSWORD: Platform-Dev-Obs1!
+      # The image's own default (a relative "./data/openobserve", WorkingDir
+      # "/") -- pinned explicitly, not left implicit, so the volume mount
+      # below is guaranteed to be where data actually lands.
+      ZO_DATA_DIR: /data/openobserve
+    ports:
+      - "5080:5080" # HTTP API + web UI
+      - "5081:5081" # OTLP gRPC ingestion
+    volumes:
+      - openobserve_data:/data/openobserve
+    # No healthcheck: this image ships no shell at all (confirmed by
+    # hand -- `podman exec ... sh` fails with "executable file `sh` not
+    # found"), so `CMD-SHELL` can never run, and there's no `curl`/`wget`
+    # inside it for a shell-free `CMD` either. A `CMD-SHELL` block here
+    # would report "unhealthy" forever regardless of the real server
+    # state -- worse than no check at all. Readiness is checked from
+    # *outside* instead, the same pattern `run-demo.sh`'s own `cmd_up`
+    # already uses for the platform's own `server` binary (poll
+    # `/healthz` from the host).
+
+volumes:
+  postgres_data:
+  redpanda_data:
+  minio_data:
+  openobserve_data:
+
+# verified by 8g live check

@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/server",
+    "apps/agent-controller",
+    "apps/model-gateway",
+    "apps/xtask",
+    "crates/adapter-contracts",
+    "crates/agent-controller",
+    "crates/agentgw",
+    "crates/architecture",
+    "crates/auth",
+    "crates/common",
+    "crates/git",
+    "crates/intelligence",
+    "crates/metadata",
+    "crates/rig-runtime",
+    "crates/model-core",
+    "crates/plugin",
+    "crates/search",
+    "crates/spec",
+    "crates/secrets",
+    "crates/storage",
+    "crates/test-support",
+]
+
+# Shared metadata for every workspace crate. Individual crates inherit with
+# `edition.workspace = true`, etc. Kept minimal; grows as phases need it.
+# User-requested (2026-09-04): the product is evaluation/testing-only, not
+# under a permissive OSS license -- Apache-2.0 (which grants unrestricted
+# production/commercial use) was actively wrong here. `BUSL-1.1` (Business
+# Source License 1.1, real SPDX identifier) is the same "no production
+# use until a Change Date, then converts to a real open license" shape
+# MariaDB, Sentry, and CockroachDB ship under -- no production use is
+# granted at all here (Additional Use Grant: None, see the repo root's
+# own LICENSE), only non-production testing/evaluation/development.
+[workspace.package]
+edition = "2024"
+version = "0.0.0"
+license = "BUSL-1.1"
+rust-version = "1.97"
+
+# Shared dependency versions live here so crates reference them with
+# `foo = { workspace = true }` and versions stay consistent across the workspace.
+[workspace.dependencies]
+adapter-contracts = { path = "crates/adapter-contracts" }
+agent-controller-core = { path = "crates/agent-controller" }
+agentgw = { path = "crates/agentgw" }
+architecture = { path = "crates/architecture" }
+auth = { path = "crates/auth" }
+common = { path = "crates/common" }
+git = { path = "crates/git" }
+intelligence = { path = "crates/intelligence" }
+metadata = { path = "crates/metadata" }
+model-core = { path = "crates/model-core" }
+plugin = { path = "crates/plugin" }
+search = { path = "crates/search" }
+spec = { path = "crates/spec" }
+secrets = { path = "crates/secrets" }
+storage = { path = "crates/storage" }
+test-support = { path = "crates/test-support" }

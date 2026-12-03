@@ -1,0 +1,202 @@
+# The Enterprise Git Platform's own deployment, described through the
+# model `crates/architecture` reads (ARCHITECTURE.md §4.14, task 8e-9's
+# own real-target dogfooding). `server`/`web` are this repo's own
+# elements; everything else is `external_system` -- infrastructure this
+# repo depends on but doesn't itself contain, matching plan §8.2's own
+# reasoning for that kind.
+#
+# Two real, independently real stands this repo already defines, each
+# its own real Compose file -- not layers of one stand (they're
+# genuinely different deployment modes: `dev` runs the app itself via
+# `cargo run` against infra-only containers; `demo` packages the app as
+# two real published images and brings up the whole thing in one
+# command, see `DEMO.md`), so two `environments:`, not one with two
+# `sources:`. Both point at real files already committed here, and both
+# are a real proof that a source's own `path` can name one file
+# directly, not only a directory -- `8e-9`'s own dogfooding found and
+# fixed this gap (a third candidate source, `web/.env.development`, was
+# tried first and dropped: it turned out to be swept up by this repo's
+# own blanket `.env.*` gitignore pattern alongside genuinely personal
+# overrides, despite its own header comment describing it as a real,
+# meant-to-be-shared set of dev defaults -- a real, separate finding,
+# left for the user to decide on rather than fixed here).
+elements:
+  - name: EnterpriseGitPlatform
+    id: ARCH-PLATFORM
+    kind: system
+    children:
+      - name: server
+        id: ARCH-SERVER
+        kind: container
+        bindings:
+          - repo: "enterprise-git-platform"
+            path_glob: "apps/server/**"
+      - name: web
+        id: ARCH-WEB
+        kind: container
+        bindings:
+          - repo: "enterprise-git-platform"
+            path_glob: "web/**"
+
+  - name: Postgres
+    id: ARCH-POSTGRES
+    kind: external_system
+  - name: PgBouncer
+    id: ARCH-PGBOUNCER
+    kind: external_system
+  - name: Redpanda
+    id: ARCH-REDPANDA
+    kind: external_system
+  - name: Keycloak
+    id: ARCH-KEYCLOAK
+    kind: external_system
+  - name: MinIO
+    id: ARCH-MINIO
+    kind: external_system
+  - name: Vault
+    id: ARCH-VAULT
+    kind: external_system
+  - name: OpenObserve
+    id: ARCH-OPENOBSERVE
+    kind: external_system
+  - name: ManagedAgentController
+    id: ARCH-MANAGED-AGENT-CONTROLLER
+    kind: container
+  - name: ManagedAgentWorker
+    id: ARCH-MANAGED-AGENT-WORKER
+    kind: container
+  - name: QwenCoderModel
+    id: ARCH-QWEN-CODER
+    kind: external_system
+
+relations:
+  - from: web
+    to: server
+    kind: calls
+    protocol: https
+    port: "8080"
+    data: REST API calls, session/PAT auth
+  - from: server
+    to: PgBouncer
+    kind: connects_to
+    protocol: postgresql
+    port: "6432"
+    data: pooled SQL queries
+  - from: PgBouncer
+    to: Postgres
+    kind: connects_to
+    protocol: postgresql
+    port: "5432"
+    data: pooled SQL queries
+  - from: server
+    to: Redpanda
+    kind: produces_and_consumes
+    protocol: kafka
+    port: "9092"
+    data: domain events (RepositoryUpdated, etc.)
+  - from: server
+    to: Keycloak
+    kind: verifies_tokens_via
+    protocol: https
+    port: "8081"
+    data: JWT verification (JWKS), OIDC login
+  - from: server
+    to: MinIO
+    kind: stores_blobs_in
+    protocol: https
+    port: "9000"
+    data: blob content (S3 API)
+  - from: server
+    to: Vault
+    kind: encrypts_secrets_via
+    protocol: https
+    port: "8200"
+    data: envelope-encryption key material (Transit engine)
+  - from: server
+    to: OpenObserve
+    kind: sends_logs_to
+    protocol: otlp/grpc
+    port: "5081"
+    data: logs and traces
+  - from: ManagedAgentController
+    to: server
+    kind: dispatches_via
+    protocol: https
+    port: "8080"
+    data: durable Agent Run/task/intent lifecycle
+  - from: ManagedAgentController
+    to: Redpanda
+    kind: consumes
+    protocol: kafka
+    port: "9092"
+    data: task status and checkpoint recovery events
+  - from: ManagedAgentController
+    to: QwenCoderModel
+    kind: selects_model_deployment
+    protocol: http
+    port: "11434"
+    data: OpenAI-compatible Chat Completions and model profile credential reference
+  - from: ManagedAgentController
+    to: ManagedAgentWorker
+    kind: creates_ephemeral_jobs
+    protocol: kubernetes
+    data: versioned profile, bounded concurrency and per-run grant
+  - from: ManagedAgentWorker
+    to: server
+    kind: uses_mcp_and_git
+    protocol: https/ssh
+    port: "8080,2233"
+    data: ephemeral checkout, MCP tools, checks and traceable commit/MR
+
+environments:
+  # The `docker-compose.yml`-based local stand. The Kubernetes-backed stand
+  # is declared separately below because it is a different deployment mode,
+  # even though it provides the same foundational services.
+  - name: dev
+    sources:
+      - path: docker-compose.yml
+        dialect: yaml
+  # The self-contained public demo bundle (`DEMO.md`) -- the app itself
+  # as two published container images, not run from source.
+  - name: demo
+    sources:
+      - path: docker-compose.demo.yml
+        dialect: yaml
+  # The proof Dev stand deployed through Jenkins (`demo/jenkins/dev-deploy-live.xml`): the platform asks the job for
+  # a version and checks what the stand reports back (mvp-ai-programming-path 4.3). The "stand" is a file in the
+  # Jenkins home, not a service.
+  - name: dev-jenkins
+    sources:
+      - path: demo/jenkins/dev-stand.yaml
+        dialect: yaml
+    deployment:
+      adapter: jenkins
+      integration_ref: dev-jenkins
+      job: dev-deploy-live
+      secret_refs: [jenkins/dev]
+  # The real Kubernetes-backed Dev stand used by the managed-agent MVP.
+  # Runtime addresses, image digests and model tags are observed in the
+  # companion runbook, not duplicated as architectural constants here.
+  - name: dev-kubernetes
+    sources:
+      - path: k8s/dev-stack
+        dialect: kubernetes
+      - path: scripts/run-platform.sh
+        dialect: shell
+      - path: scripts/run-agent-controller-k8s.sh
+        dialect: shell
+    deployment:
+      adapter: local-kubernetes
+      integration_ref: platform-dev
+      job: scripts/run-platform.sh
+      parameters:
+        - name: image_digest
+          type: string
+          required: true
+        - name: worker_model_id
+          type: string
+          required: true
+      result_policy:
+        required_checks:
+          - server-ready
+          - agent-controller-ready

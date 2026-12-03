@@ -1,0 +1,54 @@
+# REQ-MGW-001: a managed run reaches the model only through the model-gateway. The Job holds no provider key (it is not in the Job or its
+# Secret), and this policy is the network half of the same rule: a pod of a managed run may open connections to DNS, the gateway and the
+# platform, and to nothing else, so the provider's address is not reachable from the Job even if someone puts it back in.
+#
+# What the policy does NOT do, and what is not proven here:
+# - It only restricts anything on a cluster whose CNI enforces NetworkPolicy (Calico, Cilium, ...). This dev cluster runs flannel, which
+#   accepts the object and enforces nothing (see k8s/ci-jobs-networkpolicy.yaml, checked live): applied here it is stored, not applied. The
+#   result "the Job cannot reach the provider" is therefore UNPROVEN on this stand (G4) until a policy-enforcing CNI runs it.
+# - A provider endpoint that needs no key stays reachable if it runs behind one of the allowed destinations; the guarantee for such an
+#   endpoint is this policy alone, on an enforcing CNI.
+#
+# The platform (API, MCP and git over HTTP) is the server on the node: it runs with hostNetwork, so it is named by the node's stable
+# InternalIP (k8s/dev-stack/README.md), as a single address and port. A different cluster edits that address; it never widens it to a
+# range or drops it for "any destination on this port", which would also admit any provider listening on 8080.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: managed-agent-egress
+  namespace: platform-dev
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: managed-agent
+  policyTypes:
+    - Egress
+  egress:
+    # Name resolution (the gateway and the platform are reached by name or by address, both need DNS to be usable).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The model-gateway pods, on the port the pod listens on (the Service's targetPort).
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: model-gateway
+      ports:
+        - protocol: TCP
+          port: 8081
+    # The platform: API, MCP and the git endpoint of the repository, on the node's stable address.
+    - to:
+        - ipBlock:
+            cidr: 10.254.254.1/32
+      ports:
+        - protocol: TCP
+          port: 8080

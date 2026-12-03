@@ -1,0 +1,65 @@
+# Phase 5 (P5-2, geo-replication): a real, separate second MinIO
+# instance standing in for "Region B"'s object storage -- the `BlobStore`
+# (LFS/artifacts) half of ARCHITECTURE.md §4.7's own geo-replication
+# sketch. Bound to different host ports (9100/9101, not 9000/9001) since
+# both pods run with hostNetwork: true on this same single-node cluster,
+# same "two regions simulated on one machine" framing as
+# postgres-region-b.yaml.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: minio-region-b-data
+  namespace: platform-dev
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: manual
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio-region-b
+  namespace: platform-dev
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: minio-region-b
+  template:
+    metadata:
+      labels:
+        app: minio-region-b
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: minio
+          image: docker.io/minio/minio:latest
+          imagePullPolicy: IfNotPresent
+          args: ["server", "/data", "--address", ":9100", "--console-address", ":9101"]
+          env:
+            - name: MINIO_ROOT_USER
+              value: platform
+            - name: MINIO_ROOT_PASSWORD
+              value: platform123
+          ports:
+            - containerPort: 9100
+            - containerPort: 9101
+          readinessProbe:
+            httpGet:
+              path: /minio/health/live
+              port: 9100
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 10
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: minio-region-b-data

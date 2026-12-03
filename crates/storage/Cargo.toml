@@ -1,0 +1,23 @@
+[package]
+name = "storage"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+common = { workspace = true }
+futures = "0.3"
+memmap2 = "0.9"
+opendal = { version = "0.59", default-features = false, features = ["services-fs", "services-s3", "auto-register-services", "http-transport-reqwest"] }
+sha2 = "0.11"
+tokio = { version = "1", features = ["fs", "io-util"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros"] }

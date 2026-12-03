@@ -1,0 +1,5 @@
+{
+  "path": "fixture/greeting.rs",
+  "old_string": "\"hello\"",
+  "new_string": "\"hi\""
+}

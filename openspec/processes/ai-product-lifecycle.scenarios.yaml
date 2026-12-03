@@ -1,0 +1,102 @@
+# Scenarios of `ai-product-lifecycle.yaml` for `xtask lifecycle-test` (REQ-CTR-008). A fact is an Evidence row in the platform's
+# vocabulary; the expectation is the only verdict written here, and the platform's own rule decides what each row proves. The order of
+# the facts is the order of time.
+scenarios:
+  # checks_to_dev_verification waits for check_passed in architecture/conformance and in spec/traceability (REQ-CTR-011).
+  - name: the agent says the checks passed and nothing else happened
+    transition: checks_to_dev_verification
+    commits: [c1]
+    evidence:
+      - subject: { kind: agent_run, ref: run-1 }
+        predicate_type: agent.reported
+        predicate: { outcome: success, status: completed }
+        produced_by: { kind: external_system, id: agent }
+    expect: blocked
+  - name: only the architecture check passed on the commit
+    transition: checks_to_dev_verification
+    commits: [c1]
+    evidence:
+      - subject: { kind: commit, ref: c1 }
+        predicate_type: check.completed
+        predicate: { context: architecture/conformance, conclusion: success }
+        produced_by: { kind: external_system, id: mr_status_check }
+    expect: blocked
+  - name: the architecture check passed and the traceability check failed
+    transition: checks_to_dev_verification
+    commits: [c1]
+    evidence:
+      - subject: { kind: commit, ref: c1 }
+        predicate_type: check.completed
+        predicate: { context: architecture/conformance, conclusion: success }
+        produced_by: { kind: external_system, id: mr_status_check }
+      - subject: { kind: commit, ref: c1 }
+        predicate_type: check.completed
+        predicate: { context: spec/traceability, conclusion: failure }
+        produced_by: { kind: external_system, id: mr_status_check }
+    expect: blocked
+  - name: both checks passed on the commit
+    transition: checks_to_dev_verification
+    commits: [c1]
+    evidence:
+      - subject: { kind: commit, ref: c1 }
+        predicate_type: check.completed
+        predicate: { context: architecture/conformance, conclusion: success }
+        produced_by: { kind: external_system, id: mr_status_check }
+      - subject: { kind: commit, ref: c1 }
+        predicate_type: check.completed
+        predicate: { context: spec/traceability, conclusion: success }
+        produced_by: { kind: external_system, id: mr_status_check }
+    expect: allowed
+
+  # dev_verification_to_review waits for dev_verified.
+  - name: the Dev verification ended with versions that do not match
+    transition: dev_verification_to_review
+    commits: [c1]
+    evidence:
+      - subject: { kind: commit, ref: c1 }
+        predicate_type: dev_verification.completed
+        predicate: { status: succeeded, versions_match: false }
+        produced_by: { kind: execution, id: dev-1 }
+    expect: blocked
+  - name: the Dev verification succeeded with the versions asked for
+    transition: dev_verification_to_review
+    commits: [c1]
+    evidence:
+      - subject: { kind: commit, ref: c1 }
+        predicate_type: dev_verification.completed
+        predicate: { status: succeeded, versions_match: true }
+        produced_by: { kind: execution, id: dev-1 }
+    expect: allowed
+
+  # review_to_acceptance waits for review_approved.
+  - name: an approval nobody signed closes nothing
+    transition: review_to_acceptance
+    commits: [c1]
+    evidence:
+      - subject: { kind: commit, ref: c1 }
+        predicate_type: review.submitted
+        predicate: { state: approved, author_kind: human }
+        produced_by: { kind: human, id: alice }
+    expect: blocked
+  - name: a person approved the head
+    transition: review_to_acceptance
+    commits: [c1]
+    evidence:
+      - subject: { kind: commit, ref: c1 }
+        predicate_type: review.submitted
+        predicate: { state: approved, author_kind: human, reviewer: alice }
+        produced_by: { kind: human, id: alice }
+    expect: allowed
+  - name: a later request for changes reopens the approval
+    transition: review_to_acceptance
+    commits: [c1]
+    evidence:
+      - subject: { kind: commit, ref: c1 }
+        predicate_type: review.submitted
+        predicate: { state: approved, author_kind: human, reviewer: alice }
+        produced_by: { kind: human, id: alice }
+      - subject: { kind: commit, ref: c1 }
+        predicate_type: review.submitted
+        predicate: { state: changes_requested, author_kind: human, reviewer: alice }
+        produced_by: { kind: human, id: alice }
+    expect: blocked

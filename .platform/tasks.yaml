@@ -1,0 +1,185 @@
+tasks:
+  - id: acceptance-link
+    type: test
+    contexts: [ci/ase/identity]
+    command: ["cargo", "test", "--locked", "-p", "spec", "--test", "acceptance_execution_artifacts"]
+  - id: web-product-process-phase-result
+    type: test
+    contexts: [ci/product-process-phase-result]
+    command: ["sh", "-lc", "cd web && npm ci && npx playwright install chromium && npx playwright test e2e/product_process_executions.spec.ts --project=chromium"]
+  - id: metadata-test-build
+    type: test
+    contexts: [ci/review-follow-up]
+    command: ["cargo", "test", "--locked", "-p", "metadata", "--no-run"]
+  - id: spec-consolidation
+    type: test
+    contexts: [ci/spec-consolidation]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "spec_consolidation", "--", "--nocapture"]
+  - id: spec-export
+    type: test
+    contexts: [ci/spec-export]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "spec_export", "--", "--nocapture"]
+  - id: metadata-tests
+    type: test
+    contexts: [ci/metadata-tests]
+    services: [postgres-vector]
+    # These tests share one ephemeral database and the module's own docs assume
+    # they run one at a time; parallel modules deadlock over table locks.
+    command: ["cargo", "test", "--locked", "-p", "metadata", "--", "--test-threads=1"]
+  - id: changelog-registration
+    type: test
+    contexts: [ci/review-follow-up]
+    command: ["cargo", "test", "--locked", "-p", "test-support", "migration_registration_tests::every_changelog_on_disk_is_registered_exactly_once_in_changelog_master_xml"]
+  - id: validation-service-profiles
+    type: test
+    command: ["sh", "scripts/verify-validation-service-profiles.sh"]
+  - id: validation-postgres-runtime
+    type: test
+    command: ["sh", "scripts/verify-validation-postgres-runtime.sh"]
+  - id: validation-execution-records
+    type: test
+    command: ["sh", "scripts/verify-validation-execution-records.sh"]
+  - id: validation-job-identity
+    type: test
+    contexts: [ci/validation-execution]
+    command: ["sh", "scripts/verify-validation-job-identity.sh"]
+  - id: managed-retry-active-time
+    type: test
+    contexts: [ci/managed-retry-active-time]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "managed_retry_tests::active_time_", "--"]
+  - id: managed-proposal-repair-worker
+    type: test
+    contexts: [ci/managed-proposal-repair-worker]
+    command: ["cargo", "test", "--locked", "-p", "agent-controller", "a_result_the_platform_sends_back_for_repair_reaches_the_model_and_the_repaired_one_ends_the_run", "--", "--nocapture"]
+  - id: managed-proposal-repair
+    type: test
+    contexts: [ci/managed-proposal-repair]
+    services: [postgres-vector]
+    depends_on: [managed-proposal-repair-worker]
+    command: ["cargo", "test", "--locked", "-p", "server", "tests::proposals_tests::proposal_repair_", "--", "--nocapture"]
+  - id: spec-projection-resolution
+    type: test
+    contexts: [ci/spec-projection-resolution]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "tests::spec_resolution_tests::", "--", "--nocapture"]
+  - id: proposal-declared-scope
+    type: test
+    contexts: [ci/proposal-declared-scope]
+    services: [postgres-vector]
+    command: ["sh", "-lc", "cargo test --locked -p server proposals_tests::proposal_scope_ -- --nocapture && cargo test --locked -p server proposals_tests::an_amendment_without_a_scope_ -- --nocapture && cargo test --locked -p server spec_adoption_preview_tests::the_preview_and_the_apply_refuse_a_ -- --nocapture"]
+  - id: managed-agent-controller-active-time-build
+    type: test
+    contexts: [build-task/managed-agent-controller-active-time]
+    command: ["cargo", "test", "--locked", "-p", "agent-controller", "--no-run"]
+  - id: plw-model-outcome
+    type: test
+    contexts: [ci/plw-model-outcome]
+    services: [postgres-vector]
+    command: ["sh", "scripts/verify-plw-model-outcome.sh"]
+  - id: plw-breaker
+    type: test
+    contexts: [ci/plw-breaker]
+    services: [postgres-vector]
+    command: ["sh", "scripts/verify-plw-breaker.sh"]
+  - id: delivery-benchmark-tool
+    type: test
+    command: ["python3", "-I", "-m", "unittest", "discover", "-s", "scripts/bench/delivery-benchmark", "-p", "*_test.py"]
+  - id: rust-workspace
+    type: test
+    # The proof command of a path-A task in the Rust code of this repository (scenario-evidence-contract SEC-D2, REQ-ACI-039).
+    paths: ["apps/**", "crates/**", "db/**"]
+    # The platform's validation runs every task of this file, so the command only builds the tests; the worker proves one test by `filter`.
+    command: ["cargo", "test", "--locked", "--workspace", "--no-run"]
+    list: ["cargo", "test", "--locked", "--workspace", "--", "--list"]
+    filter:
+      argv: ["cargo", "test", "--locked", "--workspace", "--", "--exact", "{test}"]
+      name: identifier
+  - id: change-adoption-approval-proposal-gate
+    type: test
+    contexts: [ci/change-adoption-approval-proposal-gate]
+    services: [postgres-vector]
+    command: ["sh", "-lc", "cargo test --locked -p server asking_for_a_proposal_requires_exact_approval_and_creates_one_linked_task -- --nocapture --test-threads=1 && cargo test --locked -p server a_proposal_request_needs_exact_human_approval_before_rest_or_mcp_queues_work -- --nocapture --test-threads=1"]
+  - id: ai-review-trigger
+    type: test
+    contexts: [ci/managed-mr-ai-review-trigger]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "tests::ai_review_trigger_tests::", "--", "--nocapture", "--test-threads=1"]
+  - id: ai-review-pipeline
+    type: test
+    contexts: [ci/managed-mr-ai-review-pipeline]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_pipeline::", "--", "--nocapture"]
+  - id: reviewer-role
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-role]
+    command: ["sh", "-lc", "cargo test --locked -p agent-controller --lib a_task_tagged_propose_is_a_proposal_and_runs_in_its_own_worker_mode -- --nocapture && cargo test --locked -p agent-controller --lib explore_role_puts_explore_mode_in_the_job_env -- --nocapture && cargo test --locked -p agent-controller --lib worker_mode_defaults_to_coding_and_rejects_unknown_values -- --nocapture && cargo test --locked -p agentgw --test reviewer_worker_grant -- --nocapture"]
+  - id: reviewer-result-channel
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-result]
+    services: [postgres-vector]
+    command: ["sh", "-lc", "cargo test --locked -p metadata ai_review_reviewer:: -- --test-threads=1 && cargo test --locked -p server ai_review_reviewer_tests:: -- --nocapture --test-threads=1"]
+  - id: reviewer-findings
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-findings]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_findings::", "--", "--nocapture"]
+  - id: reviewer-publish
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-publish]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_publish::", "--", "--nocapture", "--test-threads=1"]
+  - id: reviewer-follow-up
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-follow-up]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_publish::tests::follow_up_tasks_need_their_own_permission", "--", "--nocapture", "--test-threads=1"]
+  - id: reviewer-settings
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-settings]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_admin_tests::", "--", "--nocapture", "--test-threads=1"]
+  - id: reviewer-e2e
+    type: test
+    contexts: [ci/managed-mr-ai-reviewer-e2e]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_e2e_tests::", "--", "--nocapture", "--test-threads=1"]
+  - id: change-adoption-approval-external-pin
+    type: test
+    contexts: [ci/change-adoption-approval-external-pin]
+    services: [postgres-vector]
+    command: ["sh", "-lc", "cargo test --locked -p server spec_adoption_preview_tests::a_merged_external_proposal_uses_its_merge_commit_without_approval -- --nocapture --test-threads=1 && cargo test --locked -p server spec_adoption_preview_tests::a_merged_amendment_pins_its_actual_merge_commit_for_tasks -- --nocapture --test-threads=1 && cargo test --locked -p server spec_adoption_preview_tests::an_unrelated_merged_request_cannot_approve_a_change_tasks_file -- --nocapture --test-threads=1 && cargo test --locked -p server spec_adoption_preview_tests::a_legacy_import_without_merge_request_keeps_its_created_from_pin -- --nocapture --test-threads=1"]
+  - id: mirror-sync-work-queue
+    type: test
+    contexts: [ci/mirror-sync-work-queue]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "metadata", "durable_pull_work_is_claimed_once_and_retried_after_backoff"]
+  - id: mirror-sync-slot-leases
+    type: test
+    contexts: [ci/mirror-sync-slot-leases]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "mirror_concurrency::tests", "--", "--test-threads=1"]
+  - id: mirror-direction-status
+    type: test
+    contexts: [ci/mirror-direction-status]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "mirror_sync_tests::", "--", "--test-threads=1"]
+  - id: mirror-push-queue
+    type: test
+    contexts: [ci/mirror-push-queue]
+    services: [postgres-vector]
+    command: ["sh", "-lc", "cargo test --locked -p server mirror_sync_tests::a_new_push_mirror_sends_existing_history_without_a_new_commit -- --test-threads=1 && cargo test --locked -p server mirror_sync_tests::an_unavailable_push_host_is_retried_later_instead_of_lost -- --test-threads=1"]
+  - id: mirror-manual-sync
+    type: test
+    contexts: [ci/mirror-manual-sync]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "mirror_sync_tests::a_manual_sync_is_idempotent_and_lands_in_history_once", "--", "--test-threads=1"]
+  - id: mirror-list-summary
+    type: test
+    contexts: [ci/mirror-list-summary]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "mirror_sync_tests::the_repository_list_carries_the_mirror_summary_in_bulk", "--", "--test-threads=1"]
+  - id: architecture-conformance
+    type: test
+    contexts: [architecture/conformance]
+    command: ["cargo", "run", "--locked", "-p", "xtask", "--", "lint-deps"]

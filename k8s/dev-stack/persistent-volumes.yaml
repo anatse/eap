@@ -1,0 +1,131 @@
+# Real, static PVs backed by /var/lib/platform-dev-stack/ -- NOT the
+# `standard` StorageClass minikube's own storage-provisioner addon
+# supplies by default, which is a real, live footgun on this host: its
+# hostPath base is /tmp/hostpath-provisioner/..., and /tmp here is a
+# tmpfs mount (`mount | grep /tmp` confirms it) -- wiped on every
+# reboot. Found live: a reboot mid-session silently reset postgres's
+# data directory and outright crashed redpanda (its own crash-report
+# dir came back root-owned, permission denied). `reclaimPolicy: Retain`
+# so a PVC delete/recreate (e.g. `kubectl apply` churn) never silently
+# drops real data either -- the opposite failure mode from the dynamic
+# provisioner's own `Delete` default.
+# claimRef on every PV below is load-bearing, not decorative: without
+# it, the default binder matches purely on storageClassName/capacity/
+# accessModes and happily bound postgres-data's own PVC to
+# minio-data-pv (and so on, all four mismatched) the first time this
+# was applied without it -- caught before any real data was written,
+# fixed by pinning each PV to the one PVC it's actually meant for.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: postgres-data-pv
+spec:
+  storageClassName: manual
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: 10Gi
+  hostPath:
+    path: /var/lib/platform-dev-stack/postgres-data
+  claimRef:
+    namespace: platform-dev
+    name: postgres-data
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: postgres-region-b-data-pv
+spec:
+  storageClassName: manual
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: 10Gi
+  hostPath:
+    path: /var/lib/platform-dev-stack/postgres-region-b-data
+  claimRef:
+    namespace: platform-dev
+    name: postgres-region-b-data
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: redpanda-data-pv
+spec:
+  storageClassName: manual
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: 10Gi
+  hostPath:
+    path: /var/lib/platform-dev-stack/redpanda-data
+  claimRef:
+    namespace: platform-dev
+    name: redpanda-data
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: minio-data-pv
+spec:
+  storageClassName: manual
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: 10Gi
+  hostPath:
+    path: /var/lib/platform-dev-stack/minio-data
+  claimRef:
+    namespace: platform-dev
+    name: minio-data
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: minio-region-b-data-pv
+spec:
+  storageClassName: manual
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: 10Gi
+  hostPath:
+    path: /var/lib/platform-dev-stack/minio-region-b-data
+  claimRef:
+    namespace: platform-dev
+    name: minio-region-b-data
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: openobserve-data-pv
+spec:
+  storageClassName: manual
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: 10Gi
+  hostPath:
+    path: /var/lib/platform-dev-stack/openobserve-data
+  claimRef:
+    namespace: platform-dev
+    name: openobserve-data
+---
+# Vault's data (file storage, the unseal key and the initial root token of the dev stack, the KEK marker). A copy of this directory is the
+# backup of the Vault of the stand: see the manual, section 13.1, "Vault стенда".
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: vault-data-pv
+spec:
+  storageClassName: manual
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: 1Gi
+  hostPath:
+    path: /var/lib/platform-dev-stack/vault-data
+    type: DirectoryOrCreate
+  claimRef:
+    namespace: platform-dev
+    name: vault-data

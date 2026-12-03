@@ -1,0 +1,164 @@
+# Demo stand (2026-08-12) -- a self-contained copy of the root
+# `docker-compose.yml` target stack (postgres, redpanda, keycloak, minio,
+# vault), used to actually run `apps/server` and exercise real scenarios
+# over real HTTP/git, not the Rust test harness's own testcontainers.
+#
+# Ports and credentials are deliberately identical to the root compose
+# file's, matching `apps/server/src/config.rs`'s `AppConfig::default()` --
+# the server needs no env overrides to talk to this stand. Because of
+# that, do not run this alongside the root `docker-compose.yml` stack at
+# the same time; they'll fight over the same host ports.
+#
+#   podman compose -f demo/docker-compose.yml up -d
+#   podman compose -f demo/docker-compose.yml ps      # wait for all healthy
+#
+# Then see demo/README.md for the rest of the bootstrap (migrations, Vault
+# transit init, MinIO bucket init, starting the server, running the
+# scenario script).
+
+services:
+  postgres:
+    image: docker.io/library/postgres:17
+    environment:
+      POSTGRES_USER: platform
+      POSTGRES_PASSWORD: platform
+      POSTGRES_DB: platform
+    ports:
+      - "5432:5432"
+    volumes:
+      - demo_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U platform -d platform"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redpanda:
+    image: docker.io/redpandadata/redpanda:v26.1.2
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=1G
+      - --overprovisioned
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=PLAINTEXT://0.0.0.0:9092
+      - --advertise-kafka-addr=PLAINTEXT://localhost:9092
+      - --pandaproxy-addr=PLAINTEXT://0.0.0.0:8082
+      - --advertise-pandaproxy-addr=PLAINTEXT://localhost:8082
+    ports:
+      - "9092:9092"
+      - "9644:9644"
+      - "8082:8082"
+    volumes:
+      - demo_redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    command: start-dev --import-realm
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ../keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:Z
+    ports:
+      - "8081:8080"
+      - "9010:9000"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && grep -q '200' <&3",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  minio:
+    image: docker.io/minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: platform
+      MINIO_ROOT_PASSWORD: platform123
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - demo_minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # The stand's own image registry (`agent-images-and-run-journal` D3, REQ-ARI-002): a plain OCI `distribution`. The port is a setting of
+  # this file (`DEMO_REGISTRY_PORT`, 5000 by default); nothing in the platform knows it -- the registry is entered in the model catalog of the
+  # stand's organization like any other (`demo/stand-registry.sh register`). The cluster stand runs the same registry from
+  # `k8s/dev-stack/registry.yaml`.
+  registry:
+    image: docker.io/library/registry:2
+    environment:
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    ports:
+      - "${DEMO_REGISTRY_PORT:-5000}:5000"
+    volumes:
+      - demo_registry_data:/var/lib/registry
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:5000/v2/ || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  vault:
+    image: docker.io/hashicorp/vault:1.18
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: platform-dev-root-token
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+      VAULT_ADDR: http://127.0.0.1:8200
+    ports:
+      - "8200:8200"
+    healthcheck:
+      test: ["CMD", "vault", "status"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # P2-11 (`ARCHITECTURE.md` §4.2a) -- a real Jenkins instance, not a
+  # reference double, per the recorded scope decision in
+  # `tasks/phase-2-context.md`. Security disabled (`jenkins/
+  # disable-security.groovy`) -- dev-mode only, matching Vault's fixed
+  # root token and Keycloak's pre-exported realm. `extra_hosts` gives the
+  # container a stable name for the *host*, since `apps/server` itself
+  # runs as a host process (`run-demo.sh`), not inside this compose
+  # network -- the pipeline needs to reach it to clone and to report
+  # check runs, and the host needs to reach Jenkins to deliver webhooks.
+  jenkins:
+    build: ./jenkins
+    ports:
+      - "8090:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      - "host.containers.internal:host-gateway"
+    volumes:
+      - demo_jenkins_data:/var/jenkins_home
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/login"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+volumes:
+  demo_postgres_data:
+  demo_redpanda_data:
+  demo_minio_data:
+  demo_jenkins_data:
+  demo_registry_data:

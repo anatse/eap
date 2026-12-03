@@ -1,0 +1,20 @@
+[package]
+name = "search"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+common = { workspace = true }
+# P3-5 (`ARCHITECTURE.md` §7: "search/ # tantivy-backed indexing and
+# query"): the platform's own full-text engine choice (§11's tech-stack
+# table: "Pure Rust, Lucene-equivalent; fits `search-service` directly"),
+# confirmed available via `cargo search`/`cargo info` before committing to
+# this version.
+tantivy = "0.26"
+uuid = "1"
+
+[dev-dependencies]
+tempfile = "3"

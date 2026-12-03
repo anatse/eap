@@ -1,0 +1,247 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-controller
+  namespace: platform-dev
+automountServiceAccountToken: true
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: managed-agent-worker
+  namespace: platform-dev
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent-controller
+  namespace: platform-dev
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent-controller
+  namespace: platform-dev
+subjects:
+  - kind: ServiceAccount
+    name: agent-controller
+    namespace: platform-dev
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agent-controller
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-controller
+  namespace: platform-dev
+  labels:
+    app.kubernetes.io/name: agent-controller
+spec:
+  replicas: 2
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agent-controller
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agent-controller
+    spec:
+      serviceAccountName: agent-controller
+      automountServiceAccountToken: true
+      dnsPolicy: ClusterFirst
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: localhost/enterprise-git-platform/agent-controller:dev
+          imagePullPolicy: Never
+          ports:
+            - name: metrics
+              containerPort: 9090
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+          env:
+            - name: APP_AGENT_CONTROLLER_ENABLED
+              value: "true"
+            - name: APP_AGENT_CONTROLLER_MODE
+              value: managed
+            - name: APP_AGENT_CONTROLLER_RECONCILE_INTERVAL_SECS
+              value: "5"
+            - name: APP_AGENT_CONTROLLER_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: APP_AGENT_CONTROLLER_INTENT_DIR
+              value: /var/lib/agent-controller/intents
+            - name: APP_KAFKA_BROKERS
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: kafka-brokers
+            - name: APP_PLATFORM_BASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-platform-base-url
+            - name: APP_PLATFORM_INSECURE_TLS
+              value: "true"
+            - name: APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-platform-base-url
+            - name: APP_WORKER_REPOSITORY_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-repository-url
+            - name: APP_WORKER_BASE_REF
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-base-ref
+            - name: APP_WORKER_MODEL_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-model-url
+            - name: APP_WORKER_MODEL_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-model-id
+            - name: APP_WORKER_MODEL_TOOL_CALL_MODE
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-model-tool-call-mode
+                  optional: true
+            # Empty or absent: the Jobs call the model provider directly. Set (scripts/run-model-gateway-k8s.sh prints the address): they call the
+            # Model Gateway at {url}/v1/deployments/{id} with the run's grant.
+            - name: APP_MODEL_GATEWAY_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: model-gateway-url
+                  optional: true
+            - name: APP_WORKER_MODEL_SECRET_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-model-secret-name
+            - name: APP_WORKER_MODEL_SECRET_KEY
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-model-secret-key
+            - name: APP_WORKER_TASK_PROMPT
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-task-prompt
+            - name: APP_WORKER_TEST_POSTGRES_REPOSITORIES
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-test-postgres-repositories
+                  optional: true
+            - name: APP_WORKER_TEST_POSTGRES_IMAGE
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-test-postgres-image
+                  optional: true
+            - name: APP_WORKER_CHECK_COMMAND
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-check-command
+            # REQ-MAR-015: the coding loop's pinned compile check; optional -- a
+            # worker whose profile pins none refuses the tool with the reason.
+            - name: APP_WORKER_COMPILE_CHECK_COMMAND
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-compile-check-command
+                  optional: true
+            - name: APP_WORKER_ALLOWED_COMMANDS
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-allowed-commands
+            # ACI28: empty or absent -- the worker's own default applies.
+            - name: APP_WORKER_VALIDATION_IMAGE
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-validation-image
+                  optional: true
+            - name: APP_WORKER_EVIDENCE_TEST_COMMAND
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-evidence-test-command
+                  optional: true
+            - name: APP_WORKER_COMMAND_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-command-timeout-seconds
+            - name: APP_WORKER_TLS_INSECURE
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-config
+                  key: worker-tls-insecure
+            - name: APP_AGENT_CONTROLLER_PROFILE_CATALOG
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-controller-profile-catalog
+                  key: profiles.json
+            - name: APP_AGENT_CONTROLLER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: agent-controller-token
+                  key: token
+            - name: APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL
+              valueFrom:
+                secretKeyRef:
+                  name: agent-controller-token
+                  key: controller-credential
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: intents
+              mountPath: /var/lib/agent-controller/intents
+      volumes:
+        - name: intents
+          emptyDir: {}

@@ -1,0 +1,3 @@
+image: docker.io/alpine/git:latest
+command: ["sh", "-c", "test -f src/auth/session.rs && grep -q 'REQ-AUTH-001' src/auth/session.rs && grep -q 'expired' src/auth/session.rs"]
+timeout_seconds: 120

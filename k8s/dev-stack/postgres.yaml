@@ -1,0 +1,92 @@
+# pgvector/pgvector:pg17, not plain postgres:17 -- see this directory's
+# own README. Same POSTGRES_USER/PASSWORD/DB as docker-compose.yml, so
+# every existing DATABASE_URL in scripts/tests keeps working unmodified.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+  namespace: platform-dev
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: manual
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: platform-dev
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # a single ReadWriteOnce PVC can't support a rolling second pod
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: postgres
+          image: docker.io/pgvector/pgvector:pg17
+          # Phase 5 (P5-1, geo-replication): wal_level=logical + real
+          # sender/slot headroom -- the primary side of a real Postgres
+          # logical-replication publication for "Region B"'s own
+          # metadata replica (postgres-region-b.yaml). Passed as `args`,
+          # not `command`, so the official image's own entrypoint
+          # (first-run initdb/user/db creation) is untouched -- these
+          # just get appended to its default `postgres` CMD. `SHOW
+          # wal_level` returned `replica` before this change, confirmed
+          # live against the running instance rather than assumed.
+          #
+          # `max_connections=400`: the default 100 is not enough headroom
+          # for `cargo test --workspace` on a many-core machine. Each
+          # heavyweight `apps/server` test builds its own
+          # `test_support::ephemeral_db_pool` (up to 5 connections), and
+          # `cargo test` runs one thread per CPU by default -- a 24-core
+          # box alone can ask for more than 100 at once, and a random
+          # test then 500s on a pool-acquire timeout. 400 covers full
+          # parallelism with room for the dev server and pgbouncer.
+          args:
+            - -c
+            - wal_level=logical
+            - -c
+            - max_wal_senders=10
+            - -c
+            - max_replication_slots=10
+            - -c
+            - max_connections=400
+          env:
+            - name: POSTGRES_USER
+              value: platform
+            - name: POSTGRES_PASSWORD
+              value: platform
+            - name: POSTGRES_DB
+              value: platform
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "platform", "-d", "platform"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "platform", "-d", "platform"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: postgres-data

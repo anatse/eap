@@ -1,0 +1,49 @@
+# Optional PgBouncer for the CloudNativePG reference profile.
+# It deliberately listens on 6433 so the existing singleton remains untouched.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgbouncer-ha
+  namespace: platform-dev
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: pgbouncer-ha
+  template:
+    metadata:
+      labels:
+        app: pgbouncer-ha
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: pgbouncer
+          image: docker.io/edoburu/pgbouncer:latest
+          env:
+            - name: DATABASE_URL
+              value: postgres://platform:platform@postgres-ha-rw.platform-dev.svc.cluster.local:5432/platform
+            - name: POOL_MODE
+              value: transaction
+            - name: AUTH_TYPE
+              value: plain
+            - name: LISTEN_PORT
+              value: "6433"
+            - name: ADMIN_USERS
+              value: platform
+            - name: MAX_CLIENT_CONN
+              value: "1000"
+            - name: DEFAULT_POOL_SIZE
+              value: "10"
+            - name: MAX_PREPARED_STATEMENTS
+              value: "100"
+          ports:
+            - containerPort: 6433
+          readinessProbe:
+            exec:
+              command: ["nc", "-z", "127.0.0.1", "6433"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 10

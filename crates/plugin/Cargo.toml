@@ -1,0 +1,18 @@
+[package]
+name = "plugin"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+common = { workspace = true }
+# P4-1 (`ARCHITECTURE.md` §4.5/§6: "plugin/ # Plugin trait + wasmtime
+# host"): the platform's own WASM sandbox choice, confirmed available via
+# `cargo search` before committing to this version (`wasmtime = "47.0.3"`).
+# Default features include WAT-text module parsing, used by this crate's
+# own tests to author small fixture plugins inline without a wasm32
+# toolchain round trip.
+wasmtime = "48"
+
+[dev-dependencies]

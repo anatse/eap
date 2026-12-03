@@ -1,0 +1,52 @@
+# Rust
+/target
+**/target
+/.worktrees
+Cargo.lock.bak
+
+# Local env / secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Editor / OS cruft
+.DS_Store
+*.swp
+.claude
+.vscode
+**/*.har
+*.http
+server_start.sh
+
+# PFIX-5 large-repo bench corpus (generated, ~1GB+, never committed —
+# scripts/bench/generate_corpus.py reproduces it deterministically)
+/bench-data
+
+# demo stand: generated at runtime by demo/run-demo.sh, never committed
+/demo/data
+/demo/server.log
+/demo/server.pid
+# A real generated SSH host private key -- `*.key` above doesn't match
+# this literal filename (no extension).
+/demo/ssh_host_key
+
+tasks/common
+tasks/pipeline_docs
+tasks/diagnostic
+data
+
+# xtask clippy-report/weblint-report/build-report (build.sh): generated
+# by a real build.sh run, picked up by demo/jenkins/Jenkinsfile.example
+# for the PR's check-run -- never committed
+/build-summary.txt
+/build-annotations.json
+/capability-matrix.md
+/build-step-*.log
+
+# Each developer's own MCP client config (server URL plus a Bearer header read
+# from an environment variable). Never committed; ignored so that a
+# `git stash -u` or `git clean` in any checkout cannot sweep it away.
+/.mcp.json
+
+/vendor/

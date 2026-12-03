@@ -1,0 +1,88 @@
+# P4-4 (`ARCHITECTURE.md` §2.4, §8; `DELIVERY_PLAN.md` Phase 4): the real
+# shape a Phase 6 CI Controller's Kubernetes Job Executor would emit per
+# pipeline job for an *untrusted* workload (`ARCHITECTURE.md` §2.4's own
+# example: "pipelines triggered from public forks"). Templated with
+# `$PLACEHOLDER` values a real controller would substitute per job --
+# this file is the design artifact P4-4 asks for, not a manifest anything
+# in this repo applies yet, since the CI Controller itself is Phase 6 and
+# doesn't exist. See `k8s/README.md` for the real/deferred split.
+#
+# **Still "an ordinary Kubernetes Job from the controller's point of
+# view, no bespoke VM-executor code required"** (§2.4's own framing,
+# quoted verbatim): the only line that differs from a normal-isolation
+# job is `spec.template.spec.runtimeClassName`. A trusted, first-party
+# pipeline job would omit that field entirely and get the cluster's
+# default `runc` handler -- same manifest shape, same controller code
+# path, one field's presence or absence is the whole isolation decision.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ci-job-$PIPELINE_ID-$JOB_ID
+  namespace: ci-jobs
+  labels:
+    app.kubernetes.io/managed-by: ci-controller
+    platform/pipeline-id: "$PIPELINE_ID"
+    platform/job-id: "$JOB_ID"
+    platform/trust: untrusted
+spec:
+  # A CI job either finishes or it doesn't -- no controller-side retry
+  # loop hides a flaky job behind three silent re-runs before this
+  # platform's own JobFailed event fires; a real retry policy is a
+  # pipeline-config decision (`.platform-ci.yml`, not yet designed),
+  # not something baked into the Kubernetes primitive.
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  # Swept automatically once complete -- the artifact uploader
+  # (`ARCHITECTURE.md`'s own component) has already read logs/output by
+  # the time this fires; nothing about a finished Job's own object needs
+  # to survive past that.
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        platform/pipeline-id: "$PIPELINE_ID"
+        platform/job-id: "$JOB_ID"
+    spec:
+      # The one field that changes for an untrusted workload -- see
+      # `kata-runtimeclass.yaml` (same directory) for the `RuntimeClass`
+      # object this refers to, and this file's own header comment for
+      # why a trusted job's manifest is otherwise identical minus this
+      # line.
+      runtimeClassName: kata-qemu
+      restartPolicy: Never
+      # No pipeline job needs to call the Kubernetes API itself --
+      # denying the token at the Pod level is a real, cheap blast-radius
+      # reduction (matching `ARCHITECTURE.md` §4.10's "a compromised
+      # component should not get more than its own job needs").
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: job
+          image: "$JOB_IMAGE" # user-supplied, per ARCHITECTURE.md's own C4 Rel comment
+          command: ["$JOB_COMMAND"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false # build steps write into the workspace; the checkout mount below is the actual boundary
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            # A real number needs a real workload to size against --
+            # named as a placeholder default here rather than presented
+            # as capacity-planned, the same honesty
+            # `partial_clone_of_a_monorepo_fixture...`'s own 512 MiB
+            # body-limit choice already applied to an unmeasured cap.
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+      volumes:
+        - name: workspace
+          emptyDir: {}

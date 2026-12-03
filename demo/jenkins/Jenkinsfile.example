@@ -1,0 +1,201 @@
+// P2-11 reference Jenkinsfile (ARCHITECTURE.md §4.2a: "the two-seam
+// CI/CD integration" -- webhook in, Check Run API out; Jenkins never
+// needs a platform-specific plugin, just a job that speaks HTTP).
+//
+// This is the exact script scripts/setup-jenkins-demo.sh installs into
+// the demo Jenkins job (with __JOB_TOKEN__/__PLATFORM_BASE_FROM_JENKINS__/
+// __PLATFORM_HOST_FROM_JENKINS__ substituted for real values) -- not a
+// separate, hand-maintained copy that could drift from what actually
+// runs. See demo/JENKINS_RUNBOOK.md for the full setup a real (non-demo)
+// Jenkins instance needs: two Secret Text credentials
+// (platform-pat, platform-webhook-secret) and this file as a Pipeline
+// job's script.
+//
+// What each stage proves, and why it's built this way:
+//
+// - The `triggers { GenericTrigger(...) }` block is what makes this
+//   Jenkins job reachable from apps/server::webhooks' own delivery --
+//   register the resulting URL via `POST /repos/{id}/webhooks`. A
+//   Jenkinsfile-defined trigger only takes effect *after* Jenkins has
+//   parsed this file once (a well-known Jenkins limitation, not specific
+//   to this plugin), so the very first build after job creation must be
+//   triggered manually -- scripts/setup-jenkins-demo.sh does this.
+//
+// - `genericVariables: [[key: 'postContent', value: '$']]` captures the
+//   webhook's *exact raw request body*, not a JSON-library
+//   re-serialization -- confirmed by reading the plugin's own source
+//   (PostContentParameterResolver.resolveJsonPath special-cases the bare
+//   "$" JSONPath expression to hand back `incomingPostContent` untouched).
+//   That distinction matters: verifying an HMAC signature against a
+//   *reformatted* copy of the body is a classic way to make signature
+//   checking silently pass on tampered data (the same point
+//   scripts/webhook-receiver-example.py's own doc makes for the plain
+//   Python reference receiver) -- so this stage always verifies against
+//   the untouched bytes GenericTrigger captured.
+//
+// - Signature verification happens in a shell step with `openssl`, not
+//   the plugin's own built-in HMAC whitelist feature -- that feature is
+//   a *global* Jenkins-wide host-allowlist setting, not a per-job,
+//   per-payload check against the `X-Hub-Signature-256` header
+//   apps/server::webhooks actually sends (GitHub/GitLab's own header
+//   convention). Doing it explicitly, in a script anyone can read, is
+//   also the more honest reference for "how would I wire this into any
+//   CI system," not just Jenkins.
+//
+// - `git fetch`+`git checkout` to the exact `$newSha` (not just `git
+//   clone` and trust whatever HEAD lands on) -- the pushed ref might not
+//   be the repo's default branch, and other pushes may have landed on it
+//   since.
+//
+// - The build's real exit code decides the reported `conclusion` --
+//   `build.sh`, if the checked-out commit has one, actually runs; its
+//   real exit status (not a hardcoded value) becomes `success`/`failure`.
+//   `target_url` is Jenkins' own real `$BUILD_URL`, so a developer
+//   reading the auto-posted failure-summary comment (P2-10) can click
+//   through to the actual failed build.
+//
+// - `details_json.summary` (and `annotations`) prefer whatever
+//   build-summary.txt/build-annotations.json the build itself left
+//   behind over the canned "build.sh passed"/"exited non-zero" text --
+//   real diagnostics (e.g. this repo's own clippy findings, see
+//   IMPLEMENTATION_PRINCIPLES.md §4a) become visible on the MR page
+//   itself, not just in Jenkins' own console log a reviewer would
+//   otherwise have to click through to.
+pipeline {
+  agent any
+  triggers {
+    GenericTrigger(
+      genericVariables: [
+        [key: 'postContent', value: '$'],
+        [key: 'repoId', value: '$.repo'],
+        [key: 'refName', value: '$.ref'],
+        [key: 'newSha', value: '$.new']
+      ],
+      genericHeaderVariables: [
+        [key: 'X-Hub-Signature-256', regexpFilter: '']
+      ],
+      genericRequestVariables: [
+        [key: 'repoAddress', regexpFilter: '']
+      ],
+      causeString: 'platform push to $refName ($newSha)',
+      token: '__JOB_TOKEN__',
+      printContributedVariables: true,
+      printPostContent: false,
+      silentResponse: false
+    )
+  }
+  environment {
+    // The Jenkins REST API base and the git-clone host:port, both as
+    // reached *from this Jenkins instance* -- not necessarily the same
+    // address a human or the demo script would use, if the platform
+    // server and Jenkins aren't on the same host.
+    PLATFORM_BASE = '__PLATFORM_BASE_FROM_JENKINS__'
+    PLATFORM_HOST = '__PLATFORM_HOST_FROM_JENKINS__'
+  }
+  stages {
+    stage('Verify signature') {
+      steps {
+        withCredentials([string(credentialsId: 'platform-webhook-secret', variable: 'WEBHOOK_SECRET')]) {
+          sh '''
+            set -eu
+            if [ -z "${postContent:-}" ] || [ -z "${x_hub_signature_256:-}" ]; then
+              echo "no webhook payload on this run (a manual trigger, used only to register this Jenkinsfile's own GenericTrigger) -- skipping the rest of the pipeline"
+              exit 0
+            fi
+            expected="sha256=$(printf '%s' "$postContent" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | sed 's/^.* //')"
+            if [ "$expected" != "$x_hub_signature_256" ]; then
+              echo "signature mismatch: expected $expected got $x_hub_signature_256" >&2
+              exit 1
+            fi
+            echo "signature verified for real, over the exact raw POST body"
+          '''
+        }
+      }
+    }
+    stage('Clone + build + report') {
+      when { expression { return env.postContent != null && env.refName?.startsWith('refs/heads/') } }
+      steps {
+        withCredentials([string(credentialsId: 'platform-pat', variable: 'PLATFORM_PAT')]) {
+          sh '''
+            set -eu
+            rm -rf work
+            git clone "http://git:${PLATFORM_PAT}@${PLATFORM_HOST}/${repoAddress}.git" work
+            cd work
+            git fetch -q origin "$refName"
+            git checkout -q "$newSha"
+            actual="$(git rev-parse HEAD)"
+            if [ "$actual" != "$newSha" ]; then
+              echo "checked out $actual but expected $newSha" >&2
+              exit 1
+            fi
+
+            if [ -f build.sh ]; then
+              if sh build.sh; then
+                conclusion=success
+                summary="build.sh passed"
+              else
+                conclusion=failure
+                summary="build.sh exited non-zero"
+              fi
+            else
+              conclusion=success
+              summary="no build.sh present, nothing to run"
+            fi
+
+            auth="$(printf 'git:%s' "$PLATFORM_PAT" | base64 -w0)"
+            # The check-run body is built with `node -e`, not manual
+            # shell string interpolation -- a real build can leave behind
+            # a summary containing quotes, backslashes, or newlines (a
+            # compiler/linter's own diagnostic text), and hand-splicing
+            # that into a JSON string the old fixed-string-only approach
+            # used breaks, or worse, injects. Node is already a hard
+            # dependency of this image (the web frontend's own build), so
+            # this needs nothing extra.
+            #
+            # build-summary.txt/build-annotations.json are deliberately
+            # generic file names, not tool-specific -- this repository's
+            # own `make lint` (`apps/xtask`'s `clippy-report` subcommand)
+            # happens to write them today, but the contract is just "if
+            # build.sh (or whatever it ran) dropped one of these, use it"
+            # -- any build.sh can produce them. When neither file exists,
+            # this falls back to the canned pass/fail `summary` set above,
+            # exactly as before this change.
+            CONCLUSION="$conclusion" FALLBACK_SUMMARY="$summary" node -e '
+              const fs = require("fs");
+              let summary = process.env.FALLBACK_SUMMARY;
+              if (fs.existsSync("build-summary.txt")) {
+                summary = fs.readFileSync("build-summary.txt", "utf8");
+              }
+              let annotations = [];
+              if (fs.existsSync("build-annotations.json")) {
+                try {
+                  annotations = JSON.parse(fs.readFileSync("build-annotations.json", "utf8"));
+                } catch (e) {
+                  // malformed annotations file -- still report the real conclusion/summary, just without inline annotations
+                }
+              }
+              const body = {
+                context: "jenkins/build",
+                status: "completed",
+                conclusion: process.env.CONCLUSION,
+                details_json: { summary: summary },
+                target_url: process.env.BUILD_URL,
+                annotations: annotations,
+              };
+              fs.writeFileSync("check-run-body.json", JSON.stringify(body));
+            '
+            http_code="$(curl -s -o /tmp/check-run-response.json -w '%{http_code}' -X POST "${PLATFORM_BASE}/repos/${repoId}/commits/${newSha}/check-runs" \
+              -H "Authorization: Basic $auth" -H 'Content-Type: application/json' \
+              -d @check-run-body.json)"
+            if [ "$http_code" != "200" ]; then
+              echo "check-run report failed with HTTP $http_code:" >&2
+              cat /tmp/check-run-response.json >&2
+              exit 1
+            fi
+            echo "reported $conclusion for $newSha"
+          '''
+        }
+      }
+    }
+  }
+}

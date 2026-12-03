@@ -1,0 +1,10 @@
+[
+  {
+    "name": "workspace__edit_file",
+    "arguments": {
+      "path": "crates/common/src/lib.rs",
+      "old_string": "fn platform_name_is_stable() {\n        assert_eq!(platform_name(), \"Enterprise Git Platform\");",
+      "new_string": "fn platform_name_is_egp() {\n        assert_eq!(platform_name(), \"EGP\");"
+    }
+  }
+]

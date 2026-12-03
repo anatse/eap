@@ -1,0 +1,32 @@
+name: Demo smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Package and test the demo
+        run: |
+          mkdir demo-bundle
+          ./scripts/package-demo.sh > eap-demo.tar.gz
+          tar -xzf eap-demo.tar.gz -C demo-bundle
+          ./scripts/demo-smoke.sh demo-bundle
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: eap-demo
+          path: eap-demo.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure()
+        with:
+          name: demo-service-state
+          path: demo-bundle/smoke-services.log
+          if-no-files-found: ignore

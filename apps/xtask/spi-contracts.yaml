@@ -1,0 +1,21 @@
+# Public traits of the contract crates and who implements them (REQ-WSB-002).
+# Checked by `cargo run -p xtask -- lint-spi`.
+#
+# Every public trait of a crate in `contract_crates` MUST have an `impl` outside
+# `#[cfg(test)]`, or an entry under `exceptions` that names the phase which owns the
+# missing implementation (`owner_phase`, written `Ф<number>`) and the reason. An entry
+# without an owner phase is refused. An entry for a trait that does not exist, or that
+# already has an implementation, is refused too: the list only shrinks.
+contract_crates:
+  - adapter-contracts
+
+exceptions:
+  Harness:
+    owner_phase: "Ф3"
+    reason: >-
+      Test support of the contract suite (`contract_suite`, behind the `contract-suite` feature). A runtime implementation
+      implements it in its own tests to run the shared suite (agent-runtime, REQ-ART-003); no production code does.
+  ModelSeen:
+    owner_phase: "Ф3"
+    reason: >-
+      Test support of the contract suite, like `Harness`: what the stand-in model of a test received.

@@ -1,0 +1,42 @@
+<?xml version='1.1' encoding='UTF-8'?>
+<!--
+  A Dev "deployment" that is real enough to prove the platform's Jenkins adapter against a real Jenkins
+  (mvp-ai-programming-path 4.3). The stand is a file in the Jenkins home: the job writes the asked version
+  (`code_sha`) there, unless a person left an override file next to it (a stand that "does not take" the new
+  version), then reads the file back and publishes what it found as the build parameter
+  PLATFORM_DEPLOYED_CODE_SHA, the way a real deployment job reports the versions it observed.
+  Create it by posting this file as application/xml to http://JENKINS/createItem?name=dev-deploy-live
+-->
+<flow-definition plugin="workflow-job">
+  <description>Dev deployment proof for the platform's Jenkins adapter</description>
+  <keepDependencies>false</keepDependencies>
+  <properties>
+    <hudson.model.ParametersDefinitionProperty>
+      <parameterDefinitions>
+        <hudson.model.StringParameterDefinition><name>code_sha</name><defaultValue></defaultValue></hudson.model.StringParameterDefinition>
+        <hudson.model.StringParameterDefinition><name>PLATFORM_IDEMPOTENCY_KEY</name><defaultValue></defaultValue></hudson.model.StringParameterDefinition>
+        <hudson.model.StringParameterDefinition><name>PLATFORM_FENCING_EPOCH</name><defaultValue></defaultValue></hudson.model.StringParameterDefinition>
+        <hudson.model.StringParameterDefinition><name>PLATFORM_CALLBACK_URL</name><defaultValue></defaultValue></hudson.model.StringParameterDefinition>
+        <hudson.model.StringParameterDefinition><name>PLATFORM_DEPLOYED_CODE_SHA</name><defaultValue></defaultValue><description>Filled by the job with the version it found on the stand. It is declared because Jenkins hides the value of a parameter its job does not define.</description></hudson.model.StringParameterDefinition>
+      </parameterDefinitions>
+    </hudson.model.ParametersDefinitionProperty>
+  </properties>
+  <definition class="org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition" plugin="workflow-cps">
+    <script>
+node {
+  def stand = '/var/jenkins_home/dev-stand'
+  stage('deploy') {
+    sh "mkdir -p ${stand} &amp;&amp; if [ -f ${stand}/override ]; then cp ${stand}/override ${stand}/deployed; else printf '%s' \"$code_sha\" &gt; ${stand}/deployed; fi"
+  }
+  stage('observe') {
+    def found = readFile("${stand}/deployed").trim()
+    echo "the stand runs ${found}"
+    currentBuild.rawBuild.addAction(new hudson.model.ParametersAction([new hudson.model.StringParameterValue('PLATFORM_DEPLOYED_CODE_SHA', found)]))
+  }
+}
+    </script>
+    <sandbox>false</sandbox>
+  </definition>
+  <triggers/>
+  <disabled>false</disabled>
+</flow-definition>

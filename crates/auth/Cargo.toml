@@ -1,0 +1,76 @@
+[package]
+name = "auth"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Pinned below latest (0.6) on purpose: that major reworks `password_hash`'s
+# own API (`SaltString` no longer re-exported at the crate root, deprecates
+# the `PasswordHash` alias, and `PasswordHasher::hash_password` drops its
+# second `salt` argument -- confirmed via a real `cargo build` failure, not
+# assumed: three real compile errors in pat.rs). Password hashing is
+# security-sensitive code; re-evaluate once pat.rs is actually ported to
+# the new API rather than chasing the break under time pressure.
+argon2 = "0.5"
+async-trait = "0.1"
+hmac = "0.13"
+casbin = { version = "2", default-features = false, features = ["runtime-tokio", "incremental"] }
+chrono = "0.4"
+common = { workspace = true }
+git = { workspace = true }
+# P1-5: the `auth -> metadata` edge `ARCHITECTURE.md` §4.1 always showed,
+# deferred by P1-1 until something actually needed it ("Add it when `user()`
+# actually needs Postgres"). The authorization engine needs it now, to read
+# `ORG_ROLE_BINDING` and the org tree through `metadata`'s traits rather
+# than issuing its own SQL. Not a forbidden edge — see `apps/xtask`'s lint.
+#
+# `auth -> git`, added the identical way and for the identical reason:
+# `branch_protection::evaluate_ref_updates` (moved here from `apps/server`
+# so `crates/agentgw`'s own `delete_branch` MCP tool can enforce the exact
+# same rejection matrix a real `git push`/the REST route already does,
+# rather than a second hand-written copy that could silently drift) needs
+# `GitBackend::merge_base` to tell a fast-forward apart from a rewrite.
+# `apps/xtask`'s lint only forbids the opposite direction (`git ->
+# auth`/`git -> metadata`), so this is not a forbidden edge either.
+metadata = { workspace = true }
+jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
+# Pinned below latest (0.10) on purpose: that major dropped the
+# `getrandom` feature this crate relies on directly (`rand_core::OsRng`
+# in pat.rs -- see that file's own doc comment on why the feature must
+# stay on), and cargo confirmed a real, non-cosmetic break: `cargo build`
+# fails outright with "auth depends on rand_core with feature
+# `getrandom` but `rand_core` does not have that feature." Security-
+# sensitive code (salts/keys), so this stays on the latest version that
+# still has the feature rather than chasing the break under time
+# pressure. Re-evaluate once this crate's own call sites are ported to
+# whatever 0.10 replaced `getrandom` with.
+rand_core = { version = "0.6", features = ["getrandom"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "query", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Finding 3 (2026-07-30 review): keys `PlatformIdentityProvider`'s PAT
+# verification cache on a hash of the presented secret rather than the
+# plaintext credential itself. Already in the dependency tree transitively
+# (jsonwebtoken's aws_lc_rs backend); added directly since this is a real,
+# intentional use, not an incidental one.
+# Pinned below latest (0.11) on purpose: that major's `finalize()` output
+# type no longer implements `LowerHex` directly (confirmed via a real
+# `cargo build` failure in lib.rs's own `format!("{:x}", ...)` hex-encoding
+# of the hash) -- would need switching to explicit hex-encoding, not just
+# a version bump. Re-evaluate together with that migration.
+sha2 = "0.10"
+sha2_11 = { package = "sha2", version = "0.11" }
+hex = "0.4"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json"] }
+tokio = { version = "1", features = ["sync", "time", "rt"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+base64 = "0.23"
+tempfile = "3"
+test-support = { path = "../test-support" }
+testcontainers = "0.28"
+tokio = { version = "1", features = ["rt", "macros", "time"] }

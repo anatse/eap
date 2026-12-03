@@ -1,0 +1,27 @@
+# Allowed dependencies between workspace crates (ARCHITECTURE.md section 4.1,
+# REQ-WSB-001). Checked by `cargo run -p xtask -- lint-deps` against the normal
+# (not dev, not build) workspace dependencies reported by `cargo metadata`.
+#
+# `forbid`: the crate must not depend on any crate in the list.
+# `only`:   the crate may depend on no workspace crate except those in the list.
+# A crate that is not listed here is not restricted. Every crate named in this
+# file must be a workspace member, so a typo cannot turn a rule into a no-op.
+crates:
+  # The git engine is a leaf, not a hub (section 2, principle 1).
+  git:
+    forbid: [auth, metadata]
+  # Storage and secrets know nothing domain-specific.
+  storage:
+    only: [common]
+  secrets:
+    only: [common]
+  # The Model Gateway is its own process (model-gateway REQ-MGW-001): it shares the platform's crates, never the server's or the controller's code.
+  model-gateway:
+    forbid: [server, agent-controller, agentgw]
+  # The core of the Model context (model-gateway REQ-MGW-004) holds the ledger of model requests and the circuit breaker; the server, the controller's
+  # worker, the agent gateway and the Model Gateway share it, so it knows none of them and not even `metadata` (task 3.6).
+  model-core:
+    only: [common]
+  # The Rig runtime (agent-runtime REQ-ART-001, task 1.3) is the one crate that names an agent framework; it knows the contract and nothing else of the platform.
+  rig-runtime:
+    only: [adapter-contracts]

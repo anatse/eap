@@ -1,0 +1,1 @@
+localhost/enterprise-git-platform/managed-agent-worker@sha256:b5fc28c7d69f7b55188949bc054665e9a07c2c1c25e26ce20d31df3c3c57d20f

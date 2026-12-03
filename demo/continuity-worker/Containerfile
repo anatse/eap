@@ -1,0 +1,7 @@
+FROM docker.io/library/rust@sha256:ce84a5edd80c5f91e05c5533b1e53eb1da54028f33734dc06aa6b49fa190462d
+
+COPY report-completion.sh /usr/local/bin/report-completion
+RUN chmod 0555 /usr/local/bin/report-completion
+
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/report-completion"]

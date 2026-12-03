@@ -1,0 +1,20 @@
+{
+  "note": "НЕ СНЯТ ВЖИВУЮ. Формат по google.rpc.RetryInfo и по OpenAI-совместимому пути Google (массив с первым элементом error). Ключа Google у агента нет. Заменить снятым образцом, когда пользователь его даст.",
+  "status": 429,
+  "headers": {},
+  "body": [
+    {
+      "error": {
+        "code": 429,
+        "message": "Quota exceeded for metric: generate_content_free_tier_requests. Please retry in 37s.",
+        "status": "RESOURCE_EXHAUSTED",
+        "details": [
+          {
+            "@type": "type.googleapis.com/google.rpc.RetryInfo",
+            "retryDelay": "37s"
+          }
+        ]
+      }
+    }
+  ]
+}

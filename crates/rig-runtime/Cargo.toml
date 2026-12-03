@@ -1,0 +1,20 @@
+[package]
+name = "rig-runtime"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+adapter-contracts = { workspace = true }
+futures-util = "0.3"
+# Pinned to the version of spike 2.5 (`architecture-v2` evidence/2.5-rig-runtime.md): the crates are pre-1.0 and change between minors.
+rig-agent = "=0.44.0"
+rig-core = { version = "=0.44.0", features = ["reqwest", "rustls"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+# The shared contract suite every AgentRuntime implementation passes (REQ-ART-003).
+adapter-contracts = { workspace = true, features = ["contract-suite"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util"] }

@@ -1,0 +1,66 @@
+// repository-native-build-tasks 2.2 reference Jenkinsfile: the job
+// `crates/agentgw::jenkins_runner::run_validation_job_jenkins` triggers
+// when a `.platform/tasks.yaml` task declares `runner: jenkins`. An
+// operator installs this (or an equivalent) as the job named by
+// `APP_BUILD_TASK_JENKINS_JOB`, on an agent with a working `docker`
+// (the agentgw-side demo/live test this file documents has none, so it
+// proves the controller side -- credential provisioning/masking,
+// trigger, poll, console log, success/failure mapping -- not this
+// job's own docker step; see that test's own module doc).
+//
+// Why a fixed, repository-owned job rather than a job the controller
+// generates per task: the "image allowlist and sandbox policy" trap
+// this task's own tasks.md entry names is already closed one layer up
+// (`image_is_allowed` runs before either runner is ever reached) --
+// this job is the *execution* surface, and it stays exactly as narrow
+// as the parameters below: it clones one exact commit, decodes one
+// script the platform already generated and validated
+// (`validation_commands_script`, the same one the Kubernetes path
+// runs), and runs it inside the declared image. It never interprets
+// `PLATFORM_SCRIPT_B64` itself, never substitutes its own command.
+//
+// Per-run secret delivery (design.md D15, same decision 4.7 made for
+// the agent harness): the controller provisions a Jenkins Credential
+// (Secret Text) holding the ephemeral clone token, this job reads it
+// through `withCredentials` (masked in the console log Jenkins keeps),
+// and the controller deletes that credential once the build reaches a
+// terminal state -- never a plain build parameter.
+pipeline {
+  agent any
+  parameters {
+    string(name: 'PLATFORM_IDEMPOTENCY_KEY', defaultValue: '')
+    string(name: 'PLATFORM_CREDENTIAL_ID', defaultValue: '')
+    string(name: 'PLATFORM_CLONE_URL', defaultValue: '')
+    string(name: 'PLATFORM_SHA', defaultValue: '')
+    string(name: 'PLATFORM_IMAGE', defaultValue: '')
+    string(name: 'PLATFORM_SCRIPT_B64', defaultValue: '')
+  }
+  stages {
+    stage('checkout') {
+      steps {
+        withCredentials([string(credentialsId: params.PLATFORM_CREDENTIAL_ID, variable: 'PLATFORM_GIT_TOKEN')]) {
+          sh '''
+            set -eu
+            rm -rf workspace && mkdir workspace && cd workspace
+            git init -q
+            authenticated_url=$(printf '%s' "$PLATFORM_CLONE_URL" | sed "s#://#://git:${PLATFORM_GIT_TOKEN}@#")
+            git remote add origin "$authenticated_url"
+            git -c http.sslVerify=false fetch --quiet --depth=2 origin "$PLATFORM_SHA"
+            git checkout --quiet --detach FETCH_HEAD
+            test "$(git rev-parse HEAD)" = "$PLATFORM_SHA"
+          '''
+        }
+      }
+    }
+    stage('run') {
+      steps {
+        sh '''
+          set -eu
+          printf '%s' "$PLATFORM_SCRIPT_B64" | base64 -d > /tmp/run.sh
+          chmod +x /tmp/run.sh
+          docker run --rm -v "$WORKSPACE/workspace":/tmp/workspace -w /tmp/workspace "$PLATFORM_IMAGE" sh /tmp/run.sh
+        '''
+      }
+    }
+  }
+}

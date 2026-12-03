@@ -1,0 +1,90 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redpanda-data
+  namespace: platform-dev
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: manual
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redpanda-internal
+  namespace: platform-dev
+spec:
+  selector:
+    app: redpanda
+  ports:
+    - name: kafka-internal
+      port: 19092
+      targetPort: 19092
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redpanda
+  namespace: platform-dev
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: redpanda
+  template:
+    metadata:
+      labels:
+        app: redpanda
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: redpanda
+          image: docker.io/redpandadata/redpanda:v26.1.2
+          # Same args as docker-compose.yml's own command list, plus one
+          # real addition: docker-compose.yml never mapped a host port
+          # for the Schema Registry (default 8081, unused by this
+          # project), so it was invisible outside its own network
+          # namespace there. hostNetwork here means every port redpanda
+          # binds by default lands directly on the host -- 8081 collided
+          # with Keycloak's real, mapped port, discovered live when
+          # Keycloak crash-looped on "Address already in use". Moved
+          # off 8081 explicitly rather than touching Keycloak.
+          args:
+            - start
+            - --smp=1
+            - --memory=1G
+            - --overprovisioned
+            - --node-id=0
+            - --check=false
+            # Host-resident services keep the historic listener.  Ordinary
+            # Pods use the Service listener, whose advertised address is
+            # routable after Kafka metadata discovery.
+            - --kafka-addr=external://0.0.0.0:9092,internal://0.0.0.0:19092
+            - --advertise-kafka-addr=external://127.0.0.1:9092,internal://redpanda-internal.platform-dev.svc.cluster.local:19092
+            - --pandaproxy-addr=PLAINTEXT://0.0.0.0:8082
+            - --advertise-pandaproxy-addr=PLAINTEXT://127.0.0.1:8082
+            - --schema-registry-addr=PLAINTEXT://0.0.0.0:18081
+          ports:
+            - containerPort: 9092
+            - containerPort: 19092
+            - containerPort: 9644
+            - containerPort: 8082
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "rpk cluster health | grep -q 'Healthy:.*true'"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 15
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/redpanda/data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: redpanda-data

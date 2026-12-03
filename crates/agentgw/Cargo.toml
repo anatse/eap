@@ -1,0 +1,92 @@
+[package]
+name = "agentgw"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+architecture = { workspace = true }
+auth = { workspace = true }
+# NF-23: decodes `propose_file_change`'s own `content_base64` field (a
+# `content: String` alone is UTF-8-only, no way to propose a binary file
+# change) -- the same version every other crate in this workspace that
+# already needs it pins (`crates/auth`, `apps/server`), not a new one.
+base64 = "0.23"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+common = { workspace = true }
+# Second slice (2026-08-15): repo tree/blob read tools — the two
+# `GitBackend` methods `apps/server::browse` already exposes over REST,
+# now also over MCP. `agentgw -> git` is not a forbidden edge
+# (`ARCHITECTURE.md` §4.1 only forbids `git -> auth`/`git -> metadata`,
+# never the reverse) and is exactly the "repo tree, precise diff, blame"
+# vision §4.13 names for this crate.
+git = { workspace = true }
+http = "1"
+# Seventh slice (2026-08-16, 7B): index_repository/find_code_references.
+# agentgw owns the real orchestration (GitBackend::export_worktree + a
+# real `rust-analyzer scip` subprocess) since `intelligence` itself
+# deliberately stays git-free (see that crate's own module doc); this is
+# the one real MCP consumer of it so far.
+intelligence = { workspace = true }
+# Phase 7, 7F (`ARCHITECTURE.md` §4.13's Ephemeral Agent Workspace --
+# "reusing the exact Kubernetes Job + Kata isolation"). The real,
+# official-ish Rust Kubernetes client, confirmed real/published, then
+# spiked live against this project's own real cluster (create a Job,
+# poll for completion, fetch its pod's logs, delete it) before writing
+# any of `validate_proposed_change`'s own code -- the same discipline
+# every other external-tool integration this phase has used.
+kube = { version = "4", default-features = false, features = ["client", "rustls-tls"] }
+k8s-openapi = { version = "0.28", features = ["latest"] }
+metadata = { workspace = true }
+model-core = { workspace = true, features = ["admission"] }
+futures = "0.3"
+# repository-native-build-tasks 2.2: the Jenkins external runner talks
+# plain HTTP to Jenkins' own REST API -- the same minimal feature set
+# `apps/agent-controller`'s own Jenkins adapter already uses.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query", "form"] }
+regex = "1"
+storage = { workspace = true }
+similar = "3"
+# Phase 9/9c-1: expose the platform's projected OpenSpec facts through the
+# same MCP gateway that already exposes repository/code intelligence tools.
+spec = { workspace = true }
+# ACI28: the verdict of a declared check is read by the same function the coding worker uses.
+agent-controller-core = { workspace = true }
+# 7A (`ARCHITECTURE.md` §4.13/§6: "agentgw/ # MCP server, agent
+# principals & capability tokens"): the official `modelcontextprotocol/
+# rust-sdk` crate, confirmed real, current, and API-spiked (not assumed)
+# before committing to it — see `tasks/phase-7-context.md`'s own P4-3-style
+# spike writeup. `server-side-http`/`transport-streamable-http-server`
+# expose `StreamableHttpService`, a real `tower::Service` this crate hands
+# `apps/server` to mount into its existing `axum::Router` — `agentgw`
+# itself deliberately does not depend on `axum`, only on `http`/
+# `tower-service`, which is all the tower-compat surface needs.
+rmcp = { version = "3", default-features = false, features = [
+    "server",
+    "macros",
+    "schemars",
+    "server-side-http",
+    "transport-streamable-http-server",
+    "transport-streamable-http-server-session",
+] }
+schemars = { version = "1", features = ["uuid1"] }
+# Third slice (2026-08-15): `search_commits` -- the same tantivy-backed
+# `CommitSearchIndex::search` `apps/server::search_api` already queries,
+# now over MCP too, with the identical per-hit ACL re-check.
+search = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "macros"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "sync", "process", "fs", "time"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[dev-dependencies]
+test-support = { workspace = true }
+tokio = { version = "1", features = ["rt", "macros", "time"] }

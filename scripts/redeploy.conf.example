@@ -1,0 +1,47 @@
+# Settings for scripts/redeploy.sh. Copy to $APP_RUNTIME_DIR/redeploy.conf (outside the checkout) and edit.
+# redeploy_env is called with the component name (server, agents or gateway) before that component is hashed and deployed.
+# Export here what the deploy scripts read; whatever it exports also counts as the component's settings, so changing a value
+# redeploys that component. Secrets are only hashed, never stored.
+
+RUNTIME=${APP_RUNTIME_DIR:-$HOME/enterprise-git-platform-runtime}
+
+redeploy_env() {
+    K="kubectl --context fedora -n platform-dev"
+    cm() { $K get configmap agent-controller-config -o jsonpath="{.data.$1}"; }
+    export APP_RUNTIME_DIR="$RUNTIME"
+    export APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL
+    APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL=$(cat "$RUNTIME/.controller-credential")
+    case "$1" in
+        server)
+            export APP_VALIDATION_POSTGRES_VECTOR_IMAGE
+            APP_VALIDATION_POSTGRES_VECTOR_IMAGE=$(podman image inspect --format '{{index .RepoDigests 0}}' docker.io/pgvector/pgvector:pg17)
+            export APP_JENKINS_BASE_URL=http://127.0.0.1:8090
+            export APP_MODEL_GATEWAY_URL=http://192.0.2.203:8081
+            ;;
+        agents | gateway)
+            # Optional disposable Postgres for managed workers in benchmark repositories.
+            # export APP_WORKER_TEST_POSTGRES_REPOSITORIES=repo-uuid-1,repo-uuid-2
+            # export APP_WORKER_TEST_POSTGRES_IMAGE=docker.io/pgvector/pgvector@sha256:<digest>
+            export APP_AGENT_CONTROLLER_TOKEN APP_WORKER_MODEL_API_KEY
+            APP_AGENT_CONTROLLER_TOKEN=$($K get secret agent-controller-token -o jsonpath='{.data.token}' | base64 -d)
+            APP_WORKER_MODEL_API_KEY=$($K get secret agent-worker-model-credentials -o jsonpath='{.data.api_key}' | base64 -d)
+            export APP_WORKER_REPOSITORY_URL APP_WORKER_BASE_REF APP_WORKER_MODEL_URL APP_WORKER_MODEL_ID \
+                APP_WORKER_CHECK_COMMAND APP_WORKER_ALLOWED_COMMANDS APP_WORKER_COMMAND_TIMEOUT_SECONDS \
+                APP_WORKER_TLS_INSECURE APP_WORKER_TASK_PROMPT \
+                APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL APP_AGENT_CONTROLLER_KAFKA_BROKERS
+            APP_WORKER_REPOSITORY_URL=$(cm worker-repository-url)
+            APP_WORKER_BASE_REF=$(cm worker-base-ref)
+            APP_WORKER_MODEL_URL=$(cm worker-model-url)
+            APP_WORKER_MODEL_ID=$(cm worker-model-id)
+            APP_WORKER_CHECK_COMMAND=$(cm worker-check-command)
+            APP_WORKER_ALLOWED_COMMANDS=$(cm worker-allowed-commands)
+            APP_WORKER_COMMAND_TIMEOUT_SECONDS=$(cm worker-command-timeout-seconds)
+            APP_WORKER_TLS_INSECURE=$(cm worker-tls-insecure)
+            APP_WORKER_TASK_PROMPT=$(cm worker-task-prompt)
+            APP_AGENT_CONTROLLER_WORKER_PLATFORM_BASE_URL=$(cm worker-platform-base-url)
+            APP_AGENT_CONTROLLER_KAFKA_BROKERS=$(cm kafka-brokers)
+            export APP_WORKER_MODEL_TOOL_CALL_MODE=ollama-json-content
+            export APP_MODEL_GATEWAY_URL=http://model-gateway.platform-dev.svc.cluster.local:8081
+            ;;
+    esac
+}

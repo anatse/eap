@@ -1,0 +1,7 @@
+# Task 1.1 is documentation-only in the control-plane repository.
+# The execution fixture is the separate System ef663392-39f3-4f0d-a084-589385b6fb53
+# and change coordinate-three-services. Its exact three-repository scope is
+# normative in proposal.md and specs/pilot-execution/spec.md; it is not adopted
+# into this System by changing this file.
+repositories:
+  - repo_id: b55623ed-10b1-414b-8985-3f8da06df039

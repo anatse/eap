@@ -1,0 +1,59 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: postgres-ha-app
+  namespace: platform-dev
+type: kubernetes.io/basic-auth
+stringData:
+  username: platform
+  password: platform
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: postgres-ha
+  namespace: platform-dev
+  labels:
+    platform.dev/availability-profile: local-ha
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:17-standard-trixie
+  storage:
+    size: 10Gi
+    storageClass: cnpg-manual
+  bootstrap:
+    initdb:
+      database: platform
+      owner: platform
+      secret:
+        name: postgres-ha-app
+      # Test-support creates isolated databases from template1. Provision the
+      # extension there as the CNPG bootstrap superuser so the application
+      # role never needs superuser privileges merely to replay migrations.
+      postInitTemplateSQL:
+        - CREATE EXTENSION IF NOT EXISTS vector;
+  managed:
+    roles:
+      - name: platform
+        ensure: present
+        login: true
+        # Integration validation creates a per-test database, then applies
+        # the real changelogs there. Grant only CREATEDB, not superuser or
+        # role-management privileges.
+        createdb: true
+        superuser: false
+        inRoles:
+          - pg_monitor
+  postgresql:
+    parameters:
+      wal_level: logical
+      max_replication_slots: "10"
+      max_wal_senders: "10"
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: required
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: kubernetes.io/hostname
+    podAntiAffinityType: preferred

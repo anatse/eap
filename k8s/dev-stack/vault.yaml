@@ -1,0 +1,166 @@
+# Vault of the dev stack, with a PERSISTENT store (file storage on a PersistentVolume), replacing the earlier `vault server -dev`.
+#
+# Why: dev mode keeps everything in memory. Every restart of the Pod or of the node erased the transit key-encryption key
+# (platform-secrets-kek); init-vault-transit.sh then created a NEW one, and every secret wrapped under the old one (the model
+# provider keys among them) could no longer be read. That happened on 2026-10-13 and was found only when a model check said
+# "the key could not be read from the SecretStore".
+#
+# What this is: dev-GRADE persistence. One unseal key share and the initial root token are kept in a file on the same volume
+# (dev-stack-init.txt) so the `bootstrap` container can unseal after a restart without a person. That is acceptable on a developer
+# machine and is NOT a production design: production needs a Vault with replicated storage, auto-unseal through a cloud KMS or an
+# HSM, and snapshots (see the manual, section 13.1).
+#
+# The `bootstrap` container, in a loop: initializes an empty store, unseals a sealed one, makes sure the token the platform uses
+# (platform-dev-root-token, the default of APP_VAULT_TOKEN) exists, enables the transit engine, and creates the KEK ONCE, on the
+# first initialization. If the KEK existed before (the marker file is on the volume) and is missing now, it does NOT create a new
+# one: a silently new key is exactly how the secrets were lost; it logs an error instead.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vault-data
+  namespace: platform-dev
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: manual
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vault-config
+  namespace: platform-dev
+data:
+  vault.hcl: |
+    ui = false
+    storage "file" {
+      path = "/vault/file"
+    }
+    listener "tcp" {
+      address     = "0.0.0.0:8200"
+      tls_disable = 1
+    }
+    api_addr = "http://127.0.0.1:8200"
+    # The tokens the bootstrap creates must outlive a developer's week.
+    default_lease_ttl = "87600h"
+    max_lease_ttl     = "87600h"
+  bootstrap.sh: |
+    #!/bin/sh
+    # Dev-stack Vault bootstrap: initialize, unseal, ensure the platform token and the transit KEK. Idempotent; runs forever.
+    set -u
+    VAULT_PORT="${VAULT_PORT:-8200}"
+    export VAULT_ADDR="${VAULT_ADDR:-http://127.0.0.1:$VAULT_PORT}"
+    DATA="${VAULT_DATA:-/vault/file}"
+    INIT="$DATA/dev-stack-init.txt"
+    MARK="$DATA/dev-stack-kek-created"
+    KEK="${KEK_NAME:-platform-secrets-kek}"
+    TOKEN_ID="${DEV_ROOT_TOKEN_ID:-platform-dev-root-token}"
+    INTERVAL="${BOOTSTRAP_INTERVAL:-10}"
+    say() { echo "vault-bootstrap: $*"; }
+    while true; do
+      # `vault status` exits 2 when the store is sealed or not initialized and then writes its report to stderr as well.
+      status="$(vault status -format=json 2>&1)"
+      case "$status" in *'"initialized"'*) ;; *) sleep 2; continue ;; esac   # not reachable yet: an error text, not a report
+      case "$status" in
+        *'"initialized": false'*)
+          say "initializing an empty store (one key share; dev stack only)"
+          if vault operator init -key-shares=1 -key-threshold=1 > "$INIT.tmp" 2>/dev/null; then
+            chmod 600 "$INIT.tmp"; mv "$INIT.tmp" "$INIT"
+          else
+            say "ERROR: initialization failed"; rm -f "$INIT.tmp"; sleep 5
+          fi
+          continue ;;
+      esac
+      case "$status" in
+        *'"sealed": true'*)
+          if [ ! -s "$INIT" ]; then say "ERROR: the store is sealed and there is no unseal key at $INIT"; sleep 30; continue; fi
+          if vault operator unseal "$(awk '/Unseal Key 1:/ {print $4}' "$INIT")" > /dev/null 2>&1; then say "unsealed"; else say "ERROR: unseal failed"; sleep 5; fi
+          continue ;;
+      esac
+      root="$(awk '/Initial Root Token:/ {print $4}' "$INIT" 2>/dev/null)"
+      if [ -z "$root" ]; then say "ERROR: no initial root token in $INIT"; sleep 30; continue; fi
+      export VAULT_TOKEN="$root"
+      if ! vault token lookup "$TOKEN_ID" > /dev/null 2>&1; then
+        vault token create -id="$TOKEN_ID" -policy=root -ttl=87600h -no-default-policy -orphan > /dev/null 2>&1 && say "created the platform token $TOKEN_ID" || say "ERROR: could not create the platform token $TOKEN_ID"
+      fi
+      if ! vault secrets list -format=json 2>/dev/null | grep -q '"transit/"'; then
+        vault secrets enable transit > /dev/null 2>&1 && say "enabled the transit engine" || say "ERROR: could not enable transit"
+      fi
+      if ! vault read "transit/keys/$KEK" > /dev/null 2>&1; then
+        if [ -e "$MARK" ]; then
+          say "ERROR: the key-encryption key $KEK existed before ($MARK) and is gone. NOT creating a new one: every secret wrapped under the old key would be lost without notice. Restore the Vault data from a backup."
+        else
+          vault write -f "transit/keys/$KEK" > /dev/null 2>&1 && date -u +%FT%TZ > "$MARK" && say "created the key-encryption key $KEK (first initialization)" || say "ERROR: could not create $KEK"
+        fi
+      fi
+      unset VAULT_TOKEN
+      sleep "$INTERVAL"
+    done
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vault
+  namespace: platform-dev
+spec:
+  replicas: 1
+  # One Pod owns the volume and the host port: never two at once.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: vault
+  template:
+    metadata:
+      labels:
+        app: vault
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: vault
+          image: docker.io/hashicorp/vault:1.18
+          command:
+            - sh
+            - -c
+            - 'sed "s/0.0.0.0:8200/0.0.0.0:${VAULT_PORT:-8200}/; s/127.0.0.1:8200/127.0.0.1:${VAULT_PORT:-8200}/" /vault/config/vault.hcl > /tmp/vault.hcl && exec vault server -config=/tmp/vault.hcl'
+          env:
+            - name: VAULT_ADDR
+              value: http://127.0.0.1:8200
+          ports:
+            - containerPort: 8200
+          # `vault status` exits 0 when unsealed, 2 when sealed, 1 when it cannot be reached: the Pod is Ready only when the store
+          # is unsealed (the bootstrap container does that after a restart).
+          readinessProbe:
+            exec:
+              command: ["vault", "status"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 12
+          securityContext:
+            capabilities:
+              add: ["IPC_LOCK"] # Vault's own mlock requirement
+          volumeMounts:
+            - name: data
+              mountPath: /vault/file
+            - name: config
+              mountPath: /vault/config
+        - name: bootstrap
+          image: docker.io/hashicorp/vault:1.18
+          command: ["sh", "/vault/config/bootstrap.sh"]
+          env:
+            - name: VAULT_ADDR
+              value: http://127.0.0.1:8200
+          volumeMounts:
+            - name: data
+              mountPath: /vault/file
+            - name: config
+              mountPath: /vault/config
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: vault-data
+        - name: config
+          configMap:
+            name: vault-config

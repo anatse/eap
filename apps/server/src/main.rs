@@ -1,0 +1,628 @@
+//! Phase 0: minimal axum server — `/healthz`, layered config, structured
+//! (JSON) logs (P0-1); Smart HTTP git clone/push via `git http-backend`
+//! (P0-2/P0-3); repo-creation API + Postgres metadata row (P0-4);
+//! `RepositoryUpdated` events published to Kafka/Redpanda on push (P0-5);
+//! Keycloak JWT auth gate on the git HTTP route (P0-6).
+//!
+//! P1-1: `apps/server` is now purely a composition root
+//! (`ARCHITECTURE.md` §4.1, §7) — `auth`/`git`/`metadata`/`storage`'s
+//! concrete impls are wired together in [`build_state`], and every
+//! handler depends on the trait objects in [`state::AppState`], never a
+//! concrete type directly.
+
+mod availability;
+mod agent_run_journal;
+mod agent_run_journal_retention;
+mod agent_tasks;
+mod agent_task_recovery;
+mod anchor_remap;
+mod agent_tools;
+mod ai_review_trigger;
+mod ai_review_pipeline;
+mod ai_review_findings;
+mod ai_review_publish;
+mod ai_review_admin;
+mod ai_review_worker;
+mod ai_review_redaction;
+mod architecture_api;
+mod mvp_acceptance;
+mod architecture_conformance;
+mod architecture_conformance_scheduler;
+mod architecture_conformance_trigger;
+mod spec_traceability;
+mod spec_traceability_trigger;
+mod architecture_dialect_adapter;
+mod architecture_edit;
+mod architecture_import;
+mod impact_analysis;
+mod audit;
+mod authn;
+mod backfill_status;
+mod backup;
+mod branch_protection;
+mod default_reviewers;
+mod branches;
+mod browse;
+mod commit_comments;
+mod conversation_acceptance;
+mod conversations;
+mod model_catalog;
+mod model_catalog_write;
+mod model_catalog_import;
+mod model_gateway_observations;
+mod model_verify;
+mod oci_registry;
+mod agent_catalog;
+mod config;
+mod background_tasks;
+mod boot;
+mod config_overrides;
+mod dlq;
+mod events;
+mod check_runs;
+mod evidence_api;
+mod cluster_membership;
+mod code_index;
+mod codeowners;
+mod failure_summary;
+mod gc;
+mod git_http;
+mod gitlab_import;
+mod agent_activity;
+mod validation_executions;
+mod agent_runs;
+mod managed_job_intents;
+mod agent_checkpoints;
+mod external_operations;
+mod external_mcp;
+mod jenkins_adapter;
+mod deployment_secrets;
+mod agent_run_feedback;
+mod product_process_human_gate;
+mod commit_ancestry;
+mod product_process_evidence;
+mod agent_run_path_policy;
+mod agent_run_action_budget;
+mod validation_autostart;
+mod validation_autostart_trigger;
+mod rework_limit;
+mod history;
+mod hooks;
+mod indexer;
+mod internal_tls;
+mod lease;
+mod lfs;
+mod mcp_audit;
+mod merge_requests;
+mod mirror_concurrency;
+mod mirror_scheduler;
+mod push_mirror_indexer;
+mod mirrors;
+mod mirror_credentials;
+mod mirror_sync_history;
+mod orgs;
+mod outbox;
+mod agent_run_grant_retention;
+mod agent_run_liveness_sweep;
+mod pats;
+mod policy_relay;
+mod rationale;
+mod refs;
+mod region_forwarding;
+mod releases;
+mod repos;
+mod repo_stats;
+mod repo_role_bindings;
+mod role_bindings;
+mod code_search_indexer;
+mod change_view;
+mod search_api;
+mod search_indexer;
+mod semantic_indexer;
+mod semantic_file_indexer;
+mod semantic_mr_indexer;
+mod semantic_spec_indexer;
+mod semantic_architecture_indexer;
+mod semantic_decision_indexer;
+mod verify_trigger;
+mod verification_lease;
+mod rework;
+mod dev_verification;
+mod secrets_audit;
+mod server_tls;
+mod ssh_keys;
+mod spec_api;
+mod spec_trace;
+mod proposal_adoption;
+mod spec_import;
+mod ssh_server;
+mod state;
+mod stats_api;
+mod system_repositories;
+mod task_references;
+mod users;
+mod webhooks;
+mod routes;
+mod state_builder;
+use boot::{BootInfo, BootOptions};
+use state_builder::{blob_store_config_from, build_state, shared_embedder_with_options, LazyEmbedder};
+
+use auth::{KeycloakJwtVerifier, PlatformIdentityProvider};
+use axum::{
+    routing::post,
+    Router,
+};
+use config::{AppConfig, IntelligenceBackfillMode};
+use events::EventProducer;
+use git::GitBinaryBackend;
+use metadata::{
+    AgentRunFeedbackRepository, AgentRunRepository, AgentTaskRepository, BranchProtectionRepository, CheckpointRepository, CheckRunRepository, CommitCommentRepository, CommitIndexRepository, ContextPackRepository, ConversationRepository, HttpTaskTrackerConnector,
+    ExternalOperationRepository, MergeRequestRepository, MetadataRepository, MirrorRepository, MrReviewRepository, OrganizationRepository,
+    PostgresAgentRunFeedbackRepository, PostgresAgentRunRepository, PostgresAgentTaskRepository, PostgresBranchProtectionRepository, PostgresCheckpointRepository, PostgresCheckRunRepository, PostgresCommitCommentRepository, PostgresContextPackRepository, PostgresExternalOperationRepository,
+    PostgresCommitIndexRepository, PostgresConversationRepository, PostgresMergeRequestRepository, PostgresMetadataRepository, PostgresMirrorRepository,
+    MrRequestedReviewerRepository, PostgresMrRequestedReviewerRepository, PostgresMrReviewRepository, PostgresOrganizationRepository, PostgresReleaseRepository, PostgresRepoDefaultReviewerRepository, PostgresRepoStarRepository,
+    PostgresRoleBindingRepository, PostgresSystemRepositoryRepository, PostgresTaskReferenceRepository, ReleaseRepository, RepoDefaultReviewerRepository, RepoStarRepository,
+    RoleBindingRepository, SystemRepositoryRepository, TaskReferenceRepository, TaskTrackerConnector,
+};
+use state::AppState;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use storage::{ForkAwareRepositoryStorage, LocalFilesystemRepositoryStorage, QuorumRepositoryStorage};
+
+/// A real, client-reported OOM blocker (`tasks/impr_and_errors.md`),
+/// root-caused via a real `malloc_trim(0)` measurement, not assumed:
+/// `code_search_indexer`'s cold-start backfill (many medium-sized
+/// String allocations, churned through fast) left glibc's default
+/// allocator holding onto ~400+ MB of freed-but-never-returned-to-the-OS
+/// heap after indexing an ordinary large repository — a real RSS
+/// high-water-mark that stays there for the rest of the process's life,
+/// even though the actual live working set was ~50 MB the moment it was
+/// trimmed. jemalloc is built for exactly this allocation shape and
+/// returns memory to the OS far more proactively by default, closing
+/// this whole class of problem process-wide (every current and future
+/// batch-shaped workload) rather than one hand-placed `malloc_trim` call
+/// at a time. The semantic indexer adds its own controls for a different
+/// high-water-mark source: ONNX Runtime thread count and dynamic embedding
+/// batch size are explicit deployment settings, because they affect the
+/// model's allocator footprint independently of code-search indexing.
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// See `blob_store_config_from`'s own doc for why boot-time
+/// `panic`/`unwrap_used` are allowed here (backlog item 6,
+/// `tasks/impove_05_09.md`) rather than silenced project-wide.
+#[allow(clippy::panic, clippy::unwrap_used)]
+fn main() {
+    let cfg = AppConfig::load().expect("failed to load config");
+    // Backlog item 6 (`tasks/impove_05_09.md`): `AppConfig::validate`
+    // (the outbox timing range checks) existed but was never actually
+    // called anywhere -- a real gap only clippy's own dead-code lint
+    // surfaced, once this file's test module could finally compile far
+    // enough to be checked (see this module's own doc for why it
+    // couldn't before). A bad `APP_OUTBOX_*` value should fail loudly
+    // here, same as every other startup precondition in this function,
+    // not silently misbehave once the relay actually starts running.
+    if let Err(error) = cfg.validate() {
+        panic!("invalid configuration: {error}");
+    }
+    let worker_threads = cfg.tokio_worker_threads.max(1);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime")
+        .block_on(async_main(cfg));
+}
+
+/// See `blob_store_config_from`'s own doc for why boot-time
+/// `panic`/`unwrap_used` are allowed here (backlog item 6,
+/// `tasks/impove_05_09.md`) rather than silenced project-wide.
+#[allow(clippy::panic, clippy::unwrap_used)]
+async fn async_main(cfg: AppConfig) {
+    serve(cfg, BootOptions::production()).await
+}
+
+/// The whole boot and the serving loop. `async_main` is the production call; a test passes
+/// [`BootOptions`] to learn the bound addresses and to leave the global tracing subscriber alone.
+#[allow(clippy::panic, clippy::unwrap_used)]
+async fn serve(cfg: AppConfig, options: BootOptions) {
+    // Phase 7, 7F: `kube`'s own `rustls-tls` transport (used by
+    // `validate_proposed_change`) panics ("Could not automatically
+    // determine the process-level CryptoProvider") unless a process-wide
+    // default is installed first -- found live, the hard way, against
+    // this project's own real demo server: every other `rustls` use in
+    // this binary (`internal_tls.rs`/`server_tls.rs`) only ever
+    // constructs its own *local* provider instance for one specific TLS
+    // config, never the global default `kube`'s own transport needs.
+    // `ring`, matching that same existing choice, installed once, here,
+    // before anything in this binary could possibly need it.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Kept alive for the process's whole lifetime by staying bound in
+    // `main()`'s own top-level scope — main() itself never returns until
+    // the process exits, so this is exactly the right lifetime. Dropping
+    // it early would tear down the tracer/logger providers and silently
+    // stop OTLP export.
+    let _tracing_guards = options.install_tracing.then(|| init_tracing(&cfg));
+    let repo_root = PathBuf::from(&cfg.repo_root);
+    std::fs::create_dir_all(&repo_root)
+        .unwrap_or_else(|e| panic!("failed to create repo root {}: {e}", repo_root.display()));
+
+    // Cross-architecture review Finding 3 (2026-07-28): sqlx's default
+    // `acquire_timeout` is 30s — confirmed against `sqlx-core`'s own
+    // `PgPoolOptions::default()`, not assumed — which is almost exactly
+    // the hang the review observed (a real request blocked past a 25s
+    // client timeout with Postgres stopped). A DB-down request should fail
+    // *fast*, both so `repo_address_cache`/`org_path_cache`'s
+    // fallback-on-error path actually gets exercised promptly instead of
+    // making every read wait out 30 real seconds first, and because a
+    // hang is worse than a fast, honest error for anything this cache
+    // can't cover (a write, or a resource never seen before).
+    let db_pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(&cfg.database_url)
+        .await
+        .unwrap_or_else(|e| panic!("failed to connect to database at {}: {e}", cfg.database_url));
+
+    // The configuration hash of a deployment no longer contains the version of its secret; the checks that are valid today are moved to
+    // the hash they now have, so this start does not take them away. Nothing to move on every later start.
+    match metadata::rehash_standing_checks(&db_pool).await {
+        Ok(moved) => tracing::info!(moved, "standing model checks carried over to the current configuration hash"),
+        Err(error) => tracing::warn!(%error, "failed to carry the standing model checks over to the current configuration hash"),
+    }
+
+    let event_producer = EventProducer::new(&cfg.kafka_brokers)
+        .await
+        .unwrap_or_else(|e| panic!("failed to construct Kafka producer for {}: {e}", cfg.kafka_brokers));
+
+    let keycloak = Arc::new(
+        KeycloakJwtVerifier::fetch_with_persistence(
+            &cfg.keycloak_jwks_url,
+            &cfg.keycloak_expected_audience,
+            Path::new(&cfg.keycloak_jwks_state_path),
+            cfg.keycloak_jwks_state_integrity_key.as_bytes(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("failed to initialize JWKS verifier: {e}")),
+    );
+    // P1-2: periodic refresh, independent of the reactive per-request
+    // refresh `verify_token` triggers on an unknown kid — see
+    // `KeycloakJwtVerifier::spawn_periodic_refresh`'s doc. Runs for the
+    // life of the process; not awaited, matching the outbox relay below.
+    keycloak.spawn_periodic_refresh(std::time::Duration::from_secs(5 * 60));
+    // P1-3: the composite facade — verify_token (Keycloak) + authenticate
+    // (Postgres-backed PAT) behind one IdentityProvider, see
+    // PlatformIdentityProvider's doc.
+    let identity_provider = Arc::new(PlatformIdentityProvider::new(keycloak.clone(), db_pool.clone()));
+
+    tracing::info!(
+        bind_addr = %cfg.bind_addr,
+        repo_root = %repo_root.display(),
+        kafka_brokers = %cfg.kafka_brokers,
+        keycloak_jwks_url = %cfg.keycloak_jwks_url,
+        "{} starting",
+        common::platform_name()
+    );
+
+    // Bind *before* building state: the post-receive hook callback URL
+    // (state.rs) needs our real bound loopback address/port, which we
+    // only know once the socket is actually bound.
+    //
+    // A std listener, not tokio's directly (unlike before `tls_enabled`
+    // existed): `axum_server::tls_rustls::from_tcp_rustls` (the TLS path
+    // below) wants a `std::net::TcpListener`, the same shape the SSH
+    // listener already binds with; the plain-HTTP path converts it with
+    // `tokio::net::TcpListener::from_std` instead of binding twice.
+    let std_listener = std::net::TcpListener::bind(&cfg.bind_addr).unwrap_or_else(|e| panic!("failed to bind {}: {e}", cfg.bind_addr));
+    std_listener.set_nonblocking(true).expect("failed to set the main listener non-blocking");
+    let bound_addr = std_listener.local_addr().unwrap();
+    tracing::info!(addr = %bound_addr, tls = cfg.tls_enabled, "listening");
+
+    // Cross-architecture review Finding 1 (2026-07-28): `/internal/hooks/*`
+    // used to share this same public listener with no auth at all — an
+    // anonymous caller could forge domain events onto the bus. It now gets
+    // its own mTLS-protected listener, loopback-bound, that only the hook
+    // scripts this same process installs can reach (see `internal_tls`'s
+    // module doc for why a process-lifetime CA is the right amount of PKI
+    // for a trust relationship that doesn't outlive the process anyway).
+    let hook_tls = internal_tls::generate()
+        .unwrap_or_else(|e| panic!("failed to generate internal-hooks TLS material: {e}"));
+    let internal_std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap_or_else(|e| panic!("failed to bind the internal hooks listener: {e}"));
+    internal_std_listener
+        .set_nonblocking(true)
+        .expect("failed to set the internal hooks listener non-blocking");
+    let internal_addr = internal_std_listener.local_addr().unwrap();
+    tracing::info!(addr = %internal_addr, "internal hooks listener (mTLS) up");
+
+    let search_index_dir = PathBuf::from(&cfg.search_index_dir);
+    let mut state = build_state(
+        &repo_root,
+        &search_index_dir,
+        db_pool,
+        event_producer,
+        format!("https://{internal_addr}"),
+        hook_tls.client_paths.clone(),
+        identity_provider,
+        secrets::VaultTransitConfig {
+            addr: cfg.vault_addr.clone(),
+            token: cfg.vault_token.clone(),
+            key_name: cfg.vault_transit_key_name.clone(),
+        },
+        cfg.task_tracker_url.clone(),
+    ).await;
+    config_overrides::apply_config(&mut state, &cfg, &keycloak).await;
+    background_tasks::spawn_all(&cfg, &state);
+
+    let internal_server = axum_server::tls_rustls::from_tcp_rustls(
+        internal_std_listener,
+        axum_server::tls_rustls::RustlsConfig::from_config(hook_tls.server_config.clone()),
+    )
+    .unwrap_or_else(|e| panic!("failed to build the internal hooks TLS server: {e}"));
+    let internal_app = build_internal_app(state.clone());
+    tokio::spawn(async move {
+        // `_tempdir` (holding the client cert/key/CA-cert files the hook
+        // scripts read) must outlive every request this listener ever
+        // serves — moving `hook_tls` into this task, which runs for the
+        // life of the process, is what guarantees that.
+        let _keep_tls_material_alive = hook_tls;
+        internal_server.serve(internal_app.into_make_service()).await.expect("internal hooks server error");
+    });
+
+    // P3-6: the second real git transport, alongside the Smart HTTP
+    // listener above — its own port, its own `russh` server, sharing
+    // nothing with the HTTP listener but `state` itself (identity
+    // provider, authorizer, lease, storage, hook callback URLs).
+    let ssh_host_key = ssh_server::load_or_generate_host_key(Path::new(&cfg.ssh_host_key_path));
+    let ssh_config = ssh_server::build_config(ssh_host_key);
+    let ssh_std_listener = std::net::TcpListener::bind(&cfg.ssh_bind_addr)
+        .unwrap_or_else(|e| panic!("failed to bind the SSH listener at {}: {e}", cfg.ssh_bind_addr));
+    ssh_std_listener.set_nonblocking(true).expect("failed to set the SSH listener non-blocking");
+    let ssh_addr = ssh_std_listener.local_addr().unwrap();
+    tracing::info!(addr = %ssh_addr, "SSH git transport listening");
+    let ssh_tokio_listener =
+        tokio::net::TcpListener::from_std(ssh_std_listener).expect("failed to adopt the SSH listener into tokio");
+    let mut ssh_server_instance = ssh_server::SshServer::new(state.clone());
+    tokio::spawn(async move {
+        use russh::server::Server as _;
+        if let Err(e) = ssh_server_instance.run_on_socket(ssh_config, &ssh_tokio_listener).await {
+            tracing::error!(error = %e, "SSH server error");
+        }
+    });
+
+    if let Some(ready) = options.ready {
+        let _ = ready.send(BootInfo { http: bound_addr, internal: internal_addr, ssh: ssh_addr });
+    }
+
+    if cfg.tls_enabled {
+        let tls_config = server_tls::load_or_generate(Path::new(&cfg.tls_cert_path), Path::new(&cfg.tls_key_path));
+        let server = axum_server::tls_rustls::from_tcp_rustls(std_listener, axum_server::tls_rustls::RustlsConfig::from_config(tls_config))
+            .unwrap_or_else(|e| panic!("failed to build the main listener's TLS server: {e}"));
+        server.serve(build_app(state).into_make_service()).await.expect("server error");
+    } else {
+        let tokio_listener = tokio::net::TcpListener::from_std(std_listener).expect("failed to adopt the main listener into tokio");
+        axum::serve(tokio_listener, build_app(state)).await.expect("server error");
+    }
+}
+
+/// The CORS policy of the API: any origin and method, no credentials (as `CorsLayer::permissive()` had it), but the request
+/// headers are named. The Fetch spec does not let a wildcard in `Access-Control-Allow-Headers` stand for `Authorization`, so
+/// a browser that follows it refuses every authorized call under `permissive()`. These are the headers the web client sends.
+fn cors_layer() -> tower_http::cors::CorsLayer {
+    use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+    tower_http::cors::CorsLayer::new()
+        .allow_origin(tower_http::cors::Any)
+        .allow_methods(tower_http::cors::Any)
+        .allow_headers([AUTHORIZATION, CONTENT_TYPE, ACCEPT])
+        .expose_headers(tower_http::cors::Any)
+}
+
+/// Builds the app's route table, separate from binding/serving, so it can
+/// be exercised in tests via `tower::ServiceExt::oneshot` (or a real bound
+/// socket + real `git` CLI, for the Smart HTTP tests) without depending on
+/// `main()`.
+fn build_app(state: AppState) -> Router {
+    // Phase 5, P5-4: captured before `state` is moved into `.with_state`
+    // below -- the region-forwarding layer needs these two plain,
+    // `Clone`-cheap values, not full `State<AppState>` extraction, so it
+    // can be added as a plain `middleware::from_fn` closure regardless
+    // of where `.with_state` lands in the layer chain.
+    let region_role = state.region_role;
+    let availability_metrics = state.availability.clone();
+    let primary_base_url = state.primary_base_url.clone();
+    let region_forwarding_client = reqwest::Client::new();
+    routes::api_routes(&state)
+        .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(availability_metrics, availability::observe_request))
+        // Discovered for real (P0-6): an unhandled panic inside a handler
+        // (jsonwebtoken's missing-CryptoProvider panic) silently killed
+        // the connection ("Empty reply from server") instead of degrading
+        // to a clean error. This converts any future handler panic into a
+        // 500 response instead of a dropped connection.
+        .layer(tower_http::catch_panic::CatchPanicLayer::new())
+        // P3-4: one real span per HTTP request (method/path/status/latency),
+        // outermost so it covers `CatchPanicLayer` too -- this is the only
+        // thing `tracing_opentelemetry::layer()` (see `init_tracing`) ever
+        // has to export as a span; without it, nothing in this codebase
+        // creates a span around request handling at all (confirmed for
+        // real: OTLP logs reached OpenObserve but zero `platform_server`
+        // traces-type stream was ever created until this was added).
+        //
+        // `.level(Level::INFO)`: `TraceLayer::new_for_http()`'s own default
+        // (`DefaultMakeSpan::new()`) creates the span at DEBUG -- below
+        // `init_tracing`'s default `EnvFilter::new("info")`, so every layer
+        // (including `tracing_opentelemetry::layer()`) silently drops it
+        // before export. Confirmed for real: logs reached OpenObserve but
+        // the traces stream stayed empty until this level was raised.
+        .layer(
+            tower_http::trace::TraceLayer::new_for_http()
+                .make_span_with(tower_http::trace::DefaultMakeSpan::new().level(tracing::Level::INFO)),
+        )
+        // UI-1a: the Web UI is a browser SPA on its own dev-server origin
+        // (e.g. Vite on :5173) calling this API on a different origin
+        // (:8080) -- without CORS headers the browser blocks every
+        // request before a handler ever sees it. `cors_layer()` (every
+        // origin and method, named headers, no credentials) is a real, deliberately
+        // dev-only scope limit, not an oversight: this API authenticates
+        // via a Bearer header, never cookies, so `allow_credentials`
+        // (the actually security-sensitive CORS knob) is never turned on
+        // — but a real deployment still wants this locked to the UI's
+        // own configured origin(s) rather than left permissive, tracked
+        // as real follow-up scope in `tasks/ui-workstream-context.md`.
+        .layer(cors_layer())
+        // Phase 5, P5-4: outermost, so a write reaches the primary
+        // before any local handler (or the CORS/trace layers below,
+        // which have nothing region-specific to do) ever sees it. A
+        // no-op on any `Primary` node (`region_role != ReadReplica`
+        // returns immediately) -- see `region_forwarding`'s own module
+        // doc for the full reasoning.
+        .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let region_role = region_role;
+            let primary_base_url = primary_base_url.clone();
+            let client = region_forwarding_client.clone();
+            async move { region_forwarding::maybe_forward(region_role, primary_base_url, client, req, next).await }
+        }))
+}
+
+/// The `/internal/hooks/*` route table — served on its own mTLS-protected
+/// listener (`internal_tls`, cross-architecture review Finding 1), never
+/// on the public one `build_app` returns. Deliberately no
+/// `CatchPanicLayer` here: this listener has exactly one legitimate,
+/// cryptographically-verified caller, so a panic is a real bug worth a
+/// loud failure, not a public-facing edge case to soften.
+fn build_internal_app(state: AppState) -> Router {
+    Router::new()
+        .route("/internal/hooks/post-receive", post(hooks::post_receive))
+        .route("/internal/hooks/reference-transaction", post(hooks::reference_transaction))
+        .route("/internal/hooks/fence-check", post(hooks::fence_check))
+        .route("/internal/hooks/branch-protection-check", post(hooks::branch_protection_check))
+        .with_state(state)
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn build_info(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    match authn::authenticate(&state, &headers).await {
+        Ok(_) => axum::response::IntoResponse::into_response(axum::Json(agentgw::backend_build_info())),
+        Err(response) => response,
+    }
+}
+
+/// Holds the OTLP providers alive for the process's whole lifetime — see
+/// the call site's own comment for why a plain local binding in `main()`
+/// is exactly the right lifetime. `None` fields (the `cfg.otlp_endpoint`
+/// unset case) mean nothing to hold onto, and `Drop` is a no-op.
+struct TracingGuards {
+    _tracer_provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
+    _logger_provider: Option<opentelemetry_sdk::logs::SdkLoggerProvider>,
+}
+
+/// Stdout JSON logging (unchanged — every environment before P3-4 already
+/// depends on it) plus, when `cfg.otlp_endpoint` is configured, real
+/// OTLP/gRPC export of both logs and traces to OpenObserve
+/// (`docker-compose.yml`'s `openobserve` service) — metrics deliberately
+/// deferred, user's call 2026-08-13. `None` (the default) leaves this
+/// function behaving exactly as it did before this task: opt-in
+/// instrumentation, never a new hard runtime dependency.
+///
+/// **No incoming trace-context propagation (W3C `traceparent`) is wired
+/// up** — nothing in this codebase currently extracts one from an
+/// incoming request either, so there is no cross-service trace to
+/// continue yet; every trace here starts fresh at this process's own
+/// boundary. A real, scoped-but-deferred future addition, not an
+/// oversight.
+/// See `blob_store_config_from`'s own doc for why boot-time
+/// `panic`/`unwrap_used` are allowed here (backlog item 6,
+/// `tasks/impove_05_09.md`) rather than silenced project-wide.
+#[allow(clippy::panic, clippy::unwrap_used)]
+fn init_tracing(cfg: &AppConfig) -> TracingGuards {
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_otlp::{LogExporter, SpanExporter, WithExportConfig, WithTonicConfig};
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::{fmt, EnvFilter, Layer};
+
+    // `EnvFilter` isn't `Clone`, and each layer below needs its own —
+    // built fresh per layer from the same env var, same effective
+    // filtering as one shared instance would give.
+    let make_filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+
+    let fmt_layer = fmt::layer().json().with_filter(make_filter()).boxed();
+
+    let Some(endpoint) = cfg.otlp_endpoint.clone() else {
+        tracing_subscriber::registry().with(fmt_layer).init();
+        return TracingGuards { _tracer_provider: None, _logger_provider: None };
+    };
+
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    let auth = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        format!("{}:{}", cfg.otlp_auth_email, cfg.otlp_auth_password),
+    );
+    metadata.insert("authorization", format!("Basic {auth}").parse().expect("otlp auth header should be valid gRPC metadata"));
+    metadata.insert(
+        "organization",
+        cfg.otlp_organization.parse().expect("otlp_organization should be valid gRPC metadata"),
+    );
+    metadata.insert(
+        "stream-name",
+        cfg.otlp_stream_name.parse().expect("otlp_stream_name should be valid gRPC metadata"),
+    );
+
+    let resource = opentelemetry_sdk::Resource::builder().with_service_name("platform-server").build();
+
+    let span_exporter = SpanExporter::builder()
+        .with_tonic()
+        .with_endpoint(&endpoint)
+        .with_timeout(std::time::Duration::from_secs(5))
+        .with_metadata(metadata.clone())
+        .build()
+        .unwrap_or_else(|e| panic!("failed to build the OTLP span exporter for {endpoint}: {e}"));
+    let tracer_provider =
+        opentelemetry_sdk::trace::SdkTracerProvider::builder().with_batch_exporter(span_exporter).with_resource(resource.clone()).build();
+    let tracer = tracer_provider.tracer("platform-server");
+
+    let log_exporter = LogExporter::builder()
+        .with_tonic()
+        .with_endpoint(&endpoint)
+        .with_timeout(std::time::Duration::from_secs(5))
+        .with_metadata(metadata)
+        .build()
+        .unwrap_or_else(|e| panic!("failed to build the OTLP log exporter for {endpoint}: {e}"));
+    let logger_provider = opentelemetry_sdk::logs::SdkLoggerProvider::builder().with_batch_exporter(log_exporter).with_resource(resource).build();
+
+    let otel_trace_layer = tracing_opentelemetry::layer().with_tracer(tracer).with_filter(make_filter()).boxed();
+    let otel_log_layer = opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&logger_provider)
+        .with_filter(make_filter())
+        .boxed();
+
+    tracing_subscriber::registry().with(fmt_layer).with(otel_trace_layer).with(otel_log_layer).init();
+
+    tracing::info!(endpoint = %endpoint, "OTLP export to OpenObserve enabled (traces + logs)");
+
+    TracingGuards { _tracer_provider: Some(tracer_provider), _logger_provider: Some(logger_provider) }
+}
+
+// Backlog item 6 (tasks/impove_05_09.md): every other module's own test
+// block in this crate (~35 of them) already carries this exact allow with
+// a comment pointing back *here* for the explanation -- this project's
+// test setup panics loudly on its own precondition failures by design
+// (a fixture that can't create its own tempdir, a response the test
+// itself just asserted was `StatusCode::OK` failing to parse as the JSON
+// shape it expects, ...); that is the *correct* behavior for a test, not
+// a live incident `[lints.clippy]`'s crate-wide `deny` was written to
+// catch in real request-handling code. This module -- the one every
+// other one's comment names -- never actually had the allow applied to
+// itself, which nothing could catch: `cargo clippy -p server` failing
+// early enough to reach this file's own ~20k lines of test code required
+// its dependencies (`agentgw`, `intelligence`) to compile clean first,
+// which they didn't until backlog items 6 and 10's own fixes landed
+// (`tasks/impove_05_09.md`) -- so this gap was invisible behind two
+// upstream compile failures for as long as they existed.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+mod tests;

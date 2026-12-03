@@ -1,0 +1,10 @@
+[
+  {
+    "name": "workspace__edit_file",
+    "arguments": {
+      "path": "crates/common/src/lib.rs",
+      "old_string": "    \"Enterprise Git Platform\"\n}",
+      "new_string": "    \"EGP\"\n}"
+    }
+  }
+]

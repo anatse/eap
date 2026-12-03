@@ -1,0 +1,427 @@
+//! What a proposal written by an agent must be before a person is asked to
+//! approve it (`agent-authored-proposal`, REQ-AAP-002 and REQ-AAP-003).
+//!
+//! The checks answer one question the parser does not: is this a real change or the
+//! platform's own placeholder text? A requirement needs an id the platform issued,
+//! a normative word and a scenario; a task needs a requirement it serves, a proof, a
+//! trap and dependencies that exist and do not loop. The parser is reused, not
+//! copied, so what is checked here is what the projection would store.
+
+use crate::{parse_delta_file, parse_tasks, resolve_task_repository_bindings, ChangeOperation, TaskRepositoryScope};
+use regex::Regex;
+use serde::Serialize;
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+/// The files of one proposal, as text.
+pub struct ProposalFiles<'a> {
+    pub intent: &'a str,
+    pub proposal: &'a str,
+    pub design: &'a str,
+    pub tasks: &'a str,
+    /// `(capability key, spec.md)` for each `specs/<capability>/spec.md`.
+    pub specs: &'a [(&'a str, &'a str)],
+}
+
+/// One reason a proposal is not ready. `code` is stable and meant for a machine (and
+/// for the agent's repair pass); `detail` says what to change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProposalProblem {
+    pub code: &'static str,
+    pub subject: String,
+    pub detail: String,
+}
+
+/// Wording only the platform's fixed template contains. A proposal carrying it was not
+/// written by an agent about this request, whoever submitted it.
+const TEMPLATE_PHRASES: &[&str] = &[
+    "вертикальный срез goal-001",
+    "запустить repository-native validation",
+    "предъявить evidence и запросить",
+    "change сохраняет трассировку session",
+    "проверяемый результат для goal-001",
+    "изменение выполняется как вертикальный срез",
+];
+
+static REQUIREMENT_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"REQ-[A-Z][A-Z0-9]*-\d{3,}").expect("static regex"));
+static NORMATIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(MUST|SHOULD|MAY)\b").expect("static regex"));
+
+fn problem(code: &'static str, subject: impl Into<String>, detail: impl Into<String>) -> ProposalProblem {
+    ProposalProblem { code, subject: subject.into(), detail: detail.into() }
+}
+
+/// Every requirement id (`REQ-…-NNN`) mentioned in `text`, once each. The caller looks
+/// these up with the platform before [`check_proposal`], which is synchronous.
+pub fn requirement_ids_in(text: &str) -> BTreeSet<String> {
+    static ANY_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"REQ-[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)*-\d+").expect("static regex"));
+    ANY_ID.find_iter(text).map(|m| m.as_str().to_owned()).collect()
+}
+
+/// Every reason `files` is not a proposal a person should be asked to approve; empty when
+/// it is. `id_issued` says whether the platform issued (or already stores) a requirement
+/// id for this System.
+pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> bool) -> Vec<ProposalProblem> {
+    let mut problems = Vec::new();
+
+    for (name, text) in [("intent.md", files.intent), ("proposal.md", files.proposal), ("design.md", files.design), ("tasks.md", files.tasks)] {
+        if text.trim().is_empty() {
+            problems.push(problem("missing_file", name, format!("{name} is empty")));
+        }
+    }
+    if files.specs.is_empty() || files.specs.iter().all(|(_, text)| text.trim().is_empty()) {
+        problems.push(problem("missing_file", "specs", "the change carries no spec delta"));
+    }
+
+    let everything = [files.intent, files.proposal, files.design, files.tasks].into_iter().chain(files.specs.iter().map(|(_, text)| *text)).collect::<Vec<_>>().join("\n").to_lowercase();
+    for phrase in TEMPLATE_PHRASES {
+        if everything.contains(phrase) {
+            problems.push(problem("template_text", *phrase, "this is the platform's placeholder wording, not something written about this request"));
+        }
+    }
+
+    // Requirements: an id the platform issued, a normative word, a scenario with WHEN and THEN.
+    let mut requirement_ids: BTreeSet<String> = BTreeSet::new();
+    for (capability, text) in files.specs {
+        let deltas = match parse_delta_file(capability, text) {
+            Ok((deltas, _findings)) => deltas,
+            Err(error) => {
+                problems.push(problem("spec_unreadable", *capability, error.to_string()));
+                continue;
+            }
+        };
+        for delta in deltas.iter().filter(|delta| delta.operation != ChangeOperation::Removed) {
+            let subject = if delta.requirement_key.starts_with("REQ-") { delta.requirement_key.clone() } else { delta.name.clone() };
+            if !delta.requirement_key.starts_with("REQ-") {
+                problems.push(problem("requirement_without_id", subject.clone(), format!("requirement {:?} has no `<!-- id: REQ-… -->` from allocate_requirement_ids", delta.name)));
+            } else {
+                requirement_ids.insert(delta.requirement_key.clone());
+                if !id_issued(&delta.requirement_key) {
+                    problems.push(problem("requirement_id_not_issued", subject.clone(), "the platform never issued this id: take ids from allocate_requirement_ids"));
+                }
+            }
+            if !NORMATIVE.is_match(&delta.text) {
+                problems.push(problem("requirement_without_normative_word", subject.clone(), "the requirement states no MUST, SHOULD or MAY"));
+            }
+            let scenarios: Vec<&str> = delta.text.split("#### Scenario:").skip(1).collect();
+            if scenarios.is_empty() {
+                problems.push(problem("requirement_without_scenario", subject.clone(), "the requirement has no `#### Scenario:`"));
+            }
+            for scenario in scenarios {
+                if !(scenario.contains("WHEN") && scenario.contains("THEN")) {
+                    problems.push(problem("scenario_without_when_then", subject.clone(), "a scenario needs both WHEN and THEN"));
+                }
+            }
+        }
+    }
+
+    // Tasks: content, a requirement served, proof, trap, dependencies that exist and do not loop.
+    let tasks = match parse_tasks(files.tasks) {
+        Ok(tasks) => tasks,
+        Err(error) => {
+            problems.push(problem("tasks_unreadable", "tasks.md", error.to_string()));
+            Vec::new()
+        }
+    };
+    if tasks.is_empty() && !files.tasks.trim().is_empty() {
+        problems.push(problem("no_tasks", "tasks.md", "no `- [ ] N.M` checklist line was found"));
+    }
+    let numbers: BTreeSet<String> = tasks.iter().filter_map(|task| task.number.clone()).collect();
+    for task in &tasks {
+        let label = task.number.clone().unwrap_or_else(|| task.text.chars().take(40).collect());
+        let lower = task.text.to_lowercase();
+        let title = task.text.split(" (").next().unwrap_or(&task.text);
+        if title.split_whitespace().count() < 4 {
+            problems.push(problem("task_generic", label.clone(), "the task text is too short to say what is done"));
+        }
+        let refs: Vec<&str> = REQUIREMENT_REF.find_iter(&task.text).map(|m| m.as_str()).collect();
+        if refs.is_empty() {
+            problems.push(problem("task_without_requirement_ref", label.clone(), "name the requirement(s) this task serves (REQ-…)"));
+        }
+        for reference in refs {
+            if !requirement_ids.contains(reference) && !id_issued(reference) {
+                problems.push(problem("task_unknown_requirement_ref", label.clone(), format!("{reference} is neither in this change nor a requirement the platform knows")));
+            }
+        }
+        if !(lower.contains("доказательство:") || lower.contains("evidence:")) {
+            problems.push(problem("task_without_evidence", label.clone(), "state the proof: `доказательство: …`"));
+        }
+        if !(lower.contains("ловушка:") || lower.contains("trap:")) {
+            problems.push(problem("task_without_trap", label.clone(), "state the trap: `ловушка: …`"));
+        }
+        // The reading of the clause is shared with adoption (`common::task_dependencies`), so what the validator
+        // accepts is exactly what adoption turns into dependencies.
+        if task.number.is_some() {
+            for dependency in common::task_dependencies::declared_task_dependencies(&task.text) {
+                if !numbers.contains(&dependency) {
+                    problems.push(problem("task_unknown_dependency", label.clone(), format!("depends on {dependency}, which is not a task of this change")));
+                }
+            }
+        }
+    }
+    // The cycles are found by the function adoption uses, so a proposal that passes here has no cycle to refuse there.
+    for cycle in crate::declared_dependency_cycles(&tasks) {
+        problems.push(problem("task_dependency_cycle", cycle.join(", "), format!("tasks {} depend, directly or through others, on each other", cycle.join(", "))));
+    }
+    problems
+}
+
+/// Check a proposal and resolve every task's repository against the scope that
+/// will be written beside the proposal. The same resolver is used by adoption.
+pub fn check_proposal_with_scope(
+    files: &ProposalFiles<'_>,
+    scope: &[TaskRepositoryScope],
+    id_issued: &dyn Fn(&str) -> bool,
+) -> Vec<ProposalProblem> {
+    let mut problems = check_proposal(files, id_issued);
+    if let Ok(tasks) = parse_tasks(files.tasks)
+        && let Err(bindings) = resolve_task_repository_bindings(&tasks, scope)
+    {
+        for binding in bindings {
+            let subject = format!("tasks.md:{}", binding.line_number);
+            problems.push(problem("task_repository_binding", subject, binding.detail));
+        }
+    }
+    problems
+}
+
+/// What a proposing run actually had in front of it: the messages of its conversation and
+/// the files and requirements its own read tools returned. A source a requirement cites
+/// must be in here (REQ-AAP-005): checking the *name* of a file would accept one the agent
+/// never opened.
+#[derive(Debug, Default, Clone)]
+pub struct SourceLedger {
+    /// `sequence` of each message event of the conversation.
+    pub message_sequences: BTreeSet<i64>,
+    /// `file:<path>` and `requirement:<REQ-…>` strings the run's read tools returned.
+    pub seen: BTreeSet<String>,
+}
+
+/// Each requirement of the change must cite its sources on a `Источник: …` (or `Source: …`)
+/// line, as `message:<sequence>`, `file:<path>` or `requirement:<REQ-…>`, and each cited
+/// source must be one the run had.
+pub fn check_sources(files: &ProposalFiles<'_>, ledger: &SourceLedger) -> Vec<ProposalProblem> {
+    static SOURCE_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^\s*(?:источник(?:и)?|sources?)\s*:\s*(.+?)\s*$").expect("static regex"));
+    let mut problems = Vec::new();
+    for (capability, text) in files.specs {
+        let Ok((deltas, _)) = parse_delta_file(capability, text) else { continue };
+        for delta in deltas.iter().filter(|delta| delta.operation != ChangeOperation::Removed) {
+            let subject = if delta.requirement_key.starts_with("REQ-") { delta.requirement_key.clone() } else { delta.name.clone() };
+            let cited: Vec<&str> = SOURCE_LINE.captures_iter(&delta.text).flat_map(|caps| caps.get(1).map(|m| m.as_str()).into_iter()).flat_map(|line| line.split(|c: char| c == ',' || c.is_whitespace())).filter(|token| !token.is_empty()).collect();
+            if cited.is_empty() {
+                problems.push(problem("requirement_without_source", subject, "cite where this requirement comes from: `Источник: message:<n>, file:<path>, requirement:<REQ-…>`"));
+                continue;
+            }
+            for token in cited {
+                let Some((kind, reference)) = token.split_once(':') else {
+                    problems.push(problem("source_malformed", subject.clone(), format!("{token:?} is not `message:<n>`, `file:<path>` or `requirement:<REQ-…>`")));
+                    continue;
+                };
+                match kind {
+                    "message" => match reference.parse::<i64>() {
+                        Ok(sequence) if ledger.message_sequences.contains(&sequence) => {}
+                        _ => problems.push(problem("source_unknown_message", subject.clone(), format!("message {reference} is not a message of this conversation"))),
+                    },
+                    "file" | "requirement" => {
+                        if !ledger.seen.contains(&format!("{kind}:{reference}")) {
+                            problems.push(problem("source_not_seen", subject.clone(), format!("{kind} {reference} was not returned by any read tool of this run: read it first")));
+                        }
+                    }
+                    _ => problems.push(problem("source_malformed", subject.clone(), format!("{token:?} is not `message:<n>`, `file:<path>` or `requirement:<REQ-…>`"))),
+                }
+            }
+        }
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPEC: &str = "## ADDED Requirements\n\n### Requirement: Модель видна под ответом\n<!-- id: REQ-XYZ-001 -->\nСтраница разговора MUST показывать модель, которой дан ответ.\n\n#### Scenario: Ответ с моделью\n- **WHEN** explorer ответил\n- **THEN** под ответом видна модель\n\n### Requirement: Модель берётся из запуска\n<!-- id: REQ-XYZ-002 -->\nМодель MUST браться из запуска, а не подставляться вручную.\n\n#### Scenario: Смена модели\n- **WHEN** развёртывание сменило модель\n- **THEN** новый ответ показывает новую модель\n";
+    const TASKS: &str = "# План\n\n## 1. Сервер\n\n- [ ] 1.1 Добавить модель запуска в событие ответа explorer'а (Sonnet; REQ-XYZ-002; доказательство: тест читает поле модели из события; ловушка: поле подставляется вручную)\n\n## 2. Страница\n\n- [ ] 2.1 Показать модель под ответом на странице разговора (Sonnet; зависит от 1.1; REQ-XYZ-001; доказательство: живой прогон показывает модель ответа; ловушка: страница берёт модель из настроек, а не из запуска)\n";
+
+    fn issued(id: &str) -> bool {
+        id.starts_with("REQ-XYZ-")
+    }
+
+    fn run(spec: &str, tasks: &str) -> Vec<ProposalProblem> {
+        let scope = [TaskRepositoryScope { repository_id: uuid::Uuid::nil(), path: "fixture".into() }];
+        run_with_scope(spec, tasks, &scope)
+    }
+
+    fn run_with_scope(spec: &str, tasks: &str, scope: &[TaskRepositoryScope]) -> Vec<ProposalProblem> {
+        let specs = [("model-display", spec)];
+        check_proposal_with_scope(
+            &ProposalFiles { intent: "# Модель ответа\n", proposal: "# Почему\nЧеловек просит видеть модель.\n", design: "# Дизайн\nСобытие несёт модель.\n", tasks, specs: &specs },
+            scope,
+            &issued,
+        )
+    }
+
+    fn codes(problems: &[ProposalProblem]) -> Vec<&'static str> {
+        problems.iter().map(|p| p.code).collect()
+    }
+
+    #[test]
+    fn a_real_proposal_has_no_problems() {
+        assert_eq!(run(SPEC, TASKS), vec![]);
+    }
+
+    #[test]
+    fn an_id_the_platform_never_issued_is_named() {
+        let bad = SPEC.replace("REQ-XYZ-002", "REQ-OTHER-777");
+        let found = run(&bad, &TASKS.replace("REQ-XYZ-002", "REQ-OTHER-777"));
+        assert!(found.iter().any(|p| p.code == "requirement_id_not_issued" && p.subject == "REQ-OTHER-777"), "{found:?}");
+    }
+
+    #[test]
+    fn a_requirement_without_an_id_is_named() {
+        let bad = SPEC.replace("<!-- id: REQ-XYZ-001 -->\n", "");
+        let found = run(&bad, TASKS);
+        assert!(found.iter().any(|p| p.code == "requirement_without_id" && p.subject.contains("Модель видна под ответом")), "{found:?}");
+    }
+
+    #[test]
+    fn a_requirement_without_a_scenario_or_a_normative_word_is_named() {
+        let no_scenario = "## ADDED Requirements\n\n### Requirement: Модель видна\n<!-- id: REQ-XYZ-001 -->\nСтраница MUST показывать модель.\n";
+        assert!(codes(&run(no_scenario, TASKS)).contains(&"requirement_without_scenario"));
+        let no_word = SPEC.replace("MUST показывать", "показывает").replace("MUST браться", "берётся");
+        assert!(codes(&run(&no_word, TASKS)).contains(&"requirement_without_normative_word"));
+        let no_then = SPEC.replace("- **THEN** под ответом видна модель\n", "");
+        assert!(codes(&run(&no_then, TASKS)).contains(&"scenario_without_when_then"));
+    }
+
+    #[test]
+    fn no_tasks_and_generic_tasks_are_named() {
+        assert!(codes(&run(SPEC, "# План\n")).contains(&"no_tasks"));
+        let generic = "## 1. Работа\n\n- [ ] 1.1 Реализовать вертикальный срез GOAL-001\n- [ ] 1.2 Запустить repository-native validation\n";
+        let found = run(SPEC, generic);
+        assert!(codes(&found).contains(&"template_text"), "{found:?}");
+    }
+
+    #[test]
+    fn malformed_repository_binding_is_rejected_by_the_real_proposal_checker() {
+        let malformed = TASKS.replace("ловушка: поле подставляется вручную", "ловушка: поле подставляется вручную; репозиторий:");
+        let found = run(SPEC, &malformed);
+        assert!(found.iter().any(|p| p.code == "task_repository_binding" && p.subject == "tasks.md:5"), "{found:?}");
+    }
+
+    #[test]
+    fn multi_repository_scope_rejects_unbound_lines_with_physical_line_numbers() {
+        let scope = [
+            TaskRepositoryScope { repository_id: uuid::Uuid::new_v4(), path: "services/api".into() },
+            TaskRepositoryScope { repository_id: uuid::Uuid::new_v4(), path: "apps/web".into() },
+        ];
+        let found = run_with_scope(SPEC, TASKS, &scope);
+        let binding_problems = found.iter().filter(|problem| problem.code == "task_repository_binding").collect::<Vec<_>>();
+        assert_eq!(binding_problems.iter().map(|problem| problem.subject.as_str()).collect::<Vec<_>>(), ["tasks.md:5", "tasks.md:9"]);
+    }
+
+    #[test]
+    fn out_of_scope_path_error_names_the_line_and_path() {
+        let scope = [TaskRepositoryScope { repository_id: uuid::Uuid::new_v4(), path: "services/api".into() }];
+        let tasks = TASKS.replace("ловушка: поле подставляется вручную", "ловушка: поле подставляется вручную; репозиторий: old/services-api");
+        let found = run_with_scope(SPEC, &tasks, &scope);
+        assert!(found.iter().any(|problem| problem.code == "task_repository_binding" && problem.subject == "tasks.md:5" && problem.detail.contains("old/services-api")), "{found:?}");
+    }
+
+    #[test]
+    fn duplicate_scope_paths_are_rejected_as_ambiguous() {
+        let scope = [
+            TaskRepositoryScope { repository_id: uuid::Uuid::new_v4(), path: "services/api".into() },
+            TaskRepositoryScope { repository_id: uuid::Uuid::new_v4(), path: "services/api".into() },
+        ];
+        let tasks = TASKS.replace("ловушка: поле подставляется вручную", "ловушка: поле подставляется вручную; репозиторий: services/api");
+        let found = run_with_scope(SPEC, &tasks, &scope);
+        assert!(found.iter().any(|problem| problem.code == "task_repository_binding" && problem.subject == "tasks.md:5" && problem.detail.contains("ambiguous")), "{found:?}");
+    }
+
+    #[test]
+    fn a_task_needs_a_requirement_a_proof_and_a_trap() {
+        let bare = "## 1. Работа\n\n- [ ] 1.1 Добавить модель запуска в событие ответа explorer'а (Sonnet)\n";
+        let found = codes(&run(SPEC, bare));
+        for code in ["task_without_requirement_ref", "task_without_evidence", "task_without_trap"] {
+            assert!(found.contains(&code), "{code} in {found:?}");
+        }
+        let unknown = TASKS.replace("REQ-XYZ-001", "REQ-ZZZ-099");
+        assert!(codes(&run(SPEC, &unknown)).contains(&"task_unknown_requirement_ref"));
+    }
+
+    #[test]
+    fn a_dependency_on_a_task_that_does_not_exist_or_a_cycle_is_named() {
+        let unknown = TASKS.replace("зависит от 1.1", "зависит от 9.9");
+        assert!(codes(&run(SPEC, &unknown)).contains(&"task_unknown_dependency"));
+        let cycle = TASKS.replace("(Sonnet; REQ-XYZ-002", "(Sonnet; зависит от 2.1; REQ-XYZ-002");
+        let found = run(SPEC, &cycle);
+        assert!(found.iter().any(|p| p.code == "task_dependency_cycle"), "{found:?}");
+    }
+
+    #[test]
+    fn a_dependency_on_another_change_is_not_read_as_a_task_of_this_one() {
+        let other = TASKS.replace("зависит от 1.1", "зависит от 1.1 и `other-change` 4.2");
+        assert_eq!(run(SPEC, &other), vec![]);
+    }
+
+    #[test]
+    fn the_platforms_own_placeholder_text_is_never_a_proposal() {
+        let template_spec = "## ADDED Requirements\n\n### Requirement: Change сохраняет трассировку session\n<!-- id: REQ-XYZ-001 -->\nChange MUST сохранять трассировку session.\n\n#### Scenario: Трасса\n- **WHEN** change создан\n- **THEN** трасса сохранена\n";
+        let found = run(template_spec, TASKS);
+        assert!(codes(&found).contains(&"template_text"), "{found:?}");
+    }
+
+    fn ledger() -> SourceLedger {
+        SourceLedger {
+            message_sequences: [1, 3].into_iter().collect(),
+            seen: ["file:apps/server/src/conversations.rs", "requirement:REQ-OLD-004"].into_iter().map(str::to_owned).collect(),
+        }
+    }
+
+    fn with_source(source: &str) -> String {
+        SPEC.replace("Страница разговора MUST показывать модель, которой дан ответ.\n", &format!("Страница разговора MUST показывать модель, которой дан ответ.\nИсточник: {source}\n")).replace(
+            "Модель MUST браться из запуска, а не подставляться вручную.\n",
+            &format!("Модель MUST браться из запуска, а не подставляться вручную.\nИсточник: {source}\n"),
+        )
+    }
+
+    fn source_problems(spec: &str) -> Vec<ProposalProblem> {
+        let specs = [("model-display", spec)];
+        check_sources(&ProposalFiles { intent: "i", proposal: "p", design: "d", tasks: TASKS, specs: &specs }, &ledger())
+    }
+
+    #[test]
+    fn sources_the_run_really_had_are_accepted_in_every_form() {
+        let good = with_source("message:1, file:apps/server/src/conversations.rs, requirement:REQ-OLD-004");
+        assert_eq!(source_problems(&good), vec![]);
+        assert_eq!(source_problems(&with_source("message:3")), vec![]);
+    }
+
+    #[test]
+    fn a_requirement_with_no_source_line_is_named_even_when_another_requirement_has_one() {
+        let one_only = SPEC.replace("Страница разговора MUST показывать модель, которой дан ответ.\n", "Страница разговора MUST показывать модель, которой дан ответ.\nИсточник: message:1\n");
+        let found = source_problems(&one_only);
+        assert!(found.iter().any(|p| p.code == "requirement_without_source" && p.subject == "REQ-XYZ-002"), "{found:?}");
+        assert!(!found.iter().any(|p| p.subject == "REQ-XYZ-001"), "{found:?}");
+    }
+
+    #[test]
+    fn a_source_that_is_not_in_the_grammar_is_named() {
+        let found = source_problems(&with_source("вики компании"));
+        assert!(found.iter().any(|p| p.code == "source_malformed"), "{found:?}");
+    }
+
+    #[test]
+    fn a_message_that_is_not_in_the_conversation_is_named() {
+        let found = source_problems(&with_source("message:99"));
+        assert!(found.iter().any(|p| p.code == "source_unknown_message" && p.detail.contains("99")), "{found:?}");
+    }
+
+    /// The trap of the task: a path that exists in the repository is not a source unless
+    /// the run's own tools returned it.
+    #[test]
+    fn a_file_or_requirement_the_run_never_saw_is_named() {
+        let found = source_problems(&with_source("file:apps/server/src/never_opened.rs, requirement:REQ-OLD-005"));
+        assert!(found.iter().any(|p| p.code == "source_not_seen" && p.detail.contains("never_opened.rs")), "{found:?}");
+        assert!(found.iter().any(|p| p.code == "source_not_seen" && p.detail.contains("REQ-OLD-005")), "{found:?}");
+    }
+}

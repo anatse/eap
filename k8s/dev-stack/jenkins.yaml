@@ -1,0 +1,100 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: jenkins-data-pv
+spec:
+  storageClassName: manual
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: 20Gi
+  hostPath:
+    path: /var/lib/platform-dev-stack/jenkins-data
+    type: DirectoryOrCreate
+  claimRef:
+    namespace: platform-dev
+    name: jenkins-data
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jenkins-data
+  namespace: platform-dev
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: manual
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jenkins
+  namespace: platform-dev
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: jenkins
+  template:
+    metadata:
+      labels:
+        app: jenkins
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 60
+      initContainers:
+        - name: fix-permissions
+          image: localhost/enterprise-git-platform/jenkins:dev
+          imagePullPolicy: Never
+          securityContext:
+            runAsUser: 0
+          command: ["sh", "-c", "chown -R 1000:1000 /var/jenkins_home"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/jenkins_home
+      containers:
+        - name: jenkins
+          image: localhost/enterprise-git-platform/jenkins:dev
+          imagePullPolicy: Never
+          env:
+            - name: JENKINS_OPTS
+              value: "--httpPort=8090"
+          ports:
+            - name: http
+              containerPort: 8090
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /login
+              port: 8090
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /login
+              port: 8090
+            initialDelaySeconds: 120
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /var/jenkins_home
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: jenkins-data

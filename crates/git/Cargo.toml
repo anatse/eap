@@ -1,0 +1,34 @@
+[package]
+name = "git"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+bstr = "1"
+chrono = "0.4"
+common = { workspace = true }
+# P2-3: `blob-diff` is not a default gix feature -- needed for real
+# rename/copy detection (`gix_diff::tree_with_rewrites`) in `diff_tree`.
+gix = { version = "0.87", features = ["blob-diff"] }
+# P2-3: line/word-level diff rendering, ARCHITECTURE.md §3.3's own Review
+# & Collaboration Service component list ("gix::diff + similar crate").
+similar = "3"
+storage = { workspace = true }
+# Phase 7, 7A: `write_tree_with_file`'s own temp git index -- a real
+# dependency now, not just a test-only one (see [dev-dependencies] below,
+# which this duplicates the version of deliberately, not by accident).
+tempfile = "3"
+tokio = { version = "1", features = ["process", "fs", "io-util"] }
+tracing = "0.1"
+
+[dev-dependencies]
+# Test-only: builds a gzip-compressed request body fixture for
+# `smart_http`'s own `content_encoding` test -- production code never
+# decompresses (`git http-backend` does that itself, given the header),
+# so this never becomes a real dependency.
+flate2 = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "process", "net", "time", "io-util"] }

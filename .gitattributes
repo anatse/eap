@@ -1,0 +1,9 @@
+* text eol=lf
+*.png binary
+*.jpg binary
+*.docx binary
+*.doc binary
+*.jar binary
+*.xlsx binary
+*.zip binary
+*.wasm binary

@@ -1,0 +1,134 @@
+# Fixture for `xtask lifecycle-test` (lifecycle-test, task 3.1): a copy of the shipped definition with one `requires`. The labels that demand
+# a `requires` (condition-to-requires) are set to `always`, so the fixture keeps exactly one. Never imported: it lives outside `openspec/processes/`.
+schema_version: 2
+execution_mode: controller_driven
+slug: requires-fixture
+name: Requires fixture
+description: Результаты исследования обосновывают разработку, проверку и приёмку человеком.
+entry_stage: problem
+stages:
+  - id: problem
+    track: discovery
+    adapter: discussion_intent
+    role: reader
+    agent:
+      profile_id: openai-compatible-explore-worker
+      backend: kubernetes_job
+    inputs: []
+    outputs: [problem_statement]
+    join: all
+    gate: none
+  - id: hypothesis
+    track: discovery
+    adapter: discussion_intent
+    role: developer
+    inputs: [problem_statement]
+    outputs: [validated_hypothesis]
+    join: all
+    gate: none
+  - id: specification
+    track: delivery
+    adapter: approved_specification
+    role: maintainer
+    inputs: [validated_hypothesis]
+    outputs: [approved_specification]
+    join: all
+    gate: specification_approved
+  - id: task_plan
+    track: delivery
+    adapter: task_plan
+    role: developer
+    inputs: [approved_specification]
+    outputs: [task_dag]
+    join: all
+    gate: none
+  - id: coding
+    track: delivery
+    adapter: managed_coding_chain
+    role: developer
+    inputs: [task_dag]
+    outputs: [merge_request]
+    join: all
+    gate: none
+  - id: checks
+    track: delivery
+    adapter: checks
+    role: reader
+    inputs: [merge_request]
+    outputs: [check_evidence]
+    join: all
+    gate: checks_passed
+  - id: dev_verification
+    track: delivery
+    adapter: dev_verification
+    role: reader
+    inputs: [check_evidence]
+    outputs: [dev_evidence]
+    join: all
+    gate: dev_verified
+  - id: review
+    track: delivery
+    adapter: review
+    role: maintainer
+    inputs: [dev_evidence]
+    outputs: [review_decision]
+    join: all
+    gate: review_resolved
+  - id: acceptance
+    track: delivery
+    adapter: human_acceptance_archive
+    role: owner
+    inputs: [review_decision]
+    outputs: [acceptance_record]
+    join: all
+    gate: human_acceptance
+transitions:
+  - id: problem_to_hypothesis
+    from: problem
+    to: hypothesis
+    kind: forward
+    condition: always
+  - id: hypothesis_to_specification
+    from: hypothesis
+    to: specification
+    kind: forward
+    condition: always
+  - id: specification_to_task_plan
+    from: specification
+    to: task_plan
+    kind: forward
+    condition: specification_approved
+  - id: task_plan_to_coding
+    from: task_plan
+    to: coding
+    kind: forward
+    condition: always
+    requires:
+      - kind: check_passed
+        context: ci/unit
+  - id: coding_to_checks
+    from: coding
+    to: checks
+    kind: forward
+    condition: always
+  - id: checks_to_dev_verification
+    from: checks
+    to: dev_verification
+    kind: forward
+    condition: always
+  - id: dev_verification_to_review
+    from: dev_verification
+    to: review
+    kind: forward
+    condition: always
+  - id: review_to_acceptance
+    from: review
+    to: acceptance
+    kind: forward
+    condition: always
+  - id: review_back_to_specification
+    from: review
+    to: specification
+    kind: rework
+    condition: rework_requested
+    human_decision: specification_rework

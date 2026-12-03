@@ -1,0 +1,7 @@
+FROM localhost/enterprise-git-platform/rust-validation:1.98.1-cargo-cache
+
+COPY agent-controller /usr/local/bin/agent-controller
+RUN chmod 0555 /usr/local/bin/agent-controller
+
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/agent-controller"]

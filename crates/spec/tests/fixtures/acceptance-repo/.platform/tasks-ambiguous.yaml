@@ -1,0 +1,9 @@
+tasks:
+  - id: acceptance-link
+    type: test
+    contexts: [ci/ase/identity]
+    command: ["cargo", "test", "--locked", "-p", "spec"]
+  - id: unrelated-check
+    type: lint
+    contexts: [ci/ase/identity]
+    command: ["cargo", "clippy", "--workspace"]

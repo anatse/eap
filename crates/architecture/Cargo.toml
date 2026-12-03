@@ -1,0 +1,21 @@
+[package]
+name = "architecture"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+common = { workspace = true }
+git = { workspace = true }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "1"
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "chrono"] }
+thiserror = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[dev-dependencies]
+test-support = { workspace = true }
+tokio = { version = "1", features = ["rt", "macros"] }

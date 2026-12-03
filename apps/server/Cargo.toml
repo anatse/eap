@@ -1,0 +1,162 @@
+[package]
+name = "server"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "server"
+path = "src/main.rs"
+
+[dependencies]
+# `agent-work-continuity` task 2.6 (REQ-AWC-006): the reconcile-decision
+# state machine (`agent_controller_core::ExternalOperation::reconcile`) is
+# pure logic shared with `apps/agent-controller`, not duplicated here.
+agent-controller-core = { workspace = true }
+# architecture-driven-dev-verification task 2.4: the first production-like
+# DeploymentAdapter implementation lives at the composition root.
+adapter-contracts = { workspace = true }
+# 7A: the Agent Gateway MCP server (`crates/agentgw`), mounted at `/mcp`.
+agentgw = { workspace = true }
+architecture = { workspace = true }
+async-trait = "0.1"
+auth = { workspace = true }
+axum = "0.8"
+axum-server = { version = "0.8", features = ["tls-rustls"] }
+base64 = "0.23"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+common = { workspace = true }
+gix-glob = "0.27"
+figment = { version = "0.10", features = ["env"] }
+# Phase 8, 8d-3: the SCIP-index ingestion route's own streaming gzip
+# decompression, aborted mid-stream on the uncompressed-size limit
+# (plan §10.2) -- the first place in this workspace that needs a real
+# streaming decompressor rather than a plain buffered body limit.
+flate2 = "1"
+futures = "0.3"
+git = { workspace = true }
+intelligence = { workspace = true }
+# P1-14: HMAC-SHA256 webhook signing (ARCHITECTURE.md §4.2a: "hmac + sha2
+# crates, same shape as a GitHub/GitLab webhook").
+hmac = "0.13"
+metadata = { workspace = true }
+model-core = { workspace = true, features = ["admission"] }
+# P4-2: the WASM plugin host (`crates/plugin`) -- the composition root wires
+# one shared `WasmHost` into `AppState`, the same "handlers depend on a
+# trait/host object, never construct their own" shape every other
+# `AppState` field already follows.
+plugin = { workspace = true }
+# P3-4: real distributed tracing + structured logs, exported over
+# OTLP/gRPC to OpenObserve (`docker-compose.yml`'s `openobserve` service)
+# -- metrics deliberately deferred, user's call 2026-08-13. Versions
+# confirmed compatible and working end-to-end against a real running
+# OpenObserve instance (real `SELECT * FROM <stream>` query returning
+# real ingested rows for both a trace and a log) before committing to
+# this shape, not assumed from crate docs.
+opentelemetry = "0.32"
+opentelemetry-appender-tracing = "0.32"
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["grpc-tonic", "trace", "logs"] }
+opentelemetry_sdk = { version = "0.32", features = ["trace", "logs", "rt-tokio"] }
+rcgen = "0.14"
+rdkafka = { version = "0.39", features = ["tokio"] }
+# P2-7: validates a task-reference-pattern's `pattern` field is a real
+# regex at creation time, same crate/version `metadata` already pins for
+# the extraction side (`crates/metadata::task_reference`).
+regex = "1"
+# P1-14: real outbound HTTP delivery for webhooks -- promoted from
+# dev-only (it was already a test dependency for driving real HTTP
+# requests against the test server).
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# `server_tls.rs`'s own "load a persisted cert/key back from PEM" half —
+# `rcgen` only ever writes PEM, and rustls itself only speaks DER, so
+# something has to bridge a re-loaded cert/key back to the DER
+# `ServerConfig::with_single_cert` wants.
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+search = { workspace = true }
+# P3-6: the SSH host key's own generation (`PrivateKey::random`) needs an
+# `impl CryptoRngCore` -- matching the `rand_core` version `russh`'s own
+# `ssh-key` dependency pins (confirmed via Cargo.lock, not assumed).
+rand = "0.10"
+# P3-6: the second real git transport, alongside Smart HTTP
+# (`crates/git::smart_http`) -- a real SSH server (`ARCHITECTURE.md`
+# §3.3's "SSH Key Validator: russh + jsonwebtoken"), never `crates/git`
+# itself (forbidden edge: that crate must never depend on an SSH server
+# implementation any more than a web framework).
+russh = "0.63"
+secrets = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+# Phase 9, 9a-5: `spec_import`'s reimport trigger + `spec_api`'s REST read
+# — the same "trait crate wired straight into `apps/server`" shape
+# `architecture` already has.
+spec = { workspace = true }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "macros", "chrono"] }
+storage = { workspace = true }
+tempfile = "3"
+# A real, client-reported OOM blocker (`tasks/impr_and_errors.md`):
+# `code_search_indexer`'s cold-start backfill genuinely does churn
+# through many medium-sized (~10-20 KB) String allocations, and measured
+# directly (a real `malloc_trim(0)` call, before/after RSS), the memory
+# growth this leaves behind is glibc malloc's own arena fragmentation --
+# freed heap never returned to the OS -- not a real, live working set
+# (RSS dropped from ~460 MB to ~51 MB on `malloc_trim`). jemalloc is
+# built for exactly this workload shape and returns memory to the OS
+# far more aggressively by default, closing this class of problem
+# process-wide rather than one `malloc_trim` call at a time.
+tikv-jemallocator = "0.7"
+tokio = { version = "1", features = ["full"] }
+# P3-4: for `tonic::metadata::MetadataMap` -- the OTLP gRPC exporters'
+# auth/organization/stream-name headers to OpenObserve.
+tonic = "0.14"
+# P3-4: `trace` -- a real per-request span (method/path/status/latency),
+# the standard axum/tower way to get HTTP requests into distributed
+# tracing without hand-instrumenting every handler.
+# UI-1a: `cors` -- the Web UI (a browser SPA on its own dev-server origin)
+# needs it or every fetch() to this API is blocked by the browser before
+# any request even reaches a handler.
+tower-http = { version = "0.7", default-features = false, features = ["catch-panic", "trace", "cors"] }
+tracing = "0.1"
+# P3-4: bridges `tracing`'s own spans into OpenTelemetry spans.
+tracing-opentelemetry = "0.33"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+# NF-24: parses a repo-supplied `.platform/verify.yaml` for real
+# automatic-triggering config -- moved here from `[dev-dependencies]`
+# (where it previously only served the openapi.yaml spec test) now that
+# `verify_trigger.rs` needs it in real, non-test code too.
+serde_yaml = "0.9"
+
+[dev-dependencies]
+# The parity test of the server and the Model Gateway (model-gateway REQ-MGW-004) calls the gateway's admission. A dev edge, not a dependency.
+model-gateway = { path = "../model-gateway" }
+figment = { version = "0.10", features = ["test"] }
+gix = "0.87"
+# Phase 8, 8d-3: real SCIP fixture bytes for the code-index upload
+# route's own tests -- same versions `crates/intelligence`'s own test
+# fixtures already pin, for the identical "author a tiny real message by
+# hand via the crate's own generated types" reason.
+protobuf = "=3.7.2"
+scip = "0.10"
+# Phase 7, 7F: the real end-to-end test for `validate_proposed_change`
+# queries the real cluster's own Node objects directly (to resolve a
+# pod-reachable address for this test's own server) -- same real crates
+# `crates/agentgw` uses for the tool itself, not a second client.
+k8s-openapi = { version = "0.28", features = ["latest"] }
+kube = { version = "4", default-features = false, features = ["client", "rustls-tls"] }
+openapiv3 = "2"
+serde_json = "1"
+test-support = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"

@@ -1,0 +1,47 @@
+[package]
+name = "metadata"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+agent-controller-core = { workspace = true }
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+common = { workspace = true }
+# UI-8a: `reference_text` can contain characters a URL path segment
+# can't hold raw ("Fixes #42" has a `#` and a space) -- percent-encoding
+# it before substituting into a pattern's own `url_template` is what
+# keeps that case from silently producing a broken/truncated link.
+percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "form"] }
+# P2-7: org-configurable task-reference extraction patterns are real regexes
+# ("a Jira project-key regex", ARCHITECTURE.md §4.8's own example).
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+# UI-8d: `TaskTrackerConnector` moved here from `apps/server` (a bin-only
+# crate `agentgw`, a library, structurally cannot depend on) -- `metadata`
+# is the one crate both `apps/server` and `agentgw` already depend on, so
+# this is the real, minimal-new-edges home for a trait they both need,
+# not a new shared crate. Version pinned to match `apps/server`'s own
+# existing `reqwest` exactly (this *is* that same client, just relocated).
+# P2-8: `details_json` on a check run is a real, structured JSONB blob (build/deploy metadata,
+# not just pass/fail) -- `sqlx`'s `json` feature is what lets `serde_json::Value` bind directly.
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "chrono", "macros"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[dev-dependencies]
+# UI-8d: `TaskTrackerConnector`'s own test suite (moved with it) spawns a
+# real in-process HTTP double via `axum::serve`, the same "real bound
+# listener, not a mocked trait impl" pattern P1-14's chaos tests use --
+# test-only, so this doesn't touch `agentgw`'s own deliberate "no axum"
+# production-dependency boundary (that crate's own doc, `Cargo.toml`).
+axum = "0.8"
+# evidence-graph 1.3: the canonical digest must not depend on the order of the keys of a body. The workspace build gets `preserve_order` through
+# `crates/spec`; this keeps the test of that property from passing vacuously when `metadata` is tested alone.
+serde_json = { version = "1", features = ["preserve_order"] }
+test-support = { workspace = true }
+tokio = { version = "1", features = ["rt", "macros", "net"] }

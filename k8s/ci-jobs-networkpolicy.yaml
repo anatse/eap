@@ -1,0 +1,63 @@
+# NF-2 (`tasks/new_features_plan.md`): the real fix for a found-live gap
+# in `crates/agentgw`'s `validate_proposed_change` -- that tool used to
+# create the `ci-jobs` namespace itself if it didn't already exist, which
+# meant any `NetworkPolicy` an operator applied to it was trivially
+# bypassable (delete the namespace, let the next validation call recreate
+# it bare, policy-free). The tool no longer creates the namespace at all
+# (see `crates/agentgw/src/lib.rs::run_validation_job`'s own doc); this
+# manifest is now the *only* real way it comes to exist, namespace and
+# policy applied together so they can never be split apart by a partial
+# `kubectl apply`.
+#
+# **Honest limitation, verified live, not assumed**: this project's own
+# dev cluster (`k8s/dev-stack/`) runs flannel as its only CNI, and
+# flannel does not implement `NetworkPolicy` enforcement at all -- this
+# object is accepted by the API server and stored, but nothing on this
+# cluster actually restricts a Pod's egress because of it. Verified by
+# hand, with this policy applied: a probe Pod in `ci-jobs` opened a real
+# TCP connection to the node's own port 5432 (Postgres -- not on this
+# policy's own allow-list) exactly as freely as to port 8080 (the one
+# port this policy *does* allow) -- identical behavior, allowed and
+# disallowed alike, is the real, reproducible signature of a policy
+# object that exists in etcd but is enforced nowhere. A real deployment
+# needs a policy-enforcing CNI (Calico, Cilium, kube-router, ...) for
+# this control to do anything at all -- named here rather than left to
+# be discovered the hard way later. See `tasks/new_features_plan.md`'s
+# own NF-2 row.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ci-jobs
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ci-jobs-default-deny-egress
+  namespace: ci-jobs
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    # DNS -- every other egress rule below still needs to resolve a name
+    # first (kube-dns/CoreDNS conventionally lives in kube-system).
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The platform's own git-over-HTTP endpoint -- the one real thing a
+    # validation container legitimately needs to reach (its own `git
+    # clone` of the ref under test, `run_validation_job`'s own
+    # `clone_url` argument). No port/CIDR restriction here beyond "port
+    # 8080 somewhere reachable" -- this dev cluster's own `hostNetwork:
+    # true` convention (`k8s/README.md`) means the real server process
+    # is reachable at the node's own IP, which a namespace-scoped
+    # `NetworkPolicy` cannot name any more precisely than "any
+    # destination, this port" without becoming environment-specific in a
+    # way this checked-in manifest shouldn't be.
+    - ports:
+        - protocol: TCP
+          port: 8080

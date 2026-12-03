@@ -1,0 +1,359 @@
+# Self-contained public demo bundle for the Enterprise Git Platform —
+# see DEMO.md for the full walkthrough. Unlike the contributor-facing
+# ./docker-compose.yml (infra only; the app itself runs via `cargo run`)
+# and demo/docker-compose.yml (infra + Jenkins, same "app runs from
+# source" model), this file packages the *application itself* as two
+# real container images, published under one Docker Hub repository as
+# two tags (`anatolse/entegit:server`, `anatolse/entegit:web`), and
+# brings up a complete, working instance with one command:
+#
+#   docker compose -f docker-compose.demo.yml up -d
+#
+# Requires Docker Compose v2 (the `docker compose` plugin, not the
+# legacy `docker-compose` v1 binary or podman-compose) — this file uses
+# `depends_on: condition: service_completed_successfully`, which those
+# don't support.
+#
+# **Host networking on `keycloak`/`server`/`web` only — not everything,
+# not any more (real Docker Hub feedback: this used to put Postgres/
+# Vault/Kafka's dev credentials on every interface of the host, reachable
+# by anything on the same LAN).** Those three services still need it for
+# a genuine correctness reason: `web`'s Keycloak issuer and `server`'s
+# JWKS-fetch URL must be the *exact same literal string* (apps/server
+# checks a JWT's `iss` claim for an exact match — see
+# crates/auth/src/lib.rs's own doc), and that string is whichever
+# host:port the *browser* used to reach Keycloak. With a bridge network,
+# the server container would reach Keycloak via a different address (a
+# service DNS name) than the browser does (a published host port), and
+# every login would fail on its very first authenticated API call. Host
+# networking makes "127.0.0.1:8081" mean the same thing everywhere —
+# container, browser, and host alike — sidestepping the mismatch
+# entirely. `postgres`/`redpanda`/`vault` have no such constraint (only
+# `server` itself, also on host networking, ever needs to reach them) —
+# each publishes its port bound to `127.0.0.1` explicitly instead, real
+# loopback-only exposure rather than every interface, with `server`'s own
+# `127.0.0.1:<port>` addressing completely unchanged either way. The
+# trade-off on the three still using it: host networking is a
+# Linux-native Docker feature; on Docker Desktop (Mac/Windows) run this
+# inside a Linux VM (WSL2 on Windows works well) rather than directly.
+#
+# Ports used (all bound to 127.0.0.1 only, never every interface):
+#   5173  web UI                     8080  server HTTP (git + REST API)
+#   2233  server SSH (git clone)     8081  Keycloak
+#   5432  Postgres                   8200  Vault (dev mode)
+#   9092  Kafka (Redpanda)
+#
+# Login: demo / Demo-Password-1! (seeded by ./demo/seed-demo-data.sh,
+# which the `seed` service below runs automatically on first start).
+
+services:
+  # pgvector/pgvector, not plain postgres -- db/changelogs/0028-commit-
+  # embedding.sql runs `CREATE EXTENSION IF NOT EXISTS vector`, which
+  # plain postgres:17 doesn't ship (found by hand: this exact gap slipped
+  # through earlier testing on this project's own dev machine only
+  # because its native Postgres install happens to have pgvector as a
+  # separate OS package, unrelated to any container image). Same
+  # postgres:17-compatible base, just with the extension pre-built in.
+  postgres:
+    image: docker.io/pgvector/pgvector:pg17
+    # Real Docker Hub feedback: `network_mode: host` put the dev creds
+    # (`platform`/`platform`, right below) on every interface of the
+    # host, not just loopback. Bound to loopback only via an explicit
+    # published port instead -- `server` (still on host networking, see
+    # that service's own note) reaches this exactly the same way it
+    # always did: `127.0.0.1:5432`.
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_USER: platform
+      POSTGRES_PASSWORD: platform
+      POSTGRES_DB: platform
+      PGPORT: "5432"
+    volumes:
+      - egp_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U platform -d platform -p 5432"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    # Real Docker Hub feedback: `server`/`web` already restart on their
+    # own after a host reboot, but the backing services they depend on
+    # didn't -- leaving a "the app is up but everything in it 500s"
+    # state indistinguishable from broken. Every long-lived service in
+    # this bundle now shares the same restart policy.
+    restart: unless-stopped
+
+  redpanda:
+    image: docker.io/redpandadata/redpanda:v26.1.2
+    # Real Docker Hub feedback: `network_mode: host` put this on every
+    # interface of the host, not just loopback -- on a home/office LAN
+    # that's a real, unauthenticated Kafka broker reachable by anyone on
+    # the same network. Bound to loopback only via an explicit published
+    # port instead (`--advertise-kafka-addr` already says `127.0.0.1`,
+    # so clients that connect via the published port get redirected right
+    # back to it, not to an unreachable in-container address). `server`
+    # (still on host networking, see that service's own note) reaches
+    # this exactly the same way it always did: `127.0.0.1:9092`.
+    ports:
+      - "127.0.0.1:9092:9092"
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=1G
+      - --overprovisioned
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=PLAINTEXT://0.0.0.0:9092
+      - --advertise-kafka-addr=PLAINTEXT://127.0.0.1:9092
+    volumes:
+      - egp_redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    # Deliberately still `network_mode: host`, unlike postgres/redpanda/
+    # vault below -- see this file's own top-of-file doc: the browser and
+    # `server` must reach Keycloak via the *exact same* literal
+    # `127.0.0.1:8081` address for JWT `iss` verification to work at all,
+    # and only host networking guarantees that without a second, riskier
+    # change to how the JWT issuer is checked.
+    network_mode: host
+    command: start-dev --import-realm --http-port=8081
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_HEALTH_ENABLED: "true"
+      # health/management interface -- separate from --http-port above,
+      # left at its own default (9000) since nothing else in this bundle
+      # uses that port.
+    volumes:
+      - ./keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:Z
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && grep -q '200' <&3",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    restart: unless-stopped
+
+  vault:
+    image: docker.io/hashicorp/vault:1.18
+    # Real Docker Hub feedback: a dev-mode Vault with a well-known fixed
+    # root token (`platform-dev-root-token`, right below) must never be
+    # reachable from outside this host -- loopback-only published port,
+    # same reasoning as `redpanda` above.
+    ports:
+      - "127.0.0.1:8200:8200"
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: platform-dev-root-token
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+      VAULT_ADDR: http://127.0.0.1:8200
+    healthcheck:
+      test: ["CMD", "vault", "status"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # Extracts the Postgres JDBC driver baked into the `server` image (at
+  # /liquibase-lib) into a shared volume -- the official
+  # liquibase/liquibase image bundles no driver for any database
+  # (scripts/migrate.sh's own doc; that script downloads one itself for
+  # local dev, which this mirrors via the image instead of a second
+  # network fetch).
+  extract-liquibase-lib:
+    image: docker.io/anatolse/entegit@sha256:485303b66710344c131058fd5dcdef1efd145237ea27edb02c370866358e4b47
+    network_mode: host
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["cp -a /liquibase-lib/. /out/"]
+    volumes:
+      - egp_liquibase_lib:/out
+    restart: "no"
+
+  # One-shot: applies db/changelogs/ via Liquibase's official image, the
+  # same real migration mechanism scripts/migrate.sh uses for local dev
+  # (see that script's own doc for why Liquibase, not sqlx migrate).
+  # Idempotent -- safe if this container is ever re-run.
+  migrate:
+    # Pinned, not `:latest` -- a floating tag here means migrations could
+    # start failing months from now against an incompatible Liquibase
+    # version with zero warning (real Docker Hub feedback). 5.0.3 is the
+    # exact version this project's own local dev migrations already run
+    # against and are verified to work with (`scripts/migrate.sh`'s own
+    # download), so this isn't a new, untested version.
+    image: docker.io/liquibase/liquibase:5.0.3
+    network_mode: host
+    depends_on:
+      postgres:
+        condition: service_healthy
+      extract-liquibase-lib:
+        condition: service_completed_successfully
+    volumes:
+      - ./db/changelogs:/liquibase/changelog:Z
+      - egp_liquibase_lib:/liquibase/lib
+    command:
+      - --changelog-file=changelog-master.xml
+      - --url=jdbc:postgresql://127.0.0.1:5432/platform
+      - --username=platform
+      - --password=platform
+      - update
+    restart: "no"
+
+  # One-shot: enables Vault's transit engine and creates the KEK
+  # SecretStore's KMS-envelope implementation wraps every secret under
+  # (see scripts/init-vault-transit.sh, which this mirrors -- run
+  # directly here instead of via `docker exec` since a one-shot service
+  # can reach vault's own HTTP API over the host network directly).
+  vault-init:
+    image: docker.io/hashicorp/vault:1.18
+    network_mode: host
+    depends_on:
+      vault:
+        condition: service_healthy
+    environment:
+      VAULT_ADDR: http://127.0.0.1:8200
+      VAULT_TOKEN: platform-dev-root-token
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        vault secrets list -format=json | grep -q '"transit/"' || vault secrets enable transit
+        vault write -f transit/keys/platform-secrets-kek
+        echo "vault transit ready"
+    restart: "no"
+
+  server:
+    image: docker.io/anatolse/entegit@sha256:485303b66710344c131058fd5dcdef1efd145237ea27edb02c370866358e4b47
+    network_mode: host
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      vault-init:
+        condition: service_completed_successfully
+    environment:
+      APP_BIND_ADDR: 0.0.0.0:8080
+      APP_SSH_BIND_ADDR: 0.0.0.0:2233
+      APP_DATABASE_URL: postgres://platform:platform@127.0.0.1:5432/platform
+      APP_KAFKA_BROKERS: 127.0.0.1:9092
+      APP_KEYCLOAK_JWKS_URL: http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs
+      APP_KEYCLOAK_EXPECTED_AUDIENCE: platform-api
+      APP_VAULT_ADDR: http://127.0.0.1:8200
+      APP_VAULT_TOKEN: platform-dev-root-token
+      APP_VAULT_TRANSIT_KEY_NAME: platform-secrets-kek
+      APP_GIT_CLONE_BASE_URL: http://127.0.0.1:8080
+      # Empty on purpose (AppConfig's own default: no restriction). This
+      # bundle has no reachable Kubernetes cluster for the agent-gateway
+      # sandbox-validation feature's isolated Job regardless -- see
+      # DEMO.md's "What's not included" section. Every other feature
+      # works normally. Set this (comma-separated) to restrict which
+      # images that feature may run, once a real cluster is wired in.
+      APP_VALIDATION_IMAGE_ALLOWLIST: "docker.io/alpine/git:latest,docker.io/library/rust:1.98.1-slim-trixie,docker.io/library/node:22-bookworm-slim"
+      # rmcp's own DNS-rebinding guard on POST /mcp: only these Host
+      # header values are accepted. Defaults to loopback-only, matching
+      # this bundle's own network_mode: host design (see this file's own
+      # top-of-file doc on why loopback addressing is used throughout).
+      # Reachable under any other name -- a real domain, a LAN IP, a
+      # port-forward -- add it here or every /mcp call fails with
+      # "rejected request with disallowed Host header", e.g.:
+      #   APP_MCP_ALLOWED_HOSTS="localhost,127.0.0.1,::1,my-server.example.com:8080" \
+      #     docker compose -f docker-compose.demo.yml up -d
+      APP_MCP_ALLOWED_HOSTS: "${APP_MCP_ALLOWED_HOSTS:-localhost,127.0.0.1,::1}"
+      # Semantic indexing is opt-in in the packaged demo until the local
+      # model bundle is provisioned. Set APP_INTELLIGENCE_ENABLED=true
+      # after placing the files described in DEMO.md.
+      APP_INTELLIGENCE_ENABLED: "${APP_INTELLIGENCE_ENABLED:-false}"
+      APP_INTELLIGENCE_BACKFILL_MODE: "${APP_INTELLIGENCE_BACKFILL_MODE:-off}"
+      APP_EMBEDDING_MODEL_DIR: /opt/platform/models/multilingual-e5-small
+    volumes:
+      - egp_repo_data:/data
+      # The model is never downloaded by the server. Mount a complete
+      # multilingual-e5-small bundle read-only; an empty default directory
+      # keeps the demo usable with intelligence disabled.
+      #
+      # Using the `:server-intelligence` image instead (model baked in, see
+      # Dockerfile's `runtime-intelligence` stage and DEMO.md)? Delete this
+      # line entirely -- a mount here, even of an empty directory, shadows
+      # the image's own baked-in bundle at the same path and reproduces the
+      # exact "failed to load the offline embedding model bundle" panic
+      # this volume exists to avoid in the first place.
+      - ${APP_EMBEDDING_MODEL_HOST_DIR:-./data/embedding-model}:/opt/platform/models/multilingual-e5-small:ro
+    # No container-level healthcheck: the runtime image is `FROM scratch`
+    # -- it does have a minimal BusyBox `sh` and a real `curl` (the git
+    # hooks need them, see Dockerfile's own doc), but no `HEALTHCHECK`
+    # mechanism reaches for either automatically, and hand-rolling one
+    # here would just be one more thing to keep in sync with the
+    # Dockerfile. `web`/`seed` below depend on `service_started` instead of
+    # `service_healthy`; `seed`'s own script polls `/healthz` itself
+    # before doing anything (see demo/seed-demo-data.sh), which is the
+    # real substitute for a `web` (a static SPA that only calls the API
+    # once the browser loads it, so it doesn't need the API to already be
+    # ready at the container's own boot time).
+    restart: unless-stopped
+
+  web:
+    image: docker.io/anatolse/entegit@sha256:ee1b8677a9e31694e3ad322c09a1fc62933c774287ddf59d3e9931e61e7763c4
+    network_mode: host
+    depends_on:
+      server:
+        condition: service_started
+    # Real Docker Hub feedback: these used to only be settable by
+    # rebuilding the image with different `--build-arg` values -- a
+    # self-hoster with only the published image had no source to rebuild
+    # from. `web/docker-entrypoint.sh` now generates a real
+    # `/config.json` from exactly these env vars at container start; the
+    # values below match this bundle's own real addresses (redundant
+    # with the entrypoint script's own defaults here, but explicit so
+    # this is the one place to change if you run the bundle behind a
+    # different address).
+    environment:
+      API_BASE_URL: http://127.0.0.1:8080
+      KEYCLOAK_ISSUER: http://127.0.0.1:8081/realms/platform
+      KEYCLOAK_CLIENT_ID: platform-web
+      SSH_CLONE_HOST: 127.0.0.1:2233
+    restart: unless-stopped
+
+  # One-shot: creates a real "demo" org, two real repositories (real
+  # commits, a feature branch, and an open merge request), and grants the
+  # Keycloak "demo" user Owner on all of it -- see demo/seed-demo-data.sh's
+  # own doc. Idempotent: does nothing if the "demo" org already exists
+  # (e.g. this container re-runs against an already-seeded volume).
+  #
+  # Plain Alpine, not the `server` image -- that one does carry `sh`,
+  # `curl`, and `git` (the git hooks need them), but not `jq`, and adding
+  # a JSON parser to the application's own runtime image just for this
+  # one-shot job isn't worth it when a normal Alpine + `apk add` does the
+  # job in a few seconds.
+  seed:
+    image: docker.io/library/alpine:3.20
+    network_mode: host
+    depends_on:
+      server:
+        condition: service_started
+    entrypoint: ["sh", "-c"]
+    command: ["apk add --no-cache curl jq git >/dev/null && sh /demo/seed-demo-data.sh"]
+    volumes:
+      - ./demo/seed-demo-data.sh:/demo/seed-demo-data.sh:ro,Z
+    restart: "no"
+
+volumes:
+  egp_postgres_data:
+  egp_redpanda_data:
+  egp_repo_data:
+  egp_liquibase_lib:
+

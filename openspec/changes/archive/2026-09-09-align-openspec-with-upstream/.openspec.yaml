@@ -1,0 +1,6 @@
+schema: spec-driven
+# Меняются конвенции репозитория и раскладка артефактов OpenSpec, а не поведение
+# системы, поэтому дельт спеки у этого change'а нет. Ровно тот случай, для
+# которого upstream и завёл этот ключ (docs/cli.md: "A change fails validation
+# unless it contains spec deltas OR declares skip_specs: true").
+skip_specs: true

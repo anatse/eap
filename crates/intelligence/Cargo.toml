@@ -1,0 +1,54 @@
+[package]
+name = "intelligence"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+common = { workspace = true }
+# Phase 7, 7D (`ARCHITECTURE.md` §4.13's rationale graph). The one real
+# new dependency the phase's own forbidden-edges note allows: walking
+# commit -> MR -> review -> task reference needs the four repository
+# traits `apps/server::AppState` already holds -- this crate takes them
+# as `Arc<dyn ...>`, the same "depend on the trait, not a concrete impl"
+# shape the rest of this workspace already uses.
+metadata = { workspace = true }
+# Phase 7, 7B (`ARCHITECTURE.md` §4.13/§6: "intelligence/ # Phase 7 —
+# code-intel graph..."). The real Sourcegraph-maintained SCIP protobuf
+# bindings, confirmed real/published via `cargo search` before
+# committing, then spiked live against a real `rust-analyzer scip` run
+# over this workspace's own `crates/git` before writing any of this
+# crate's own code (see `tasks/phase-7-context.md`).
+scip = "0.10"
+# Pinned to the exact version `scip`'s own Cargo.toml requires
+# (`=3.7.2`) -- `scip::types::Index` is a `protobuf`-crate (not `prost`)
+# generated message, so parsing its wire bytes needs this crate's own
+# `Message::parse_from_bytes`, not `prost::Message::decode`.
+protobuf = "=3.7.2"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "chrono", "macros"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+async-trait = "0.1"
+# Phase 7, 7C (`ARCHITECTURE.md` §4.13's Semantic Index: "Embedder +
+# VectorIndex traits"). Provider decided directly with the user
+# (2026-08-16): a local ONNX model, not an external API key -- confirmed
+# real/published via `cargo search`, then spiked live (a throwaway
+# `cargo run` against `EmbeddingModel::BGESmallENV15`) before writing any
+# of this crate's own code -- a real 384-dim embedding came back, the
+# same "spike before committing" discipline 7B's own SCIP work used.
+fastembed = "6"
+# Keep ONNX Runtime's process-global pool bounded and non-spinning for the
+# long-lived server; fastembed does not expose these session-wide controls.
+ort = "2.0.0-rc.13"
+tracing = "0.1"
+# The real, official pgvector Rust crate -- `sqlx` feature gives
+# `pgvector::Vector` a real `sqlx::Type`/`Encode`/`Decode` impl for
+# Postgres's own `vector` column type, so embeddings bind/read like any
+# other typed column rather than needing a hand-rolled text codec.
+pgvector = { version = "0.4", features = ["sqlx"] }
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+test-support = { workspace = true }
+tokio = { version = "1", features = ["rt", "macros"] }

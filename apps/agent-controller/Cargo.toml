@@ -1,0 +1,39 @@
+[package]
+name = "agent-controller"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["controller"]
+controller = ["dep:rdbroker"]
+
+[dependencies]
+adapter-contracts = { workspace = true }
+agent-controller-core = { package = "agent-controller-core", path = "../../crates/agent-controller" }
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+futures-util = "0.3"
+anyhow = "1"
+axum = "0.8"
+k8s-openapi = { version = "0.24", features = ["latest"] }
+model-core = { workspace = true }
+kube = { version = "0.99", default-features = false, features = ["client", "rustls-tls"] }
+rdbroker = { package = "rdkafka", version = "0.39", features = ["tokio"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "query", "form"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "process", "fs", "net"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+# The shared contract suite every AgentRuntime implementation passes (REQ-ART-003).
+adapter-contracts = { workspace = true, features = ["contract-suite"] }
+# The worker's failure classes are checked against the list the platform accepts, not a copy of it.
+metadata = { path = "../../crates/metadata" }
+# The in-memory Kubernetes API of the recovery tests is reached by a kube client, which needs a process-level TLS provider even for http.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }

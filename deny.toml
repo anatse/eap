@@ -1,0 +1,346 @@
+# This template contains all of the possible sections and their default values
+
+# Note that all fields that take a lint level have these possible values:
+# * deny - An error will be produced and the check will fail
+# * warn - A warning will be produced, but the check will not fail
+# * allow - No warning or error will be produced, though in some cases a note
+# will be
+
+# The values provided in this template are the default values that will be used
+# when any section or field is not specified in your own configuration
+
+# Root options
+
+# The graph table configures how the dependency graph is constructed and thus
+# which crates the checks are performed against
+[graph]
+# If 1 or more target triples (and optionally, target_features) are specified,
+# only the specified targets will be checked when running `cargo deny check`.
+# This means, if a particular package is only ever used as a target specific
+# dependency, such as, for example, the `nix` crate only being used via the
+# `target_family = "unix"` configuration, that only having windows targets in
+# this list would mean the nix crate, as well as any of its exclusive
+# dependencies not shared by any other crates, would be ignored, as the target
+# list here is effectively saying which targets you are building for.
+targets = [
+    # The triple can be any string, but only the target triples built in to
+    # rustc (as of 1.40) can be checked against actual config expressions
+    #"x86_64-unknown-linux-musl",
+    # You can also specify which target_features you promise are enabled for a
+    # particular target. target_features are currently not validated against
+    # the actual valid features supported by the target architecture.
+    #{ triple = "wasm32-unknown-unknown", features = ["atomics"] },
+]
+# When creating the dependency graph used as the source of truth when checks are
+# executed, this field can be used to prune crates from the graph, removing them
+# from the view of cargo-deny. This is an extremely heavy hammer, as if a crate
+# is pruned from the graph, all of its dependencies will also be pruned unless
+# they are connected to another crate in the graph that hasn't been pruned,
+# so it should be used with care. The identifiers are [Package ID Specifications]
+# (https://doc.rust-lang.org/cargo/reference/pkgid-spec.html)
+#exclude = []
+# If true, metadata will be collected with `--all-features`. Note that this can't
+# be toggled off if true, if you want to conditionally enable `--all-features` it
+# is recommended to pass `--all-features` on the cmd line instead
+all-features = false
+# If true, metadata will be collected with `--no-default-features`. The same
+# caveat with `all-features` applies
+no-default-features = false
+# If set, these feature will be enabled when collecting metadata. If `--features`
+# is specified on the cmd line they will take precedence over this option.
+#features = []
+
+# The output table provides options for how/if diagnostics are outputted
+[output]
+# When outputting inclusion graphs in diagnostics that include features, this
+# option can be used to specify the depth at which feature edges will be added.
+# This option is included since the graphs can be quite large and the addition
+# of features from the crate(s) to all of the graph roots can be far too verbose.
+# This option can be overridden via `--feature-depth` on the cmd line
+feature-depth = 1
+
+# This section is considered when running `cargo deny check advisories`
+# More documentation for the advisories section can be found here:
+# https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
+[advisories]
+# The path where the advisory databases are cloned/fetched into
+#db-path = "$CARGO_HOME/advisory-dbs"
+# The url(s) of the advisory databases to use
+#db-urls = ["https://github.com/rustsec/advisory-db"]
+# A list of advisory IDs to ignore. Note that ignored advisories will still
+# output a note when they are encountered.
+# Триаж (2026-09-11), по реальному прогону `cargo deny check advisories`
+# на этой рабочей области после обновления зависимостей (Phase 2). Каждая
+# запись -- разобранная находка, а не скопированный шаблон. Дата триажа
+# указана в каждой записи -- эти решения устаревают вместе с
+# advisory-базой и подлежат переоценке, а не разовому закрытию навсегда.
+ignore = [
+    # RUSTSEC-2024-0436 -- крейт `paste` архивирован автором, "no longer
+    # maintained". Приходит глубоко транзитивно через обработку изображений
+    # у `fastembed` (pulp/exr/rav1e/tokenizers -> image -> fastembed ->
+    # intelligence) -- не прямая зависимость этой рабочей области, и
+    # `fastembed` сам не даёт способа подменить эту цепочку без патча
+    # upstream. Официальной безопасной замены с сохранением API нет
+    # ("No safe upgrade is available" в самом advisory); `pastey` -- это
+    # форк с несовместимым путём миграции для каждого промежуточного
+    # крейта, не наша работа чинить чужую зависимость. Переоценить при
+    # следующем обновлении `fastembed`.
+    { id = "RUSTSEC-2024-0436", reason = "транзитивная через fastembed (обработка изображений), нет upstream-фикса; переоценить при обновлении fastembed" },
+
+    # RUSTSEC-2023-0071 -- Marvin Attack, таймингова утечка приватного
+    # ключа через недоконстантно-временную реализацию RSA в крейте `rsa`.
+    # Приходит через `russh` (реальный, боевой SSH-транспорт этого
+    # сервера, apps/server/src/ssh_server.rs). Проверено вживую (не
+    # предположение): собственный host key сервера генерируется как
+    # `PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)`
+    # (ssh_server.rs:52) -- RSA не используется и не может быть уязвим на
+    # стороне сервера, приватного RSA-ключа у сервера просто нет.
+    # Единственный путь, где `rsa` реально работает -- проверка (не
+    # создание) подписи клиентского публичного ключа при аутентификации
+    # (ssh_keys.rs::PublicKey::from_openssh принимает любой алгоритм, в
+    # т.ч. RSA, если клиент его пришлёт) -- операция verify, не
+    # приватно-ключевая операция сервера, так что тайминговая утечка (если
+    # она вообще применима к verify, а не только к sign/decrypt) касалась
+    # бы приватного ключа САМОГО КЛИЕНТА, а не этого сервера. Официального
+    # фикса нет ("No safe upgrade is available"). Полный отказ от RSA
+    # сломал бы совместимость с реальными git-клиентами на RSA-ключах --
+    # сознательный компромисс, не молчаливое игнорирование; заведена
+    # отдельная задача на рассмотрение (см. CORS/UI-approve задачи этой же
+    # сессии).
+    { id = "RUSTSEC-2023-0071", reason = "через russh; собственный host key сервера -- Ed25519, не RSA (ssh_server.rs:52); rsa участвует только в verify чужой подписи, не в операциях с приватным ключом сервера; нет upstream-фикса" },
+
+    # RUSTSEC-2025-0134 -- `rustls-pemfile` архивирован, репозиторий
+    # заброшен с августа 2025. Реальная прямая зависимость (не
+    # транзитивная) -- apps/server/Cargo.toml использует её для загрузки
+    # сохранённого cert/key обратно из PEM (server_tls.rs). Настоящей
+    # уязвимости нет, только статус "не поддерживается". Официальная
+    # рекомендация advisory -- мигрировать на `PemObject` trait из
+    # `rustls-pki-types` напрямую (уже используется этим же крейтом как
+    # транзитивная база), но это реальная миграция кода, а не замена
+    # версии в Cargo.toml -- вне рамок этой (Phase 3) сессии, оставлено
+    # как отдельная задача на будущее.
+    { id = "RUSTSEC-2025-0134", reason = "архивирован, но не уязвим -- прямая зависимость apps/server (server_tls.rs); миграция на rustls-pki-types::PemObject -- отдельная задача, не входит в Phase 3" },
+
+    # RUSTSEC-2026-0249 -- `smartstring` архивирован владельцем 2026-05-03.
+    # Транзитивная через `rhai` (скриптовый движок `casbin`, наш
+    # авторизационный движок в crates/auth) -- не прямая зависимость,
+    # решение о замене `smartstring` принимает `rhai`, не мы. Нет
+    # официального фикса на момент триажа.
+    { id = "RUSTSEC-2026-0249", reason = "транзитивная через rhai (casbin -> auth), нет upstream-фикса, решение не за этим репозиторием" },
+
+    # RUSTSEC-2026-0253 -- `cargo deny` (informational = "unsound", не
+    # блокирует по умолчанию) НЕ показал эту находку сам, `cargo audit`
+    # (отдельный прогон, та же advisory-db) показал. Добавлена здесь явно,
+    # чтобы триаж был согласован между обоими инструментами, а не полагался
+    # на то, что один из них молчит. `LruCache::pop()` в крейте `lru`
+    # 0.16.4 не panic-safe (use-after-free при панике в Drop ключа во
+    # время pop) -- транзитивная через `tantivy` (наш движок полнотекстового
+    # поиска, crates/search). Реальный фикс существует (lru >= 0.18.2), но
+    # `cargo update -p lru` не может до него дотянуться -- это мажорный
+    # (0.16 -> 0.18) скачок, ограниченный версией `lru`, которую объявляет
+    # сама `tantivy` 0.26 (последняя реальная версия tantivy на момент
+    # триажа), а не нами напрямую. Форсировать через `[patch.crates-io]`
+    # означало бы тестировать `tantivy` против версии `lru`, на которой она
+    # сама не тестировалась -- больший риск, чем нынешняя узкая находка
+    # (нужна паника именно в Drop конкретного типа ключа посреди pop()).
+    # Переоценить при следующем обновлении `tantivy`.
+    { id = "RUSTSEC-2026-0253", reason = "транзитивная через tantivy; фикс есть (lru>=0.18.2), но tantivy 0.26 сама ограничивает диапазон lru; переоценить при обновлении tantivy" },
+]
+# If this is true, then cargo deny will use the git executable to fetch advisory database.
+# If this is false, then it uses a built-in git library.
+# Setting this to true can be helpful if you have special authentication requirements that cargo-deny does not support.
+# See Git Authentication for more information about setting up git authentication.
+#git-fetch-with-cli = true
+
+# This section is considered when running `cargo deny check licenses`
+# More documentation for the licenses section can be found here:
+# https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html
+[licenses]
+# Триаж (2026-09-11): собран из реального прогона `cargo deny check licenses`
+# по этой рабочей области, не скопирован из шаблона. Каждая лицензия ниже
+# реально встречается у какой-то (транзитивной) зависимости.
+#
+# BUSL-1.1 -- это лицензия самого проекта (все локальные крейты workspace'а),
+# разрешена явно, а не через `allow-workspace`, чтобы список был явным и
+# самодостаточным.
+#
+# Сознательно НЕ в списке: GPL-2.0-only, LGPL-2.1-or-later. Обе встречаются
+# только у зависимостей, чьё поле `license` -- это SPDX-выражение с OR,
+# где есть и permissive-альтернатива (`ittapi`/`ittapi-sys`, транзитивные
+# через wasmtime: "... OR GPL-2.0-only OR LGPL-2.1-or-later", закрывается
+# уже разрешённым BSD-3-Clause; `r-efi`: "MIT OR Apache-2.0 OR
+# LGPL-2.1-or-later", закрывается уже разрешённым MIT) -- то есть реального
+# copyleft-обязательства нет ни у одной зависимости этой рабочей области,
+# и это осознанный выбор: не открывать дверь copyleft-лицензиям на будущее
+# только потому что первая же проверка случайно закрылась бы через OR.
+# Если когда-нибудь появится зависимость БЕЗ permissive-альтернативы в её
+# `license`-выражении -- это должно остановить `cargo deny check`, а не
+# тихо пройти.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    # "Apache-2.0 WITH LLVM-exception" -- отдельная запись обязательна: SPDX
+    # `WITH`-исключение не покрывается голой записью "Apache-2.0" выше.
+    # Реально встречается у нескольких `wasmtime-internal-*` (LLVM-based
+    # кодогенерация в cranelift), транзитивных через `wasmtime` -> `plugin`.
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "BUSL-1.1",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "NCSA",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# The confidence threshold for detecting a license from license text.
+# The higher the value, the more closely the license text must be to the
+# canonical license text of a valid SPDX license file.
+# [possible values: any between 0.0 and 1.0].
+confidence-threshold = 0.8
+# Allow 1 or more licenses on a per-crate basis, so that particular licenses
+# aren't accepted for every possible crate as with the normal allow list
+exceptions = [
+    # Each entry is the crate and version constraint, and its specific allow
+    # list
+    #{ allow = ["Zlib"], crate = "adler32" },
+]
+
+# Some crates don't have (easily) machine readable licensing information,
+# adding a clarification entry for it allows you to manually specify the
+# licensing information
+#[[licenses.clarify]]
+# The package spec the clarification applies to
+#crate = "ring"
+# The SPDX expression for the license requirements of the crate
+#expression = "MIT AND ISC AND OpenSSL"
+# One or more files in the crate's source used as the "source of truth" for
+# the license expression. If the contents match, the clarification will be used
+# when running the license check, otherwise the clarification will be ignored
+# and the crate will be checked normally, which may produce warnings or errors
+# depending on the rest of your configuration
+#license-files = [
+# Each entry is a crate relative path, and the (opaque) hash of its contents
+#{ path = "LICENSE", hash = 0xbd0eed23 }
+#]
+
+[licenses.private]
+# If true, ignores workspace crates that aren't published, or are only
+# published to private registries.
+# To see how to mark a crate as unpublished (to the official registry),
+# visit https://doc.rust-lang.org/cargo/reference/manifest.html#the-publish-field.
+ignore = false
+# One or more private registries that you might publish crates to, if a crate
+# is only published to private registries, and ignore is true, the crate will
+# not have its license(s) checked
+registries = [
+    #"https://sekretz.com/registry
+]
+
+# This section is considered when running `cargo deny check bans`.
+# More documentation about the 'bans' section can be found here:
+# https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html
+[bans]
+# Lint level for when multiple versions of the same crate are detected
+multiple-versions = "warn"
+# Lint level for when a crate version requirement is `*`
+wildcards = "allow"
+# The graph highlighting used when creating dotgraphs for crates
+# with multiple versions
+# * lowest-version - The path to the lowest versioned duplicate is highlighted
+# * simplest-path - The path to the version with the fewest edges is highlighted
+# * all - Both lowest-version and simplest-path are used
+highlight = "all"
+# The default lint level for `default` features for crates that are members of
+# the workspace that is being checked. This can be overridden by allowing/denying
+# `default` on a crate-by-crate basis if desired.
+workspace-default-features = "allow"
+# The default lint level for `default` features for external crates that are not
+# members of the workspace. This can be overridden by allowing/denying `default`
+# on a crate-by-crate basis if desired.
+external-default-features = "allow"
+# List of crates that are allowed. Use with care!
+allow = [
+    #"ansi_term@0.11.0",
+    #{ crate = "ansi_term@0.11.0", reason = "you can specify a reason it is allowed" },
+]
+# If true, workspace members are automatically allowed even when using deny-by-default
+# This is useful for organizations that want to deny all external dependencies by default
+# but allow their own workspace crates without having to explicitly list them
+allow-workspace = false
+# List of crates to deny
+deny = [
+    #"ansi_term@0.11.0",
+    #{ crate = "ansi_term@0.11.0", reason = "you can specify a reason it is banned" },
+    # Wrapper crates can optionally be specified to allow the crate when it
+    # is a direct dependency of the otherwise banned crate
+    #{ crate = "ansi_term@0.11.0", wrappers = ["this-crate-directly-depends-on-ansi_term"] },
+]
+
+# List of features to allow/deny
+# Each entry the name of a crate and a version range. If version is
+# not specified, all versions will be matched.
+#[[bans.features]]
+#crate = "reqwest"
+# Features to not allow
+#deny = ["json"]
+# Features to allow
+#allow = [
+#    "rustls",
+#    "__rustls",
+#    "__tls",
+#    "hyper-rustls",
+#    "rustls",
+#    "rustls-pemfile",
+#    "rustls-tls-webpki-roots",
+#    "tokio-rustls",
+#    "webpki-roots",
+#]
+# If true, the allowed features must exactly match the enabled feature set. If
+# this is set there is no point setting `deny`
+#exact = true
+
+# Certain crates/versions that will be skipped when doing duplicate detection.
+skip = [
+    #"ansi_term@0.11.0",
+    #{ crate = "ansi_term@0.11.0", reason = "you can specify a reason why it can't be updated/removed" },
+]
+# Similarly to `skip` allows you to skip certain crates during duplicate
+# detection. Unlike skip, it also includes the entire tree of transitive
+# dependencies starting at the specified crate, up to a certain depth, which is
+# by default infinite.
+skip-tree = [
+    #"ansi_term@0.11.0", # will be skipped along with _all_ of its direct and transitive dependencies
+    #{ crate = "ansi_term@0.11.0", depth = 20 },
+]
+
+# This section is considered when running `cargo deny check sources`.
+# More documentation about the 'sources' section can be found here:
+# https://embarkstudios.github.io/cargo-deny/checks/sources/cfg.html
+[sources]
+# Lint level for what to happen when a crate from a crate registry that is not
+# in the allow list is encountered
+unknown-registry = "warn"
+# Lint level for what to happen when a crate from a git repository that is not
+# in the allow list is encountered
+unknown-git = "warn"
+# List of URLs for allowed crate registries. Defaults to the crates.io index
+# if not specified. If it is specified but empty, no registries are allowed.
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# List of URLs for allowed Git repositories
+allow-git = []
+
+[sources.allow-org]
+# github.com organizations to allow git sources for
+github = []
+# gitlab.com organizations to allow git sources for
+gitlab = []
+# bitbucket.org organizations to allow git sources for
+bitbucket = []

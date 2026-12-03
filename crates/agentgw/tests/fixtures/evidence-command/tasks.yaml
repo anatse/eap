@@ -1,0 +1,19 @@
+tasks:
+  - id: controller
+    type: test
+    command: ["cargo", "test", "-p", "agent-controller"]
+    paths: ["apps/agent-controller/**", "crates/spec/**"]
+    list: ["cargo", "test", "-p", "agent-controller", "--", "--list"]
+    filter:
+      argv: ["cargo", "test", "-p", "agent-controller", "--", "--exact", "{test}"]
+      name: identifier
+  - id: web
+    type: test
+    command: ["npx", "--no-install", "vitest", "run"]
+    paths: ["web/**"]
+  - id: lint
+    type: lint
+    command: ["cargo", "clippy"]
+  - id: no-paths
+    type: test
+    command: ["cargo", "test", "-p", "other"]
