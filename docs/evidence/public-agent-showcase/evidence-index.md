@@ -10,7 +10,9 @@
 | Исправление оракула | `8d5a279aabd6dc328eec23118bbea202e8009c3d` |
 | Ветка PR | `docs/verified-agent-showcase` |
 | Платформа | `79d010a6af2ca869c815554fa55633eb43bfb78c` |
-| Validation image | `rust-validation:1.98.1-cargo-cache` (Gate A); showcase-validator digest фиксируется в Gate B0 |
+| Validation image (Gate A) | `rust-validation:1.98.1-cargo-cache` |
+| Showcase-validator (Gate B0) | digest `sha256:945b405740ed0e6fbf46bcb765f5c1c163c911dc30b540351f68eb54631d43d2`; платформенный запуск BLOCKED allowlist |
+| Demo repo / negative MR | `d3b25498-a149-4f0c-a2bb-812f52cc2573`; MR `1f05a475-6a27-4fcd-b60e-7574881cdd3d`, SHA `7fe6487…`, check `8fee30ef…` |
 | Rust в image | 1.98.1 |
 | Oracle (после фикса) | `demo/acceptance/session_authentication.rs`, sha256 `368ce394884b6a7942ca615c760d73fc7d9ac09e2adfe2ce0431189b68400be9` |
 | Baseline candidate | `demo/fixtures/agent-showcase/src/auth/session.rs`, sha256 `91ba548facde5f8d3fd326f382dc5a7a7570e9983d6b3cacd520a4109e50d08f` |
@@ -21,6 +23,7 @@
 | MCP | 224 run'а `opencode` (agent) за 7 дней |
 | Managed | controller работает; 17 managed-run'ов за 7 дней |
 | Токены | 9 419 из 9 474 usage-событий; денежный cost не заполнен |
+| Gate B0 | `gate-b0-report.md` — B0.1/B0.2 PASS, B0.3/B0.4 BLOCKED allowlist, B0.5 BLOCKED |
 
 Доказательства, которые **не** получены и не должны упоминаться как готовые: живой прогон агентов,
 отказ гейта на реальном кандидате, GREEN на результате агента, видео и скриншоты Gate C.
