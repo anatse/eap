@@ -1,7 +1,7 @@
 # GitHub About
 
-Description: Git hosting with OpenSpec requirements, agent work, and verifiable merge requests.
+Description: Run engineering agents in your own environment with scoped access and verifiable results.
 
 Website: https://hub.docker.com/r/anatolse/entegit
 
-Topics: git, openspec, code-review, devops, ai-agents
+Topics: ai-agents, openspec, devops, code-review, mcp
