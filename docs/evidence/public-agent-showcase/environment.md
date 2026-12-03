@@ -10,11 +10,11 @@
 | Процесс | release `server` перезапущен на этом SHA 2026-12-03 |
 | MCP | сервер `/mcp` отвечает; текущая сессия использует `enterprise-git-platform` tools |
 | Внешний MCP-путь | 224 run'а `opencode` с agent-токеном за 7 дней; 71 run `codex` с human-токеном |
-| Managed path | 2 пода `agent-controller` Running; 17 managed-run'ов за 7 дней, 2 completed |
-| Kubernetes | узел `fedora`, v1.35.1, containerd 2.4.2 |
-| Validation namespace | `ci-jobs` существует; NetworkPolicy default-deny egress |
-| Validation image | `rust-validation:1.98.1-cargo-cache`, image ID `sha256:c1f0464d2ea1bc8c6273b642dd69b5d38c32de0c844558c7593bbc892fc8f5ed`, 5.99 GB в containerd |
-| Rust в image | `rustc 1.98.1 (48a229cea 2026-09-01)`, проверено Job'ом `gate-a-probe` |
+| Managed path | managed controller работает; 17 managed-run'ов за 7 дней, 2 completed |
+| Kubernetes | изолированный кластер стенда, validation Jobs доступны |
+| Validation isolation | отдельное пространство имён с default-deny egress |
+| Validation image | `rust-validation:1.98.1-cargo-cache`; точный digest фиксируется для showcase-validator в Gate B0 |
+| Rust в image | `rustc 1.98.1`, проверено запуском Job |
 | Host Rust (для ревью) | `rustc 1.100.1`, edition 2024 поддерживается |
 
 ## Модели и профили

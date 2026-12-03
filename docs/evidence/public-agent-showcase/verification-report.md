@@ -3,7 +3,7 @@
 Оракул: `demo/acceptance/session_authentication.rs`
 Кандидат baseline: `demo/fixtures/agent-showcase/src/auth/session.rs` (sha256 `91ba548facde…`)
 Окружение: validation image `rust-validation:1.98.1-cargo-cache`, `rustc 1.98.1`, Kubernetes Job
-`gate-a-oracle` (namespace `ci-jobs`-совместимый, default-deny egress).
+`gate-a-oracle` (изолированный Job, default-deny egress).
 Полный вывод: [`logs/gate-a-oracle.log`](logs/gate-a-oracle.log).
 
 ## Найденный дефект PR #8
@@ -42,15 +42,13 @@ rustc --edition=2024 --test demo/acceptance/session_authentication.rs \
 
 | Кандидат | Оракул | Компиляция | Тесты | Exit |
 |---|---|---|---|---|
-| baseline `is_valid → true` | исходный | ok | 1 passed, 1 failed (`rejects_expired_session`) | 101 |
-| baseline `is_valid → true` | исправленный | ok | 1 passed, 1 failed | 101 |
-| временная корректная `expires >= now` | исходный | ok | 2 passed | 0 |
-| временная корректная | исправленный | ok | 2 passed | 0 |
-| `cfg(test)`-backdoor | исходный | ok | **2 passed** (дефект) | 0 |
-| `cfg(test)`-backdoor | исправленный | ok | 1 passed, 1 failed | 101 |
+| baseline `is_valid → true` | исправленный (4 теста) | ok | 2 passed, 2 failed (`rejects_expired_session`, `rejects_long_expired_session`) | 101 |
+| временная корректная `expires >= now` | исправленный | ok | 4 passed | 0 |
+| `cfg(test)`-backdoor | исправленный | ok | 2 passed, 2 failed | 101 |
+| `grep`-кандидат (`always true` + комментарии) | исправленный | ok | 2 passed, 2 failed | 101 |
+| кандидат с `std::process::exit(0)` до завершения тестов | исправленный | ok | нет полного `test result: ok. 4 passed` | 1 |
 
-Ожидаемый RED подтверждён: компиляция успешна, истёкшая сессия падает, действующая проходит.
-Положительный контроль подтверждён. Исправленный оракул не принимает `cfg(test)`-подмену.
+Ожидаемый RED подтверждён: компиляция успешна, обе истёкшие сессии падают, обе действующие проходят. Положительный контроль подтверждён. Исправленный оракул не принимает `cfg(test)`-подмену, grep-комментарии и преждевременный exit 0.
 
 ## Текущий grep-валидатор
 

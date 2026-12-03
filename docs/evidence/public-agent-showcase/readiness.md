@@ -35,14 +35,14 @@
 | A1. Воспроизводимость инструкции | Прогон в точном validation image даёт те же RED/GREEN; инструкция обновлена под сборку без `cfg(test)` | `verification-report.md` | PASS |
 | A2. Версия и SHA платформы | `79d010a6`, master; сервер перезапущен на этом SHA | `git rev-parse HEAD` стенда | PASS |
 | A2. MCP | Внешний MCP-путь используется: 224 run'а `opencode` с agent-токеном за 7 дней; текущая сессия пишет через MCP | `agent_run` | PASS |
-| A2. Managed workers | 2 пода `agent-controller`; за 7 дней 17 managed-run'ов, 2 completed (explore и propose), остальные failed/cancelled | `kubectl`, `agent_run` | PASS с ограничением |
-| A2. Kubernetes Jobs | Узел `fedora` v1.35.1, containerd; namespace `ci-jobs` существует и имеет default-deny egress | `kubectl get ns/networkpolicy` | PASS |
+| A2. Managed workers | controller работает; за 7 дней 17 managed-run'ов, 2 completed (explore и propose), остальные failed/cancelled | `agent_run` | PASS с ограничением |
+| A2. Kubernetes Jobs | изолированный кластер стенда; validation Jobs и default-deny egress доступны | проверка Job | PASS |
 | A2. Модели и профили | `deepseek-v4-flash`: propose и coding admitted; coding admitted также `ab-flash-compiled`, `ab-flash-legacy`, `qwen38-27b`, `qwen-coder`; 14 профилей ready | `catalog_role_admission`, `catalog_entity` | PASS |
-| A2. Validation image | `rust-validation:1.98.1-cargo-cache` присутствует в containerd (image ID `sha256:c1f0464d…`, 5.99 GB); `rustc 1.98.1` проверен запуском Job | `crictl inspecti`, `logs/gate-a-oracle.log` | PASS |
+| A2. Validation image | `rust-validation:1.98.1-cargo-cache` доступен стенду; `rustc 1.98.1` проверен запуском Job | `logs/gate-a-oracle.log` | PASS |
 | A2. Привязка к SHA | `validation_execution.implementation_sha` + Check Run `(repo, sha, context)`; последний успешный полный прогон `58daaeb4` на `629ae75`, провал `e7ae20cf` на `412e51a` | `validation_execution`, `check_run` | PASS |
 | A2. Evidence gates | Merge gate требует required checks; evidence binding задач — `.platform/tasks.yaml`; `agent/validate` может быть required-контекстом | `merge_gate`, `.platform/tasks.yaml` контракт | PASS, конфигурация демо ещё не создана |
 | A2. Учёт расхода | Токены есть: 9 419 из 9 474 usage-событий, 465 run'ов; денежный `reported_cost_micros` — 0 из 313 run'ов за 7 дней | `deployment_token_usage_event`, `agent_run` | PASS с ограничением |
-| A3. RED | Компиляция успешна; `rejects_expired_session` FAILED, `accepts_current_session` ok; exit 101 | `logs/gate-a-oracle.log` | PASS |
+| A3. RED | Компиляция успешна; оба `rejects_*` FAILED, оба `accepts_*` ok; exit 101 | `logs/gate-a-oracle.log` | PASS |
 | A3. Положительный контроль | Временная корректная реализация: 2/2 passed, exit 0 | `logs/gate-a-oracle.log` | PASS |
 | A3. Подмена через `cfg(test)` | Исходный оракул: больной кандидат 2/2 passed; после фикса: RED, exit 101 | `logs/gate-a-oracle.log` | PASS после фикса |
 
