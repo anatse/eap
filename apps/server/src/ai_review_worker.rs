@@ -452,9 +452,20 @@ async fn drain_managed_process(
         let position = i16::try_from(position)
             .map_err(|_| Error::Other("AI review stage has too many reviewer profiles".to_owned()))?;
         let (binding, task) = ensure_process_task(
-            deps, run, mr, &process, run.current_stage,
-            AiReviewProcessTaskKind::Reviewer, position, *profile_id, rendered_diff, "",
-        ).await?;
+            deps,
+            ProcessTaskContext {
+                run,
+                mr,
+                process: &process,
+                stage: run.current_stage,
+                kind: AiReviewProcessTaskKind::Reviewer,
+                position,
+                profile_id: *profile_id,
+                rendered_diff,
+                reviewer_summary: "",
+            },
+        )
+        .await?;
         if task.status != AgentTaskStatus::Done {
             reviewers_pending = true;
             if stage.mode == AiReviewSequenceMode::Sequential { break; }
@@ -475,10 +486,20 @@ async fn drain_managed_process(
         .map(|(position, result)| format!("Reviewer {position}:\n{result}"))
         .collect::<Vec<_>>().join("\n\n");
     let (supervisor, supervisor_task) = ensure_process_task(
-        deps, run, mr, &process, run.current_stage,
-        AiReviewProcessTaskKind::Supervisor, 0, process.supervisor_profile_id,
-        rendered_diff, &reviewer_summary,
-    ).await?;
+        deps,
+        ProcessTaskContext {
+            run,
+            mr,
+            process: &process,
+            stage: run.current_stage,
+            kind: AiReviewProcessTaskKind::Supervisor,
+            position: 0,
+            profile_id: process.supervisor_profile_id,
+            rendered_diff,
+            reviewer_summary: &reviewer_summary,
+        },
+    )
+    .await?;
     if supervisor_task.status != AgentTaskStatus::Done {
         return defer_run(deps, run).await;
     }
@@ -508,11 +529,33 @@ async fn drain_managed_process(
     }
 }
 
+struct ProcessTaskContext<'a> {
+    run: &'a AiReviewRun,
+    mr: &'a metadata::MergeRequest,
+    process: &'a AiReviewProcess,
+    stage: i16,
+    kind: AiReviewProcessTaskKind,
+    position: i16,
+    profile_id: uuid::Uuid,
+    rendered_diff: &'a str,
+    reviewer_summary: &'a str,
+}
+
 async fn ensure_process_task(
-    deps: &AiReviewWorkerDeps<'_>, run: &AiReviewRun, mr: &metadata::MergeRequest,
-    process: &AiReviewProcess, stage: i16, kind: AiReviewProcessTaskKind, position: i16,
-    profile_id: uuid::Uuid, rendered_diff: &str, reviewer_summary: &str,
+    deps: &AiReviewWorkerDeps<'_>,
+    context: ProcessTaskContext<'_>,
 ) -> Result<(AiReviewProcessTask, metadata::AgentTask), Error> {
+    let ProcessTaskContext {
+        run,
+        mr,
+        process,
+        stage,
+        kind,
+        position,
+        profile_id,
+        rendered_diff,
+        reviewer_summary,
+    } = context;
     let existing = deps.process_tasks.list_stage(run.id, stage).await?.into_iter()
         .find(|task| task.kind == kind && task.position == position);
     let task_id = existing.as_ref().map_or_else(
