@@ -58,14 +58,19 @@ impl AgentGateway {
             .map_err(|error| McpError::internal_error(format!("failed to read this run's process task: {error}"), None))?
             .ok_or_else(|| McpError::invalid_request("this run is not a reviewer task of an AI review", None))?;
         let run_identity: Option<(Uuid, Uuid, String, i64)> = sqlx::query_as(
-            "SELECT repo_id, mr_id, head_sha, generation FROM ai_review_run WHERE id = $1",
+            "SELECT r.repo_id, r.mr_id, r.head_sha, r.generation
+             FROM ai_review_run r
+             JOIN context_pack p ON p.id = $2 AND p.run_id = $3 AND p.manifest = r.context_manifest
+             WHERE r.id = $1 AND r.context_blocker IS NULL AND r.state IN ('queued', 'running')",
         )
         .bind(task.review_run_id)
+        .bind(run.context_pack_id)
+        .bind(run.id)
         .fetch_optional(&self.db_pool)
         .await
         .map_err(|error| McpError::internal_error(format!("failed to resolve this process task's review run: {error}"), None))?;
         let Some((job_repo, mr_id, head_sha, generation)) = run_identity else {
-            return Err(McpError::invalid_request("this process task's review run no longer exists", None));
+            return Err(McpError::invalid_request("this process task has no active review with a complete Context Pack", None));
         };
         if job_repo != repo_id.as_uuid() {
             return Err(McpError::invalid_request("this process task belongs to another repository", None));

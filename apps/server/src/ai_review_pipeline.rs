@@ -351,7 +351,7 @@ async fn call(
     request: &Value,
     deadline: Instant,
 ) -> Result<String, AiReviewFailure> {
-    let (redacted, redacted_values) = crate::ai_review_redaction::redact_request(request)
+    let (redacted, redacted_values) = agent_controller_core::review_redaction::redact_request(request)
         .map_err(|_| AiReviewFailure::RedactionUnavailable)?;
     match timeout_at(
         deadline,

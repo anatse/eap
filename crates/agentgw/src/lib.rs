@@ -1971,7 +1971,7 @@ pub fn change_scope_file(repositories: &[RepoId]) -> String {
 }
 
 /// What a read-only AI reviewer may call (`managed-mr-ai-review`): read the repository and the
-/// specification, search, checkpoint its own loop and report. It never writes git, opens or merges a
+/// specification, search and report. It never writes git, opens or merges a
 /// merge request, comments, claims a task or decides anything. The list is applied by the platform
 /// from the task's `reviewer` tag, so a profile naming `*` cannot widen it.
 const REVIEW_RUN_TOOLS: &[&str] = &[
@@ -1979,7 +1979,7 @@ const REVIEW_RUN_TOOLS: &[&str] = &[
     "list_capabilities", "get_requirement", "search_commits", "explain_commit",
     "find_code_references", "search_code", "semantic_search_code", "semantic_search_files",
     "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
-    "get_tool_skills", "get_agent_run", "create_checkpoint", "record_agent_run_usage", "transition_agent_run",
+    "get_tool_skills", "get_agent_run", "record_agent_run_usage", "transition_agent_run",
 ];
 
 /// The scope of a reviewer run: the ordinary run scope narrowed to [`REVIEW_RUN_TOOLS`]. Narrowing
@@ -2023,7 +2023,9 @@ pub fn run_scope_for_chain(
 ) -> auth::pat::AgentScope {
     let proposing = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("propose"));
     let exploring = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("explore"));
-    let reviewing = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("reviewer"));
+    let reviewing = task_tags.iter().any(|tag| {
+        tag.trim().eq_ignore_ascii_case("reviewer") || tag.trim().eq_ignore_ascii_case("supervisor")
+    });
     let mut scope = if proposing {
         pilot_proposal_scope(repo_id, caller)
     } else if reviewing {
@@ -2115,9 +2117,11 @@ pub const CODING_WORKER_OWN_TOOLS: &[&str] = &["create_context_pack", "compile_c
 /// report of the attempt's end or the report of its usage.
 pub const PROPOSE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "record_agent_run_usage", "transition_agent_run"];
 pub const EXPLORE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "get_explore_context", "get_tool_skills", "publish_explore_result", "record_agent_run_usage", "transition_agent_run"];
-/// The one tool a read-only reviewer calls on its own: it reports findings for the work its task
-/// was bound to. It stays out of ordinary grants and is restored only for a `reviewer` task.
-pub const REVIEW_WORKER_OWN_TOOLS: &[&str] = &["publish_reviewer_result"];
+/// Bookkeeping of a read-only review worker: loading the pack, reporting usage and outcome,
+/// and recording findings for the review its own task was bound to.
+pub const REVIEW_WORKER_OWN_TOOLS: &[&str] = &[
+    "create_context_pack", "record_agent_run_usage", "transition_agent_run", "publish_reviewer_result",
+];
 
 /// The tools a process document names across all its `model` stages, as platform tool names (stages write
 /// them `mcp__<name>`): the union REQ-ACI-023 grants for the whole chain. `None` when no stage names any --

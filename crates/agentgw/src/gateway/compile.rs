@@ -2,9 +2,9 @@
 
 use crate::context_compile::{query_text, selection_input};
 use crate::context_reference::ReferenceSources;
-use crate::context_search_lane::{compile, hit_key, search_lane};
+use crate::context_search_lane::{SearchLane, compile, hit_key, search_lane};
 use crate::context_code_map::{configured_code_map_bytes, place_code_map, read_code_map};
-use crate::context_select::{digest, select, ItemKind, ItemSource, SelectedItem, Unavailable};
+use crate::context_select::{digest, select, ItemKind, ItemSource, SelectedItem, Selection, Unavailable};
 use crate::knowledge_store::{IndexKnowledgeStore, KnowledgeHit, KnowledgeKind, KnowledgeQuery, KnowledgeStore};
 use crate::*;
 
@@ -115,19 +115,31 @@ impl AgentGateway {
                 }
             }
         }
-        let lane = search_lane(&answer, &query_text(&input.task), &hit_contents, &linked);
-        let (fitted, mut unavailable) = compile(&linked, lane, budget);
-        unavailable.extend(lane_unavailable);
+        let mut lane = search_lane(&answer, &query_text(&input.task), &hit_contents, &linked);
+        lane.unavailable.extend(lane_unavailable);
 
         let body = serde_json::json!({
             "task_id": task_id,
             "repository": material["repository"],
             "scope": material["scope"],
         });
+        let (manifest, contents) = self.compile_context_material(body, &linked, lane, budget)?;
+        Ok(CompiledContextOutput { task_id, manifest, contents })
+    }
+
+    /// Fits authoritative material and optional retrieval into the standard v3 manifest.
+    pub(crate) fn compile_context_material(
+        &self,
+        body: serde_json::Value,
+        linked: &Selection,
+        lane: SearchLane,
+        budget: u64,
+    ) -> Result<(serde_json::Value, std::collections::BTreeMap<String, String>), McpError> {
+        let (fitted, unavailable) = compile(linked, lane, budget);
         let manifest = crate::context_manifest::apply(body, &fitted, &unavailable, self.embedder.model_id())
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        let contents = fitted.included.iter().map(|placed| (placed.item.key.clone(), placed.item.content.clone())).collect();
-        Ok(CompiledContextOutput { task_id, manifest, contents })
+        let contents = fitted.included.into_iter().map(|placed| (placed.item.key, placed.item.content)).collect();
+        Ok((manifest, contents))
     }
 
     /// What the reference merge request of a sample run put in the repository: its commits and the paths it created. The base
