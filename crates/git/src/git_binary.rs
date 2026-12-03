@@ -842,10 +842,16 @@ fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff:
                 return Ok(None);
             }
         }
-        // A rewrite (rename/copy) can never be a directory -- its own
-        // doc: "Entries are considered rewritten if they are not
-        // trees...".
-        ChangeDetached::Rewrite { .. } => {}
+        // A rewrite (rename/copy) is normally a file, but gix also reports a
+        // whole moved directory as a Rewrite once its children are renamed.
+        // The diff viewer then shows that directory as a binary file (live:
+        // archiving an OpenSpec change showed `openspec/changes/<slug>` and
+        // its subdirectories), so tree entries are filtered here too.
+        ChangeDetached::Rewrite { entry_mode, source_entry_mode, .. } => {
+            if entry_mode.is_tree() || source_entry_mode.is_tree() {
+                return Ok(None);
+            }
+        }
     }
 
     match change {
@@ -959,7 +965,11 @@ fn path_change_from_gix(change: gix::object::tree::diff::ChangeDetached) -> Resu
                 return Ok(None);
             }
         }
-        ChangeDetached::Rewrite { .. } => {}
+        ChangeDetached::Rewrite { entry_mode, source_entry_mode, .. } => {
+            if entry_mode.is_tree() || source_entry_mode.is_tree() {
+                return Ok(None);
+            }
+        }
     }
 
     match change {
@@ -4075,6 +4085,62 @@ mod tests {
         for bogus_dir in ["apps", "apps/server", "apps/server/src", "apps/xtask", "apps/xtask/src"] {
             assert!(!paths.contains(&bogus_dir), "a directory must never appear as its own changed entry, got {paths:?}");
         }
+    }
+
+    /// A whole moved directory must arrive as its moved files, not as the
+    /// directory itself. Live 2026-12-03: archiving an OpenSpec change moved
+    /// `openspec/changes/<slug>` into `archive/`, and the MR diff listed
+    /// `openspec/changes/<slug>`, `.../evidence` and `.../specs` as binary
+    /// files with no hunks.
+    #[tokio::test]
+    async fn a_moved_directory_is_reported_as_its_files_not_as_a_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+
+        std::fs::create_dir_all(w.join("openspec/changes/foo/evidence")).unwrap();
+        std::fs::write(w.join("openspec/changes/foo/proposal.md"), b"# Proposal\n").unwrap();
+        std::fs::write(w.join("openspec/changes/foo/tasks.md"), b"- [x] 1.1 done\n").unwrap();
+        std::fs::write(w.join("openspec/changes/foo/evidence/proof.md"), b"proof\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = rev_parse(w, "main").await;
+
+        std::fs::create_dir_all(w.join("openspec/changes/archive")).unwrap();
+        run_git(&["mv", "openspec/changes/foo", "openspec/changes/archive/2026-12-03-foo"], w).await;
+        run_git(&["commit", "-m", "archive the change"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c2 = rev_parse(w, "main").await;
+
+        let diff = backend.diff_tree(id, Oid::new(c1.clone()).unwrap(), Oid::new(c2.clone()).unwrap(), DiffBudget::unlimited()).await.unwrap();
+        let paths: Vec<&str> = diff.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths.len(), 3, "the three moved files, no directory entries: {paths:?}");
+        for bogus in [
+            "openspec",
+            "openspec/changes",
+            "openspec/changes/foo",
+            "openspec/changes/foo/evidence",
+            "openspec/changes/archive",
+            "openspec/changes/archive/2026-12-03-foo",
+            "openspec/changes/archive/2026-12-03-foo/evidence",
+        ] {
+            assert!(!paths.contains(&bogus), "a directory must never be a changed entry, got {paths:?}");
+        }
+        assert!(diff.files.iter().all(|f| !f.is_binary), "moved markdown is not binary: {paths:?}");
+
+        let structural = backend.diff_tree_paths(id, Oid::new(c1).unwrap(), Oid::new(c2).unwrap()).await.unwrap();
+        let structural_paths: Vec<&str> = structural.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(structural_paths, paths, "both diff surfaces agree on the moved files");
     }
 
     /// The hunk content itself, checked precisely (not just "non-empty")
