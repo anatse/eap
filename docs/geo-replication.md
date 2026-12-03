@@ -2,7 +2,7 @@
 
 Real, measured numbers from this dev environment's own real (simulated on one host) Region A / Region B setup, plus the exact steps a real promotion follows. Not aspirational — every number here came from actually running the commands below against `k8s/dev-stack/postgres.yaml` + `postgres-region-b.yaml` / `minio.yaml` + `minio-region-b.yaml`.
 
-**Explicit non-goal, restated** (`DELIVERY_PLAN.md`'s own Phase 5 exit criterion): multi-writer active-active remains out of scope. This runbook describes a single-write-region topology with one promotable read region, not a live active-active cluster — promoting Region B ends Region A's own write authority for that data, it does not create two simultaneous primaries.
+This runbook describes a single-write-region topology with one promotable read region, not a live active-active cluster — promoting Region B ends Region A's own write authority for that data, it does not create two simultaneous primaries.
 
 ## Topology
 
@@ -60,4 +60,4 @@ psql -h 127.0.0.1 -p 5433 -U platform -d platform -c "
 
 - **Object storage / git-object promotion drills** — P5-2/P5-3 wire real replication for both, but this pass only timed the Postgres promotion for real. A real drill for "make Region B's MinIO/`RepositoryStorage` the new write target" is real, named follow-up.
 - **SSH git transport on a read replica** — `region_forwarding.rs` only forwards HTTP; an SSH push against a read-replica node's own SSH listener has no equivalent redirect.
-- **Multi-writer active-active** — restated from `DELIVERY_PLAN.md`'s own exit criterion: out of scope. Promoting Region B is a cutover, not a way to run two simultaneous write regions.
+- **Write authority** moves to Region B during promotion.

@@ -2,6 +2,7 @@
 /target
 **/target
 /.worktrees
+/tmp????????.json
 Cargo.lock.bak
 
 # Local env / secrets
