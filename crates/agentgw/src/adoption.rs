@@ -28,7 +28,7 @@
 
 use common::{Error, Oid, RepoId};
 use git::GitBackend;
-use metadata::{AgentTaskRepository, MergeRequest, MergeRequestRepository};
+use metadata::{AgentTaskRepository, MergeRequest, MergeRequestRepository, MergeRequestStatus};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::HashSet;
@@ -657,9 +657,21 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     // The authorized System Write adoption call is the explicit approval to enqueue its tasks;
     // no Conversation approval row is required for imported or conversation-originated changes.
 
-    // The pin is the accepted merge snapshot, not the moving `created_from_sha` the importer
-    // writes on every push; the original approval stays visible beside it.
-    let source_commit = merge_commit.unwrap_or_else(|| change.created_from_sha.clone());
+    // A later ordinary MR that extended tasks.md is an accepted snapshot too:
+    // the change is routinely amended by reviewed docs MRs after its proposal,
+    // and those edits are not conversation `proposal_updated` events. The
+    // original approval still fences the intent/spec; this only moves the pin.
+    let (source_commit, source_merge_request_id) = match latest_accepted_tasks_snapshot(
+        source,
+        &change.source_repo_id,
+        &change.created_from_sha,
+        &format!("openspec/changes/{}/tasks.md", change.slug),
+    )
+    .await
+    {
+        Some((commit, id)) => (commit, id),
+        None => (merge_commit.clone().unwrap_or_else(|| change.created_from_sha.clone()), mr_id),
+    };
     fence.pinned_commit = Some(source_commit.clone());
     fence.approved_commit = Some(approved_commit.clone());
     fence.approved_intent_sha = Some(intent_sha.clone());
@@ -668,7 +680,7 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         source_repo_id: change.source_repo_id.as_uuid(),
         branch: Some(branch),
         source_commit: Some(source_commit),
-        source_merge_request_id: Some(mr_id),
+        source_merge_request_id: Some(source_merge_request_id),
         approved_commit: Some(approved_commit),
         navigation,
         intent_sha: Some(intent_sha),
@@ -678,6 +690,32 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         execution_plan_id: source.spec.get_execution_plan(spec_change_id).await.ok().flatten().map(|plan| plan.id),
     });
     (fence, blockers)
+}
+
+/// The latest merged MR whose first-parent diff changed this change's
+/// `tasks.md` and whose merge commit the imported projection already contains.
+/// This is how a later reviewed MR that extends the checklist becomes the
+/// accepted source snapshot without pretending it was a conversation amendment.
+async fn latest_accepted_tasks_snapshot(
+    source: &AdoptionSourceCtx<'_>,
+    repo_id: &RepoId,
+    created_from_sha: &str,
+    path: &str,
+) -> Option<(String, Uuid)> {
+    let created = Oid::new(created_from_sha.to_owned()).ok()?;
+    let mut merged = source.merge_requests.list_for_target_repo(*repo_id, Some(MergeRequestStatus::Merged)).await.ok()?;
+    merged.sort_by_key(|mr| std::cmp::Reverse(mr.merged_at));
+    for mr in merged {
+        let Some(merge_oid) = mr.merge_commit_oid.clone() else { continue };
+        match source.git_backend.merge_base(*repo_id, created.clone(), merge_oid.clone(), None).await {
+            Ok(base) if base == merge_oid => {}
+            _ => continue,
+        }
+        if merge_changed_path(source, repo_id, &mr, path).await.unwrap_or(false) {
+            return Some((merge_oid.to_string(), mr.id));
+        }
+    }
+    None
 }
 
 /// Whether this merge's first-parent diff changed the exact tasks file being adopted.
