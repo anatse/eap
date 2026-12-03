@@ -1222,11 +1222,31 @@ mod tests {
         let head = "a".repeat(40);
 
         let first = rules
-            .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, "base", "AI Review", None, None, generation)
+            .enqueue_run(NewAiReviewRun {
+                id: Uuid::new_v4(),
+                repo_id,
+                mr_id,
+                head_sha: &head,
+                base_sha: "base",
+                selected_tag: "AI Review",
+                process_id: None,
+                process_version: None,
+                generation,
+            })
             .await
             .unwrap();
         let duplicate = rules
-            .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, "base", "AI Review", None, None, generation)
+            .enqueue_run(NewAiReviewRun {
+                id: Uuid::new_v4(),
+                repo_id,
+                mr_id,
+                head_sha: &head,
+                base_sha: "base",
+                selected_tag: "AI Review",
+                process_id: None,
+                process_version: None,
+                generation,
+            })
             .await
             .unwrap();
         assert!(first.is_some());
@@ -1242,7 +1262,17 @@ mod tests {
             .generation;
         assert!(
             rules
-                .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &head, "base", "AI Review", None, None, next_generation + 1)
+                .enqueue_run(NewAiReviewRun {
+                    id: Uuid::new_v4(),
+                    repo_id,
+                    mr_id,
+                    head_sha: &head,
+                    base_sha: "base",
+                    selected_tag: "AI Review",
+                    process_id: None,
+                    process_version: None,
+                    generation: next_generation + 1,
+                })
                 .await
                 .unwrap()
                 .is_some(),
@@ -1252,7 +1282,17 @@ mod tests {
         let unseen_mr = make_mr(&rules.pool, repo_id).await;
         assert!(
             rules
-                .enqueue_run(Uuid::new_v4(), repo_id, unseen_mr, &head, "base", "AI Review", None, None, 1)
+                .enqueue_run(NewAiReviewRun {
+                    id: Uuid::new_v4(),
+                    repo_id,
+                    mr_id: unseen_mr,
+                    head_sha: &head,
+                    base_sha: "base",
+                    selected_tag: "AI Review",
+                    process_id: None,
+                    process_version: None,
+                    generation: 1,
+                })
                 .await
                 .is_err(),
             "a run must name a generation the repository has already observed"

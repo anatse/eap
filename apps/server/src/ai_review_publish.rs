@@ -431,7 +431,17 @@ mod tests {
     impl Fixture {
         async fn run(&self, generation: i64) -> AiReviewRun {
             PostgresAiReviewRuleRepository::new(self.pool.clone())
-                .enqueue_run(Uuid::new_v4(), self.repo, self.mr, &self.head, "base", "AI Review", None, None, generation)
+                .enqueue_run(metadata::NewAiReviewRun {
+                    id: Uuid::new_v4(),
+                    repo_id: self.repo,
+                    mr_id: self.mr,
+                    head_sha: &self.head,
+                    base_sha: "base",
+                    selected_tag: "AI Review",
+                    process_id: None,
+                    process_version: None,
+                    generation,
+                })
                 .await
                 .expect("test operation succeeds")
                 .expect("a fresh identity enqueues one run")
