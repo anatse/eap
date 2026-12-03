@@ -93,7 +93,14 @@ pub(crate) async fn publish_review(
     }
     if let Some(existing) = deps
         .summaries
-        .get(run.repo_id, run.mr_id, &run.head_sha, run.generation)
+        .get(
+            run.repo_id,
+            run.mr_id,
+            &run.head_sha,
+            &run.base_sha,
+            run.generation,
+            &run.selected_tag,
+        )
         .await?
     {
         return Ok(AiReviewPublishOutcome::Published(existing));
@@ -183,7 +190,9 @@ pub(crate) async fn publish_review(
             repo_id: run.repo_id,
             mr_id: run.mr_id,
             head_sha: run.head_sha.clone(),
+            base_sha: run.base_sha.clone(),
             generation: run.generation,
+            selected_tag: run.selected_tag.clone(),
             comment_id: comment.id,
             body,
             created_at: comment.created_at,
@@ -194,9 +203,16 @@ pub(crate) async fn publish_review(
     // A concurrent publish that won the insert already marked the previous summaries stale; this
     // caller must not repeat the reply.
     if summary.comment_id == comment.id {
-        for (old_head, old_generation, old_comment) in deps
+        for (old_head, old_base, old_generation, old_tag, old_comment) in deps
             .summaries
-            .mark_stale_except(run.repo_id, run.mr_id, &run.head_sha, run.generation)
+            .mark_stale_except(
+                run.repo_id,
+                run.mr_id,
+                &run.head_sha,
+                &run.base_sha,
+                run.generation,
+                &run.selected_tag,
+            )
             .await?
         {
             let reply_body = format!(
@@ -230,7 +246,15 @@ pub(crate) async fn publish_review(
                 )
                 .await?;
             deps.summaries
-                .set_stale_reply(run.repo_id, run.mr_id, &old_head, old_generation, reply.id)
+                .set_stale_reply(
+                    run.repo_id,
+                    run.mr_id,
+                    &old_head,
+                    &old_base,
+                    old_generation,
+                    &old_tag,
+                    reply.id,
+                )
                 .await?;
         }
     }
@@ -671,7 +695,9 @@ mod tests {
                 fixture.repo,
                 fixture.mr,
                 &first_run.head_sha,
+                &first_run.base_sha,
                 first_run.generation,
+                &first_run.selected_tag,
             )
             .await
             .expect("test operation succeeds")
