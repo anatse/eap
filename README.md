@@ -89,7 +89,7 @@ EAP uses OpenSpec and complements external coding harnesses. It is not intended 
 
 The project aims to deliver changes from intent to deployment with deterministic evidence at each transition, using cost-efficient models where they can meet the acceptance criteria. The key measures are the proportion of accepted changes without human intervention outside declared gates and the cost per accepted change.
 
-This is an active engineering hypothesis. The [November 19, 2026 baseline](openspec/changes/delivery-benchmark/evidence/4.1-baseline-v1.md) recorded **0 accepted trials out of 24**; incomplete cost reporting prevented calculating a cost per accepted result. This baseline does not establish autonomous delivery reliability or cost savings.
+This is an active engineering hypothesis. The [November 19, 2026 baseline](openspec/project.md) recorded **0 accepted trials out of 24**; incomplete cost reporting prevented calculating a cost per accepted result. This baseline does not establish autonomous delivery reliability or cost savings.
 
 [Current roadmap and benchmark context](openspec/project.md) · [Contribution guide](CONTRIBUTING.md) · [Security](SECURITY.md)
 
