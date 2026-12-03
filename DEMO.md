@@ -4,13 +4,25 @@
 
 Use Docker Engine with the Docker Compose v2 plugin. The demo uses host networking and fixed ports on Linux. Run it on an isolated development machine or VM with ports 2233, 5173, 5432, 8080, 8081, 8200 and 9092 available.
 
-## Download and start
+## Get the demo bundle
+
+The [releases page](https://github.com/anatse/eap/releases) is the place to check for a published bundle. If no release provides `eap-demo.tar.gz`, package it from the repository instead. Git and a POSIX-compatible shell with Bash and tar are required for this route.
 
 ```sh
-curl -fLO https://github.com/anatse/eap/releases/latest/download/eap-demo.tar.gz
+git clone --depth 1 https://github.com/anatse/eap.git
+cd eap
+bash scripts/package-demo.sh > ../eap-demo.tar.gz
+cd ..
 mkdir eap-demo
 tar -xzf eap-demo.tar.gz -C eap-demo
 cd eap-demo
+```
+
+If you already downloaded a release bundle, only run the last three commands above from its directory.
+
+## Start the demo
+
+```sh
 docker compose -f docker-compose.demo.yml pull
 docker compose -f docker-compose.demo.yml up -d --no-build
 docker compose -f docker-compose.demo.yml ps -a
