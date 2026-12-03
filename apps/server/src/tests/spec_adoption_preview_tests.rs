@@ -304,6 +304,69 @@ async fn a_merged_amendment_pins_its_actual_merge_commit_for_tasks() {
     assert_eq!(change.numbers_adopted().await, vec!["1.1", "1.2"]);
 }
 
+/// A later ordinary reviewed MR that extends tasks.md is the accepted snapshot
+/// even though it is not a conversation `proposal_updated` amendment.
+#[tokio::test]
+async fn a_later_merged_change_mr_pins_the_stored_tasks_without_a_proposal_update() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let amended_tasks = checklist(&[
+        ("1.1", "Write the gateway"),
+        ("1.2", "Write the worker"),
+    ]);
+    let main_tip = crate::merge_requests::resolve_branch_tip(change.state.git_backend.as_ref(), change.repo, "main").await.unwrap();
+    let tree = change.state.git_backend.write_tree_with_files(change.repo, main_tip.clone(), &[git::FileOp::Write {
+        path: format!("openspec/changes/{}/tasks.md", change.slug),
+        mode: git::FileMode::Regular,
+        content: amended_tasks.as_bytes().to_vec(),
+    }]).await.unwrap();
+    let commit = change.state.git_backend.create_commit(
+        change.repo, tree, std::slice::from_ref(&main_tip),
+        git::Signature { name: "human-reviewer".to_string(), email: "reviewer@example.invalid".to_string() },
+        "extend the checklist in a reviewed change MR",
+    ).await.unwrap();
+    let branch = format!("docs/change-{}", Uuid::new_v4().simple());
+    change.state.git_backend.update_ref(change.repo, &format!("refs/heads/{branch}"), common::Oid::new("0".repeat(40)).unwrap(), commit).await.unwrap();
+    let mr_id = Uuid::new_v4();
+    change.state.merge_requests.create(mr_id, change.repo, "main", change.repo, &branch, "Extend the task checklist", "", "human-reviewer", false, None).await.unwrap();
+    let human = authenticated_as(&change.pool, "human-reviewer").await;
+    let app = build_app(change.state.clone());
+    let (merge_status, merge_body) = post_json_as(
+        &app, Some(&human),
+        &format!("/repos/{}/merge-requests/{mr_id}/merge", change.repo),
+        serde_json::json!({}),
+    ).await;
+    assert_eq!(merge_status, StatusCode::OK, "the normal merge route accepts the later change MR: {merge_body}");
+    let merge_commit: String = sqlx::query_scalar("SELECT merge_commit_oid FROM merge_request WHERE id = $1")
+        .bind(mr_id)
+        .fetch_one(&change.pool)
+        .await
+        .unwrap();
+
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("A change adopted over preview".to_string()),
+        proposal: Some("Adopted from the later accepted change MR".to_string()),
+        created_from_sha: merge_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&amended_tasks).unwrap(),
+    }]).await.unwrap();
+
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["identity"]["source_commit"], merge_commit, "the later accepted MR is the pin: {preview}");
+    assert_eq!(preview["identity"]["source_merge_request_id"], mr_id.to_string(), "{preview}");
+    assert_eq!(preview["identity"]["approved_commit"], change.approved_commit, "the original conversation approval remains visible");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "the later accepted snapshot matches the stored tasks: {preview}");
+    let added: Vec<&str> = preview["plan"]["added"].as_array().unwrap()
+        .iter().filter_map(|task| task["number"].as_str()).collect();
+    assert_eq!(added, vec!["1.1", "1.2"], "{preview}");
+    let (apply_status, apply_body) = change.adopt(serde_json::json!({"pinned_commit": merge_commit})).await;
+    assert_eq!(apply_status, StatusCode::OK, "the later accepted snapshot applies: {apply_body}");
+    assert_eq!(change.numbers_adopted().await, vec!["1.1", "1.2"]);
+}
+
 /// An external proposal uses the real accepted MR merge commit and never needs conversation approval.
 #[tokio::test]
 async fn a_merged_external_proposal_uses_its_merge_commit_without_approval() {
