@@ -147,6 +147,9 @@
     "no_match": "No repository matches \"{{filter}}\".",
     "load_more": "Load more",
     "showing_x_of_y": "Showing {{shown}} of {{total}}",
+    "mirror_badge": "Mirror",
+    "mirror_history": "Sync history",
+    "mirror_error": "error",
     "create_dialog": {
       "title": "New repository",
       "path_placeholder": "my-project",
