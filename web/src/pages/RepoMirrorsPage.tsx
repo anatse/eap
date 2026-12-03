@@ -142,22 +142,25 @@ export function RepoMirrorsPage() {
         <Card className="p-0">
           <ul className="divide-y">
             {mirrors.map((mirror) => (
-              <li key={mirror.id} className="flex items-center gap-3 px-4 py-3">
-                <GitFork className="size-4 shrink-0 text-muted-foreground" />
-                <div className="min-w-0 flex-1">
-                  <p className="truncate font-mono text-sm">{mirror.remote_url}</p>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    {t(`repo_mirrors_page.directions.${mirror.direction}`, { defaultValue: mirror.direction })}
-                  </p>
-                  <div className="mt-1 flex flex-col gap-1">
-                    {(mirror.direction === "pull" || mirror.direction === "both") && (
-                      <DirectionSyncStatus label={t("repo_mirrors_page.directions.pull")} status={mirror.last_pull_status} at={mirror.last_pull_synced_at} />
-                    )}
-                    {(mirror.direction === "push" || mirror.direction === "both") && (
-                      <DirectionSyncStatus label={t("repo_mirrors_page.directions.push")} status={mirror.last_push_status} at={mirror.last_push_synced_at} />
-                    )}
+              <li key={mirror.id} className="flex flex-col gap-3 px-4 py-3 lg:flex-row lg:items-start">
+                <div className="flex min-w-0 flex-1 items-start gap-3">
+                  <GitFork className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                  <div className="min-w-0 flex-1">
+                    <p className="break-all font-mono text-sm" title={mirror.remote_url}>{mirror.remote_url}</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      {t(`repo_mirrors_page.directions.${mirror.direction}`, { defaultValue: mirror.direction })}
+                    </p>
+                    <div className="mt-1 flex flex-col gap-1">
+                      {(mirror.direction === "pull" || mirror.direction === "both") && (
+                        <DirectionSyncStatus label={t("repo_mirrors_page.directions.pull")} status={mirror.last_pull_status} at={mirror.last_pull_synced_at} />
+                      )}
+                      {(mirror.direction === "push" || mirror.direction === "both") && (
+                        <DirectionSyncStatus label={t("repo_mirrors_page.directions.push")} status={mirror.last_push_status} at={mirror.last_push_synced_at} />
+                      )}
+                    </div>
                   </div>
                 </div>
+                <div className="flex flex-wrap items-center gap-1 pl-7 lg:justify-end lg:pl-0">
                 {(mirror.direction === "pull" || mirror.direction === "both") && (
                   <Button
                     variant="ghost"
@@ -195,6 +198,7 @@ export function RepoMirrorsPage() {
                   <Unlink className="size-3.5" />
                   {detaching === mirror.id ? t("repo_mirrors_page.detaching") : t("repo_mirrors_page.detach")}
                 </Button>
+                </div>
               </li>
             ))}
             {mirrors.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_mirrors_page.no_mirrors")}</li>}
