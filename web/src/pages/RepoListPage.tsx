@@ -415,8 +415,8 @@ export function RepoListPage() {
 /// summary itself is safe for every reader (no URL, no secret).
 function mirrorAggregate(mirrors: NonNullable<RepoSummary["mirror"]>["mirrors"]): { label: string; badge: string } {
   const statuses = mirrors.flatMap((mirror) => [
-    ...(mirror.direction === "pull" || mirror.direction === "both" ? [mirror.last_pull_status] : []),
-    ...(mirror.direction === "push" || mirror.direction === "both" ? [mirror.last_push_status] : []),
+    ...(mirror.direction === "pull" || mirror.direction === "both" ? [mirror.last_pull_outcome] : []),
+    ...(mirror.direction === "push" || mirror.direction === "both" ? [mirror.last_push_outcome] : []),
   ]);
   if (statuses.some((status) => status?.startsWith("error"))) return { label: "error", badge: "border-red-300 text-red-700" };
   if (statuses.some((status) => status === "partial")) return { label: "partial", badge: "border-amber-300 text-amber-700" };

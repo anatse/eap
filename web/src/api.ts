@@ -37,8 +37,10 @@ export interface RepoMirrorEntry {
   direction: string;
   last_pull_status?: string;
   last_pull_synced_at?: string;
+  last_pull_outcome?: string;
   last_push_status?: string;
   last_push_synced_at?: string;
+  last_push_outcome?: string;
 }
 
 export interface TreeEntry {
@@ -586,8 +588,10 @@ export interface MirrorInfo {
   credentials_secret_id?: string;
   last_pull_status?: string;
   last_pull_synced_at?: string;
+  last_pull_outcome?: string;
   last_push_status?: string;
   last_push_synced_at?: string;
+  last_push_outcome?: string;
 }
 
 export interface MirrorSyncAttempt {

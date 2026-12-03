@@ -62,8 +62,12 @@ pub struct MirrorConfig {
     /// pull must not hide a rejected push of the same `both` mirror.
     pub last_pull_status: Option<String>,
     pub last_pull_synced_at: Option<DateTime<Utc>>,
+    /// The latest pull that actually moved data (or failed); `nothing` never
+    /// replaces it, so the repository list can show live health.
+    pub last_pull_outcome: Option<String>,
     pub last_push_status: Option<String>,
     pub last_push_synced_at: Option<DateTime<Utc>>,
+    pub last_push_outcome: Option<String>,
     /// Number of consecutive failed *pull* attempts. Persisted so a server
     /// restart cannot turn an unavailable upstream back into a hot retry
     /// loop; push retry is the durable push queue's own concern.
@@ -177,14 +181,14 @@ impl PostgresMirrorRepository {
 // sqlx 0.9 requires query strings to be `&'static str`, so column lists
 // are spelled out per query rather than composed — same note as
 // `branch_protection.rs`/`role_binding.rs`.
-type Row = (Uuid, Uuid, String, String, Option<Uuid>, Option<String>, Option<DateTime<Utc>>, Option<String>, Option<DateTime<Utc>>, i32, DateTime<Utc>);
+type Row = (Uuid, Uuid, String, String, Option<Uuid>, Option<String>, Option<DateTime<Utc>>, Option<String>, Option<String>, Option<DateTime<Utc>>, Option<String>, i32, DateTime<Utc>);
 
-type WorkRow = (Uuid, Uuid, String, String, Option<Uuid>, Option<String>, Option<DateTime<Utc>>, Option<String>, Option<DateTime<Utc>>, i32, DateTime<Utc>, i32, i64);
+type WorkRow = (Uuid, Uuid, String, String, Option<Uuid>, Option<String>, Option<DateTime<Utc>>, Option<String>, Option<String>, Option<DateTime<Utc>>, Option<String>, i32, DateTime<Utc>, i32, i64);
 
 fn row_to_work(row: WorkRow, direction: MirrorDirection) -> Result<MirrorSyncWork> {
-    let attempts = row.11;
-    let generation = row.12;
-    let config = row_to_config((row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10))?;
+    let attempts = row.13;
+    let generation = row.14;
+    let config = row_to_config((row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10, row.11, row.12))?;
     Ok(MirrorSyncWork { mirror: config, direction, attempts, generation })
 }
 
@@ -197,10 +201,12 @@ fn row_to_config(row: Row) -> Result<MirrorConfig> {
         credentials_secret_id: row.4.map(SecretId::new),
         last_pull_status: row.5,
         last_pull_synced_at: row.6,
-        last_push_status: row.7,
-        last_push_synced_at: row.8,
-        consecutive_failures: row.9,
-        created_at: row.10,
+        last_pull_outcome: row.7,
+        last_push_status: row.8,
+        last_push_synced_at: row.9,
+        last_push_outcome: row.10,
+        consecutive_failures: row.11,
+        created_at: row.12,
     })
 }
 
@@ -218,7 +224,7 @@ impl MirrorRepository for PostgresMirrorRepository {
         let row: Row = sqlx::query_as(
             "INSERT INTO mirror_config (id, repo_id, direction, remote_url, credentials_secret_id) \
              VALUES ($1, $2, $3, $4, $5) \
-             RETURNING id, repo_id, direction, remote_url, credentials_secret_id, last_pull_status, last_pull_synced_at, last_push_status, last_push_synced_at, consecutive_failures, created_at",
+             RETURNING id, repo_id, direction, remote_url, credentials_secret_id, last_pull_status, last_pull_synced_at, last_pull_outcome, last_push_status, last_push_synced_at, last_push_outcome, consecutive_failures, created_at",
         )
         .bind(id)
         .bind(repo_id.as_uuid())
@@ -257,7 +263,7 @@ impl MirrorRepository for PostgresMirrorRepository {
 
     async fn list_all_mirrors(&self) -> Result<Vec<MirrorConfig>> {
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, repo_id, direction, remote_url, credentials_secret_id, last_pull_status, last_pull_synced_at, last_push_status, last_push_synced_at, consecutive_failures, created_at \
+            "SELECT id, repo_id, direction, remote_url, credentials_secret_id, last_pull_status, last_pull_synced_at, last_pull_outcome, last_push_status, last_push_synced_at, last_push_outcome, consecutive_failures, created_at \
              FROM mirror_config ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -277,7 +283,7 @@ impl MirrorRepository for PostgresMirrorRepository {
              FROM due JOIN mirror_config mirror ON mirror.id = due.mirror_id \
              WHERE work.mirror_id = due.mirror_id AND work.direction = 'pull' \
              RETURNING mirror.id, mirror.repo_id, mirror.direction, mirror.remote_url, mirror.credentials_secret_id, \
-                       mirror.last_pull_status, mirror.last_pull_synced_at, mirror.last_push_status, mirror.last_push_synced_at, mirror.consecutive_failures, mirror.created_at, work.attempts, work.generation",
+                       mirror.last_pull_status, mirror.last_pull_synced_at, mirror.last_pull_outcome, mirror.last_push_status, mirror.last_push_synced_at, mirror.last_push_outcome, mirror.consecutive_failures, mirror.created_at, work.attempts, work.generation",
         )
         .bind(now)
         .bind(limit)
@@ -357,7 +363,7 @@ impl MirrorRepository for PostgresMirrorRepository {
              FROM due JOIN mirror_config mirror ON mirror.id = due.mirror_id \
              WHERE work.mirror_id = due.mirror_id AND work.direction = 'push' \
              RETURNING mirror.id, mirror.repo_id, mirror.direction, mirror.remote_url, mirror.credentials_secret_id, \
-                       mirror.last_pull_status, mirror.last_pull_synced_at, mirror.last_push_status, mirror.last_push_synced_at, mirror.consecutive_failures, mirror.created_at, work.attempts, work.generation",
+                       mirror.last_pull_status, mirror.last_pull_synced_at, mirror.last_pull_outcome, mirror.last_push_status, mirror.last_push_synced_at, mirror.last_push_outcome, mirror.consecutive_failures, mirror.created_at, work.attempts, work.generation",
         )
         .bind(now)
         .bind(limit)
@@ -411,7 +417,7 @@ impl MirrorRepository for PostgresMirrorRepository {
 
     async fn list_mirrors_for_repo(&self, repo_id: RepoId) -> Result<Vec<MirrorConfig>> {
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, repo_id, direction, remote_url, credentials_secret_id, last_pull_status, last_pull_synced_at, last_push_status, last_push_synced_at, consecutive_failures, created_at \
+            "SELECT id, repo_id, direction, remote_url, credentials_secret_id, last_pull_status, last_pull_synced_at, last_pull_outcome, last_push_status, last_push_synced_at, last_push_outcome, consecutive_failures, created_at \
              FROM mirror_config WHERE repo_id = $1 ORDER BY id",
         )
         .bind(repo_id.as_uuid())
@@ -427,7 +433,7 @@ impl MirrorRepository for PostgresMirrorRepository {
         }
         let ids: Vec<Uuid> = repo_ids.iter().map(|repo_id| repo_id.as_uuid()).collect();
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, repo_id, direction, remote_url, credentials_secret_id, last_pull_status, last_pull_synced_at, last_push_status, last_push_synced_at, consecutive_failures, created_at \
+            "SELECT id, repo_id, direction, remote_url, credentials_secret_id, last_pull_status, last_pull_synced_at, last_pull_outcome, last_push_status, last_push_synced_at, last_push_outcome, consecutive_failures, created_at \
              FROM mirror_config WHERE repo_id = ANY($1) ORDER BY repo_id, id",
         )
         .bind(&ids)
@@ -447,8 +453,10 @@ impl MirrorRepository for PostgresMirrorRepository {
             "UPDATE mirror_config \
              SET last_pull_status = CASE WHEN $1 = 'pull' THEN $2 ELSE last_pull_status END, \
                  last_pull_synced_at = CASE WHEN $1 = 'pull' THEN $3 ELSE last_pull_synced_at END, \
+                 last_pull_outcome = CASE WHEN $1 = 'pull' AND $2 <> 'nothing' THEN $2 ELSE last_pull_outcome END, \
                  last_push_status = CASE WHEN $1 = 'push' THEN $2 ELSE last_push_status END, \
                  last_push_synced_at = CASE WHEN $1 = 'push' THEN $3 ELSE last_push_synced_at END, \
+                 last_push_outcome = CASE WHEN $1 = 'push' AND $2 <> 'nothing' THEN $2 ELSE last_push_outcome END, \
                  consecutive_failures = CASE \
                      WHEN $1 = 'pull' AND $2 LIKE 'error:%' THEN LEAST(consecutive_failures + 1, 31) \
                      WHEN $1 = 'pull' THEN 0 \
@@ -852,6 +860,22 @@ mod tests {
         assert_eq!(page.iter().filter(|mirror| mirror.repo_id == repo_a || mirror.repo_id == repo_b).count(), 2);
         assert!(page.iter().all(|mirror| mirror.repo_id == repo_a || mirror.repo_id == repo_b), "the query is scoped to the page");
         assert!(mirrors.list_mirrors_for_repos(&[]).await.unwrap().is_empty());
+    }
+
+    /// REQ-RMR-013: a quiet pull is recorded as `nothing` but does not erase
+    /// the last real outcome the repository list shows as live health.
+    #[tokio::test]
+    async fn a_nothing_attempt_keeps_the_live_outcome() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = a_repo(&pool).await;
+        let mirrors = PostgresMirrorRepository::new(pool);
+        let id = Uuid::new_v4();
+        mirrors.create_mirror(id, repo_id, MirrorDirection::Pull, "https://example.invalid/pull.git", None).await.unwrap();
+        mirrors.record_sync_result(id, MirrorDirection::Pull, "success", Utc::now()).await.unwrap();
+        mirrors.record_sync_result(id, MirrorDirection::Pull, "nothing", Utc::now()).await.unwrap();
+        let mirror = mirrors.list_all_mirrors().await.unwrap().into_iter().find(|mirror| mirror.id == id).unwrap();
+        assert_eq!(mirror.last_pull_status.as_deref(), Some("nothing"), "the latest attempt is still literal");
+        assert_eq!(mirror.last_pull_outcome.as_deref(), Some("success"), "the live outcome survives a no-op pull");
     }
 
 }
