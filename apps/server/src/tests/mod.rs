@@ -47,6 +47,7 @@ mod model_catalog_provider_models_tests;
 mod model_gateway_probe_tests;
 mod mirror_credentials_tests;
 mod mirror_sync_tests;
+mod mirror_scale_tests;
 mod model_gateway_observations_tests;
 mod model_gateway_shadow_worker_tests;
 mod model_gateway_quota_tests;
