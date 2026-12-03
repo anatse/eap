@@ -146,7 +146,17 @@ impl Fixture {
 
     async fn enqueue_with_base(&self, generation: i64, head: &str, base: &str) -> Uuid {
         PostgresAiReviewRuleRepository::new(self.pool.clone())
-            .enqueue_run(Uuid::new_v4(), self.repo, self.mr, head, base, "AI Review", None, None, generation)
+            .enqueue_run(metadata::NewAiReviewRun {
+                id: Uuid::new_v4(),
+                repo_id: self.repo,
+                mr_id: self.mr,
+                head_sha: head,
+                base_sha: base,
+                selected_tag: "AI Review",
+                process_id: None,
+                process_version: None,
+                generation,
+            })
             .await
             .unwrap()
             .expect("a fresh identity enqueues one run")
