@@ -65,6 +65,10 @@ pub(super) fn routes() -> Router<AppState> {
             get(ai_review_admin::get_ai_review_processes)
                 .put(ai_review_admin::put_ai_review_process),
         )
+        .route(
+            "/repos/{id}/merge-requests/{mr_id}/ai-review-runs",
+            post(ai_review_admin::rerun_ai_review),
+        )
         // Backlog item 6: org-level branch-protection defaults, inherited
         // down the org tree unless a repository declares its own rule for
         // the identical pattern (`branch_protection.rs`'s own module doc).
