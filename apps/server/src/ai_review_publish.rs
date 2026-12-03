@@ -15,7 +15,8 @@ use git::GitBackend;
 use metadata::{
     AgentTaskPriority, AgentTaskRepository, AiReviewFollowUpKey, AiReviewFollowUpRepository,
     AiReviewRuleRepository, AiReviewRun, AiReviewRunState, AiReviewSummary,
-    AiReviewSummaryRepository, CommentAttribution, CommentTarget, CommitCommentRepository,
+    AiReviewSummaryIdentity, AiReviewSummaryRepository, CommentAttribution, CommentTarget,
+    CommitCommentRepository,
     MergeRequestRepository, MergeRequestStatus, ReplyTo, ReviewAuthorKind,
 };
 use uuid::Uuid;
@@ -93,14 +94,14 @@ pub(crate) async fn publish_review(
     }
     if let Some(existing) = deps
         .summaries
-        .get(
-            run.repo_id,
-            run.mr_id,
-            &run.head_sha,
-            &run.base_sha,
-            run.generation,
-            &run.selected_tag,
-        )
+        .get(AiReviewSummaryIdentity {
+            repo_id: run.repo_id,
+            mr_id: run.mr_id,
+            head_sha: &run.head_sha,
+            base_sha: &run.base_sha,
+            generation: run.generation,
+            selected_tag: &run.selected_tag,
+        })
         .await?
     {
         return Ok(AiReviewPublishOutcome::Published(existing));
@@ -205,14 +206,14 @@ pub(crate) async fn publish_review(
     if summary.comment_id == comment.id {
         for (old_head, old_base, old_generation, old_tag, old_comment) in deps
             .summaries
-            .mark_stale_except(
-                run.repo_id,
-                run.mr_id,
-                &run.head_sha,
-                &run.base_sha,
-                run.generation,
-                &run.selected_tag,
-            )
+            .mark_stale_except(AiReviewSummaryIdentity {
+                repo_id: run.repo_id,
+                mr_id: run.mr_id,
+                head_sha: &run.head_sha,
+                base_sha: &run.base_sha,
+                generation: run.generation,
+                selected_tag: &run.selected_tag,
+            })
             .await?
         {
             let reply_body = format!(
@@ -247,12 +248,14 @@ pub(crate) async fn publish_review(
                 .await?;
             deps.summaries
                 .set_stale_reply(
-                    run.repo_id,
-                    run.mr_id,
-                    &old_head,
-                    &old_base,
-                    old_generation,
-                    &old_tag,
+                    AiReviewSummaryIdentity {
+                        repo_id: run.repo_id,
+                        mr_id: run.mr_id,
+                        head_sha: &old_head,
+                        base_sha: &old_base,
+                        generation: old_generation,
+                        selected_tag: &old_tag,
+                    },
                     reply.id,
                 )
                 .await?;
@@ -701,14 +704,14 @@ mod tests {
             .expect("the second generation publishes its summary");
         assert_ne!(first.comment_id, second.comment_id);
         let stale = summaries
-            .get(
-                fixture.repo,
-                fixture.mr,
-                &first_run.head_sha,
-                &first_run.base_sha,
-                first_run.generation,
-                &first_run.selected_tag,
-            )
+            .get(AiReviewSummaryIdentity {
+                repo_id: fixture.repo,
+                mr_id: fixture.mr,
+                head_sha: &first_run.head_sha,
+                base_sha: &first_run.base_sha,
+                generation: first_run.generation,
+                selected_tag: &first_run.selected_tag,
+            })
             .await
             .expect("test operation succeeds")
             .expect("test operation succeeds");

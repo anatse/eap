@@ -129,7 +129,8 @@ pub use ai_review_reviewer::{
     PostgresAiReviewReviewerRepository,
 };
 pub use ai_review_summary::{
-    AiReviewSummary, AiReviewSummaryRepository, PostgresAiReviewSummaryRepository,
+    AiReviewSummary, AiReviewSummaryIdentity, AiReviewSummaryRepository,
+    PostgresAiReviewSummaryRepository,
 };
 pub use branch_protection::{
     BranchProtection, BranchProtectionRepository, InheritedBranchProtectionDefault,
