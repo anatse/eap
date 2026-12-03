@@ -136,16 +136,21 @@ impl AiReviewProcessTaskRepository for PostgresAiReviewProcessTaskRepository {
         if body.trim().is_empty() {
             return Err(Error::InvalidInput("the reviewer result must not be empty".to_owned()));
         }
-        sqlx::query(
-            "UPDATE ai_review_process_task SET result_body = $2, completed_at = now() WHERE agent_task_id = $1",
+        let updated = sqlx::query(
+            "UPDATE ai_review_process_task SET result_body = COALESCE(result_body, $2), completed_at = now() \
+             WHERE agent_task_id = $1 AND (result_body IS NULL OR result_body = $2)",
         )
         .bind(task_id)
         .bind(body)
         .execute(&self.pool)
         .await
         .map_err(|error| Error::Other(format!("failed to record AI review process result: {error}")))?;
-        self.task_for_agent_task(task_id).await?
-            .ok_or_else(|| Error::NotFound(format!("AI review process task {task_id}")))
+        let task = self.task_for_agent_task(task_id).await?
+            .ok_or_else(|| Error::NotFound(format!("AI review process task {task_id}")))?;
+        if updated.rows_affected() == 0 && task.result_body.as_deref() != Some(body) {
+            return Err(Error::Conflict("AI review process task already has a different result".to_owned()));
+        }
+        Ok(task)
     }
 
     async fn advance_stage(&self, run_id: Uuid, expected: i16) -> Result<bool> {

@@ -370,13 +370,17 @@ async fn review_tasks_share_one_pinned_context_pack_and_block_without_goals() {
                 review_run_id: review_id, stage: 0, kind, position: 0, profile_id,
                 agent_task_id: task_id, result_body: None,
             }).await.unwrap();
+            let claimed = mcp_as(app, caller, "claim_task", serde_json::json!({
+                "repo_id": f.repo.as_uuid(), "task_id": task_id,
+            })).await;
+            assert!(claimed["error"].is_null(), "review task claim failed: {claimed}");
             let run = mcp_as(app, caller, "create_agent_run", serde_json::json!({
                 "repo_id": f.repo.as_uuid(), "harness": "review-test", "agent_task_id": task_id,
                 "repository_change_id": trace,
             })).await;
             let run = &run["result"]["structuredContent"];
             let grant = format!("Bearer {}", run["grant_token"].as_str().expect("review grant"));
-            (run["id"].clone(), grant)
+            (task_id, run["id"].clone(), grant)
         }
     };
     let create_pack = |id: serde_json::Value, grant: String| {
@@ -388,7 +392,7 @@ async fn review_tasks_share_one_pinned_context_pack_and_block_without_goals() {
         }
     };
     use metadata::AiReviewProcessTaskKind::{Reviewer, Supervisor};
-    let (id, grant) = start(incomplete, Reviewer).await;
+    let (_, id, grant) = start(incomplete, Reviewer).await;
     let blocked = create_pack(id, grant).await;
     assert!(blocked.to_string().contains("review context blocked"), "{blocked}");
     let blocker: String = sqlx::query_scalar("SELECT context_blocker FROM ai_review_run WHERE id = $1")
@@ -412,7 +416,7 @@ async fn review_tasks_share_one_pinned_context_pack_and_block_without_goals() {
         selected_tag: "AI Review", process_id: None, process_version: None, idempotency_key: "new-goals",
         trigger_mode: metadata::AiReviewTriggerMode::Title,
     }).await.unwrap().id;
-    let (reviewer_id, reviewer_grant) = start(review_id, Reviewer).await;
+    let (reviewer_task_id, reviewer_id, reviewer_grant) = start(review_id, Reviewer).await;
     let first = create_pack(reviewer_id.clone(), reviewer_grant.clone()).await;
     let manifest = &first["result"]["structuredContent"]["manifest"];
     assert_eq!(manifest["schema_version"], 3, "the review uses the standard compiled pack");
@@ -460,18 +464,28 @@ async fn review_tasks_share_one_pinned_context_pack_and_block_without_goals() {
     // Later stages retain the snapshot even when the MR description changes.
     sqlx::query("UPDATE merge_request SET description = 'edited after snapshot' WHERE id = $1")
         .bind(f.mr).execute(&f.pool).await.unwrap();
-    let (supervisor_id, supervisor_grant) = start(review_id, Supervisor).await;
+    let (_, supervisor_id, supervisor_grant) = start(review_id, Supervisor).await;
     let second = create_pack(supervisor_id, supervisor_grant).await;
     let first = &first["result"]["structuredContent"];
     let second = &second["result"]["structuredContent"];
     assert_eq!(second["manifest"], first["manifest"]);
     assert_eq!(second["manifest_hash"], first["manifest_hash"]);
     assert_ne!(second["id"], first["id"], "each AgentRun has its own Context Pack record");
-    let repeated = create_pack(reviewer_id, reviewer_grant.clone()).await;
+    let repeated = create_pack(reviewer_id.clone(), reviewer_grant.clone()).await;
     assert_eq!(repeated["result"]["structuredContent"]["id"], first["id"]);
 
     let read = mcp_as(&app, &reviewer_grant, "get_file_content", serde_json::json!({
         "repo_id": f.repo.as_uuid(), "ref": head.as_str(), "path": "a.rs",
     })).await;
     assert_eq!(read["result"]["structuredContent"]["content"], "work\n");
+
+    let result = mcp_as(&app, &reviewer_grant, "publish_reviewer_result", serde_json::json!({
+        "repo_id": f.repo.as_uuid(), "agent_run_id": reviewer_id, "body": FINDINGS,
+    })).await;
+    assert!(result["error"].is_null(), "publishing reviewer result failed: {result}");
+    assert_eq!(f.state.agent_tasks.get(reviewer_task_id).await.unwrap().status, metadata::AgentTaskStatus::Done);
+    let repeated = mcp_as(&app, &reviewer_grant, "publish_reviewer_result", serde_json::json!({
+        "repo_id": f.repo.as_uuid(), "agent_run_id": reviewer_id, "body": FINDINGS,
+    })).await;
+    assert!(repeated["error"].is_null(), "repeated publication failed: {repeated}");
 }
