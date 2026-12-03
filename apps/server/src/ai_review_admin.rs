@@ -931,6 +931,7 @@ pub async fn rerun_ai_review(
         AiReviewTriggerMode::Tags => {
             let deps = crate::ai_review_trigger::AiReviewTriggerDeps {
                 rules: &rules,
+                check_runs: state.check_runs.as_ref(),
                 merge_requests: state.merge_requests.as_ref(),
                 git_backend: state.git_backend.as_ref(),
                 metadata: state.metadata.as_ref(),
@@ -972,6 +973,16 @@ pub async fn rerun_ai_review(
         Ok(run) => run,
         Err(error) => return error_response(error),
     };
+    if let Err(error) = crate::ai_review_check::queue(
+        state.check_runs.as_ref(),
+        crate::ai_review_check::Identity::from(&run),
+        &mr,
+        rule.trigger_mode,
+    )
+    .await
+    {
+        return error_response(error);
+    }
     if let Err(error) = rules.cancel_runs_except_identity(
         repo_id,
         mr_id,
