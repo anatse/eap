@@ -1,54 +1,67 @@
-# Enterprise Git Platform
+# EAP
+
+**Self-hosted engineering agents, with evidence at each delivery gate.**
+
+Give EAP an engineering change with a goal, requirements, and acceptance scenarios. Agents get tasks with the context and permissions they need. Reviewers can follow a result back to the task, the run that produced it, and the checks on the commit they are about to accept.
+
+EAP is built for teams that want agents to carry out engineering work inside their own infrastructure. Managed workers can use privately hosted models, and external agents can connect through MCP. The platform keeps work, permissions, and verification records in one place across both execution paths.
 
 **English · [Русский](README.ru.md)**
 
-**Self-hosted Git with a verifiable path from requirement to merge.**
+[Try the Docker Compose demo](DEMO.md) · [Download the demo](https://github.com/anatse/eap/releases/latest/download/eap-demo.tar.gz) · [Compare OpenSpec, Orca, and EAP](#openspec-orca-and-eap)
 
-Host your repositories, define changes in OpenSpec, and give coding agents scoped access to implement them. Review the resulting merge request with the requirement, code diff, and checks for the exact commit in view. Configure branch policies so the approvals and checks your team requires determine when a change can merge.
+![Current EAP interface showing a completed managed run, its linked task and specification, token use, and the run journal](docs/images/eap-agent-run.png)
 
-[Run the demo](DEMO.md) · [Download the Compose bundle](https://github.com/anatse/eap/releases/latest/download/eap-demo.tar.gz) · [Docker Hub](https://hub.docker.com/r/anatolse/entegit)
+*Current interface rendered in Playwright with sample data. The run links back to the task and OpenSpec change. The journal shows the model round and tool call.*
 
-![Merge request for rejecting expired sessions, with a successful agent/validate check in the Builds tab](docs/images/requirement-check.png)
+## How a change moves through EAP
 
-## Follow a change from specification to review
+1. **Define the outcome.** Capture the intent and write the behavior and acceptance scenarios in OpenSpec. Adopt the change into EAP to create tracked work. The engineering change holds work packages and their dependencies.
+2. **Give agents bounded work.** Assign a package to a managed worker or connect an external agent through MCP. EAP can compile a context pack from the task, specifications, and repository. Policies govern the resources and actions available to the agent.
+3. **Inspect the run.** Follow agent activity, linked artifacts, and reported usage. Where detailed journaling is enabled, inspect model rounds and tool calls. Supported workflows can resume work from a checkpoint after an interruption.
+4. **Verify the candidate.** Run the declared checks on the candidate revision. The change view brings together tasks, runs, merge requests, and check results. Configured process transitions and merge rules can require recorded evidence or a human decision.
 
-Say your team needs to reject expired sessions. The OpenSpec requirement `REQ-AUTH-001` describes both outcomes: reject a session after expiry, and keep accepting it while it is current.
+[Engineering change specification](openspec/specs/engineering-change/spec.md) · [Evidence gates](openspec/specs/evidence-gated-transitions/spec.md)
 
-1. **Define the behavior.** Commit the requirement and its scenarios to Git. The platform shows them in the repository’s **Specifications** view.
-2. **Assign the change.** A coding agent with repository access takes the task, makes the change on a branch, runs validation, and opens a merge request linked to the requirement.
-3. **Review the result.** Open the MR to inspect the diff and the `agent/validate` result shown above. Required checks and approvals can block the merge until the conditions are met.
+## Example · Reject expired sessions
 
-[Walk through the scenario](docs/agent-delivery.md) · [Read the example requirement and scenarios](demo/fixtures/agent-showcase/openspec/specs/session-authentication/spec.md)
+A session service accepts requests using expired tokens. In OpenSpec, `REQ-AUTH-001` defines two cases: reject an expired session and allow a valid session to reach the protected resource. The coding task implements the change and covers both cases. Reviewers inspect the proposed diff and the recorded validation result for its revision. If a required scenario fails, the configured gate can keep the candidate from advancing.
 
-## What you can do
+![Current change view showing tasks, agent runs, an open merge request, and a successful validation check](docs/images/eap-change-checks.png)
 
-| Capability | What it gives your team |
+*Playwright capture with sample data. This change has an open merge request and a recorded `agent/validate` result. The screenshot illustrates the review surface.*
+
+[Walk through the scenario](docs/agent-delivery.md) · [Read the OpenSpec fixture](demo/fixtures/agent-showcase/openspec/specs/session-authentication/spec.md)
+
+## What the platform provides
+
+| Area | Capabilities |
 | --- | --- |
-| **Git hosting and review** | Clone and push over HTTPS or SSH. Browse files, history, and blame. Review diffs with inline comments and approvals. Protect branches and set merge conditions. |
-| **Specifications and delivery** | Version OpenSpec requirements and scenarios alongside the code. Turn planned changes into assigned tasks and follow links through to commits, merge requests, and verification results. |
-| **Coding agents** | Connect an external agent over MCP or run managed workers. Set access by repository, configure models and worker profiles, and inspect recorded agent activity. |
-| **CI and verification** | Trigger existing CI with webhooks and report checks back to the merge request. With Kubernetes configured, run validation in isolated jobs. |
-| **Code and architecture** | Search code and commit history. Use SCIP to find symbol definitions and references. Browse components and dependencies defined in `architecture.yaml`. |
-| **Administration** | Manage organizations and repository access, configure Keycloak sign-in, mirror repositories, and inspect audit and cluster status. |
+| **Agent execution** | Managed workers with configurable images, models, and skills. External agents connect through MCP with scoped grants. Task and run history let operators inspect attempts and their results. |
+| **Model access** | An organization catalog for providers, deployments, and runtime assignments. Model Gateway applies configured budgets to managed calls and records reported usage. |
+| **Context for agents** | Context packs for a task, OpenSpec requirements, semantic search, and code navigation. Agents can retrieve repository context through MCP under the same access rules. |
+| **Change coordination** | Engineering changes with dependent work packages, task state, linked runs and artifacts, and a change set for related merge requests across repositories. |
+| **Verification and control** | Repository-defined checks, isolated Kubernetes validation jobs when configured, evidence gates, human approvals, and a record of how a candidate was accepted. |
+| **Source and integration** | Git storage, branch protection, merge requests, and CI webhooks connect the change to versioned code and existing build infrastructure. |
 
-![Model catalog showing providers, deployments, skill sets, runtimes, and which repositories can use each worker profile](docs/ru/manual/images/agent-catalog-overview.jpg)
+[Managed execution](openspec/specs/managed-agent-execution/spec.md) · [Context Fabric](openspec/specs/context-fabric/spec.md) · [Model Gateway](openspec/specs/model-gateway/spec.md) · [Run journal](openspec/specs/agent-run-journal/spec.md)
 
-*The model catalog shows how providers and models connect to worker profiles and where those profiles can run.*
+## OpenSpec, Orca, and EAP
 
-## How it compares with OpenSpec and Orca
+The three address different parts of the same work. You can start with the same requirement to reject expired sessions.
 
-| Project | Role in the workflow |
-| --- | --- |
-| **OpenSpec** | Organizes requirements, change proposals, and tasks as versioned files a team and its coding assistants can work from. Verification runs through the team’s tooling and CI. |
-| **Orca by StablyAI** | Gives developers a workspace for coordinating coding agents in Git worktrees. Agents can work with an OpenSpec repository when configured for it. PR checks still come from the Git host and its CI. |
-| **Enterprise Git Platform** | Hosts the Git repository and makes OpenSpec requirements visible in its UI. Connects a scoped agent’s work to merge requests, records checks against the commit, and enforces configured merge conditions. |
+| | Primary role | How the team reviews the result |
+| --- | --- | --- |
+| **OpenSpec** | Version requirements, proposals, and tasks in the repository so a person or coding assistant can implement a defined change. | The team runs its tests and uses its Git host and CI to review the change. |
+| **Orca by StablyAI** | Coordinate coding agents in an IDE and isolate their work in Git worktrees. An agent can work from OpenSpec when configured for it. | Inspect the resulting PR and its checks. The Git host or CI records the check results. |
+| **EAP** | Run engineering work as tracked packages with access policies, managed execution, and external MCP agents. Use OpenSpec as the specification layer. | Follow the requirement, task, run, and candidate revision in the change view. Enforce configured gates with recorded evidence. |
 
-[Compare all three on the same requirement](docs/spec-workflows.md) · [Upstream OpenSpec](https://github.com/Fission-AI/OpenSpec) · [Orca by StablyAI](https://github.com/stablyai/orca)
+[Detailed comparison on one change](docs/spec-workflows.md) · [OpenSpec](https://github.com/Fission-AI/OpenSpec) · [Orca](https://github.com/stablyai/orca)
 
-## Try it on Linux
+## Try it or explore the design
 
-The Docker Compose demo starts the platform from pinned images. Open the Web UI, sign in, and review a seeded health-check change in `demo/sample-service`. You can also clone the seeded `demo/hello-world` repository. The expired-session scenario above has its own walkthrough.
+The Linux Compose demo gives you the running UI, a seeded repository, and a merge request to inspect. Managed execution and Kubernetes validation require their own infrastructure and configuration.
 
-[Install and explore the demo](DEMO.md) · [Download the Compose bundle](https://github.com/anatse/eap/releases/latest/download/eap-demo.tar.gz) · [Docker Hub](https://hub.docker.com/r/anatolse/entegit)
+The project direction extends this workflow from an engineering intent to deployment in a target environment, with explicit evidence at each transition. The architecture describes how the platform is put together.
 
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Business Source License 1.1](LICENSE)
+[Demo installation](DEMO.md) · [Docker Hub images](https://hub.docker.com/r/anatolse/entegit) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Business Source License 1.1](LICENSE)
