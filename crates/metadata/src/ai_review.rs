@@ -212,6 +212,47 @@ pub struct AiReviewGeneration {
     pub marker_present: bool,
 }
 
+/// Inputs that identify one observed MR trigger selection.
+#[derive(Debug, Clone, Copy)]
+pub struct AiReviewSelection<'a> {
+    pub repo_id: RepoId,
+    pub mr_id: Uuid,
+    pub trigger_mode: AiReviewTriggerMode,
+    pub selected_tag: Option<&'a str>,
+    pub process_id: Option<Uuid>,
+    pub process_version: Option<i32>,
+    pub active: bool,
+}
+
+/// Inputs for inserting one durable AI review run.
+#[derive(Debug, Clone, Copy)]
+pub struct NewAiReviewRun<'a> {
+    pub id: Uuid,
+    pub repo_id: RepoId,
+    pub mr_id: Uuid,
+    pub head_sha: &'a str,
+    pub base_sha: &'a str,
+    pub selected_tag: &'a str,
+    pub process_id: Option<Uuid>,
+    pub process_version: Option<i32>,
+    pub generation: i64,
+}
+
+/// Inputs for an idempotent human-triggered AI review rerun.
+#[derive(Debug, Clone, Copy)]
+pub struct ManualAiReviewRerun<'a> {
+    pub id: Uuid,
+    pub repo_id: RepoId,
+    pub mr_id: Uuid,
+    pub idempotency_key: &'a str,
+    pub trigger_mode: AiReviewTriggerMode,
+    pub head_sha: &'a str,
+    pub base_sha: &'a str,
+    pub selected_tag: &'a str,
+    pub process_id: Option<Uuid>,
+    pub process_version: Option<i32>,
+}
+
 /// One durable review run, pinned to both git sides and the selected process tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiReviewRun {
@@ -262,28 +303,14 @@ pub trait AiReviewRuleRepository: Send + Sync {
     /// Records the selected trigger/process. A new active selection advances generation.
     async fn observe_selection(
         &self,
-        repo_id: RepoId,
-        mr_id: Uuid,
-        trigger_mode: AiReviewTriggerMode,
-        selected_tag: Option<&str>,
-        process_id: Option<Uuid>,
-        process_version: Option<i32>,
-        active: bool,
+        selection: AiReviewSelection<'_>,
     ) -> Result<AiReviewGeneration>;
 
     /// Inserts the run for its identity, answering `None` when that identity
     /// already exists (a re-delivered event or a concurrent duplicate).
     async fn enqueue_run(
         &self,
-        id: Uuid,
-        repo_id: RepoId,
-        mr_id: Uuid,
-        head_sha: &str,
-        base_sha: &str,
-        selected_tag: &str,
-        process_id: Option<Uuid>,
-        process_version: Option<i32>,
-        generation: i64,
+        run: NewAiReviewRun<'_>,
     ) -> Result<Option<AiReviewRun>>;
 
     async fn get_run(&self, id: Uuid) -> Result<Option<AiReviewRun>>;
@@ -342,17 +369,20 @@ impl PostgresAiReviewRuleRepository {
     /// Creates one new generation for a human rerun, idempotent by caller key.
     pub async fn manual_rerun(
         &self,
-        id: Uuid,
-        repo_id: RepoId,
-        mr_id: Uuid,
-        idempotency_key: &str,
-        trigger_mode: AiReviewTriggerMode,
-        head_sha: &str,
-        base_sha: &str,
-        selected_tag: &str,
-        process_id: Option<Uuid>,
-        process_version: Option<i32>,
+        request: ManualAiReviewRerun<'_>,
     ) -> Result<AiReviewRun> {
+        let ManualAiReviewRerun {
+            id,
+            repo_id,
+            mr_id,
+            idempotency_key,
+            trigger_mode,
+            head_sha,
+            base_sha,
+            selected_tag,
+            process_id,
+            process_version,
+        } = request;
         if idempotency_key.trim().is_empty() || idempotency_key.len() > 200 {
             return Err(Error::InvalidInput("Idempotency-Key must contain 1 to 200 characters".to_owned()));
         }
@@ -363,7 +393,7 @@ impl PostgresAiReviewRuleRepository {
             .execute(&mut *tx)
             .await
             .map_err(|error| Error::Other(format!("failed to lock AI review rerun key: {error}")))?;
-        let existing: Option<(Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        let existing: Option<ManualAiReviewRunRow> = sqlx::query_as(
             "SELECT run.id, run.repo_id, run.mr_id, run.head_sha, run.base_sha, run.selected_tag, run.process_id, run.process_version, run.current_stage, run.generation, run.state, run.created_at, run.updated_at \
              FROM ai_review_manual_request request JOIN ai_review_run run ON run.id = request.review_run_id \
              WHERE request.repo_id = $1 AND request.mr_id = $2 AND request.idempotency_key = $3",
@@ -395,7 +425,7 @@ impl PostgresAiReviewRuleRepository {
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| Error::Other(format!("failed to advance AI review generation: {error}")))?;
-        let row: (Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+        let row: ManualAiReviewRunRow = sqlx::query_as(
             "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
              RETURNING id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
@@ -421,9 +451,23 @@ impl PostgresAiReviewRuleRepository {
     }
 }
 
-fn run_from_manual_row(
-    row: (Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>),
-) -> Result<AiReviewRun> {
+type ManualAiReviewRunRow = (
+    Uuid,
+    Uuid,
+    Uuid,
+    String,
+    String,
+    String,
+    Option<Uuid>,
+    Option<i32>,
+    i16,
+    i64,
+    String,
+    DateTime<Utc>,
+    DateTime<Utc>,
+);
+
+fn run_from_manual_row(row: ManualAiReviewRunRow) -> Result<AiReviewRun> {
     Ok(AiReviewRun {
         id: row.0,
         repo_id: RepoId::new(row.1),
@@ -727,27 +771,31 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         mr_id: Uuid,
         marker_present: bool,
     ) -> Result<AiReviewGeneration> {
-        self.observe_selection(
+        self.observe_selection(AiReviewSelection {
             repo_id,
             mr_id,
-            AiReviewTriggerMode::Title,
-            marker_present.then_some("AI Review"),
-            None,
-            None,
-            marker_present,
-        ).await
+            trigger_mode: AiReviewTriggerMode::Title,
+            selected_tag: marker_present.then_some("AI Review"),
+            process_id: None,
+            process_version: None,
+            active: marker_present,
+        })
+        .await
     }
 
     async fn observe_selection(
         &self,
-        repo_id: RepoId,
-        mr_id: Uuid,
-        trigger_mode: AiReviewTriggerMode,
-        selected_tag: Option<&str>,
-        process_id: Option<Uuid>,
-        process_version: Option<i32>,
-        active: bool,
+        selection: AiReviewSelection<'_>,
     ) -> Result<AiReviewGeneration> {
+        let AiReviewSelection {
+            repo_id,
+            mr_id,
+            trigger_mode,
+            selected_tag,
+            process_id,
+            process_version,
+            active,
+        } = selection;
         let (generation, marker_present): (i64, bool) = sqlx::query_as(
             "INSERT INTO ai_review_generation (repo_id, mr_id, generation, marker_present, trigger_mode, selected_tag, process_id, process_version) \
              VALUES ($1, $2, CASE WHEN $7 THEN 1 ELSE 0 END, $7, $3, $4, $5, COALESCE($6, 0)) \
@@ -779,16 +827,19 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
 
     async fn enqueue_run(
         &self,
-        id: Uuid,
-        repo_id: RepoId,
-        mr_id: Uuid,
-        head_sha: &str,
-        base_sha: &str,
-        selected_tag: &str,
-        process_id: Option<Uuid>,
-        process_version: Option<i32>,
-        generation: i64,
+        run: NewAiReviewRun<'_>,
     ) -> Result<Option<AiReviewRun>> {
+        let NewAiReviewRun {
+            id,
+            repo_id,
+            mr_id,
+            head_sha,
+            base_sha,
+            selected_tag,
+            process_id,
+            process_version,
+            generation,
+        } = run;
         let row: Option<(Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
