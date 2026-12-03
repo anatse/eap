@@ -4,13 +4,25 @@
 
 Понадобятся Docker Engine и плагин Docker Compose v2. Комплект использует сеть хоста и фиксированные порты. Запускайте его на изолированной машине или ВМ со свободными портами 2233, 5173, 5432, 8080, 8081, 8200 и 9092.
 
-## Скачать и запустить
+## Получить комплект демо
+
+Наличие опубликованного комплекта проверяйте на [странице релизов](https://github.com/anatse/eap/releases). Если в релизах нет `eap-demo.tar.gz`, соберите архив из репозитория. Для этого нужны Git, Bash и tar.
 
 ```sh
-curl -fLO https://github.com/anatse/eap/releases/latest/download/eap-demo.tar.gz
+git clone --depth 1 https://github.com/anatse/eap.git
+cd eap
+bash scripts/package-demo.sh > ../eap-demo.tar.gz
+cd ..
 mkdir eap-demo
 tar -xzf eap-demo.tar.gz -C eap-demo
 cd eap-demo
+```
+
+Если архив уже скачан из релиза, выполните только последние три команды из каталога с архивом.
+
+## Запустить демо
+
+```sh
 docker compose -f docker-compose.demo.yml pull
 docker compose -f docker-compose.demo.yml up -d --no-build
 docker compose -f docker-compose.demo.yml ps -a
