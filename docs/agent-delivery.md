@@ -2,6 +2,8 @@
 
 **English · [Русский](#требование-проверка-и-mr)**
 
+**Scope:** this is an illustrated workflow, not evidence of a successful live multi-agent run. The fixture's current verification command checks source text, not session behavior. See the [independent acceptance and live showcase plan (RU)](agent-showcase-runbook.md).
+
 The [agent showcase fixture](../demo/fixtures/agent-showcase/) contains the requirement [REQ-AUTH-001](../demo/fixtures/agent-showcase/openspec/specs/session-authentication/spec.md) and its [verification configuration](../demo/fixtures/agent-showcase/.platform/verify.yaml).
 
 1. Open the requirement in the platform's **Specification** tab. The scenario defines the expected response when a session has expired.
@@ -15,6 +17,8 @@ The [agent showcase fixture](../demo/fixtures/agent-showcase/) contains the requ
 The [Compose demo](../DEMO.md) seeds a separate MR for exploring code review. See [managed execution](../openspec/specs/managed-agent-execution/spec.md) and the [validation image guide](validation-image.md) for the agent workflow.
 
 ## Требование, проверка и MR
+
+**Границы:** это иллюстрация процесса, а не доказательство успешного живого прогона агентов. Текущая проверка фикстуры ищет строки в коде и не проверяет поведение сессий. См. [план живой проверки и независимый оракул](agent-showcase-runbook.md).
 
 В [демо-фикстуре](../demo/fixtures/agent-showcase/) есть требование [REQ-AUTH-001](../demo/fixtures/agent-showcase/openspec/specs/session-authentication/spec.md) и [конфигурация проверки](../demo/fixtures/agent-showcase/.platform/verify.yaml).
 
