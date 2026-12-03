@@ -197,6 +197,16 @@ export function RepoListPage() {
         </span>
         <span className="min-w-0 flex-1 truncate font-mono text-sm">{repo.path}</span>
         {org && <Badge variant="outline" className="shrink-0">{org}</Badge>}
+        {repo.mirror && repo.mirror.mirrors.length > 0 && (
+          <Badge
+            variant="outline"
+            className="shrink-0 gap-1 text-[10px] text-muted-foreground"
+            title={repo.mirror.mirrors.map((mirror) => `${mirror.direction}: pull ${mirror.last_pull_status ?? "never"} / push ${mirror.last_push_status ?? "never"}`).join("; ")}
+          >
+            <GitFork className="size-3" />
+            {t("repo_list_page.mirror_badge")}
+          </Badge>
+        )}
         <span className="shrink-0 text-xs text-muted-foreground" title={new Date(repo.updated_at).toISOString()}>
           {timeAgo(new Date(repo.updated_at), i18n.language)}
         </span>

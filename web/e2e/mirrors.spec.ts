@@ -175,7 +175,7 @@ test("creating a mirror with an org credential exposes its direction and sync hi
   // list response and expands to the per-direction summary.
   await page.goto("/");
   await page.getByPlaceholder(/Find a repository/).fill("mirror-ui");
-  await expect(page.getByText("Mirror", { exact: true }).first()).toBeVisible();
-  await page.getByText("Mirror", { exact: true }).first().click();
+  await expect(page.locator("summary", { hasText: "Mirror" }).first()).toBeVisible();
+  await page.locator("summary", { hasText: "Mirror" }).first().click();
   await expect(page.getByText("Sync history")).toBeVisible();
 });
