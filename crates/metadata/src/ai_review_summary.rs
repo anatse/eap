@@ -15,7 +15,9 @@ pub struct AiReviewSummary {
     pub repo_id: RepoId,
     pub mr_id: Uuid,
     pub head_sha: String,
+    pub base_sha: String,
     pub generation: i64,
+    pub selected_tag: String,
     /// The merge-request comment that carries this summary.
     pub comment_id: Uuid,
     pub body: String,
@@ -26,7 +28,15 @@ pub struct AiReviewSummary {
 
 #[async_trait]
 pub trait AiReviewSummaryRepository: Send + Sync {
-    async fn get(&self, repo_id: RepoId, mr_id: Uuid, head_sha: &str, generation: i64) -> Result<Option<AiReviewSummary>>;
+    async fn get(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        head_sha: &str,
+        base_sha: &str,
+        generation: i64,
+        selected_tag: &str,
+    ) -> Result<Option<AiReviewSummary>>;
 
     /// Inserts the summary for its identity. A row already there (a retry, or a concurrent
     /// publish that won) is returned instead of a second row.
@@ -34,10 +44,27 @@ pub trait AiReviewSummaryRepository: Send + Sync {
 
     /// Marks every other summary of this merge request stale and returns the identities that
     /// *just became* stale -- a retry sees none and posts no second reply.
-    async fn mark_stale_except(&self, repo_id: RepoId, mr_id: Uuid, head_sha: &str, generation: i64) -> Result<Vec<(String, i64, Uuid)>>;
+    async fn mark_stale_except(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        head_sha: &str,
+        base_sha: &str,
+        generation: i64,
+        selected_tag: &str,
+    ) -> Result<Vec<(String, String, i64, String, Uuid)>>;
 
     /// Remembers the reply that told a stale discussion about its replacement.
-    async fn set_stale_reply(&self, repo_id: RepoId, mr_id: Uuid, head_sha: &str, generation: i64, reply_comment_id: Uuid) -> Result<()>;
+    async fn set_stale_reply(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        head_sha: &str,
+        base_sha: &str,
+        generation: i64,
+        selected_tag: &str,
+        reply_comment_id: Uuid,
+    ) -> Result<()>;
 }
 
 pub struct PostgresAiReviewSummaryRepository {
@@ -50,15 +77,41 @@ impl PostgresAiReviewSummaryRepository {
     }
 }
 
-type Row = (Uuid, Uuid, String, i64, Uuid, String, DateTime<Utc>, Option<DateTime<Utc>>, Option<Uuid>);
+type Row = (
+    Uuid,
+    Uuid,
+    String,
+    String,
+    i64,
+    String,
+    Uuid,
+    String,
+    DateTime<Utc>,
+    Option<DateTime<Utc>>,
+    Option<Uuid>,
+);
 
 fn summary_of(row: Row) -> AiReviewSummary {
-    let (repo_id, mr_id, head_sha, generation, comment_id, body, created_at, stale_at, stale_reply_comment_id) = row;
+    let (
+        repo_id,
+        mr_id,
+        head_sha,
+        base_sha,
+        generation,
+        selected_tag,
+        comment_id,
+        body,
+        created_at,
+        stale_at,
+        stale_reply_comment_id,
+    ) = row;
     AiReviewSummary {
         repo_id: RepoId::new(repo_id),
         mr_id,
         head_sha,
+        base_sha,
         generation,
+        selected_tag,
         comment_id,
         body,
         created_at,
@@ -67,18 +120,30 @@ fn summary_of(row: Row) -> AiReviewSummary {
     }
 }
 
-const COLUMNS: &str = "repo_id, mr_id, head_sha, generation, comment_id, body, created_at, stale_at, stale_reply_comment_id";
+const COLUMNS: &str = "repo_id, mr_id, head_sha, base_sha, generation, selected_tag, comment_id, body, created_at, stale_at, stale_reply_comment_id";
 
 #[async_trait]
 impl AiReviewSummaryRepository for PostgresAiReviewSummaryRepository {
-    async fn get(&self, repo_id: RepoId, mr_id: Uuid, head_sha: &str, generation: i64) -> Result<Option<AiReviewSummary>> {
+    async fn get(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        head_sha: &str,
+        base_sha: &str,
+        generation: i64,
+        selected_tag: &str,
+    ) -> Result<Option<AiReviewSummary>> {
         let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM ai_review_summary WHERE repo_id = $1 AND mr_id = $2 AND head_sha = $3 AND generation = $4"
+            "SELECT {COLUMNS} FROM ai_review_summary \
+             WHERE repo_id = $1 AND mr_id = $2 AND head_sha = $3 AND base_sha = $4 \
+               AND generation = $5 AND selected_tag = $6"
         )))
         .bind(repo_id.as_uuid())
         .bind(mr_id)
         .bind(head_sha)
+        .bind(base_sha)
         .bind(generation)
+        .bind(selected_tag)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to read the AI review summary: {e}")))?;
@@ -87,15 +152,18 @@ impl AiReviewSummaryRepository for PostgresAiReviewSummaryRepository {
 
     async fn record(&self, summary: &AiReviewSummary) -> Result<AiReviewSummary> {
         let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO ai_review_summary (repo_id, mr_id, head_sha, generation, comment_id, body) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
-             ON CONFLICT (repo_id, mr_id, head_sha, generation) DO NOTHING \
+            "INSERT INTO ai_review_summary \
+             (repo_id, mr_id, head_sha, base_sha, generation, selected_tag, comment_id, body) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (repo_id, mr_id, head_sha, base_sha, generation, selected_tag) DO NOTHING \
              RETURNING {COLUMNS}"
         )))
         .bind(summary.repo_id.as_uuid())
         .bind(summary.mr_id)
         .bind(&summary.head_sha)
+        .bind(&summary.base_sha)
         .bind(summary.generation)
+        .bind(&summary.selected_tag)
         .bind(summary.comment_id)
         .bind(&summary.body)
         .fetch_optional(&self.pool)
@@ -104,37 +172,67 @@ impl AiReviewSummaryRepository for PostgresAiReviewSummaryRepository {
         match row {
             Some(row) => Ok(summary_of(row)),
             None => self
-                .get(summary.repo_id, summary.mr_id, &summary.head_sha, summary.generation)
+                .get(
+                    summary.repo_id,
+                    summary.mr_id,
+                    &summary.head_sha,
+                    &summary.base_sha,
+                    summary.generation,
+                    &summary.selected_tag,
+                )
                 .await?
                 .ok_or_else(|| Error::Other("a conflicting AI review summary cannot be read back".to_owned())),
         }
     }
 
-    async fn mark_stale_except(&self, repo_id: RepoId, mr_id: Uuid, head_sha: &str, generation: i64) -> Result<Vec<(String, i64, Uuid)>> {
-        let comments: Vec<(String, i64, Uuid)> = sqlx::query_as(
+    async fn mark_stale_except(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        head_sha: &str,
+        base_sha: &str,
+        generation: i64,
+        selected_tag: &str,
+    ) -> Result<Vec<(String, String, i64, String, Uuid)>> {
+        let comments: Vec<(String, String, i64, String, Uuid)> = sqlx::query_as(
             "UPDATE ai_review_summary SET stale_at = now() \
-             WHERE repo_id = $1 AND mr_id = $2 AND stale_at IS NULL AND NOT (head_sha = $3 AND generation = $4) \
-             RETURNING head_sha, generation, comment_id",
+             WHERE repo_id = $1 AND mr_id = $2 AND stale_at IS NULL \
+               AND NOT (head_sha = $3 AND base_sha = $4 AND generation = $5 AND selected_tag = $6) \
+             RETURNING head_sha, base_sha, generation, selected_tag, comment_id",
         )
         .bind(repo_id.as_uuid())
         .bind(mr_id)
         .bind(head_sha)
+        .bind(base_sha)
         .bind(generation)
+        .bind(selected_tag)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to mark older AI review summaries stale: {e}")))?;
         Ok(comments)
     }
 
-    async fn set_stale_reply(&self, repo_id: RepoId, mr_id: Uuid, head_sha: &str, generation: i64, reply_comment_id: Uuid) -> Result<()> {
+    async fn set_stale_reply(
+        &self,
+        repo_id: RepoId,
+        mr_id: Uuid,
+        head_sha: &str,
+        base_sha: &str,
+        generation: i64,
+        selected_tag: &str,
+        reply_comment_id: Uuid,
+    ) -> Result<()> {
         sqlx::query(
-            "UPDATE ai_review_summary SET stale_reply_comment_id = $5 \
-             WHERE repo_id = $1 AND mr_id = $2 AND head_sha = $3 AND generation = $4",
+            "UPDATE ai_review_summary SET stale_reply_comment_id = $7 \
+             WHERE repo_id = $1 AND mr_id = $2 AND head_sha = $3 AND base_sha = $4 \
+               AND generation = $5 AND selected_tag = $6",
         )
         .bind(repo_id.as_uuid())
         .bind(mr_id)
         .bind(head_sha)
+        .bind(base_sha)
         .bind(generation)
+        .bind(selected_tag)
         .bind(reply_comment_id)
         .execute(&self.pool)
         .await
