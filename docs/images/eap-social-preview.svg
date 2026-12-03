@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
+  <title id="title">EAP — AI software engineering platform</title>
+  <desc id="desc">One specification. A team of agents. A result you can verify. Diagram of specification, parallel agent execution, and verification.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a1525"/><stop offset="1" stop-color="#152d42"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="#9ab4cb" stroke-opacity=".07"/></pattern>
+  </defs>
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <rect x="730" width="550" height="640" fill="url(#grid)"/>
+  <path d="M730 68V572" stroke="#526b80" stroke-opacity=".55"/>
+  <g font-family="DejaVu Sans, Arial, sans-serif">
+    <g transform="translate(72 68)">
+      <rect width="58" height="58" rx="13" fill="#18384a" stroke="#70d7cf" stroke-width="2"/>
+      <path d="M17 18H41M17 29H33M17 40H41" stroke="#70d7cf" stroke-width="4" stroke-linecap="round"/>
+      <circle cx="41" cy="29" r="3" fill="#f2f7fc"/>
+    </g>
+    <text x="149" y="111" fill="#f4f8fc" font-size="42" font-weight="700" letter-spacing="3">EAP</text>
+    <text x="73" y="182" font-size="17" font-weight="700" letter-spacing="3" fill="#70d7cf">PROOF-DRIVEN DELIVERY</text>
+    <text x="70" y="261" fill="#f4f8fc" font-size="55" font-weight="700">AI software</text>
+    <text x="70" y="327" fill="#f4f8fc" font-size="49" font-weight="700">engineering platform</text>
+    <text x="73" y="402" fill="#c6d6e5" font-size="26">One specification. A team of agents.</text>
+    <text x="73" y="443" fill="#c6d6e5" font-size="26">A result you can verify.</text>
+    <path d="M73 486H660" stroke="#526b80" stroke-opacity=".7"/>
+    <text x="73" y="529" fill="#a4b8cb" font-size="19">SELF-HOSTED  /  OPENSPEC  /  MCP  /  KUBERNETES</text>
+    <text x="73" y="578" fill="#8fa7bc" font-size="18">github.com/anatse/eap</text>
+    <g text-anchor="middle">
+      <rect x="839" y="96" width="332" height="88" rx="13" fill="#20384d" stroke="#7296b4" stroke-width="1.5"/>
+      <text x="1005" y="131" font-size="14" fill="#a7bfd4" letter-spacing="2">01 / DEFINE</text>
+      <text x="1005" y="158" font-size="23" font-weight="700" fill="#f4f8fc">Specification</text>
+      <path d="M1005 184V219M878 219H1132M878 219V249M1132 219V249" fill="none" stroke="#7897af" stroke-width="2.5"/>
+      <circle cx="1005" cy="219" r="5" fill="#70d7cf"/>
+      <rect x="772" y="249" width="212" height="89" rx="13" fill="#20384d" stroke="#7296b4" stroke-width="1.5"/>
+      <rect x="1026" y="249" width="212" height="89" rx="13" fill="#20384d" stroke="#7296b4" stroke-width="1.5"/>
+      <text x="878" y="280" font-size="13" fill="#a7bfd4" letter-spacing="1">02 / EXECUTE</text>
+      <text x="878" y="310" font-size="20" font-weight="700" fill="#f4f8fc">MCP agent</text>
+      <text x="1132" y="280" font-size="13" fill="#a7bfd4" letter-spacing="1">02 / EXECUTE</text>
+      <text x="1132" y="310" font-size="20" font-weight="700" fill="#f4f8fc">K8s worker</text>
+      <path d="M878 338V373H1132V338M1005 373V410" fill="none" stroke="#7897af" stroke-width="2.5"/>
+      <circle cx="1005" cy="373" r="5" fill="#70d7cf"/>
+      <rect x="839" y="410" width="332" height="105" rx="13" fill="#173f45" stroke="#70d7cf" stroke-width="2"/>
+      <text x="1005" y="444" font-size="14" fill="#96e1da" letter-spacing="2">03 / VERIFY</text>
+      <text x="1005" y="475" font-size="24" font-weight="700" fill="#f4f8fc">Evidence gate</text>
+      <text x="1005" y="497" font-size="13" fill="#b7d9d7">Candidate checks · acceptance</text>
+    </g>
+  </g>
+</svg>
