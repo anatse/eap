@@ -367,6 +367,59 @@ async fn a_later_merged_change_mr_pins_the_stored_tasks_without_a_proposal_updat
     assert_eq!(change.numbers_adopted().await, vec!["1.1", "1.2"]);
 }
 
+/// The preview must not get slower with every merged MR in the repository.
+/// The accepted snapshot comes from one walk of the change's own branch line,
+/// so a ten-thousand-merge history costs nothing. The pre-fix code listed every
+/// merged MR and opened the repository twice per row; this fails on the scan
+/// coming back, not on machine noise.
+#[tokio::test]
+async fn the_preview_does_not_scale_with_the_number_of_merged_merge_requests() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let base_sha: String = sqlx::query_scalar("SELECT created_from_sha FROM spec_change WHERE id = $1")
+        .bind(change.spec_change_id)
+        .fetch_one(&change.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, description, \
+                                    author_subject, status, merge_commit_oid, merged_at) \
+         SELECT gen_random_uuid(), $1, 'main', $1, 'unrelated/' || g, 'unrelated merge', '', 'human-reviewer', 'merged', $2, \
+                (SELECT max(merged_at) FROM merge_request WHERE target_repo_id = $1) + (g || ' seconds')::interval \
+         FROM generate_series(1, 10000) g",
+    )
+    .bind(change.repo.as_uuid())
+    .bind(&base_sha)
+    .execute(&change.pool)
+    .await
+    .unwrap();
+
+    // The importer moves the change tip onto the proposal merge after the merge.
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("A change adopted over preview".to_string()),
+        proposal: Some("Adopted from the pinned commit".to_string()),
+        created_from_sha: change.merge_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&checklist(&[("1.1", "Write the gateway")])).unwrap(),
+    }]).await.unwrap();
+
+    let started = std::time::Instant::now();
+    let (status, preview) = change.preview().await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["identity"]["source_commit"], change.merge_commit, "the accepted proposal merge is still the pin: {preview}");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "{preview}");
+    let added: Vec<&str> = preview["plan"]["added"].as_array().unwrap()
+        .iter().filter_map(|task| task["number"].as_str()).collect();
+    assert_eq!(added, vec!["1.1"], "{preview}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "preview took {elapsed:?} with 10000 unrelated merged MRs -- the source must stay one first-parent walk, not a per-MR scan",
+    );
+}
+
 /// A line renumbered after adoption (`1a.2` -> `1.6`) leaves the old row behind.
 /// It is the same checklist line, not source drift, and must not block adoption.
 #[tokio::test]

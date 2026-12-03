@@ -28,7 +28,7 @@
 
 use common::{Error, Oid, RepoId};
 use git::GitBackend;
-use metadata::{AgentTaskRepository, MergeRequest, MergeRequestRepository, MergeRequestStatus};
+use metadata::{AgentTaskRepository, MergeRequestRepository};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::HashSet;
@@ -678,30 +678,16 @@ async fn latest_accepted_tasks_snapshot(
     path: &str,
 ) -> Option<(String, Uuid)> {
     let created = Oid::new(created_from_sha.to_owned()).ok()?;
-    let mut merged = source.merge_requests.list_for_target_repo(*repo_id, Some(MergeRequestStatus::Merged)).await.ok()?;
-    merged.sort_by_key(|mr| std::cmp::Reverse(mr.merged_at));
-    for mr in merged {
-        let Some(merge_oid) = mr.merge_commit_oid.clone() else { continue };
-        match source.git_backend.merge_base(*repo_id, created.clone(), merge_oid.clone(), None).await {
-            Ok(base) if base == merge_oid => {}
-            _ => continue,
-        }
-        if merge_changed_path(source, repo_id, &mr, path).await.unwrap_or(false) {
+    // The candidate set is the handful of commits on the imported branch's own
+    // line that touched this file, not every merged MR in the repository: the
+    // former is one git walk with a pathspec, the latter is a git read per MR.
+    let touching = source.git_backend.first_parent_commits_touching_path(*repo_id, created, path).await.ok()?;
+    for merge_oid in touching {
+        if let Ok(Some(mr)) = source.merge_requests.find_by_merge_commit(*repo_id, &merge_oid).await {
             return Some((merge_oid.to_string(), mr.id));
         }
     }
     None
-}
-
-/// Whether this merge's first-parent diff changed the exact tasks file being adopted.
-async fn merge_changed_path(source: &AdoptionSourceCtx<'_>, repo_id: &RepoId, mr: &MergeRequest, path: &str) -> Result<bool, Error> {
-    let Some(merge_commit) = mr.merge_commit_oid.clone() else { return Ok(false) };
-    let commits = source.git_backend.commit_log_page(*repo_id, merge_commit.clone(), 1).await?;
-    let Some(commit) = commits.into_iter().find(|commit| commit.oid == merge_commit) else {
-        return Err(Error::Other(format!("merge commit {} could not be read", merge_commit)));
-    };
-    let Some(parent) = commit.parents.first().cloned() else { return Ok(false) };
-    Ok(source.git_backend.diff_tree_paths(*repo_id, parent, merge_commit).await?.iter().any(|change| change.path == path))
 }
 
 /// With the branch gone, the merge is the only copy of the submitted proposal left in Git;

@@ -470,6 +470,13 @@ pub trait GitBackend: Send + Sync {
     /// incremental indexer re-reading content through
     /// [`GitBackend::read_blob_at_path`] itself) call this directly.
     async fn diff_tree_paths(&self, id: RepoId, from: Oid, to: Oid) -> Result<Vec<PathChange>>;
+    /// Commits on `start`'s own first-parent chain whose diff against that
+    /// parent touched `path`, newest first. Adoption needs "the latest
+    /// accepted MR that changed this tasks.md", and asking git to walk the
+    /// master line with a pathspec is one bounded read, where checking every
+    /// merged MR in the database opened the repository and diffed once per
+    /// row (seconds per preview on a busy repository).
+    async fn first_parent_commits_touching_path(&self, id: RepoId, start: Oid, path: &str) -> Result<Vec<Oid>>;
     /// Implemented for P2-5 — reads one file's raw bytes out of the tree
     /// `commit_or_tree` resolves to (a commit peels to its tree, matching
     /// `diff_tree`'s own endpoints), via `gix`'s in-process tree lookup —
