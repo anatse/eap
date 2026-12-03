@@ -10,6 +10,16 @@ use common::{Error, RepoId, Result};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AiReviewSummaryIdentity<'a> {
+    pub repo_id: RepoId,
+    pub mr_id: Uuid,
+    pub head_sha: &'a str,
+    pub base_sha: &'a str,
+    pub generation: i64,
+    pub selected_tag: &'a str,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiReviewSummary {
     pub repo_id: RepoId,
@@ -30,12 +40,7 @@ pub struct AiReviewSummary {
 pub trait AiReviewSummaryRepository: Send + Sync {
     async fn get(
         &self,
-        repo_id: RepoId,
-        mr_id: Uuid,
-        head_sha: &str,
-        base_sha: &str,
-        generation: i64,
-        selected_tag: &str,
+        identity: AiReviewSummaryIdentity<'_>,
     ) -> Result<Option<AiReviewSummary>>;
 
     /// Inserts the summary for its identity. A row already there (a retry, or a concurrent
@@ -46,23 +51,13 @@ pub trait AiReviewSummaryRepository: Send + Sync {
     /// *just became* stale -- a retry sees none and posts no second reply.
     async fn mark_stale_except(
         &self,
-        repo_id: RepoId,
-        mr_id: Uuid,
-        head_sha: &str,
-        base_sha: &str,
-        generation: i64,
-        selected_tag: &str,
+        identity: AiReviewSummaryIdentity<'_>,
     ) -> Result<Vec<(String, String, i64, String, Uuid)>>;
 
     /// Remembers the reply that told a stale discussion about its replacement.
     async fn set_stale_reply(
         &self,
-        repo_id: RepoId,
-        mr_id: Uuid,
-        head_sha: &str,
-        base_sha: &str,
-        generation: i64,
-        selected_tag: &str,
+        identity: AiReviewSummaryIdentity<'_>,
         reply_comment_id: Uuid,
     ) -> Result<()>;
 }
@@ -126,13 +121,16 @@ const COLUMNS: &str = "repo_id, mr_id, head_sha, base_sha, generation, selected_
 impl AiReviewSummaryRepository for PostgresAiReviewSummaryRepository {
     async fn get(
         &self,
-        repo_id: RepoId,
-        mr_id: Uuid,
-        head_sha: &str,
-        base_sha: &str,
-        generation: i64,
-        selected_tag: &str,
+        identity: AiReviewSummaryIdentity<'_>,
     ) -> Result<Option<AiReviewSummary>> {
+        let AiReviewSummaryIdentity {
+            repo_id,
+            mr_id,
+            head_sha,
+            base_sha,
+            generation,
+            selected_tag,
+        } = identity;
         let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM ai_review_summary \
              WHERE repo_id = $1 AND mr_id = $2 AND head_sha = $3 AND base_sha = $4 \
@@ -172,14 +170,14 @@ impl AiReviewSummaryRepository for PostgresAiReviewSummaryRepository {
         match row {
             Some(row) => Ok(summary_of(row)),
             None => self
-                .get(
-                    summary.repo_id,
-                    summary.mr_id,
-                    &summary.head_sha,
-                    &summary.base_sha,
-                    summary.generation,
-                    &summary.selected_tag,
-                )
+                .get(AiReviewSummaryIdentity {
+                    repo_id: summary.repo_id,
+                    mr_id: summary.mr_id,
+                    head_sha: &summary.head_sha,
+                    base_sha: &summary.base_sha,
+                    generation: summary.generation,
+                    selected_tag: &summary.selected_tag,
+                })
                 .await?
                 .ok_or_else(|| Error::Other("a conflicting AI review summary cannot be read back".to_owned())),
         }
@@ -187,13 +185,16 @@ impl AiReviewSummaryRepository for PostgresAiReviewSummaryRepository {
 
     async fn mark_stale_except(
         &self,
-        repo_id: RepoId,
-        mr_id: Uuid,
-        head_sha: &str,
-        base_sha: &str,
-        generation: i64,
-        selected_tag: &str,
+        identity: AiReviewSummaryIdentity<'_>,
     ) -> Result<Vec<(String, String, i64, String, Uuid)>> {
+        let AiReviewSummaryIdentity {
+            repo_id,
+            mr_id,
+            head_sha,
+            base_sha,
+            generation,
+            selected_tag,
+        } = identity;
         let comments: Vec<(String, String, i64, String, Uuid)> = sqlx::query_as(
             "UPDATE ai_review_summary SET stale_at = now() \
              WHERE repo_id = $1 AND mr_id = $2 AND stale_at IS NULL \
@@ -214,14 +215,17 @@ impl AiReviewSummaryRepository for PostgresAiReviewSummaryRepository {
 
     async fn set_stale_reply(
         &self,
-        repo_id: RepoId,
-        mr_id: Uuid,
-        head_sha: &str,
-        base_sha: &str,
-        generation: i64,
-        selected_tag: &str,
+        identity: AiReviewSummaryIdentity<'_>,
         reply_comment_id: Uuid,
     ) -> Result<()> {
+        let AiReviewSummaryIdentity {
+            repo_id,
+            mr_id,
+            head_sha,
+            base_sha,
+            generation,
+            selected_tag,
+        } = identity;
         sqlx::query(
             "UPDATE ai_review_summary SET stale_reply_comment_id = $7 \
              WHERE repo_id = $1 AND mr_id = $2 AND head_sha = $3 AND base_sha = $4 \
