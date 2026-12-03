@@ -107,8 +107,10 @@ pub struct MirrorResponse {
     /// a null timestamp. Pull and push are kept apart (REQ-RMR-009).
     pub last_pull_status: Option<String>,
     pub last_pull_synced_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_pull_outcome: Option<String>,
     pub last_push_status: Option<String>,
     pub last_push_synced_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_push_outcome: Option<String>,
 }
 
 impl From<metadata::MirrorConfig> for MirrorResponse {
@@ -121,8 +123,10 @@ impl From<metadata::MirrorConfig> for MirrorResponse {
             credentials_secret_id: m.credentials_secret_id.map(|s| s.as_uuid()),
             last_pull_status: m.last_pull_status,
             last_pull_synced_at: m.last_pull_synced_at,
+            last_pull_outcome: m.last_pull_outcome,
             last_push_status: m.last_push_status,
             last_push_synced_at: m.last_push_synced_at,
+            last_push_outcome: m.last_push_outcome,
         }
     }
 }
