@@ -1220,7 +1220,7 @@ mod tests {
             .unwrap()
             .generation;
         let run = rules
-            .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &"b".repeat(40), "base", "AI Review", None, None, generation)
+            .enqueue_run(Uuid::new_v4(), repo_id, mr_id, &"b".repeat(40), &"a".repeat(40), "AI Review", None, None, generation)
             .await
             .unwrap()
             .unwrap();

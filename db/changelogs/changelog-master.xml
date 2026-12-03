@@ -266,4 +266,7 @@
     <include file="0245-mirror-direction-status.sql" relativeToChangelogFile="true"/>
     <include file="0246-mirror-push-work-generation.sql" relativeToChangelogFile="true"/>
     <include file="0247-ai-review-data-policy.sql" relativeToChangelogFile="true"/>
+    <include file="0248-ai-review-managed-process.sql" relativeToChangelogFile="true"/>
+    <include file="0249-ai-review-generation-selection.sql" relativeToChangelogFile="true"/>
+    <include file="0250-ai-review-process-version.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
