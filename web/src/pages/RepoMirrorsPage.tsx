@@ -142,11 +142,11 @@ export function RepoMirrorsPage() {
         <Card className="p-0">
           <ul className="divide-y">
             {mirrors.map((mirror) => (
-              <li key={mirror.id} className="flex flex-col gap-3 px-4 py-3 lg:flex-row lg:items-start">
+              <li key={mirror.id} className="flex flex-col gap-3 px-4 py-3">
                 <div className="flex min-w-0 flex-1 items-start gap-3">
                   <GitFork className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
                   <div className="min-w-0 flex-1">
-                    <p className="break-all font-mono text-sm" title={mirror.remote_url}>{mirror.remote_url}</p>
+                    <p className="truncate font-mono text-sm" title={mirror.remote_url}>{mirror.remote_url}</p>
                     <p className="mt-0.5 text-xs text-muted-foreground">
                       {t(`repo_mirrors_page.directions.${mirror.direction}`, { defaultValue: mirror.direction })}
                     </p>
@@ -160,7 +160,7 @@ export function RepoMirrorsPage() {
                     </div>
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-1 pl-7 lg:justify-end lg:pl-0">
+                <div className="flex flex-wrap items-center gap-1 pl-7">
                 {(mirror.direction === "pull" || mirror.direction === "both") && (
                   <Button
                     variant="ghost"
