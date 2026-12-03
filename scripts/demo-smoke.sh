@@ -3,6 +3,16 @@ set -euo pipefail
 
 cd "${1:?Path to the extracted demo bundle is required}"
 compose=(docker compose -p eap-demo-smoke -f docker-compose.demo.yml)
+
+if (( $# == 3 )); then
+    if ! "${compose[@]}" config --format json | jq -e --arg server "$2" --arg web "$3" '
+        .services | .server.image == $server and .["extract-liquibase-lib"].image == $server and .web.image == $web
+    ' >/dev/null; then
+        echo "Demo Compose image pins do not match the release manifests" >&2
+        exit 1
+    fi
+fi
+
 export DOCKER_CONFIG
 DOCKER_CONFIG=$(mktemp -d)
 work=$(mktemp -d)

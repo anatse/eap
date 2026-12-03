@@ -5,6 +5,21 @@ set -Eeuo pipefail
 # references upstream Postgres, Redpanda, Keycloak, Vault, Liquibase, and
 # Alpine images; those are pulled from their own registries and must not be
 # pushed to this repository.
+runtime_images() {
+  printf '%s\t%s\t%s\n' \
+    server Dockerfile runtime \
+    web web/Dockerfile '' \
+    server-intelligence Dockerfile runtime-intelligence \
+    agent-controller Dockerfile runtime-controller \
+    model-gateway Dockerfile runtime-model-gateway \
+    managed-agent-worker Dockerfile runtime-managed-agent-worker
+}
+
+if [[ "${1:-}" == --list ]]; then
+  runtime_images
+  exit 0
+fi
+
 IMAGE_REPOSITORY="${IMAGE_REPOSITORY:-docker.io/anatolse/entegit}"
 CONTAINER_ENGINE="${CONTAINER_ENGINE:-podman}"
 APP_BUILD_GIT_SHA="${APP_BUILD_GIT_SHA:-$(git rev-parse HEAD)}"
@@ -73,24 +88,17 @@ push_image() {
   "$CONTAINER_ENGINE" push "$image"
 }
 
-# These are the two images used by docker-compose.demo.yml by default.
-build_image server --file Dockerfile --target runtime
-build_image web --file web/Dockerfile
-
-# Optional alternative with the embedding model baked in. See DEMO.md.
-build_image server-intelligence --file Dockerfile --target runtime-intelligence
-
-# The managed pool has two separate binaries and runtime images: the long-
-# lived Kubernetes controller and the ephemeral worker Jobs it creates.
-build_image agent-controller --file Dockerfile --target runtime-controller
-build_image model-gateway --file Dockerfile --target runtime-model-gateway
-build_image managed-agent-worker --file Dockerfile --target runtime-managed-agent-worker
+images=$(runtime_images)
+while IFS=$'\t' read -r tag dockerfile target; do
+  options=(--file "$dockerfile")
+  if [[ -n "$target" ]]; then
+    options+=(--target "$target")
+  fi
+  build_image "$tag" "${options[@]}"
+done <<< "$images"
 
 # Build the full set before publishing so a failed build never leaves only
 # part of the new image set pushed.
-push_image server
-push_image web
-push_image server-intelligence
-push_image agent-controller
-push_image model-gateway
-push_image managed-agent-worker
+while IFS=$'\t' read -r tag _; do
+  push_image "$tag"
+done <<< "$images"
