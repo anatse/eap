@@ -1,7 +1,7 @@
 //! Organization policy for providers allowed to receive managed-review data.
 
 use chrono::{DateTime, Utc};
-use common::{Error, Result};
+use common::{Error, RepoId, Result};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -155,4 +155,98 @@ pub fn valid_region(region: &str) -> bool {
         && region.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
         })
+}
+
+/// Resolves the deployment within the MR repository's organization and fails closed unless its
+/// provider and declared data region are allowed by that organization's current policy.
+pub async fn resolve_deployment(
+    pool: &PgPool,
+    repo_id: RepoId,
+    model: &str,
+    version: Option<i32>,
+) -> std::result::Result<(Uuid, Uuid, String), String> {
+    let org_id: Option<Uuid> = sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1")
+        .bind(repo_id.as_uuid())
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| format!("the review organization could not be read: {error}"))?
+        .flatten();
+    let org_id = org_id.ok_or_else(|| "managed review requires an organization-owned repository".to_owned())?;
+    let deployment_id = Uuid::parse_str(model.trim()).ok();
+    let deployment: Option<(Uuid, serde_json::Value)> = if let Some(deployment_id) = deployment_id {
+        sqlx::query_as(
+            "SELECT e.id, v.body FROM catalog_entity e \
+             JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = COALESCE($3, e.current_version) \
+             WHERE e.org_id = $1 AND e.kind = 'deployment' AND e.id = $2",
+        )
+        .bind(org_id)
+        .bind(deployment_id)
+        .bind(version)
+        .fetch_optional(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT e.id, v.body FROM catalog_entity e \
+             JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = COALESCE($3, e.current_version) \
+             WHERE e.org_id = $1 AND e.kind = 'deployment' AND e.slug = $2",
+        )
+        .bind(org_id)
+        .bind(model.trim())
+        .bind(version)
+        .fetch_optional(pool)
+        .await
+    }
+    .map_err(|error| format!("the organization model catalog could not be read: {error}"))?;
+    let (deployment_id, deployment_body) = deployment
+        .ok_or_else(|| "the selected review deployment does not belong to the repository organization".to_owned())?;
+    if deployment_body.get("enabled").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err("the selected review deployment is disabled".to_owned());
+    }
+    let provider_slug = deployment_body
+        .get("provider")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "the review deployment has no provider".to_owned())?;
+    let provider: Option<(Uuid, serde_json::Value)> = sqlx::query_as(
+        "SELECT e.id, v.body FROM catalog_entity e \
+         JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version \
+         WHERE e.org_id = $1 AND e.kind = 'provider' AND e.slug = $2",
+    )
+    .bind(org_id)
+    .bind(provider_slug)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| format!("the organization provider catalog could not be read: {error}"))?;
+    let (provider_id, provider_body) = provider.ok_or_else(|| "the review provider is missing".to_owned())?;
+    if provider_body.get("enabled").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err("the review provider is disabled".to_owned());
+    }
+    let region = provider_body
+        .get("data_residency")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "the review provider has no declared data residency".to_owned())?;
+    let policy: Option<(Vec<String>,)> = sqlx::query_as(
+        "SELECT allowed_regions FROM ai_review_data_policy WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| format!("the organization review policy could not be read: {error}"))?;
+    let Some((allowed_regions,)) = policy else {
+        return Err("the organization has no AI review data policy".to_owned());
+    };
+    if !allowed_regions.iter().any(|allowed| allowed == region) {
+        return Err("the review provider data residency is not allowed".to_owned());
+    }
+    let provider_allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM ai_review_allowed_provider WHERE org_id = $1 AND provider_id = $2)",
+    )
+    .bind(org_id)
+    .bind(provider_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| format!("the organization review provider allowlist could not be read: {error}"))?;
+    if !provider_allowed {
+        return Err("the review provider is not allowed by the organization".to_owned());
+    }
+    Ok((deployment_id, provider_id, region.to_owned()))
 }

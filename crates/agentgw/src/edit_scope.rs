@@ -299,7 +299,7 @@ fn line_score(name: &str, text: &str) -> u8 {
 }
 
 /// `REQ-<PREFIX>-<NNN>` tokens of `text`, in order of appearance.
-fn requirement_ids(text: &str) -> Vec<String> {
+pub(crate) fn requirement_ids(text: &str) -> Vec<String> {
     let mut ids = Vec::new();
     for (at, _) in text.match_indices("REQ-") {
         let token: String = text[at..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();

@@ -78,6 +78,8 @@ pub enum ItemKind {
     ScopeFile,
     Dependency,
     ChangeFile,
+    /// The complete set of mandatory evidence for one pinned merge request.
+    ReviewContext,
     /// The kinds below come from the search lane (`context_search_lane`), one per index.
     Commit,
     File,
@@ -97,6 +99,7 @@ impl ItemKind {
             Self::ScopeFile => "scope_file",
             Self::Dependency => "dependency",
             Self::ChangeFile => "change_file",
+            Self::ReviewContext => "review_context",
             Self::Commit => "commit",
             Self::File => "file",
             Self::Code => "code",
