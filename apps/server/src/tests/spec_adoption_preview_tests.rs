@@ -528,6 +528,7 @@ async fn a_legacy_import_without_merge_request_keeps_its_created_from_pin() {
     sqlx::query("DELETE FROM conversation_event WHERE session_id = $1").bind(session_id).execute(&change.pool).await.unwrap();
     sqlx::query("DELETE FROM conversation_version_approval WHERE session_id = $1").bind(session_id).execute(&change.pool).await.unwrap();
     sqlx::query("DELETE FROM conversation_session WHERE id = $1").bind(session_id).execute(&change.pool).await.unwrap();
+    sqlx::query("DELETE FROM merge_request WHERE source_branch = $1").bind(&change.branch).execute(&change.pool).await.unwrap();
 
     let tasks_md = checklist(&[("1.1", "Write the gateway")]);
     // First import of this change: the direct push commit is the only provenance it has.
@@ -553,9 +554,10 @@ async fn a_legacy_import_without_merge_request_keeps_its_created_from_pin() {
     assert_eq!(change.numbers_adopted().await, vec!["1.1"]);
 }
 
-/// A later unrelated merge commit must not acquire approval for this change's checklist.
+/// A later unrelated merge must not become the source snapshot; the earlier
+/// merged MR that actually changed tasks.md remains the accepted source.
 #[tokio::test]
-async fn an_unrelated_merged_request_cannot_approve_a_change_tasks_file() {
+async fn a_later_unrelated_merge_does_not_become_the_source_snapshot() {
     let change = fenced_change(&[("1.1", "Write the gateway")]).await;
     let session_id: Uuid = sqlx::query_scalar(
         "SELECT session_id FROM conversation_event WHERE kind = 'provenance' AND payload->>'branch' = $1",
@@ -605,12 +607,19 @@ async fn an_unrelated_merged_request_cannot_approve_a_change_tasks_file() {
         tasks: spec::parse_tasks(&tasks_md).unwrap(),
     }]).await.unwrap();
 
-    let (_, preview) = change.preview().await;
-    let blockers: Vec<&str> = preview["blockers"].as_array().unwrap().iter().filter_map(|b| b["code"].as_str()).collect();
-    assert!(blockers.contains(&"source_merge_request_unrelated"), "the unrelated merge cannot supply approval: {preview}");
-    let (apply_status, _) = change.adopt(serde_json::json!({})).await;
-    assert_eq!(apply_status, StatusCode::CONFLICT);
-    assert_eq!(change.adopted_task_count().await, 0);
+    let initial_mr_id: Uuid = sqlx::query_scalar("SELECT id FROM merge_request WHERE source_branch = $1")
+        .bind(&change.branch).fetch_one(&change.pool).await.unwrap();
+    let initial_merge_commit: String = sqlx::query_scalar("SELECT merge_commit_oid FROM merge_request WHERE id = $1")
+        .bind(initial_mr_id).fetch_one(&change.pool).await.unwrap();
+
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["identity"]["source_commit"], initial_merge_commit, "the earlier accepted MR is the pin: {preview}");
+    assert_eq!(preview["identity"]["source_merge_request_id"], initial_mr_id.to_string(), "{preview}");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "the unrelated merge is ignored, not treated as a blocker: {preview}");
+    let (apply_status, apply_body) = change.adopt(serde_json::json!({"pinned_commit": initial_merge_commit})).await;
+    assert_eq!(apply_status, StatusCode::OK, "the earlier accepted snapshot applies: {apply_body}");
+    assert_eq!(change.numbers_adopted().await, vec!["1.1"]);
 }
 
 /// The classic path keeps working: a merged proposal whose branch is untouched adopts through REST.
