@@ -8,7 +8,7 @@ EAP — платформа в собственном контуре для ин�
 
 **[English](README.md) · Русский**
 
-[Попробовать демо на Linux](docs/ru/demo-install.md) · [Инженерный сценарий](docs/agent-delivery.md#требование-проверка-и-mr) · [Направление проекта](openspec/project.md)
+[Скачать проверенный онлайн-установщик](https://github.com/anatse/eap/releases/latest) · [Установка](docs/ru/demo-install.md) · [Инженерный сценарий](docs/agent-delivery.md#требование-проверка-и-mr) · [Направление проекта](openspec/project.md)
 
 ## От спецификации к проверенному изменению
 
@@ -49,13 +49,13 @@ flowchart TD
 
 ![Требование и сценарии приёмки в интерфейсе EAP](docs/images/eap-specification.png)
 
-[Сценарий шаг за шагом](docs/agent-delivery.md#требование-проверка-и-mr) · [Пример спецификации](demo/fixtures/agent-showcase/openspec/specs/session-authentication/spec.md) · [Гейты с доказательствами](openspec/specs/evidence-gated-transitions/spec.md)
+[Иллюстрация сценария](docs/agent-delivery.md#требование-проверка-и-mr) · [План проверки живого сценария](docs/agent-showcase-runbook.md) · [Пример спецификации](demo/fixtures/agent-showcase/openspec/specs/session-authentication/spec.md) · [Гейты с доказательствами](openspec/specs/evidence-gated-transitions/spec.md)
 
 ## Попробовать EAP
 
 Демо на Linux через Docker Compose показывает работающий интерфейс, демонстрационные репозитории и подготовленный merge request. Это среда ознакомления, а не production-развёртывание или сквозная демонстрация живой команды агентов.
 
-[Инструкция по установке](docs/ru/demo-install.md) описывает упаковку из репозитория и доступность релизов. Образы приложения закреплены по digest. Для управляемого исполнения агентов и Kubernetes-валидации необходимы дополнительные инфраструктура и настройка.
+[Скачать публичный установщик](https://github.com/anatse/eap/releases/latest). Опубликованный комплект прошёл [Demo smoke](https://github.com/anatse/eap/actions/runs/47145456754): seed, API, Web и авторизованное клонирование Git. Он скачивает готовые образы и не является автономным дистрибутивом. [Инструкция](docs/ru/demo-install.md) также описывает упаковку из репозитория. Образы приложения закреплены по digest. Для управляемого исполнения агентов и Kubernetes-валидации необходимы дополнительные инфраструктура и настройка.
 
 ## Что доступно сегодня?
 
