@@ -1,6 +1,6 @@
 # Несколько линий разработки системы
 
-Статус S0 — проект контракта для Owner Design Review. Основание — основная ветка EAP `master` на коммите `42752aa08510ab4adefa2bc04ec9fe6f8f46d0fd`.
+Статус S0 — контракт с решениями Owner Design Review D-01–D-03. Основание — основная ветка EAP `master` на коммите `42752aa08510ab4adefa2bc04ec9fe6f8f46d0fd`.
 
 ## Why
 
@@ -15,10 +15,10 @@
 
 ## Границы MVP
 
-Одна система с основной и явно выбранной релизной линией, существующие ветки, действующие права и обычный review. Релизные чтения по запросу, обработка событий для известных целей. Внешние источники с явным ref поддерживаются как закреплённые входы чтения.
+Одна система с основной и явно выбранной релизной линией, существующие ветки, устойчивые линии и поколения привязок, действующие права и обычный review. Релизные чтения по запросу, обработка событий для известных целей. Внешние источники с явным ref поддерживаются как закреплённые входы чтения.
 
 За пределами MVP остаются Release Management, создание релизных веток, backport, перенос открытых изменений, интерфейс явного сопоставления и глобальная индексация всех веток.
 
 ## Impact
 
-Затронуты `spec-reading-view`, `agent-native-sdd`, `agent-branch-update`, `context-fabric`, `agent-coding-iteration`, `scenario-evidence-contract` и `spec-consolidation`. Контракт собран в одной дельте `system-development-context`. Переиспользуются GitBackend, парсеры OpenSpec/архитектуры, snapshot, change/workspace, approval fence, Context Pack, Check Runs и механизм stacked MR. [Аудит точек входа](audit.md) и [план срезов](tasks.md) задают объём сопровождения существующих путей. Реализация требует отдельного GO.
+Затронуты `spec-reading-view`, `agent-native-sdd`, `agent-branch-update`, `context-fabric`, `agent-coding-iteration`, `scenario-evidence-contract` и `spec-consolidation`. Основной контракт описан в дельте `system-development-context`. Дельта `context-fabric` уточняет источник карты кода. Переиспользуются GitBackend, парсеры OpenSpec/архитектуры, snapshot, change/workspace, approval fence, Context Pack, Check Runs и механизм stacked MR. [Аудит точек входа](audit.md) и [план срезов](tasks.md) задают объём сопровождения существующих путей. Реализация S1 ожидает слияния S0 и отдельного указания владельца.
