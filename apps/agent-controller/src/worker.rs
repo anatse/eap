@@ -2792,14 +2792,19 @@ impl Worker {
         let Some(checkpoint) = reply.get("checkpoint").filter(|checkpoint| !checkpoint.is_null()) else { return Ok(()) };
         let id = checkpoint["id"].as_str().unwrap_or_default().to_owned();
         let continuation = reply["continuation"].as_bool() == Some(true);
+        // A continuation run's workspace was already restored by the platform
+        // from this checkpoint, so its HEAD is the restored commit, not the
+        // checkpoint's source_sha. Applying the artifacts again is wrong; what
+        // matters is resuming the process stages from the stored state.
+        let workspace_restored = reply["workspace_restored"].as_bool() == Some(true);
         let head = self.run_sandbox_command(&["git".into(), "rev-parse".into(), "HEAD".into()]).await?;
         let head = head["output"].as_str().unwrap_or_default().trim().to_owned();
-        if checkpoint["manifest"]["repository"]["source_sha"].as_str() != Some(head.as_str()) {
+        if !workspace_restored && checkpoint["manifest"]["repository"]["source_sha"].as_str() != Some(head.as_str()) {
             self.emit(HarnessEvent::CheckpointNotRestored { id, reason: "it was taken on another base commit".into() });
             return Ok(());
         }
         let mut files = 0;
-        for artifact in checkpoint["artifacts"].as_array().into_iter().flatten() {
+        for artifact in checkpoint["artifacts"].as_array().into_iter().flatten().filter(|_| !workspace_restored) {
             let path = artifact["path"].as_str().context("a checkpoint artifact has no path")?;
             let relative = std::path::Path::new(path);
             if relative.is_absolute() || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) || relative.starts_with(".git") {
@@ -6963,6 +6968,60 @@ mod tests {
         resumed.resume_from(&restored_state);
         assert_eq!(resumed.accepted_plan.as_ref().unwrap()[0]["symbol"], "answer");
         assert!(resumed.resumed_context().unwrap().contains("answer"));
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// A checkpoint-resumed run's workspace is already the restored tree: its
+    /// HEAD is the restored commit, not the checkpoint's source_sha. Applying
+    /// the artifacts again would overwrite the restored work, and skipping the
+    /// stage state made the worker rerun `write_test`/`prove_red` on a tree
+    /// that already contains the change, failing with `test_not_red`.
+    #[tokio::test]
+    async fn a_platform_restored_continuation_resumes_stages_without_reapplying_artifacts() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evidence/fixtures")
+            .join(format!("coding-restored-{unique}"));
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/lib.rs"), "pub fn restored() -> bool { true }\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "restored"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&workspace).status().unwrap().success(), "git {args:?}");
+        }
+        let best = json!({
+            "checkpoint": {
+                "id": "restored", "run_id": "parent-run",
+                "manifest": {
+                    "repository": { "source_sha": "0".repeat(40) },
+                    "process_state": {
+                        "schema": 2,
+                        "process": { "id": "coding", "version": 1 },
+                        "source_hashes": { "stage_skillsets": [] },
+                        "completed_stages": ["locate", "write_test", "prove_red", "plan", "edit", "verify", "classify"],
+                        "stage_outputs": { "prove_red": { "red_seen": true } },
+                        "next": "stage classify finished",
+                    },
+                },
+                "artifacts": [{
+                    "path": "src/lib.rs", "is_deleted": false,
+                    "content_base64": base64::engine::general_purpose::STANDARD.encode("pub fn restored() -> bool { false }\n"),
+                }],
+            },
+            "rank": 2, "continuation": true, "workspace_restored": true,
+        });
+        let (platform, _) = mock_platform_answering_best(json!({}), best).await;
+        let mut worker = evidence_worker(workspace.clone(), "http://127.0.0.1:1");
+        worker.config.platform_url = platform;
+        worker.config.allowed_commands.push("git".into());
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        worker.restore_best_checkpoint().await.unwrap();
+        assert_eq!(fs::read(workspace.join("src/lib.rs")).unwrap(), b"pub fn restored() -> bool { true }\n", "artifacts are not applied over a workspace the platform already restored");
+        assert!(worker.checkpoint_continuation);
+        let state = worker.resume_state.take().unwrap();
+        let mut stages = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+        stages.process_identity = json!({ "id": "coding", "version": 1 });
+        stages.resume_from(&state);
+        assert!(stages.red_seen, "the earlier attempt's red is part of the resumed state");
+        assert!(stages.skips("prove_red") && stages.skips("edit"), "finished stages are not replayed");
         fs::remove_dir_all(workspace).unwrap();
     }
 
