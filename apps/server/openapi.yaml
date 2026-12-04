@@ -4081,6 +4081,12 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: line_key
+          in: query
+          required: false
+          description: Ключ сохраняемой линии (`legacy`, `main` или полный `refs/heads/...`).
+          schema:
+            type: string
       responses:
         "200":
           description: The projected OpenSpec changes, possibly an empty list.
@@ -4124,6 +4130,12 @@ paths:
           in: path
           required: true
           description: The stable change slug under openspec/changes/.
+          schema:
+            type: string
+        - name: line_key
+          in: query
+          required: false
+          description: Ключ сохраняемой линии (`legacy`, `main` или полный `refs/heads/...`).
           schema:
             type: string
       responses:
@@ -4228,16 +4240,68 @@ paths:
         "404":
           description: The System has no change with this slug in the current projection.
   /systems/{id}/spec/changes/{slug}/snapshot:
+    get:
+      operationId: previewSpecChangeSnapshot
+      summary: Показать точные refs и SHA участников change без записи snapshot.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: line_key
+          in: query
+          required: false
+          description: Линия цели; полная ветка `refs/heads/...` не заменяется default branch.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Предпросмотр фактических Git refs и SHA в scope change.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [slug, line_key, targets]
+                properties:
+                  slug:
+                    type: string
+                  line_key:
+                    type: string
+                  targets:
+                    type: array
+                    items:
+                      type: object
+                      required: [repo_id, ref, sha]
+                      properties:
+                        repo_id:
+                          type: string
+                          format: uuid
+                        ref:
+                          type: string
+                        sha:
+                          type: string
+        "403":
+          description: Нет права чтения одного из репозиториев scope.
+        "404":
+          description: Change или выбранная ветка не найдены.
     post:
       operationId: createSpecChangeSnapshot
       summary: Pin the current baseline for a multi-repository OpenSpec change (Phase 9, 9b-5).
       description: >
-        Resolves the real default-branch tip of the SPEC repository and every
-        repository declared by scope.yaml, then stores one immutable baseline
-        per repository. The request body is {} and caller-supplied SHAs are
-        not accepted. Authorization is write access to the SPEC repository.
-        Repeating the same request is idempotent; a changed live tip never
-        rewrites an existing snapshot.
+        Разрешает реальный SHA выбранной линии для SPEC и каждого участника scope,
+        затем сохраняет неизменяемый snapshot вместе с полным ref и поколением
+        привязки. Без line_key используется совместимая линия legacy; SHA из тела
+        запроса не принимается.
       security:
         - bearerAuth: []
         - basicAuth: []
@@ -4252,6 +4316,12 @@ paths:
           in: path
           required: true
           description: The stable change slug under openspec/changes/.
+          schema:
+            type: string
+        - name: line_key
+          in: query
+          required: false
+          description: Линия цели; полная ветка `refs/heads/...` не заменяется default branch.
           schema:
             type: string
       requestBody:
@@ -4279,7 +4349,48 @@ paths:
         "404":
           description: No change with this slug exists.
         "409":
-          description: A target repository has no committed default branch.
+          description: Линия отсутствует, snapshot уже закреплён за другой целью или требуется решение владельца о непрерывности.
+  /systems/{id}/spec/changes/{slug}/target:
+    post:
+      operationId: confirmSpecChangeTarget
+      summary: Подтвердить цель дальнейшей работы по историческому change.
+      description: Решение администратора системы сохраняется отдельно и не переписывает SHA исходного snapshot.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [line_key, reason]
+              properties:
+                line_key:
+                  type: string
+                reason:
+                  type: string
+      responses:
+        "200":
+          description: Подтверждённые refs и фактические SHA по всем участникам change.
+        "403":
+          description: Нет права администратора системы или записи в один из целевых репозиториев.
+        "404":
+          description: Change или выбранная ветка не найдены.
+        "409":
+          description: Цель не продолжает snapshot fast-forward либо противоречит сохранённым MR.
   /systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt:
     post:
       operationId: adoptSpecChange
@@ -8435,6 +8546,15 @@ components:
         base_sha:
           type: string
           description: Commit SHA pinned when the baseline was taken.
+        target_ref:
+          type: string
+          nullable: true
+          description: Полный выбранный branch ref; null у исторических snapshot до миграции.
+        binding_generation_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Неизменяемое поколение привязки, использованное snapshot.
         taken_at:
           type: string
           format: date-time

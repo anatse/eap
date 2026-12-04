@@ -5,6 +5,8 @@ use crate::*;
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListSpecChangesParams {
     pub system_id: Uuid,
+    #[serde(default)]
+    pub line_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -77,6 +79,24 @@ pub struct ListSpecChangesOutput {
 pub struct GetSpecChangeParams {
     pub system_id: Uuid,
     pub slug: String,
+    #[serde(default)]
+    pub line_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfirmSpecChangeTargetParams {
+    pub system_id: Uuid,
+    pub slug: String,
+    pub line_key: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SpecChangeSnapshotParams {
+    pub system_id: Uuid,
+    pub slug: String,
+    #[serde(default)]
+    pub line_key: Option<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -138,6 +158,8 @@ pub struct ChangeSnapshotOutput {
     pub spec_change_id: Uuid,
     pub repo_id: Uuid,
     pub base_sha: String,
+    pub target_ref: Option<String>,
+    pub binding_generation_id: Option<Uuid>,
     pub taken_at: chrono::DateTime<chrono::Utc>,
 }
 

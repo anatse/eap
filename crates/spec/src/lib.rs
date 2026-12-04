@@ -82,7 +82,7 @@ pub use task_result::{canonical_context, persist_task_result, persist_task_resul
 pub use proposal_check::{check_proposal, check_proposal_with_scope, check_sources, requirement_ids_in, ProposalFiles, ProposalProblem, SourceLedger};
 pub use render::render;
 pub use store::{
-    validate_allocation_count, validate_allocation_prefix, ChangeSnapshotInput, OperationsChange, ParsedChangeInput, RepositoryChangeProgress, RepositoryChangeStatus, SpecScope, SpecStore,
+    validate_allocation_count, validate_allocation_prefix, ChangeSnapshotInput, FutureTargetDecisionInput, OperationsChange, ParsedChangeInput, RepositoryChangeProgress, RepositoryChangeStatus, SpecScope, SpecStore,
     CommitAncestry,
     ProductProcessArtifactEvidence, ProductProcessAttemptEvidence, ProductProcessCheckEvidence, ProductProcessCheckpointEvidence, ProductProcessDevEvidence, ProductProcessTaskEvidence,
     EvidenceRowRef, RequirementExplanation, TransitionExplanation, StoredChange, StoredChangeSnapshot, StoredChangeSummary, StoredExecutionPlan, StoredProcessDefinition, StoredProductProcessDeliveryStage, StoredProductProcessExecution,

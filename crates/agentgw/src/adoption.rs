@@ -208,6 +208,9 @@ pub async fn preview_adoption(source: &AdoptionSourceCtx<'_>, system_id: Uuid, s
     let (change, repository_change) = scoped(source, system_id, slug, repo_id).await?;
     let (fence, mut blockers) = resolve_fence(source, &change, repository_change.spec_change_id).await;
     blockers.extend(content_blockers(source, system_id, repository_change.spec_change_id, &change.source_repo_id, &change.slug, repo_id, &fence).await);
+    if let Some(blocker) = uncertain_target_blocker(source, repository_change.spec_change_id).await? {
+        blockers.push(blocker);
+    }
 
     match source.spec.tasks_bound_to_repository_change(source.metadata, system_id, slug, repository_change.id).await {
         Ok(bound_ids) if bound_ids.is_empty() => blockers.push(AdoptionBlocker {
@@ -315,6 +318,9 @@ pub async fn apply_adoption(
     pin: Option<AdoptionApplyPin>,
 ) -> Result<AdoptionApplied, Error> {
     let (change, repository_change) = scoped(source, system_id, slug, repo_id).await?;
+    if let Some(blocker) = uncertain_target_blocker(source, repository_change.spec_change_id).await? {
+        return Err(Error::Conflict(format!("adoption is blocked: [{}] {}", blocker.code, blocker.detail)));
+    }
     let (fence, mut blockers) = resolve_fence(source, &change, repository_change.spec_change_id).await;
     blockers.extend(content_blockers(source, system_id, repository_change.spec_change_id, &change.source_repo_id, &change.slug, repo_id, &fence).await);
     if !blockers.is_empty() {
@@ -377,6 +383,24 @@ pub async fn apply_adoption(
         tasks,
         identity: fence.identity,
     })
+}
+
+async fn uncertain_target_blocker(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid) -> Result<Option<AdoptionBlocker>, Error> {
+    let row: (String, Uuid, Option<Uuid>) = sqlx::query_as(
+        "SELECT historical_target_state, line_id, active_target_line_id FROM spec_change WHERE id = $1",
+    )
+    .bind(spec_change_id)
+    .fetch_one(source.db_pool)
+    .await
+    .map_err(|e| Error::Other(format!("failed to resolve change target status: {e}")))?;
+    let (historical_state, line_id, active_target) = row;
+    if (historical_state == "UNCERTAIN" && active_target != Some(line_id)) || active_target.is_some_and(|target| target != line_id) {
+        return Ok(Some(AdoptionBlocker {
+            code: "uncertain_target".to_owned(),
+            detail: "the change's historical target is uncertain or owner-confirmed for another line; adoption is disabled until execution supports that line".to_owned(),
+        }));
+    }
+    Ok(None)
 }
 
 /// scenario-evidence-contract REQ-SEC-001: what each adopted task proves, resolved from the delta specs, the accepted specs and
