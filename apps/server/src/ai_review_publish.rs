@@ -261,9 +261,6 @@ pub(crate) async fn publish_review(
                 .await?;
         }
     }
-    deps.runs
-        .set_run_state(run.id, None, AiReviewRunState::Published)
-        .await?;
     Ok(AiReviewPublishOutcome::Published(summary))
 }
 
@@ -476,9 +473,15 @@ mod tests {
                 agent_tasks: self.state.agent_tasks.as_ref(),
                 follow_ups: &follow_ups,
             };
-            publish_review(&deps, run.id, "ai-review", findings, follow_up_allowed)
+            let outcome = publish_review(&deps, run.id, "ai-review", findings, follow_up_allowed)
                 .await
-                .expect("test operation succeeds")
+                .expect("test operation succeeds");
+            if matches!(outcome, AiReviewPublishOutcome::Published(_)) {
+                runs.set_run_state(run.id, None, AiReviewRunState::Published)
+                    .await
+                    .expect("test operation succeeds");
+            }
+            outcome
         }
 
         async fn enabled_rule(&self) {

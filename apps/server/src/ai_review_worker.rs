@@ -462,6 +462,9 @@ pub(crate) async fn drain_one(
                 },
             )
             .await?;
+            deps.runs
+                .set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Published)
+                .await?;
             Ok(AiReviewDrainOutcome::Published {
                 run_id: run.id,
                 comment_id: summary.comment_id,
@@ -651,6 +654,9 @@ async fn drain_managed_process(
                 },
             )
             .await?;
+            deps.runs
+                .set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Published)
+                .await?;
             Ok(AiReviewDrainOutcome::Published {
                 run_id: run.id,
                 comment_id: summary.comment_id,
