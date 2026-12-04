@@ -14,34 +14,103 @@
 
 use crate::ai_review_check::{self, Identity};
 use crate::ai_review_findings::validate_and_reject;
-use crate::ai_review_pipeline::{AiReviewExecutor, AiReviewLimits, AiReviewSubject, run_review};
+use crate::ai_review_pipeline::{
+    AiReviewExecutionError, AiReviewExecutor, AiReviewFailure, AiReviewLimits, AiReviewSubject,
+    run_review,
+};
 use crate::ai_review_publish::{AiReviewPublishDeps, AiReviewPublishOutcome, publish_review};
 use crate::ai_review_trigger::title_carries_marker;
 use crate::merge_requests::resolve_branch_tip;
 use async_trait::async_trait;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use common::{Error, RepoId};
 use git::{DiffLineKind, GitBackend, TreeDiff};
-use metadata::{
-    AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, AiReviewFollowUpRepository,
-    AiReviewProcess, AiReviewProcessTask, AiReviewProcessTaskKind, AiReviewProcessTaskRepository,
-    AiReviewRuleRepository, AiReviewRun, AiReviewRunState, AiReviewSequenceMode,
-    AiReviewSummaryRepository, AiReviewTriggerMode, BranchProtectionRepository, CheckRunRepository,
-    CommitCommentRepository, MergeRequestRepository, MergeRequestStatus,
-    PostgresAiReviewFollowUpRepository, PostgresAiReviewProcessTaskRepository,
-    PostgresAiReviewRuleRepository, PostgresAiReviewSummaryRepository,
-};
 use metadata::ai_review_policy::resolve_deployment;
+use metadata::dyn_system_param::{
+    AI_REVIEW_DEPLOYMENT_SLOT_LEASE_DEFAULT, AI_REVIEW_DEPLOYMENT_SLOT_LEASE_SECONDS,
+    AI_REVIEW_QUEUE_POLL_INTERVAL_DEFAULT, AI_REVIEW_QUEUE_POLL_INTERVAL_SECONDS,
+    AI_REVIEW_QUEUE_RETRY_BASE_DEFAULT, AI_REVIEW_QUEUE_RETRY_BASE_SECONDS,
+    AI_REVIEW_QUEUE_RETRY_LIMIT, AI_REVIEW_QUEUE_RETRY_LIMIT_DEFAULT,
+    AI_REVIEW_QUEUE_RETRY_MAX_DEFAULT, AI_REVIEW_QUEUE_RETRY_MAX_SECONDS,
+    AI_REVIEW_QUEUE_STALE_RUN_DEFAULT, AI_REVIEW_QUEUE_STALE_RUN_SECONDS,
+    AI_REVIEW_RUN_MAX_DURATION_DEFAULT, AI_REVIEW_RUN_MAX_DURATION_SECONDS, DynSystemParams,
+};
+use metadata::{
+    AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, AiReviewDeploymentSlot,
+    AiReviewFollowUpRepository, AiReviewProcess, AiReviewProcessTask, AiReviewProcessTaskKind,
+    AiReviewProcessTaskRepository, AiReviewRuleRepository, AiReviewRun, AiReviewRunState,
+    AiReviewSequenceMode, AiReviewSummaryRepository, AiReviewTriggerMode,
+    BranchProtectionRepository, CheckRunRepository, CommitCommentRepository,
+    MergeRequestRepository, MergeRequestStatus, PostgresAiReviewFollowUpRepository,
+    PostgresAiReviewProcessTaskRepository, PostgresAiReviewRuleRepository,
+    PostgresAiReviewSummaryRepository,
+};
 use serde_json::Value;
 use sqlx::PgPool;
 use std::time::Duration;
 
-/// A run left `running` longer than this is treated as a crashed attempt and claimed again.
-const CLAIM_STALE_AFTER_SECONDS: i64 = 600;
-/// How long the idle drain waits between empty passes.
-const DRAIN_IDLE: Duration = Duration::from_secs(10);
 /// The rendered diff handed to the reviewers; the token budget refuses an oversized one before any
 /// call, this only keeps the render itself bounded.
 const DIFF_MAX_CHARS: usize = 200_000;
+
+#[derive(Clone, Copy)]
+struct AiReviewQueueSettings {
+    poll_interval_seconds: i32,
+    stale_run_seconds: i32,
+    retry_limit: i32,
+    retry_base_seconds: i32,
+    retry_max_seconds: i32,
+    slot_lease_seconds: i32,
+    max_run_duration_seconds: i32,
+}
+
+async fn queue_settings(pool: &PgPool) -> AiReviewQueueSettings {
+    let params = DynSystemParams::new(pool.clone());
+    AiReviewQueueSettings {
+        poll_interval_seconds: params
+            .registered_integer(AI_REVIEW_QUEUE_POLL_INTERVAL_SECONDS)
+            .await
+            .unwrap_or_else(|| {
+                i32::try_from(AI_REVIEW_QUEUE_POLL_INTERVAL_DEFAULT).unwrap_or_default()
+            }),
+        stale_run_seconds: params
+            .registered_integer(AI_REVIEW_QUEUE_STALE_RUN_SECONDS)
+            .await
+            .unwrap_or_else(|| {
+                i32::try_from(AI_REVIEW_QUEUE_STALE_RUN_DEFAULT).unwrap_or_default()
+            }),
+        retry_limit: params
+            .registered_integer(AI_REVIEW_QUEUE_RETRY_LIMIT)
+            .await
+            .unwrap_or_else(|| {
+                i32::try_from(AI_REVIEW_QUEUE_RETRY_LIMIT_DEFAULT).unwrap_or_default()
+            }),
+        retry_base_seconds: params
+            .registered_integer(AI_REVIEW_QUEUE_RETRY_BASE_SECONDS)
+            .await
+            .unwrap_or_else(|| {
+                i32::try_from(AI_REVIEW_QUEUE_RETRY_BASE_DEFAULT).unwrap_or_default()
+            }),
+        retry_max_seconds: params
+            .registered_integer(AI_REVIEW_QUEUE_RETRY_MAX_SECONDS)
+            .await
+            .unwrap_or_else(|| {
+                i32::try_from(AI_REVIEW_QUEUE_RETRY_MAX_DEFAULT).unwrap_or_default()
+            }),
+        slot_lease_seconds: params
+            .registered_integer(AI_REVIEW_DEPLOYMENT_SLOT_LEASE_SECONDS)
+            .await
+            .unwrap_or_else(|| {
+                i32::try_from(AI_REVIEW_DEPLOYMENT_SLOT_LEASE_DEFAULT).unwrap_or_default()
+            }),
+        max_run_duration_seconds: params
+            .registered_integer(AI_REVIEW_RUN_MAX_DURATION_SECONDS)
+            .await
+            .unwrap_or_else(|| {
+                i32::try_from(AI_REVIEW_RUN_MAX_DURATION_DEFAULT).unwrap_or_default()
+            }),
+    }
+}
 
 /// The model gateway as an [`AiReviewExecutor`]: one non-streaming OpenAI-compatible request, the
 /// service token, and the gateway's own admission/accounting in front of the provider.
@@ -50,6 +119,7 @@ pub(crate) struct GatewayAiReviewExecutor {
     base_url: String,
     service_token: String,
     pool: PgPool,
+    runs: PostgresAiReviewRuleRepository,
 }
 
 impl GatewayAiReviewExecutor {
@@ -62,6 +132,7 @@ impl GatewayAiReviewExecutor {
             client: reqwest::Client::new(),
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             service_token: service_token.into(),
+            runs: PostgresAiReviewRuleRepository::new(pool.clone()),
             pool,
         }
     }
@@ -70,7 +141,9 @@ impl GatewayAiReviewExecutor {
 #[async_trait]
 impl AiReviewExecutor for GatewayAiReviewExecutor {
     async fn authorize(&self, repo_id: RepoId, model: &str) -> Result<(), String> {
-        resolve_deployment(&self.pool, repo_id, model, None).await.map(|_| ())
+        resolve_deployment(&self.pool, repo_id, model, None)
+            .await
+            .map(|_| ())
     }
 
     async fn execute(
@@ -79,10 +152,48 @@ impl AiReviewExecutor for GatewayAiReviewExecutor {
         repo_id: RepoId,
         request: &Value,
         redacted_values: usize,
-    ) -> Result<String, String> {
+    ) -> Result<String, AiReviewExecutionError> {
         let model = request["model"].as_str().unwrap_or_default();
         let (deployment_id, provider_id, data_residency) =
-            resolve_deployment(&self.pool, repo_id, model, None).await?;
+            resolve_deployment(&self.pool, repo_id, model, None)
+                .await
+                .map_err(AiReviewExecutionError::permanent)?;
+        let deployment_body: Option<Value> = sqlx::query_scalar(
+            "SELECT version.body FROM catalog_entity entity \
+             JOIN catalog_entity_version version ON version.entity_id = entity.id AND version.version = entity.current_version \
+             WHERE entity.id = $1 AND entity.kind = 'deployment'",
+        )
+        .bind(deployment_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| AiReviewExecutionError::temporary(format!("failed to read deployment concurrency: {error}"), None))?;
+        let max_concurrency = deployment_body
+            .as_ref()
+            .and_then(|body| body.get("max_concurrency"))
+            .and_then(Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or_else(|| {
+                AiReviewExecutionError::permanent("deployment has no valid max_concurrency")
+            })?;
+        let settings = queue_settings(&self.pool).await;
+        let lease_seconds = settings
+            .slot_lease_seconds
+            .max(settings.max_run_duration_seconds);
+        let slot_id = match self
+            .runs
+            .acquire_deployment_slot(deployment_id, run_id, max_concurrency, lease_seconds)
+            .await
+            .map_err(|error| AiReviewExecutionError::temporary(error.to_string(), None))?
+        {
+            AiReviewDeploymentSlot::Acquired(slot_id) => slot_id,
+            AiReviewDeploymentSlot::Busy(retry_at) => {
+                return Err(AiReviewExecutionError::deferred(
+                    "deployment concurrency limit reached",
+                    retry_at,
+                ));
+            }
+        };
         let audit_payload = serde_json::json!({
             "run_id": run_id,
             "repo_id": repo_id.as_uuid(),
@@ -91,11 +202,12 @@ impl AiReviewExecutor for GatewayAiReviewExecutor {
             "data_residency": data_residency,
             "redacted_values": redacted_values,
         });
+        let result = async {
         sqlx::query("INSERT INTO audit_event (event_type, payload) VALUES ('managed-review-model-call', $1)")
             .bind(audit_payload)
             .execute(&self.pool)
             .await
-            .map_err(|_| "the model-call audit could not be recorded; refusing the provider request".to_owned())?;
+            .map_err(|error| AiReviewExecutionError::temporary(format!("the model-call audit could not be recorded; refusing the provider request: {error}"), None))?;
         let origin = "ai_review";
         let operation_id = uuid::Uuid::new_v4();
         let response = self
@@ -105,17 +217,22 @@ impl AiReviewExecutor for GatewayAiReviewExecutor {
             .json(request)
             .send()
             .await
-            .map_err(|error| format!("the model gateway could not be reached: {error}"))?;
+            .map_err(|error| AiReviewExecutionError::temporary(format!("the model gateway could not be reached: {error}"), None))?;
         let status = response.status();
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|error| format!("the model gateway answer is not JSON: {error}"))?;
+        let body: Value = match response.json().await {
+            Ok(body) => body,
+            Err(error) if status.is_server_error() || status.as_u16() == 408 || status.as_u16() == 429 => {
+                return Err(AiReviewExecutionError::temporary(format!("the model gateway returned {status} with an unreadable body: {error}"), None));
+            }
+            Err(error) => return Err(AiReviewExecutionError::permanent(format!("the model gateway answer is not JSON: {error}"))),
+        };
         if !status.is_success() {
-            return Err(format!(
-                "the model gateway answered {status}: {}",
-                body.get("error").cloned().unwrap_or(Value::Null)
-            ));
+            let detail = format!("the model gateway answered {status}: {}", body.get("error").cloned().unwrap_or(Value::Null));
+            if status.is_server_error() || status.as_u16() == 408 || status.as_u16() == 429 {
+                let retry_at = body.get("retry_at").and_then(Value::as_str).and_then(|value| DateTime::parse_from_rfc3339(value).ok()).map(|value| value.with_timezone(&Utc));
+                return Err(AiReviewExecutionError::temporary(detail, retry_at));
+            }
+            return Err(AiReviewExecutionError::permanent(detail));
         }
         body.get("choices")
             .and_then(Value::as_array)
@@ -124,7 +241,12 @@ impl AiReviewExecutor for GatewayAiReviewExecutor {
             .and_then(|message| message.get("content"))
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| "the model gateway answer has no message content".to_owned())
+            .ok_or_else(|| AiReviewExecutionError::permanent("the model gateway answer has no message content"))
+        }.await;
+        if let Err(error) = self.runs.release_deployment_slot(slot_id).await {
+            tracing::warn!(%error, %deployment_id, %run_id, "failed to release AI review deployment slot; it will expire");
+        }
+        result
     }
 }
 
@@ -170,9 +292,10 @@ pub(crate) enum AiReviewDrainOutcome {
 pub(crate) async fn drain_one(
     deps: &AiReviewWorkerDeps<'_>,
 ) -> Result<AiReviewDrainOutcome, Error> {
+    let settings = queue_settings(deps.pool).await;
     let Some(run) = deps
         .runs
-        .claim_run(deps.repo, CLAIM_STALE_AFTER_SECONDS)
+        .claim_run(deps.repo, i64::from(settings.stale_run_seconds))
         .await?
     else {
         return Ok(AiReviewDrainOutcome::Nothing);
@@ -286,14 +409,6 @@ pub(crate) async fn drain_one(
         )
         .await;
     }
-    if base.as_str() != run.base_sha {
-        return cancel(
-            deps,
-            &run,
-            "the merge request merge base moved since this run was queued",
-        )
-        .await;
-    }
     let diff = match deps
         .git_backend
         .diff_tree(mr.target_repo_id, base, source, git::DiffBudget::default())
@@ -303,7 +418,7 @@ pub(crate) async fn drain_one(
         Err(error) => return fail(deps, &run, &format!("the diff cannot be read: {error}")).await,
     };
     if rule.trigger_mode == AiReviewTriggerMode::Tags {
-        return drain_managed_process(deps, &run, &mr, &diff).await;
+        return drain_managed_process(deps, &run, &mr, &diff, settings).await;
     }
     let rendered = render_diff(&diff);
     let subject = AiReviewSubject {
@@ -317,19 +432,50 @@ pub(crate) async fn drain_one(
         run.repo_id,
         deps.executor,
         &subject,
-        AiReviewLimits::production(),
+        AiReviewLimits::production(Duration::from_secs(
+            u64::try_from(settings.max_run_duration_seconds).unwrap_or_default(),
+        )),
     )
     .await
     {
         Ok(outcome) => outcome,
         Err(failure) => return fail(deps, &run, &failure.to_string()).await,
     };
+    let failure_reason = outcome.failure.as_ref().map(ToString::to_string);
+    if let Some(AiReviewFailure::ModelFailed {
+        retryable: true,
+        consume_retry,
+        retry_at,
+        ..
+    }) = outcome.failure.as_ref()
+    {
+        let retry_count = deps.runs.retry_count(run.id).await?;
+        if !*consume_retry || retry_count < settings.retry_limit {
+            let retry_at = retry_at
+                .to_owned()
+                .unwrap_or_else(|| retry_time(retry_count, settings));
+            let retry_limit = (*consume_retry).then_some(settings.retry_limit);
+            if deps
+                .runs
+                .reschedule_run(run.id, retry_at, retry_limit)
+                .await?
+            {
+                return Ok(AiReviewDrainOutcome::Nothing);
+            }
+        }
+    }
     let reviewers: Vec<(i16, &str)> = outcome
         .reviewers
         .iter()
         .map(|reviewer| (reviewer.position, reviewer.text.as_str()))
         .collect();
     let (findings, _rejected) = validate_and_reject(&reviewers, &diff);
+    let review_outcome = match outcome.failure.as_ref() {
+        Some(_) if outcome.reviewers.is_empty() => "unavailable",
+        Some(_) => "incomplete",
+        None if findings.is_empty() => "passed",
+        None => "findings",
+    };
     let publish_deps = AiReviewPublishDeps {
         runs: deps.runs,
         merge_requests: deps.merge_requests,
@@ -345,6 +491,7 @@ pub(crate) async fn drain_one(
         &mr.author_subject,
         &findings,
         deps.follow_up_allowed,
+        Some((review_outcome, failure_reason.as_deref())),
     )
     .await?
     {
@@ -361,17 +508,17 @@ pub(crate) async fn drain_one(
                 ai_review_check::Completion {
                     required: ai_review_check::is_required(&mr.target_branch, &rules),
                     findings: &findings,
-                    outcome: if findings.is_empty() {
-                        "passed"
-                    } else {
-                        "findings"
-                    },
-                    reason: None,
+                    outcome: review_outcome,
+                    reason: failure_reason.as_deref(),
                 },
             )
             .await?;
             deps.runs
-                .set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Published)
+                .set_run_state(
+                    run.id,
+                    Some(AiReviewRunState::Running),
+                    AiReviewRunState::Published,
+                )
                 .await?;
             Ok(AiReviewDrainOutcome::Published {
                 run_id: run.id,
@@ -390,6 +537,7 @@ async fn drain_managed_process(
     run: &AiReviewRun,
     mr: &metadata::MergeRequest,
     diff: &TreeDiff,
+    settings: AiReviewQueueSettings,
 ) -> Result<AiReviewDrainOutcome, Error> {
     let blocker: Option<String> = sqlx::query_scalar(
         "SELECT COALESCE(r.context_blocker, (
@@ -474,7 +622,7 @@ async fn drain_managed_process(
         reviewer_results.push((position, result));
     }
     if reviewers_pending || reviewer_results.len() != stage.profiles.len() {
-        return defer_run(deps, run).await;
+        return defer_run(deps, run, settings).await;
     }
 
     let reviewer_summary = reviewer_results
@@ -497,10 +645,10 @@ async fn drain_managed_process(
     )
     .await?;
     if supervisor_task.status != AgentTaskStatus::Done {
-        return defer_run(deps, run).await;
+        return defer_run(deps, run, settings).await;
     }
     let Some(supervisor_result) = supervisor.result_body else {
-        return defer_run(deps, run).await;
+        return defer_run(deps, run, settings).await;
     };
 
     if stage_index + 1 < process.stages.len() {
@@ -511,13 +659,9 @@ async fn drain_managed_process(
         {
             return Ok(AiReviewDrainOutcome::Nothing);
         }
-        deps.runs
-            .set_run_state(
-                run.id,
-                Some(AiReviewRunState::Running),
-                AiReviewRunState::Queued,
-            )
-            .await?;
+        let retry_at =
+            Utc::now() + ChronoDuration::seconds(i64::from(settings.poll_interval_seconds));
+        deps.runs.reschedule_run(run.id, retry_at, None).await?;
         return Ok(AiReviewDrainOutcome::Nothing);
     }
     let reviewer_output = [(0_i16, supervisor_result.as_str())];
@@ -537,6 +681,14 @@ async fn drain_managed_process(
         &mr.author_subject,
         &findings,
         deps.follow_up_allowed,
+        Some((
+            if findings.is_empty() {
+                "passed"
+            } else {
+                "findings"
+            },
+            None,
+        )),
     )
     .await?
     {
@@ -563,7 +715,11 @@ async fn drain_managed_process(
             )
             .await?;
             deps.runs
-                .set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Published)
+                .set_run_state(
+                    run.id,
+                    Some(AiReviewRunState::Running),
+                    AiReviewRunState::Published,
+                )
                 .await?;
             Ok(AiReviewDrainOutcome::Published {
                 run_id: run.id,
@@ -683,15 +839,44 @@ async fn ensure_process_task(
 async fn defer_run(
     deps: &AiReviewWorkerDeps<'_>,
     run: &AiReviewRun,
+    settings: AiReviewQueueSettings,
 ) -> Result<AiReviewDrainOutcome, Error> {
-    deps.runs
-        .set_run_state(
-            run.id,
-            Some(AiReviewRunState::Running),
-            AiReviewRunState::Queued,
-        )
-        .await?;
+    let retry_at = Utc::now() + ChronoDuration::seconds(i64::from(settings.poll_interval_seconds));
+    deps.runs.reschedule_run(run.id, retry_at, None).await?;
     Ok(AiReviewDrainOutcome::Nothing)
+}
+
+fn retry_time(retry_count: i32, settings: AiReviewQueueSettings) -> DateTime<Utc> {
+    Utc::now() + ChronoDuration::seconds(retry_delay_seconds(retry_count, settings))
+}
+
+fn retry_delay_seconds(retry_count: i32, settings: AiReviewQueueSettings) -> i64 {
+    let exponent = u32::try_from(retry_count).unwrap_or_default().min(31);
+    let multiplier = 1_i64.checked_shl(exponent).unwrap_or(i64::MAX);
+    i64::from(settings.retry_base_seconds)
+        .saturating_mul(multiplier)
+        .min(i64::from(settings.retry_max_seconds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AiReviewQueueSettings, retry_delay_seconds};
+
+    #[test]
+    fn retry_backoff_uses_dynamic_bounds_and_caps_large_attempts() {
+        let settings = AiReviewQueueSettings {
+            poll_interval_seconds: 1,
+            stale_run_seconds: 60,
+            retry_limit: 5,
+            retry_base_seconds: 10,
+            retry_max_seconds: 45,
+            slot_lease_seconds: 60,
+            max_run_duration_seconds: 60,
+        };
+        assert_eq!(retry_delay_seconds(0, settings), 10);
+        assert_eq!(retry_delay_seconds(2, settings), 40);
+        assert_eq!(retry_delay_seconds(i32::MAX, settings), 45);
+    }
 }
 
 async fn cancel(
@@ -815,7 +1000,13 @@ pub(crate) fn spawn(state: crate::AppState) {
                 follow_up_allowed: true,
             };
             match drain_one(&deps).await {
-                Ok(AiReviewDrainOutcome::Nothing) => tokio::time::sleep(DRAIN_IDLE).await,
+                Ok(AiReviewDrainOutcome::Nothing) => {
+                    let settings = queue_settings(&state.db_pool).await;
+                    tokio::time::sleep(Duration::from_secs(
+                        u64::try_from(settings.poll_interval_seconds).unwrap_or_default(),
+                    ))
+                    .await;
+                }
                 Ok(AiReviewDrainOutcome::Published { run_id, comment_id }) => {
                     tracing::info!(%run_id, %comment_id, "AI review run published")
                 }
@@ -827,7 +1018,11 @@ pub(crate) fn spawn(state: crate::AppState) {
                 }
                 Err(error) => {
                     tracing::warn!(error = %error, "AI review drain failed; retrying after the idle interval");
-                    tokio::time::sleep(DRAIN_IDLE).await;
+                    let settings = queue_settings(&state.db_pool).await;
+                    tokio::time::sleep(Duration::from_secs(
+                        u64::try_from(settings.poll_interval_seconds).unwrap_or_default(),
+                    ))
+                    .await;
                 }
             }
         }

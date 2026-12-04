@@ -112,7 +112,7 @@ pub use agent_write_trace_policy::{
     TracePolicySource,
 };
 pub use ai_review::{
-    AiReviewGeneration, AiReviewProcess, AiReviewProcessConfig, AiReviewProcessStage,
+    AiReviewDeploymentSlot, AiReviewGeneration, AiReviewProcess, AiReviewProcessConfig, AiReviewProcessStage,
     AiReviewReviewer, AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewRun,
     AiReviewRunState, AiReviewSelection, AiReviewSequenceMode, AiReviewTriggerMode,
     ManualAiReviewRerun, MAX_REVIEWERS, NewAiReviewReviewer, NewAiReviewRun,

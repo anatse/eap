@@ -52,6 +52,7 @@ pub(crate) async fn publish_review(
     author_subject: &str,
     findings: &[ValidatedFinding],
     follow_up_allowed: bool,
+    outcome: Option<(&str, Option<&str>)>,
 ) -> Result<AiReviewPublishOutcome, Error> {
     let run = deps
         .runs
@@ -166,7 +167,7 @@ pub(crate) async fn publish_review(
             ));
         }
     }
-    let body = render_summary(&run, findings, &tracked);
+    let body = render_summary(&run, findings, &tracked, outcome);
     let comment = deps
         .comments
         .create_comment(
@@ -483,6 +484,7 @@ pub(crate) fn render_summary(
     run: &AiReviewRun,
     findings: &[ValidatedFinding],
     tracked: &[(String, String, String, Uuid)],
+    outcome: Option<(&str, Option<&str>)>,
 ) -> String {
     let selected: Vec<&ValidatedFinding> = findings
         .iter()
@@ -493,6 +495,15 @@ pub(crate) fn render_summary(
         run.generation,
         short_sha(&run.head_sha)
     );
+    if let Some((status, reason)) = outcome
+        && matches!(status, "incomplete" | "unavailable")
+    {
+        body.push_str(&format!("**Review status: {status}.**\n"));
+        if let Some(reason) = reason {
+            body.push_str(&format!("{reason}\n"));
+        }
+        body.push('\n');
+    }
     if selected.is_empty() {
         body.push_str("No major or critical findings.\n");
         return body;
@@ -551,6 +562,35 @@ mod tests {
         PostgresAiReviewFollowUpRepository, PostgresAiReviewRuleRepository,
         PostgresAiReviewSummaryRepository,
     };
+
+    #[test]
+    fn incomplete_summary_explains_why_a_partial_result_is_not_complete() {
+        let now = chrono::Utc::now();
+        let run = AiReviewRun {
+            id: Uuid::new_v4(),
+            repo_id: RepoId::new(Uuid::new_v4()),
+            mr_id: Uuid::new_v4(),
+            head_sha: "1234567890".to_owned(),
+            base_sha: "0987654321".to_owned(),
+            selected_tag: "AI Review".to_owned(),
+            process_id: None,
+            process_version: None,
+            current_stage: 0,
+            generation: 1,
+            state: AiReviewRunState::Running,
+            created_at: now,
+            updated_at: now,
+        };
+        let body = render_summary(
+            &run,
+            &[],
+            &[],
+            Some(("incomplete", Some("provider unavailable"))),
+        );
+        assert!(body.contains("Review status: incomplete"));
+        assert!(body.contains("provider unavailable"));
+        assert!(body.contains("No major or critical findings."));
+    }
 
     #[test]
     fn a_human_dismissed_fingerprint_is_filtered_without_affecting_other_findings() {
@@ -696,7 +736,7 @@ mod tests {
                 agent_tasks: self.state.agent_tasks.as_ref(),
                 follow_ups: &follow_ups,
             };
-            let outcome = publish_review(&deps, run.id, "ai-review", findings, follow_up_allowed)
+            let outcome = publish_review(&deps, run.id, "ai-review", findings, follow_up_allowed, None)
                 .await
                 .expect("test operation succeeds");
             if matches!(outcome, AiReviewPublishOutcome::Published(_)) {
