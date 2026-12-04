@@ -687,6 +687,7 @@ mod tests {
             platform_token: "grant".into(),
             repository_url: String::new(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             workspace: PathBuf::from("/nonexistent/propose-never-touches-the-disk"),
             model_url: format!("http://{model}"),
             model_id: "test-model".into(),

@@ -650,6 +650,10 @@ pub struct WorkerConfig {
     pub platform_token: String,
     pub repository_url: String,
     pub base_ref: String,
+    /// The ref a published artifact targets; differs from `base_ref` when a
+    /// checkpoint continuation clones its restored branch but publishes onto
+    /// the interrupted run's original base.
+    pub publish_base_ref: String,
     pub workspace: PathBuf,
     pub model_url: String,
     pub model_id: String,
@@ -763,6 +767,7 @@ impl WorkerConfig {
         if !(1..=4096).contains(&max_tool_calls) {
             bail!("AGENT_WORKER_MAX_TOOL_CALLS must be between 1 and 4096");
         }
+        let base_ref = env::var("AGENT_WORKER_BASE_REF").unwrap_or_else(|_| "master".into());
         Ok(Self {
             mode,
             repository_id: required("AGENT_WORKER_REPOSITORY_ID")?,
@@ -774,7 +779,8 @@ impl WorkerConfig {
                 .to_owned(),
             platform_token: required("AGENT_WORKER_PLATFORM_TOKEN")?,
             repository_url: coding_only("AGENT_WORKER_REPOSITORY_URL")?,
-            base_ref: env::var("AGENT_WORKER_BASE_REF").unwrap_or_else(|_| "master".into()),
+            base_ref: base_ref.clone(),
+            publish_base_ref: env::var("AGENT_WORKER_PUBLISH_BASE_REF").unwrap_or(base_ref),
             workspace: PathBuf::from(
                 env::var("AGENT_WORKER_WORKSPACE").unwrap_or_else(|_| "/tmp/workspace".into()),
             ),
@@ -2406,6 +2412,9 @@ pub struct Worker {
     /// instead of building the history of a new attempt.
     resume_messages: Option<Vec<Value>>,
     checkpoint_continuation: bool,
+    /// The base commit a restored continuation publishes against; `None` for a
+    /// fresh run, whose artifact is the last commit it makes.
+    restored_base: Option<String>,
     terminal_usage: Option<(u64, u64)>,
     known_usage_count: u64,
     /// Calls whose completed read-only results the bound on the input of a coding request has replaced by pointers
@@ -2451,6 +2460,7 @@ impl Worker {
             resume_state: None,
             resume_messages: None,
             checkpoint_continuation: false,
+            restored_base: None,
             terminal_usage: Some((0, 0)),
             known_usage_count: 0,
             input_compacted: std::collections::BTreeSet::new(),
@@ -2543,7 +2553,15 @@ impl Worker {
         if !verified {
             bail!("the process has no verify stage; refusing to publish unverified work");
         }
-        if !changed && !self.has_changes().await? {
+        // A restored continuation already has the checkpoint's change committed
+        // by the platform. A clean working tree is then not a no-op: the diff
+        // against the interrupted run's base is the artifact to publish.
+        let uncommitted = self.has_changes().await?;
+        let restored_work = match &self.restored_base {
+            Some(base) => !self.diff_is_empty(base).await?,
+            None => false,
+        };
+        if !changed && !uncommitted && !restored_work {
             let reason = "check passed and the model produced no workspace diff";
             self.emit(HarnessEvent::NoOp {
                 reason: reason.into(),
@@ -2554,7 +2572,7 @@ impl Worker {
             });
             return Ok(());
         }
-        let sha = self.commit_workspace().await?;
+        let sha = if uncommitted { self.commit_workspace().await? } else { self.head_sha().await? };
         self.emit(HarnessEvent::Committed { sha: sha.clone() });
         let (branch, merge_request_id, published_commit) = self.publish_artifact(&sha).await?;
         self.emit(HarnessEvent::MergeRequestOpened {
@@ -2588,7 +2606,7 @@ impl Worker {
                     "agent_run_id": self.config.agent_run_id,
                     "agent_task_id": self.config.agent_task_id,
                     "repository_change_id": self.config.repository_change_id,
-                    "base_ref": self.config.base_ref,
+                    "base_ref": self.config.publish_base_ref,
                     "new_branch": branch,
                     "author_name": "Enterprise Git Platform managed worker",
                     "author_email": "managed-worker@invalid",
@@ -2618,7 +2636,7 @@ impl Worker {
                     "agent_task_id": self.config.agent_task_id,
                     "repository_change_id": self.config.repository_change_id,
                     "source_branch": published_branch,
-                    "target_branch": self.config.base_ref,
+                    "target_branch": self.config.publish_base_ref,
                     "title": "Managed worker task artifact",
                     "description": format!("Managed worker produced commit {published_commit} from Agent Run {}.", self.config.agent_run_id),
                     "is_draft": true
@@ -2636,7 +2654,10 @@ impl Worker {
 
     async fn changed_files(&self) -> Result<Vec<Value>> {
         let result = self
-            .run_sandbox_command(&git_name_status_args(&["HEAD^", "HEAD"]))
+            .run_sandbox_command(&match &self.restored_base {
+                Some(base) => git_name_status_args(&[base.as_str(), "HEAD"]),
+                None => git_name_status_args(&["HEAD^", "HEAD"]),
+            })
             .await?;
         if result["exit_code"].as_i64() != Some(0) {
             bail!("git diff failed: {}", result["output"]);
@@ -2831,6 +2852,9 @@ impl Worker {
         if continuation {
             self.checkpoint_continuation = true;
             self.resume_state = Some(checkpoint["manifest"]["process_state"].clone()).filter(|state| !state.is_null());
+            if workspace_restored {
+                self.restored_base = checkpoint["manifest"]["repository"]["source_sha"].as_str().map(str::to_owned);
+            }
         }
         self.emit(HarnessEvent::CheckpointRestored { id, from_run_id, rank, files, continuation });
         Ok(())
@@ -3395,6 +3419,26 @@ impl Worker {
             bail!("git status failed: {}", result["output"]);
         }
         Ok(!result["output"].as_str().unwrap_or_default().trim().is_empty())
+    }
+
+    async fn head_sha(&self) -> Result<String> {
+        let sha = self.run_sandbox_command(&["git".into(), "rev-parse".into(), "HEAD".into()]).await?;
+        if sha["exit_code"].as_i64() != Some(0) {
+            bail!("git rev-parse failed: {}", sha["output"]);
+        }
+        Ok(sha["output"].as_str().unwrap_or_default().trim().to_owned())
+    }
+
+    /// Whether `git diff <base> HEAD` is empty; 0 means no difference, 1 a difference.
+    async fn diff_is_empty(&self, base: &str) -> Result<bool> {
+        let result = self
+            .run_sandbox_command(&["git".into(), "diff".into(), "--quiet".into(), base.to_owned(), "HEAD".into()])
+            .await?;
+        match result["exit_code"].as_i64() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("git diff failed: {}", result["output"]),
+        }
     }
 
     async fn commit_workspace(&self) -> Result<String> {
@@ -5219,6 +5263,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             workspace: PathBuf::from("/tmp/workspace"),
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
@@ -5288,6 +5333,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             workspace,
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
@@ -5372,6 +5418,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             workspace,
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
@@ -6971,6 +7018,52 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    /// The continuation publishes the change the platform restored, not a new
+    /// commit: the tree is clean, so `commit_workspace` would fail and the
+    /// no-op guard would drop the artifact. The proposal targets the original
+    /// base, never the continuation branch it cloned from.
+    #[tokio::test]
+    async fn a_restored_continuation_publishes_the_committed_change_on_the_original_base() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evidence/fixtures")
+            .join(format!("coding-publish-{unique}"));
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/lib.rs"), "pub fn base() -> bool { false }\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&workspace).status().unwrap().success(), "git {args:?}");
+        }
+        let base = String::from_utf8(StdCommand::new("git").args(["rev-parse", "HEAD"]).current_dir(&workspace).output().unwrap().stdout).unwrap().trim().to_owned();
+        fs::write(workspace.join("src/lib.rs"), "pub fn base() -> bool { true }\n").unwrap();
+        fs::write(workspace.join("src/extra.rs"), "pub fn extra() -> bool { true }\n").unwrap();
+        for args in [&["add", "-A"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "restored"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&workspace).status().unwrap().success(), "git {args:?}");
+        }
+        let restored = String::from_utf8(StdCommand::new("git").args(["rev-parse", "HEAD"]).current_dir(&workspace).output().unwrap().stdout).unwrap().trim().to_owned();
+        let (platform, calls) = mock_platform_answering(json!({})).await;
+        let mut worker = evidence_worker(workspace.clone(), "http://127.0.0.1:1");
+        worker.config.platform_url = platform;
+        worker.config.base_ref = "agent/continuation/run-1".into();
+        worker.config.publish_base_ref = "master".into();
+        worker.restored_base = Some(base);
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+
+        let (branch, mr, commit) = worker.publish_artifact(&restored).await.unwrap();
+        assert_eq!((branch.as_str(), mr.as_str(), commit.as_str()), ("agent/managed/test", "mr-1", "deadbeef"));
+        let head = String::from_utf8(StdCommand::new("git").args(["rev-parse", "HEAD"]).current_dir(&workspace).output().unwrap().stdout).unwrap().trim().to_owned();
+        assert_eq!(head, restored, "the restored commit is published, not replaced by a new one");
+        let calls = calls.lock().unwrap().clone();
+        let propose = calls.iter().find(|call| call["name"] == "propose_file_change").expect("a proposal is published");
+        assert_eq!(propose["arguments"]["base_ref"], "master", "the artifact targets the original base, not the continuation branch");
+        assert_eq!(propose["arguments"]["files"], json!([
+            { "path": "src/extra.rs", "content": "pub fn extra() -> bool { true }\n", "mode": "regular" },
+            { "path": "src/lib.rs", "content": "pub fn base() -> bool { true }\n", "mode": "regular" },
+        ]), "the whole artifact since the base, not only the last commit");
+        let mr = calls.iter().find(|call| call["name"] == "open_merge_request").expect("a merge request is opened");
+        assert_eq!(mr["arguments"]["target_branch"], "master");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     /// A checkpoint-resumed run's workspace is already the restored tree: its
     /// HEAD is the restored commit, not the checkpoint's source_sha. Applying
     /// the artifacts again would overwrite the restored work, and skipping the
@@ -7536,6 +7629,8 @@ mod tests {
                 let content = match request["params"]["name"].as_str() {
                     Some("prove_task_evidence") => declared.clone(),
                     Some("get_best_checkpoint") => best.clone(),
+                    Some("propose_file_change") => json!({ "branch": "agent/managed/test", "commit": "deadbeef" }),
+                    Some("open_merge_request") => json!({ "id": "mr-1" }),
                     _ => json!({ "id": "checkpoint" }),
                 };
                 recorded.lock().unwrap().push(request["params"].clone());
@@ -9365,6 +9460,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"),
             model_id: "internal-coder".into(),
@@ -9409,7 +9505,7 @@ mod tests {
         let config = WorkerConfig {
             mode: WorkerMode::Propose,
             repository_id: "repo".into(), agent_run_id: "run".into(), agent_task_id: "task".into(), repository_change_id: "change".into(),
-            platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
+            platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), publish_base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, command_hard_cap_seconds: 3600, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
@@ -9449,6 +9545,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"),
             model_id: "qwen2.5-coder:1.5b-instruct".into(),
