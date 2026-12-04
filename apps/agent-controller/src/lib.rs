@@ -476,6 +476,7 @@ trait AgentExecutionAdapter: Send + Sync {
         &self,
         spec: &agent_controller_core::ManagedJobSpec,
         recovery: &ResumedAgentRun,
+        deployment: &agent_controller_core::ModelDeployment,
         worker_platform_base_url: &str,
         platform: &PlatformTaskClient,
     ) -> anyhow::Result<()>;
@@ -573,10 +574,6 @@ fn tool_call_mode_for(compatibility_profile: &str) -> anyhow::Result<&'static st
 }
 
 impl ManagedWorkerConfig {
-    fn from_env(platform_url: &str, task_prompt: Option<&str>) -> anyhow::Result<Self> {
-        Self::build(platform_url, task_prompt, &|name| std::env::var(name).ok(), None)
-    }
-
     /// `env` is injected so the choice of what comes from where can be tested
     /// without touching the process environment.
     fn build(
@@ -751,7 +748,7 @@ pub struct ResumedAgentRun {
 fn recovery_selection(
     catalog: &agent_controller_core::DispatchCatalog,
     recovery: &ResumedAgentRun,
-) -> Result<agent_controller_core::ProfileSelection, String> {
+) -> Result<agent_controller_core::DispatchSelection, String> {
     let requirements = agent_controller_core::TaskRequirements {
         required_capabilities: Vec::new(),
         optional_capabilities: Vec::new(),
@@ -769,7 +766,6 @@ fn recovery_selection(
                 requirements: requirements.clone(),
                 in_flight: std::collections::BTreeMap::new(),
             })
-            .map(|selection| selection.profile_selection())
             .map_err(|agent_controller_core::DispatchError::NoEligibleProfile { excluded }| {
                 agent_controller_core::ProfileError::NoReadyProfile { excluded }
             })
@@ -1432,15 +1428,20 @@ impl KubernetesJobClient {
         &self,
         spec: &agent_controller_core::ManagedJobSpec,
         recovery: &ResumedAgentRun,
+        deployment: &agent_controller_core::ModelDeployment,
         worker_platform_base_url: &str,
         platform: &PlatformTaskClient,
     ) -> anyhow::Result<()> {
         if worker_platform_base_url.trim().is_empty() {
             anyhow::bail!("worker-visible platform base URL is empty");
         }
-        let mut worker_config = ManagedWorkerConfig::from_env(
+        // The recovery runs the deployment its run pinned, exactly as the
+        // dispatch does. Reading APP_WORKER_MODEL_* instead sent the gateway a
+        // model id from the deployment-wide default and the provider refused it.
+        let mut worker_config = ManagedWorkerConfig::from_env_for_deployment(
             worker_platform_base_url,
             Some(&recovery.task_prompt),
+            deployment,
         )?;
         apply_run_limits(&mut worker_config, spec);
         worker_config.max_model_rounds = recovery.max_model_rounds;
@@ -1610,6 +1611,7 @@ impl AgentExecutionAdapter for KubernetesJobClient {
         &self,
         spec: &agent_controller_core::ManagedJobSpec,
         recovery: &ResumedAgentRun,
+        deployment: &agent_controller_core::ModelDeployment,
         worker_platform_base_url: &str,
         platform: &PlatformTaskClient,
     ) -> anyhow::Result<()> {
@@ -1618,7 +1620,7 @@ impl AgentExecutionAdapter for KubernetesJobClient {
         {
             return Ok(());
         }
-        self.create_recovery(spec, recovery, worker_platform_base_url, platform)
+        self.create_recovery(spec, recovery, deployment, worker_platform_base_url, platform)
             .await
     }
 
@@ -4649,7 +4651,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             resumed.max_model_rounds = selection.profile.max_model_rounds;
                             resumed.max_tool_calls = selection.profile.max_tool_calls;
                             let operation_key = format!("recovery:{}:{}", recovery.repo_id, recovery.checkpoint_id);
-                            let spec = match agent_controller_core::build_job_spec(&operation_key, &selection) {
+                            let spec = match agent_controller_core::build_job_spec(&operation_key, &selection.profile_selection()) {
                                 Ok(spec) => spec,
                                 Err(error) => {
                                     metrics.set_state(ControllerState::Waiting);
@@ -4671,6 +4673,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                     .submit_recovery(
                                         &spec,
                                         &resumed,
+                                        &selection.deployment,
                                         &worker_platform_base_url,
                                         client,
                                     )
@@ -7070,6 +7073,7 @@ mod tests {
             &self,
             _spec: &agent_controller_core::ManagedJobSpec,
             _recovery: &ResumedAgentRun,
+            _deployment: &agent_controller_core::ModelDeployment,
             _worker_platform_base_url: &str,
             _platform: &PlatformTaskClient,
         ) -> anyhow::Result<()> {
