@@ -12,6 +12,7 @@
 //! (marker gone, head moved, closed) cancels the run; a pipeline failure fails it; neither leaves a
 //! comment.
 
+use crate::ai_review_check::{self, Identity};
 use crate::ai_review_findings::validate_and_reject;
 use crate::ai_review_pipeline::{AiReviewExecutor, AiReviewLimits, AiReviewSubject, run_review};
 use crate::ai_review_publish::{AiReviewPublishDeps, AiReviewPublishOutcome, publish_review};
@@ -24,8 +25,9 @@ use metadata::{
     AgentTaskPriority, AgentTaskRepository, AgentTaskStatus, AiReviewFollowUpRepository,
     AiReviewProcess, AiReviewProcessTask, AiReviewProcessTaskKind, AiReviewProcessTaskRepository,
     AiReviewRuleRepository, AiReviewRun, AiReviewRunState, AiReviewSequenceMode,
-    AiReviewSummaryRepository, AiReviewTriggerMode, CommitCommentRepository, MergeRequestRepository,
-    MergeRequestStatus, PostgresAiReviewFollowUpRepository, PostgresAiReviewProcessTaskRepository,
+    AiReviewSummaryRepository, AiReviewTriggerMode, BranchProtectionRepository, CheckRunRepository,
+    CommitCommentRepository, MergeRequestRepository, MergeRequestStatus,
+    PostgresAiReviewFollowUpRepository, PostgresAiReviewProcessTaskRepository,
     PostgresAiReviewRuleRepository, PostgresAiReviewSummaryRepository,
 };
 use metadata::ai_review_policy::resolve_deployment;
@@ -135,6 +137,8 @@ pub(crate) struct AiReviewWorkerDeps<'a> {
     pub git_backend: &'a dyn GitBackend,
     pub comments: &'a dyn CommitCommentRepository,
     pub summaries: &'a dyn AiReviewSummaryRepository,
+    pub check_runs: &'a dyn CheckRunRepository,
+    pub branch_protection: &'a dyn BranchProtectionRepository,
     pub agent_tasks: &'a dyn AgentTaskRepository,
     pub process_tasks: &'a dyn AiReviewProcessTaskRepository,
     pub pool: &'a PgPool,
@@ -208,10 +212,20 @@ pub(crate) async fn drain_one(
     }
     match rule.trigger_mode {
         AiReviewTriggerMode::Title if !title_carries_marker(&mr.title) => {
-            return cancel(deps, &run, "the merge request title no longer carries the AI Review marker").await;
+            return cancel(
+                deps,
+                &run,
+                "the merge request title no longer carries the AI Review marker",
+            )
+            .await;
         }
         AiReviewTriggerMode::Tags if !mr.tags.iter().any(|tag| tag == &run.selected_tag) => {
-            return cancel(deps, &run, "the selected AI review tag is no longer present").await;
+            return cancel(
+                deps,
+                &run,
+                "the selected AI review tag is no longer present",
+            )
+            .await;
         }
         _ => {}
     }
@@ -297,11 +311,19 @@ pub(crate) async fn drain_one(
         description: &mr.description,
         diff: &rendered,
     };
-    let outcome =
-        match run_review(&rule, run.id, run.repo_id, deps.executor, &subject, AiReviewLimits::production()).await {
-            Ok(outcome) => outcome,
-            Err(failure) => return fail(deps, &run, &failure.to_string()).await,
-        };
+    let outcome = match run_review(
+        &rule,
+        run.id,
+        run.repo_id,
+        deps.executor,
+        &subject,
+        AiReviewLimits::production(),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(failure) => return fail(deps, &run, &failure.to_string()).await,
+    };
     let reviewers: Vec<(i16, &str)> = outcome
         .reviewers
         .iter()
@@ -326,10 +348,36 @@ pub(crate) async fn drain_one(
     )
     .await?
     {
-        AiReviewPublishOutcome::Published(summary) => Ok(AiReviewDrainOutcome::Published {
-            run_id: run.id,
-            comment_id: summary.comment_id,
-        }),
+        AiReviewPublishOutcome::Published(summary) => {
+            let rules = deps
+                .branch_protection
+                .list_effective_rules(run.repo_id)
+                .await?;
+            ai_review_check::complete(
+                deps.check_runs,
+                Identity::from(&run),
+                &mr,
+                rule.trigger_mode,
+                ai_review_check::Completion {
+                    required: ai_review_check::is_required(&mr.target_branch, &rules),
+                    findings: &findings,
+                    outcome: if findings.is_empty() {
+                        "passed"
+                    } else {
+                        "findings"
+                    },
+                    reason: None,
+                },
+            )
+            .await?;
+            deps.runs
+                .set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Published)
+                .await?;
+            Ok(AiReviewDrainOutcome::Published {
+                run_id: run.id,
+                comment_id: summary.comment_id,
+            })
+        }
         AiReviewPublishOutcome::Refused { reason } => Ok(AiReviewDrainOutcome::Refused {
             run_id: run.id,
             reason,
@@ -352,28 +400,49 @@ async fn drain_managed_process(
              ORDER BY ar.created_at DESC, ar.id DESC LIMIT 1
          )) FROM ai_review_run r WHERE r.id = $1",
     )
-        .bind(run.id).fetch_one(deps.pool).await
-        .map_err(|error| Error::Other(format!("failed to read the AI review context blocker: {error}")))?;
+    .bind(run.id)
+    .fetch_one(deps.pool)
+    .await
+    .map_err(|error| {
+        Error::Other(format!(
+            "failed to read the AI review context blocker: {error}"
+        ))
+    })?;
     if let Some(reason) = blocker {
         return fail(deps, run, &reason).await;
     }
     let (Some(process_id), Some(process_version)) = (run.process_id, run.process_version) else {
         return fail(deps, run, "tag-triggered run has no pinned process version").await;
     };
-    let Some(process) = deps.runs.get_process_version(process_id, process_version).await? else {
-        return fail(deps, run, "the pinned AI review process version is unavailable").await;
+    let Some(process) = deps
+        .runs
+        .get_process_version(process_id, process_version)
+        .await?
+    else {
+        return fail(
+            deps,
+            run,
+            "the pinned AI review process version is unavailable",
+        )
+        .await;
     };
     let stage_index = usize::try_from(run.current_stage)
         .map_err(|_| Error::Other("AI review stage index is negative".to_owned()))?;
     let Some(stage) = process.stages.get(stage_index) else {
-        return fail(deps, run, "the pinned AI review process has no current stage").await;
+        return fail(
+            deps,
+            run,
+            "the pinned AI review process has no current stage",
+        )
+        .await;
     };
 
     let mut reviewer_results = Vec::with_capacity(stage.profiles.len());
     let mut reviewers_pending = false;
     for (position, profile_id) in stage.profiles.iter().enumerate() {
-        let position = i16::try_from(position)
-            .map_err(|_| Error::Other("AI review stage has too many reviewer profiles".to_owned()))?;
+        let position = i16::try_from(position).map_err(|_| {
+            Error::Other("AI review stage has too many reviewer profiles".to_owned())
+        })?;
         let (binding, task) = ensure_process_task(
             deps,
             ProcessTaskContext {
@@ -390,12 +459,16 @@ async fn drain_managed_process(
         .await?;
         if task.status != AgentTaskStatus::Done {
             reviewers_pending = true;
-            if stage.mode == AiReviewSequenceMode::Sequential { break; }
+            if stage.mode == AiReviewSequenceMode::Sequential {
+                break;
+            }
             continue;
         }
         let Some(result) = binding.result_body else {
             reviewers_pending = true;
-            if stage.mode == AiReviewSequenceMode::Sequential { break; }
+            if stage.mode == AiReviewSequenceMode::Sequential {
+                break;
+            }
             continue;
         };
         reviewer_results.push((position, result));
@@ -404,9 +477,11 @@ async fn drain_managed_process(
         return defer_run(deps, run).await;
     }
 
-    let reviewer_summary = reviewer_results.iter()
+    let reviewer_summary = reviewer_results
+        .iter()
         .map(|(position, result)| format!("Reviewer {position}:\n{result}"))
-        .collect::<Vec<_>>().join("\n\n");
+        .collect::<Vec<_>>()
+        .join("\n\n");
     let (supervisor, supervisor_task) = ensure_process_task(
         deps,
         ProcessTaskContext {
@@ -429,24 +504,76 @@ async fn drain_managed_process(
     };
 
     if stage_index + 1 < process.stages.len() {
-        if !deps.process_tasks.advance_stage(run.id, run.current_stage).await? {
+        if !deps
+            .process_tasks
+            .advance_stage(run.id, run.current_stage)
+            .await?
+        {
             return Ok(AiReviewDrainOutcome::Nothing);
         }
-        deps.runs.set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Queued).await?;
+        deps.runs
+            .set_run_state(
+                run.id,
+                Some(AiReviewRunState::Running),
+                AiReviewRunState::Queued,
+            )
+            .await?;
         return Ok(AiReviewDrainOutcome::Nothing);
     }
     let reviewer_output = [(0_i16, supervisor_result.as_str())];
     let (findings, _rejected) = validate_and_reject(&reviewer_output, diff);
     let publish_deps = AiReviewPublishDeps {
-        runs: deps.runs, merge_requests: deps.merge_requests, git_backend: deps.git_backend,
-        comments: deps.comments, summaries: deps.summaries, agent_tasks: deps.agent_tasks,
+        runs: deps.runs,
+        merge_requests: deps.merge_requests,
+        git_backend: deps.git_backend,
+        comments: deps.comments,
+        summaries: deps.summaries,
+        agent_tasks: deps.agent_tasks,
         follow_ups: deps.follow_ups,
     };
-    match publish_review(&publish_deps, run.id, &mr.author_subject, &findings, deps.follow_up_allowed).await? {
-        AiReviewPublishOutcome::Published(summary) => Ok(AiReviewDrainOutcome::Published {
-            run_id: run.id, comment_id: summary.comment_id,
+    match publish_review(
+        &publish_deps,
+        run.id,
+        &mr.author_subject,
+        &findings,
+        deps.follow_up_allowed,
+    )
+    .await?
+    {
+        AiReviewPublishOutcome::Published(summary) => {
+            let rules = deps
+                .branch_protection
+                .list_effective_rules(run.repo_id)
+                .await?;
+            ai_review_check::complete(
+                deps.check_runs,
+                Identity::from(run),
+                mr,
+                AiReviewTriggerMode::Tags,
+                ai_review_check::Completion {
+                    required: ai_review_check::is_required(&mr.target_branch, &rules),
+                    findings: &findings,
+                    outcome: if findings.is_empty() {
+                        "passed"
+                    } else {
+                        "findings"
+                    },
+                    reason: None,
+                },
+            )
+            .await?;
+            deps.runs
+                .set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Published)
+                .await?;
+            Ok(AiReviewDrainOutcome::Published {
+                run_id: run.id,
+                comment_id: summary.comment_id,
+            })
+        }
+        AiReviewPublishOutcome::Refused { reason } => Ok(AiReviewDrainOutcome::Refused {
+            run_id: run.id,
+            reason,
         }),
-        AiReviewPublishOutcome::Refused { reason } => Ok(AiReviewDrainOutcome::Refused { run_id: run.id, reason }),
     }
 }
 
@@ -475,7 +602,11 @@ async fn ensure_process_task(
         profile_id,
         reviewer_summary,
     } = context;
-    let existing = deps.process_tasks.list_stage(run.id, stage).await?.into_iter()
+    let existing = deps
+        .process_tasks
+        .list_stage(run.id, stage)
+        .await?
+        .into_iter()
         .find(|task| task.kind == kind && task.position == position);
     let task_id = existing.as_ref().map_or_else(
         || metadata::deterministic_process_task_id(run.id, stage, kind, position),
@@ -486,41 +617,80 @@ async fn ensure_process_task(
         Err(Error::NotFound(_)) => {
             let profile_version: Option<i32> = sqlx::query_scalar(
                 "SELECT current_version FROM catalog_entity WHERE id = $1 AND kind = 'profile'",
-            ).bind(profile_id).fetch_optional(deps.pool).await
-                .map_err(|error| Error::Other(format!("failed to resolve AI review profile version: {error}")))?;
-            let profile_version = profile_version.ok_or_else(|| Error::NotFound(format!("AI review profile {profile_id} is unavailable")))?;
+            )
+            .bind(profile_id)
+            .fetch_optional(deps.pool)
+            .await
+            .map_err(|error| {
+                Error::Other(format!(
+                    "failed to resolve AI review profile version: {error}"
+                ))
+            })?;
+            let profile_version = profile_version.ok_or_else(|| {
+                Error::NotFound(format!("AI review profile {profile_id} is unavailable"))
+            })?;
             let role = match kind {
                 AiReviewProcessTaskKind::Reviewer => "reviewer",
                 AiReviewProcessTaskKind::Supervisor => "supervisor",
             };
-            let tags = vec![role.to_owned(), format!("product-process-profile:{profile_id}@{profile_version}")];
+            let tags = vec![
+                role.to_owned(),
+                format!("product-process-profile:{profile_id}@{profile_version}"),
+            ];
             let task_title = format!("AI review {} for MR {}", kind.as_str(), mr.id);
             let description = format!(
                 "Review merge request {} using the attached Context Pack.\nTag: {}.\nProcess {} version {}, stage {}.\nRole: {}.\n\nReviewer results:\n{}",
                 mr.id, run.selected_tag, process.id, process.version, stage, role, reviewer_summary,
             );
-            let trace = spec::SpecStore::new(deps.pool.clone()).ensure_operations_change(run.repo_id).await?;
-            deps.agent_tasks.create(
-                task_id, run.repo_id, &task_title, &description, AgentTaskPriority::Normal,
-                "ai-review", Some(mr.id), Some(trace.id), &tags,
-            ).await?
+            let trace = spec::SpecStore::new(deps.pool.clone())
+                .ensure_operations_change(run.repo_id)
+                .await?;
+            deps.agent_tasks
+                .create(
+                    task_id,
+                    run.repo_id,
+                    &task_title,
+                    &description,
+                    AgentTaskPriority::Normal,
+                    "ai-review",
+                    Some(mr.id),
+                    Some(trace.id),
+                    &tags,
+                )
+                .await?
         }
         Err(error) => return Err(error),
     };
     let binding = match existing {
         Some(binding) => binding,
-        None => deps.process_tasks.bind_task(&AiReviewProcessTask {
-            review_run_id: run.id, stage, kind, position, profile_id,
-            agent_task_id: task_id, result_body: None,
-        }).await?,
+        None => {
+            deps.process_tasks
+                .bind_task(&AiReviewProcessTask {
+                    review_run_id: run.id,
+                    stage,
+                    kind,
+                    position,
+                    profile_id,
+                    agent_task_id: task_id,
+                    result_body: None,
+                })
+                .await?
+        }
     };
     Ok((binding, task))
 }
 
 async fn defer_run(
-    deps: &AiReviewWorkerDeps<'_>, run: &AiReviewRun,
+    deps: &AiReviewWorkerDeps<'_>,
+    run: &AiReviewRun,
 ) -> Result<AiReviewDrainOutcome, Error> {
-    deps.runs.set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Queued).await?;
+    deps.runs
+        .set_run_state(
+            run.id,
+            Some(AiReviewRunState::Running),
+            AiReviewRunState::Queued,
+        )
+        .await?;
     Ok(AiReviewDrainOutcome::Nothing)
 }
 
@@ -543,6 +713,31 @@ async fn fail(
     run: &AiReviewRun,
     reason: &str,
 ) -> Result<AiReviewDrainOutcome, Error> {
+    match deps.merge_requests.get(run.mr_id).await {
+        Ok(mr) => {
+            if let Some(rule) = deps.runs.get_rule(run.repo_id).await? {
+                let rules = deps
+                    .branch_protection
+                    .list_effective_rules(run.repo_id)
+                    .await?;
+                ai_review_check::complete(
+                    deps.check_runs,
+                    Identity::from(run),
+                    &mr,
+                    rule.trigger_mode,
+                    ai_review_check::Completion {
+                        required: ai_review_check::is_required(&mr.target_branch, &rules),
+                        findings: &[],
+                        outcome: "unavailable",
+                        reason: Some(reason),
+                    },
+                )
+                .await?;
+            }
+        }
+        Err(Error::NotFound(_)) => {}
+        Err(error) => return Err(error),
+    }
     deps.runs
         .set_run_state(run.id, None, AiReviewRunState::Failed)
         .await?;
@@ -610,6 +805,8 @@ pub(crate) fn spawn(state: crate::AppState) {
                 git_backend: state.git_backend.as_ref(),
                 comments: state.commit_comments.as_ref(),
                 summaries: &summaries,
+                check_runs: state.check_runs.as_ref(),
+                branch_protection: state.branch_protection.as_ref(),
                 agent_tasks: state.agent_tasks.as_ref(),
                 process_tasks: &process_tasks,
                 pool: &state.db_pool,

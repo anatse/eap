@@ -176,6 +176,8 @@ impl Fixture {
             git_backend: self.state.git_backend.as_ref(),
             comments: self.state.commit_comments.as_ref(),
             summaries: &summaries,
+            check_runs: self.state.check_runs.as_ref(),
+            branch_protection: self.state.branch_protection.as_ref(),
             agent_tasks: self.state.agent_tasks.as_ref(),
             process_tasks: &process_tasks,
             pool: &self.pool,
@@ -217,9 +219,145 @@ async fn a_published_run_is_real_model_calls_one_summary_and_a_retry_does_nothin
     assert_eq!(audited, 3, "each outbound provider call has its own audit event");
     assert_eq!(fixture.comments().await, 1, "one summary comment");
     assert_eq!(fixture.run_state(run).await, AiReviewRunState::Published);
+    let checks = fixture.state.check_runs
+        .list_check_runs(fixture.repo, &common::Oid::new(fixture.head.clone()).unwrap())
+        .await
+        .unwrap();
+    let check = checks
+        .iter()
+        .find(|check| check.context == crate::ai_review_check::context(fixture.mr, generation))
+        .expect("published review has a Check Run");
+    assert_eq!(check.status, metadata::CheckStatus::Completed);
+    assert_eq!(
+        check.conclusion,
+        Some(metadata::CheckConclusion::Neutral),
+        "default advisory checks are neutral"
+    );
+    assert_eq!(check.details["base_sha"], fixture.base);
 
     assert!(matches!(fixture.drain().await, AiReviewDrainOutcome::Nothing), "a drained queue has nothing to do");
     assert_eq!(fixture.comments().await, 1, "a retry creates no second summary");
+}
+
+#[tokio::test]
+async fn required_critical_findings_fail_the_check_and_block_the_merge_gate() {
+    let fixture = fixture(10_000_000).await;
+    fixture
+        .state
+        .branch_protection
+        .create_rule(
+            Uuid::new_v4(),
+            fixture.repo,
+            "main",
+            false,
+            true,
+            0,
+            0,
+            &[crate::ai_review_check::REQUIRED_CONTEXT.to_owned()],
+            &[],
+        )
+        .await
+        .unwrap();
+    let rules = PostgresAiReviewRuleRepository::new(fixture.pool.clone());
+    let generation = rules
+        .observe_title(fixture.repo, fixture.mr, true)
+        .await
+        .unwrap()
+        .generation;
+    let run = fixture.enqueue(generation, &fixture.head).await;
+
+    assert!(
+        matches!(fixture.drain().await, AiReviewDrainOutcome::Published { run_id, .. } if run_id == run)
+    );
+    let checks = fixture
+        .state
+        .check_runs
+        .list_check_runs(
+            fixture.repo,
+            &common::Oid::new(fixture.head.clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let check = checks
+        .iter()
+        .find(|check| check.context == crate::ai_review_check::context(fixture.mr, generation))
+        .expect("required review has a Check Run");
+    assert_eq!(check.conclusion, Some(metadata::CheckConclusion::Failure));
+    assert_eq!(check.annotations.len(), 1);
+    let mr = fixture.state.merge_requests.get(fixture.mr).await.unwrap();
+    let gate = crate::merge_requests::evaluate_merge_gate_for(&fixture.state, &mr)
+        .await
+        .unwrap();
+    assert!(
+        !gate.allowed,
+        "critical AI findings close the required Merge Gate: {:?}",
+        gate.reasons
+    );
+}
+
+#[tokio::test]
+async fn a_pending_required_review_blocks_until_branch_protection_is_overridden() {
+    let fixture = fixture(10_000_000).await;
+    let rule = fixture
+        .state
+        .branch_protection
+        .create_rule(
+            Uuid::new_v4(),
+            fixture.repo,
+            "main",
+            false,
+            true,
+            0,
+            0,
+            &[crate::ai_review_check::REQUIRED_CONTEXT.to_owned()],
+            &[],
+        )
+        .await
+        .unwrap();
+    let rules = PostgresAiReviewRuleRepository::new(fixture.pool.clone());
+    let generation = rules
+        .observe_title(fixture.repo, fixture.mr, true)
+        .await
+        .unwrap()
+        .generation;
+    let mr = fixture.state.merge_requests.get(fixture.mr).await.unwrap();
+    let base = fixture.base.clone();
+    crate::ai_review_check::queue(
+        fixture.state.check_runs.as_ref(),
+        crate::ai_review_check::Identity {
+            repo_id: fixture.repo,
+            mr_id: fixture.mr,
+            head_sha: &fixture.head,
+            base_sha: &base,
+            selected_tag: "AI Review",
+            process_id: None,
+            process_version: None,
+            generation,
+        },
+        &mr,
+        metadata::AiReviewTriggerMode::Title,
+    )
+    .await
+    .unwrap();
+
+    let gate = crate::merge_requests::evaluate_merge_gate_for(&fixture.state, &mr)
+        .await
+        .unwrap();
+    assert!(!gate.allowed, "a pending required review keeps the gate closed");
+
+    fixture
+        .state
+        .branch_protection
+        .delete_rule(fixture.repo, rule.id)
+        .await
+        .unwrap();
+    let gate = crate::merge_requests::evaluate_merge_gate_for(&fixture.state, &mr)
+        .await
+        .unwrap();
+    assert!(
+        gate.allowed,
+        "removing the required context is the branch-protection override"
+    );
 }
 
 #[tokio::test]
