@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, AlertTriangle, ChevronRight, Info, Layers, Lock, Network, Pencil } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import {
   type ArchitectureEnvironmentInfo,
   type ArchitectureInfo,
@@ -24,6 +24,8 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
+import { LineSelector } from "@/components/LineSelector";
+import { shortSha } from "@/components/spec/format";
 
 /// Task 8a-8/8b: reads the architecture model (plan §2.2, tiers 1/2
 /// already enforced server-side by `GET /repos/{id}/architecture` — this
@@ -35,6 +37,8 @@ export function RepoArchitecturePage() {
   const { t } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const repoName = useRepoDisplayName(repoId);
+  const [searchParams] = useSearchParams();
+  const lineRef = searchParams.get("ref");
 
   const [arch, setArch] = useState<ArchitectureInfo | null | "not-found">(null);
   const [error, setError] = useState<string | null>(null);
@@ -50,7 +54,7 @@ export function RepoArchitecturePage() {
     setError(null);
     void (async () => {
       try {
-        const result = await getArchitecture(repoId);
+        const result = await getArchitecture(repoId, lineRef);
         if (cancelled) return;
         setArch(isNotFound(result) ? "not-found" : result);
       } catch (e) {
@@ -60,10 +64,11 @@ export function RepoArchitecturePage() {
     return () => {
       cancelled = true;
     };
-  }, [repoId]);
+  }, [repoId, lineRef]);
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-8">
+      <div className="mb-4 flex justify-end"><LineSelector repoId={repoId} /></div>
       <div className="mb-4 flex items-center justify-between gap-4">
         <Breadcrumb className="min-w-0">
           <BreadcrumbList>
@@ -254,6 +259,11 @@ function ArchitectureModel({ arch, onEditSource }: { arch: ArchitectureInfo; onE
 
   return (
     <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <span>{t("repo_architecture_page.source_sha")}</span>
+        <code title={arch.source_sha}>{shortSha(arch.source_sha)}</code>
+        {arch.line_ref && <Badge variant="secondary" className="font-mono text-[10px]">{arch.line_ref}</Badge>}
+      </div>
       {arch.parse_error && (
         <Alert variant="destructive">
           <AlertTriangle />
@@ -357,6 +367,7 @@ function SourceRow({ source, onEdit }: { source: ArchitectureSourceInfo; onEdit:
         </span>
       )}
       {source.git_ref && <span className="text-muted-foreground">@{source.git_ref}</span>}
+      {source.source_sha && <code className="text-muted-foreground" title={source.source_sha}>{shortSha(source.source_sha)}</code>}
       {source.last_import_error && (
         <span className="flex items-center gap-1 text-destructive">
           <AlertCircle className="size-3" />

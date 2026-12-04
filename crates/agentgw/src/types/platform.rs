@@ -69,6 +69,8 @@ pub struct GetToolSkillsOutput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListCapabilitiesParams {
     pub repo_id: Uuid,
+    #[serde(rename = "ref", default)]
+    pub line_ref: Option<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -97,6 +99,8 @@ pub struct ListCapabilitiesOutput {
     /// repository. The local tree is not the System's specification.
     pub requested_repo_has_own_projection: bool,
     pub source_sha: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_ref: Option<String>,
     pub last_good_sha: Option<String>,
     pub parse_error: Option<String>,
     /// User-reported (2026-09-10): a repository re-registered to a
@@ -161,6 +165,8 @@ pub struct ConsolidationPreviewOutput {
 pub struct GetRequirementParams {
     pub repo_id: Uuid,
     pub requirement_key: String,
+    #[serde(rename = "ref", default)]
+    pub line_ref: Option<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -182,6 +188,12 @@ pub struct RequirementOutput {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct GetRequirementOutput {
     pub requirement: RequirementOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_repo_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_ref: Option<String>,
 }
 
 /// `add-working-agreement-tool`, task 1.2. `artifact_type` is one of the

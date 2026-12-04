@@ -186,7 +186,9 @@
     "something_went_wrong": "Something went wrong",
     "not_found": "Not found",
     "loading": "Loading…",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "reading_line": "Reading line",
+    "default_view": "Default view"
   },
   "markdown": {
     "copy_code": "Copy code",
@@ -1595,6 +1597,7 @@
     "filter_task_status_all": "Any task status",
     "active": "active",
     "archived": "archived",
+    "change_origin": { "inherited": "Inherited", "line": "Line" },
     "change_counts": "{{deltas}} requirement changes · {{tasks}} tasks",
     "tasks_completed": "complete",
     "tasks_in_progress_short": "{{done}}/{{total}} tasks · in progress",

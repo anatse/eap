@@ -22,6 +22,10 @@ impl AgentGateway {
         };
 
         let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
+        if rref.starts_with("refs/heads/") {
+            return refs.iter().find(|item| item.name == rref).map(|item| item.target.clone())
+                .ok_or_else(|| McpError::invalid_request(format!("branch {rref:?} does not exist"), None));
+        }
         for candidate in [format!("refs/heads/{rref}"), format!("refs/tags/{rref}"), rref.clone()] {
             if let Some(r) = refs.iter().find(|r| r.name == candidate) {
                 return Ok(r.target.clone());

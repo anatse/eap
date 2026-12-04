@@ -15,6 +15,7 @@ import { SpecShell } from "./SpecShell";
 import { parseInspect } from "./inspector";
 import { type SpecFilter, buildCrumbs, buildSpecTree, parseFilter, parseItem, searchWithItem } from "./specNav";
 import { useChangeDetails, useSpecChanges } from "./useSpecData";
+import { shortSha } from "./format";
 
 /// The loaded projection: navigator, breadcrumbs and the content pane for the
 /// element named by the `item` query parameter (the overview when absent).
@@ -28,8 +29,9 @@ export function SpecProjection({ repoId, repoName, spec }: { repoId: string; rep
   const filter = useMemo(() => parseFilter(searchParams), [searchParams]);
   const inspectTarget = useMemo(() => parseInspect(searchParams.get("inspect")), [searchParams]);
 
-  const { changes, agentActivity, error: changesError } = useSpecChanges(spec.system_id);
-  const { details, errors, load } = useChangeDetails(spec.system_id);
+  const lineRef = searchParams.get("ref");
+  const { changes, agentActivity, error: changesError } = useSpecChanges(spec.system_id, lineRef, spec.source_sha);
+  const { details, errors, load } = useChangeDetails(spec.system_id, lineRef, spec.source_sha);
 
   const changeList = useMemo(() => changes ?? [], [changes]);
   const tree = useMemo(() => buildSpecTree({ capabilities: spec.capabilities, changes: changeList, details, filter }), [spec.capabilities, changeList, details, filter]);
@@ -47,6 +49,12 @@ export function SpecProjection({ repoId, repoName, spec }: { repoId: string; rep
     >
       <div className="flex min-w-0 flex-col gap-4">
         <ProjectionSourceBanner spec={spec} />
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" data-testid="spec-source-version">
+          <span>{t("repo_spec_page.source_sha")}</span>
+          <code title={spec.source_sha}>{shortSha(spec.source_sha)}</code>
+          <span className="font-mono">{spec.source_repo_id ?? repoId}</span>
+          {lineRef && <code>{lineRef}</code>}
+        </div>
         {item.kind === "overview" && (
           <Overview
             repoId={repoId}
@@ -67,7 +75,7 @@ export function SpecProjection({ repoId, repoName, spec }: { repoId: string; rep
             if (!summary) {
               return <NotInProjection text={t("repo_spec_page.nav.unknown_capability", { item: item.key })} />;
             }
-            return <CapabilityCard key={summary.key} repoId={repoId} summary={summary} query="" startExpanded />;
+            return <CapabilityCard key={summary.key} repoId={repoId} sourceSha={spec.source_sha} summary={summary} query="" startExpanded />;
           })()}
 
         {selectedChangeSlug && spec.system_id && (() => {
@@ -213,6 +221,7 @@ function Overview({
               <CapabilityCard
                 key={capability.key}
                 repoId={repoId}
+                sourceSha={spec.source_sha}
                 summary={capability}
                 query={normalizedQuery}
                 onMatchChange={(key, matches) => setCapabilityMatch((prev) => (prev[key] === matches ? prev : { ...prev, [key]: matches }))}
