@@ -115,3 +115,11 @@ controller не записал recovery-событий в лог. Это огр�
 **Engineering NO GO для полного многоагентного сценария (Gate B1).** B0.5 не завершён; B1/C не
 начинать. Публичный PR #8 остаётся Draft и не должен сливаться как доказательство успешного
 живого сценария.
+
+## 13. Закрытие контура
+
+Continuation run `de75a4c3…` отменён, grant `13a36306…` отозван, task `fa371b18…` отменена,
+negative MR `1f05a475…` закрыт без merge. Исходный run `1cb52858…` оставлен `waiting_human` как
+история; его grant отозван, Job завершён. Новых Job/запусков нет. Approval, validation, check и
+recovery records сохранены. Визуальные доказательства — `screenshots/`, ограничения — в
+`evidence-index.md`.

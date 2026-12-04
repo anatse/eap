@@ -1,7 +1,7 @@
 # Gate A — Engineering Readiness
 
 Дата: 2026-12-03. Проверялся PR #8 (`6c85c59`, база `b88198c`) и фактический стенд EAP
-(`79d010a6`). Gate B и Gate C **NOT RUN**.
+(`79d010a6`). Gate B0 выполнен до BLOCKED; Gate B1 и Gate C **NOT RUN**.
 
 ## Решение
 
