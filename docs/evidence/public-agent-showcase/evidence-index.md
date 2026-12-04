@@ -23,7 +23,8 @@
 | MCP | 224 run'а `opencode` (agent) за 7 дней |
 | Managed | controller работает; 17 managed-run'ов за 7 дней |
 | Токены | 9 419 из 9 474 usage-событий; денежный cost не заполнен |
-| Gate B0 | `gate-b0-report.md` — B0.1/B0.2/B0.3/B0.4 PASS; B0.5 BLOCKED controller credential |
+| Gate B0 | `gate-b0-report.md` — B0.1–B0.4 PASS; B0.5 BLOCKED human risk approval |
+| Managed probe | task `fa371b18…`, intent `ea02dbc9…`, run `1cb52858…`, policy `c0ff9869…` (escalate) |
 
 Доказательства, которые **не** получены и не должны упоминаться как готовые: живой прогон агентов,
 отказ гейта на реальном кандидате, GREEN на результате агента, видео и скриншоты Gate C.
