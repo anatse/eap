@@ -234,6 +234,16 @@ fn fingerprint(finding: &ValidatedFinding) -> (String, FindingCategory, String) 
     (finding.file.clone(), finding.category, normalize_title(&finding.title))
 }
 
+pub(crate) fn fingerprint_token(file: &str, category: FindingCategory, title: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let canonical = format!("{file}\0{}\0{}", category.as_str(), normalize_title(title));
+    Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 pub(crate) fn normalize_title(title: &str) -> String {
     title.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase().trim_end_matches(['.', '!', '?']).to_owned()
 }
@@ -335,5 +345,17 @@ mod tests {
     fn prose_without_a_json_array_is_not_a_review() {
         assert!(parse_findings("Looks fine to me.").is_empty());
         assert!(parse_findings("```json\nnot json\n```").is_empty());
+    }
+
+    #[test]
+    fn fingerprint_token_is_stable_across_title_spacing() {
+        assert_eq!(
+            fingerprint_token("src/lib.rs", FindingCategory::Correctness, " Handle  error. "),
+            fingerprint_token("src/lib.rs", FindingCategory::Correctness, "handle error"),
+        );
+        assert_ne!(
+            fingerprint_token("src/lib.rs", FindingCategory::Correctness, "handle error"),
+            fingerprint_token("src/lib.rs", FindingCategory::Security, "handle error"),
+        );
     }
 }

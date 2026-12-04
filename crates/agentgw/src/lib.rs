@@ -2126,7 +2126,7 @@ pub const EXPLORE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "get_explor
 /// Bookkeeping of a read-only review worker: loading the pack, reporting usage and outcome,
 /// and recording findings for the review its own task was bound to.
 pub const REVIEW_WORKER_OWN_TOOLS: &[&str] = &[
-    "create_context_pack", "record_agent_run_usage", "transition_agent_run", "publish_reviewer_result",
+    "create_context_pack", "record_agent_run_usage", "transition_agent_run", "publish_reviewer_result", "publish_ai_review_eval_result",
 ];
 
 /// The tools a process document names across all its `model` stages, as platform tool names (stages write
@@ -2364,6 +2364,8 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     "cancel_task",
     // Restored only for a `reviewer` task (REVIEW_WORKER_OWN_TOOLS), never for an ordinary run.
     "publish_reviewer_result",
+    "publish_ai_review_eval_result",
+    "create_ai_review_eval_run", "get_ai_review_eval_run", "finish_ai_review_eval_run",
     // Stopping a Job is a person's or an external agent's call, not a default power of a run.
     "cancel_validation",
     // Scoped coding follow-up may restore these only when its pinned profile,
@@ -3392,6 +3394,26 @@ impl AgentGateway {
     )]
     async fn publish_reviewer_result(&self, Parameters(params): Parameters<PublishReviewerResultParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<PublishReviewerResultOutput>, McpError> {
         self.publish_reviewer_result_impl(params, parts).await
+    }
+
+    #[tool(name = "publish_ai_review_eval_result", description = "Store this managed run's result for its pinned AI review eval case; eval results are isolated from merge requests and Merge Gate")]
+    async fn publish_ai_review_eval_result(&self, Parameters(params): Parameters<PublishAiReviewEvalResultParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<PublishAiReviewEvalResultOutput>, McpError> {
+        self.publish_ai_review_eval_result_impl(params, parts).await
+    }
+
+    #[tool(name = "create_ai_review_eval_run", description = "Create a durable eval run and bind its versioned cases to open reviewer tasks pinned to exact profile versions; this does not create or modify merge requests")]
+    async fn create_ai_review_eval_run(&self, Parameters(params): Parameters<CreateAiReviewEvalRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<CreateAiReviewEvalRunOutput>, McpError> {
+        self.create_ai_review_eval_run_impl(params, parts).await
+    }
+
+    #[tool(name = "get_ai_review_eval_run", description = "Read the durable cases, managed run ids, saved results and report for one AI review eval run")]
+    async fn get_ai_review_eval_run(&self, Parameters(params): Parameters<GetAiReviewEvalRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<GetAiReviewEvalRunOutput>, McpError> {
+        self.get_ai_review_eval_run_impl(params, parts).await
+    }
+
+    #[tool(name = "finish_ai_review_eval_run", description = "Store an eval report after every case is terminal; incomplete or unavailable cases keep the eval run incomplete")]
+    async fn finish_ai_review_eval_run(&self, Parameters(params): Parameters<FinishAiReviewEvalRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<FinishAiReviewEvalRunOutput>, McpError> {
+        self.finish_ai_review_eval_run_impl(params, parts).await
     }
 
 
