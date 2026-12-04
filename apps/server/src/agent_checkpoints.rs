@@ -587,7 +587,22 @@ pub async fn resume_checkpoint(
         .await;
     match fence_inserted {
         Ok(result) if result.rows_affected() == 1 => {}
-        Ok(_) => { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Conflict("this checkpoint has already been resumed by another continuation".to_string())); }
+        Ok(_) => {
+            let _ = tx.rollback().await;
+            let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await;
+            // A managed recovery can arrive after an operator already resumed
+            // this checkpoint through the external resume route. The first
+            // resume has already created the continuation and revoked the old
+            // run's grant, so the controller must be given that continuation
+            // (with a fresh grant) instead of a bare conflict; otherwise the
+            // recovery event ends with an orphan run and no Kubernetes Job.
+            match existing_continuation_payload(&state, repo_id, old_run_id, task_id, checkpoint_id, &checkpoint, &claims).await {
+                Ok(Some(payload)) => return (StatusCode::CONFLICT, Json(payload)).into_response(),
+                Ok(None) => {}
+                Err(error) => return error_response(error),
+            }
+            return error_response(Error::Conflict("this checkpoint has already been resumed by another continuation".to_string()));
+        }
         Err(error) => { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string())); }
     }
     let task_updated = sqlx::query("UPDATE agent_task SET status = 'in_progress', claimed_by = $2, claimed_at = now(), updated_at = now() WHERE id = $1 AND repo_id = $3 AND status IN ('open', 'in_progress') AND NOT EXISTS (SELECT 1 FROM agent_task_dependency d JOIN agent_task blocker ON blocker.id = d.blocking_task_id WHERE d.blocked_task_id = agent_task.id AND blocker.status NOT IN ('done'))")
@@ -666,6 +681,125 @@ pub async fn resume_checkpoint(
     }
     if let Some(old_grant_id) = old_run.grant_id { let _ = auth::pat::revoke(&state.db_pool, old_grant_id, &old_run.subject).await; }
     (StatusCode::CREATED, Json(serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": new_run_id, "parent_run_id": old_run_id, "task_id": task_id, "repository_change_id": repository_change_id, "task_prompt": task_prompt, "profile_id": old_run.profile_id, "profile_version": old_run.profile_version, "fencing_epoch": next_epoch, "checkpoint_id": checkpoint_id, "context_pack_id": continuation_pack_id, "grant_id": grant.id, "grant_token": grant.token, "workspace": { "branch": restore_branch, "ref": restore_ref, "base_sha": base_sha, "commit_sha": restored_commit.to_string() } }))).into_response()
+}
+
+/// The continuation a previous resume already created, with a fresh grant for
+/// the controller. Used only when the resume fence says this checkpoint was
+/// already claimed: a concurrent loser has no child yet and keeps the plain
+/// conflict, while a retry after a completed external resume gets the child.
+#[derive(sqlx::FromRow)]
+struct ExistingContinuation {
+    id: Uuid,
+    repository_change_id: Option<Uuid>,
+    context_pack_id: Option<Uuid>,
+    profile_id: Option<String>,
+    profile_version: Option<i32>,
+    workspace: Option<serde_json::Value>,
+    grant_id: Option<Uuid>,
+}
+
+async fn existing_continuation_payload(
+    state: &AppState,
+    repo_id: RepoId,
+    old_run_id: Uuid,
+    task_id: Uuid,
+    checkpoint_id: Uuid,
+    checkpoint: &Checkpoint,
+    claims: &auth::Claims,
+) -> Result<Option<serde_json::Value>, Error> {
+    let row: Option<ExistingContinuation> = sqlx::query_as(
+        "SELECT run.id AS id, run.repository_change_id AS repository_change_id,
+                run.context_pack_id AS context_pack_id, run.profile_id AS profile_id,
+                run.profile_version AS profile_version, pack.manifest->'workspace' AS workspace,
+                run.grant_id AS grant_id
+           FROM agent_run run
+           JOIN context_pack pack ON pack.id = run.context_pack_id
+          WHERE run.parent_run_id = $1
+            AND run.agent_task_id = $2
+            AND run.harness = 'continuation'
+            AND run.status = 'created'
+          ORDER BY run.created_at DESC
+          LIMIT 1",
+    )
+    .bind(old_run_id)
+    .bind(task_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to load the existing continuation: {error}")))?;
+    let Some(ExistingContinuation {
+        id: child_run_id,
+        repository_change_id: Some(repository_change_id),
+        context_pack_id: Some(context_pack_id),
+        profile_id,
+        profile_version,
+        workspace: Some(workspace),
+        grant_id: previous_grant,
+    }) = row
+    else {
+        return Ok(None);
+    };
+    let Some(task_prompt) = checkpoint.manifest.get("task_prompt").and_then(serde_json::Value::as_str) else {
+        return Ok(None);
+    };
+    let fencing_epoch: i64 = sqlx::query_scalar("SELECT COALESCE(max(epoch), 1) FROM agent_run_fence WHERE run_id = $1")
+        .bind(child_run_id)
+        .fetch_one(&state.db_pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read the continuation fence: {error}")))?;
+    let grant = auth::pat::create_agent_scoped(
+        &state.db_pool,
+        &claims.subject,
+        &format!("continuation-{child_run_id}"),
+        Some(chrono::Utc::now() + chrono::Duration::seconds(state.agent_run_grant_ttl_seconds)),
+        agentgw::pilot_continuation_scope(repo_id, &claims.agent_scope),
+    )
+    .await?;
+    let bound = sqlx::query("UPDATE personal_access_token SET agent_run_id = $3 WHERE id = $1 AND subject = $2 AND agent_run_id IS NULL")
+        .bind(grant.id)
+        .bind(&claims.subject)
+        .bind(child_run_id)
+        .execute(&state.db_pool)
+        .await;
+    match bound {
+        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) => {
+            let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await;
+            return Err(Error::Conflict("the existing continuation grant could not be bound".to_string()));
+        }
+        Err(error) => {
+            let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await;
+            return Err(Error::Other(error.to_string()));
+        }
+    }
+    if let Err(error) = sqlx::query("UPDATE agent_run SET grant_id = $2, updated_at = now() WHERE id = $1")
+        .bind(child_run_id)
+        .bind(grant.id)
+        .execute(&state.db_pool)
+        .await
+    {
+        let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await;
+        return Err(Error::Other(error.to_string()));
+    }
+    if let Some(previous) = previous_grant {
+        let _ = auth::pat::revoke(&state.db_pool, previous, &claims.subject).await;
+    }
+    Ok(Some(serde_json::json!({
+        "repo_id": repo_id.as_uuid(),
+        "run_id": child_run_id,
+        "parent_run_id": old_run_id,
+        "task_id": task_id,
+        "repository_change_id": repository_change_id,
+        "task_prompt": task_prompt,
+        "profile_id": profile_id,
+        "profile_version": profile_version,
+        "checkpoint_id": checkpoint_id,
+        "context_pack_id": context_pack_id,
+        "fencing_epoch": fencing_epoch,
+        "grant_id": grant.id,
+        "grant_token": grant.token,
+        "workspace": workspace,
+        "already_resumed": true,
+    })))
 }
 
 /// Publishes a durable recovery request. The controller consumes this signal

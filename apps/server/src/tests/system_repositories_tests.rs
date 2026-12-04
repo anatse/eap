@@ -396,8 +396,11 @@
             let late_old_grant = auth::pat::create_agent_scoped_for_run(&pool, "checkpoint-alice", "late-old-run", None, auth::pat::AgentScope::default(), run_id).await.unwrap();
             let fenced_write = mcp_call_tool(&app, &session, Some(&format!("Bearer {}", late_old_grant.token)), "create_checkpoint", serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": run_id, "task_id": task_id, "schema_version": 1, "manifest": { "next": "stale" }, "artifacts": [{ "path": "stale.bin", "content_base64": "YQ==" }] })).await;
             assert!(fenced_write["result"]["isError"] == true || fenced_write["error"].is_object(), "a late write from the old fenced epoch must be rejected: {fenced_write}");
-            let (status, _) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/resume"), serde_json::json!({})).await;
+            let (status, second) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/resume"), serde_json::json!({})).await;
             assert_eq!(status, StatusCode::CONFLICT, "a second continuation must not create a second owner");
+            assert_eq!(second["run_id"].as_str(), Some(continuation_run_id), "the conflict names the existing continuation for a managed recovery: {second}");
+            assert!(second["grant_token"].as_str().is_some_and(|token| !token.is_empty()), "the existing continuation gets a fresh grant: {second}");
+            assert_eq!(second["already_resumed"], true, "{second}");
 
             let race_task_id = Uuid::new_v4();
             let race_run_id = Uuid::new_v4();
