@@ -1,7 +1,7 @@
 # Gate B0 — подготовка доверенной проверки
 
 Дата: 2026-12-04. Владелец принял вариант №1 по allowlist и выполнил перезапуск. Gate B1/B2
-**NOT RUN**. B0.3/B0.4 PASS; B0.5 BLOCKED на human risk approval managed-записи.
+**NOT RUN**. B0.3/B0.4 PASS; B0.5 BLOCKED на approval/resume lifecycle.
 
 ## Owner Gate B0
 
@@ -59,26 +59,38 @@ digest, assignment профиля. Отрицательный MR `1f05a475-6a27-
 
 Это поведенческий RED на точном SHA кандидата, а не отказ образа/инфраструктуры/компиляции.
 
-## B0.5 Managed execution — BLOCKED на human risk approval
+## B0.5 Managed execution — BLOCKED на lifecycle approval/resume
 
 Старая задача `eb7de815-…` отменена: у неё не было `repository_change_id`, intent падал с
-`managed task has no repository change trace`. Вместо неё создана одна нейтральная задача
+`managed task has no repository change trace`. Создана одна нейтральная задача
 `fa371b18-d727-4b54-9e3e-e923155de6ab` с operations change `00e07bc5-…`.
 
-Фактическая последовательность уже получена:
+Что фактически произошло:
 
 - controller sweep → intent `ea02dbc9-4bfa-4c25-bc30-5a5ac5dfd99f` (`job_created`);
 - managed Agent Run `1cb52858-6b80-474f-9b0e-bde047ef3ecb`, профиль
   `openai-compatible-coding-worker` v70, модель `deepseek-v4.1-flash-1017`;
-- Kubernetes Job `agent-managed-d3b25498-…-7a5ebfd63b7`; задача `in_progress`;
-- затем `propose_file_change` дал policy evaluation `c0ff9869-0224-40fc-8af3-3d9087b307c1`:
-  `escalate / HIGH`, «concrete change facts increased the minimum risk; human decision required»;
-- run перешёл в `waiting_human`, Job завершился Error; задача не завершена.
+- Kubernetes Job `agent-managed-d3b25498-…-7a5ebfd63b7` реально запущен;
+- `propose_file_change` дал policy evaluation `c0ff9869-0224-40fc-8af3-3d9087b307c1`
+  (`escalate/HIGH`); run перешёл в `waiting_human`, Job завершился Error;
+- владелец подтвердил именно эту evaluation: `agent_run_policy_approval`
+  `2a3d743b-bd89-4bd2-abf4-283612604206`, `approved_by` — человек, привязка к run/evaluation;
+- после approval выполнен `resume_checkpoint`:
+  - создан continuation run `de75a4c3-b4e6-4f86-80d9-8c7eba75045c`, parent `1cb52858…`;
+  - workspace commit `de5595823358dfcc316b09e3613a8306f6004a90`, grant `13a36306…`;
+  - **Job для continuation run не создан**, run остался `created`;
+- затем отправлен штатный `request-recovery` (событие `6657646a-24fd-4f9a-ad3a-d4e5457f2251`,
+  topic `agent-checkpoint-recovery`, `sent_at` установлен); controller за 2+ минуты не создал
+  Job и не записал recovery-событий в лог.
 
-Это не ошибка controller/credential: sweep, intent, run и Job сработали. Блокер — обязательное
-человеческое подтверждение policy evaluation на запись managed-агента. Самостоятельно
-подтверждать её нельзя. Требуется approve в `/repos/d3b25498-…/approvals` (или решение владельца
-отклонить); после approve run можно возобновить и получить terminal result.
+Итог: approval записан и привязан к исходному run, но **platform lifecycle approval → resume не
+завершает managed-задачу**. Прямой `resume_checkpoint` создаёт continuation run без Job;
+`request-recovery` принимается платформой, но controller не подхватывает его. Это блокирующий
+дефект жизненного цикла для B0.5, а не ошибка credential или модели.
+
+Approval не переносится на continuation run: у `de75a4c3…` нет собственной policy evaluation и
+approval. Даже если Job появится, операция может потребовать нового human approval при новом run
+ID; это нельзя обходить вручную.
 
 ## Таблица B0
 
@@ -88,9 +100,8 @@ digest, assignment профиля. Отрицательный MR `1f05a475-6a27-
 | B0.2 оракул | PASS | 4 случая, без `cfg(test)`, полный `4 passed` |
 | B0.3 image/allowlist | PASS | digest `b07d31…`, Job прошёл, allowlist применён, чужой образ отклонён |
 | B0.4 behavior gate | PASS | execution `cf3b1ad2…`, Job `agent-validate-cf3b…`, check failure, GATE_BLOCKED |
-| B0.5 managed | BLOCKED | run `1cb52858…`, Job создан, policy `c0ff9869…` ждёт human approval |
+| B0.5 managed | BLOCKED | approval `2a3d743b…` записан; continuation `de75a4c3…` без Job; `request-recovery` не подхвачен |
 
 ## STOP
 
-**STOP: Owner Human Approval.** B0.3/B0.4 закрыты; B0.5 ждёт решения по policy evaluation `c0ff9869…`. Controller credential действителен, ротация не требуется.
-Gate B1 не начинать до решения владельца; PR #8 draft, не слит.
+**STOP: Owner Gate B0 Final Review.** B0.3/B0.4 PASS; B0.5 BLOCKED на approval/resume lifecycle. Engineering NO GO для Gate B1. Gate B1/C не начинать; PR #8 draft, не слит.
