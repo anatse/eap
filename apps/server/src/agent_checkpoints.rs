@@ -24,12 +24,42 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashSet, time::Duration};
 use uuid::Uuid;
 
-const MAX_ARTIFACTS: usize = 256;
-const MAX_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
-const DOWNLOAD_URL_TTL: Duration = Duration::from_secs(15 * 60);
-const RETENTION_DAYS: i64 = 30;
-const MAX_CONTINUATION_PACK_BYTES: usize = 32 * 1024;
+/// Operator-tunable bounds of a checkpoint and its continuation pack. The
+/// defaults are the values these limits had when they were constants; the
+/// server config (`APP_CHECKPOINT_*`) overrides them without a rebuild.
+#[derive(Clone, Debug)]
+pub struct CheckpointLimits {
+    /// `APP_CHECKPOINT_MAX_ARTIFACTS` — artifacts in one checkpoint. Default 256.
+    pub max_artifacts: usize,
+    /// `APP_CHECKPOINT_MAX_ARTIFACT_BYTES` — bytes of one artifact. Default
+    /// 8388608 (8 MiB).
+    pub max_artifact_bytes: u64,
+    /// `APP_CHECKPOINT_MAX_TOTAL_BYTES` — bytes of all artifacts in one
+    /// checkpoint. Default 67108864 (64 MiB).
+    pub max_checkpoint_bytes: u64,
+    /// `APP_CHECKPOINT_DOWNLOAD_URL_TTL_SECONDS` — lifetime of an artifact
+    /// download URL. Default 900 (15 minutes).
+    pub download_url_ttl: Duration,
+    /// `APP_CHECKPOINT_RETENTION_DAYS` — how long a checkpoint stays
+    /// recoverable. Default 30.
+    pub retention_days: i64,
+    /// `APP_CONTINUATION_PACK_MAX_BYTES` — size cap of the continuation
+    /// context pack. Default 32768 (32 KiB).
+    pub max_continuation_pack_bytes: usize,
+}
+
+impl Default for CheckpointLimits {
+    fn default() -> Self {
+        Self {
+            max_artifacts: 256,
+            max_artifact_bytes: 8 * 1024 * 1024,
+            max_checkpoint_bytes: 64 * 1024 * 1024,
+            download_url_ttl: Duration::from_secs(15 * 60),
+            retention_days: 30,
+            max_continuation_pack_bytes: 32 * 1024,
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CreateCheckpointRequest {
@@ -181,12 +211,12 @@ async fn response(state: &AppState, checkpoint: Checkpoint) -> Result<Checkpoint
         } else if checkpoint.expires_at <= chrono::Utc::now() {
             (None, "expired")
         } else {
-            storage::read_verified(&*state.blob_store, &artifact.blob_key, &artifact.sha256, artifact.size_bytes as u64, MAX_ARTIFACT_BYTES as u64)
+            storage::read_verified(&*state.blob_store, &artifact.blob_key, &artifact.sha256, artifact.size_bytes as u64, state.checkpoint_limits.max_artifact_bytes)
                 .await
                 .map_err(|error| Error::Conflict(format!("checkpoint artifact {} failed integrity check: {error}", artifact.path)))?;
             let download_url = state
                 .blob_store
-                .presign_get(&artifact.blob_key, DOWNLOAD_URL_TTL)
+                .presign_get(&artifact.blob_key, state.checkpoint_limits.download_url_ttl)
                 .await
                 .ok()
                 .map(|url| url.to_string());
@@ -220,9 +250,9 @@ async fn response(state: &AppState, checkpoint: Checkpoint) -> Result<Checkpoint
     })
 }
 
-fn continuation_pack_hash(manifest: &serde_json::Value) -> Result<String, Error> {
+fn continuation_pack_hash(manifest: &serde_json::Value, max_bytes: usize) -> Result<String, Error> {
     let bytes = metadata::canonical_json_bytes(manifest);
-    if bytes.len() > MAX_CONTINUATION_PACK_BYTES {
+    if bytes.len() > max_bytes {
         return Err(Error::Conflict("continuation context pack exceeds its bounded size".to_string()));
     }
     let mut hasher = Sha256::new();
@@ -260,9 +290,10 @@ pub async fn create_checkpoint(
             "checkpoint task_id must match the Agent Run task".to_string(),
         ));
     }
-    if request.artifacts.len() > MAX_ARTIFACTS {
+    if request.artifacts.len() > state.checkpoint_limits.max_artifacts {
         return error_response(Error::InvalidInput(format!(
-            "checkpoint has more than {MAX_ARTIFACTS} artifacts"
+            "checkpoint has more than {} artifacts",
+            state.checkpoint_limits.max_artifacts
         )));
     }
     let checkpoint_id = Uuid::new_v4();
@@ -287,7 +318,7 @@ pub async fn create_checkpoint(
                 )));
             };
             match base64::engine::general_purpose::STANDARD.decode(encoded) {
-                Ok(bytes) if bytes.len() <= MAX_ARTIFACT_BYTES => bytes,
+                Ok(bytes) if (bytes.len() as u64) <= state.checkpoint_limits.max_artifact_bytes => bytes,
                 Ok(_) => {
                     return error_response(Error::InvalidInput(format!(
                         "artifact {} exceeds the size limit",
@@ -304,9 +335,9 @@ pub async fn create_checkpoint(
         };
         let artifact_size = bytes.len() as u64;
         total_bytes = total_bytes.saturating_add(artifact_size as usize);
-        if total_bytes > MAX_CHECKPOINT_BYTES {
+        if (total_bytes as u64) > state.checkpoint_limits.max_checkpoint_bytes {
             for key in uploaded { let _ = state.blob_store.delete(&key).await; }
-            return error_response(Error::InvalidInput(format!("checkpoint exceeds the total size limit of {MAX_CHECKPOINT_BYTES} bytes")));
+            return error_response(Error::InvalidInput(format!("checkpoint exceeds the total size limit of {} bytes", state.checkpoint_limits.max_checkpoint_bytes)));
         }
         let digest = digest_hex(Sha256::digest(&bytes));
         let blob_key = format!("agent-checkpoints/{checkpoint_id}/{digest}");
@@ -376,7 +407,7 @@ pub async fn create_checkpoint(
             state: CheckpointState::Published,
             manifest: request.manifest,
             manifest_hash,
-            expires_at: chrono::Utc::now() + chrono::Duration::days(RETENTION_DAYS),
+            expires_at: chrono::Utc::now() + chrono::Duration::days(state.checkpoint_limits.retention_days),
             artifacts,
         })
         .await
@@ -470,7 +501,7 @@ pub async fn resume_checkpoint(
     for artifact in &checkpoint.artifacts {
         if !valid_path_for_resume(&artifact.path) { return error_response(Error::InvalidInput(format!("checkpoint contains an unsafe path: {}", artifact.path))); }
         if !artifact.is_deleted
-            && let Err(error) = storage::read_verified(&*state.blob_store, &artifact.blob_key, &artifact.sha256, artifact.size_bytes as u64, MAX_ARTIFACT_BYTES as u64).await
+            && let Err(error) = storage::read_verified(&*state.blob_store, &artifact.blob_key, &artifact.sha256, artifact.size_bytes as u64, state.checkpoint_limits.max_artifact_bytes).await
         {
             return error_response(Error::Conflict(format!("checkpoint is not recoverable: {error}")));
         }
@@ -507,7 +538,7 @@ pub async fn resume_checkpoint(
             operations.push(FileOp::Delete { path: artifact.path.clone() });
             continue;
         }
-        let content = match storage::read_verified(&*state.blob_store, &artifact.blob_key, &artifact.sha256, artifact.size_bytes as u64, MAX_ARTIFACT_BYTES as u64).await {
+        let content = match storage::read_verified(&*state.blob_store, &artifact.blob_key, &artifact.sha256, artifact.size_bytes as u64, state.checkpoint_limits.max_artifact_bytes).await {
             Ok(content) => content,
             Err(error) => return error_response(Error::Conflict(format!("checkpoint is not recoverable: {error}"))),
         };
@@ -675,7 +706,7 @@ pub async fn resume_checkpoint(
         "scope": { "repositories": [repo_id.as_uuid()], "tools": agentgw::pilot_continuation_scope(repo_id, &claims.agent_scope).tool_allowlist },
         "limitations": ["mandatory state only; load additional history through bounded reads", "credentials are reissued by current policy and are never stored in the pack"]
     });
-    let continuation_manifest_hash = match continuation_pack_hash(&continuation_manifest) {
+    let continuation_manifest_hash = match continuation_pack_hash(&continuation_manifest, state.checkpoint_limits.max_continuation_pack_bytes) {
         Ok(hash) => hash,
         Err(error) => { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(error); }
     };
@@ -910,6 +941,6 @@ mod tests {
     fn the_continuation_pack_hash_does_not_depend_on_key_order() {
         let written: serde_json::Value = serde_json::from_str(r#"{"scope":{"zeta":1,"alpha":2},"schema_version":2,"a":[{"y":1,"x":2}]}"#).unwrap();
         let stored: serde_json::Value = serde_json::from_str(r#"{"a":[{"x":2,"y":1}],"schema_version":2,"scope":{"alpha":2,"zeta":1}}"#).unwrap();
-        assert_eq!(continuation_pack_hash(&written).unwrap(), continuation_pack_hash(&stored).unwrap());
+        assert_eq!(continuation_pack_hash(&written, 32 * 1024).unwrap(), continuation_pack_hash(&stored, 32 * 1024).unwrap());
     }
 }

@@ -88,6 +88,154 @@ const RELAYED_EVENTS: &[&str] = &[
 /// Longest string a relayed event carries: a milestone says what happened, it is not the output of a command.
 const RELAYED_STRING_CHARS: usize = 600;
 
+/// Operator-tunable worker harness limits (`AGENT_WORKER_*`). The constants
+/// above are the defaults; the controller forwards overrides into every Job.
+#[derive(Clone, Debug)]
+struct WorkerLimits {
+    /// `AGENT_WORKER_MAX_TOOL_OUTPUT_BYTES` — bytes of one tool result kept in
+    /// the model context before it is cut. Default 65536 (64 KiB).
+    max_tool_output: usize,
+    /// `AGENT_WORKER_MAX_FAILURE_EVIDENCE_BYTES` — bytes of a failed check's
+    /// output quoted in the attempt failure. Default 4000.
+    max_failure_evidence: usize,
+    /// `AGENT_WORKER_MAX_PROCESS_STATE_BYTES` — bytes of the resumable process
+    /// state stored in a checkpoint. Default 65536 (64 KiB).
+    max_process_state_bytes: usize,
+    /// `AGENT_WORKER_MAX_MODEL_ROUNDS_CAP` — hard ceiling on a run's model
+    /// rounds, applied on top of the profile's own `max_model_rounds`.
+    /// Default 128.
+    max_model_rounds: usize,
+    /// `AGENT_WORKER_MAX_RESET_WAIT_SECONDS` — longest provider reset wait the
+    /// worker accepts before failing the attempt. Default 604800 (7 days).
+    max_reset_wait_seconds: u64,
+    /// `AGENT_WORKER_INPUT_KEPT_RECENT_ROUNDS` — recent conversation rounds the
+    /// input bound always keeps. Default 4.
+    input_bound_kept_recent_rounds: usize,
+    /// `AGENT_WORKER_SEARCH_PATTERN_MAX_CHARS` — longest `search_code` pattern.
+    /// Default 200.
+    search_pattern_max_chars: usize,
+    /// `AGENT_WORKER_SEARCH_LINES_PER_FILE` — matching lines shown per file in
+    /// `search_code`. Default 4.
+    search_lines_per_file: usize,
+    /// `AGENT_WORKER_SEARCH_MAX_MATCHES` — total matches returned by
+    /// `search_code`. Default 40.
+    search_max_matches: usize,
+    /// `AGENT_WORKER_SEARCH_LINE_MAX_CHARS` — characters of one matching line
+    /// shown. Default 200.
+    search_line_max_chars: usize,
+    /// `AGENT_WORKER_RELAYED_STRING_CHARS` — longest string in a relayed
+    /// harness event. Default 600.
+    relayed_string_chars: usize,
+    /// `AGENT_WORKER_READ_WHOLE_FILE_BYTES` — a whole file is returned up to
+    /// this size; larger files are paginated. Default 24576 (24 KiB).
+    read_whole_file_bytes: usize,
+    /// `AGENT_WORKER_READ_RANGE_MAX_LINES` — lines returned by one ranged
+    /// read. Default 400.
+    read_range_max_lines: u64,
+    /// `AGENT_WORKER_WRITE_TEST_ROUND_NOTICES` — comma-separated rounds left
+    /// at which the write_test stage warns the model. Default `8,4,2`.
+    write_test_round_notices: Vec<usize>,
+}
+
+impl Default for WorkerLimits {
+    fn default() -> Self {
+        Self {
+            max_tool_output: MAX_TOOL_OUTPUT,
+            max_failure_evidence: MAX_FAILURE_EVIDENCE,
+            max_process_state_bytes: MAX_PROCESS_STATE_BYTES,
+            max_model_rounds: MAX_MODEL_ROUNDS,
+            max_reset_wait_seconds: MAX_RESET_WAIT_SECONDS,
+            input_bound_kept_recent_rounds: INPUT_BOUND_KEPT_RECENT_ROUNDS,
+            search_pattern_max_chars: SEARCH_PATTERN_MAX_CHARS,
+            search_lines_per_file: SEARCH_LINES_PER_FILE,
+            search_max_matches: SEARCH_MAX_MATCHES,
+            search_line_max_chars: SEARCH_LINE_MAX_CHARS,
+            relayed_string_chars: RELAYED_STRING_CHARS,
+            read_whole_file_bytes: READ_WHOLE_FILE_BYTES,
+            read_range_max_lines: READ_RANGE_MAX_LINES,
+            write_test_round_notices: WRITE_TEST_ROUND_NOTICES.to_vec(),
+        }
+    }
+}
+
+impl WorkerLimits {
+    fn from_env() -> Result<Self, String> {
+        Self::from_lookup(&|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let text = |name: &str| lookup(name).map(|value| value.trim().to_owned()).filter(|value| !value.is_empty());
+        let number = |name: &str, default: usize| -> Result<usize, String> {
+            match text(name) {
+                Some(value) => value.parse::<usize>().map_err(|_| format!("{name} must be a valid number")),
+                None => Ok(default),
+            }
+        };
+        let number_u64 = |name: &str, default: u64| -> Result<u64, String> {
+            match text(name) {
+                Some(value) => value.parse::<u64>().map_err(|_| format!("{name} must be a valid number")),
+                None => Ok(default),
+            }
+        };
+        let defaults = Self::default();
+        let notices = match text("AGENT_WORKER_WRITE_TEST_ROUND_NOTICES") {
+            Some(value) => {
+                let parsed: Result<Vec<usize>, _> = value.split(',').map(|part| part.trim().parse::<usize>()).collect();
+                let parsed = parsed.map_err(|_| "AGENT_WORKER_WRITE_TEST_ROUND_NOTICES must be comma-separated integers".to_owned())?;
+                if parsed.is_empty() { return Err("AGENT_WORKER_WRITE_TEST_ROUND_NOTICES must not be empty".into()); }
+                parsed
+            }
+            None => defaults.write_test_round_notices,
+        };
+        let limits = Self {
+            max_tool_output: number("AGENT_WORKER_MAX_TOOL_OUTPUT_BYTES", defaults.max_tool_output)?,
+            max_failure_evidence: number("AGENT_WORKER_MAX_FAILURE_EVIDENCE_BYTES", defaults.max_failure_evidence)?,
+            max_process_state_bytes: number("AGENT_WORKER_MAX_PROCESS_STATE_BYTES", defaults.max_process_state_bytes)?,
+            max_model_rounds: number("AGENT_WORKER_MAX_MODEL_ROUNDS_CAP", defaults.max_model_rounds)?,
+            max_reset_wait_seconds: number_u64("AGENT_WORKER_MAX_RESET_WAIT_SECONDS", defaults.max_reset_wait_seconds)?,
+            input_bound_kept_recent_rounds: number("AGENT_WORKER_INPUT_KEPT_RECENT_ROUNDS", defaults.input_bound_kept_recent_rounds)?,
+            search_pattern_max_chars: number("AGENT_WORKER_SEARCH_PATTERN_MAX_CHARS", defaults.search_pattern_max_chars)?,
+            search_lines_per_file: number("AGENT_WORKER_SEARCH_LINES_PER_FILE", defaults.search_lines_per_file)?,
+            search_max_matches: number("AGENT_WORKER_SEARCH_MAX_MATCHES", defaults.search_max_matches)?,
+            search_line_max_chars: number("AGENT_WORKER_SEARCH_LINE_MAX_CHARS", defaults.search_line_max_chars)?,
+            relayed_string_chars: number("AGENT_WORKER_RELAYED_STRING_CHARS", defaults.relayed_string_chars)?,
+            read_whole_file_bytes: number("AGENT_WORKER_READ_WHOLE_FILE_BYTES", defaults.read_whole_file_bytes)?,
+            read_range_max_lines: number_u64("AGENT_WORKER_READ_RANGE_MAX_LINES", defaults.read_range_max_lines)?,
+            write_test_round_notices: notices,
+        };
+        for (name, value) in [
+            ("AGENT_WORKER_MAX_TOOL_OUTPUT_BYTES", limits.max_tool_output),
+            ("AGENT_WORKER_MAX_FAILURE_EVIDENCE_BYTES", limits.max_failure_evidence),
+            ("AGENT_WORKER_MAX_PROCESS_STATE_BYTES", limits.max_process_state_bytes),
+            ("AGENT_WORKER_MAX_MODEL_ROUNDS_CAP", limits.max_model_rounds),
+            ("AGENT_WORKER_MAX_RESET_WAIT_SECONDS", limits.max_reset_wait_seconds as usize),
+            ("AGENT_WORKER_INPUT_KEPT_RECENT_ROUNDS", limits.input_bound_kept_recent_rounds),
+            ("AGENT_WORKER_SEARCH_PATTERN_MAX_CHARS", limits.search_pattern_max_chars),
+            ("AGENT_WORKER_SEARCH_LINES_PER_FILE", limits.search_lines_per_file),
+            ("AGENT_WORKER_SEARCH_MAX_MATCHES", limits.search_max_matches),
+            ("AGENT_WORKER_SEARCH_LINE_MAX_CHARS", limits.search_line_max_chars),
+            ("AGENT_WORKER_RELAYED_STRING_CHARS", limits.relayed_string_chars),
+            ("AGENT_WORKER_READ_WHOLE_FILE_BYTES", limits.read_whole_file_bytes),
+            ("AGENT_WORKER_READ_RANGE_MAX_LINES", limits.read_range_max_lines as usize),
+        ] {
+            if value == 0 { return Err(format!("{name} must be greater than zero")); }
+        }
+        Ok(limits)
+    }
+}
+
+static WORKER_LIMITS: std::sync::OnceLock<WorkerLimits> = std::sync::OnceLock::new();
+
+fn limits() -> &'static WorkerLimits {
+    WORKER_LIMITS.get_or_init(WorkerLimits::default)
+}
+
+fn init_limits() -> Result<(), String> {
+    let limits = WorkerLimits::from_env()?;
+    let _ = WORKER_LIMITS.set(limits);
+    Ok(())
+}
+
 fn clip_strings(value: &mut Value, max_chars: usize) {
     match value {
         Value::String(text) if text.chars().count() > max_chars => {
@@ -245,7 +393,7 @@ fn bound_request_input(messages: &mut [Value], tools: &[Value], budget: agent_co
     }
     // Results of the newest round have not been shown to the model yet: they are the part that must be sent.
     let shown = rounds.len().saturating_sub(1);
-    let kept_from = rounds.len().saturating_sub(INPUT_BOUND_KEPT_RECENT_ROUNDS);
+    let kept_from = rounds.len().saturating_sub(limits().input_bound_kept_recent_rounds);
     let round_of: std::collections::HashMap<&str, usize> = rounds.iter().enumerate().flat_map(|(index, ids)| ids.iter().map(move |id| (id.as_str(), index))).collect();
     let (mut results, mut freed) = (0usize, 0usize);
     // First the rounds older than the newest few; only when that is not enough, the few as well (oldest first, the newest round never).
@@ -1233,7 +1381,7 @@ fn seconds_until_reset_in_body(body: &str, now: std::time::SystemTime) -> Option
         .filter(|value| value.is_finite() && *value > 0.0)
         .map(|value| value.ceil() as u64)
         .max();
-    [openrouter, google].into_iter().flatten().filter(|seconds| *seconds <= MAX_RESET_WAIT_SECONDS).max()
+    [openrouter, google].into_iter().flatten().filter(|seconds| *seconds <= limits().max_reset_wait_seconds).max()
 }
 
 /// Where the wait came from, as the failure's `limit_source` names it.
@@ -1257,7 +1405,7 @@ impl LimitSource {
 /// The wait the answer names, from the headers or the error body, the later one winning as in [`seconds_until_reset`].
 /// The body is read only for the statuses that are the provider's state (`402`, `429`, `5xx`).
 fn reset_wait(status: u16, headers: &header::HeaderMap, body: &str, now: std::time::SystemTime) -> (Option<u64>, LimitSource) {
-    let from_headers = seconds_until_reset(headers, now).filter(|seconds| *seconds <= MAX_RESET_WAIT_SECONDS);
+    let from_headers = seconds_until_reset(headers, now).filter(|seconds| *seconds <= limits().max_reset_wait_seconds);
     let from_body = match status {
         402 | 429 | 500..=599 => seconds_until_reset_in_body(body, now),
         _ => None,
@@ -2287,7 +2435,7 @@ fn classify_failed_check(edited: bool, signals: &EditSignals, exit_code: i32, ou
         return ("no_edit", json!({}));
     }
     let class = if check_output_is_compile_error(output) { "compile_error" } else { "test_failed" };
-    (class, json!({ "exit_code": exit_code, "output_tail": tail(output, MAX_FAILURE_EVIDENCE) }))
+    (class, json!({ "exit_code": exit_code, "output_tail": tail(output, limits().max_failure_evidence) }))
 }
 
 /// How the task's evidence test is run when the deployment names no other runner (ACI28 path A).
@@ -2442,6 +2590,7 @@ impl Worker {
     }
 
     pub fn new(config: WorkerConfig) -> Result<Self> {
+        init_limits().map_err(|error| anyhow::anyhow!("invalid AGENT_WORKER_* harness limits: {error}"))?;
         let model = OpenAiCompatibleAdapter::new(&config)?;
         let mcp = McpBridge::new(&config)?;
         Ok(Self {
@@ -2765,7 +2914,7 @@ impl Worker {
             }).collect::<Result<Vec<_>>>()?;
             process_state["source_hashes"]["stage_skillsets"] = json!(pinned_sources);
             let bytes = serde_json::to_vec(&process_state).map_or(usize::MAX, |value| value.len());
-            if bytes > MAX_PROCESS_STATE_BYTES {
+            if bytes > limits().max_process_state_bytes {
                 return Err(MandatoryCheckpointStateTooLarge { bytes }.into());
             }
             let summary = json!({
@@ -3243,8 +3392,8 @@ impl Worker {
     /// a cap on the whole answer keep a common word from filling the model's history.
     async fn search_workspace(&self, pattern: &str, path: Option<&str>) -> Result<Value> {
         let pattern = pattern.trim();
-        if !(2..=SEARCH_PATTERN_MAX_CHARS).contains(&pattern.chars().count()) || pattern.contains('\n') {
-            bail!("pattern must be one line of 2 to {SEARCH_PATTERN_MAX_CHARS} characters");
+        if !(2..=limits().search_pattern_max_chars).contains(&pattern.chars().count()) || pattern.contains('\n') {
+            bail!("pattern must be one line of 2 to {} characters", limits().search_pattern_max_chars);
         }
         let mut command = Command::new("git");
         command.args(["--literal-pathspecs", "grep", "-n", "-I", "-F", "--untracked", "--exclude-standard", "--no-color", "-e", pattern]);
@@ -3276,8 +3425,8 @@ impl Worker {
                 in_file = 0;
             }
             in_file += 1;
-            if in_file <= SEARCH_LINES_PER_FILE && matches.len() < SEARCH_MAX_MATCHES {
-                matches.push(json!({ "path": file, "line": number.parse::<u64>().unwrap_or(0), "text": found.trim().chars().take(SEARCH_LINE_MAX_CHARS).collect::<String>() }));
+            if in_file <= limits().search_lines_per_file && matches.len() < limits().search_max_matches {
+                matches.push(json!({ "path": file, "line": number.parse::<u64>().unwrap_or(0), "text": found.trim().chars().take(limits().search_line_max_chars).collect::<String>() }));
             }
         }
         Ok(json!({ "matches": matches, "found_total": total, "files": files, "shown": matches.len() }))
@@ -3551,7 +3700,7 @@ impl Worker {
             if let Some(fields) = value.as_object_mut() {
                 fields.remove("event");
             }
-            clip_strings(&mut value, RELAYED_STRING_CHARS);
+            clip_strings(&mut value, limits().relayed_string_chars);
             let _ = tx.send(json!({ "event": name, "data": value }));
         }
         println!(
@@ -3689,11 +3838,11 @@ fn structured_result(result: &Value) -> &Value {
 }
 
 fn truncate(value: &str) -> String {
-    if value.len() <= MAX_TOOL_OUTPUT {
+    if value.len() <= limits().max_tool_output {
         return value.to_owned();
     }
     // Never inside a multi-byte character: slicing there panics.
-    let mut cut = MAX_TOOL_OUTPUT;
+    let mut cut = limits().max_tool_output;
     while !value.is_char_boundary(cut) {
         cut -= 1;
     }
@@ -3740,28 +3889,28 @@ const READ_RANGE_MAX_LINES: u64 = 400;
 /// inclusive; `total_lines` says how long the file is.
 fn read_window(content: &str, start_line: Option<u64>, end_line: Option<u64>) -> Result<Value> {
     let total_lines = content.lines().count() as u64;
-    if start_line.is_none() && end_line.is_none() && content.len() <= READ_WHOLE_FILE_BYTES {
+    if start_line.is_none() && end_line.is_none() && content.len() <= limits().read_whole_file_bytes {
         return Ok(json!({ "content": content }));
     }
     let lines: Vec<&str> = content.split_inclusive('\n').collect();
     let (start, end, note) = if start_line.is_none() && end_line.is_none() {
         let (mut shown, mut bytes) = (0usize, 0usize);
-        while shown < lines.len() && bytes + lines[shown].len() <= READ_WHOLE_FILE_BYTES {
+        while shown < lines.len() && bytes + lines[shown].len() <= limits().read_whole_file_bytes {
             bytes += lines[shown].len();
             shown += 1;
         }
         (1, shown.max(1) as u64, Some(format!("The file has {total_lines} lines and only the first are shown. Ask for the lines you need with start_line and end_line (workspace__search gives line numbers).")))
     } else {
         let start = start_line.unwrap_or(1).max(1);
-        let wanted_end = end_line.unwrap_or(start + READ_RANGE_MAX_LINES - 1);
+        let wanted_end = end_line.unwrap_or(start + limits().read_range_max_lines - 1);
         if wanted_end < start {
             bail!("end_line must not be before start_line");
         }
         if start > total_lines {
             bail!("the file has {total_lines} lines; start_line {start} is past the end");
         }
-        let end = wanted_end.min(start + READ_RANGE_MAX_LINES - 1).min(total_lines);
-        let note = (end < wanted_end && end < total_lines).then(|| format!("At most {READ_RANGE_MAX_LINES} lines are returned at once; ask again from line {} for the rest.", end + 1));
+        let end = wanted_end.min(start + limits().read_range_max_lines - 1).min(total_lines);
+        let note = (end < wanted_end && end < total_lines).then(|| format!("At most {} lines are returned at once; ask again from line {} for the rest.", limits().read_range_max_lines, end + 1));
         (start, end, note)
     };
     let window: String = lines[(start - 1) as usize..(end as usize).min(lines.len())].concat();
@@ -3965,7 +4114,7 @@ impl CodingStages<'_> {
         // One round of the budget is kept for the answer: a model that explores until the budget is gone would otherwise be cut
         // off with its test written and no turn left to name it (defect dd7e7449).
         let chain_used = self.stage_rounds_used.values().fold(0usize, |sum, rounds| sum.saturating_add(*rounds));
-        let round_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        let round_limit = self.worker.config.max_model_rounds.min(limits().max_model_rounds);
         let available = round_limit.saturating_sub(chain_used);
         // Leave room for the first compiler result to be actionable. Repairs
         // draw from the remaining shared budget without another reservation.
@@ -4069,7 +4218,7 @@ impl CodingStages<'_> {
             return Err(error);
         };
         let spent = self.stage_rounds_used.values().fold(0usize, |sum, rounds| sum.saturating_add(*rounds));
-        let limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        let limit = self.worker.config.max_model_rounds.min(limits().max_model_rounds);
         let diagnostics = failure.data["output_tail"].as_str().unwrap_or(&failure.text);
         if spent >= limit {
             return Err(AttemptFailure::new(
@@ -4157,7 +4306,7 @@ impl CodingStages<'_> {
             return Err(AttemptFailure::new(
                 "evidence_invalid",
                 format!("evidence_invalid: the declared check {} was {} on the base", broken.context, broken.verdict),
-                json!({ "context": broken.context, "verdict": broken.verdict, "output_tail": tail(&broken.logs_tail, MAX_FAILURE_EVIDENCE) }),
+                json!({ "context": broken.context, "verdict": broken.verdict, "output_tail": tail(&broken.logs_tail, limits().max_failure_evidence) }),
             )
             .into());
         }
@@ -4191,7 +4340,7 @@ impl CodingStages<'_> {
                     return Err(AttemptFailure::new(
                         "compile_error",
                         "the test listing does not compile after writing the evidence test".into(),
-                        json!({ "stage": "write_test", "exit_code": exit_code, "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
+                        json!({ "stage": "write_test", "exit_code": exit_code, "output_tail": tail(&output, limits().max_failure_evidence) }),
                     ).into());
                 }
                 return Ok(None);
@@ -4222,7 +4371,7 @@ impl CodingStages<'_> {
                     return Err(AttemptFailure::new(
                         "compile_error",
                         format!("compile_error: the evidence test {} does not compile", test.name),
-                        json!({ "stage": "prove_red", "test": test.name, "exit_code": exit_code, "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
+                        json!({ "stage": "prove_red", "test": test.name, "exit_code": exit_code, "output_tail": tail(&output, limits().max_failure_evidence) }),
                     )
                     .into())
                 }
@@ -4230,7 +4379,7 @@ impl CodingStages<'_> {
                     return Err(AttemptFailure::new(
                         "test_not_red",
                         format!("test_not_red: the evidence test {} was {} before the edit, not red", test.name, verdict.name()),
-                        json!({ "name": test.name, "verdict": verdict.name(), "tests_run": verdict.tests_run(), "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
+                        json!({ "name": test.name, "verdict": verdict.name(), "tests_run": verdict.tests_run(), "output_tail": tail(&output, limits().max_failure_evidence) }),
                     )
                     .into())
                 }
@@ -4297,13 +4446,13 @@ impl CodingStages<'_> {
             EvidenceVerdict::CompileError => Err(AttemptFailure::new(
                 "compile_error",
                 format!("compile_error: the evidence test {} does not compile", test.name),
-                json!({ "stage": "prove_red", "test": test.name, "exit_code": exit_code, "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
+                json!({ "stage": "prove_red", "test": test.name, "exit_code": exit_code, "output_tail": tail(&output, limits().max_failure_evidence) }),
             )
             .into()),
             verdict => Err(AttemptFailure::new(
                 "test_not_red",
                 format!("test_not_red: the evidence test {} was {} before the edit, not red", test.name, verdict.name()),
-                json!({ "package": test.package, "name": test.name, "verdict": verdict.name(), "tests_run": verdict.tests_run(), "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
+                json!({ "package": test.package, "name": test.name, "verdict": verdict.name(), "tests_run": verdict.tests_run(), "output_tail": tail(&output, limits().max_failure_evidence) }),
             )
             .into()),
         }
@@ -4417,7 +4566,7 @@ impl CodingStages<'_> {
         self.stage_rounds_used = serde_json::from_value(state["stage_rounds_used"].clone()).unwrap_or_default();
         self.tool_calls_used = state["tool_calls_used"].as_u64().unwrap_or(0) as usize;
         self.signals.rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, count| sum.saturating_add(*count));
-        self.signals.rounds_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        self.signals.rounds_limit = self.worker.config.max_model_rounds.min(limits().max_model_rounds);
         self.signals.tool_calls_used = self.tool_calls_used;
         self.signals.tool_calls_limit = self.worker.config.max_tool_calls;
         self.no_progress = serde_json::from_value(state["no_progress"].clone()).unwrap_or_default();
@@ -4468,7 +4617,7 @@ struct MandatoryCheckpointStateTooLarge { bytes: usize }
 
 impl std::fmt::Display for MandatoryCheckpointStateTooLarge {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "mandatory_checkpoint_state_exceeds_budget: {} bytes exceeds {}", self.bytes, MAX_PROCESS_STATE_BYTES)
+        write!(formatter, "mandatory_checkpoint_state_exceeds_budget: {} bytes exceeds {}", self.bytes, limits().max_process_state_bytes)
     }
 }
 
@@ -4491,7 +4640,7 @@ impl CodingStages<'_> {
         let rounds = self.stage_rounds_used.entry(stage).or_default();
         *rounds = rounds.saturating_add(1);
         self.signals.rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, count| sum.saturating_add(*count));
-        self.signals.rounds_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        self.signals.rounds_limit = self.worker.config.max_model_rounds.min(limits().max_model_rounds);
     }
 
     async fn checkpoint_before_model_request(&mut self, reason: &str) -> Result<()> {
@@ -4533,18 +4682,18 @@ impl CodingStages<'_> {
     fn checkpoint_state(&self) -> Option<Value> {
         let size = |state: &Value| serde_json::to_vec(state).map_or(usize::MAX, |bytes| bytes.len());
         let mut state = self.process_state();
-        if size(&state) <= MAX_PROCESS_STATE_BYTES {
+        if size(&state) <= limits().max_process_state_bytes {
             return Some(state);
         }
         let mut dropped = vec!["found_paths".to_owned()];
         state["found_paths"] = json!([]);
-        if size(&state) > MAX_PROCESS_STATE_BYTES {
+        if size(&state) > limits().max_process_state_bytes {
             dropped.push("declared_checks".to_owned());
             state["declared_checks"] = json!([]);
             state["checks"] = json!([]);
         }
         let bytes = size(&state);
-        if bytes > MAX_PROCESS_STATE_BYTES {
+        if bytes > limits().max_process_state_bytes {
             self.worker.emit(HarnessEvent::ProcessStateDropped { bytes });
             return None;
         }
@@ -4880,8 +5029,8 @@ impl CodingStages<'_> {
         let mut last_text = String::new();
         let mut ended = false;
         let stage_key = self.current_stage.clone().unwrap_or_else(|| "unknown".into());
-        let rounds_used = self.stage_rounds_used.get(&stage_key).copied().unwrap_or(0).min(MAX_MODEL_ROUNDS);
-        let round_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        let rounds_used = self.stage_rounds_used.get(&stage_key).copied().unwrap_or(0).min(limits().max_model_rounds);
+        let round_limit = self.worker.config.max_model_rounds.min(limits().max_model_rounds);
         self.signals.rounds_limit = round_limit;
         self.signals.tool_calls_limit = self.worker.config.max_tool_calls;
         let chain_rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, rounds| sum.saturating_add(*rounds));
@@ -4890,7 +5039,7 @@ impl CodingStages<'_> {
         for round in rounds_used..rounds_used.saturating_add(remaining_rounds) {
             if self.writing_test {
                 let left = rounds_used.saturating_add(remaining_rounds).saturating_sub(round);
-                if WRITE_TEST_ROUND_NOTICES.contains(&left) {
+                if limits().write_test_round_notices.contains(&left) {
                     self.messages.push(json!({ "role": "user", "content": format!(
                         "Round budget: {left} model rounds left in this stage. Write the test with workspace__edit_file before they run out; the last round is kept for naming it.") }));
                 }
@@ -9735,4 +9884,27 @@ mod tests {
         assert_eq!(call.name, "mcp__transition_agent_run");
         assert_eq!(call.arguments["status"], "waiting_human");
     }
+    /// Harness limits are deployment settings: the defaults are the former
+    /// constants, an `AGENT_WORKER_*` value overrides one without a rebuild,
+    /// and a zero is refused rather than silently disabling a bound.
+    #[test]
+    fn worker_harness_limits_read_overrides_and_refuse_zero() {
+        let defaults = super::WorkerLimits::from_lookup(&|_| None).unwrap();
+        assert_eq!(defaults.max_tool_output, super::MAX_TOOL_OUTPUT);
+        assert_eq!(defaults.max_process_state_bytes, super::MAX_PROCESS_STATE_BYTES);
+        assert_eq!(defaults.write_test_round_notices, super::WRITE_TEST_ROUND_NOTICES);
+
+        let custom = super::WorkerLimits::from_lookup(&|name| match name {
+            "AGENT_WORKER_MAX_TOOL_OUTPUT_BYTES" => Some("1024".into()),
+            "AGENT_WORKER_WRITE_TEST_ROUND_NOTICES" => Some("5,1".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(custom.max_tool_output, 1024);
+        assert_eq!(custom.write_test_round_notices, vec![5, 1]);
+
+        let zero = super::WorkerLimits::from_lookup(&|name| (name == "AGENT_WORKER_SEARCH_MAX_MATCHES").then(|| "0".into()));
+        assert!(zero.unwrap_err().contains("AGENT_WORKER_SEARCH_MAX_MATCHES"));
+    }
+
 }

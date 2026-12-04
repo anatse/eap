@@ -393,8 +393,15 @@ struct ManagedWorkerConfig {
     gateway_mode: Option<String>,
 }
 
-fn profile_default_max_model_rounds() -> u32 { 32 }
-fn profile_default_max_tool_calls() -> u32 { 256 }
+/// Legacy fallbacks for a profile that names no budget. Profiles are required
+/// to name both, so these only cover old catalog rows; an operator can still
+/// change them without a rebuild.
+fn profile_default_max_model_rounds() -> u32 {
+    std::env::var("APP_WORKER_DEFAULT_MAX_MODEL_ROUNDS").ok().and_then(|value| value.trim().parse().ok()).unwrap_or(32)
+}
+fn profile_default_max_tool_calls() -> u32 {
+    std::env::var("APP_WORKER_DEFAULT_MAX_TOOL_CALLS").ok().and_then(|value| value.trim().parse().ok()).unwrap_or(256)
+}
 
 impl AdvisorSettings {
     /// Where the worker reads the advisor's key: from the run Secret, under its own entry, when the key lives
@@ -1963,6 +1970,32 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_COMMAND_HARD_CAP_SECONDS", "value": worker_config.command_hard_cap_seconds},
             {"name": "AGENT_WORKER_TLS_INSECURE", "value": worker_config.tls_insecure}
         ]);
+    // Harness limits are operational settings of the stand: forward the ones
+    // the controller deployment names, so changing a ConfigMap value changes
+    // every worker Job without rebuilding the image.
+    let worker_limit_env = [
+        "AGENT_WORKER_MAX_TOOL_OUTPUT_BYTES",
+        "AGENT_WORKER_MAX_FAILURE_EVIDENCE_BYTES",
+        "AGENT_WORKER_MAX_PROCESS_STATE_BYTES",
+        "AGENT_WORKER_MAX_MODEL_ROUNDS_CAP",
+        "AGENT_WORKER_MAX_RESET_WAIT_SECONDS",
+        "AGENT_WORKER_INPUT_KEPT_RECENT_ROUNDS",
+        "AGENT_WORKER_SEARCH_PATTERN_MAX_CHARS",
+        "AGENT_WORKER_SEARCH_LINES_PER_FILE",
+        "AGENT_WORKER_SEARCH_MAX_MATCHES",
+        "AGENT_WORKER_SEARCH_LINE_MAX_CHARS",
+        "AGENT_WORKER_RELAYED_STRING_CHARS",
+        "AGENT_WORKER_READ_WHOLE_FILE_BYTES",
+        "AGENT_WORKER_READ_RANGE_MAX_LINES",
+        "AGENT_WORKER_WRITE_TEST_ROUND_NOTICES",
+    ];
+    if let Some(env) = body.data["spec"]["template"]["spec"]["containers"][0]["env"].as_array_mut() {
+        for name in worker_limit_env {
+            if let Ok(value) = std::env::var(name) {
+                env.push(serde_json::json!({"name": name, "value": value}));
+            }
+        }
+    }
     if let Some(mode) = &worker_config.gateway_mode {
         // The worker of an enforce run neither admits nor reports: the gateway does both (REQ-MGW-008).
         body.data["spec"]["template"]["spec"]["containers"][0]["env"]
