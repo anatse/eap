@@ -23,14 +23,14 @@
 #   SKIP_BUILD=1        use the image already tagged $LOCAL_IMAGE
 #   SKIP_PUSH=1         do not push the worker to the stand registry
 #   DOCKERHUB_REPOSITORY
-#                       when set, also build and push every runtime image:
-#                       server, web, server-intelligence, agent-controller,
-#                       model-gateway, managed-agent-worker
-#   DOCKERHUB_IMAGES    space-separated subset of those names
-#   DOCKERHUB_TAG       tag for Docker Hub, default: $TAG
+#                       when set, hand the Docker Hub publication to the
+#                       repository's own build_and_push.sh (all runtime images)
 #   DRY_RUN=1           print catalog writes instead of sending them
 #
 # Docker Hub needs a one-time `podman login docker.io` (or docker login).
+# build_and_push.sh publishes the fixed tags it always has (server:latest,
+# agent-controller:latest, ...); this script adds the stand registry, the
+# catalog image, and the profile/runtime/assignment move that it does not do.
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
 
@@ -147,19 +147,8 @@ for kind in runtime assignment; do
 done
 
 if [[ -n "${DOCKERHUB_REPOSITORY:-}" ]]; then
-  echo "== 5. Docker Hub $DOCKERHUB_REPOSITORY (tag $TAG)"
-  if "$CONTAINER_ENGINE" --version 2>/dev/null | grep -qi podman; then
-    "$CONTAINER_ENGINE" login --get-login docker.io >/dev/null 2>&1 \
-      || { echo "log in first: $CONTAINER_ENGINE login docker.io" >&2; exit 1; }
-  fi
-  for name in ${DOCKERHUB_IMAGES:-server web server-intelligence agent-controller model-gateway managed-agent-worker}; do
-    dockerfile=Dockerfile; target=runtime
-    [[ "$name" == "web" ]] && { dockerfile=web/Dockerfile; target=; }
-    "$CONTAINER_ENGINE" build --file "$dockerfile" ${target:+--target "$target"} -t "$DOCKERHUB_REPOSITORY:$name" .
-    "$CONTAINER_ENGINE" tag "$DOCKERHUB_REPOSITORY:$name" "$DOCKERHUB_REPOSITORY:$name-${DOCKERHUB_TAG:-$TAG}"
-    "$CONTAINER_ENGINE" push "$DOCKERHUB_REPOSITORY:$name" >&2
-    "$CONTAINER_ENGINE" push "$DOCKERHUB_REPOSITORY:$name-${DOCKERHUB_TAG:-$TAG}" >&2
-  done
+  echo "== 5. Docker Hub via build_and_push.sh ($DOCKERHUB_REPOSITORY)"
+  IMAGE_REPOSITORY="$DOCKERHUB_REPOSITORY" CONTAINER_ENGINE="$CONTAINER_ENGINE" ./build_and_push.sh
 fi
 
 cat <<MSG
