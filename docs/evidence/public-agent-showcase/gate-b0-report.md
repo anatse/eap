@@ -26,7 +26,7 @@ REQ-AUTH-001: истёкшая и давно истёкшая сессии от�
 ## B0.3 Validation image и allowlist — PASS
 
 Registry-qualified reference:
-`localhost:5000/eap/showcase-validator@sha256:b07d31a0b55ed55a2e3fe57995a0d81ab1d954edf463ef73eb9fe2f0bac1085c`.
+`eap/showcase-validator@sha256:b07d31a0b55ed55a2e3fe57995a0d81ab1d954edf463ef73eb9fe2f0bac1085c` (registry-qualified; host removed from the public copy).
 
 Локальный image ID `sha256:945b…` — не digest манифеста; digest проверен в registry (`skopeo`) и
 Kubernetes Job, который стартовал по digest и прошёл 4/4.
@@ -92,5 +92,5 @@ digest, assignment профиля. Отрицательный MR `1f05a475-6a27-
 
 ## STOP
 
-**STOP: Owner Gate B0 Review.** B0.3/B0.4 закрыты, B0.5 требует решения по controller credential.
+**STOP: Owner Human Approval.** B0.3/B0.4 закрыты; B0.5 ждёт решения по policy evaluation `c0ff9869…`. Controller credential действителен, ротация не требуется.
 Gate B1 не начинать до решения владельца; PR #8 draft, не слит.

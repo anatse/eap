@@ -16,14 +16,16 @@
 | Rust в image | 1.98.1 |
 | Oracle (после фикса) | `demo/acceptance/session_authentication.rs`, sha256 `368ce394884b6a7942ca615c760d73fc7d9ac09e2adfe2ce0431189b68400be9` |
 | Baseline candidate | `demo/fixtures/agent-showcase/src/auth/session.rs`, sha256 `91ba548facde5f8d3fd326f382dc5a7a7570e9983d6b3cacd520a4109e50d08f` |
-| RED | `logs/gate-a-oracle.log`: `rejects_expired_session` FAILED, `accepts_current_session` ok, exit 101 |
+| Gate A oracle (2 теста, history) | sha256 `368ce394884b6a7942ca615c760d73fc7d9ac09e2adfe2ce0431189b68400be9`; RED 1 failed/1 passed, positive 2/2 |
+| Gate B0 oracle (4 теста, actual) | sha256 `578cb03f9541729adf65c5c0dc664d2d692f4f613aefb264d447ed5b1aa2c96e`; RED 2 failed/2 passed, positive 4/4 |
+| Behavioral merge gate | validation `cf3b1ad2…`, check `8fee30ef…` failure, `GATE_BLOCKED` по `agent/validate` |
 | Положительный контроль | `logs/gate-a-oracle.log`: 2/2 passed, exit 0 |
 | `cfg(test)`-подмена | исходный оракул 2/2 passed; исправленный — RED, exit 101 |
 | Validation binding | `validation_execution.implementation_sha` + Check Run `(repo, sha, context)`; успешный `58daaeb4` |
 | MCP | 224 run'а `opencode` (agent) за 7 дней |
 | Managed | controller работает; 17 managed-run'ов за 7 дней |
 | Токены | 9 419 из 9 474 usage-событий; денежный cost не заполнен |
-| Gate B0 | `gate-b0-report.md` — B0.1–B0.4 PASS; B0.5 BLOCKED human risk approval |
+| Gate B0 | `gate-b0-report.md` — B0.1–B0.4 PASS (behavioral RED получен); B0.5 ждёт policy approval `c0ff9869…` |
 | Managed probe | task `fa371b18…`, intent `ea02dbc9…`, run `1cb52858…`, policy `c0ff9869…` (escalate) |
 
 Доказательства, которые **не** получены и не должны упоминаться как готовые: живой прогон агентов,
