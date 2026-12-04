@@ -768,6 +768,7 @@ pipeline {
         };
         let recovery = ResumedAgentRun {
             repo_id: "repo-live".into(),
+            organization_id: None,
             run_id: format!("run-{operation_key_suffix}"),
             parent_run_id: "parent-run-live".into(),
             task_id: "task-live".into(),

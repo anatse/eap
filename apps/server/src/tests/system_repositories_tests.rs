@@ -375,6 +375,7 @@
             assert_eq!(resumed["parent_run_id"], run_id.to_string());
             assert_eq!(resumed["repository_change_id"], repository_change_id.to_string());
             assert_eq!(resumed["task_prompt"], "resume this checkpoint");
+            assert_eq!(resumed["organization_id"].as_str(), Some(org_id.to_string().as_str()), "recovery dispatch needs the repository organization: {resumed}");
             let continuation_pack_id = resumed["context_pack_id"].as_str().expect("continuation must receive a context pack");
             let continuation_run_id = resumed["run_id"].as_str().expect("continuation must return the new run id");
             let (status, continuation_pack) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{continuation_run_id}/context-pack")).await;
@@ -401,6 +402,7 @@
             assert_eq!(second["run_id"].as_str(), Some(continuation_run_id), "the conflict names the existing continuation for a managed recovery: {second}");
             assert!(second["grant_token"].as_str().is_some_and(|token| !token.is_empty()), "the existing continuation gets a fresh grant: {second}");
             assert_eq!(second["already_resumed"], true, "{second}");
+            assert_eq!(second["organization_id"].as_str(), Some(org_id.to_string().as_str()), "the existing continuation keeps its organization for recovery dispatch: {second}");
 
             let race_task_id = Uuid::new_v4();
             let race_run_id = Uuid::new_v4();

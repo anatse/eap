@@ -455,6 +455,7 @@ pub async fn resume_checkpoint(
 ) -> Response {
     let repo_id = RepoId::new(repo);
     let claims = match authorize(&state, &headers, repo_id, Action::Write).await { Ok(claims) => claims, Err(response) => return response };
+    let organization_id = match repository_organization(&state, repo_id).await { Ok(organization_id) => organization_id, Err(error) => return error_response(error) };
     let old_run = match owned_run(&state, repo_id, old_run_id, None).await { Ok(run) => run, Err(error) => return error_response(error) };
     let Some(repository_change_id) = old_run.repository_change_id else {
         return error_response(Error::Conflict("checkpoint run has no repository_change_id for a traceable continuation".to_string()));
@@ -680,7 +681,7 @@ pub async fn resume_checkpoint(
         return error_response(Error::Other(format!("continuation workspace could not be published: {error}")));
     }
     if let Some(old_grant_id) = old_run.grant_id { let _ = auth::pat::revoke(&state.db_pool, old_grant_id, &old_run.subject).await; }
-    (StatusCode::CREATED, Json(serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": new_run_id, "parent_run_id": old_run_id, "task_id": task_id, "repository_change_id": repository_change_id, "task_prompt": task_prompt, "profile_id": old_run.profile_id, "profile_version": old_run.profile_version, "fencing_epoch": next_epoch, "checkpoint_id": checkpoint_id, "context_pack_id": continuation_pack_id, "grant_id": grant.id, "grant_token": grant.token, "workspace": { "branch": restore_branch, "ref": restore_ref, "base_sha": base_sha, "commit_sha": restored_commit.to_string() } }))).into_response()
+    (StatusCode::CREATED, Json(serde_json::json!({ "repo_id": repo_id.as_uuid(), "organization_id": organization_id, "run_id": new_run_id, "parent_run_id": old_run_id, "task_id": task_id, "repository_change_id": repository_change_id, "task_prompt": task_prompt, "profile_id": old_run.profile_id, "profile_version": old_run.profile_version, "fencing_epoch": next_epoch, "checkpoint_id": checkpoint_id, "context_pack_id": continuation_pack_id, "grant_id": grant.id, "grant_token": grant.token, "workspace": { "branch": restore_branch, "ref": restore_ref, "base_sha": base_sha, "commit_sha": restored_commit.to_string() } }))).into_response()
 }
 
 /// The continuation a previous resume already created, with a fresh grant for
@@ -741,6 +742,7 @@ async fn existing_continuation_payload(
     let Some(task_prompt) = checkpoint.manifest.get("task_prompt").and_then(serde_json::Value::as_str) else {
         return Ok(None);
     };
+    let organization_id = repository_organization(state, repo_id).await?;
     let fencing_epoch: i64 = sqlx::query_scalar("SELECT COALESCE(max(epoch), 1) FROM agent_run_fence WHERE run_id = $1")
         .bind(child_run_id)
         .fetch_one(&state.db_pool)
@@ -785,6 +787,7 @@ async fn existing_continuation_payload(
     }
     Ok(Some(serde_json::json!({
         "repo_id": repo_id.as_uuid(),
+        "organization_id": organization_id,
         "run_id": child_run_id,
         "parent_run_id": old_run_id,
         "task_id": task_id,
@@ -866,6 +869,17 @@ pub async fn request_recovery(
         })),
     )
         .into_response()
+}
+
+/// The controller's recovery dispatch checks a runtime's organization scope
+/// before its repository assignment, so the resume payload must carry both the
+/// repository and the organization it belongs to.
+async fn repository_organization(state: &AppState, repo_id: RepoId) -> Result<Option<Uuid>, Error> {
+    sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1")
+        .bind(repo_id.as_uuid())
+        .fetch_one(&state.db_pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read the repository organization: {error}")))
 }
 
 fn valid_path_for_resume(path: &str) -> bool {

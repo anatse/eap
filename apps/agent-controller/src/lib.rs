@@ -719,6 +719,10 @@ pub struct CreatedAgentRun {
 pub struct ResumedAgentRun {
     #[serde(default)]
     pub repo_id: String,
+    /// The repository's organization, so recovery dispatch applies the same
+    /// organization and assignment rules as the original dispatch.
+    #[serde(default)]
+    pub organization_id: Option<String>,
     pub run_id: String,
     pub parent_run_id: String,
     pub task_id: String,
@@ -753,13 +757,30 @@ fn recovery_selection(
         optional_capabilities: Vec::new(),
         minimum_isolation: agent_controller_core::IsolationClass::Standard,
     };
+    // Recovery dispatch must carry the same repository and organization facts
+    // as the original dispatch: dropping them rejects every repository-scoped
+    // assignment with `not_assigned` and leaves the continuation without a Job.
+    let select = |catalog: &agent_controller_core::DispatchCatalog| {
+        catalog
+            .dispatch(&agent_controller_core::DispatchRequest {
+                repo_id: recovery.repo_id.clone(),
+                organization_id: recovery.organization_id.clone(),
+                role: agent_controller_core::ProfileRole::Coding,
+                requirements: requirements.clone(),
+                in_flight: std::collections::BTreeMap::new(),
+            })
+            .map(|selection| selection.profile_selection())
+            .map_err(|agent_controller_core::DispatchError::NoEligibleProfile { excluded }| {
+                agent_controller_core::ProfileError::NoReadyProfile { excluded }
+            })
+    };
     let (catalog, pinned) = match (recovery.profile_id.as_deref(), recovery.profile_version) {
-        (None, None) => return catalog.select(&requirements).map_err(|error| format!("no eligible worker profile: {error:?}")),
+        (None, None) => return select(catalog).map_err(|error| format!("no eligible worker profile: {error:?}")),
         // A profile without a version would resolve to the current one: the platform sends both or neither.
         (Some(id), Some(version)) => (catalog.for_profile(id, Some(version)), format!("{id}@{version}")),
         _ => return Err("the resumed run names a profile without its version, or a version without its profile".into()),
     };
-    catalog.select(&requirements).map_err(|error| match error {
+    select(&catalog).map_err(|error| match error {
         agent_controller_core::ProfileError::NoReadyProfile { excluded } if excluded.is_empty() => {
             format!("the profile {pinned} of the interrupted run is not in the catalog, or has no runtime")
         }
@@ -6852,6 +6873,29 @@ mod tests {
         let mut half = resumed(Some(("coder", 3)));
         half.profile_version = None;
         assert!(image(&half).unwrap_err().contains("without its version"), "a profile with no version is never resolved to the current one");
+    }
+
+    /// A repository-scoped assignment only matches when recovery dispatch
+    /// carries the run's repository and organization. Dropping them rejected
+    /// the pinned profile with `not_assigned`, so the continuation never got a
+    /// Job even though the resume itself succeeded.
+    #[test]
+    fn a_recovery_dispatches_with_the_repository_and_organization_of_its_run() {
+        let mut catalog = recovery_catalog();
+        for runtime in &mut catalog.runtimes {
+            runtime.organization_id = Some("org-1".into());
+        }
+        catalog.assignments = vec![agent_controller_core::ProfileAssignment {
+            profile_id: "coder".into(),
+            profile_version: 3,
+            scope: agent_controller_core::ProfileAssignmentScope::Repository { repo_id: "r1".into() },
+            effect: agent_controller_core::ProfileAssignmentEffect::Allow,
+        }];
+        let mut run = resumed(Some(("coder", 3)));
+        run.organization_id = Some("org-1".into());
+        assert_eq!(recovery_selection(&catalog, &run).map(|selection| selection.profile.image_digest), Ok("img-coder-3".to_owned()));
+        run.organization_id = Some("org-2".into());
+        assert!(recovery_selection(&catalog, &run).unwrap_err().contains("not_assigned"), "another organization must not inherit the assignment");
     }
 
     /// A Kubernetes API stand-in: Secrets and Jobs of one namespace, kept in memory, every request recorded as (method, path, body).
