@@ -28,6 +28,7 @@
 | Gate B0 | `gate-b0-report.md` — B0.1–B0.4 PASS (behavioral RED получен); B0.5 BLOCKED: approval `2a3d743b…`, continuation `de75a4c3…` без Job |
 | Final review | `final-engineering-review.md` — итог испытания, Engineering NO GO для Gate B1 |
 | Product findings | `product-findings.md` — F-01…F-06 для архитектурного решения |
+| Blocker record | `blocker-managed-approval-resume.md` — отдельная проблема approval→resume для устранения |
 | Gate B1/C | NOT RUN; PR #8 остаётся Draft |
 | Managed probe | task `fa371b18…`, intent `ea02dbc9…`, run `1cb52858…`, policy `c0ff9869…`, approval `2a3d743b…`, continuation `de75a4c3…` |
 

@@ -1,5 +1,7 @@
 # Final engineering review — public agent showcase
 
+Отдельная запись блокера: [`blocker-managed-approval-resume.md`](blocker-managed-approval-resume.md).
+
 Дата: 2026-12-04. Испытание остановлено на Gate B0 с частичным результатом. Gate B1 и Gate C
 первоначального многоагентного сценария **NOT RUN**. PR #8 остаётся Draft.
 

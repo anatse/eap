@@ -1,5 +1,7 @@
 # Product findings — public agent showcase
 
+Отдельная запись блокера: [`blocker-managed-approval-resume.md`](blocker-managed-approval-resume.md).
+
 Наблюдения из Gate B0. Новые продуктовые change'и не открываются, roadmap не меняется.
 Сопоставление с `openspec/project.md` и существующими change'ами — ниже.
 
