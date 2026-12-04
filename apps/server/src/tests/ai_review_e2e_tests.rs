@@ -511,6 +511,8 @@ async fn add_process_profile(pool: &sqlx::PgPool, org_id: common::OrgId, slug: &
     profile
 }
 
+// The stage identity and expected result are deliberately explicit at each call site.
+#[allow(clippy::too_many_arguments)]
 async fn publish_process_stage(
     f: &Fixture,
     app: &axum::Router,

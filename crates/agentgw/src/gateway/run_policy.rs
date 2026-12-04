@@ -2,6 +2,41 @@
 
 use crate::*;
 
+/// The human approval for this action/facts pair, from this run or any run it
+/// continues. A checkpoint continuation is a new run ID for the same operation;
+/// the human decision stays bound to the exact action and facts hash, so an
+/// unchanged operation does not need a second approval while a changed one
+/// still does.
+async fn approved_by_for_run(
+    connection: &mut sqlx::PgConnection,
+    run_id: Uuid,
+    action: &str,
+    facts_hash: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE lineage(id, parent_run_id) AS (
+             SELECT id, parent_run_id FROM agent_run WHERE id = $1
+             UNION ALL
+             SELECT run.id, run.parent_run_id
+               FROM agent_run run
+               JOIN lineage ON run.id = lineage.parent_run_id
+         )
+         SELECT approval.approved_by
+           FROM agent_run_policy_approval approval
+           JOIN lineage ON lineage.id = approval.agent_run_id
+          WHERE approval.action = $2
+            AND approval.facts_hash = $3
+            AND approval.approver_kind = 'human'
+          ORDER BY approval.created_at DESC
+          LIMIT 1",
+    )
+    .bind(run_id)
+    .bind(action)
+    .bind(facts_hash)
+    .fetch_optional(connection)
+    .await
+}
+
 impl AgentGateway {
     /// `repo-scoped-agent-path-policy` (REQ-AEP-002): the allowed-path-globs
     /// source for a LOW/MEDIUM decision is now `agent_run_path_policy`'s own
@@ -227,17 +262,9 @@ impl AgentGateway {
             (used, budget_limit, agent_run_action_budget_exhausted(budget_limit, used))
         };
         let approved_by: Option<String> = if matches!(initial_verdict, "human_gate" | "escalate") {
-            sqlx::query_scalar(
-                "SELECT approved_by FROM agent_run_policy_approval
-                 WHERE agent_run_id = $1 AND action = $2 AND facts_hash = $3
-                 ORDER BY created_at DESC LIMIT 1",
-            )
-            .bind(agent_run_id)
-            .bind(tool)
-            .bind(&facts_hash)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|error| McpError::internal_error(format!("failed to load Agent Run policy approval: {error}"), None))?
+            approved_by_for_run(&mut tx, agent_run_id, tool, &facts_hash)
+                .await
+                .map_err(|error| McpError::internal_error(format!("failed to load Agent Run policy approval: {error}"), None))?
         } else {
             None
         };
@@ -435,5 +462,72 @@ impl AgentGateway {
         output.agent_identity_id = agent_identity_id;
         output.timeline = self.agent_run_timeline(output.id).await?;
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod approval_lineage_tests {
+    use super::approved_by_for_run;
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    async fn fixture(pool: &PgPool) -> (Uuid, Uuid) {
+        let repo_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id)
+            .bind(format!("lineage-{repo_id}"))
+            .bind("/tmp/unused")
+            .execute(pool)
+            .await
+            .unwrap();
+        let parent = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        for (id, parent_id) in [(parent, None), (child, Some(parent))] {
+            sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness, parent_run_id) VALUES ($1, $2, 'human', 'human', 'test', $3)")
+                .bind(id)
+                .bind(repo_id)
+                .bind(parent_id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        (parent, child)
+    }
+
+    #[tokio::test]
+    async fn an_approval_on_a_parent_authorizes_the_same_operation_on_its_continuation() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (parent, child) = fixture(&pool).await;
+        let evaluation = Uuid::new_v4();
+        let action = "propose_file_change";
+        let facts_hash = "same-operation";
+        sqlx::query("INSERT INTO agent_run_policy_evaluation (id, agent_run_id, action, verdict, policy_version, risk_class, facts, decision, reason, requested_paths, facts_hash) VALUES ($1, $2, $3, 'escalate', 'risk-v1', 'HIGH', '{}', '{}', 'human decision required', ARRAY['src/lib.rs'], $4)")
+            .bind(evaluation)
+            .bind(parent)
+            .bind(action)
+            .bind(facts_hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO agent_run_policy_approval (agent_run_id, policy_evaluation_id, action, risk_class, facts_hash, approved_by, approver_kind) VALUES ($1, $2, $3, 'HIGH', $4, 'human', 'human')")
+            .bind(parent)
+            .bind(evaluation)
+            .bind(action)
+            .bind(facts_hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut connection = pool.acquire().await.unwrap();
+        assert_eq!(
+            approved_by_for_run(&mut connection, child, action, facts_hash).await.unwrap().as_deref(),
+            Some("human"),
+            "the continuation inherits the exact operation's approval"
+        );
+        assert_eq!(
+            approved_by_for_run(&mut connection, child, action, "changed-facts").await.unwrap(),
+            None,
+            "a changed operation still needs its own approval"
+        );
     }
 }

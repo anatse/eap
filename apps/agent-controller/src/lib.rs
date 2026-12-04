@@ -2679,6 +2679,20 @@ impl PlatformTaskClient {
             .send()
             .await?;
         let status = response.status();
+        if status == reqwest::StatusCode::CONFLICT {
+            // A completed external resume leaves the fence occupied. The
+            // platform answers that retry with the existing continuation
+            // payload (and a fresh grant) so the controller can still create
+            // the managed Job; a true concurrent loser has no payload and
+            // keeps the ordinary conflict.
+            let bytes = response.bytes().await?;
+            if let Ok(resumed) = serde_json::from_slice::<ResumedAgentRun>(&bytes)
+                && !resumed.run_id.is_empty()
+            {
+                return Ok(resumed);
+            }
+            anyhow::bail!("platform checkpoint resume returned HTTP {status}");
+        }
         if !status.is_success() {
             anyhow::bail!("platform checkpoint resume returned HTTP {status}");
         }
@@ -7376,5 +7390,19 @@ mod tests {
         assert_eq!(settle_intent_without_profile(&client, &intent(Some("run-1"), "run_created"), &error).await, "blocked", "has a run: ended");
         assert_eq!(settle_intent_without_profile(&client, &intent(None, "run_created"), &error).await, "blocked", "past pending without a run: ended");
         assert_eq!(seen.lock().unwrap().len(), 3, "each answer is written to the platform");
+    }
+
+    /// A resume that already succeeded through the external route leaves the
+    /// fence occupied. The platform returns the existing continuation with a
+    /// fresh grant; the controller must accept that as a resume instead of
+    /// dropping the recovery event and leaving the continuation without a Job.
+    #[tokio::test]
+    async fn a_resume_conflict_with_an_existing_continuation_is_accepted() {
+        let body = r#"{"repo_id":"r","run_id":"child","parent_run_id":"parent","task_id":"t","repository_change_id":"c","task_prompt":"p","checkpoint_id":"cp","fencing_epoch":2,"grant_token":"pat_x","workspace":{"branch":"b","ref":"refs/heads/b","base_sha":"a","commit_sha":"b"}}"#;
+        let (base, _) = recording_platform(vec![("POST /repos/r/agent-runs/parent/checkpoints/cp/resume", "409 Conflict", body)]).await;
+        let client = PlatformTaskClient::new(&base, "token").unwrap();
+        let resumed = client.resume_checkpoint("r", "parent", "cp").await.expect("a conflict carrying the existing continuation is a resume");
+        assert_eq!(resumed.run_id, "child");
+        assert_eq!(resumed.grant_token, "pat_x");
     }
 }
