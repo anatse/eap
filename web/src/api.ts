@@ -2212,8 +2212,9 @@ export async function rerunMergeRequestVerification(repoId: string, mrId: string
 /// throws `MergeFailureError` instead of the generic HTTP-status message
 /// `expectOk` would otherwise produce, so a caller can show the real
 /// files or the blocking merge request rather than just "request failed".
-export async function mergeMergeRequest(repoId: string, mrId: string): Promise<MergeRequestInfo> {
-  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/merge`, "POST");
+export async function mergeMergeRequest(repoId: string, mrId: string, deleteSourceBranch = false): Promise<MergeRequestInfo> {
+  const qs = deleteSourceBranch ? "?delete_source_branch=true" : "";
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/merge${qs}`, "POST");
   if (res.status === 409) {
     const text = await res.text().catch(() => "");
     const body = text ? ((): MergeFailureBody | null => { try { return JSON.parse(text) as MergeFailureBody; } catch { return null; } })() : null;

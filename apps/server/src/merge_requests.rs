@@ -1645,10 +1645,20 @@ pub async fn rerun_verification(
     (StatusCode::ACCEPTED, Json(serde_json::json!({ "mr_id": mr_id, "sha": source_sha.as_str(), "context": "agent/validate", "status": "queued" }))).into_response()
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct MergeOptions {
+    /// Delete the source branch as part of the merge. Same-repository source
+    /// only: a fork's branch needs write on the fork, which the merge route
+    /// has not checked.
+    #[serde(default)]
+    pub delete_source_branch: bool,
+}
+
 pub async fn merge_merge_request(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((id, mr_id)): Path<(Uuid, Uuid)>,
+    Query(options): Query<MergeOptions>,
 ) -> impl IntoResponse {
     let target_repo_id = RepoId::new(id);
     let claims = match authorize(&state, &headers, target_repo_id, Action::Write).await {
@@ -1662,7 +1672,18 @@ pub async fn merge_merge_request(
     };
 
     match merge_one(&state, &claims, target_repo_id, &mr).await {
-        Ok(merged) => (StatusCode::OK, Json(MergeRequestResponse::from(merged))).into_response(),
+        Ok(merged) => {
+            if options.delete_source_branch && mr.source_repo_id == target_repo_id {
+                // Best effort after the merge commit has landed: a protected
+                // branch or a race must not turn a successful merge into a
+                // failure. Same-repository only; a fork's branch is not ours
+                // to delete without a write check on the fork.
+                if let Err((status, error)) = crate::branches::delete_branch_ref(&state, target_repo_id, &claims.subject, &mr.source_branch).await {
+                    tracing::warn!(%status, %error, mr_id = %mr.id, branch = %mr.source_branch, "merged, but the source branch was not deleted");
+                }
+            }
+            (StatusCode::OK, Json(MergeRequestResponse::from(merged))).into_response()
+        }
         Err(MergeFailure::Error(e)) => error_response(e),
         Err(failure @ MergeFailure::Conflict { .. }) => (
             StatusCode::CONFLICT,

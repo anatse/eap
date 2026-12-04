@@ -531,6 +531,12 @@ pub trait GitBackend: Send + Sync {
     /// indexer upserts each row independently, so order is not a
     /// correctness property this method needs to guarantee.
     async fn commit_log(&self, id: RepoId, exclude: Option<Oid>, include: Oid) -> Result<Vec<CommitInfo>>;
+    /// Counts `ahead`/`behind` for many tips against one base, opening the
+    /// repository once and decoding no commit metadata. The branch list used to
+    /// call `commit_log` twice per branch, which re-opened the repository and
+    /// loaded every commit's author, committer and message just to count them;
+    /// that made a large branch list take seconds.
+    async fn branch_divergence(&self, id: RepoId, base: Oid, tips: Vec<Oid>) -> Result<Vec<(i64, i64)>>;
     /// Implemented for UI-2a (`tasks/ui-workstream.md`) — a real page of
     /// history for a commit-list UI, not `commit_log`'s own "the entire
     /// range" shape. Walks from `start` (inclusive) newest-first by commit
