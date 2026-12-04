@@ -1946,7 +1946,13 @@ pub fn pilot_continuation_scope(repo_id: RepoId, caller: &auth::pat::AgentScope)
     ];
     let base = pilot_agent_run_scope(repo_id, caller);
     let tool_allowlist = base.tool_allowlist.map(|tools| {
-        tools.into_iter().filter(|tool| CONTINUATION_TOOLS.iter().any(|allowed| *allowed == tool)).collect()
+        tools
+            .into_iter()
+            .filter(|tool| {
+                CONTINUATION_TOOLS.iter().any(|allowed| *allowed == tool)
+                    || CODING_WORKER_OWN_TOOLS.iter().any(|allowed| *allowed == tool)
+            })
+            .collect()
     });
     auth::pat::AgentScope { tool_allowlist, ..base }
 }

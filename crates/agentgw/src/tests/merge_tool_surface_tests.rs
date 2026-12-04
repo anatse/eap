@@ -211,6 +211,17 @@
         }
     }
 
+    /// A continuation runs the same coding worker, so it performs the same startup bookkeeping before its
+    /// first model call. A continuation grant without `get_best_checkpoint` failed its Job at start.
+    #[test]
+    fn a_continuation_grant_carries_the_tools_the_worker_calls_by_itself() {
+        let scope = pilot_continuation_scope(RepoId::generate(), &AgentScope::default()).tool_allowlist.unwrap();
+        for tool in ["get_best_checkpoint", "create_context_pack", "compile_context_pack", "create_checkpoint", "prove_task_evidence", "transition_agent_run", "record_agent_run_usage"] {
+            assert!(scope.iter().any(|t| t == tool), "{tool} must stay in a continuation grant");
+        }
+        assert!(!scope.iter().any(|t| t == "create_task" || t == "adopt_spec_change"), "a continuation still cannot mint tasks or adopt changes: {scope:?}");
+    }
+
     /// The tools a worker calls for its own bookkeeping, not at the model's request, stay in its grant whatever tools the profile
     /// names: a profile that lacks one breaks every attempt at its first model answer (live run 6.1, task 8.7 finding 3:
     /// "this token's tool allowlist does not include this tool" for `record_agent_run_usage`).
