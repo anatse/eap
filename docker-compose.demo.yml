@@ -46,6 +46,10 @@
 # Login: demo / Demo-Password-1! (seeded by ./demo/seed-demo-data.sh,
 # which the `seed` service below runs automatically on first start).
 
+# package-demo.sh replaces these pins when packaging a tagged release.
+x-server-image: &server-image docker.io/anatolse/entegit@sha256:485303b66710344c131058fd5dcdef1efd145237ea27edb02c370866358e4b47
+x-web-image: &web-image docker.io/anatolse/entegit@sha256:ee1b8677a9e31694e3ad322c09a1fc62933c774287ddf59d3e9931e61e7763c4
+
 services:
   # pgvector/pgvector, not plain postgres -- db/changelogs/0028-commit-
   # embedding.sql runs `CREATE EXTENSION IF NOT EXISTS vector`, which
@@ -172,7 +176,7 @@ services:
   # local dev, which this mirrors via the image instead of a second
   # network fetch).
   extract-liquibase-lib:
-    image: docker.io/anatolse/entegit@sha256:485303b66710344c131058fd5dcdef1efd145237ea27edb02c370866358e4b47
+    image: *server-image
     network_mode: host
     entrypoint: ["/bin/sh", "-c"]
     command: ["cp -a /liquibase-lib/. /out/"]
@@ -233,7 +237,7 @@ services:
     restart: "no"
 
   server:
-    image: docker.io/anatolse/entegit@sha256:485303b66710344c131058fd5dcdef1efd145237ea27edb02c370866358e4b47
+    image: *server-image
     network_mode: host
     depends_on:
       postgres:
@@ -307,7 +311,7 @@ services:
     restart: unless-stopped
 
   web:
-    image: docker.io/anatolse/entegit@sha256:ee1b8677a9e31694e3ad322c09a1fc62933c774287ddf59d3e9931e61e7763c4
+    image: *web-image
     network_mode: host
     depends_on:
       server:

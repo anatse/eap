@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+concurrency:
+  group: release-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      published: ${{ steps.release.outputs.published }}
+    steps:
+      - name: Check version and release status
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo '::error::Release tags must use the vMAJOR.MINOR.PATCH format.'
+            exit 1
+          fi
+          published_tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false) | .tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$published_tags"; then
+            echo 'published=true' >> "$GITHUB_OUTPUT"
+            echo "Release $GITHUB_REF_NAME is already published."
+          else
+            echo 'published=false' >> "$GITHUB_OUTPUT"
+          fi
+
+  images:
+    needs: prepare
+    if: needs.prepare.outputs.published == 'false'
+    uses: ./.github/workflows/docker.yml
+    with:
+      version: ${{ github.ref_name }}
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  package:
+    name: Package demo
+    needs: images
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Package the pinned demo and write release notes
+        shell: bash
+        env:
+          SERVER_IMAGE: ${{ needs.images.outputs.server }}
+          WEB_IMAGE: ${{ needs.images.outputs.web }}
+          IMAGE_REFERENCES: ${{ needs.images.outputs.references }}
+        run: |
+          ./scripts/package-demo.sh "$SERVER_IMAGE" "$WEB_IMAGE" > eap-demo.tar.gz
+          sha256sum eap-demo.tar.gz > SHA256SUMS
+          {
+            cat <<'EOF'
+          ## Демо на Linux
+
+          Скачайте `eap-demo.tar.gz` и `SHA256SUMS`. Проверьте архив командой `sha256sum -c SHA256SUMS`, распакуйте и следуйте `DEMO.md` из архива.
+
+          ## Образы Docker Hub для amd64 и arm64
+
+          EOF
+            while IFS= read -r image; do
+              printf -- "- \`%s\`\n" "$image"
+            done <<< "$IMAGE_REFERENCES"
+            printf '\n'
+          } > release-notes.md
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-bundle
+          path: |
+            eap-demo.tar.gz
+            SHA256SUMS
+            release-notes.md
+          if-no-files-found: error
+          overwrite: true
+
+  smoke:
+    name: Demo smoke (${{ matrix.arch }})
+    needs: [images, package]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-bundle
+          path: release-bundle
+      - name: Start the demo from the release archive
+        env:
+          SERVER_IMAGE: ${{ needs.images.outputs.server }}
+          WEB_IMAGE: ${{ needs.images.outputs.web }}
+        run: |
+          (cd release-bundle && sha256sum -c SHA256SUMS)
+          mkdir demo-bundle
+          tar -xzf release-bundle/eap-demo.tar.gz -C demo-bundle
+          ./scripts/demo-smoke.sh demo-bundle "$SERVER_IMAGE" "$WEB_IMAGE"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure()
+        with:
+          name: demo-service-state-${{ matrix.arch }}
+          path: demo-bundle/smoke-services.log
+          if-no-files-found: ignore
+          overwrite: true
+
+  publish:
+    name: Publish GitHub release
+    needs: smoke
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-bundle
+      - name: Upload assets and publish the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          release_state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | [.tag_name, .draft] | @tsv' |
+            awk -F '\t' -v tag="$GITHUB_REF_NAME" '$1 == tag { print $2 }')
+
+          if [[ "$release_state" == false ]]; then
+            exit 0
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="$GITHUB_REF_NAME" --jq .body >> release-notes.md
+          case "$release_state" in
+            true) ;;
+            '')
+              gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+                --draft --title "EAP $GITHUB_REF_NAME" --notes-file release-notes.md
+              ;;
+            *) echo '::error::More than one release matches the tag.'; exit 1 ;;
+          esac
+          gh release upload "$GITHUB_REF_NAME" eap-demo.tar.gz SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft=false --notes-file release-notes.md
