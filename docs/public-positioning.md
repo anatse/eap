@@ -33,11 +33,11 @@ Homepage: пока сохранить существующую ссылку Dock
 | P0 | GitHub About и Topics | Опубликованы владельцем; описание и 20 тегов сверены через GitHub API 2026-12-03 |
 | P0 | Docker Hub | Текст в main; публикация в Docker Hub остаётся открытой |
 | P1 | Демонстрация процесса | [План и итог испытания](agent-showcase-runbook.md): Gate A accepted; B0.1–B0.4 PASS (поведенческий RED, gate blocked); B0.5 BLOCKED (approval/resume); B1/C NOT RUN; видео нет |
-| P1 | Визуальный стиль | Концепт влит в PR #7; [Social Preview 1280×640](images/eap-social-preview.svg) с временным знаком EAP; без переименования. Публикация PNG не подтверждена; загрузить в GitHub Settings → General → Social preview. Не подменять реальные скриншоты макетами |
+| P1 | Визуальный стиль | Концепт влит в PR #7; [Social Preview 1280×640](images/eap-social-preview.svg) с временным знаком EAP; без переименования. PNG экспортирован и визуально проверен; публикация не подтверждена; загрузить в GitHub Settings → General → Social preview. Не подменять реальные скриншоты макетами |
 | P1 | Публичный roadmap и benchmark | Ссылаться на фактические результаты; обновлять только после измерений |
 | P1 | Публичный кейс | [EN](cases/evidence-gated-acceptance.md) / [RU](cases/evidence-gated-acceptance.ru.md) — редакционный пакет на ревью |
-| P1 | Видеокейс | [Сценарий монтажа](cases/evidence-gated-video.md) подготовлен; видео не создано |
-| P2 | Публикации | [Черновики и план измерения](cases/launch-posts.md); внешних публикаций пока нет |
+| P1 | Видеокейс | [Сценарий монтажа](cases/evidence-gated-video.md) и воспроизводимый рендерер подготовлены; MP4 на оригинальных снимках не собран |
+| P2 | Публикации | [Черновики, правила площадок и план измерения](cases/launch-posts.md); внешних публикаций пока нет |
 
 ## Сценарий ролика (первый цикл)
 
