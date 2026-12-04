@@ -1,7 +1,7 @@
 # Gate B0 — подготовка доверенной проверки
 
 Дата: 2026-12-04. Владелец принял вариант №1 по allowlist и выполнил перезапуск. Gate B1/B2
-**NOT RUN**. B0.3/B0.4 PASS; B0.5 BLOCKED по credential controller'а.
+**NOT RUN**. B0.3/B0.4 PASS; B0.5 BLOCKED на human risk approval managed-записи.
 
 ## Owner Gate B0
 
@@ -59,21 +59,26 @@ digest, assignment профиля. Отрицательный MR `1f05a475-6a27-
 
 Это поведенческий RED на точном SHA кандидата, а не отказ образа/инфраструктуры/компиляции.
 
-## B0.5 Managed execution — BLOCKED
+## B0.5 Managed execution — BLOCKED на human risk approval
 
-Задача `eb7de815-76c1-4787-a10b-d777e8c9980d` (нейтральная, тег `coding`) создана в демо-репозитории,
-developer-binding выдан. Controller её не взял: task остаётся `open`, agent run не создан.
+Старая задача `eb7de815-…` отменена: у неё не было `repository_change_id`, intent падал с
+`managed task has no repository change trace`. Вместо неё создана одна нейтральная задача
+`fa371b18-d727-4b54-9e3e-e923155de6ab` с operations change `00e07bc5-…`.
 
-Наблюдённая причина: platform token из deployment secret `agent-controller-token` отклоняется
-платформой (`invalid credentials`), а sweep controller'а после перезапуска писал
-`error sending request` к `/managed-job-intents/undispatched-tasks` и после восстановления связи
-задачу так и не предложил. Controller использует `APP_AGENT_CONTROLLER_TOKEN` из этого secret;
-без ротации credential и перезапуска controller (shared runtime) managed-путь не проверить.
+Фактическая последовательность уже получена:
 
-Ранее высказанная гипотеза про single-repository worker неверна: controller подставляет
-`repository_url` из checkout конкретной задачи, а не только из `APP_WORKER_REPOSITORY_URL`.
-Точная причина — невалидный controller credential / отсутствие успешного sweep; исправление
-требует отдельного решения владельца.
+- controller sweep → intent `ea02dbc9-4bfa-4c25-bc30-5a5ac5dfd99f` (`job_created`);
+- managed Agent Run `1cb52858-6b80-474f-9b0e-bde047ef3ecb`, профиль
+  `openai-compatible-coding-worker` v70, модель `deepseek-v4.1-flash-1017`;
+- Kubernetes Job `agent-managed-d3b25498-…-7a5ebfd63b7`; задача `in_progress`;
+- затем `propose_file_change` дал policy evaluation `c0ff9869-0224-40fc-8af3-3d9087b307c1`:
+  `escalate / HIGH`, «concrete change facts increased the minimum risk; human decision required»;
+- run перешёл в `waiting_human`, Job завершился Error; задача не завершена.
+
+Это не ошибка controller/credential: sweep, intent, run и Job сработали. Блокер — обязательное
+человеческое подтверждение policy evaluation на запись managed-агента. Самостоятельно
+подтверждать её нельзя. Требуется approve в `/repos/d3b25498-…/approvals` (или решение владельца
+отклонить); после approve run можно возобновить и получить terminal result.
 
 ## Таблица B0
 
@@ -83,7 +88,7 @@ developer-binding выдан. Controller её не взял: task остаётс
 | B0.2 оракул | PASS | 4 случая, без `cfg(test)`, полный `4 passed` |
 | B0.3 image/allowlist | PASS | digest `b07d31…`, Job прошёл, allowlist применён, чужой образ отклонён |
 | B0.4 behavior gate | PASS | execution `cf3b1ad2…`, Job `agent-validate-cf3b…`, check failure, GATE_BLOCKED |
-| B0.5 managed | BLOCKED | task `eb7de815…` open; controller token `invalid credentials` |
+| B0.5 managed | BLOCKED | run `1cb52858…`, Job создан, policy `c0ff9869…` ждёт human approval |
 
 ## STOP
 
