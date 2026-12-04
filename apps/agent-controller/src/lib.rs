@@ -1450,6 +1450,11 @@ impl KubernetesJobClient {
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(|pins| pins.to_string());
         worker_config.base_ref = recovery.workspace.branch.clone();
+        // The clone target is the run's own repository, exactly as at dispatch;
+        // the controller's APP_WORKER_REPOSITORY_URL is only a deployment default
+        // and pointed every recovery at the wrong repository.
+        let checkout = platform.repository_checkout(&recovery.repo_id, worker_platform_base_url).await?;
+        worker_config.repository_url = checkout.clone_url;
         // The recovery Secret carries only the grant, so whether the run is routed changes nothing here.
         let _ = platform.configure_worker_gateway(
             &mut worker_config, &recovery.repo_id, &recovery.run_id,
