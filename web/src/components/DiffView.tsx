@@ -1,8 +1,8 @@
-import { createContext, Fragment, useContext, useEffect, useState } from "react";
+import { createContext, Fragment, useContext, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, FileDiff as FileDiffIcon, MessageSquarePlus, XCircle } from "lucide-react";
 import { highlightLines } from "@/highlight";
-import { createComment, createMrComment, getBlobRaw, getMrComments, isNotFound, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange } from "@/api";
+import { createComment, createMrComment, getBlobRaw, getMrComments, getMrDiff, isNotFound, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -104,9 +104,22 @@ export function DiffView({
 }) {
   const [comments, setComments] = useState<CommitComment[] | null>(null);
   const [activeCompose, setActiveCompose] = useState<ActiveCompose | null>(null);
+  // The backend sends every changed path but reads content only for a window
+  // of files. A selection outside the loaded window asks for that one page --
+  // one request for 50 files, never one request per file.
+  const PAGE_SIZE = 50;
+  const [files, setFiles] = useState<FileChange[]>(diff.files);
+  const loadedPages = useRef<Set<number>>(new Set([0]));
+  const loadingPages = useRef<Set<number>>(new Set());
   const [selectedPath, setSelectedPath] = useState<string | null>(diff.files[0]?.path ?? null);
   const [reloadTick, setReloadTick] = useState(0);
   const allowComments = Boolean(mrId) && mrOpen;
+
+  useEffect(() => {
+    setFiles(diff.files);
+    loadedPages.current = new Set([0]);
+    loadingPages.current = new Set();
+  }, [diff]);
 
   useEffect(() => {
     let cancelled = false;
@@ -204,10 +217,6 @@ export function DiffView({
     setActiveCompose(null);
   }
 
-  if (diff.files.length === 0) {
-    return <p className="py-6 text-center text-sm text-muted-foreground">No changes.</p>;
-  }
-
   const threadContext = {
     repliesFor: (rootId: string) => (comments ?? []).filter((c) => c.root_id === rootId),
     hasMore: (root: CommitComment) => hasMoreReplies(root, comments ?? []),
@@ -220,24 +229,50 @@ export function DiffView({
           }
         : undefined,
   };
-  const selectedFile = diff.files.find((f) => f.path === selectedPath) ?? diff.files[0];
-  const truncatedFileCount = diff.files.filter((f) => f.truncated).length;
+  const selectedFile = files.find((f) => f.path === selectedPath) ?? files[0];
+  const truncatedFileCount = files.filter((f) => f.truncated).length;
+
+  useEffect(() => {
+    if (!mrId || !selectedFile?.truncated) return;
+    const index = files.findIndex((f) => f.path === selectedFile.path);
+    if (index < 0) return;
+    const page = Math.floor(index / PAGE_SIZE) * PAGE_SIZE;
+    if (loadedPages.current.has(page) || loadingPages.current.has(page)) return;
+    loadingPages.current.add(page);
+    getMrDiff(repoId, mrId, page, PAGE_SIZE)
+      .then((loaded) => {
+        setFiles((previous) => {
+          const byPath = new Map(loaded.files.map((file) => [file.path, file]));
+          return previous.map((file) => byPath.get(file.path) ?? file);
+        });
+        loadedPages.current.add(page);
+      })
+      .catch(() => {
+        // Leave the file's metadata visible; selecting it again retries.
+      })
+      .finally(() => loadingPages.current.delete(page));
+  }, [mrId, repoId, selectedFile?.path, selectedFile?.truncated, files]);
+
+  if (files.length === 0) {
+    return <p className="py-6 text-center text-sm text-muted-foreground">No changes.</p>;
+  }
 
   return (
     <ThreadContext.Provider value={threadContext}>
     <div className="flex flex-col gap-4">
-      {diff.truncated && (
+      {truncatedFileCount > 0 && (
         <Alert>
           <AlertTriangle />
           <AlertDescription>
-            This diff is too large to show in full. {truncatedFileCount} of {diff.files.length} changed file
-            {truncatedFileCount === 1 ? "" : "s"} {truncatedFileCount === 1 ? "is" : "are"} not shown below.
+            This diff is large. Content loads page by page ({PAGE_SIZE} files at a time); select a file
+            to load its page. {truncatedFileCount} of {files.length} changed file
+            {truncatedFileCount === 1 ? "" : "s"} {truncatedFileCount === 1 ? "is" : "are"} not loaded yet.
           </AlertDescription>
         </Alert>
       )}
       <div className="flex gap-4">
         <div className="w-56 shrink-0 overflow-y-auto border-r pr-2">
-          <DiffFileTree files={diff.files} selected={selectedFile.path} onSelect={setSelectedPath} />
+          <DiffFileTree files={files} selected={selectedFile.path} onSelect={setSelectedPath} />
         </div>
         <div className="min-w-0 flex-1">
           <FileDiffCard

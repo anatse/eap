@@ -18,6 +18,7 @@
 | `APP_CHECKPOINT_DOWNLOAD_URL_TTL_SECONDS` | 900 (15 мин) | 60..=86400 | Время жизни presigned-ссылки на артефакт. |
 | `APP_CHECKPOINT_RETENTION_DAYS` | 30 | 1..=3650 | Сколько дней checkpoint доступен для recovery. |
 | `APP_CONTINUATION_PACK_MAX_BYTES` | 32768 (32 KiB) | 1 B..=4 MiB | Верхняя граница continuation context pack. |
+| `APP_MR_DIFF_MAX_CONTENT_BYTES` | 4194304 (4 MiB) | 1 B..=256 MiB | Сколько содержимого блобов читает одна страница diff MR для hunks; список путей не режется. |
 
 Фактические значения пишутся в лог сервера строкой `effective checkpoint limits`.
 
