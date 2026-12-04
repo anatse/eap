@@ -32,7 +32,7 @@ Worker читает их при старте; `0` запрещён.
 | `AGENT_WORKER_MAX_TOOL_OUTPUT_BYTES` | 65536 (64 KiB) | Сколько байт результата одного tool остаётся в контексте. |
 | `AGENT_WORKER_MAX_FAILURE_EVIDENCE_BYTES` | 4000 | Сколько байт вывода упавшей проверки цитируется в ошибке попытки. |
 | `AGENT_WORKER_MAX_PROCESS_STATE_BYTES` | 65536 (64 KiB) | Размер resumable process state в checkpoint. |
-| `AGENT_WORKER_MAX_MODEL_ROUNDS_CAP` | 128 | Жёсткий потолок раундов модели поверх профильного `max_model_rounds`. |
+| `AGENT_WORKER_MAX_MODEL_ROUNDS_CAP` | 128 | Жёсткий потолок раундов модели поверх профильного `max_model_rounds`. Ужесточает профильный лимит; выше 128 не поднимает — 128 остаётся схемным пределом каталога профилей. |
 | `AGENT_WORKER_MAX_RESET_WAIT_SECONDS` | 604800 (7 дней) | Максимальное ожидание сброса лимита провайдера. |
 | `AGENT_WORKER_INPUT_KEPT_RECENT_ROUNDS` | 4 | Сколько последних раундов диалога всегда сохраняет input bound. |
 | `AGENT_WORKER_SEARCH_PATTERN_MAX_CHARS` | 200 | Максимальная длина шаблона `search_code`. |

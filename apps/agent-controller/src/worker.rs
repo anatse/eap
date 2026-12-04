@@ -103,7 +103,8 @@ struct WorkerLimits {
     max_process_state_bytes: usize,
     /// `AGENT_WORKER_MAX_MODEL_ROUNDS_CAP` — hard ceiling on a run's model
     /// rounds, applied on top of the profile's own `max_model_rounds`.
-    /// Default 128.
+    /// Default 128; it can tighten the profile bound, never raise it above the
+    /// catalog schema's 128.
     max_model_rounds: usize,
     /// `AGENT_WORKER_MAX_RESET_WAIT_SECONDS` — longest provider reset wait the
     /// worker accepts before failing the attempt. Default 604800 (7 days).
