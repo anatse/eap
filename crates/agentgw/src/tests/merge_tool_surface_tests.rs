@@ -105,6 +105,20 @@
     }
 
     #[test]
+    fn review_roles_keep_the_pack_and_read_tools_without_repository_writes() {
+        let repo = RepoId::generate();
+        let profile = ["get_file_content".to_owned(), "propose_file_change".to_owned()];
+        for role in ["reviewer", "supervisor"] {
+            let scope = run_scope_for_task(repo, &AgentScope::default(), &[role.to_owned()], Some(&profile))
+                .tool_allowlist.unwrap();
+            for tool in ["get_file_content", "create_context_pack", "publish_reviewer_result"] {
+                assert!(scope.iter().any(|held| held == tool), "{role} is missing {tool}");
+            }
+            assert!(!scope.iter().any(|held| held == "propose_file_change"), "{role} can write");
+        }
+    }
+
+    #[test]
     fn a_profile_can_only_narrow_the_task_and_caller_run_grant() {
         let repo = RepoId::generate();
         let scope = run_scope_for_task(

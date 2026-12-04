@@ -842,10 +842,16 @@ fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff:
                 return Ok(None);
             }
         }
-        // A rewrite (rename/copy) can never be a directory -- its own
-        // doc: "Entries are considered rewritten if they are not
-        // trees...".
-        ChangeDetached::Rewrite { .. } => {}
+        // A rewrite (rename/copy) is normally a file, but gix also reports a
+        // whole moved directory as a Rewrite once its children are renamed.
+        // The diff viewer then shows that directory as a binary file (live:
+        // archiving an OpenSpec change showed `openspec/changes/<slug>` and
+        // its subdirectories), so tree entries are filtered here too.
+        ChangeDetached::Rewrite { entry_mode, source_entry_mode, .. } => {
+            if entry_mode.is_tree() || source_entry_mode.is_tree() {
+                return Ok(None);
+            }
+        }
     }
 
     match change {
@@ -959,7 +965,11 @@ fn path_change_from_gix(change: gix::object::tree::diff::ChangeDetached) -> Resu
                 return Ok(None);
             }
         }
-        ChangeDetached::Rewrite { .. } => {}
+        ChangeDetached::Rewrite { entry_mode, source_entry_mode, .. } => {
+            if entry_mode.is_tree() || source_entry_mode.is_tree() {
+                return Ok(None);
+            }
+        }
     }
 
     match change {
@@ -1278,6 +1288,28 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         }
 
         Ok(paths)
+    }
+
+    async fn first_parent_commits_touching_path(&self, id: RepoId, start: Oid, path: &str) -> Result<Vec<Oid>> {
+        let dir = self.storage.repo_dir(id);
+        let output = tokio::process::Command::new(&self.git_binary)
+            .args(["--git-dir", ".", "log", "--first-parent", "--format=%H", start.as_str(), "--", path])
+            .current_dir(&dir)
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "git log --first-parent {} -- {path} failed: {}",
+                start.as_str(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| Oid::new(line.to_owned()))
+            .collect()
     }
 
     async fn read_blob_at_path(&self, id: RepoId, commit_or_tree: Oid, path: &str) -> Result<Option<Vec<u8>>> {
@@ -4055,6 +4087,62 @@ mod tests {
         }
     }
 
+    /// A whole moved directory must arrive as its moved files, not as the
+    /// directory itself. Live 2026-12-03: archiving an OpenSpec change moved
+    /// `openspec/changes/<slug>` into `archive/`, and the MR diff listed
+    /// `openspec/changes/<slug>`, `.../evidence` and `.../specs` as binary
+    /// files with no hunks.
+    #[tokio::test]
+    async fn a_moved_directory_is_reported_as_its_files_not_as_a_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+
+        std::fs::create_dir_all(w.join("openspec/changes/foo/evidence")).unwrap();
+        std::fs::write(w.join("openspec/changes/foo/proposal.md"), b"# Proposal\n").unwrap();
+        std::fs::write(w.join("openspec/changes/foo/tasks.md"), b"- [x] 1.1 done\n").unwrap();
+        std::fs::write(w.join("openspec/changes/foo/evidence/proof.md"), b"proof\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "c1"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c1 = rev_parse(w, "main").await;
+
+        std::fs::create_dir_all(w.join("openspec/changes/archive")).unwrap();
+        run_git(&["mv", "openspec/changes/foo", "openspec/changes/archive/2026-12-03-foo"], w).await;
+        run_git(&["commit", "-m", "archive the change"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let c2 = rev_parse(w, "main").await;
+
+        let diff = backend.diff_tree(id, Oid::new(c1.clone()).unwrap(), Oid::new(c2.clone()).unwrap(), DiffBudget::unlimited()).await.unwrap();
+        let paths: Vec<&str> = diff.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths.len(), 3, "the three moved files, no directory entries: {paths:?}");
+        for bogus in [
+            "openspec",
+            "openspec/changes",
+            "openspec/changes/foo",
+            "openspec/changes/foo/evidence",
+            "openspec/changes/archive",
+            "openspec/changes/archive/2026-12-03-foo",
+            "openspec/changes/archive/2026-12-03-foo/evidence",
+        ] {
+            assert!(!paths.contains(&bogus), "a directory must never be a changed entry, got {paths:?}");
+        }
+        assert!(diff.files.iter().all(|f| !f.is_binary), "moved markdown is not binary: {paths:?}");
+
+        let structural = backend.diff_tree_paths(id, Oid::new(c1).unwrap(), Oid::new(c2).unwrap()).await.unwrap();
+        let structural_paths: Vec<&str> = structural.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(structural_paths, paths, "both diff surfaces agree on the moved files");
+    }
+
     /// The hunk content itself, checked precisely (not just "non-empty")
     /// against what changed: one line removed, one line added, in the
     /// middle of an otherwise-unchanged file, with real surrounding
@@ -5545,6 +5633,55 @@ mod tests {
         let (backend, id, oids) = ui2a_fixture_repo().await;
         let page = backend.commit_log_page(id, oids[4].clone(), 2).await.unwrap();
         assert_eq!(page.len(), 2, "a limit of 2 against a 5-commit history must stop at exactly 2, not walk the rest");
+    }
+
+    /// Adoption asks "which commits on this branch's own line touched this
+    /// file". A branch commit that touched it arrives at the merge, so the
+    /// merge commit is a hit and the branch's own commit is not: the walk
+    /// stays on first parents.
+    #[tokio::test]
+    async fn first_parent_commits_touching_path_stays_on_the_branch_line() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+
+        std::fs::write(w.join("tasks.md"), b"one\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "touch tasks"], w).await;
+        let first = Oid::new(rev_parse(w, "main").await).unwrap();
+
+        std::fs::write(w.join("other.txt"), b"x\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "unrelated"], w).await;
+
+        run_git(&["checkout", "-b", "feature"], w).await;
+        std::fs::write(w.join("tasks.md"), b"one\ntwo\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "branch touches tasks"], w).await;
+        run_git(&["checkout", "main"], w).await;
+        run_git(&["merge", "--no-ff", "-m", "merge feature", "feature"], w).await;
+        let merge = Oid::new(rev_parse(w, "main").await).unwrap();
+
+        std::fs::write(w.join("tasks.md"), b"one\ntwo\nthree\n").unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "touch tasks again"], w).await;
+        let latest = Oid::new(rev_parse(w, "main").await).unwrap();
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+
+        let touching = backend.first_parent_commits_touching_path(id, latest.clone(), "tasks.md").await.unwrap();
+        assert_eq!(touching, vec![latest, merge, first], "newest first, and the feature branch's own commit is not on the first-parent line");
+
+        std::mem::forget(root);
+        std::mem::forget(work);
     }
 
     /// Two branches, `main` and `feature`, diverging at a shared `c1` --

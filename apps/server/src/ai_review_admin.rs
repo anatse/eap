@@ -213,7 +213,9 @@ async fn ensure_ai_review_profile_presets(
                 .body
                 .get("allowed_tools")
                 .and_then(serde_json::Value::as_array)
-                .is_none_or(|tools| !tools.is_empty())
+                .is_none_or(|tools| tools.iter().any(|tool| {
+                    tool.as_str().is_none_or(|name| !agent_controller_core::REVIEW_CONTEXT_TOOLS.contains(&name))
+                }))
         {
             return Err(Error::Conflict(format!(
                 "catalog profile slug {preset_slug} is reserved for the managed review preset"
@@ -262,7 +264,7 @@ fn review_preset_body(
         "review_preset": preset,
         "ready": true,
         "capabilities": [role, "read-only"],
-        "allowed_tools": [],
+        "allowed_tools": agent_controller_core::REVIEW_CONTEXT_TOOLS,
         "isolation": required("isolation")?,
         "image": image,
         "service_account": required("service_account")?,
@@ -863,7 +865,7 @@ pub async fn put_ai_review_rule(
         return error_response(error);
     }
     if config.enabled {
-        if !crate::ai_review_redaction::is_available() {
+        if !agent_controller_core::review_redaction::is_available() {
             return error_response(Error::Conflict(
                 "managed review cannot be enabled because request redaction is unavailable".into(),
             ));
@@ -875,7 +877,7 @@ pub async fn put_ai_review_rule(
             .chain(config.synthesizer_model.iter().map(String::as_str));
         for model in models {
             if let Err(reason) =
-                crate::ai_review_worker::resolve_deployment(&state.db_pool, repo_id, model).await
+                metadata::ai_review_policy::resolve_deployment(&state.db_pool, repo_id, model, None).await
             {
                 return error_response(Error::InvalidInput(format!(
                     "managed review cannot be enabled: {reason}"

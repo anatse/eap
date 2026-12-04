@@ -7,6 +7,7 @@
 
 use crate::authn;
 use crate::state::AppState;
+use agent_controller_core::review_redaction::REVIEW_INPUT_REDACTED_EVENT;
 use auth::authz::{Action, Resource};
 use axum::{
     extract::{Path, Query, State},
@@ -1591,7 +1592,7 @@ const STAGE_EVENTS: &[&str] = &[
     "started", "checkout_completed", "checkpoint_restored", "checkpoint_not_restored", "context_injected", "context_skipped",
     "context_unavailable", "stage_skipped", "skill_variant", "plan_accepted", "plan_invalid", "evidence_test_named", "evidence_red",
     "declared_check", "check_started", "command_waiting", "check_finished", "advisor_consulted", "advisor_refused", "tool_history_trimmed", "committed",
-    "merge_request_opened", "no_op", "finished",
+    "merge_request_opened", "no_op", "finished", REVIEW_INPUT_REDACTED_EVENT,
 ];
 
 /// The most events one run keeps; the rest are refused (`recorded: false`), never silently dropped.
@@ -1638,6 +1639,9 @@ fn progress_event_data(
     data: &serde_json::Value,
     masker: &crate::agent_run_journal::Masker,
 ) -> Option<serde_json::Value> {
+    if event == REVIEW_INPUT_REDACTED_EVENT {
+        return review_redaction_fields(data);
+    }
     let mut masked = data.clone();
     masker.mask_value(&mut masked);
     let mut command = masked.get("command").filter(|value| value.is_array()).cloned().unwrap_or_else(|| serde_json::json!([]));
@@ -1656,6 +1660,12 @@ fn progress_event_data(
         })),
         _ => None,
     }
+}
+
+fn review_redaction_fields(data: &serde_json::Value) -> Option<serde_json::Value> {
+    let round = data["round"].as_u64().filter(|round| *round > 0)?;
+    let redacted_values = data["redacted_values"].as_u64()?;
+    Some(serde_json::json!({ "round": round, "redacted_values": redacted_values }))
 }
 
 /// `GET /repos/{id}/agent-runs/{run_id}/events` -- bounded, sanitized progress
@@ -1723,12 +1733,36 @@ pub async fn record_run_event(
     if !matches!(run.status, AgentRunStatus::Created | AgentRunStatus::Running) {
         return error_response(Error::Conflict("the run is over; it records no more events".into()));
     }
-    let mut data = data;
-    let masker = match crate::agent_run_journal::masker_for_run(&state, &headers, &run, id).await {
-        Ok(masker) => masker,
-        Err(error) => return error_response(error),
+    let (data, review_id) = if request.event == REVIEW_INPUT_REDACTED_EVENT {
+        if claims.agent_scope.agent_run_id != Some(run_id) || run.context_pack_id.is_none() {
+            return error_response(Error::Forbidden("review redaction requires the active review run's grant and Context Pack".into()));
+        }
+        let Some(data) = review_redaction_fields(&data) else {
+            return error_response(Error::InvalidInput("review redaction requires a positive round and a nonnegative count".into()));
+        };
+        let review_id: Option<Uuid> = match sqlx::query_scalar(
+            "SELECT review_run.id FROM ai_review_process_task task
+             JOIN ai_review_run review_run ON review_run.id = task.review_run_id
+             JOIN context_pack pack ON pack.id = $3 AND pack.run_id = $4 AND pack.manifest = review_run.context_manifest
+             WHERE task.agent_task_id = $1 AND review_run.repo_id = $2
+               AND review_run.state IN ('queued', 'running') AND review_run.context_blocker IS NULL",
+        ).bind(run.agent_task_id).bind(id).bind(run.context_pack_id).bind(run_id).fetch_optional(&state.db_pool).await {
+            Ok(review_id) => review_id,
+            Err(error) => return error_response(Error::Other(error.to_string())),
+        };
+        let Some(review_id) = review_id else {
+            return error_response(Error::Forbidden("the run is not part of an active managed review".into()));
+        };
+        (data, Some(review_id))
+    } else {
+        let mut data = data;
+        let masker = match crate::agent_run_journal::masker_for_run(&state, &headers, &run, id).await {
+            Ok(masker) => masker,
+            Err(error) => return error_response(error),
+        };
+        masker.mask_value(&mut data);
+        (data, None)
     };
-    masker.mask_value(&mut data);
     let recorded: Result<bool, sqlx::Error> = async {
         let mut tx = state.db_pool.begin().await?;
         sqlx::query("SELECT id FROM agent_run WHERE id = $1 FOR UPDATE").bind(run_id).fetch_one(&mut *tx).await?;
@@ -1743,6 +1777,17 @@ pub async fn record_run_event(
             .bind(&data)
             .execute(&mut *tx)
             .await?;
+        if let Some(review_id) = review_id {
+            sqlx::query("INSERT INTO audit_event (event_type, payload) VALUES ('managed-review-model-call', $1)")
+                .bind(serde_json::json!({
+                    "run_id": review_id, "agent_run_id": run_id, "repo_id": id,
+                    "deployment_id": run.deployment_catalog_entity_id,
+                    "round": data.get("round").and_then(serde_json::Value::as_u64).unwrap_or_default(),
+                    "redacted_values": data.get("redacted_values").and_then(serde_json::Value::as_u64).unwrap_or_default(),
+                }))
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(true)
     }

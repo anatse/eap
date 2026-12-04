@@ -4,6 +4,8 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::OnceLock;
 
+pub const REVIEW_INPUT_REDACTED_EVENT: &str = "review_input_redacted";
+
 const REDACTED_SECRET: &str = "[REDACTED_SECRET]";
 const REDACTED_PII: &str = "[REDACTED_PII]";
 
@@ -13,7 +15,7 @@ fn patterns() -> Result<&'static [Regex], String> {
     PATTERNS
         .get_or_init(|| {
             [
-                (r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", REDACTED_SECRET),
+                (r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)", REDACTED_SECRET),
                 (r#"(?i)(?:api[_-]?key|secret|password|token|authorization)\s*[:=]\s*[\"']?[^\s,\"']+"#, REDACTED_SECRET),
                 (r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", REDACTED_SECRET),
                 (r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b", REDACTED_SECRET),
@@ -30,13 +32,13 @@ fn patterns() -> Result<&'static [Regex], String> {
         .map_err(ToString::to_string)
 }
 
-pub(crate) fn is_available() -> bool {
+pub fn is_available() -> bool {
     patterns().is_ok()
 }
 
 /// Redacts every string value in an outbound JSON body, regardless of which review stage added it.
 /// This covers prompts, context-pack content, previous-stage summaries, and read-only tool results.
-pub(crate) fn redact_request(request: &Value) -> Result<(Value, usize), String> {
+pub fn redact_request(request: &Value) -> Result<(Value, usize), String> {
     let mut redacted = request.clone();
     let mut count = 0;
     redact_value(&mut redacted, &mut count)?;

@@ -24,6 +24,8 @@ export interface RepoSummary {
   /// means the repository has no mirror; the remote URL and secrets are never
   /// part of it.
   mirror?: RepoMirrorSummary;
+  /// Whether this caller may open the admin-only mirror history.
+  can_admin?: boolean;
 }
 
 export interface RepoMirrorSummary {
@@ -35,8 +37,10 @@ export interface RepoMirrorEntry {
   direction: string;
   last_pull_status?: string;
   last_pull_synced_at?: string;
+  last_pull_outcome?: string;
   last_push_status?: string;
   last_push_synced_at?: string;
+  last_push_outcome?: string;
 }
 
 export interface TreeEntry {
@@ -584,8 +588,10 @@ export interface MirrorInfo {
   credentials_secret_id?: string;
   last_pull_status?: string;
   last_pull_synced_at?: string;
+  last_pull_outcome?: string;
   last_push_status?: string;
   last_push_synced_at?: string;
+  last_push_outcome?: string;
 }
 
 export interface MirrorSyncAttempt {

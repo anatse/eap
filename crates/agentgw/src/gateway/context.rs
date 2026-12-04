@@ -32,6 +32,12 @@ impl AgentGateway {
             Ok(())
         };
         if manifest.get("schema_version").and_then(serde_json::Value::as_u64).unwrap_or(1) >= 2 {
+            if let Some(review) = manifest.pointer("/authoritative/review") {
+                valid_entry("review", review, manifest_repo_id)?;
+                if review.pointer("/source/source_sha").and_then(serde_json::Value::as_str) != Some(pack_source_sha) {
+                    return Err(McpError::internal_error("the review source does not match the pack's pinned head", None));
+                }
+            }
             let entries = manifest.pointer("/authoritative/repositories").and_then(serde_json::Value::as_array)
                 .ok_or_else(|| McpError::internal_error("multi-repository context pack is missing repository entries", None))?;
             for entry in entries {
