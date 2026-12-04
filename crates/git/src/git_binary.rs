@@ -1439,6 +1439,24 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         Ok(commits)
     }
 
+    async fn branch_divergence(&self, id: RepoId, base: Oid, tips: Vec<Oid>) -> Result<Vec<(i64, i64)>> {
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+        let base_id = gix::ObjectId::from_hex(base.as_str().as_bytes()).map_err(|e| Error::InvalidInput(format!("invalid oid {base}: {e}")))?;
+        let mut counts = Vec::with_capacity(tips.len());
+        for tip in tips {
+            let tip_id = gix::ObjectId::from_hex(tip.as_str().as_bytes()).map_err(|e| Error::InvalidInput(format!("invalid oid {tip}: {e}")))?;
+            let ahead = repo.rev_walk([tip_id]).with_hidden([base_id]).all()
+                .map_err(|e| Error::Other(format!("failed to walk ahead of {tip}: {e}")))?
+                .count() as i64;
+            let behind = repo.rev_walk([base_id]).with_hidden([tip_id]).all()
+                .map_err(|e| Error::Other(format!("failed to walk behind {tip}: {e}")))?
+                .count() as i64;
+            counts.push((ahead, behind));
+        }
+        Ok(counts)
+    }
+
     async fn commit_log_page(&self, id: RepoId, start: Oid, limit: usize) -> Result<Vec<CommitInfo>> {
         let dir = self.storage.repo_dir(id);
         let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
@@ -2439,6 +2457,45 @@ mod tests {
             .unwrap();
         let expected = String::from_utf8_lossy(&output.stdout).trim().to_string();
         assert_eq!(refs[0].target.as_str(), expected);
+    }
+
+    #[tokio::test]
+    async fn branch_divergence_matches_the_full_commit_log_it_replaces() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"one\n").unwrap();
+        run_git(&["add", "f.txt"], work.path()).await;
+        run_git(&["commit", "-qm", "one"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        run_git(&["checkout", "-qb", "feature"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"two\n").unwrap();
+        run_git(&["commit", "-qam", "two"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"three\n").unwrap();
+        run_git(&["commit", "-qam", "three"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "feature"], work.path()).await;
+        run_git(&["checkout", "-q", "main"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"main\n").unwrap();
+        run_git(&["commit", "-qam", "main"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+
+        let refs = backend.list_refs(id).await.unwrap();
+        let tip = |name: &str| refs.iter().find(|r| r.name == name).unwrap().target.clone();
+        let main = tip("refs/heads/main");
+        let feature = tip("refs/heads/feature");
+        let counts = backend.branch_divergence(id, main.clone(), vec![feature.clone()]).await.unwrap();
+        let ahead = backend.commit_log(id, Some(main.clone()), feature.clone()).await.unwrap().len() as i64;
+        let behind = backend.commit_log(id, Some(feature.clone()), main.clone()).await.unwrap().len() as i64;
+        assert_eq!(counts, vec![(ahead, behind)]);
+        assert_eq!(counts[0], (2, 1), "feature has two commits main lacks, main has one feature lacks");
     }
 
     #[tokio::test]
