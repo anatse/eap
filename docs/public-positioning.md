@@ -10,16 +10,16 @@
 - Сохранить название EAP и текущий слоган. Расшифровку названия и ребрендинг обсуждать отдельно.
 - Экономичность и автономность — проверяемая гипотеза, не доказанное преимущество. Источник состояния: [карта проекта](../openspec/project.md).
 
-## Предлагаемые настройки GitHub About (после ревью)
+## Настройки GitHub About (опубликованы)
 
 Description:
 
 > Self-hosted AI software engineering platform: coordinate coding agents, turn specifications into code, enforce verification gates, and track delivery evidence.
 
-Topics (не более 20):
+Topics (фактический набор из GitHub API, 20):
 
 ```text
-ai-agents coding-agents agentic-ai multi-agent agent-orchestration ai-coding ai-software-engineering spec-driven-development openspec mcp self-hosted kubernetes platform-engineering developer-tools devops devsecops code-review ci-cd llm rust
+agent-orchestration ai-agents ai-coding ai-software-engineering ci-cd code-review code-reviews developer-tools devops devops-tools devsecops kubernetes llm mcp multi-agent openspec platform-engineering rust self-hosted spec-driven-development
 ```
 
 Homepage: пока сохранить существующую ссылку Docker Hub. Отдельный сайт — последующее решение.
@@ -30,10 +30,10 @@ Homepage: пока сохранить существующую ссылку Dock
 | --- | --- | --- |
 | P0 | README EN/RU | Влито в main: ясное вступление, схема, пример, текущие возможности, ограничения и лицензия |
 | P0 | Доступность демо | Инструкции в main; [порядок проверяемого выпуска](public-demo-release.md). Smoke PASS (run #47145456754); [релиз опубликован](https://github.com/anatse/eap/releases/tag/demo-20261203-54582d4), тег и digest сверены; анонимное скачивание не подтверждено |
-| P0 | GitHub About и Topics | Согласованы в PR #6; применение в настройках GitHub остаётся открытым |
+| P0 | GitHub About и Topics | Опубликованы владельцем; описание и 20 тегов сверены через GitHub API 2026-12-03 |
 | P0 | Docker Hub | Текст в main; публикация в Docker Hub остаётся открытой |
-| P1 | Демонстрация процесса | Записать реальный сценарий от требования до результата проверки и приёмки; явно различать фикстуры и живой запуск |
-| P1 | Визуальный стиль | Предложен [Social Preview 1280×640](images/eap-social-preview.svg) с временным знаком EAP; без переименования. После ревью экспортировать PNG и загрузить в GitHub Settings → General → Social preview. Не подменять реальные скриншоты макетами |
+| P1 | Демонстрация процесса | [План и итог испытания](agent-showcase-runbook.md): Gate A accepted; B0.1–B0.4 PASS (поведенческий RED, gate blocked); B0.5 BLOCKED (approval/resume); B1/C NOT RUN; видео нет |
+| P1 | Визуальный стиль | Концепт влит в PR #7; [Social Preview 1280×640](images/eap-social-preview.svg) с временным знаком EAP; без переименования. Публикация PNG не подтверждена; загрузить в GitHub Settings → General → Social preview. Не подменять реальные скриншоты макетами |
 | P1 | Публичный roadmap и benchmark | Ссылаться на фактические результаты; обновлять только после измерений |
 | P2 | Сайт, кейсы, публикации | После проверяемого демо и согласования позиционирования |
 

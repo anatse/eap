@@ -8,7 +8,7 @@ Coordinate external coding agents over MCP and managed workers in Kubernetes. Co
 
 **English · [Русский](README.ru.md)**
 
-[Try the Linux demo](DEMO.md) · [See the engineering workflow](docs/agent-delivery.md) · [Project direction](openspec/project.md)
+[Download the verified online demo installer](https://github.com/anatse/eap/releases/latest) · [Installation](DEMO.md) · [See the engineering workflow](docs/agent-delivery.md) · [Project direction](openspec/project.md)
 
 ## From specification to verified change
 
@@ -49,13 +49,13 @@ EAP calls this direction **Proof-Driven Delivery**: make evidence, not generated
 
 ![Requirement and acceptance scenarios in the current EAP interface](docs/images/eap-specification.png)
 
-[Walkthrough](docs/agent-delivery.md) · [Example specification](demo/fixtures/agent-showcase/openspec/specs/session-authentication/spec.md) · [Evidence gates](openspec/specs/evidence-gated-transitions/spec.md)
+[Illustrated walkthrough](docs/agent-delivery.md) · [Live showcase verification plan (RU)](docs/agent-showcase-runbook.md) · [Example specification](demo/fixtures/agent-showcase/openspec/specs/session-authentication/spec.md) · [Evidence gates](openspec/specs/evidence-gated-transitions/spec.md)
 
 ## Try EAP
 
 The Linux Docker Compose demo provides a running UI, sample repositories and a seeded merge request. It is an evaluation environment, not a production deployment or an end-to-end live multi-agent demonstration.
 
-See the [installation guide](DEMO.md) for a repository-based packaging option and release availability. The demo uses pinned application images; managed agent execution and Kubernetes validation require additional infrastructure and configuration.
+[Download the public demo installer](https://github.com/anatse/eap/releases/latest). The published bundle passed [Demo smoke](https://github.com/anatse/eap/actions/runs/47145456754) (seed, API, web, authenticated Git clone). It downloads prebuilt images; it is not an offline distribution. See the [installation guide](DEMO.md) for a repository-based packaging option. The demo uses pinned application images; managed agent execution and Kubernetes validation require additional infrastructure and configuration.
 
 ## What is available today?
 
