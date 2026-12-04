@@ -1,120 +1,91 @@
 # Gate B0 — подготовка доверенной проверки
 
-Дата: 2026-12-03. Владелец принял B0.1/B0.2 и вариант №1 по allowlist (точечное добавление
-доверенного образа). Gate B1/B2 **NOT RUN**. Ожидается Owner Runtime Restart.
+Дата: 2026-12-04. Владелец принял вариант №1 по allowlist и выполнил перезапуск. Gate B1/B2
+**NOT RUN**. B0.3/B0.4 PASS; B0.5 BLOCKED по credential controller'а.
 
-## Owner Gate B0 решение
+## Owner Gate B0
 
-- B0.1 и B0.2 приняты с ограничениями независимого тестирования.
-- По allowlist принят вариант №1: добавить только `showcase-validator`, pinned by digest; не
-  удалять существующие образы, не использовать wildcard, не отключать проверку.
-- Разрешено подготовить изменение конфигурации и инструкции; shared runtime не перезапускать.
-- Gate B1/Gate C не начинать; PR #8 оставить Draft.
+- B0.1/B0.2 приняты.
+- Allowlist: точечно добавлен `showcase-validator` by digest; существующие образы сохранены,
+  wildcard и отключение проверки не применялись.
+- Перезапуск shared runtime выполнен владельцем; Gate B1/C не начаты.
 
 ## B0.1 Документы и публичность
 
-- `docs/agent-showcase-runbook.md`: статус «Gate A ACCEPTED; Gate B0 остановлен на allowlist; Gate C NOT RUN».
-- Решение владельца зафиксировано в `owner-gate-a-decision.md` и в этом файле.
-- Evidence-пакет очищен от имён хостов, namespace, container runtime и локальных путей; остались
-  SHA, run/MR/check/task ID, digest образа и публичные пути.
+Runbook обновлён, решение владельца записано, публичный evidence очищен от имён хостов,
+namespace, runtime и локальных путей. Остались SHA, run/MR/check/task ID, digest и публичные пути.
 
 ## B0.2 Оракул
 
-Оракул расширен в рамках REQ-AUTH-001: истёкшая и давно истёкшая сессии отклоняются, текущая и
-далёкая будущая принимаются. Равенство времени не проверяется: требование его не задаёт.
+REQ-AUTH-001: истёкшая и давно истёкшая сессии отклоняются, текущая и далёкая будущая
+принимаются; равенство времени не задаётся. Кандидат компилируется как библиотека **без**
+`cfg(test)`, тест линкуется через `--extern`. Успех требует полного
+`test result: ok. 4 passed; 0 failed`; `std::process::exit(0)` до завершения тестов не принимается.
+Набор конечен и не доказывает корректность произвольного кандидата на всех входах.
 
-Кандидат компилируется как библиотека **без** `cfg(test)`; тест линкуется через `--extern`.
-Успех требует полного `test result: ok. 4 passed; 0 failed`, поэтому `std::process::exit(0)` до
-завершения тестов не принимается за успех. Набор конечен и не доказывает корректность
-произвольного кандидата на всех входах и не гарантирует защиту от произвольной намеренной подделки.
+## B0.3 Validation image и allowlist — PASS
 
-## B0.3 Validation image и allowlist
+Registry-qualified reference:
+`localhost:5000/eap/showcase-validator@sha256:b07d31a0b55ed55a2e3fe57995a0d81ab1d954edf463ef73eb9fe2f0bac1085c`.
 
-Образ собран на `rust:1.98.1-slim-trixie`; оракул и runner внутри, кандидат компилируется
-отдельно.
+Локальный image ID `sha256:945b…` — не digest манифеста; digest проверен в registry (`skopeo`) и
+Kubernetes Job, который стартовал по digest и прошёл 4/4.
 
-**Registry-qualified reference:** `localhost:5000/eap/showcase-validator@sha256:b07d31a0b55ed55a2e3fe57995a0d81ab1d954edf463ef73eb9fe2f0bac1085c`.
+После перезапуска сервер использует обновлённый allowlist (проверено в environment процесса).
+MCP-вызов `validate_proposed_change` с `docker.io/library/alpine:3.20` по-прежнему отклоняется:
+`image "docker.io/library/alpine:3.20" is not on the configured validation image allowlist`.
 
-Важно: локальный image ID `sha256:945b…` **не** является digest манифеста. Digest проверен в
-registry (`skopeo inspect`, `Digest=sha256:b07d31…`) и Kubernetes Job, который стартовал по
-digest и прошёл 4/4. Именно `b07d31…` добавлен в allowlist.
+Исходное значение allowlist и точный diff — в истории Gate B0; существующие четыре образа
+сохранены, добавлен только один pinned. Rollback: восстановить `redeploy.conf` из backup и
+перезапустить сервер.
 
-Проверки образа:
-
-| Случай | Результат |
-|---|---|
-| некорректный baseline | RED (2 passed, 2 failed) |
-| корректный положительный контроль | GREEN (4 passed) |
-| подмена через `cfg(test)` | RED |
-| некорректный кандидат с grep-комментариями | RED |
-| преждевременный exit 0 | не принят: нет полного `4 passed` |
-
-### Изменение конфигурации
-
-Источник allowlist — `redeploy_env server` в `$APP_RUNTIME_DIR/redeploy.conf`; значение
-переопределяет `DEFAULT_ALLOWLIST` из `run-platform.sh`. Исходное действующее значение (из
-процесса сервера):
-
-```
-docker.io/alpine/git:latest,docker.io/library/rust:1.98.1-slim-trixie,docker.io/library/node:22-bookworm-slim,localhost/enterprise-git-platform/rust-validation:1.98.1-cargo-cache
-```
-
-Точный diff `redeploy.conf` (существующие четыре образа сохранены, добавлен один pinned):
-
-```diff
-         server)
-             export APP_VALIDATION_POSTGRES_VECTOR_IMAGE
-             APP_VALIDATION_POSTGRES_VECTOR_IMAGE=docker.io/pgvector/pgvector@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f
-+            # Gate B0 (owner-approved 2026-12-03): add the trusted showcase validator, pinned by registry manifest digest.
-+            export APP_VALIDATION_IMAGE_ALLOWLIST
-+            APP_VALIDATION_IMAGE_ALLOWLIST="docker.io/alpine/git:latest,docker.io/library/rust:1.98.1-slim-trixie,docker.io/library/node:22-bookworm-slim,localhost/enterprise-git-platform/rust-validation:1.98.1-cargo-cache,localhost:5000/eap/showcase-validator@sha256:b07d31a0b55ed55a2e3fe57995a0d81ab1d954edf463ef73eb9fe2f0bac1085c"
-             export APP_JENKINS_BASE_URL=http://127.0.0.1:8090
-```
-
-Изменение записано в `redeploy.conf`; **работающий сервер ещё использует старое значение**.
-Резервная копия: `redeploy.conf.bak-before-showcase-allowlist-20261203`. Откат — восстановить
-файл и выполнить тот же перезапуск.
-
-### Перезапуск (ожидает владельца)
-
-- сервис: host-процесс `server` (не controller, не gateway, не web);
-- активные процессы до перезапуска: 1 validation execution `83a94b3d-7347-44c4-82b5-73b6ab813df9`
-  на SHA `4218d5f…` (`ai-review-pipeline`), 61 running agent run, 15 waiting_human, 2
-  waiting_feedback, 1 waiting_external, 62 created;
-- команда: `cd /home/tolik/enterprise-git-platform-runtime/enterprise-git-platform && scripts/redeploy.sh up server --no-pull`;
-- проверка после: `server.pid` жив, `https://127.0.0.1:8080` отвечает, MCP-инструменты работают,
-  в `/proc/<pid>/environ` allowlist содержит `showcase-validator@sha256:b07d31…`, неразрешённый
-  образ по-прежнему отклоняется.
-
-## B0.4 Изоляция демо-репозитория
+## B0.4 Изоляция и поведенческий RED — PASS
 
 Репозиторий `unclaimed/showcase-session-auth` (`d3b25498-a149-4f0c-a2bb-812f52cc2573`),
-baseline main `dae69aa…`. Настроено:
+main `dae69aa…`, protected `main`, required `agent/validate`, verify.yaml target-ветки pinned by
+digest, assignment профиля. Отрицательный MR `1f05a475-6a27-4fcd-b60e-7574881cdd3d`, кандидат
+`7fe6487b43f4ebca8be0a221fe64e442de233ff7`.
 
-- protected `main`, required check `agent/validate`, запрет direct/force push (правило `2644f7e0…`);
-- `.platform/verify.yaml` target-ветки указывает на `showcase-validator@sha256:b07d31…`;
-- allow-assignment профиля `openai-compatible-coding-worker` v70;
-- отрицательный MR `1f05a475-6a27-4fcd-b60e-7574881cdd3d`, кандидат `7fe6487…`.
+Повторный прогон после перезапуска:
 
-До перезапуска check `agent/validate` (`8fee30ef…`) падал с «image is not on the configured
-validation image allowlist», не по поведению. После перезапуска требуется повторный прогон и
-поведенческий RED.
+- validation execution `cf3b1ad2-cbb1-46a2-8f77-e1416f664427`, status `failed`, stage `terminal`;
+- image в манифесте — `…showcase-validator@sha256:b07d31…`, Job
+  `agent-validate-cf3b1ad2cbb146a28f77e1416f664427` реально запущен;
+- компиляция успешна, 4 теста: `accepts_current_session` ok, `accepts_far_future_session` ok,
+  `rejects_expired_session` FAILED, `rejects_long_expired_session` FAILED;
+- Check Run `8fee30ef-f283-46ea-a12d-72f6153614ba` (`agent/validate`) — `failure`, причина —
+  поведенческий тест, не allowlist;
+- merge gate: `GATE_BLOCKED`, `required check(s) failing: agent/validate`.
 
-## B0.5 Managed execution — причина
+Это поведенческий RED на точном SHA кандидата, а не отказ образа/инфраструктуры/компиляции.
 
-Задача `9bad19d4-7d5e-4f27-ba9b-0331718e1e1a` с тегом `coding` создана, но controller её не взял.
-Причина установлена: controller работает как **single-repository worker** —
-`APP_WORKER_REPOSITORY_URL=https://…/unclaimed/enterprise-git-platform.git`, `APP_WORKER_BASE_REF=master`
-в `agent-controller-config`. Его задача и checkout привязаны к общему рабочему репозиторию, а не к
-изолированному демо-репозиторию; задача демо-репозитория не может быть корректно выполнена этим
-worker'ом. Менять `APP_WORKER_REPOSITORY_URL`/controller config и перезапускать controller без
-отдельного решения владельца нельзя — это общая конфигурация shared runtime.
+## B0.5 Managed execution — BLOCKED
 
-Диагностический запуск на нейтральной задаче **не выполнялся**: он либо взял бы задачу не из того
-репозитория, либо потребовал бы изменения shared controller. Статус: **BLOCKED** с точной причиной.
+Задача `eb7de815-76c1-4787-a10b-d777e8c9980d` (нейтральная, тег `coding`) создана в демо-репозитории,
+developer-binding выдан. Controller её не взял: task остаётся `open`, agent run не создан.
+
+Наблюдённая причина: platform token из deployment secret `agent-controller-token` отклоняется
+платформой (`invalid credentials`), а sweep controller'а после перезапуска писал
+`error sending request` к `/managed-job-intents/undispatched-tasks` и после восстановления связи
+задачу так и не предложил. Controller использует `APP_AGENT_CONTROLLER_TOKEN` из этого secret;
+без ротации credential и перезапуска controller (shared runtime) managed-путь не проверить.
+
+Ранее высказанная гипотеза про single-repository worker неверна: controller подставляет
+`repository_url` из checkout конкретной задачи, а не только из `APP_WORKER_REPOSITORY_URL`.
+Точная причина — невалидный controller credential / отсутствие успешного sweep; исправление
+требует отдельного решения владельца.
+
+## Таблица B0
+
+| Шаг | Статус | Доказательство |
+|---|---|---|
+| B0.1 документы | PASS | runbook, owner decision, очистка evidence |
+| B0.2 оракул | PASS | 4 случая, без `cfg(test)`, полный `4 passed` |
+| B0.3 image/allowlist | PASS | digest `b07d31…`, Job прошёл, allowlist применён, чужой образ отклонён |
+| B0.4 behavior gate | PASS | execution `cf3b1ad2…`, Job `agent-validate-cf3b…`, check failure, GATE_BLOCKED |
+| B0.5 managed | BLOCKED | task `eb7de815…` open; controller token `invalid credentials` |
 
 ## STOP
 
-**STOP: Owner Runtime Restart.** После подтверждения перезапуска — проверить платформу/MCP,
-применение allowlist, отказ неразрешённого образа и поведенческий RED MR `1f05a475`; затем
-обновить таблицу B0 и вынести GO/NO GO для B1.
+**STOP: Owner Gate B0 Review.** B0.3/B0.4 закрыты, B0.5 требует решения по controller credential.
+Gate B1 не начинать до решения владельца; PR #8 draft, не слит.

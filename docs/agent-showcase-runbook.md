@@ -1,6 +1,6 @@
 # Живой сценарий EAP: проверка инженерного результата
 
-Статус: Gate A ACCEPTED владельцем 2026-12-03. Gate B0 остановлен на allowlist, ожидает Owner Runtime Restart; Gate B1/C **NOT RUN**. Документ не является свидетельством живой работы агентов.
+Статус: Gate A ACCEPTED 2026-12-03. Gate B0: B0.3/B0.4 PASS, B0.5 BLOCKED (controller credential); Gate B1/C **NOT RUN**. Документ не является свидетельством живой работы агентов.
 
 ## Цель и границы
 
