@@ -2853,7 +2853,9 @@ impl Worker {
             self.checkpoint_continuation = true;
             self.resume_state = Some(checkpoint["manifest"]["process_state"].clone()).filter(|state| !state.is_null());
             if workspace_restored {
-                self.restored_base = checkpoint["manifest"]["repository"]["source_sha"].as_str().map(str::to_owned);
+                let base = checkpoint["manifest"]["repository"]["source_sha"].as_str().unwrap_or_default();
+                self.ensure_restored_base(base).await?;
+                self.restored_base = Some(base.to_owned());
             }
         }
         self.emit(HarnessEvent::CheckpointRestored { id, from_run_id, rank, files, continuation });
@@ -3419,6 +3421,44 @@ impl Worker {
             bail!("git status failed: {}", result["output"]);
         }
         Ok(!result["output"].as_str().unwrap_or_default().trim().is_empty())
+    }
+
+    /// The continuation clones its restored branch with `--depth 1`, so the
+    /// commit it was restored from is absent and `git diff <base> HEAD` fails
+    /// with "bad object". Deepen the shallow history by that one commit.
+    async fn ensure_restored_base(&self, base: &str) -> Result<()> {
+        if base.trim().is_empty() {
+            bail!("the restored checkpoint names no base commit");
+        }
+        let known = self
+            .run_sandbox_command(&["git".into(), "cat-file".into(), "-e".into(), format!("{base}^{{commit}}")])
+            .await?;
+        if known["exit_code"].as_i64() == Some(0) {
+            return Ok(());
+        }
+        let authorization = base64::engine::general_purpose::STANDARD
+            .encode(format!("git:{}", self.config.platform_token));
+        let mut command = Command::new("git");
+        command
+            .args(["fetch", "--deepen=1", "origin", &self.config.base_ref])
+            .current_dir(&self.config.workspace)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {authorization}"));
+        if self.config.tls_insecure {
+            command.env("GIT_SSL_NO_VERIFY", "true");
+        }
+        let output = command.output().await.context("fetch the restored base commit")?;
+        if !output.status.success() {
+            bail!("git fetch --deepen failed: {}", truncate(&String::from_utf8_lossy(&output.stderr)));
+        }
+        let known = self
+            .run_sandbox_command(&["git".into(), "cat-file".into(), "-e".into(), format!("{base}^{{commit}}")])
+            .await?;
+        if known["exit_code"].as_i64() != Some(0) {
+            bail!("the restored base {base} is not in the fetched history");
+        }
+        Ok(())
     }
 
     async fn head_sha(&self) -> Result<String> {
@@ -7016,6 +7056,41 @@ mod tests {
         assert_eq!(resumed.accepted_plan.as_ref().unwrap()[0]["symbol"], "answer");
         assert!(resumed.resumed_context().unwrap().contains("answer"));
         fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// A continuation clones its restored branch with `--depth 1`; the commit
+    /// the branch was restored from is not in that clone, so the artifact diff
+    /// failed with "bad object". The worker deepens the history by that commit.
+    #[tokio::test]
+    async fn a_shallow_continuation_fetches_the_base_it_was_restored_from() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evidence/fixtures")
+            .join(format!("basefetch-src-{unique}"));
+        fs::create_dir_all(source.join("src")).unwrap();
+        fs::write(source.join("src/lib.rs"), "pub fn base() -> bool { false }\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&source).status().unwrap().success(), "git {args:?}");
+        }
+        let base = String::from_utf8(StdCommand::new("git").args(["rev-parse", "HEAD"]).current_dir(&source).output().unwrap().stdout).unwrap().trim().to_owned();
+        fs::write(source.join("src/lib.rs"), "pub fn base() -> bool { true }\n").unwrap();
+        for args in [&["add", "-A"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "restored"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&source).status().unwrap().success(), "git {args:?}");
+        }
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evidence/fixtures")
+            .join(format!("basefetch-{unique}"));
+        assert!(StdCommand::new("git")
+            .args(["clone", "-q", "--depth", "1", "--branch", "master", &format!("file://{}", source.display()), workspace.to_str().unwrap()])
+            .status().unwrap().success());
+        let present = || StdCommand::new("git").args(["cat-file", "-e", &format!("{base}^{{commit}}")]).current_dir(&workspace).status().unwrap().success();
+        assert!(!present(), "the shallow clone must not have the restored base");
+        let mut worker = evidence_worker(workspace.clone(), "http://127.0.0.1:1");
+        worker.config.base_ref = "master".into();
+        worker.ensure_restored_base(&base).await.unwrap();
+        assert!(present(), "the base is fetched before publishing");
+        fs::remove_dir_all(workspace).unwrap();
+        fs::remove_dir_all(source).unwrap();
     }
 
     /// The continuation publishes the change the platform restored, not a new
