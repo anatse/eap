@@ -41,6 +41,7 @@ pub mod agent_write_trace_policy;
 pub mod ai_review;
 pub mod ai_review_policy;
 pub mod ai_review_follow_up;
+pub mod ai_review_eval;
 pub mod ai_review_process_task;
 pub mod ai_review_reviewer;
 pub mod ai_review_summary;
@@ -119,6 +120,10 @@ pub use ai_review::{
 };
 pub use ai_review_follow_up::{
     AiReviewFollowUpKey, AiReviewFollowUpRepository, PostgresAiReviewFollowUpRepository,
+};
+pub use ai_review_eval::{
+    AiReviewEvalCase, AiReviewEvalRepository, AiReviewEvalRun, NewAiReviewEvalCase,
+    NewAiReviewEvalRun, PostgresAiReviewEvalRepository,
 };
 pub use ai_review_process_task::{
     AiReviewProcessTask, AiReviewProcessTaskKind, AiReviewProcessTaskRepository,

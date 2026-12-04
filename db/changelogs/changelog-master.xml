@@ -271,4 +271,5 @@
     <include file="0250-ai-review-process-version.sql" relativeToChangelogFile="true"/>
     <include file="0251-ai-review-context-pack.sql" relativeToChangelogFile="true"/>
     <include file="0251-mirror-live-outcome.sql" relativeToChangelogFile="true"/>
+    <include file="0252-ai-review-eval.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

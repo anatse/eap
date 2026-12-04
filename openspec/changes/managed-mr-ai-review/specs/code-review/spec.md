@@ -204,7 +204,7 @@ Finding с line anchor MUST публиковаться inline на новой с
 ### Requirement: Качество и обратная связь по ложным находкам
 <!-- id: REQ-CR-022 -->
 
-Система MUST иметь eval-набор MR с известными дефектами и метрики precision/recall/cost/latency по профилям. Отклонённая человеком находка MUST подавлять тот же fingerprint в будущих поколениях, не удаляя audit, и MUST попадать в метрику ложных срабатываний. Agreement count — эвристика, confidence — телеметрия.
+Система MUST иметь версионируемый локальный eval-набор MR с известными дефектами и evaluator, считающий precision/recall/cost/latency по профилям на сохранённых результатах без вызова моделей. После успешной проверки локального набора платформа MUST поддерживать eval-прогоны закреплённых версий reviewer/supervisor-профилей через managed Agent Runs. Eval MUST сохранять отдельные durable run/case/result-записи, связанные с Agent Run, включая версии профилей, usage receipts и агрегат метрик; eval MUST NOT публиковать комментарии в MR или менять Merge Gate. Отклонённая человеком inline-находка MUST подавлять тот же fingerprint в будущих поколениях, не удаляя audit, и MUST учитываться как ложное срабатывание. Автоматический `resolved` при supersede не является отрицательной обратной связью. Agreement count — эвристика, confidence — телеметрия.
 
 #### Scenario: Ложная находка подавляется
 - **WHEN** человек отклоняет finding как ложный
@@ -212,7 +212,7 @@ Finding с line anchor MUST публиковаться inline на новой с
 
 #### Scenario: Eval-набор
 - **WHEN** меняется профиль или промпт supervisor'а
-- **THEN** прогон на eval-наборе даёт precision/recall/cost до включения
+- **THEN** локальный evaluator сначала считает precision/recall/cost/latency, затем тот же версионированный набор запускается платформой на закреплённых reviewer/supervisor профилях без публикации в исходные MR
 
 ### Requirement: Ёмкость, квоты и деградация
 <!-- id: REQ-CR-023 -->
