@@ -354,6 +354,8 @@
                 .bind(deployment_id).bind(org_id.as_uuid()).bind(format!("checkpoint-{}", Uuid::new_v4().simple())).execute(&pool).await.unwrap();
             sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, subject, token_kind, harness, gateway_mode, deployment_catalog_entity_id) VALUES ($1, $2, $3, $4, $5, 'human', 'checkpoint-test', 'enforce', $6)")
                 .bind(run_id).bind(repo_id.as_uuid()).bind(task_id).bind(repository_change_id).bind("checkpoint-alice").bind(deployment_id).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO agent_run_policy_decision (id, agent_run_id, policy_version, risk_class, facts, decision) VALUES ($1, $2, 3, 'MEDIUM', '{\"task\":\"checkpoint\"}'::jsonb, '{\"action\":\"allow\"}'::jsonb)")
+                .bind(Uuid::new_v4()).bind(run_id).execute(&pool).await.unwrap();
             let app = build_app(state.clone());
             let (status, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/checkpoints"), serde_json::json!({ "task_id": task_id, "schema_version": 1, "manifest": { "next": "verify", "task_prompt": "resume this checkpoint", "repository": { "source_sha": source_sha } }, "artifacts": [{ "path": "bin.dat", "content_base64": base64::engine::general_purpose::STANDARD.encode([0, 255, 1]), "required": true }] })).await;
             assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -385,6 +387,10 @@
             assert_eq!(continuation_deployment, Some(deployment_id), "the continuation inherits the pinned deployment: {resumed}");
             let continuation_pack_id = resumed["context_pack_id"].as_str().expect("continuation must receive a context pack");
             let continuation_run_id = resumed["run_id"].as_str().expect("continuation must return the new run id");
+            let (policy_version, risk_class, facts, decision): (String, String, serde_json::Value, serde_json::Value) = sqlx::query_as(
+                "SELECT policy_version, risk_class, facts, decision FROM agent_run_policy_decision WHERE agent_run_id = $1",
+            ).bind(Uuid::parse_str(continuation_run_id).unwrap()).fetch_one(&pool).await.expect("the continuation needs the parent's persisted risk boundary to write at all");
+            assert_eq!((policy_version.as_str(), risk_class.as_str(), facts["task"].as_str(), decision["action"].as_str()), ("3", "MEDIUM", Some("checkpoint"), Some("allow")));
             let (status, continuation_pack) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{continuation_run_id}/context-pack")).await;
             assert_eq!(status, StatusCode::OK, "continuation context pack must be readable: {continuation_pack}");
             assert_eq!(continuation_pack["id"].as_str(), Some(continuation_pack_id));

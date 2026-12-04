@@ -632,6 +632,16 @@ pub async fn resume_checkpoint(
     let inserted = sqlx::query("INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, gateway_mode, deployment_catalog_entity_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'agent', 'continuation', $9, $10, $11, $12, $13, $14)")
         .bind(new_run_id).bind(repo_id.as_uuid()).bind(old_run.system_id).bind(old_run.spec_change_id).bind(task_id).bind(repository_change_id).bind(old_run_id).bind(&claims.subject).bind(&old_run.provider).bind(&old_run.model_id).bind(&old_run.profile_id).bind(old_run.profile_version).bind(&old_run.gateway_mode).bind(old_run.deployment_catalog_entity_id).execute(&mut *tx).await;
     if let Err(error) = inserted { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string())); }
+    // The continuation is the same operation under the same immutable risk
+    // boundary. Without the parent's persisted baseline the worker's first
+    // policy-checked tool call fails closed with "no persisted risk policy
+    // decision", so the resumed Job cannot write anything.
+    if let Err(error) = sqlx::query("INSERT INTO agent_run_policy_decision (id, agent_run_id, policy_version, risk_class, facts, decision) SELECT gen_random_uuid(), $1, policy_version, risk_class, facts, decision FROM agent_run_policy_decision WHERE agent_run_id = $2")
+        .bind(new_run_id)
+        .bind(old_run_id)
+        .execute(&mut *tx)
+        .await
+    { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string())); }
     if let Err(error) = sqlx::query("INSERT INTO agent_run_fence (run_id, task_id, epoch, active) VALUES ($1, $2, $3, true)")
         .bind(new_run_id)
         .bind(task_id)
