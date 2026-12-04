@@ -334,6 +334,10 @@ struct ManagedWorkerConfig {
     platform_url: String,
     repository_url: String,
     base_ref: String,
+    /// The ref a published artifact targets when it differs from the ref the
+    /// worker clones: a checkpoint continuation clones its restored branch but
+    /// publishes onto the interrupted run's original base.
+    publish_base_ref: String,
     model_url: String,
     model_id: String,
     model_tool_call_mode: String,
@@ -624,12 +628,14 @@ impl ManagedWorkerConfig {
             Some(deployment) => tool_call_mode_for(&deployment.compatibility_profile)?.to_owned(),
             None => env("APP_WORKER_MODEL_TOOL_CALL_MODE").unwrap_or_else(|| "standard".into()),
         };
+        let base_ref = env("APP_WORKER_BASE_REF").unwrap_or_else(|| "master".into());
         let mut config = Self {
             platform_url: platform_url.to_owned(),
             // The repository to clone is the task's, found when the Job is created (`PlatformTaskClient::repository_checkout`);
             // what stands here is only the value of a deployment that still sets it, never required.
             repository_url: env("APP_WORKER_REPOSITORY_URL").unwrap_or_default(),
-            base_ref: env("APP_WORKER_BASE_REF").unwrap_or_else(|| "master".into()),
+            base_ref: base_ref.clone(),
+            publish_base_ref: env("AGENT_WORKER_PUBLISH_BASE_REF").unwrap_or(base_ref),
             model_url: model("APP_WORKER_MODEL_URL", deployment.map(|d| d.base_url.clone()))?,
             model_id: model("APP_WORKER_MODEL_ID", deployment.map(|d| d.model_id.clone()))?,
             model_tool_call_mode: tool_call_mode,
@@ -1203,6 +1209,7 @@ impl KubernetesJobClient {
         if let Some(base_ref) = checkout.base_ref {
             worker_config.base_ref = base_ref;
         }
+        worker_config.publish_base_ref = worker_config.base_ref.clone();
         let advisor_in_platform = advisor.as_ref().is_some_and(|advisor| advisor.credential_ref.store == "platform");
         let secret_name = format!("agent-managed-run-{}", label_value(run_id));
         if let Some(advisor) = &advisor {
@@ -1456,6 +1463,9 @@ impl KubernetesJobClient {
         // and pointed every recovery at the wrong repository.
         let checkout = platform.repository_checkout(&recovery.repo_id, worker_platform_base_url).await?;
         worker_config.repository_url = checkout.clone_url;
+        if let Some(base_ref) = checkout.base_ref {
+            worker_config.publish_base_ref = base_ref;
+        }
         // The recovery Secret carries only the grant, so whether the run is routed changes nothing here.
         let _ = platform.configure_worker_gateway(
             &mut worker_config, &recovery.repo_id, &recovery.run_id,
@@ -1915,6 +1925,7 @@ fn job_manifest_for_run(
             },
             {"name": "AGENT_WORKER_REPOSITORY_URL", "value": worker_config.repository_url},
             {"name": "AGENT_WORKER_BASE_REF", "value": worker_config.base_ref},
+            {"name": "AGENT_WORKER_PUBLISH_BASE_REF", "value": worker_config.publish_base_ref},
             {"name": "AGENT_WORKER_WORKSPACE", "value": "/workspace"},
             {"name": "AGENT_WORKER_MODEL_URL", "value": worker_config.model_url},
             {"name": "AGENT_WORKER_MODEL_ID", "value": worker_config.model_id},
@@ -5639,6 +5650,7 @@ mod tests {
             platform_url: "https://platform.internal:8080".into(),
             repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
             base_ref: recovery.workspace.branch.clone(),
+            publish_base_ref: "master".into(),
             model_url: "https://model.internal/v1".into(),
             model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(),
@@ -5704,7 +5716,7 @@ mod tests {
     fn test_worker_config() -> ManagedWorkerConfig {
         ManagedWorkerConfig {
             platform_url: "https://platform.internal:8080".into(), repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
-            base_ref: "master".into(), model_url: "https://model.internal/v1".into(), model_id: "internal-model".into(),
+            base_ref: "master".into(), publish_base_ref: "master".into(), model_url: "https://model.internal/v1".into(), model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(), model_secret_key: "api_key".into(), task_prompt: "Implement the task".into(),
             check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             compile_check_command: String::new(),
@@ -6132,6 +6144,7 @@ mod tests {
             platform_url: "https://platform.internal:8080".into(),
             repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             model_url: "https://model.internal/v1".into(),
             model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(),
@@ -6240,6 +6253,7 @@ mod tests {
             platform_url: "https://platform.internal:8080".into(),
             repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             model_url: "https://model.internal/v1".into(),
             model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(),
