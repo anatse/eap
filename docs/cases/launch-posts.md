@@ -2,25 +2,19 @@
 
 Статус: черновики. Публиковать только после слияния этого пакета и проверки ссылок. Не создавать искусственную активность, не рассылать одинаковый текст по сообществам. Перед публикацией проверить актуальные правила конкретной площадки. Все ссылки ниже ведут на GitHub; публичные кейсы станут доступны после merge.
 
-## Hacker News — короткий технический анонс
+## Hacker News — опорные факты для автора (не текст публикации)
 
-Title: EAP: self-hosted engineering agents with evidence-gated acceptance
+[Правила HN](https://news.ycombinator.com/newsguidelines.html) запрещают сгенерированные и отредактированные ИИ посты/комментарии, автоматизацию публикаций и систематическое самопродвижение. Владелец пишет собственный текст; не копировать AI-черновики из других разделов сюда. [Show HN](https://news.ycombinator.com/showhn.html) предназначен для работ, которые читатели могут попробовать; перед таким форматом нужно подтвердить доступность установщика и описать его фактические границы.
 
-URL: https://github.com/anatse/eap
+Опорные факты, не готовый пост:
 
-Founder comment:
-
-I'm building EAP because getting an agent to produce code and accepting that code are different engineering problems. EAP connects OpenSpec requirements, scoped agent work, candidate revisions and verification checks.
-
-Our latest experiment used a deliberately incorrect Rust session validator. A trusted Kubernetes validation job ran against the exact candidate commit: two tests passed and two failed. The required check blocked the merge.
-
-We also found a managed-agent continuation blocker after human approval, so this is not a claim of end-to-end autonomous delivery. The experiment and its limitations are documented.
-
-Case: https://github.com/anatse/eap/blob/main/docs/cases/evidence-gated-acceptance.md
-
-There is a Linux Docker Compose evaluation installer. It provides sample repos and a merge-request walkthrough; reproducing the Kubernetes experiment needs additional setup. The project is source-available under BSL 1.1, not currently open source.
-
-I'd especially like feedback from teams operating coding agents in their own infrastructure: what evidence do you require before accepting an agent's work?
+- EAP: собственный контур, OpenSpec, scoped agent work, evidence-based acceptance.
+- Испытание 3–4 декабря: заведомо неправильный Rust-кандидат; точный SHA; два теста прошли, два не прошли; required check заблокировал merge.
+- Managed probe остановился на продолжении после человеческого approval; причина не установлена, успешная автономная доставка не подтверждена.
+- Демо на Linux предоставляет отдельные sample repositories и MR; воспроизведение Kubernetes-испытания требует настройки.
+- BSL 1.1, source-available, не open source.
+- Кейс: https://github.com/anatse/eap/blob/main/docs/cases/evidence-gated-acceptance.md
+- Репозиторий: https://github.com/anatse/eap
 
 ## Reddit — дискуссия о проверках, не массовый рекламный пост
 
@@ -69,3 +63,7 @@ What evidence would your team require before accepting an AI-generated change?
 5. Через 7 и 30 дней сравнить доступные показатели и качественную обратную связь. Скачивания не равны успешным установкам; не выводить конверсию без данных. Не считать звёзды доказательством востребованности.
 
 Цель первого цикла: получить обратную связь о ценности независимых проверок и удобстве первого запуска. Платную рекламу, массовую рассылку и сбор персональных данных не использовать без отдельного решения владельца.
+
+## Исходные показатели до внешнего запуска
+
+Снимок GitHub API 4 декабря 2026 года после merge #9, до новых внешних публикаций в рамках этой работы: 2 stars, 1 fork; 2 загрузки eap-demo.tar.gz, 1 загрузка файла SHA-256. Это счётчики скачиваний, не число установок и не число уникальных пользователей. Docker pulls и статистика внешних публикаций не проверены. Перед первой публикацией записать свежий baseline.
