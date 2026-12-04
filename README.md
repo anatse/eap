@@ -10,6 +10,8 @@ Coordinate external coding agents over MCP and managed workers in Kubernetes. Co
 
 [Download the verified online demo installer](https://github.com/anatse/eap/releases/latest) · [Installation](DEMO.md) · [See the engineering workflow](docs/agent-delivery.md) · [Project direction](openspec/project.md)
 
+**First engineering case:** [Don't trust the agent. Verify the result.](docs/cases/evidence-gated-acceptance.md) — a real failed behavioral check blocked a merge; the managed continuation limitation is documented.
+
 ## From specification to verified change
 
 ```mermaid
@@ -49,7 +51,7 @@ EAP calls this direction **Proof-Driven Delivery**: make evidence, not generated
 
 ![Requirement and acceptance scenarios in the current EAP interface](docs/images/eap-specification.png)
 
-[Illustrated walkthrough](docs/agent-delivery.md) · [Live showcase verification plan (RU)](docs/agent-showcase-runbook.md) · [Example specification](demo/fixtures/agent-showcase/openspec/specs/session-authentication/spec.md) · [Evidence gates](openspec/specs/evidence-gated-transitions/spec.md)
+[Illustrated walkthrough](docs/agent-delivery.md) · [Experiment and results](docs/cases/evidence-gated-acceptance.md) · [Example specification](demo/fixtures/agent-showcase/openspec/specs/session-authentication/spec.md) · [Evidence gates](openspec/specs/evidence-gated-transitions/spec.md)
 
 ## Try EAP
 

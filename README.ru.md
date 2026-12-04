@@ -10,6 +10,8 @@ EAP — платформа в собственном контуре для ин�
 
 [Скачать проверенный онлайн-установщик](https://github.com/anatse/eap/releases/latest) · [Установка](docs/ru/demo-install.md) · [Инженерный сценарий](docs/agent-delivery.md#требование-проверка-и-mr) · [Направление проекта](openspec/project.md)
 
+**Первый инженерный кейс:** [Не доверяйте отчёту агента. Проверяйте результат.](docs/cases/evidence-gated-acceptance.ru.md) — реальная поведенческая проверка заблокировала слияние; ограничение managed continuation задокументировано.
+
 ## От спецификации к проверенному изменению
 
 ```mermaid
@@ -49,7 +51,7 @@ flowchart TD
 
 ![Требование и сценарии приёмки в интерфейсе EAP](docs/images/eap-specification.png)
 
-[Иллюстрация сценария](docs/agent-delivery.md#требование-проверка-и-mr) · [План проверки живого сценария](docs/agent-showcase-runbook.md) · [Пример спецификации](demo/fixtures/agent-showcase/openspec/specs/session-authentication/spec.md) · [Гейты с доказательствами](openspec/specs/evidence-gated-transitions/spec.md)
+[Иллюстрация сценария](docs/agent-delivery.md#требование-проверка-и-mr) · [Результаты испытания](docs/cases/evidence-gated-acceptance.ru.md) · [Пример спецификации](demo/fixtures/agent-showcase/openspec/specs/session-authentication/spec.md) · [Гейты с доказательствами](openspec/specs/evidence-gated-transitions/spec.md)
 
 ## Попробовать EAP
 
