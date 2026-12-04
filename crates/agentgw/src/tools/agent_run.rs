@@ -253,6 +253,28 @@ impl AgentGateway {
         Self::validate_bound_run(claims.agent_scope.agent_run_id, params.run_id)?;
         let run = self.agent_runs.get(params.run_id).await.map_err(Self::map_agent_run_error)?;
         if run.repo_id != repo_id { return Err(McpError::invalid_request("run is not in this repository", None)); }
+        // A checkpoint-resumed run already has its parent's checkpoint applied
+        // to the workspace by the platform. Return exactly that checkpoint and
+        // tell the worker not to re-apply its artifacts, so the process stages
+        // resume instead of restarting on an already-modified tree.
+        if run.harness == "continuation"
+            && let Some(checkpoint_id) = sqlx::query_scalar::<_, Uuid>(
+                "SELECT (manifest->>'checkpoint_id')::uuid FROM context_pack WHERE run_id = $1",
+            )
+            .bind(run.id)
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to read the continuation checkpoint: {error}"), None))?
+            && let Ok(checkpoint) = self.checkpoints.get(checkpoint_id).await
+        {
+            let rank = checkpoint.manifest["verification"]["rank"].as_u64().unwrap_or(0);
+            return Ok(Json(serde_json::json!({
+                "checkpoint": self.verified_checkpoint_output(checkpoint).await?,
+                "rank": rank,
+                "continuation": true,
+                "workspace_restored": true,
+            })));
+        }
         // REQ-ACI-027 (task 3.2): the parent ended for its model provider's limit, so the attempt continues from the
         // parent's last checkpoint whatever its rung was. The rung it had is the rung of that checkpoint.
         if let Some(checkpoint) = self.continuation_checkpoint(run.parent_run_id).await? {
