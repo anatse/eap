@@ -3039,6 +3039,7 @@ export interface ArchitectureSourceInfo {
   dialect: string;
   layer_index: number;
   git_ref: string | null;
+  source_sha?: string | null;
   repo: string | null;
   visible: boolean;
   editable: boolean;
@@ -3080,6 +3081,7 @@ export interface ArchitectureDiagramNodeInfo {
 
 export interface ArchitectureInfo {
   source_sha: string;
+  line_ref?: string;
   parse_error: string | null;
   elements: ArchitectureElementInfo[];
   relations: ArchitectureRelationInfo[];
@@ -3090,8 +3092,9 @@ export interface ArchitectureInfo {
 /// A `NotFound` (with the backend's own real reason text) on a 404 --
 /// same "a repo that never declared `architecture.yaml` is a normal
 /// state, not an error" contract `getTree`/`getBlob` already follow.
-export async function getArchitecture(repoId: string): Promise<ArchitectureInfo | NotFound> {
-  const res = await apiFetch(`/repos/${repoId}/architecture`);
+export async function getArchitecture(repoId: string, lineRef?: string | null): Promise<ArchitectureInfo | NotFound> {
+  const query = lineRef ? `?ref=${encodeURIComponent(lineRef)}` : "";
+  const res = await apiFetch(`/repos/${repoId}/architecture${query}`);
   if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "this repository has never declared an architecture.yaml" };
   await expectOk(res, "GET architecture");
   return (await res.json()) as ArchitectureInfo;
@@ -3177,6 +3180,7 @@ export interface SpecCapabilitySummaryInfo {
 /// broken push looks like it did nothing.
 export interface SpecInfo {
   source_sha: string;
+  line_ref?: string;
   last_good_sha: string | null;
   parse_error: string | null;
   scope: "SYSTEM" | "REPOSITORY";
@@ -3254,6 +3258,7 @@ export interface SpecChangeSummaryInfo {
   /// Optional for rolling deployments: an older server still returns the
   /// original summary shape, in which case the UI must not guess progress.
   completed_task_count?: number;
+  catalog_origin?: "inherited" | "line";
 }
 
 export interface SpecChangeDeltaInfo {
@@ -3364,13 +3369,16 @@ export interface SpecChangeInfo extends SpecChangeSummaryInfo {
   /// scenario a stale-but-still-running backend hits) -- the UI must
   /// degrade to "no workspaces known" rather than crash.
   workspaces?: SpecChangeWorkspaceInfo[];
+  source_sha?: string;
+  line_ref?: string;
 }
 
 /// A `NotFound` (with the backend's own real reason text) on a 404 --
 /// same "a repo that never declared this tree is a normal state, not an
 /// error" contract `getArchitecture`/`getTree`/`getBlob` already follow.
-export async function getSpec(repoId: string): Promise<SpecInfo | NotFound> {
-  const res = await apiFetch(`/repos/${repoId}/spec`);
+export async function getSpec(repoId: string, lineRef?: string | null): Promise<SpecInfo | NotFound> {
+  const query = lineRef ? `?ref=${encodeURIComponent(lineRef)}` : "";
+  const res = await apiFetch(`/repos/${repoId}/spec${query}`);
   if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "this repository has never declared an openspec/specs/ tree" };
   await expectOk(res, "GET spec");
   return (await res.json()) as SpecInfo;
@@ -3655,8 +3663,12 @@ export async function getWorkingAgreement(repoId: string): Promise<WorkingAgreem
 /// `GET /repos/{id}/spec/capabilities/{key}` -- the full requirement list
 /// (with scenarios) for one capability, loaded lazily as each capability
 /// is expanded rather than all at once with `getSpec`.
-export async function getSpecCapability(repoId: string, key: string): Promise<SpecCapabilityInfo | NotFound> {
-  const res = await apiFetch(`/repos/${repoId}/spec/capabilities/${encodeURIComponent(key)}`);
+export async function getSpecCapability(repoId: string, key: string, lineRef?: string | null, sourceSha?: string | null): Promise<SpecCapabilityInfo | NotFound> {
+  const params = new URLSearchParams();
+  if (lineRef) params.set("ref", lineRef);
+  if (sourceSha) params.set("source_sha", sourceSha);
+  const query = params.size ? `?${params}` : "";
+  const res = await apiFetch(`/repos/${repoId}/spec/capabilities/${encodeURIComponent(key)}${query}`);
   if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "no such capability" };
   await expectOk(res, "GET spec capability");
   return (await res.json()) as SpecCapabilityInfo;
@@ -3664,16 +3676,24 @@ export async function getSpecCapability(repoId: string, key: string): Promise<Sp
 
 /// `GET /systems/{id}/spec/changes` -- the history projection is owned by a
 /// System because one change can coordinate several implementation repos.
-export async function getSpecChanges(systemId: string): Promise<SpecChangeSummaryInfo[]> {
-  const res = await apiFetch(`/systems/${systemId}/spec/changes`);
+export async function getSpecChanges(systemId: string, lineRef?: string | null, sourceSha?: string | null): Promise<SpecChangeSummaryInfo[]> {
+  const params = new URLSearchParams();
+  if (lineRef) params.set("ref", lineRef);
+  if (sourceSha) params.set("source_sha", sourceSha);
+  const query = params.size ? `?${params}` : "";
+  const res = await apiFetch(`/systems/${systemId}/spec/changes${query}`);
   await expectOk(res, "GET spec changes");
   return (await res.json()) as SpecChangeSummaryInfo[];
 }
 
 /// `GET /systems/{id}/spec/changes/{slug}` -- load one change lazily so the
 /// history list stays small while expanded rows show the actual traceability.
-export async function getSpecChange(systemId: string, slug: string): Promise<SpecChangeInfo> {
-  const res = await apiFetch(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}`);
+export async function getSpecChange(systemId: string, slug: string, lineRef?: string | null, sourceSha?: string | null): Promise<SpecChangeInfo> {
+  const params = new URLSearchParams();
+  if (lineRef) params.set("ref", lineRef);
+  if (sourceSha) params.set("source_sha", sourceSha);
+  const query = params.size ? `?${params}` : "";
+  const res = await apiFetch(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}${query}`);
   await expectOk(res, "GET spec change");
   return (await res.json()) as SpecChangeInfo;
 }

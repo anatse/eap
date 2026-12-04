@@ -121,6 +121,7 @@ export function TaskList({ detail, adoptedTasks, verdicts }: { detail: SpecChang
                   outsideFilter={row.outsideFilter}
                   allRows={rows}
                   accepted={adoptedTasks ? row.adopted.length > 0 : undefined}
+                  lineRef={searchParams.get("ref")}
                   dependencyTo={(number) => ({ search: searchWithTaskView(searchParams, { ...view, focus: number }) })}
                 />
               ))}
@@ -143,6 +144,7 @@ function TaskRow({
   allRows,
   accepted,
   dependencyTo,
+  lineRef,
 }: {
   detail: SpecChangeInfo;
   task: Task;
@@ -155,6 +157,7 @@ function TaskRow({
   /// Whether the task is in a repository's queue; `undefined` while the queue has not been read.
   accepted: boolean | undefined;
   dependencyTo: (number: string) => { search: string };
+  lineRef: string | null;
 }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
@@ -222,7 +225,7 @@ function TaskRow({
         ) : (
           <span className="flex flex-col gap-0.5">
             {evidence.map((path) => (
-              <Link key={path} to={`/repos/${detail.source_repo_id}/blob/${path}`} className="truncate font-mono text-primary hover:underline" title={path}>
+              <Link key={path} to={{ pathname: `/repos/${detail.source_repo_id}/blob/${path}`, search: lineRef ? new URLSearchParams({ ref: lineRef }).toString() : "" }} className="truncate font-mono text-primary hover:underline" title={path}>
                 {path.slice(path.lastIndexOf("/") + 1)}
               </Link>
             ))}

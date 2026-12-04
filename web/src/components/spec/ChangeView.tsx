@@ -13,6 +13,7 @@ import { ChangeDeltas, ChangeProposal, ChangeTasks } from "./ChangeSections";
 import { relatedAgentActions } from "./taskProgress";
 import { type SpecItem, designFileHref, designFilePath } from "./specNav";
 import { useTaskVerdicts } from "./useSpecData";
+import { shortSha } from "./format";
 
 /// The content pane for one change selected in the navigator: the change itself
 /// or one of its artifacts (proposal, tasks, one capability's deltas).
@@ -35,10 +36,11 @@ export function ChangeView({
   const [adoptedTasks, setAdoptedTasks] = useState<SpecChangeTasks | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   const wantsTasks = item.kind === "change_artifact" && item.artifact === "tasks";
-  const verdicts = useTaskVerdicts(systemId, change.slug, wantsTasks);
+  const lineRead = Boolean(detail?.line_ref);
+  const verdicts = useTaskVerdicts(systemId, change.slug, wantsTasks && !lineRead);
 
   useEffect(() => {
-    if (!wantsTasks) return;
+    if (!wantsTasks || !detail || lineRead) return;
     let cancelled = false;
     void getSpecChangeTasks(systemId, change.slug)
       .then((result) => {
@@ -50,7 +52,7 @@ export function ChangeView({
     return () => {
       cancelled = true;
     };
-  }, [wantsTasks, systemId, change.slug, reloadTick]);
+  }, [wantsTasks, systemId, change.slug, reloadTick, detail, lineRead]);
 
   return (
     <Card className="p-4">
@@ -60,6 +62,7 @@ export function ChangeView({
         <Badge variant={change.archived_at ? "secondary" : "outline"} className="text-[10px]">
           {change.archived_at ? t("repo_spec_page.archived") : t("repo_spec_page.active")}
         </Badge>
+        {detail?.source_sha && <Badge variant="secondary" title={detail.source_sha} className="font-mono text-[10px]">{detail.line_ref} · {shortSha(detail.source_sha)}</Badge>}
       </div>
       {error && (
         <Alert variant="destructive">

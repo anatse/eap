@@ -38,7 +38,7 @@ export function SpecBreadcrumbs({
         <BreadcrumbSeparator />
         <BreadcrumbItem>
           <BreadcrumbLink asChild>
-            <Link to={`/repos/${repoId}/tree`} state={{ repoPath: repoName }} className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom">
+            <Link to={{ pathname: `/repos/${repoId}/tree`, search: searchParams.toString() }} state={{ repoPath: repoName }} className="font-mono truncate max-w-[8rem] sm:max-w-[16rem] inline-block align-bottom">
               {repoName}
             </Link>
           </BreadcrumbLink>

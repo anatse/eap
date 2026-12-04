@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, ListChecks } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useSearchParams } from "react-router";
 import { type SpecCapabilityInfo, type SpecCapabilitySummaryInfo, type SpecRequirementInfo, getSpecCapability, isNotFound } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -24,18 +25,22 @@ import { RequirementStatusBadge } from "./StatusBadges";
 /// start: the page selected this capability in the navigator.
 export function CapabilityCard({
   repoId,
+  sourceSha,
   summary,
   query,
   onMatchChange,
   startExpanded = false,
 }: {
   repoId: string;
+  sourceSha: string;
   summary: SpecCapabilitySummaryInfo;
   query: string;
   onMatchChange?: (key: string, matches: boolean) => void;
   startExpanded?: boolean;
 }) {
   const { t } = useTranslation();
+  const [searchParams] = useSearchParams();
+  const lineRef = searchParams.get("ref");
   const [expanded, setExpanded] = useState(startExpanded);
   const [detail, setDetail] = useState<SpecCapabilityInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -50,7 +55,7 @@ export function CapabilityCard({
     let cancelled = false;
     void (async () => {
       try {
-        const result = await getSpecCapability(repoId, summary.key);
+        const result = await getSpecCapability(repoId, summary.key, lineRef, sourceSha);
         if (cancelled) return;
         if (isNotFound(result)) {
           setError(result.reason);
@@ -69,7 +74,7 @@ export function CapabilityCard({
     // either do nothing (checked in the guard above) or, if the guard were
     // dropped, would refetch forever the moment either one is set.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [expanded, searching, repoId, summary.key]);
+  }, [expanded, searching, repoId, summary.key, lineRef, sourceSha]);
 
   const detailMatches =
     query.length > 0 &&
