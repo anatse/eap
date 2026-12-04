@@ -75,3 +75,10 @@
 ## Остановка
 
 **STOP: Owner Gate A.** Gate B не начинать без решения владельца по вопросам выше.
+
+## Gate B0 final (2026-12-04)
+
+B0.1–B0.4 PASS: поведенческий RED получен, check `8fee30ef…` failure, merge gate
+`GATE_BLOCKED`. B0.5 BLOCKED на approval→resume lifecycle: continuation run `de75a4c3…`
+создан без Job, `request-recovery` не продолжен. Engineering **NO GO** для Gate B1; Gate B1/C
+NOT RUN. Итог — `final-engineering-review.md`, наблюдения — `product-findings.md`.
