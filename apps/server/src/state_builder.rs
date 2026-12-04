@@ -358,6 +358,7 @@ pub(crate) async fn build_state(
         agent_run_path_policy_config: agentgw::AgentRunPathPolicyConfig::default(),
         agent_run_grant_ttl_seconds: agentgw::AGENT_RUN_GRANT_TTL_DEFAULT_SECONDS,
         checkpoint_limits: crate::agent_checkpoints::CheckpointLimits::default(),
+        mr_diff_max_content_bytes: 4 * 1024 * 1024,
         validation_job_runner: None,
         authorizer,
         keycloak,

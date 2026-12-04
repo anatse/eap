@@ -86,6 +86,7 @@ pub(crate) async fn apply_config(state: &mut AppState, cfg: &AppConfig, keycloak
         continuation_pack_max_bytes = cfg.continuation_pack_max_bytes,
         "effective checkpoint limits"
     );
+    state.mr_diff_max_content_bytes = cfg.mr_diff_max_content_bytes;
     state.checkpoint_limits = crate::agent_checkpoints::CheckpointLimits {
         max_artifacts: cfg.checkpoint_max_artifacts,
         max_artifact_bytes: cfg.checkpoint_max_artifact_bytes,

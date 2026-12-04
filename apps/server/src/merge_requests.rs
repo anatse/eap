@@ -2552,6 +2552,18 @@ pub struct MrDiffResponse {
     /// complete, so this is the only way a caller can tell "nothing more
     /// changed" apart from "we stopped paying for content."
     pub truncated: bool,
+    /// Content was loaded for a window of files; this is the offset of the
+    /// next window, `null` when the whole list was covered. The file list
+    /// itself is complete on every page.
+    pub next_offset: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DiffQuery {
+    #[serde(default)]
+    pub offset: Option<usize>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 /// `GET /repos/{id}/merge-requests/{mr_id}/diff` (UI-4a) — the one real
@@ -2565,6 +2577,7 @@ pub async fn get_mr_diff(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((id, mr_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<DiffQuery>,
 ) -> impl IntoResponse {
     let target_repo_id = RepoId::new(id);
     if let Err(response) = authorize(&state, &headers, target_repo_id, Action::Read).await {
@@ -2593,6 +2606,8 @@ pub async fn get_mr_diff(
         Err(e) => return error_response(e),
     };
 
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
     // REQ-OPS-010: the real, live-measured OOM source this whole change
     // exists to close (`design.md`'s own smaps_rollup trace) -- a diff
     // touching a large vendored tree used to materialize every line of
@@ -2602,16 +2617,20 @@ pub async fn get_mr_diff(
     // surfaced via `truncated`.
     match state
         .git_backend
-        .diff_tree(
+        .diff_tree_page(
             target_repo_id,
             diff_base,
             source_tip.clone(),
-            git::DiffBudget::default(),
+            git::DiffBudget::new(state.mr_diff_max_content_bytes),
+            offset,
+            limit,
         )
         .await
     {
         Ok(diff) => {
             let truncated = diff.truncated;
+            let total = diff.files.len();
+            let next_offset = (offset.saturating_add(limit) < total).then_some(offset.saturating_add(limit));
             let files: Vec<FileChangeResponse> = diff
                 .files
                 .into_iter()
@@ -2622,6 +2641,7 @@ pub async fn get_mr_diff(
                 source_oid: source_tip.to_string(),
                 files,
                 truncated,
+                next_offset,
             })
             .into_response()
         }

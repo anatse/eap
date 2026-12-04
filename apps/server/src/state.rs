@@ -194,6 +194,9 @@ pub struct AppState {
     /// Checkpoint and continuation-pack bounds (`APP_CHECKPOINT_*`). Defaults
     /// are the former compile-time constants.
     pub checkpoint_limits: crate::agent_checkpoints::CheckpointLimits,
+    /// Content budget of one MR diff page (`APP_MR_DIFF_MAX_CONTENT_BYTES`).
+    /// The changed-path list is complete regardless.
+    pub mr_diff_max_content_bytes: u64,
     /// `None` in production: the gateway runs validation Jobs on Kubernetes. A test without a
     /// cluster supplies its own runner here (ACI28 declared checks).
     pub validation_job_runner: Option<agentgw::ValidationJobRunner>,

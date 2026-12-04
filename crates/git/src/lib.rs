@@ -456,6 +456,12 @@ pub trait GitBackend: Send + Sync {
     /// path is always returned, with [`FileChange::truncated`] marking the
     /// ones whose content was skipped.
     async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid, budget: DiffBudget) -> Result<TreeDiff>;
+    /// Like [`GitBackend::diff_tree`], but reads blob content only for the
+    /// `[offset, offset + limit)` window of changed files. The file list is
+    /// complete on every call and the window is stable, so a UI can load a
+    /// large diff page by page instead of one request per file: each call opens
+    /// the repository once and walks the tree once, never N+1.
+    async fn diff_tree_page(&self, id: RepoId, from: Oid, to: Oid, budget: DiffBudget, offset: usize, limit: usize) -> Result<TreeDiff>;
     /// REQ-OPS-011: the composition of a diff — changed paths, their kind,
     /// and old/new oids, including rename/copy detection — without building
     /// line hunks or reading any blob content. Not the same as calling

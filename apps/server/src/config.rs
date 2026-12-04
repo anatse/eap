@@ -303,6 +303,10 @@ pub struct AppConfig {
     /// `APP_CONTINUATION_PACK_MAX_BYTES` — size cap of the continuation
     /// context pack written on resume. Default 32 KiB, allowed 1 B..=4 MiB.
     pub continuation_pack_max_bytes: usize,
+    /// `APP_MR_DIFF_MAX_CONTENT_BYTES` — blob content one MR diff page may
+    /// read for hunks. Default 4194304 (4 MiB), allowed 1 B..=256 MiB. The
+    /// changed-path list is never cut by this bound.
+    pub mr_diff_max_content_bytes: u64,
     /// Minimum delay before retrying a failed pull mirror. The delay is
     /// doubled for each consecutive failure and capped by the max below.
     /// These are operator settings so demo, pilot and production can choose
@@ -532,6 +536,7 @@ impl Default for AppConfig {
             checkpoint_download_url_ttl_seconds: 15 * 60,
             checkpoint_retention_days: 30,
             continuation_pack_max_bytes: 32 * 1024,
+            mr_diff_max_content_bytes: 4 * 1024 * 1024,
             mirror_failure_backoff_base_secs: 900,
             mirror_failure_backoff_max_secs: 21600,
             mirror_scheduler_interval_secs: 300,
@@ -615,6 +620,7 @@ impl AppConfig {
             ("APP_CHECKPOINT_DOWNLOAD_URL_TTL_SECONDS", self.checkpoint_download_url_ttl_seconds, 60, 86_400),
             ("APP_CHECKPOINT_RETENTION_DAYS", self.checkpoint_retention_days as u64, 1, 3_650),
             ("APP_CONTINUATION_PACK_MAX_BYTES", self.continuation_pack_max_bytes as u64, 1, 4 * 1024 * 1024),
+            ("APP_MR_DIFF_MAX_CONTENT_BYTES", self.mr_diff_max_content_bytes, 1, 256 * 1024 * 1024),
         ] {
             if !(min..=max).contains(&value) {
                 return Err(format!("{name} ({value}) must be between {min} and {max}"));
