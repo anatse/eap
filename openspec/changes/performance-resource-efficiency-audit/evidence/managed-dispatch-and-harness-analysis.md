@@ -278,3 +278,79 @@ T1 = **Managed Coding without Advisor**. Отличия benchmark-профиля
   существующий профиль. Это причина отклонения T1 от утверждённой конфигурации.
   Для корректного bench-run нужно дождаться обновления feed (или подтверждения
   владельцем) и проверить, что dispatch выбрал `bench-calib-coding`, ДО запуска.
+
+## 13. T1-Observed — классификация, advisor, F9a/F9b, safety
+
+Run `2df0fb10…` классифицирован как **T1-Observed** (Managed Coding, штатный
+profile v73, Advisor ON) — НЕ утверждённый T1 without Advisor.
+Engineering PASS (независимый acceptance зелёный), Planned-T1 Configuration FAIL,
+Diagnostic PARTIAL.
+
+### Advisor (факт из journal)
+- Стадия `advisor-write_test`, модель `deepseek-v4-pro-0813`.
+- Запрос: system «advise a weaker coding model … at most 12 lines … do not write
+  the whole solution»; user — «Which test should prove this task, file/package,
+  behaviour, command». estimated_input 219 (873 bytes), tools пусты.
+- Ответ: «Put a unit test in `src/auth/session.rs` under `#[cfg(test)] mod tests` …
+  assert a session whose expiration before now is rejected … `cargo test auth::session`».
+- Usage: prompt 152 + completion 79 = **231 tokens**, credit 0.06.
+- Связь: advisor предшествовал write_test и его совет **совпал** с реализованным
+  `rejects_expired_session`. Это ассоциация, не доказательство причинности. На
+  исторических test_not_red (тоже v73+advisor) advisor не спас — там задачи/тесты
+  были мутнее. Конфигурацию advisor не менял.
+
+### F9a — Catalog Feed Propagation
+- Серверный каталог содержит bench-сущности: deployment v2 (enabled, 1M),
+  profile v1 (ready), runtime v1, assignment v1 — созданы 17:23:14–18Z; dispatch
+  был 17:34:18Z (~11 мин позже). Image `mwa-loc` v5 verified 2026-11-28, roles
+  `coding/explore/propose`, stack_tags включают `rust` — валиден.
+- **CONFIRMED:** на стороне сервера конфигурация валидна и существует до dispatch.
+- **PROBABLE (механизм):** работающий controller использовал кэш feed (ETag/poll)
+  либо снапшот, не содержавший bench runtime → runtime исключён, выбран v73.
+  **Не доказано** без selection_explanation/логов controller. **Не считать рестарт
+  обязательным**; нужно проверить интервал/успешность catalog fetch и
+  selection_explanation в `managed_job_intent`.
+- Gap: причина исключения bench runtime не экспонируется через MCP.
+
+### F9b — Execution Configuration Mismatch
+Существующие механизмы:
+- **Явный выбор runtime:** НЕТ отдельного pin runtime. Есть тег
+  `product-process-profile:<id>` (пин профиля+версии) и `agent:<name>` (требуемая
+  capability). Ни один не пиннит **deployment**.
+- **Пин deployment/profile версий:** run сохраняет `profile_id/version`,
+  `deployment_id/version` ПОСЛЕ выбора; предварительно утверждённой конфигурации нет.
+- **Фиксация execution configuration:** хранится в run, но не сверяется с
+  ожидаемой/утверждённой.
+- **Preflight до первого model call:** НЕТ проверки, что выбранный deployment =
+  утверждённый.
+- **Блокировка fallback:** НЕТ — при недоступности предпочтительного runtime
+  dispatch молча падает на другой профиль (наблюдено: bench→v73).
+→ Предложение (не реализовывать): **Execution Configuration Pinning & Dispatch
+  Preflight** — закрепить ожидаемые profile/deployment/advisor/limits, проверять
+  effective config до первого model call, блокировать fallback при несоответствии
+  лимитам бюджета/attempts/security.
+
+### Safety (benchmark env)
+- `e5a11858` — `in_progress`, claimed мной, в open-список не входит; durable claim,
+  при lifecycle recovery не станет eligible (status≠open).
+- `ec66b201` — `in_progress`, run `2df0fb10` `waiting_human`; intent job_created;
+  доп. attempts нет (attempt 1); новых eligible tasks не создавал.
+- Выделенные bench deployment/profile/runtime/assignment сохранены. БД/RBAC/controller
+  не трогал.
+
+### Risk-gate decision package (для владельца; approval НЕ выполнял)
+- Diff: `src/auth/session.rs` stub→`is_valid = expires_at_epoch >= now_epoch` +
+  `#[cfg(test)] mod tests { rejects_expired_session }`; `Cargo.lock` добавлен
+  (в репозитории не было lock-файла; `cargo` создал его при сборке/тесте).
+- REQ-AUTH-001: соответствует («reject when expiration earlier than now»).
+- Равенство `expires_at == now`: `>=` → сессия валидна (равенство не «раньше» →
+  не отклоняется) — корректно.
+- Evidence RED/GREEN: baseline RED воспроизведён reviewer-тестом; финал GREEN (2/2).
+- Oracle `.platform/verify.yaml` не входил в изменённые файлы (только session.rs +
+  Cargo.lock) — не изменялся агентом.
+- risk_class MEDIUM: изменение auth-пути (`ARCH-SESSION-AUTH`, `src/auth/**`)
+  повысило минимальный риск → human decision.
+- После approval: run продолжит verify/completion в рамках текущей attempt (attempt 1);
+  новые attempts не создаются автоматически сверх profile; возможны дополнительные
+  model/advisor вызовы в пределах deadline 1800с / rounds 32 / tools 256; deployment
+  v73 `token_limit:null` → **жёсткого token cap нет**, остаток пакета 71 081 514.

@@ -449,6 +449,26 @@ stop-loss).
 - [ ] 21.8 Корректный T1-bench требует: дождаться feed-синхронизации/подтверждения,
   что dispatch выбирает `bench-calib-coding`, затем один run. Доп. прогоны — HOLD.
 
+## 22. T1-Observed review (Owner): advisor, F9a/F9b, risk-gate package
+
+- [x] 22.1 Advisor analysis: advisor-write_test (deepseek-v4-pro-0813), 231 tokens
+  (prompt 152 + completion 79), credit 0.06; совет совпал с реализованным
+  `rejects_expired_session`; ассоциация, не причинность. Config не менял.
+- [x] 22.2 F9a (Catalog Feed Propagation): server-side bench-сущности валидны
+  (созданы 17:23, dispatch 17:34); controller использовал снапшот/кэш feed без
+  bench (PROBABLE; selection_explanation/логи недоступны через MCP). Рестарт не
+  считать обязательным.
+- [x] 22.3 F9b (Execution Configuration Mismatch): нет pin runtime/deployment,
+  нет preflight до первого model call, нет блокировки fallback. Предложено
+  Execution Configuration Pinning & Dispatch Preflight (не реализовывать).
+- [x] 22.4 Risk-gate package владельцу (diff, REQ, equality semantics, RED/GREEN,
+  oracle неизменен, причина MEDIUM, действия после approval, attempts, доп. calls,
+  лимиты). Approval НЕ выполнял.
+- [x] 22.5 Safety: e5a11858 in_progress (claimed, не eligible); ec66b201 in_progress,
+  run waiting_human, attempt 1, новых eligible tasks нет; bench config сохранён.
+- [ ] 22.6 Repeat T1 (bench config) — подготовить, но не запускать до доказанной
+  feed-актуальности и preflight effective config. Доп. прогоны HOLD.
+
 - [x] 19.13 Token budget feasibility (owner: 1M total, 1 attempt, 1800s): per-run
   token budget в платформе НЕТ; бюджет — per-deployment token window
   (`token_limit`+`token_window_seconds`). У существующих deepseek-деплойментов
