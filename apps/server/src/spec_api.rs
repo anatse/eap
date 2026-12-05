@@ -323,9 +323,9 @@ async fn selected_spec_source(
                 .iter()
                 .find(|m| m.role == SystemRepositoryRole::Spec)
                 .map(|m| m.repo_id)
-                .ok_or_else(|| {
+                .ok_or_else(|| Box::new({
                     (StatusCode::NOT_FOUND, "System has no SPEC repository").into_response()
-                })?;
+                }))?;
             Ok((spec_repo, Some(system_id.as_uuid())))
         }
         _ => Err(Box::new((
@@ -2333,7 +2333,7 @@ pub async fn create_spec_change_snapshot(
     let line_key = query.line_key.as_deref().unwrap_or("legacy");
     let inputs = match resolve_spec_change_snapshot_inputs(&state, &claims, system_id, &slug, line_key, Action::Write).await {
         Ok(inputs) => inputs,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
 
     match state.spec.create_change_snapshot(system_id.as_uuid(), line_key, &slug, &inputs).await {
@@ -2362,7 +2362,7 @@ pub async fn preview_spec_change_snapshot(
                 "repo_id": input.repo_id.as_uuid(), "ref": input.target_ref, "sha": input.base_sha
             })).collect::<Vec<_>>()
         })).into_response(),
-        Err(response) => response,
+        Err(response) => *response,
     }
 }
 
@@ -2373,18 +2373,18 @@ async fn resolve_spec_change_snapshot_inputs(
     slug: &str,
     line_key: &str,
     action: Action,
-) -> Result<Vec<spec::ChangeSnapshotInput>, Response> {
+) -> Result<Vec<spec::ChangeSnapshotInput>, Box<Response>> {
     let org = state.organizations.get_organization(system_id).await.map_err(error_response)?;
     if org.kind != metadata::OrgKind::System {
-        return Err((StatusCode::BAD_REQUEST, format!("org {system_id} is not a System (kind = {:?})", org.kind.as_str())).into_response());
+        return Err(Box::new((StatusCode::BAD_REQUEST, format!("org {system_id} is not a System (kind = {:?})", org.kind.as_str())).into_response()));
     }
     let members = state.system_repositories.list_for_system(system_id).await.map_err(error_response)?;
     let Some(spec_repo) = members.iter().find(|member| member.role == SystemRepositoryRole::Spec) else {
-        return Err((StatusCode::CONFLICT, "this System has no spec repository (system_repository role=SPEC) to snapshot").into_response());
+        return Err(Box::new((StatusCode::CONFLICT, "this System has no spec repository (system_repository role=SPEC) to snapshot").into_response()));
     };
     state.authorizer.enforce(claims, Resource::Repository(spec_repo.repo_id), action).await.map_err(authn::forbidden)?;
     if line_key != "legacy" && line_key != "main" && (!line_key.starts_with("refs/heads/") || line_key.len() == "refs/heads/".len()) {
-        return Err((StatusCode::BAD_REQUEST, "line_key must be main, legacy, or a full refs/heads/... name").into_response());
+        return Err(Box::new((StatusCode::BAD_REQUEST, "line_key must be main, legacy, or a full refs/heads/... name").into_response()));
     }
     let targets = state.spec.list_snapshot_targets(system_id.as_uuid(), line_key, slug).await.map_err(error_response)?;
     let mut inputs = Vec::with_capacity(targets.len());
@@ -2396,8 +2396,8 @@ async fn resolve_spec_change_snapshot_inputs(
             match state.git_backend.resolve_head(repo_id).await {
                 Ok(Some(branch)) if branch.starts_with("refs/heads/") => branch,
                 Ok(Some(branch)) => format!("refs/heads/{}", branch.trim_start_matches("refs/heads/")),
-                Ok(None) => return Err((StatusCode::CONFLICT, format!("repository {repo_id} has no committed default branch")).into_response()),
-                Err(error) => return Err(error_response(error)),
+                Ok(None) => return Err(Box::new((StatusCode::CONFLICT, format!("repository {repo_id} has no committed default branch")).into_response())),
+                Err(error) => return Err(Box::new(error_response(error))),
             }
         };
         let tip = resolve_line_ref(state, repo_id, &target_ref).await?;
@@ -2450,7 +2450,7 @@ pub async fn confirm_spec_change_target(
         };
         let tip = match resolve_line_ref(&state, snapshot.repo_id, &target_ref).await {
             Ok(tip) => tip,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
         let base = match common::Oid::new(snapshot.base_sha.clone()) {
             Ok(base) => base,

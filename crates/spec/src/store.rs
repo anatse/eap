@@ -356,6 +356,16 @@ pub struct StoredChangeSnapshot {
     pub taken_at: DateTime<Utc>,
 }
 
+#[derive(sqlx::FromRow)]
+struct ChangeSnapshotRow {
+    spec_change_id: Uuid,
+    repo_id: Uuid,
+    base_sha: String,
+    target_ref: Option<String>,
+    binding_generation_id: Option<Uuid>,
+    taken_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FutureTargetDecisionInput {
     pub repo_id: RepoId,
@@ -3817,7 +3827,7 @@ impl SpecStore {
             }
         }
 
-        let rows: Vec<(Uuid, Uuid, String, Option<String>, Option<Uuid>, DateTime<Utc>)> = sqlx::query_as(
+        let rows: Vec<ChangeSnapshotRow> = sqlx::query_as(
             "SELECT spec_change_id, repo_id, base_sha, target_ref, binding_generation_id, taken_at \
              FROM spec_change_snapshot WHERE spec_change_id = $1 ORDER BY repo_id",
         )
@@ -3828,7 +3838,14 @@ impl SpecStore {
         tx.commit().await.map_err(|e| Error::Other(format!("failed to commit snapshot transaction: {e}")))?;
         Ok(rows
             .into_iter()
-            .map(|(spec_change_id, repo_id, base_sha, target_ref, binding_generation_id, taken_at)| StoredChangeSnapshot { spec_change_id, repo_id: RepoId::new(repo_id), base_sha, target_ref, binding_generation_id, taken_at })
+            .map(|row| StoredChangeSnapshot {
+                spec_change_id: row.spec_change_id,
+                repo_id: RepoId::new(row.repo_id),
+                base_sha: row.base_sha,
+                target_ref: row.target_ref,
+                binding_generation_id: row.binding_generation_id,
+                taken_at: row.taken_at,
+            })
             .collect())
     }
 
@@ -3921,7 +3938,7 @@ impl SpecStore {
     }
 
     pub async fn list_change_snapshots_for_line(&self, system_id: Uuid, line_key: &str, slug: &str) -> Result<Vec<StoredChangeSnapshot>> {
-        let rows: Vec<(Uuid, Uuid, String, Option<String>, Option<Uuid>, DateTime<Utc>)> = sqlx::query_as(
+        let rows: Vec<ChangeSnapshotRow> = sqlx::query_as(
             "SELECT s.spec_change_id, s.repo_id, s.base_sha, s.target_ref, s.binding_generation_id, s.taken_at \
              FROM spec_change_snapshot s \
              JOIN spec_change c ON c.id = s.spec_change_id \
@@ -3935,7 +3952,14 @@ impl SpecStore {
         .map_err(|e| Error::Other(format!("failed to read spec change snapshot: {e}")))?;
         Ok(rows
             .into_iter()
-            .map(|(spec_change_id, repo_id, base_sha, target_ref, binding_generation_id, taken_at)| StoredChangeSnapshot { spec_change_id, repo_id: RepoId::new(repo_id), base_sha, target_ref, binding_generation_id, taken_at })
+            .map(|row| StoredChangeSnapshot {
+                spec_change_id: row.spec_change_id,
+                repo_id: RepoId::new(row.repo_id),
+                base_sha: row.base_sha,
+                target_ref: row.target_ref,
+                binding_generation_id: row.binding_generation_id,
+                taken_at: row.taken_at,
+            })
             .collect())
     }
 
