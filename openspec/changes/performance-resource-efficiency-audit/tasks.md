@@ -199,19 +199,61 @@
 - [x] 11.10 Бюджет P0.1R: один сеанс ≤ 4 инж. часов, без платных серий и production
   изменений (design.md §18).
 
-## 12. Подготовка к Draft MR/PR (write trace установлен, MR не открыт агентом)
+## 12. Решение владельца (Final Measurement Readiness Review)
 
-- [x] 12.1 Ветка `p0-1-measurement-readiness` готова к открытию Draft MR/PR
-  (Head `6dfa4bac2`, base `7610c7238`; не синхронизирована с origin по инструкции
-  владельца — не менять зеркалирование, не пушить в рамках этого задания).
-- [x] 12.2 EAP write trace установлен через MCP (не обходить требования Agent Run
+Документальная и архитектурная части P0.1/P0.1R принимаются (ACCEPTED).
+P0.2a — Measurement Setup — GO. Production instrumentation — HOLD. Платные
+benchmark-серии — HOLD до утверждения бюджета. P0.3 full baseline — HOLD.
+Оптимизации O1–O7 — HOLD. Local Runtime — OUT OF SCOPE.
+
+Полный Measurement Readiness Gate остаётся условным до фиксации конкретных
+fixtures, исполнимого бюджета и доступности необходимых источников измерений.
+Новый этап P0.1R2 не создаётся; архитектурный аудит не повторяется.
+
+## 13. Подготовка к Draft MR/PR (write trace установлен, MR не открыт агентом)
+
+- [x] 13.1 Ветка `p0-1-measurement-readiness` готова к открытию Draft MR/PR
+  (Head `c07440173`, base `7610c7238`; push в канонический origin разрешён
+  владельцем; слияние не выполнять самостоятельно).
+- [x] 13.2 EAP write trace установлен через MCP (не обходить требования Agent Run
   и принятой задачи):
   - operations change: `440f8f5b-8be2-4c7c-be00-1a8a6e17ac4d` (ensure_operations_change);
-  - задача: `4e6b8c0f-73c4-4b82-82f8-5dd4856eea7f` (create_task, status=open);
+  - задача: `4e6b8c0f-73c4-4b82-82f8-5dd4856eea7f` (create_task, status=done);
   - Agent Run: `ebfc998b-8b57-4150-991d-94e3307a19ea` (create_agent_run, status=created,
     harness=opencode, gateway_mode=shadow).
-- [ ] 12.3 Открытие Draft MR/PR и слияние — только человеком (владелец/ревизор);
-  агент не сливает свой MR. При открытии MR через MCP нести трейс:
+  Trace используется для открытия Draft MR (task done, run created — согласованно).
+- [ ] 13.3 Открытие Draft MR/PR в master — через MCP `open_merge_request` с трейсом:
   agent_run_id=`ebfc998b-8b57-4150-991d-94e3307a19ea`,
   repository_change_id=`440f8f5b-8be2-4c7c-be00-1a8a6e17ac4d`,
   agent_task_id=`4e6b8c0f-73c4-4b82-82f8-5dd4856eea7f`.
+  Слияние — только человеком (владелец/ревизор); агент не сливает свой MR.
+
+## 14. Программа измерений (принята владельцем)
+
+Общая программа сценариев A–M принята. Economy — первая исследовательская волна;
+Balanced — резерв для обоснованного расширения после пилота; Extended — DEFER.
+Приоритет первой волны:
+1. Исторические Agent Runs и имеющаяся телеметрия.
+2. Idle resource efficiency (при наличии stand access).
+3. Short Explore.
+4. OpenSpec Proposal.
+5. Репрезентативные Coding-задачи (D1–D3).
+6. Cold/warm startup.
+7. Checkpoint/resume и независимые tool operations.
+Остальные сценарии — при наличии измерительного вопроса, ресурсов и бюджета.
+
+## 15. Бюджет пилота (Economy как предварительный верхний ориентир)
+
+- model calls: не более 120;
+- end-to-end runs: не более 15;
+- component runs: не более 12;
+- replay runs: не более 5;
+- CPU-hours: не более 4;
+- memory-time: не более 8 GiB·ч;
+- время стенда: не более одного дня;
+- инженерное время первой волны: не более 8 часов;
+- календарный срок: не более 5 дней.
+Значения не являются разрешением расходовать средства; до запуска платного пилота
+дополнить бюджет (input/output tokens, cached token accounting, model deployments,
+реальные тарифы, расчётная и максимальная денежная стоимость, стоимость одного run,
+stop-loss).
