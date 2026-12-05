@@ -425,6 +425,30 @@ stop-loss).
 - [ ] 20.11 Минимальное действие для первого run: решение по остаточному риску бюджета;
   создать dispatch-задачу со skill_tags ["coding"], open, без intent; capture-during-run.
 
+## 21. T1 Managed Coding run — выполнен (один, остановлен на waiting_human)
+
+- [x] 21.1 Безопасность: старый task `e5a11858` — `in_progress` (claimed, не dispatchable).
+  Новый единственный task `ec66b201-f590-4a7c-9f0f-bb2fcced57af`, `skill_tags:["coding"]`,
+  open.
+- [x] 21.2 Независимый baseline RED воспроизведён ДО запуска (reviewer cargo test:
+  `expired_session_is_rejected` FAILED, `current_session_is_accepted` ok; SHA
+  `dae69aa…`, oracle `.platform/verify.yaml` image `b07d31a0…`).
+- [x] 21.3 Dispatch состоялся: run `2df0fb10-7…`, attempt 1, latency ~4 с. НО выбран
+  **v73 + deepseek-v4-flash v11 (token_limit null) + advisor ON**, а не bench-профиль
+  → **отклонение от утверждённой конфигурации** (F9: controller feed не увидел новые
+  catalog-сущности). Это зарегистрировано; эксперимент не соответствует T1-bench.
+- [x] 21.4 Стадии пройдены (write_test→prove_red→plan→edit→verify rank2 tiers2→classify);
+  16 model calls, 18 tool calls, 1 advisor call; изменены `src/auth/session.rs`+`Cargo.lock`;
+  финал `is_valid = expires_at>=now` + evidence test `rejects_expired_session`.
+- [x] 21.5 Независимый acceptance на финальной реализации: **2 passed, 0 failed (GREEN)**.
+  Engineering Outcome PASS; Diagnostic Outcome FAIL (не bench-конфигурация).
+- [x] 21.6 Остановка на `waiting_human` (риск-гейт MEDIUM, auth-изменение) — по
+  stop-условию; не обходился. Запросить у владельца решение по риск-гейту.
+- [x] 21.7 Findings F5–F9 зарегистрированы (без реализации):
+  evidence §12.
+- [ ] 21.8 Корректный T1-bench требует: дождаться feed-синхронизации/подтверждения,
+  что dispatch выбирает `bench-calib-coding`, затем один run. Доп. прогоны — HOLD.
+
 - [x] 19.13 Token budget feasibility (owner: 1M total, 1 attempt, 1800s): per-run
   token budget в платформе НЕТ; бюджет — per-deployment token window
   (`token_limit`+`token_window_seconds`). У существующих deepseek-деплойментов

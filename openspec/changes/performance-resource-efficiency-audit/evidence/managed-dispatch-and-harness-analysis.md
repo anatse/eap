@@ -224,3 +224,57 @@ T1 = **Managed Coding without Advisor**. Отличия benchmark-профиля
    `release_task` (или создать новую с тегом), затем дождаться dispatch.
 4. После dispatch — capture-during-run + независимый acceptance (oracle +
    reviewer cargo test), один run, stop.
+
+## 11. T1 run — фактический результат (2026-12-05)
+
+- Task `ec66b201-f590-4a7c-9f0f-bb2fcced57af` (showcase), run
+  `2df0fb10-77c9-43a9-bea1-a1628a333283`, attempt 1.
+- Dispatch latency: created 17:34:14Z → dispatched 17:34:18Z (~4 s) → run started
+  17:34:21Z.
+- **Отклонение конфигурации (важно):** dispatch выбрал **`openai-compatible-coding-worker`
+  v73** и deployment **`deepseek-v4-flash` v11 (`token_limit:null`, без cap)**,
+  **advisor ON** — НЕ утверждённый benchmark-профиль `bench-calib-coding`
+  (advisor off, `bench-calib-deepseek-v4-flash` 1M). Причина: запущенный controller
+  ещё не видел только что созданные catalog-сущности (feed не синхронизирован) →
+  bench runtime исключён, выбран существующий v73. Итог: эксперимент шёл НЕ в
+  утверждённой конфигурации.
+- **Стадии:** checkout → write_test → prove_red → plan → edit → verify (rank 2,
+  tiers 2) → classify finished. Journal: 16 model responses, 18 tool calls,
+  1 advisor call.
+- **Изменённые файлы:** `src/auth/session.rs` (+ `Cargo.lock`).
+- **Финальный `is_valid` (из checkpoint `8491ab61…`):**
+  `pub fn is_valid(expires_at_epoch, now_epoch) -> bool { expires_at_epoch >= now_epoch }`
+  + evidence test `rejects_expired_session` (`assert!(!is_valid(100,200))`).
+  То есть red→green workflow **сработал** (baseline red → fixed green).
+- **Независимый acceptance (reviewer, локально, не пушился):** baseline RED
+  воспроизведён (`expired_session_is_rejected` FAILED, `current_session_is_accepted`
+  ok); на финальной реализации агента — **2 passed, 0 failed (GREEN)**.
+- **Конец:** `waiting_human`, summary «concrete change facts increased the minimum
+  risk; human decision required», risk_class MEDIUM — риск-гейт на auth-изменение
+  (архитектура ARCH-SESSION-AUTH: `src/auth/**`). Это **корректный** human-гейт,
+  не провал. Не обходился.
+- **Расход:** 16 model calls + 1 advisor call + 18 tool calls; tokens usage не
+  зарегистрирован (run не терминальный) — зафиксировать при завершении. Cap
+  отсутствовал (v73) — но объём мал; перерасхода сверх 1M не наблюдалось.
+- **Engineering Outcome: PASS** (независимая проверка зелёная; реализация верна).
+  **Diagnostic Outcome: FAIL по конфигурации** (шёл v73+advisor, не bench T1);
+  функционально managed coding сработал.
+
+## 12. Дополнительные findings (без реализации)
+
+- **F5 — Task Eligibility Discoverability:** dispatch требует skill tag
+  (`coding`/`explore`/`propose`/`agent:*`); агент/владелец не видят, почему
+  созданная задача не eligible. Наблюдение, не реализовывать.
+- **F6 — Stage-local Error Recovery:** возможность локально исправить неверный
+  evidence test в пределах одной attempt повысила бы результативность без
+  ослабления red→green. Гипотеза для отдельного сравнения.
+- **F7 — Human Risk Gate Effectiveness:** 11 исторических waiting_human и этот T1 —
+  риск-гейт на auth/крупные изменения; не ошибка, не ослаблять human approvals.
+- **F8 — Recovery Job Reliability:** 5 исторических «managed recovery Job failed» —
+  отдельное направление анализа.
+- **F9 — Catalog feed propagation for managed dispatch (новое, CONFIRMED):**
+  только что созданные catalog-сущности (deployment/profile/runtime/assignment) не
+  видны работающему controller до синхронизации feed/рестарта; dispatch берёт
+  существующий профиль. Это причина отклонения T1 от утверждённой конфигурации.
+  Для корректного bench-run нужно дождаться обновления feed (или подтверждения
+  владельцем) и проверить, что dispatch выбрал `bench-calib-coding`, ДО запуска.
