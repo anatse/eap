@@ -354,4 +354,25 @@ stop-loss).
 - [x] 18.9 Оставшиеся блокеры — §8.
 - [ ] 18.10 Один диагностический managed run — HOLD до Owner GO и утверждения денежного потолка.
 
+## 19. Existing Deployment Resolution & Findings (Owner GO)
+
+- [x] 19.1 F1 (расхождение model catalog): `0411f04d` — это system_id (молча пусто),
+  реальный org-скоуп (repo_id) → «not authorized to administer this organization»;
+  модели подключены (владелец + managed run `ab9e762d` на deepseek-v4.1-flash-1017).
+  Вывод «каталог пуст» пересмотрен — это scope-ловушка + авторизация, не отсутствие.
+- [x] 19.2 F2 (потолок `list_agent_runs` 200, offset игнорируется).
+- [x] 19.3 F3 (нестабильная доступность journal исторического managed run: OK→404→выпадение).
+- [x] 19.4 Версия живой платформы `acf2c34d` (schema 0252) и fixture SHA `7610c7238`
+  зафиксированы отдельно; поведение живой платформы не выдаётся за контракт базы.
+- [x] 19.5 Один конкретный запрос владельцу (org id + read-право или данные deployment/
+  profile/runtime/тариф) — calibration-findings-and-first-run-card.md §3.
+- [x] 19.6 D2 scope уточнён (менять только код извлечения зависимости; тест неизменен).
+- [x] 19.7 Token limits/денежный потолок: реальные от deployment требуются от владельца;
+  общий лимит 6000/4000 не применяется; token budget + owner monitoring как технический
+  предел, остаточный риск назван.
+- [x] 19.8 Capture-during-run проверено: run/journal/checkpoints доступны через MCP.
+- [x] 19.9 Карточка первого запуска — calibration-findings-and-first-run-card.md §8.
+- [ ] 19.10 Один платный managed Coding run — HOLD до подтверждения deployment, бюджета,
+  готовности evidence capture и финального Owner GO.
+
 
