@@ -80,7 +80,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/systems/{id}/spec/changes/{slug}/work-graph", get(spec_api::get_work_graph))
         .route("/systems/{id}/spec/changes/{slug}/set", get(spec_api::get_change_set))
         .route("/systems/{id}/spec/trace", get(crate::spec_trace::get_spec_trace))
-        .route("/systems/{id}/spec/changes/{slug}/snapshot", post(spec_api::create_spec_change_snapshot))
+        .route("/systems/{id}/spec/changes/{slug}/snapshot", get(spec_api::preview_spec_change_snapshot).post(spec_api::create_spec_change_snapshot))
+        .route("/systems/{id}/spec/changes/{slug}/target", post(spec_api::confirm_spec_change_target))
         .route("/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt", post(spec_api::adopt_spec_change))
         .route(
             "/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adoption-preview",

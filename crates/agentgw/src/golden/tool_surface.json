@@ -1829,6 +1829,39 @@
     }
   },
   {
+    "description": "As a System administrator, confirm the future target line for an uncertain historical change after checking repository write access and fast-forward compatibility with every immutable snapshot. The decision is recorded separately and does not change historical SHAs.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "line_key": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "system_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system_id",
+        "slug",
+        "line_key",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "confirm_spec_change_target",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
+    }
+  },
+  {
     "description": "Create a durable agent execution and receive its short-lived repository-scoped MCP grant. harness (required) is free-text attribution for which coding agent/tool is driving this run, e.g. 'codex', 'claude', 'opencode' -- not a fixed enum, any short lowercase identifier for your own tool is equally valid.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2998,6 +3031,38 @@
         "changed_by",
         "changed_at"
       ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Persist immutable selected-line refs and SHAs for a System change after checking repository write access",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "line_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "slug": {
+          "type": "string"
+        },
+        "system_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system_id",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "name": "create_spec_change_snapshot",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     }
   },
@@ -7227,6 +7292,13 @@
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "ref": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "repo_id": {
           "format": "uuid",
           "type": "string"
@@ -7296,8 +7368,27 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "line_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "requirement": {
           "$ref": "#/$defs/RequirementOutput"
+        },
+        "source_repo_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -7311,6 +7402,13 @@
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "line_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "slug": {
           "type": "string"
         },
@@ -7333,6 +7431,13 @@
             "base_sha": {
               "type": "string"
             },
+            "binding_generation_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "repo_id": {
               "format": "uuid",
               "type": "string"
@@ -7344,6 +7449,12 @@
             "taken_at": {
               "format": "date-time",
               "type": "string"
+            },
+            "target_ref": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -10340,6 +10451,13 @@
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "ref": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "repo_id": {
           "format": "uuid",
           "type": "string"
@@ -10392,6 +10510,12 @@
           "type": "array"
         },
         "last_good_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line_ref": {
           "type": [
             "string",
             "null"
@@ -12096,6 +12220,13 @@
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "line_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "system_id": {
           "format": "uuid",
           "type": "string"
@@ -13682,6 +13813,38 @@
         "blockers",
         "plan"
       ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Resolve the selected line's exact repository refs and SHAs for a System change without writing a snapshot",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "line_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "slug": {
+          "type": "string"
+        },
+        "system_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system_id",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "name": "preview_spec_change_snapshot",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     }
   },

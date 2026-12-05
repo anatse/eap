@@ -258,7 +258,7 @@ pub fn backend_build_info() -> BackendBuildInfo {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or("unknown")
             .to_string(),
-        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0231"),
+        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0252"),
     }
 }
 
@@ -2376,6 +2376,9 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     "approve_agent_run_policy", "submit_conversation_action", "ensure_system_for_repository",
     // Generating a consolidation change writes into the SPEC repository and starts its review: a person's call.
     "start_spec_consolidation", "export_system_spec",
+    // Resolving an uncertain historical target is an owner decision.
+    "confirm_spec_change_target",
+    "create_spec_change_snapshot", "preview_spec_change_snapshot",
     // Spawning more executions, or destroying refs, is not a default run power.
     "create_agent_run", "delete_branch", "start_product_process_execution", "command_product_process_execution", "link_task_to_product_process_execution",
     // Writes into the review/conversation/dependency graph: a profile that
@@ -4064,6 +4067,24 @@ impl AgentGateway {
         self.list_spec_changes_impl(params, parts).await
     }
 
+    #[tool(name = "preview_spec_change_snapshot", description = "Resolve the selected line's exact repository refs and SHAs for a System change without writing a snapshot")]
+    async fn preview_spec_change_snapshot(
+        &self,
+        Parameters(params): Parameters<SpecChangeSnapshotParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.preview_spec_change_snapshot_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
+    }
+
+    #[tool(name = "create_spec_change_snapshot", description = "Persist immutable selected-line refs and SHAs for a System change after checking repository write access")]
+    async fn create_spec_change_snapshot(
+        &self,
+        Parameters(params): Parameters<SpecChangeSnapshotParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.create_spec_change_snapshot_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
+    }
+
     /// Lists the durable product-process launches for one existing repository change.
     #[tool(name = "list_product_process_executions", description = "List version-pinned product-process executions for one repository change")]
     async fn list_product_process_executions(
@@ -4132,6 +4153,15 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<GetSpecChangeOutput>, McpError> {
         self.get_spec_change_impl(params, parts).await
+    }
+
+    #[tool(name = "confirm_spec_change_target", description = "As a System administrator, confirm the future target line for an uncertain historical change after checking repository write access and fast-forward compatibility with every immutable snapshot. The decision is recorded separately and does not change historical SHAs.")]
+    async fn confirm_spec_change_target(
+        &self,
+        Parameters(params): Parameters<ConfirmSpecChangeTargetParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.confirm_spec_change_target_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     /// Phase 9e: read the complete trace for a System-level change. The

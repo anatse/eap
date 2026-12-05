@@ -243,6 +243,8 @@ pub struct BrowsingLineQuery {
     pub rref: Option<String>,
     #[serde(default)]
     pub source_sha: Option<String>,
+    #[serde(default)]
+    pub line_key: Option<String>,
 }
 
 fn check_line_version(sha: &common::Oid, expected: Option<&str>) -> Result<(), Box<Response>> {
@@ -321,9 +323,9 @@ async fn selected_spec_source(
                 .iter()
                 .find(|m| m.role == SystemRepositoryRole::Spec)
                 .map(|m| m.repo_id)
-                .ok_or_else(|| {
+                .ok_or_else(|| Box::new({
                     (StatusCode::NOT_FOUND, "System has no SPEC repository").into_response()
-                })?;
+                }))?;
             Ok((spec_repo, Some(system_id.as_uuid())))
         }
         _ => Err(Box::new((
@@ -773,7 +775,15 @@ pub struct SpecChangeSnapshotResponse {
     pub spec_change_id: Uuid,
     pub repo_id: Uuid,
     pub base_sha: String,
+    pub target_ref: Option<String>,
+    pub binding_generation_id: Option<Uuid>,
     pub taken_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConfirmSpecChangeTargetRequest {
+    pub line_key: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -880,7 +890,7 @@ fn repository_change_response(progress: spec::RepositoryChangeProgress) -> SpecR
 }
 
 fn snapshot_response(s: spec::StoredChangeSnapshot) -> SpecChangeSnapshotResponse {
-    SpecChangeSnapshotResponse { spec_change_id: s.spec_change_id, repo_id: s.repo_id.as_uuid(), base_sha: s.base_sha, taken_at: s.taken_at }
+    SpecChangeSnapshotResponse { spec_change_id: s.spec_change_id, repo_id: s.repo_id.as_uuid(), base_sha: s.base_sha, target_ref: s.target_ref, binding_generation_id: s.binding_generation_id, taken_at: s.taken_at }
 }
 
 fn change_response(
@@ -1778,7 +1788,7 @@ pub async fn get_spec_changes(State(state): State<AppState>, headers: HeaderMap,
         }).collect::<Vec<_>>()).into_response();
     }
 
-    match state.spec.get_changes(system_id.as_uuid()).await {
+    match state.spec.get_changes_for_line(system_id.as_uuid(), query.line_key.as_deref().unwrap_or("legacy")).await {
         Ok(changes) => Json(changes.into_iter().map(change_summary_response).collect::<Vec<_>>()).into_response(),
         Err(e) => error_response(e),
     }
@@ -1821,24 +1831,25 @@ pub async fn get_spec_change(State(state): State<AppState>, headers: HeaderMap, 
         }).into_response();
     }
 
-    match state.spec.get_change(system_id.as_uuid(), &slug).await {
+    let line_key = query.line_key.as_deref().unwrap_or("legacy");
+    match state.spec.get_change_for_line(system_id.as_uuid(), line_key, &slug).await {
         Ok(Some(change)) => {
-            let repository_changes = match state.spec.list_repository_changes(system_id.as_uuid(), &slug).await {
+            let repository_changes = match state.spec.list_repository_changes_for_line(system_id.as_uuid(), line_key, &slug).await {
                 Ok(rows) => rows,
                 Err(e) => return error_response(e),
             };
             let mut lifecycle = Vec::with_capacity(repository_changes.len());
             for row in repository_changes {
-                match state.spec.reconcile_repository_change(system_id.as_uuid(), &slug, row.repo_id).await {
+                match state.spec.reconcile_repository_change_for_line(system_id.as_uuid(), line_key, &slug, row.repo_id).await {
                     Ok(progress) => lifecycle.push(progress),
                     Err(e) => return error_response(e),
                 }
             }
-            let snapshots = match state.spec.list_change_snapshots(system_id.as_uuid(), &slug).await {
+            let snapshots = match state.spec.list_change_snapshots_for_line(system_id.as_uuid(), line_key, &slug).await {
                 Ok(rows) => rows,
                 Err(e) => return error_response(e),
             };
-            let workspaces = match list_change_workspaces(&state, system_id.as_uuid(), &slug).await {
+            let workspaces = match list_change_workspaces_for_line(&state, system_id.as_uuid(), line_key, &slug).await {
                 Ok(rows) => rows,
                 Err(e) => return error_response(Error::Other(format!("failed to read coordinated workspaces: {e}"))),
             };
@@ -1995,12 +2006,17 @@ pub struct SpecChangeTasksResponse {
 /// mistaken for an oversight later (§4b's "an acknowledged gap is a known
 /// risk" applied to a small architectural duplication, not test coverage).
 async fn list_change_workspaces(state: &AppState, system_id: Uuid, slug: &str) -> Result<Vec<SpecChangeWorkspaceResponse>, sqlx::Error> {
+    list_change_workspaces_for_line(state, system_id, "legacy", slug).await
+}
+
+async fn list_change_workspaces_for_line(state: &AppState, system_id: Uuid, line_key: &str, slug: &str) -> Result<Vec<SpecChangeWorkspaceResponse>, sqlx::Error> {
     let pool = &state.db_pool;
     type WorkspaceRow = (Uuid, String, String, String);
     let workspaces: Vec<WorkspaceRow> = sqlx::query_as(
-        "SELECT w.id, w.workspace_key, w.branch_prefix, w.status          FROM agent_workspace w JOIN spec_change c ON c.id = w.spec_change_id          WHERE c.system_id = $1 AND c.slug = $2 ORDER BY w.created_at",
+        "SELECT w.id, w.workspace_key, w.branch_prefix, w.status          FROM agent_workspace w JOIN spec_change c ON c.id = w.spec_change_id          WHERE c.system_id = $1 AND c.slug = $3 AND (c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2) OR (c.active_target_line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2) AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') AND NOT EXISTS (SELECT 1 FROM spec_change selected WHERE selected.system_id = c.system_id AND selected.slug = c.slug AND selected.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2)))) ORDER BY w.created_at",
     )
     .bind(system_id)
+    .bind(line_key)
     .bind(slug)
     .fetch_all(pool)
     .await?;
@@ -2305,6 +2321,7 @@ pub async fn create_spec_change_snapshot(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((id, slug)): Path<(Uuid, String)>,
+    Query(query): Query<BrowsingLineQuery>,
     Json(_request): Json<serde_json::Value>,
 ) -> Response {
     let system_id = OrgId::new(id);
@@ -2313,51 +2330,152 @@ pub async fn create_spec_change_snapshot(
         Err(response) => return response,
     };
 
-    let org = match state.organizations.get_organization(system_id).await {
-        Ok(org) => org,
-        Err(e) => return error_response(e),
+    let line_key = query.line_key.as_deref().unwrap_or("legacy");
+    let inputs = match resolve_spec_change_snapshot_inputs(&state, &claims, system_id, &slug, line_key, Action::Write).await {
+        Ok(inputs) => inputs,
+        Err(response) => return *response,
     };
-    if org.kind != metadata::OrgKind::System {
-        return (
-            StatusCode::BAD_REQUEST,
-            format!("org {system_id} is not a System (kind = {:?}) -- snapshots only apply to a SYSTEM node", org.kind.as_str()),
-        )
-            .into_response();
-    }
 
-    let members = match state.system_repositories.list_for_system(system_id).await {
-        Ok(members) => members,
-        Err(e) => return error_response(e),
-    };
-    let Some(spec_repo) = members.iter().find(|member| member.role == SystemRepositoryRole::Spec) else {
-        return (StatusCode::CONFLICT, "this System has no spec repository (system_repository role=SPEC) to snapshot").into_response();
-    };
-    if let Err(e) = state.authorizer.enforce(&claims, Resource::Repository(spec_repo.repo_id), Action::Write).await {
-        return authn::forbidden(e);
-    }
-
-    let targets = match state.spec.list_snapshot_targets(system_id.as_uuid(), &slug).await {
-        Ok(targets) => targets,
-        Err(e) => return error_response(e),
-    };
-    let mut inputs = Vec::with_capacity(targets.len());
-    for repo_id in targets {
-        let branch = match state.git_backend.resolve_head(repo_id).await {
-            Ok(Some(branch)) => branch,
-            Ok(None) => return (StatusCode::CONFLICT, format!("repository {repo_id} has no committed default branch")).into_response(),
-            Err(e) => return error_response(e),
-        };
-        let tip = match crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, &branch).await {
-            Ok(tip) => tip,
-            Err(e) => return error_response(e),
-        };
-        inputs.push(spec::ChangeSnapshotInput { repo_id, base_sha: tip.to_string() });
-    }
-
-    match state.spec.create_change_snapshot(system_id.as_uuid(), &slug, &inputs).await {
+    match state.spec.create_change_snapshot(system_id.as_uuid(), line_key, &slug, &inputs).await {
         Ok(snapshots) => Json(snapshots.into_iter().map(snapshot_response).collect::<Vec<_>>()).into_response(),
         Err(e) => error_response(e),
     }
+}
+
+pub async fn preview_spec_change_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, slug)): Path<(Uuid, String)>,
+    Query(query): Query<BrowsingLineQuery>,
+) -> Response {
+    let system_id = OrgId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let line_key = query.line_key.as_deref().unwrap_or("legacy");
+    match resolve_spec_change_snapshot_inputs(&state, &claims, system_id, &slug, line_key, Action::Read).await {
+        Ok(inputs) => Json(serde_json::json!({
+            "slug": slug,
+            "line_key": line_key,
+            "targets": inputs.into_iter().map(|input| serde_json::json!({
+                "repo_id": input.repo_id.as_uuid(), "ref": input.target_ref, "sha": input.base_sha
+            })).collect::<Vec<_>>()
+        })).into_response(),
+        Err(response) => *response,
+    }
+}
+
+async fn resolve_spec_change_snapshot_inputs(
+    state: &AppState,
+    claims: &auth::Claims,
+    system_id: OrgId,
+    slug: &str,
+    line_key: &str,
+    action: Action,
+) -> Result<Vec<spec::ChangeSnapshotInput>, Box<Response>> {
+    let org = state.organizations.get_organization(system_id).await.map_err(error_response)?;
+    if org.kind != metadata::OrgKind::System {
+        return Err(Box::new((StatusCode::BAD_REQUEST, format!("org {system_id} is not a System (kind = {:?})", org.kind.as_str())).into_response()));
+    }
+    let members = state.system_repositories.list_for_system(system_id).await.map_err(error_response)?;
+    let Some(spec_repo) = members.iter().find(|member| member.role == SystemRepositoryRole::Spec) else {
+        return Err(Box::new((StatusCode::CONFLICT, "this System has no spec repository (system_repository role=SPEC) to snapshot").into_response()));
+    };
+    state.authorizer.enforce(claims, Resource::Repository(spec_repo.repo_id), action).await.map_err(authn::forbidden)?;
+    if line_key != "legacy" && line_key != "main" && (!line_key.starts_with("refs/heads/") || line_key.len() == "refs/heads/".len()) {
+        return Err(Box::new((StatusCode::BAD_REQUEST, "line_key must be main, legacy, or a full refs/heads/... name").into_response()));
+    }
+    let targets = state.spec.list_snapshot_targets(system_id.as_uuid(), line_key, slug).await.map_err(error_response)?;
+    let mut inputs = Vec::with_capacity(targets.len());
+    for repo_id in targets {
+        state.authorizer.enforce(claims, Resource::Repository(repo_id), action).await.map_err(authn::forbidden)?;
+        let target_ref = if line_key.starts_with("refs/heads/") {
+            line_key.to_owned()
+        } else {
+            match state.git_backend.resolve_head(repo_id).await {
+                Ok(Some(branch)) if branch.starts_with("refs/heads/") => branch,
+                Ok(Some(branch)) => format!("refs/heads/{}", branch.trim_start_matches("refs/heads/")),
+                Ok(None) => return Err(Box::new((StatusCode::CONFLICT, format!("repository {repo_id} has no committed default branch")).into_response())),
+                Err(error) => return Err(Box::new(error_response(error))),
+            }
+        };
+        let tip = resolve_line_ref(state, repo_id, &target_ref).await?;
+        inputs.push(spec::ChangeSnapshotInput { repo_id, base_sha: tip.to_string(), target_ref });
+    }
+    Ok(inputs)
+}
+
+pub async fn confirm_spec_change_target(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, slug)): Path<(Uuid, String)>,
+    Json(body): Json<ConfirmSpecChangeTargetRequest>,
+) -> Response {
+    let system_id = OrgId::new(id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(error) = state.authorizer.enforce(&claims, Resource::Organization(system_id), Action::Admin).await {
+        return authn::forbidden(error);
+    }
+    if body.reason.trim().is_empty() || (body.line_key != "main" && !body.line_key.starts_with("refs/heads/")) {
+        return (StatusCode::BAD_REQUEST, "target confirmation needs a reason and main or a full refs/heads/... line").into_response();
+    }
+    let change = match state.spec.get_change(system_id.as_uuid(), &slug).await {
+        Ok(Some(change)) => change,
+        Ok(None) => return (StatusCode::NOT_FOUND, "no such legacy spec change").into_response(),
+        Err(error) => return error_response(error),
+    };
+    let snapshots = match state.spec.list_change_snapshots(system_id.as_uuid(), &slug).await {
+        Ok(snapshots) if !snapshots.is_empty() => snapshots,
+        Ok(_) => return (StatusCode::CONFLICT, "owner confirmation requires an existing immutable snapshot").into_response(),
+        Err(error) => return error_response(error),
+    };
+    let mut decisions = Vec::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(snapshot.repo_id), Action::Write).await {
+            return authn::forbidden(error);
+        }
+        let target_ref = if body.line_key.starts_with("refs/heads/") {
+            body.line_key.clone()
+        } else {
+            match state.git_backend.resolve_head(snapshot.repo_id).await {
+                Ok(Some(branch)) if branch.starts_with("refs/heads/") => branch,
+                Ok(Some(branch)) => format!("refs/heads/{}", branch.trim_start_matches("refs/heads/")),
+                Ok(None) => return (StatusCode::CONFLICT, format!("repository {} has no default branch", snapshot.repo_id)).into_response(),
+                Err(error) => return error_response(error),
+            }
+        };
+        let tip = match resolve_line_ref(&state, snapshot.repo_id, &target_ref).await {
+            Ok(tip) => tip,
+            Err(response) => return *response,
+        };
+        let base = match common::Oid::new(snapshot.base_sha.clone()) {
+            Ok(base) => base,
+            Err(_) => return (StatusCode::CONFLICT, format!("snapshot for repository {} has no verifiable Git SHA", snapshot.repo_id)).into_response(),
+        };
+        match state.git_backend.merge_base(snapshot.repo_id, base.clone(), tip.clone(), None).await {
+            Ok(merge_base) if merge_base == base => {},
+            _ => return (StatusCode::CONFLICT, format!("target {target_ref} is not a fast-forward continuation of repository {} snapshot", snapshot.repo_id)).into_response(),
+        }
+        decisions.push(spec::FutureTargetDecisionInput { repo_id: snapshot.repo_id, target_ref, observed_sha: tip.to_string() });
+    }
+    let historical_mrs = match state.spec.list_change_merge_request_targets(system_id.as_uuid(), &slug).await {
+        Ok(rows) => rows,
+        Err(error) => return error_response(error),
+    };
+    for (repo_id, branch) in historical_mrs {
+        let expected_ref = if branch.starts_with("refs/heads/") { branch } else { format!("refs/heads/{branch}") };
+        if !decisions.iter().any(|target| target.repo_id == repo_id && target.target_ref == expected_ref) {
+            return (StatusCode::CONFLICT, format!("saved merge requests target a different branch in repository {repo_id}; this change cannot be retargeted automatically")).into_response();
+        }
+    }
+    if let Err(error) = state.spec.confirm_future_target(system_id.as_uuid(), &slug, &body.line_key, &claims.subject, &body.reason, &decisions).await {
+        return error_response(error);
+    }
+    Json(serde_json::json!({"spec_change_id": change.slug, "line_key": body.line_key, "targets": decisions.into_iter().map(|target| serde_json::json!({"repo_id": target.repo_id.as_uuid(), "ref": target.target_ref, "sha": target.observed_sha})).collect::<Vec<_>>()})).into_response()
 }
 
 /// `POST /systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt`

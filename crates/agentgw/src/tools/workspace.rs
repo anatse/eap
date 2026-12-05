@@ -325,9 +325,12 @@ impl AgentGateway {
         if self.spec.get_change(params.system_id, &params.slug).await.map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?.is_none() {
             return Err(McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None));
         }
-        let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
+        let (spec_change_id, historical_state, line_id, active_target): (Uuid, String, Uuid, Option<Uuid>) = sqlx::query_as("SELECT c.id, c.historical_target_state, c.line_id, c.active_target_line_id FROM spec_change c WHERE c.system_id = $1 AND c.slug = $2 AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy')")
             .bind(params.system_id).bind(&params.slug).fetch_one(&self.db_pool).await
             .map_err(|e| McpError::internal_error(format!("failed to resolve spec change identity: {e}"), None))?;
+        if (historical_state == "UNCERTAIN" && active_target != Some(line_id)) || active_target.is_some_and(|target| target != line_id) {
+            return Err(McpError::invalid_request("workspace creation is blocked until the change target is owner-confirmed for the legacy workflow", None));
+        }
         let repository_changes = self.spec.list_repository_changes(params.system_id, &params.slug).await
             .map_err(|e| McpError::internal_error(format!("failed to read workspace scope: {e}"), None))?;
         if repository_changes.is_empty() {
