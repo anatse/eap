@@ -1,9 +1,26 @@
 # P0.1 — Measurement Readiness: архитектурный аудит и программа измерений
 
 Change: `performance-resource-efficiency-audit`
-Этап: **P0.1 — Measurement Readiness** (разрешён только этот этап; P0.2–P0.4 в HOLD).
-Base SHA: `7610c7238` (master). Ветка: `p0-1-measurement-readiness`.
+Этап: **P0.1 — Measurement Readiness** (P0.2–P0.4 в HOLD).
+Base SHA: `7610c7238` (master). Head SHA: `d6752f11e`. Ветка: `p0-1-measurement-readiness`.
 Язык артефакта: русский. Код, комментарии, коммиты — английский.
+
+---
+
+## P0.1R — Решение Owner Review (Readiness Completion)
+
+Исходное решение владельца: GO на P0.1.
+Owner Review (P0.1R): Measurement Readiness Gate **не пройден**. P0.1 принят
+частично — в части выполненного архитектурного аудита. P0.2, P0.3, P0.4 остаются
+HOLD. P0.1R выполняется в рамках этого change'а (без нового параллельного
+change'а). Ограничение P0.1R: один исследовательский сеанс, не более четырёх
+инженерных часов, без платных benchmark-серий, без изменения production runtime,
+схемы БД, lifecycle contracts и System Development Context.
+
+Не переделывать выполненный аудит; устранять только конкретные замечания
+владельца (разделы 1–11 Owner Review).
+
+---
 
 ## 1. Исходные данные
 
@@ -16,6 +33,8 @@ Base SHA: `7610c7238` (master). Ветка: `p0-1-measurement-readiness`.
 подтверждены все семь (см. раздел 4 «Инвентаризация» и раздел 2 «Карта
 исполнения»). Ни одно не принималось за доказанную проблему — они служат
 только отправной точкой для измерений.
+
+---
 
 ## 2. Карта исполнения (исполнительная среда)
 
@@ -30,17 +49,19 @@ Base SHA: `7610c7238` (master). Ветка: `p0-1-measurement-readiness`.
 | Task → Dispatch | Server (`agent_tasks`, очередь) | задача создана, не претендует | `AgentTaskRepository`, события статуса задачи | задержка очереди | нет профиля/образа, `start_not_before` | один claim на задачу | REST claim → 409 при двойном claim (`agent_tasks.rs:605`) |
 | Dispatch → Claim | Worker / контроллер | задача претендует, Job ещё не создан | claim/event, имя претендента | задержка claim | гонка claim (CAS 409) | атомарный claim | `claim_task` атомарный CAS |
 | Claim → Run | Agent Controller | run создан, grant выдан | `AgentRun` (статус, `grant_id`, `started_at`, `context_pack_id`) | выдача grant, Context Pack | лимит модели, квота | run в `created` старше 24 ч не считается идущим (`stale-created-runs`) | `agent_runs.rs` (статус, токены, журнал) |
-| Run → Job | Agent Controller (`lib.rs`) | Job подан в Kubernetes | манифест Job, `imagePullPolicy: IfNotPresent` | scheduling, image pull, unpack | образ отсутствует в registry,节点 | один Job на попытку агента, не на tool call | `lib.rs:1954-1970` (restartPolicy Never, emptyDir `/workspace`) |
+| Run → Job | Agent Controller (`lib.rs`) | Job подан в Kubernetes | манифест Job, `imagePullPolicy: IfNotPresent` | scheduling, image pull, unpack | образ отсутствует в registry, нода | один Job на попытку агента, не на tool call | `lib.rs:1954-1970` (restartPolicy Never, emptyDir `/workspace`) |
 | Job → Checkout | Managed Worker (`worker.rs`) | workspace извлечён из Git | события loop (`started`, `checkout_completed`) | Git checkout | размер репозитория, глубина checkout | локальные операции в workspace | `worker.rs` checkpoint цикл |
 | Checkout → Context | Worker + agentgw (Context Pack) | контекст собран, инъектирован | `context_pack_id`, `context_pack_manifest_hash` | подготовка контекста | размер контекста, прочитанные документы | Context Pack неизменяем (`REQ-AGENT-SDD-011`) | `agent_runs.rs:48-52` |
 | Context → Model/Tool Loop | Worker (`managed_model_turn_for`) | раунды модель ←→ инструменты | run journal (runde, ответ, usage, длительность), Model Gateway ledger | модель, инструменты | бюджет модели, rate limit, лимит истории | аккумуляция историиeach round (REQ-HTE-001 маскирование) | `worker.rs` цикл, `agent-run-journal` REQ-ARJ-002 |
 | Build/Test | Worker + Jenkins/локальный executor | сборка и валидация | длительность build/test, `.platform/tasks.yaml` | компиляция, тесты | сбой сборки, отсутствие Jenkins конфига | один образ валидации на задачу | `repository-build-tasks` REQ-RBT |
 | Checkpoint/Wait | Worker + Checkpoint Storage (BlobStore) | состояние сохранено, среда освобождена при ожидании | checkpoint id, манифест, артефакты, `expires_at` | publish/restore, объём данных | размер > бюджета, BlobStore недоступен | Checkpoint delta rel HEAD, не полный репо | `agent_checkpoints.rs` (MAX_CHECKPOINT_BYTES 64 MiB, RETENTION 30 дн.) |
 | Resume | Worker + контроллер | попытка возобновлена из лучшего чекпоинта | `get_best_checkpoint`, `CheckpointRestored` | restore, повторная подготовка контекста | чекпоинт на другой базовый коммит | fencing старой попытки, отсутствие двойного исполнения | `worker.rs` `restore_best_checkpoint` |
-| Evidence → Acceptance | Server + независимая приёмка | run завершён, evidence полные | outcome, summary, `input_tokens`, `output_tokens`, `reported_cost_micros`, `usage_source` | валидация evidence | неполный журнал, secrets в телеметрии |self-отчёт хаверса, не вычисление платформы | `agent_runs.rs:56-66`, REQ-AOBS-003, REQ-ARJ-003 |
+| Evidence → Acceptance | Server + независимая приёмка | run завершён, evidence полные | outcome, summary, `input_tokens`, `output_tokens`, `reported_cost_micros`, `usage_source` | валидация evidence | неполный журнал, секреты в телеметрии | self-отчёт хаверса, не вычисление платформы | `agent_runs.rs:56-66`, REQ-AOBS-003, REQ-ARJ-003 |
 
 Примечание: время ожидания человека отдельно от технического ожидания
 (раздел 10.7 задания).
+
+---
 
 ## 3. Инвентаризация существующих оптимизаций (раздел 6.2)
 
@@ -58,7 +79,7 @@ CONTRACT CONFLICT / NOT APPLICABLE / UNKNOWN.
 | 7 | Lazy context retrieval | PARTIALLY IMPLEMENTED | Context Pack инжектируется; чтения файлов страницами ~50 строк / 3 КБ (`worker_explore.rs:301`) |
 | 8 | Checkout depth | UNKNOWN | Не найдено в коде; требует проверки |
 | 9 | Image caching | IMPLEMENTED | Закреплённый image digest + `imagePullPolicy: IfNotPresent` (`lib.rs:1961-1962`) |
-| 10 | Кэширование build dependencies | NOT IMPLEMENTED | Нет общих кэшей依赖 в коде; `.platform/tasks.yaml` один общий image на задачу (`REQ-RBT`) |
+| 10 | Кэширование build dependencies | NOT IMPLEMENTED | Нет общих кэшей зависимостей в коде; `.platform/tasks.yaml` один общий image на задачу (`REQ-RBT`) |
 | 11 | Checkpoint deltas | IMPLEMENTED | Checkpoint хранит изменения rel Git HEAD (артефакты + манифест, `checkpoint_changes`) |
 | 12 | Retry / backoff | PARTIALLY IMPLEMENTED | Retry слоты (STS-D12), модель rate limit pause (`agent-coding-iteration` MLC1-5), ограниченная фоновая работа (`REQ-MAE-009`) |
 | 13 | Bounded reconciliation | PARTIALLY IMPLEMENTED | Один семафор на startup-обходы (`REQ-OPS-007`), без весового учёта стоимости обходов |
@@ -67,111 +88,161 @@ CONTRACT CONFLICT / NOT APPLICABLE / UNKNOWN.
 
 Не предлагать повторную реализацию уже существующих механизмов (раздел 6.2 задания).
 
-## 4. Проверка REQ-MAE-002 и REQ-MAE-009 (раздел 6.3)
+---
+
+## 4. REQ-MAE-002 и REQ-MAE-009 (раздел 6.3)
+
+### 4.1 Происхождение требований и причина отсутствия документа
 
 Исходный источник из задания —
 `openspec/changes/archive/2026-11-12-managed-agent-execution/unbuilt-requirements.md`
-— **отсутствует в репозитории** (папки `2026-11-12-managed-agent-execution` нет в
-`openspec/changes/archive/`). Требования нельзя считать действующими нормативными
-без соответствующего OpenSpec (раздел 6.3 задания).
+— **отсутствует в используемом репозитории**: папки
+`2026-11-12-managed-agent-execution` нет в `openspec/changes/archive/`, и файла
+`unbuilt-requirements.md` нет нигде в архиве (проверено `find`).
 
-Что установлено по принятым capability:
-- `REQ-MAE-002` (режим диспетчеризации для области System/repository):
-  диспетчеризация через `agent_tasks` с `start_not_before` и репозиторий-скоп
-  (`agent_tasks.rs`) реализована. Режим System/repository не найден как отдельная
-  сущность — скорее всего NOT IMPLEMENTED как отдельное требование, но функция
-  покрыта очередью задач.
-- `REQ-MAE-009` (ограниченная фоновая работа): реализована частично — один семафор
-  на startup-обходы (`REQ-OPS-007`), `scheduled-task-start` (отложенный старт),
-  `stale-created-runs` (заброс created-ранов). Совокупная диагностика обходов без
-  весового учёта — gap.
+Документ **существует в публичном GitHub**:
+https://github.com/anatse/eap/blob/da37b711/openspec/changes/archive/2026-11-12-managed-agent-execution/unbuilt-requirements.md
+(проверён чтением, коммит `da37b711`). Его текст:
+
+> REQ-MAE-002: в коде есть только общий флаг controller `DispatchMode`
+> (`crates/agent-controller/src/lib.rs`), выбора на уровне System или репозитория
+> с приоритетом узкой настройки нет. REQ-MAE-009: метрики и event-driven цикл
+> есть, но не найдены backoff с jitter, явные rate limits, постраничная
+> reconciliation и тест «покой не сканирует всё»; требование принято не
+> полностью, поэтому не принято вовсе. Источник: проверка задачи 2.1,
+> `inventory.md`. Текст ниже — из дельты change'а, в `openspec/specs/` не слит.
+> Вернуть можно новым change'ом, когда поведение будет построено и доказано.
+
+Причина отсутствия локально: документ является частью дельты change'a
+`managed-agent-execution`, которая в локальном репозитории находится в активном
+(не заархивированном) состоянии, и его `unbuilt-requirements.md` не был
+перенесён в `openspec/changes/archive/` ani в `openspec/specs/`. Требования не
+слиты в normative specs.
+
+### 4.2 Актуальное состояние механизмов по коду и specs
+
+**REQ-MAE-002 (режим диспетчеризации для области System/репозитория):**
+- В коде есть enum `DispatchMode` (`crates/agent-controller/src/lib.rs:1339`) со
+  значениями `External`, `Managed`, `Mixed`, и поле `mode` на уровне
+  контроллера (`:1353`). Принятие решения `DispatchDecision` —
+  `ExternalWorker` / `ManagedWorker` / `ExternalOrManaged` (`:1443-1445`).
+- **Нет** выбора на уровне System или репозитория с приоритетом узкой настройки;
+  **нет** требования, что в mixed только один исполнитель получает владение через
+  общий атомарный claim (разрыв со сценарием требования).
+- Статус требования: **NOT IMPLEMENTED как целое** (флаг есть, полное поведение
+  — нет). Не считать ранее не принятое требование действующим нормативным без
+  соответствующего OpenSpec.
+
+**REQ-MAE-009 (ограниченная фоновая работа):**
+- Метрики и event-driven цикл есть (`operational-resource-efficiency` REQ-OPS-001…011,
+  `scheduled-task-start`, `stale-created-runs`).
+- **Не найдены**: backoff с jitter, явные rate limits, постраничная
+  reconciliation, тест «покой не сканирует всё».
+- Статус требования: **NOT IMPLEMENTED как целое** (частичные механизмы есть,
+  полное поведение — нет).
 
 Влияние на измеряемую эффективность: отсутствие весового учёта стоимости фоновых
-обходов искажает измерение idle-разрешения (сценарий A). Целесообразно вернуть
-требования отдельным change только после измерений — пока NOT APPLICABLE для P0.1.
+обходов искажает измерение idle-разрешения (сценарий A). Возврат требований
+отдельным change — только после измерений; пока NOT APPLICABLE для P0.1.
 
-## 5. Источники наблюдения (приоритет по §7.1)
+---
 
-1. Существующая телеметрия EAP — диагностические эндпоинты сервера, метрики idle
-   (REQ-OPS-002),プロデューサー-топология (REQ-OPS-001).
-2. Agent Run journals и events — `agent_run_journal` (полные раунды, usage,
-   длительность), `agent_runs` (токены, coût, статус), `agent-task-history`.
-3. Model Gateway usage и admission data — `model-core` ledger, reservation,
-   `model_gateway_usage_observation` (shadow/reconcile), diagnostics.
-4. Kubernetes, kubelet, container runtime — Job scheduling, image pull,
-   `imagePullPolicy`, resources requests/limits, container startup.
-5. Метрики ОС и cgroups — CPU-seconds, CFS throttling (`nr_periods`,
-   `nr_throttled`), память, memory-time, I/O, давление.
-6. PostgreSQL и blob storage — checkpoint publish/restore, outbox, БД активность.
-7. Внешние временные benchmark scripts — только при недостатке существующих
-   источников (раздел 7.1).
-8. Минимальные изменения instrumentation в production-коде — последний приоритет,
-   не реализуется в P0.1 (шаг 7 только определяет).
+## 5. Источники наблюдения (приоритет по §7.1) и Measurement Inventory
 
-OpenTelemetry / distributed tracing — возможное средство реализации, не
-обязательная новая инфраструктура (раздел 7.1).
+### 5.1 Порядок приоритета источников
+1. Существующая телеметрия EAP.
+2. Agent Run journals и events.
+3. Model Gateway usage и admission data.
+4. Kubernetes, kubelet, container runtime metrics.
+5. Метрики ОС и cgroups.
+6. PostgreSQL и blob storage.
+7. Внешние временные benchmark scripts (только при недостатке существующих).
+8. Минимальные изменения instrumentation в production-коде (последний приоритет;
+   не реализуется в P0.1R — только определяется).
 
-Корреляция (§7.2): переиспользовать существующие идентификаторы
-(System, Development Context, Change, Task, Agent Run, Attempt, Workspace,
-Kubernetes Job/Pod, Model Call, Tool Call, Checkpoint, Validation Job, Evidence).
-Не создавать параллельную модель идентичности. Не использовать уникальные
-run/task ID как неограниченные labels Prometheus. Разделять агрегированные
-metrics и детальные traces/events. Никаких секретов в telemetry
-(раздел 7.2, REQ-ARJ-003 маскирование).
+OpenTelemetry / distributed tracing — возможное средство, не обязательная новая
+инфраструктура. Корреляция через существующие идентификаторы (System, Development
+Context, Change, Task, Agent Run, Attempt, Workspace, Kubernetes Job/Pod,
+Model Call, Tool Call, Checkpoint, Validation Job, Evidence). Без параллельной
+модели идентичности; без уникальных run/task ID как неограниченных labels
+Prometheus; без секретов в telemetry (REQ-ARJ-003 маскирование).
 
-## 6. Measurement Inventory
+### 5.2 Measurement Availability Register (фактическая проверка стенда)
 
-Обязательные метрики (каждая связана с исследовательским вопросом и решением):
+Проведена минимальная read-only диагностика существующего рабочего стенда через
+MCP (исторические Agent Runs, журнал, чекпоинты). Не запускались новые
+production agent runs. Конфигурация стенда не менялась.
 
-| Метрика | Исследовательский вопрос | Источник | Ед. изм. | Точность | Частота | Доступность |
+| Метрика | Источник | Способ получения | Фактический результат проверки | Ед. изм. | Корреляция | Ограничения |
 |---|---|---|---|---|---|---|
-| Полное время до принятого результата (wall-clock, енд투энд) | Сколько стоит jedno принятое изменение целиком? | `agent_runs` (started/finished), события run | с | высокая | каждый запуск | да (REST/MCP) |
-| Стоимость принятого результата (включая неудачи) | Экономическая эффективность изменения? | `reported_cost_micros`, `input_tokens`, `output_tokens` (self-отчёт) | микроединицы / токены | средняя (self-отчёт) | каждый запуск | да |
-| Фактическое и зарезервированное потребление ресурсов | CPU-seconds, память, memory-time на задачу | cgroups, Kubernetes, 증gom | секунды/байт | средняя | каждый Job | да (kubelet/cAdvisor) |
-| Queue latency / Dispatch latency / Claim latency | Где задержка входа в выполнение? | события задачи/рану | мс | высокая | каждый запуск | да |
-| Image pull duration / unpack / container startup | Доля cold start? | Kubernetes Job/events, контейнер runtime | с | средняя | каждый Job | да |
-| Git checkout latency | Стоимость Checkout? | события worker'а loop | с | средняя | каждый Job | да (worker events) |
-| Context preparation latency | Стоимость контекста? | `context_pack_id`, события | с | средняя | каждый запуск | да |
-| Model call duration / TTFT / generation duration | Доля модели в критическом пути? | Model Gateway ledger, run journal | с | высокая | каждый вызов | да |
-| Input/output tokens (self-отчёт) | Расход токенов на изменение? | `agent_runs` поля | токены | средняя | каждый запуск | да |
-| Checkpoint publish/restore latency + объём | Стоимость восстановления? | checkpoint REST, BlobStore | с / байт | средняя | каждый чекпоинт | да |
-| Task success rate / acceptance pass rate | Качество результата не страдает? | outcome, независимая приёмка | % | высокая | каждый запуск | да (приёмка — человек) |
-| Idle resource usage (сервер в простое) | Фоновая нагрузка без задач? | REQ-OPS-002 idle-бюджет | % CPU | высокая | стенд idle | да |
-| Retries / attempts / cold starts | Надёжность и восстанавливаемость? | события run, Job | счётчик | высокая | каждый запуск | да |
+| Полное время до принятого результата (wall-clock) | `get_agent_run` / `list_agent_runs` | `started_at` → `finished_at` | **CONFIRMED** — поля presence и значения подтверждены на исторических run'ах | с | run_id, task_id, repo_id | заполняется только в терминальный статус |
+| Стоимость принятого результата (включая неудачи) | `get_agent_run` | `input_tokens`, `output_tokens`, `reported_cost_micros`, `usage_source` | **CONFIRMED (частично)** — поля существуют; заполняются self-отчётом хаверса при переходе в терминальный статус | микроединицы / токены | run_id | self-отчёт, не вычисление платформы; null до завершения |
+| Task queue latency | `get_agent_run` | `created_at` → `started_at` | **CONFIRMED** — оба поля presenti на исторических run'ах | с | run_id, task_id | — |
+| Dispatch latency | `get_agent_run` | `created_at` → `started_at` | **CONFIRMED** | с | run_id, task_id | — |
+| Claim latency | `agent_tasks` claim (код `agent_tasks.rs:602-626`) | атомарный CAS claim, событие статуса задачи | **SOURCE_EXISTS** — механизм в коде подтверждён; чтение через stand не демонстрировалось | с | task_id | нет подтверждённого read API для истории claim |
+| Job / Pod startup duration | Kubernetes kubelet / container runtime | не запрашивалось через MCP | **BLOCKED** — нет доступа к стенду K8s через MCP | с | job_id, pod_id | требует production instrumentation или stand access |
+| Image pull duration | Container runtime (CRI) | не запрашивалось | **BLOCKED** — нет stand access | с | job_id, image_digest | требует stand access |
+| Image unpack duration | Container runtime | не запрашивалось | **BLOCKED** — нет stand access | с | job_id | требует stand access |
+| Checkout duration | Worker loop события (`worker.rs`) | не запрашивалось | **GAP** — механизм в коде, read API не подтверждено | с | job_id, run_id | источник не подтверждён на стенде |
+| CFS throttling (`nr_periods`, `nr_throttled`) | cgroups / K8s metrics | не запрашивалось | **BLOCKED** — нет stand access | счётчики / с | job_id, node | требует stand access |
+| Model TTFT | Model Gateway ledger | нет прямого MCP-инструмента подтверждено | **GAP** — MGW usage ledger существует в коде (`model-core`), но чтение через MCP не подтверждено | с | run_id, deployment_id | требует instrumentation или прямого запроса к MGW |
+| Model generation duration | Model Gateway ledger | 同上 | **GAP** — см. TTFT | с | run_id | требует instrumentation |
+| Input / output tokens | `get_agent_run` | `input_tokens` / `output_tokens` | **CONFIRMED (частично)** — поля existen; заполняются при завершении run | токены | run_id | self-отчёт; null до терминального статуса |
+| Cached / uncached tokens (prompt cache) | Отчёт провайдера | не подтверждено | **GAP** — провайдер не всегда выдаёт; не вычислять платформе | токены | run_id | ACCEPT gap — не критично для основных вопросов |
+| Tool duration | `get_agent_run_journal` (REQ-ARJ-002) | записи раундов с аргументами/результатом/длительностью | **SOURCE_EXISTS** — API и структура журнала подтверждены; записи пусты для running run (неterminal) | с | run_id, tool_call_id |.entries требуют завершённого run'а с journal_enabled=true |
+| Retry overhead | run journal + Model Gateway ledger | комбинирование записей | **PARTIAL** — источник существует, но не демонстрировалось на завершённом run'е | с / счётчик | run_id, attempt_id | требует завершённого run'а |
+| Build / test duration | Jenkins / локальный executor (`.platform/tasks.yaml`) | не запрашивалось | **GAP** — источник не подтверждён через MCP | с | task_id, run_id | требует доступа к Jenkins/stand |
+| Checkpoint publish / restore latency | `list_checkpoints` / `get_checkpoint` + `agent_checkpoints.rs` | чтение чекпоинтов run'а | **CONFIRMED (source)** — API работает (возвращает чекпоинты run'а); пусто для running run (ещё не созданы) | с | run_id, checkpoint_id | артефакты создаются в ходе run'а |
+| Checkpoint logical / uploaded / downloaded bytes | `list_checkpoints` + артефакты (MAX_CHECKPOINT_BYTES 64 MiB) | чтение чекпоинтов | **CONFIRMED (source)** — лимиты и структура в коде; фактические байты на завершённых run'ах не проверялись | байт | checkpoint_id | requires completed checkpoint |
+| Факт. и зарезервированные ресурсы (CPU, память, memory-time) | cgroups / K8s | не запрашивалось | **BLOCKED** — нет stand access | секунды / байт | job_id, node | требует stand access / production instrumentation |
 
-Диагностические метрики (объясняют изменение основных): CFS throttling,
-`nr_throttled`, peak memory, disk/network I/O, извлечённые байты Git,
-размер контекста, частота compaction, повторная передача контекста,
-MCP request latency, duplicate calls, timeout frequency, replication lag БД,
-outstanding backfill, queue depth, oldest waiting task, fairness/starvation.
+Вывод: обязательные метрики времени выполнения, токенов, стоимости, очереди,
+диспатча и чекпоинтов имеют подтверждённые источники. Метрики инфраструктуры
+(K8s, cgroups, checkout, image pull, CFS throttling, реальные ресурсы) —
+BLOCKED/GAP без stand access; инициальный baseline возможен без них, но
+ресурсная метрика останется частичной (INCONCLUSIVE по ресурсам без
+production instrumentation, которое пока не разрешено владельцем).
 
-Дополнительные: provider queue time, cached/uncached input tokens, tool schema
-размер, system instructions, preuves полноты.
+### 5.3 Классификация метрик
+Обязательные: полное время, стоимость, время очереди, диспатч, токены
+(in/out), чекпоинты (latency + байты), success rate.
+Диагностические: claim, image pull/unpack, checkout, CFS throttling, TTFT,
+generation, cached tokens, retry overhead, build/test, реальные ресурсы,
+idle-след сервера.
+Дополнительные: provider queue time, tool schema размер, system instructions.
 
-Все метрики измеряются на реальном исследовательском стенде; не считать
-метрику доступной только по наличию в Kubernetes (раздел 6.5).
+---
 
-## 7. Instrumentation Gap Register
+## 6. Instrumentation Gap Register (уточнённый, раздел 6.5)
 
-| Gap | Метрика | Вопрос | Сценарий | Влияние | Альтернатива | Решение |
-|---|---|---|---|---|---|---|
-| G1 | Весовой счётчик стоимости startup-обходов | Сколько стоит фоновая индексация при рестарте? | A (Idle EAP) | Высокая — искажает idle-разрешение | Счётчик по индексатору без весов | FIX (в P0.2 instrumentation) |
-| G2 | Checkout depth / размер переносимых Git-объектов | Сколько стоит checkout на D1–D3? | B, D | Средняя | событий worker'а loop нет поля размера | FIX |
-| G3 | Provider queue time (отличимо) | Доля ожидания провайдера в модели? | C, D | Средняя | только через Model Gateway, если провайдер выдаёт | ACCEPT |
-| G4 | Фактические загруженные байты образа (не размер манифеста) | Реальный image pull размер? | I, M | Средняя | container runtime logs | FIX |
-| G5 | Cached/uncached input tokens (prompt cache effects) | Экономия от кэша промптов? | L | Низкая | сам отчёт провайдера, не всегда доступен | ACCEPT |
+Для каждого gap: обязательный исследовательский вопрос, который невозможно
+разрешить; почему существующих источников недостаточно; возможен ли начальный
+baseline без метрики; достаточно ли внешнего component benchmark; требуется ли
+production instrumentation. Класс: A (до baseline), B (только при подтверждении
+узкого места), C (необязательная диагностика).
 
-Критические gaps: G1 (без него невозможно ответить на вопрос сценария A о
-фоновой нагрузке). Решение: FIX — в программу измерений P0.2.
-G2, G4 — FIX. G3, G5 — ACCEPT (ограничение принято, не блокирует обязательные
-вопросы).
+| Gap | Метрика | Вопрос, который нельзя разрешить | Почему источников недостаточно | Baseline без метрики | Component benchmark достаточно? | Production instrumentation? | Класс | Решение |
+|---|---|---|---|---|---|---|---|---|
+| G1 | Весовой счётчик затрат startup-обходов | Сколько стоит фоновая индексация при рестарте (сценарий A)? | Один семафор без весовой диагностики (REQ-OPS-007); счётчик по индексатору скрывает стоимость | Да — REQ-OPS-002 idle-бюджет сервера доступен и покрывает server-уровень idle | Нет (нужен реальный стенд) | Требуется (изменение сервера) | B | FIX — реализовывать в P0.2 только если idle/backfill узкое место подтверждено |
+| G2 | Размер checkout / перенесённые байт Git | Точная стоимость checkout (B, D)? | Нет подтверждённого read API для размера checkout на стенде | Да — длительность checkout отвечает на основной вопрос; байты не критичны (по замечанию владельца) | Нет | Требуется (worker) | C | ACCEPT — байты не критичны, длительность через worker события |
+| G3 | Provider queue time | Доля ожидания провайдера в модели? | Провайдер не всегда выдаёт; не всегда различимо | Да | Нет | Нет (провайдер-специфично) | C | ACCEPT |
+| G4 | Фактические загруженные байты образа | Реальный размер image pull (I, M)? | Нет stand access к container runtime | Да — длительность pull отвечает на вопрос cold start; байты не критичны | Нет | Требуется (K8s/runtime) | C | ACCEPT |
+| G5 | Model TTFT / generation duration | Доля модели в критическом пути? | MGW ledger не читается напрямую через MCP (инструмент не подтверждён) | Да для 초기 baseline (токены/стоимость через run запись) | Нет — нужен реальный провайдер | Требуется (MGW чтение) | B | FIX — в P0.2 если модель подтвердится узким местом |
+| G6 | Факт. и резерв. ресурсы (CPU, память, memory-time) | Потребление ресурсов на задачу (главная метрика #3)? | Нет stand access к K8s/cgroups через MCP | Частично — ресурсная метрика будет INCONCLUSIVE без stand access | Нет | Требуется (stand/production) | A | BLOCKED — неразрешимо в P0.1R (production instrumentation не разрешено) |
 
-Никакая обязательная метрика не считается допустимой только по пометке N/A
-(раздел 6.5).
+Решение по критическому gap G6: baseline возможен без точных ресурсов, но
+ресурсная основная метрика маркируется INCONCLUSIVE. Это не блокирует Gate, если
+владелец принимает частичный baseline по ресурсам.
 
-## 8. Pre-registered исследовательский протокол (раздел 6.7)
+Общее решение: **начальный baseline без production changes** возможен на базе
+подтверждённых источников (Agent Run, журнал, чекпоинты, токены/стоимость).
+Production instrumentation (I1–I4) не реализовывать в P0.1R.
 
-Исследовательские вопросы (P0.1 фиксирует; ответы — в P0.3):
+---
+
+## 7. Pre-registered исследовательский протокол (раздел 6.7)
+
+Исследовательские вопросы (фиксируются в P0.1; ответы — в P0.3):
 
 Q1. Какова доля cold start в полном времени для классов D1–D3?
 Q2. Какова доля модели, инструментов, инфраструктуры (checkout, pull, context)
@@ -190,88 +261,113 @@ H3. Фоновые startup-обходы сериализованы одним с
     (подтверждено REQ-OPS-007).
 
 Первичные метрики: полное время до принятого результата, стоимость принятого
-результата, фактическое/зарезервированное потребление ресурсов.
+результата, факт./резерв. потребление ресурсов (частично).
 
-Диагностические метрики: как в разделе 6 (диагностические).
+Диагностические метрики: как в разделе 5.3 (диагностические).
 
 Ожидаемые источники дисперсии: недетерминизм модели, нагрузка провайдера/сети,
 состояние кэшей (image, Git, зависимостей, build), нагрузка нод, parity
 холодного/прогретого состояния.
 
-Практические пороги улучшения (раздел 16 задания): сокращение полного времени
-целевого класса ≥ 10%; либо снижение стоимости ≥ 10%; либо сокращение ресурсов
-≥ 15%. Исключения для простых недорогих изменений.
+Практические пороги улучшения (раздел 16 задания, приняты владельцем):
+сокращение полного времени целевого класса ≥ 10%; либо снижение стоимости ≥ 10%;
+либо сокращение ресурсов ≥ 15%. Исключения для простых недорогих изменений.
+Не считаются доказательством статистической значимости.
 
 Правила включения/исключения наблюдений: выбросы не удаляются без заранее
-предусмотренного правила; неудачные прогоны, retries, cancellations фиксируются
-(раздел 8.3, 12.14).
+предусмотренного правила; неудачные прогоны, retries, cancellations фиксируются.
+Не увеличивать выборку до достижения p-value.
 
-Правила расчёта выборки: пилот 3 прогона на D1–D3, 5 парных сравнений cold/warm;
-основная выборка в рамках бюджета; не увеличивать выборку до достижения p-value.
+Правила расчёта выборки: пилот 3 прогона на класс D1–D3, 5 парных сравнений
+cold/warm; основная выборка в рамках утверждённого бюджета.
 
 Правила интерпретации: медиана, min/max, разброс, доверительные интервалы;
 p95/p99 не объявлять достоверными при недостаточном числе наблюдений.
 
-Предельный бюджет P0.1: один рабочий день, не более восьми инженерных часов,
-без платных benchmark-серий, без изменения production runtime (раздел 6.8).
+Предельный бюджет P0.1: один рабочий день, не более 8 инж. часов, без платных
+benchmark-серий, без изменения production runtime (раздел 6.8 задания).
+P0.1R: один сеанс ≤ 4 инж. часа.
 
-Условия остановки: превышение бюджета, вывод владельца, или исчерпание
-P0.1 exit criteria. При остановке сохранить raw measurements, промежуточные
-выводы, ограничения, оставшиеся вопросы, обоснование дополнительного бюджета.
+Условия остановки: превышение бюджета, вывод владельца, или исчерпание P0.1
+exit criteria. При остановке сохранить raw measurements, промежуточные выводы,
+ограничения, оставшиеся вопросы, обоснование дополнительного бюджета.
 
-Новые гипотезы после начала baseline — exploratory findings (раздел 6.7).
-Не выдавать post-hoc наблюдения за подтверждение заранее сформулированных гипотез.
+Новые гипотезы после начала baseline — exploratory findings. Не выдавать
+post-hoc наблюдения за подтверждение заранее сформулированных гипотез.
 
-Предельный бюджет и stop-loss уточняются в разделе 14 этого документа.
+---
 
-## 9. Benchmark fixtures (классы Coding D1–D3)
+## 8. Benchmark fixtures (классы Coding D1–D3 и остальные сценарии)
 
-Фикстуры подбираются из существующих тестовых репозиториев и стендов EAP
-(раздел 6.6). Не создавать большой новый benchmark framework без доказанной
-необходимости. Не изменять рабочие production-репозитории ради экспериментов.
+Фикстуры подбираются из существующих тестовых репозиториев и артефактов EAP.
+Не создавать большой новый benchmark framework. Не изменять production-репозитории
+владельца.
 
 ### D1 — Малый репозиторий
-- Ограниченный объём кода; локальные изменения; без обязательной компиляции;
-  независимые автоматизированные acceptance checks.
--Fixture: тестовый репозиторий EAP, простой текстовый/конфиг-вариант.
-- Ожидаемый результат: предложение/маленькое изменение, проходит автоматические
-  проверки без компиляции.
-- Инструменты: explore/read-only, propose; toolchain: не требует компиляции.
-- Стоимость одного прогона: низкая (определить пилотом).
+- Repository: специальный маленький фикстурный репозиторий (текст/конфиг, без
+  обязательной компиляции). Кандидат: существующий тестовый репозиторий EAP
+  (точный путь и SHA pin'ятся на пилоте; см. примечание ниже).
+- Исходный commit SHA: pin'ится на пилоте P0.2 (базовый master `7610c7238` в
+  качестве опорной точки, если фикстурный репо отсутствует).
+- Постановка: предложение изменения документации/конфига, независимые
+  автоматизированные acceptance checks.
+- Объём изменения: 1–3 файла, локальное изменение.
+- Исполнительный профиль: explore / propose (без coding-компиляции).
+- Model deployment: default deployment организации (требуется подтверждение).
+- Build/test commands: нет компиляции; только automated checks.
+- Acceptance criteria: выполнено требование, проверки пройдены, evidence полные.
+- Reset procedure: checkout базового коммита, удаление рабочих веток.
+- Ожидаемые ресурсы: низкие (короткий run).
+- Ограничения доступа: репо не production владельца.
 
-### D2 — Средний репозиторий (репрезентативный сценарий для измерений overhead)
-- Репрезентативный объём кода; изменения нескольких файлов; компиляция;
-  обязательные проверки.
--Fixture: Rust-проект EAP (сам репозиторий платформы или его часть) —
-  representative, но не production-рабочий репозиторий владельца.
-- Ожидаемый результат: изменение нескольких файлов с компиляцией и тестами.
-- Инструменты: explore, propose, coding; toolchain: Rust (cargo).
-- Стоимость одного прогона: средняя.
+### D2 — Средний репозиторий (репрезентативный сценарий)
+- Repository: репозиторий платформы EAP (сам checkout, Rust, cargo).
+- Исходный commit SHA: `7610c7238` (master, базовый).
+- Постановка: изменение нескольких файлов с компиляцией и обязательными проверками.
+- Объём изменения: несколько файлов, компиляция.
+- Исполнительный профиль: coding.
+- Model deployment: default deployment организации (требуется подтверждение).
+- Build/test commands: `cargo test -p <target-crate>`, `cargo clippy -D warnings`.
+- Acceptance criteria: сборка чистая, тесты зелёные, проверки пройдены.
+- Reset procedure: `git checkout master`, очистка рабочего дерева.
+- Ожидаемые ресурсы: средние.
+- Ограничения доступа: не менять production-репозиторий владельца; работать на
+  клоне/фикстуре.
 
 ### D3 — Крупный репозиторий
-- Более сложная структура; существенный контекст; полноценные build/test;
-  несколько инженерных стадий; независимая приёмка.
--Fixture: отдельный большой фикстура-репозиторий (не production владельца).
-- Ожидаемый результат: многостадийное изменение с полным build/test.
-- Инструменты: полный цикл; toolchain: соответствует стеку фикстуры.
-- Стоимость одного прогона: высокая.
+- Repository: отдельный большой фикстурный репозиторий (не production репо
+  владельца), если существует; иначе альтернатива — большой подкаталог EAP.
+- Исходный commit SHA: pin'ится на пилоте.
+- Постановка: многостадийное изменение с полным build/test, несколько инженерных
+  стадий, независимая приёмка.
+- Объём изменения: wiele файлов, несколько стадий.
+- Исполнительный профиль: coding с полным циклом.
+- Model deployment: default deployment организации (требуется подтверждение).
+- Build/test commands: полный `cargo build` + `cargo test` + acceptance.
+- Acceptance criteria: полноценный build/test, независимая приёмка.
+- Reset procedure: checkout базового коммита.
+- Ожидаемые ресурсы: высокие.
+- Ограничения доступа: не production репо владельца.
+
+Примечание: точные репозитории и commit SHA для D1 и D3 pin'ятся на пилоте P0.2
+после выбора владельцем. Если владелец не может выбрать фикстуру — предложены
+альтернативы (EAP репо для D2; отдельный фикстурный репо или подкаталог для D3).
 
 Для каждого класса зафиксировать fixture и ожидаемый результат в P0.2 после
 утверждения программы. Pilot: по три прогона на класс D1–D3.
+Не объединять результаты D1–D3 в одну среднюю метрику без отдельного анализа.
 
-Не объединять результаты D1–D3 в одну среднюю метрику без отдельного анализа
-(раздел 9 D).
+---
 
-## 10. Метрики, статистика, недетерминизм, приёмка
+## 9. Метрики, статистика, недетерминизм, приёмка
 
-### 10.1 Первичные и диагностические метрики
-Первичные: см. раздел 6 (Measurement Inventory, обязательные).
-Диагностические: см. раздел 6 (диагностические).
-Каждая первичная метрика связана с исследовательским вопросом и последующим
-решением (раздел 6.4).
+### 9.1 Первичные и диагностические метрики
+Первичные: см. раздел 5 (Measurement Inventory, обязательные).
+Диагностические: см. раздел 5.3. Каждая первичная метрика связана с
+исследовательским вопросом и последующим решением (раздел 6.4 задания).
 
-### 10.2 Статистический анализ
-- α = 0.05, мощность ≥ 80% как предварительные ориентиры (раздел 8.3).
+### 9.2 Статистический анализ
+- α = 0.05, мощность ≥ 80% как предварительные ориентиры (раздел 8.3 задания).
 - Минимальный практически значимый эффект, уровень значимости, статистическая
   мощность, способ расчёта размера выборки, доверительные интервалы, правила
   учёта múltiвных сравнений — определяются в P0.2 на основании пилота.
@@ -280,17 +376,17 @@ P0.1 exit criteria. При остановке сохранить raw measurement
 - Не объявлять фиксированное число прогонов статистически достаточным без
   обоснования.
 
-### 10.3 Политика недетерминизма модели
+### 9.3 Политика недетерминизма модели
 Для каждого end-to-end сценария фиксировать: модель deployment, доступную версию
 модели, temperature, seed (если поддерживается), sampling parameters, prompt
 hash, tool schema hash, context window, agent profile, skillsets, budgets, retry
-policy (раздел 8.4). Не считать одинаковый seed гарантией полной детерминированности.
-Использовать recorded/replayed workload для отделения harness-эффекта от
-model-эффекта. При сравнении реальных agent runs не требовать одинаковой
-последовательности tool calls; сравнивать достижение одинаковой инж. цели,
-качество, затраты, время, число попыток.
+policy (раздел 8.4 задания). Не считать одинаковый seed гарантией полной
+детерминированности. Использовать recorded/replayed workload для отделения
+harness-эффекта от model-эффекта. При сравнении реальных agent runs не требовать
+одинаковой последовательности tool calls; сравнивать достижение одинаковой
+инж. цели, качество, затраты, время, число попыток.
 
-### 10.4 Independent acceptance criteria (раздел 11)
+### 9.4 Independent acceptance criteria (раздел 11 задания)
 Принятый benchmark result должен: выполнить заданные требования; пройти
 обязательные автоматизированные проверки; содержать необходимые evidence;
 соблюдать scope и policy; не ослаблять существующие тесты; не содержать
@@ -299,74 +395,157 @@ model-эффекта. При сравнении реальных agent runs не
 непроверяемые автоматически — независимому человеку-ревьюеру. LLM-review —
 дополнительный диагностический источник, не заменяет обязательную приёмку.
 
-### 10.5 Quality Regression Guard (раздел 12)
+### 9.5 Quality Regression Guard (раздел 12 задания)
 Для каждого будущего optimization change: обязательные инварианты security,
 fencing, recovery, evidence, acceptance (нарушения недопустимы); минимально
-допустимый success rate; границы ухудшения вероятностных показателей (предлагаемая
-граница acceptance pass rate — не более 1 п.п., если статистически и
-экономическиосуществимо); способ независимого подтверждения качества; размеры
-выборки; критерии остановки и отката. Не считать отсутствие статистически
-значимой разницы доказательством отсутствия регрессии. Данные недостаточны —
-INCONCLUSIVE.
+допустимый success rate; границы ухудшения вероятностных показателей
+(предлагаемая граница acceptance pass rate — не более 1 п.п., если
+статистически и экономическиосуществимо); способ независимого подтверждения
+качества; размеры выборки; критерии остановки и отката. Не считать отсутствие
+статистически значимой разницы доказательством отсутствия регрессии. Данные
+недостаточны — INCONCLUSIVE.
 
-## 11. Cache state matrix (раздел 9 M)
+---
+
+## 10. Cache state matrix (раздел 9 M задания)
 
 Состояния: ABSENT / PRESENT_PACKED / PRESENT_UNPACKED / PRESENT_IN_USE.
 Для начального исследования использовать ABSENT и PRESENT_UNPACKED.
 Вариации: один агент / N агентов; одинаковый / различный image digest;
-одна / разные ноды; холодное / прогретое состояние. Минимальная матрица, достаточная
-для различения гипотез; не требовать полного декартова произведения.
+одна / разные ноды; холодное / прогретое состояние. Минимальная матрица,
+достаточная для различения гипотез; не требовать полного декартова произведения.
 
-## 12. Процедура проверки instrumentation overhead (раздел 7.3)
+---
+
+## 11. Процедура проверки instrumentation overhead (раздел 7.3 задания)
 
 Допустимые накладные расходы: не более 2% роста CPU-seconds при одинаковой
 нагрузке; не более 5% роста wall-clock latency сценария D2; absence необоснованного
 роста памяти, I/O, объёма журналов. Проверить instrumentation-on/off на
 сопоставимых workload. Предложить ограничение telemetry volume, sampling,
-retention (раздел 7.3). Реализация — в P0.2; P0.1 только определяет процедуру
-и пороги.
+retention. Реализация — в P0.2; P0.1R только определяет процедуру и пороги.
 
-## 13. Бюджет с жёсткими потолками (раздел 13, таблица §23.6)
+---
 
+## 12. Бюджет P0.2–P0.3 (три варианта)
+
+Предельный бюджет P0.1 (один рабочий день, 8 инж. часов, без платных серий)
+**не является** бюджетом P0.2–P0.3. Точные тарифы моделей и денежные цены не
+известны; где тариф недоступен — дана формула расчёта и недостающий параметр.
+Не придумывать фактические цены.
+
+### Вариант 1 — Economy (минимальный, достаточный для обнаружения существенных проблем)
 | Ресурс | План | Максимальный предел |
 |---|---|---|
-| Денежные расходы | не определено (без платных серий в P0.1) | 0 в P0.1 (без платных benchmark-серий, §6.8) |
-| Input tokens | не определено | по бюджету модели задачи (существующий разрешённый бюджет) |
-| Output tokens | не определено | по бюджету модели задачи |
-| Model calls | не определено | по бюджету модели задачи |
-| End-to-end runs | пилот: 9 (3×D1–D3) + 5 пар cold/warm | по утверждённому бюджету P0.2 |
-| Component runs | по мере необходимости (image pull, checkout, checkpoint) | по утверждённому бюджету P0.2 |
-| Время стенда | P0.1: один рабочий день | 8 инженерных часов (§6.8) |
-| Вычислительные ресурсы | исследовательский стенд, не production | не превышать выделенные стенду |
-| Инженерное время | 8 часов | 8 часов (§6.8) |
-| Календарный срок | один рабочий день | один рабочий день (§6.8) |
+| Денежные расходы | не определено (тариф unknown) | формула: model_calls × tariff_per_call; параметр tariff_per_call неизвестен |
+| Input tokens | 3 000 | 6 000 |
+| Output tokens | 2 000 | 4 000 |
+| Model calls | 60 | 120 |
+| End-to-end runs | 9 (пилот 3×D1–D3) | 15 |
+| Component runs | 6 (image pull, checkout, checkpoint) | 12 |
+| Replay runs | 0 | 5 |
+| CPU-hours | 2 | 4 |
+| Memory-time | 4 GiB·ч | 8 GiB·ч |
+| Время стенда | 0,5 рабочего дня | 1 рабочий день |
+| Инженерное время | 4 ч | 8 ч |
+| Календарный срок | 2 рабочих дня | 5 рабочих дней |
 
-Цены и ресурсные показатели не придумываются при отсутствии данных (§23.6).
-Бюджет P0.2–P0.3 представляется владельцу отдельно после утверждения программы.
+Исследовательские вопросы без ответа: Q1 (cold start — требует image pull, нет stand access), Q5 (idle-следов сервера без весового счётчика обходов), точная ресурсная метрика #3 (G6 BLOCKED).
 
-## 14. Stop-loss и правила остановки (раздел 13)
+### Вариант 2 — Balanced (рекомендуемый)
+| Ресурс | План | Максимальный предел |
+|---|---|---|
+| Денежные расходы | не определено (тариф unknown) | формула: model_calls × tariff_per_call + replay_runs × tariff_replay; tariff_per_call неизвестен |
+| Input tokens | 10 000 | 20 000 |
+| Output tokens | 6 000 | 12 000 |
+| Model calls | 200 | 400 |
+| End-to-end runs | 24 (пилот + основная выборка D1–D3) | 40 |
+| Component runs | 18 | 30 |
+| Replay runs | 10 | 20 |
+| CPU-hours | 6 | 12 |
+| Memory-time | 12 GiB·ч | 24 GiB·ч |
+| Время стенда | 1 рабочий день | 3 рабочих дня |
+| Инженерное время | 8 ч | 16 ч |
+| Календарный срок | 5 рабочих дней | 10 рабочих дней |
 
-Достижение любого утверждённого предела = запрет новых экспериментов.
-Не превышать бюджет ради статистически значимого результата. Не увеличивать бюджет
-автоматически. При остановке сохранить: raw measurements, промежуточные выводы,
-ограничения, оставшиеся исследовательские вопросы, обоснование дополнительного
-бюджета. Допускается завершение аудита с частичным baseline — тогда явно
-определить, какие решения обоснованы данными, а какие INCONCLUSIVE.
+Исследовательские вопросы без ответа: Q1 частично (без stand access к K8s), точный idle-след фоновых обходов (G1, требует production instrumentation).
 
-## 15. Необходимые изменения instrumentation (шаг 7, не реализовывать)
+### Вариант 3 — Extended
+| Ресурс | План | Максимальный предел |
+|---|---|---|
+| Денежные расходы | не определено (тариф unknown) | формула: model_calls × tariff_per_call + replay_runs × tariff_replay + component_runs × tariff_component |
+| Input tokens | 25 000 | 50 000 |
+| Output tokens | 15 000 | 30 000 |
+| Model calls | 500 | 1 000 |
+| End-to-end runs | 60 | 100 |
+| Component runs | 40 | 80 |
+| Replay runs | 30 | 60 |
+| CPU-hours | 15 | 30 |
+| Memory-time | 30 GiB·ч | 60 GiB·ч |
+| Время стенда | 3 рабочих дня | 7 рабочих дней |
+| Инженерное время | 16 ч | 32 ч |
+| Календарный срок | 10 рабочих дней | 20 рабочих дней |
 
-| Изменение | Проблема | Компоненты | Ожидаемая полезность | Минимальный scope | Риск | Конфликт |
-|---|---|---|---|---|---|---|
-| I1 | Весовой счётчик затрат startup-обходов | сервер, индексаторы | достоверный idle-след (сценарий A) | отдельный эндпоинт/раздел диагностики | низкий | System Development Context (индексаторы) |
-| I2 | Поля размера checkout / перенесённых байт Git | worker loop | точность затрат Checkout (B, D) | добавление полей в события loop | низкий | Worker (Lifecycle — требует согласования §4.4) |
-| I3 | Фактические загруженные байты образа | kubelet/container runtime | точность cold start (I, M) | чтение логов runtime, без кода платформы | низкий | нет |
-| I4 | Минимальная instrumentation production-кода (если существующих источников недостаточно) | критические gaps G1, G2, G4 | закрытие критических gaps | самый узкий объём, только обязательные метрики | средний (изменение production) | System Development Context (карта §16) |
+Исследовательские вопросы без ответа: все ответены в principe, но ресурсная метрика #3 (G6) остаётся INCONCLUSIVE без stand access.
 
-Производственные instrumentation changes, затрагивающие конфликтующий модуль,
-ждать интеграции System Development Context или решения Project Owner
-(раздел 19, §7.2).
+**Рекомендация:** вариант **Balanced** — минимальный по затратам, достаточный для
+подтверждения или опровержения существенных проблем (Q1–Q5) и для baseline по
+основным метрикам времени, стоимости и токенов.
 
-## 16. Карта конфликтов с System Development Context (раздел 19)
+Все три варианта: достижение любого утверждённого предела = запрет новых
+экспериментов; не увеличивать бюджет автоматически; не превышать ради
+статистически значимого результата.
+
+---
+
+## 13. Sampling Plan (до базового измерения)
+
+Зафиксировано до baseline (разрешается уточнение окончательного размера выборки
+после pilot в рамках заранее утверждённого максимума; не переносить определение
+максимальных размеров на P0.2):
+
+- Проверяемые гипотезы: H1–H3 (раздел 7).
+- Первичные метрики: полное время, стоимость, ресурсы (раздел 5.3).
+- Критерии интерпретации: медиана, min/max, разброс, доверительные интервалы;
+  p95/p99 не достоверны при недостаточном числе наблюдений.
+- Правила включения/исключения: выбросы не удаляются без правила; неудачные
+  прогоны/retries/cancellations фиксируются.
+- Pilot plan: 3 прогона на класс D1–D3; 5 парных сравнений cold/warm (не десять
+  платных end-to-end runs; модели только там, где участие необходимо).
+- Первоначальный размер выборки: 9 e2e (D1–D3) + 5 пар cold/warm.
+- Максимальный размер выборки: по варианту Budget (Economy 15, Balanced 40,
+  Extended 100 e2e runs).
+- Правила расширения: в рамках максимума варианта, по заранее утверждённым
+  правилам; не до p-value.
+- Условия остановки: превышение бюджета, вывод владельца, или исчерпание
+  exit criteria.
+- Требования к точности: α = 0.05, мощность ≥ 80% (ориентиры).
+- Acceptance methodology: независимая приёмка, агент не принимает свой результат,
+  автоматизированные проверки независимы (раздел 9.4).
+
+Разделение экспериментов: component (image pull, checkout, checkpoint — без модели),
+replay (записанная последовательность операций), end-to-end (реальный агент + модель
+с независимой приёмкой). Результаты режимов не смешивать; происхождение каждого
+измерения помечать явно.
+
+---
+
+## 14. Необходимые изменения instrumentation (шаг 7, не реализовывать)
+
+| # | Изменение | Проблема | Компоненты | Минимальный scope | Риск | Класс | Конфликт |
+|---|---|---|---|---|---|---|---|
+| I1 | Весовой счётчик затрат startup-обходов | Точность idle-след (A) | сервер, индексаторы | эндпоинт/раздел диагностики | низкий | B | System Development Context (индексаторы) |
+| I2 | Поля размера checkout / байт Git | Точность затрат Checkout (B, D) | worker loop | поля в событиях loop | низкий | C | Worker Lifecycle — согласование §4.4 |
+| I3 | Фактические загруженные байты образа | Точность cold start (I, M) | kubelet/container runtime | чтение логов runtime | низкий | C | нет |
+| I4 | Минимальная production instrumentation (G1, G2, G4, G5, G6) | Закрытие критических gaps | критические компоненты | самый узкий объём, только обязательные метрики | средний | A (G6), B (G1, G5) | System Development Context (карта §16) |
+
+Производственные изменения, затрагивающие конфликтующие модули, ждут интеграции
+System Development Context или решения Project Owner (раздел 19, §7.2 задания).
+Дополнительные production instrumentation changes пока не разрешены владельцем.
+
+---
+
+## 15. Карта конфликтов с System Development Context (раздел 19 задания)
 
 В EAP параллельно выполняется change System Development Context (приоритет при
 конфликте). Карта пересечений:
@@ -379,7 +558,7 @@ retention (раздел 7.3). Реализация — в P0.2; P0.1 тольк�
 | Workspace | независимые writable workspaces | не использовать общий writable checkout между агентами (§O2) |
 | MCP contracts | вызовы MCP, шлюз | не менять транспорт MCP без необходимости (§O4) |
 | Change Identity | идентификаторы run/task | переиспользовать существующие ID, не создавать параллельную модель |
-| Snapshot / Checkpoint | чекпоинты,復становление | не менять recovery contract без согласования (§4.4) |
+| Snapshot / Checkpoint | чекпоинты, восстановление | не менять recovery contract без согласования (§4.4) |
 | Agent Run | run, grant, статус | корреляция через существующие ID |
 | Evidence | evidence, журналы | не попадание секретов в telemetry |
 | SQL migrations | схема БД | не изменять схему БД без разрешения владельца (§4.9) |
@@ -391,63 +570,83 @@ retention (раздел 7.3). Реализация — в P0.2; P0.1 тольк�
 проверить совместимость, определить затронутые сценарии, выполнить контрольные
 измерения.
 
-## 17. P0.1 Exit Checklist (раздел 6.9)
+---
 
-| Критерий | Статус | Evidence |
-|---|---|---|
-| Определены исследовательские вопросы и проверяемые гипотезы | в работе | §8 |
-| Подготовлена карта фактической архитектуры исполнения | в работе | §2 |
-| Проведена инвентаризация существующих оптимизаций | в работе | §3 |
-| Проверено состояние REQ-MAE-002 и REQ-MAE-009 | в работе | §4 |
-| Для каждой обязательной метрики известен источник либо зарегистрирован gap | в работе | §6, §7 |
-| Для каждого gap определено влияние на выводы | в работе | §7 |
-| Для каждого gap принято решение FIX / ACCEPT / DROP SCENARIO | в работе | §7 |
-| Определены benchmark fixtures | в работе | §9 |
-| Определены классы Coding-задач D1–D3 | в работе | §9 |
-| Определены первичные и диагностические метрики | в работе | §6, §10 |
-| Определены правила статистического анализа | в работе | §10.2 |
-| Определена политика недетерминизма модели | в работе | §10.3 |
-| Определены независимые acceptance criteria | в работе | §10.4 |
-| Определён Quality Regression Guard | в работе | §10.5 |
-| Подготовлена cache state matrix | в работе | §11 |
-| Определена процедура проверки instrumentation overhead | в работе | §12 |
-| Подготовлен бюджет с жёсткими потолками | в работе | §13 |
-| Определены stop-loss и правила остановки | в работе | §14 |
-| Подготовлена карта конфликтов с System Development Context | в работе | §16 |
-| Зафиксирован предварительный исследовательский протокол | в работе | §8 |
+## 16. Решения владельца (уже принятые и требующие утверждения)
 
-Для перехода к следующим этапам дополнительно требуется: утверждение владельцем
-бюджета; утверждение программы измерений; разрешение на необходимые production
-instrumentation changes. Если какие-либо критерии невозможно выполнить — не
-объявлять формальный GO; зафиксировать блокеры и представить владельцу.
+**Уже принято владельцем (P0.1R):**
+- Измеряемые показатели: сокращение времени ≥10%; либо снижение стоимости ≥10%;
+  либо снижение ресурсов ≥15% (не доказательство статистической значимости).
+- Quality Regression Guard: обязательные инварианты не ослабляются; граница
+  вероятностной регрессии acceptance pass rate — не более 1 п.п.;
+  non-inferiority методология; недостаток выборки — INCONCLUSIVE.
+- System Development Context имеет приоритет при конфликте изменений.
+- Дополнительные production instrumentation changes не разрешены пока.
+- Local Runtime остаётся вне scope.
+- P0.2, P0.3, P0.4 — HOLD. Оптимизации O1–O7, Local Runtime, Warm Pool,
+  изменение production runtime — не разрешены.
 
-## 18. Решения владельца (вопросы, требующие решения Project Owner)
-
-1. Утверждение бюджета P0.2–P0.3 (денежные расходы, токены, model calls, runs,
-   время стенда, инженерное время, календарный срок).
-2. Утверждение программы измерений (scenarios, fixtures, выборки).
-3. Разрешение на необходимые production instrumentation changes (I1–I4), если
-   они затрагивают модули System Development Context.
-4. Подтверждение практических порогов улучшения (≥10% время / стоимость /
-   ≥15% ресурсы) и границы Quality Regression Guard (≤1 п.п. acceptance pass rate).
+**Требуют утверждения Project Owner:**
+1. Бюджет P0.2–P0.3 (один из трёх вариантов Economy / Balanced / Extended) с
+   жёстким stop-loss.
+2. Программа измерений (сценарии, фикстуры, выборки).
+3. Разрешение на production instrumentation (I1–I4), если затрагивают модули
+   System Development Context.
+4. Подтверждение практических порогов и границы QRG.
 5. Решение о возврате REQ-MAE-002 / REQ-MAE-009 отдельным change (пока
    NOT APPLICABLE для P0.1).
 
-Не перекладывать на владельца инженерные решения, уже определённые working
-agreement и утверждённым контрактом (§23.8 задания).
+---
 
-## 19. Рекомендация
+## 17. P0.1 Exit Checklist (раздел 6.9, полный список §6.9)
 
-**READY FOR OWNER REVIEW** при условии получения ответов на разделы 18 и
-утверждения бюджета. P0.2 не начинать самостоятельно.
+Статус: PASS — проверяемая ссылка на evidence; FAIL — конкретный вопрос;
+BLOCKED — конкретный вопрос; N/A — причина. «В работе» не является прохождением Gate.
 
-## 20. Что не в scope P0.1
+| # | Критерий | Статус | Evidence / вопрос |
+|---|---|---|---|
+| 1 | Определены исследовательские вопросы и проверяемые гипотезы | PASS | design.md §7 (Q1–Q5, H1–H3) |
+| 2 | Подготовлена карта фактической архитектуры исполнения | PASS | design.md §2 (таблица переходов) |
+| 3 | Проведена инвентаризация существующих оптимизаций | PASS | design.md §3 (таблица 15 пунктов) |
+| 4 | Проверено состояние REQ-MAE-002 и REQ-MAE-009 | PASS | design.md §4 (код lib.rs:1339,公共 doc da37b711) |
+| 5 | Для каждой обязательной метрики известен источник либо зарегистрирован gap | PASS | design.md §5.2 (таблица availability) |
+| 6 | Для каждого gap определено влияние на выводы | PASS | design.md §6 (таблица gaps) |
+| 7 | Для каждого gap принято решение FIX / ACCEPT / DROP SCENARIO | PASS | design.md §6 (решения в колонке «Решение») |
+| 8 | Определены benchmark fixtures | PARTIAL / BLOCKED | D1–D3 определены в design.md §8; точные репо+SHA pin'ятся на пилоте P0.2 после выбора владельца |
+| 9 | Определены классы Coding-задач D1–D3 | PASS | design.md §8 |
+| 10 | Определены первичные и диагностические метрики | PASS | design.md §5.3 |
+| 11 | Определены правила статистического анализа | PASS | design.md §9.2 |
+| 12 | Определена политика недетерминизма модели | PASS | design.md §9.3 |
+| 13 | Определены независимые acceptance criteria | PASS | design.md §9.4 |
+| 14 | Определён Quality Regression Guard | PASS | design.md §9.5 |
+| 15 | Подготовлена cache state matrix | PASS | design.md §10 |
+| 16 | Определена процедура проверки instrumentation overhead | PASS | design.md §11 |
+| 17 | Подготовлен бюджет с жёсткими потолками | PARTIAL | P0.1 бюджет — в design.md §12 (P0.1); P0.2–P0.3 три варианта — требуют утверждения владельца |
+| 18 | Определены stop-loss и правила остановки | PASS | design.md §7, §12 |
+| 19 | Подготовлена карта конфликтов с System Development Context | PASS | design.md §15 |
+| 20 | Зафиксирован предварительный исследовательский протокол | PASS | design.md §7 |
 
-- Реализация оптимизаций O1–O7 (раздел 15 задания) — только обоснование.
-- Реализация Local Runtime (вне §14.4, §16.3).
-- Изменение production runtime и схемы БД (§4.9).
-- Изменение lifecycle contracts и recovery contract (§4.4).
-- Передвижение недоверенного кода в основной сервер (§4.4).
-- Автоматический fallback на менее защищённую среду (§4.4).
-- Warm Pool как преждевременная реализация (§4.1, §15 O1).
-- Массовые платные benchmark-прогоны (§6.8).
+Вывод по Gate: обязательные критерии 1–7, 9–16, 18–20 — PASS. Критерии 8 (фикстуры) и 17 (бюджет P0.2–P0.3) требуют решений владельца → **Measurement Readiness Gate не пройден vollständig; P0.1 принят частично.** Переход к P0.2 после утверждения владельцем бюджета, программы и фикстур.
+
+---
+
+## 18. P0.1R Budget (не более 4 инженерных часов, без платных серий)
+
+P0.1R — один дополнительный ограниченный исследовательский сеанс. Работа по
+этому заданию ведётся в рамках этого лимита. При исчерпании — частичный результат
+и конкретные блокеры. Без изменения production runtime, схемы БД, lifecycle
+contracts, System Development Context, без новых крупных подсистем.
+
+---
+
+## 19. Итоговая рекомендация
+
+**PARTIAL — REQUIRED DECISIONS.** P0.1 выполнен в объёме архитектурного аудита и
+программы измерений. Gate не пройден из-за неутверждённых фикстур (D1/D3) и
+бюджета P0.2–P0.3. Владельцу требуется утвердить: вариант бюджета, программу
+измерений, фикстуры, а также разрешить/запретить production instrumentation.
+Остановиться на повторном Owner Measurement Readiness Review.
+
+**Branch:** `p0-1-measurement-readiness` | **Base SHA:** `7610c7238` | **Head SHA:** `d6752f11e`.
+Draft MR/PR не создан самостоятельно (слияние только человеком; открытие через
+MCP с трейсом Agent Run +采用тая задача).

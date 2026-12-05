@@ -25,3 +25,27 @@
 
 Источник наблюдений не является доказательством проблемы: все факты выше —
 отправная точка для измерений P0.2–P0.3, а не обоснование оптимизаций.
+
+## Измерения, подтверждённые read-only диагностикой стенда (P0.1R)
+
+Проверено через MCP на рабочем стенде (исторические Agent Runs, журнал,
+чекпоинты). Не запускались новые production agent runs; конфигурация стенда не
+менялась. Базовый commit `7610c7238`; organisation `0411f04d-b91e-424a-96b5-e390ba24dcee`;
+репозиторий `b55623ed-10b1-414b-8985-3f8da06df039`.
+
+| Факт | Метод проверки | Результат |
+|---|---|---|
+| `get_agent_run` возвращает started_at / finished_at / created_at / updated_at | `get_agent_run(repo_id, run_id=26002e7a-…)` | CONFIRMED — поля presenti, значения заполнены на историческом run'е (status=running, gateway_mode=shadow, model_id=gpt-6.2-sol) |
+| `get_agent_run` возвращает input_tokens / output_tokens / reported_cost_micros / usage_source | `get_agent_run(...)` | CONFIRMED (частично) — поля existen; null до терминального статуса; self-отчёт хаверса |
+| `get_agent_run_journal` API и структура_entries | `get_agent_run_journal(repo_id, run_id=…)` | SOURCE_EXISTS — API возвращает `entries`; пусто для running run (неterminal) |
+| `list_agent_runs` исторические run'ы | `list_agent_runs(repo_id, limit=50)` | CONFIRMED — возвращает список run'ов с полной телеметрией |
+| `list_checkpoints` API | `list_checkpoints(repo_id, run_id=…)` | SOURCE_EXISTS — API работает, возвращает чекпоинты run'а (пусто для running run) |
+| `list_agent_profiles` по organization_id | `list_agent_profiles(organization_id=0411f04d-…)` | CONFIRMED — работает (вернул пустой список профилей) |
+| `DispatchMode` enum (External/Managed/Mixed) на контроллере | `crates/agent-controller/src/lib.rs:1339` | CONFIRMED — флаг существует; полное поведение REQ-MAE-002 (System/репо выбор, приоритет узкой настройки) — не реализовано |
+| Документ unbuilt-requirements.md (REQ-MAE-002/009) | webfetch github.com/anatse/eap@da37b711 | CONFIRMED — документ существует в публичном GitHub; отсутствует локально (архивная папка `2026-11-12-managed-agent-execution` не существует) |
+
+Не подтверждено через MCP (нет stand access): K8s/cgroups метрики (CFS throttling,
+image pull/unpack, checkout, фактические/резервные ресурсы), Model Gateway ledger
+через прямой MCP-инструмент, Jenkins build/test. Эти источники помечены BLOCKED /
+GAP в Measurement Availability Register (design.md §5.2).
+

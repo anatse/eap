@@ -157,11 +157,53 @@
 
 ## 10. Шаг 10 — P0.1 Exit Checklist
 
-- [ ] 10.1 Заполнить P0.1 Exit Checklist со статусами и ссылками на evidence
-  (раздел 6.9 задания; чек-лист в design.md).
-- [ ] 10.2 Представить компактный управленческий отчёт владельцу (раздел 23
-  задания): статус, подтвержденное, не подтвержденное, Measurement Readiness,
-  программа измерений, бюджет, изменения instrumentation, решения владельца,
-  Gate Checklist, рекомендация (READY FOR OWNER REVIEW / PARTIAL / BLOCKED).
-- [ ] 10.3 Остановиться на Owner Measurement Readiness Review. Не начинать
-  P0.2 без разрешения.
+- [x] 10.1 Заполнен P0.1 Exit Checklist со статусами и ссылками на evidence
+  (design.md §17). Статус: критерии 1–7, 9–16, 18–20 — PASS; критерии 8
+  (фикстуры) и 17 (бюджет P0.2–P0.3) требуют решений владельца → Gate не
+  пройден полностью; P0.1 принят частично.
+- [x] 10.2 Подготовлен компактный управленческий отчёт владельцу (раздел 23
+  задания) — в design.md §P0.1R (итоговая рекомендация: PARTIAL — REQUIRED DECISIONS).
+- [x] 10.3 Остановлено на Owner Measurement Readiness Review. P0.2 не начинать
+  без разрешения.
+
+## 11. P0.1R — Readiness Completion (Owner Review замечания 1–11)
+
+- [x] 11.1 Идентичность репозитория зафиксирована (design.md §P0.1R.1, proposal.md):
+  canonical dev repo `ssh://git@127.0.0.1:2233/unclaimed/enterprise-git-platform.git`
+  (origin); ветка `master`; base `7610c7238`; head `d6752f11e`; публичный GitHub
+  `anatse/eap` (`main`) не содержит эти коммиты; зеркалирование не менялось;
+  чужой feature `repository-mirrors` не затронут.
+- [x] 11.2 REQ-MAE-002 / REQ-MAE-009: происхождение документа установлено
+  (публичный GitHub da37b711; локально архивная папка отсутствует); состояние
+  механизмов по коду и specs зафиксировано (DispatchMode lib.rs:1339; часть
+  требований не реализована → NOT IMPLEMENTED как целое); требования не возвращены
+  в normative specs автоматически (design.md §4).
+- [x] 11.3 Минимальная read-only диагностика стенда проведена через MCP
+  (исторические Agent Runs, журнал, чекпоинты): Measurement Availability Register
+  заполнен с фактическими результатами проверки; BLOCKED/GAP отмечены там, где нет
+  stand access (K8s/cgroups/checkout/image pull/CFS throttling/ресурсы) (design.md §5.2).
+- [x] 11.4 Инструментационные gaps повторно классифицированы (классы A/B/C) и
+  решения FIX / ACCEPT / DROP SCENARIO уточнены (design.md §6); начальный baseline
+  без production changes обоснован.
+- [x] 11.5 Конкретные фикстуры D1–D3 и остальных сценариев подобраны с альтернативами
+  (design.md §8); точные репо+SHA pin'ятся на пилоте P0.2 после выбора владельца.
+- [x] 11.6 Pre-registration и Sampling Plan зафиксированы до baseline
+  (design.md §7, §13); максимальные размеры выборки не перенесены на P0.2.
+- [x] 11.7 Бюджет P0.2–P0.3: три варианта (Economy / Balanced / Extended) с
+  плановыми и максимальными пределами; рекомендован Balanced; формула расчёта
+  денежных расходов при неизвестном тарифе (design.md §12).
+- [x] 11.8 Решения владельца зафиксированы (принято и требующее утверждения)
+  (design.md §16).
+- [x] 11.9 Полный P0.1 Exit Checklist §6.9 со статусами PASS/FAIL/BLOCKED/N/A
+  и evidence ссылками (design.md §17).
+- [x] 11.10 Бюджет P0.1R: один сеанс ≤ 4 инж. часов, без платных серий и production
+  изменений (design.md §18).
+
+## 12. Подготовка к Draft MR/PR
+
+- [ ] 12.1 Ветка `p0-1-measurement-readiness` готова к открытию Draft MR/PR
+  (Head `d6752f11e`, base `7610c7238`).
+- [ ] 12.2 Открытие MR — через владельца/MCP с трейсом (Agent Run +采用тая задача);
+  слияние только человеком (не выполнять самостоятельно).
+- [ ] 12.3 С 작성ом MR соблюдать EAP write trace (adopt_spec_change / ensure_operations_change +
+  create_agent_run + propose_file_change с agent_run_id, repository_change_id, agent_task_id).
