@@ -392,4 +392,110 @@ stop-loss).
 - [ ] 19.10 Один платный managed Coding run — HOLD до: выбора варианта (A/B/C),
   тарифа для денежного потолка, согласования реальных лимитов, финального Owner GO.
 
+## 20. Dispatch & Harness Failure Analysis (Owner GO)
+
+- [x] 20.1 Безопасность: task `e5a11858` переведена в `in_progress` (claimed) через
+  `claim_task` → не в open-списке, авто-dispatch исключён. `cancel_task` требует
+  человека (Owner Action). Конфигурация benchmark сохранена.
+- [x] 20.2 Причина отсутствия dispatch — CONFIRMED: dispatch-offer SQL требует
+  skill tag `coding`/`explore`/`propose`/`agent:*`/`product-process-profile:*`;
+  у задачи `skill_tags` пусты → никогда не предлагалась. Это первый несостоявшийся
+  переход (eligibility), не controller liveness, не admission, не Job.
+- [x] 20.3 Минимальная read-only диагностика controller для владельца (namespace
+  `platform-dev`, deploy `agent-controller`, /healthz, env ENABLED/MODE/interval/
+  Kafka/бase URL; лидер-выборы через DB-аренды) — в evidence §2.
+- [x] 20.4 Статистика 30 showcase managed runs: 2 completed_with_MR, 11 waiting_human
+  (риск, не провал), 9 test_not_red, 5 recovery Job failed, 1 needs_clarification,
+  2 cancelled. Не экстраполировать; негативные тесты ≠ неудача агента.
+- [x] 20.5 Реальные test_not_red: «evidence test X was green before the edit» (7),
+  «write_test stage named no evidence test» (2); журнал — реальные правки + cargo test.
+- [x] 20.6 Карта Write Test/Prove Red (15 вопросов) — evidence §5. Red→green инвариант
+  сохранён; harness корректно отклоняет некачественный result.
+- [x] 20.7 Причины отказов с evidence/уверенностью: MODEL_CAPABILITY/instruction
+  (PROBABLE), TASK_DEFINITION (CONFIRMED), ENVIRONMENT_FAILURE recovery Job
+  (CONFIRMED), waiting_human (риск-гейт, CONFIRMED).
+- [x] 20.8 T1 fixture пригоден (showcase session-auth; baseline red по инспекции;
+  oracle `.platform/verify.yaml` отделён от evidence-теста; команды
+  `cargo test -p agent-showcase <name> -- --exact`). D2 сохранён для след. уровня.
+- [x] 20.9 T1 = Managed Coding without Advisor; benchmark-профиль отличается от
+  штатного (advisor off, max_attempts 1, image mwa-loc) — не эквивалентен.
+- [x] 20.10 Token budget: строгий stop-loss НЕ доказан (verify: приблизительная
+  квота, output cap провайдером не подтверждён; settle может превысить резерв).
+  Остаточный риск + варианты ограничения — evidence §9. Paid run HOLD.
+- [ ] 20.11 Минимальное действие для первого run: решение по остаточному риску бюджета;
+  создать dispatch-задачу со skill_tags ["coding"], open, без intent; capture-during-run.
+
+## 21. T1 Managed Coding run — выполнен (один, остановлен на waiting_human)
+
+- [x] 21.1 Безопасность: старый task `e5a11858` — `in_progress` (claimed, не dispatchable).
+  Новый единственный task `ec66b201-f590-4a7c-9f0f-bb2fcced57af`, `skill_tags:["coding"]`,
+  open.
+- [x] 21.2 Независимый baseline RED воспроизведён ДО запуска (reviewer cargo test:
+  `expired_session_is_rejected` FAILED, `current_session_is_accepted` ok; SHA
+  `dae69aa…`, oracle `.platform/verify.yaml` image `b07d31a0…`).
+- [x] 21.3 Dispatch состоялся: run `2df0fb10-7…`, attempt 1, latency ~4 с. НО выбран
+  **v73 + deepseek-v4-flash v11 (token_limit null) + advisor ON**, а не bench-профиль
+  → **отклонение от утверждённой конфигурации** (F9: controller feed не увидел новые
+  catalog-сущности). Это зарегистрировано; эксперимент не соответствует T1-bench.
+- [x] 21.4 Стадии пройдены (write_test→prove_red→plan→edit→verify rank2 tiers2→classify);
+  16 model calls, 18 tool calls, 1 advisor call; изменены `src/auth/session.rs`+`Cargo.lock`;
+  финал `is_valid = expires_at>=now` + evidence test `rejects_expired_session`.
+- [x] 21.5 Независимый acceptance на финальной реализации: **2 passed, 0 failed (GREEN)**.
+  Engineering Outcome PASS; Diagnostic Outcome FAIL (не bench-конфигурация).
+- [x] 21.6 Остановка на `waiting_human` (риск-гейт MEDIUM, auth-изменение) — по
+  stop-условию; не обходился. Запросить у владельца решение по риск-гейту.
+- [x] 21.7 Findings F5–F9 зарегистрированы (без реализации):
+  evidence §12.
+- [ ] 21.8 Корректный T1-bench требует: дождаться feed-синхронизации/подтверждения,
+  что dispatch выбирает `bench-calib-coding`, затем один run. Доп. прогоны — HOLD.
+
+## 22. T1-Observed review (Owner): advisor, F9a/F9b, risk-gate package
+
+- [x] 22.1 Advisor analysis: advisor-write_test (deepseek-v4-pro-0813), 231 tokens
+  (prompt 152 + completion 79), credit 0.06; совет совпал с реализованным
+  `rejects_expired_session`; ассоциация, не причинность. Config не менял.
+- [x] 22.2 F9a (Catalog Feed Propagation): server-side bench-сущности валидны
+  (созданы 17:23, dispatch 17:34); controller использовал снапшот/кэш feed без
+  bench (PROBABLE; selection_explanation/логи недоступны через MCP). Рестарт не
+  считать обязательным.
+- [x] 22.3 F9b (Execution Configuration Mismatch): нет pin runtime/deployment,
+  нет preflight до первого model call, нет блокировки fallback. Предложено
+  Execution Configuration Pinning & Dispatch Preflight (не реализовывать).
+- [x] 22.4 Risk-gate package владельцу (diff, REQ, equality semantics, RED/GREEN,
+  oracle неизменен, причина MEDIUM, действия после approval, attempts, доп. calls,
+  лимиты). Approval НЕ выполнял.
+- [x] 22.5 Safety: e5a11858 in_progress (claimed, не eligible); ec66b201 in_progress,
+  run waiting_human, attempt 1, новых eligible tasks нет; bench config сохранён.
+- [ ] 22.6 Repeat T1 (bench config) — подготовить, но не запускать до доказанной
+  feed-актуальности и preflight effective config. Доп. прогоны HOLD.
+
+- [x] 19.13 Token budget feasibility (owner: 1M total, 1 attempt, 1800s): per-run
+  token budget в платформе НЕТ; бюджет — per-deployment token window
+  (`token_limit`+`token_window_seconds`). У существующих deepseek-деплойментов
+  `token_limit: null` → cap нет. Техническое обеспечение 1M возможно только через
+  **выделенный benchmark-deployment** (token_limit=1M, окно≥1800, max_output_tokens
+  задан) + изолированный профиль (max_attempts=1, advisor off — иначе advisor
+  списывает пакет вне окна) + runtime + benchmark-only assignment.
+  `create/update/verify` требуют Org Admin — токен Admin org `71bfb26b…` (list_agent_profiles
+  отработал). Риск: verify делает реальный вызов; `list_provider_models` → endpoint
+  unreachable (chat доступность не подтверждена).
+- [x] 19.14 Блокер, не решаемый через MCP: **нет инструмента создания репозитория**
+  (`ensure_system_for_repository` только регистрирует существующий). Нужен benchmark-
+  репозиторий от владельца (UI/REST POST /repos) или явное указание существующего
+  не-production репо (showcase-session-auth уже с assignment). До этого run не запускается.
+- [x] 19.15 Owner: benchmark repo = `showcase-session-auth` (`d3b25498…`), head
+  `dae69aa…`. Fixture: `src/auth/session.rs` stub `is_valid()->true`; REQ-AUTH-001.
+- [x] 19.16 Создан изолированный benchmark env (org `71bfb26b…`, существующие не менялись):
+  deployment `bench-calib-deepseek-v4-flash` (token_limit 1 000 000, window 3600,
+  max_output_tokens 16000, verify PASS, usage 303/37); profile `bench-calib-coding`
+  (max_attempts 1, deadline 1800, advisor off); runtime priority 200; assignment
+  на showcase. Token budget технически обеспечен (per-deployment window 1M).
+- [x] 19.17 Создан task `e5a11858…` в showcase. **БЛОКЕР:** managed controller не
+  диспатчит (run не создан; последний managed run 2026-12-04). Перезапуск runtime —
+  за владельцем. Managed run не выполнен.
+- [x] 19.18 Историческое finding (30 managed runs showcase): большинство failed с
+  `test_not_red` («evidence test … was green before the edit» / «write_test stage
+  named no evidence test») — COMPLETION_PROTOCOL/TASK_DEFINITION/HARNESS_LOOP,
+  PROBABLE. Это причина наблюдения владельца «большинство managed-прогонов неуспешны».
+
 

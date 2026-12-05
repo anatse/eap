@@ -292,3 +292,98 @@ PASS/FAIL/INCONCLUSIVE. При неуспехе: последнее успешн
 6. G6 (K8s/cgroups) BLOCKED — функциональный запуск не блокирует; CPU/memory/CFS/
    cold-start остаются INCONCLUSIVE.
 
+## 11. Token budget enforcement feasibility (для CONDITIONAL GO)
+
+Владелец: общий бюджет ≤ 1 000 000 токенов (input ≤900k, output ≤100k), одна
+attempt, deadline 1800 с, профильные rounds/tool calls, без авто-повторов;
+проверить техническую обеспеченность совокупного бюджета.
+
+**Факт по коду (crates/model-core):** пер-ранового token budget **нет**. Бюджет —
+**per-deployment token window** (`token_limit` + `token_window_seconds`); admission
+резервирует `estimated_input + max_output_tokens` на deployment-окно; при
+исчерпании окна — отказ (`BudgetRefused`). Значения `max_output_tokens` (лимит
+ответа одного call), context window, совокупный input/output budget, reservation
+Gateway, зарегистрированный usage и фактическое списание провайдера — **разные
+величины**, не эквивалентны.
+
+**Существующие deployment:** у всех deepseek-деплойментов `token_limit: null`,
+`max_output_tokens: null` → **технического cap на 1 000 000 нет**.
+
+**Как обеспечить технически (единственный путь без изменения прод-конфигурации):**
+создать **выделенный benchmark-deployment** на существующем provider `deepseek` /
+модели `deepseek-v4.1-flash-1017` с `token_limit = 1 000 000`,
+`token_window_seconds ≥ 1800` (напр. 3600, чтобы окно не сбросилось посреди run),
+`max_output_tokens` (напр. 16000) — тогда все вызовы рана резервируются в этом
+окне и при исчерпании 1M дальнейшие вызовы отклоняются. Плюс **изолированный
+профиль** с `max_attempts = 1`, `deadline_seconds 1800`, **advisor off**
+(иначе advisor-модель `deepseek-v4-pro` списывает токены пакета вне этого окна —
+advisor escape), стандартные rounds/tool calls. Плюс runtime (role coding →
+benchmark deployment) и benchmark-only assignment на repo.
+- Проверено: `create_model_catalog_entity`/`update_model_catalog_entity`/
+  `verify_model_deployment` требуют **Org Admin**; `list_agent_profiles(org=71bfb26b…)`
+  отработал → токен Admin этой org есть, создание сущностей возможно.
+- **Риск:** `verify_model_deployment` делает реальный вызов провайдера; живой
+  `list_provider_models` вернул «endpoint could not be reached» — значит verify
+  нового deployment может не пройти (chat-endpoint может работать отдельно — не
+  подтверждено без вызова).
+
+**Блокер, который нельзя решить через MCP:** нет инструмента создания
+**репозитория**. `ensure_system_for_repository` только регистрирует существующий.
+«Выделенный benchmark-репозиторий» агентом не создаётся; нужен репозиторий от
+владельца (UI/REST `POST /repos`) **или** явное указание существующего
+не-production репозитория как benchmark (напр., `showcase-session-auth`, у которого
+уже есть assignment, либо benchmark-ветка enterprise-git-platform).
+
+**Вердикт CONDITIONAL GO:** техническое обеспечение token budget **возможно** через
+выделенный benchmark-deployment (§11), но два условия не выполнены без
+дополнительного действия: (1) нет benchmark-репозитория (MCP не создаёт репозитории);
+(2) требуется создание benchmark deployment/profile/runtime/assignment (Admin есть) и
+успешный Verify (зависит от доступности provider chat-endpoint). Пока (1) не решено —
+**run не запускается** (блокер назван).
+
+
+
+## 12. Benchmark environment setup + dispatch attempt (showcase-session-auth)
+
+Owner: benchmark repo = `showcase-session-auth` (`d3b25498-a149-4f0c-a2bb-812f52cc2573`),
+repo head `dae69aa461e1cd8c9ed1ea199c014219937d40b6`. Fixture: `src/auth/session.rs`
+stub `is_valid(_expires,_now)->true`; REQ-AUTH-001 requires rejecting expired
+sessions; independent oracle `.platform/verify.yaml`.
+
+**Создано (org `71bfb26b…`, изолированно, существующие не менялись):**
+- deployment `bench-calib-deepseek-v4-flash` (id `35d1dfe1…`, v2, enabled,
+  provider `deepseek`, model `deepseek-v4.1-flash-1017`, `token_limit=1 000 000`,
+  `token_window_seconds=3600`, `max_output_tokens=16000`, `output_cap=max_tokens`);
+  **Verify пройден** (model_listed, streaming 10 chunks, tool_call), usage
+  303 input + 37 output. Предупреждение verify: «режим квоты приблизительный;
+  оценка input и поддержка output cap провайдером не подтверждены; размер
+  перерасхода не гарантируется».
+- profile `bench-calib-coding` (id `80588704…`, v1): image `mwa-loc`, ready,
+  `max_attempts=1`, `deadline_seconds=1800`, `max_model_rounds=32`,
+  `max_tool_calls=256`, `advisor_deployment=null` (advisor off — нет advisor-escape),
+  caps `[mvp, managed-agent-execution]`.
+- runtime `bench-calib-coding-runtime` (`61da5e21…`, v1): role coding, priority 200,
+  deployment `bench-calib-deepseek-v4-flash`, profile v1, max_concurrency 1.
+- assignment `bench-calib-allow-repository-showcase` (`d08eb04a…`, v1): scope repo
+  `d3b25498…`, effect allow, enabled, profile v1.
+- profile подтверждён в `list_agent_profiles` с runtime+assignment.
+
+**Trigger:** операция `00e07bc5…` + task `e5a11858-4e37-42a7-be9d-051110db5664`
+в showcase (Implement session expiry per REQ-AUTH-001).
+
+**БЛОКЕР:** task остаётся `open`, run **не создан** (runs for task = 0; последний
+managed run в showcase — 2026-12-04T16:14Z). Managed controller **не диспатчит**
+(вероятно, не работает после рестарта сервера 2026-12-05T14:52Z). Согласно working
+agreement, перезапуск общего runtime — за владельцем; агент его не перезапускает.
+Пока контроллер не поднят — managed run выполнить нельзя (конкретный блокер).
+
+**Историческое (реальная managed-эффективность на showcase, 30 runs):**
+большинство — `failed`, причина `test_not_red`: «the evidence test <имя> was green
+before the edit, not red» и «the write_test stage named no evidence test».
+Journal failed-run показывает реальные правки (`src/lib.rs`, `Cargo.lock`) и
+`cargo test --lib <имя>`. Т.е. managed coding harness требует **red-тест как
+evidence** (prove_red), и агент его не обеспечивает (выбирает уже-зелёный/несуществующий
+тест либо не называет). Есть также `completed_with_merge_request` и `waiting_human`
+(риск). Классификация: COMPLETION_PROTOCOL / TASK_DEFINITION / HARNESS_LOOP;
+уровень — PROBABLE (по summary+journal). Это прямая причина наблюдения владельца
+«большинство managed-прогонов неуспешны».
