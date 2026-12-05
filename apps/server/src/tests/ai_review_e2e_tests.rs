@@ -167,6 +167,12 @@ impl Fixture {
     }
 
     async fn drain(&self) -> AiReviewDrainOutcome {
+        sqlx::query("UPDATE ai_review_run SET retry_at = now() WHERE repo_id = $1 AND mr_id = $2 AND state = 'queued'")
+            .bind(self.repo.as_uuid())
+            .bind(self.mr)
+            .execute(&self.pool)
+            .await
+            .unwrap();
         let runs = PostgresAiReviewRuleRepository::new(self.pool.clone());
         let summaries = PostgresAiReviewSummaryRepository::new(self.pool.clone());
         let process_tasks = PostgresAiReviewProcessTaskRepository::new(self.pool.clone());
@@ -194,8 +200,12 @@ impl Fixture {
         PostgresAiReviewRuleRepository::new(self.pool.clone()).get_run(run_id).await.unwrap().unwrap().state
     }
 
-    async fn comments(&self) -> usize {
-        self.state.commit_comments.list_comments_for_mr(self.mr).await.unwrap().len()
+    async fn comments(&self) -> i64 {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM ai_review_summary WHERE mr_id = $1")
+            .bind(self.mr)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
     }
 }
 
