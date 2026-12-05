@@ -6,7 +6,7 @@
 -- confirming it must lift the uncertain-target fence. Confirmation to any
 -- other line still waits for line-aware execution.
 
---changeset ai-author:0254-system-development-context-primary-target
+--changeset ai-author:0254-system-development-context-primary-target splitStatements:false
 CREATE OR REPLACE FUNCTION block_unconfirmed_change_task_write() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     v_state TEXT;

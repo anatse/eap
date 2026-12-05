@@ -189,6 +189,20 @@ async fn owner_confirms_an_uncertain_change_on_the_primary_line_without_a_snapsh
     assert_eq!(response["targets"][0]["ref"], "refs/heads/master");
     assert_eq!(response["targets"][0]["sha"], base.to_string());
 
+    // The MCP surface has its own decision builder; a repeat on the same
+    // change must reach the same observed target and stay idempotent.
+    let mcp_auth = format!("Bearer {}", auth::pat::create(&pool, &owner, "mcp primary target", None).await.unwrap().token);
+    let session = mcp_initialize(&app).await;
+    let mcp = mcp_call_tool(
+        &app,
+        &session,
+        Some(&mcp_auth),
+        "confirm_spec_change_target",
+        serde_json::json!({"system_id": system_id.as_uuid(), "slug": "legacy-primary", "line_key": "main", "reason": "the owner confirms further work continues on the default branch"}),
+    ).await;
+    assert_eq!(mcp["result"]["structuredContent"]["targets"][0]["ref"], "refs/heads/master", "{mcp}");
+    assert_eq!(mcp["result"]["structuredContent"]["targets"][0]["sha"], base.to_string(), "{mcp}");
+
     let (state_row, snapshots, decisions): (String, i64, i64) = sqlx::query_as(
         "SELECT c.historical_target_state, \
                 (SELECT count(*) FROM spec_change_snapshot WHERE spec_change_id = c.id), \
