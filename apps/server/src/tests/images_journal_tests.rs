@@ -735,9 +735,9 @@ use super::*;
         assert_eq!(manual["diagnostics"], mcp_manual["diagnostics"]);
     }
 
-    /// agent-images-and-run-journal 2.5 (REQ-ARJ-004): an entry older than its organization's term is removed with its BODY in the object
-    /// store, not only its index row; switching the setting off removes nothing by itself; "Delete journals" removes every entry of the
-    /// organization -- bodies and rows -- leaves the runs, leaves another organization's journals, and is for a person who administers.
+    /// agent-images-and-run-journal 2.5 (REQ-ARJ-004): retention removes expired bodies but preserves explicit tombstone rows; switching
+    /// the setting off removes nothing by itself; "Delete journals" removes every entry of the organization -- bodies and rows -- leaves the
+    /// runs, leaves another organization's journals, and is for a person who administers.
     #[tokio::test]
     async fn a_journal_is_removed_with_its_bodies_by_term_and_on_request_and_only_in_its_organization() {
         // Two organizations, each with a run that wrote four entries through the real route into the real object store.
@@ -789,7 +789,9 @@ use super::*;
         age(run, 3, 3).await;
         age(other_run, 1, 10).await; // another organization's term is its own: also 7 days here, so it goes too
         assert_eq!(agent_run_journal_retention::purge_expired(&pool, &blobs).await.unwrap(), 3);
-        assert_eq!(keys(run).await.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [3, 4], "the rows of the expired entries are gone");
+        assert_eq!(keys(run).await.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [1, 2, 3, 4], "expired entries keep their journal links");
+        let tombstones: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run_journal_entry WHERE run_id = $1 AND deleted_at IS NOT NULL").bind(run).fetch_one(&pool).await.unwrap();
+        assert_eq!(tombstones, 2, "expired links are marked as deleted");
         assert_eq!(held(all_keys.clone()).await, [3, 4], "and so are their bodies in the object store, not only the index");
 
         // Switching the setting off removes nothing by itself, and the term keeps running for what was written.
@@ -803,6 +805,9 @@ use super::*;
         let uri = |org: Uuid| format!("/orgs/{org}/agent-run-journal/entries");
         let owner_token = auth::pat::create(&pool, &mine.subject, "owner", None).await.unwrap().token;
         let human = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{owner_token}")));
+        let (status, journal) = get_json_as(&mine.app, Some(&human), &format!("/repos/{}/agent-runs/{run}/journal", mine.repo_id.as_uuid())).await;
+        assert_eq!(status, StatusCode::OK, "{journal}");
+        assert_eq!(journal["entries"][0]["error"], "entry expired by retention policy", "the retained sequence link exposes a tombstone");
         let stranger_token = auth::pat::create(&pool, "somebody-else", "stranger", None).await.unwrap().token;
         let stranger = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{stranger_token}")));
         let delete = |auth: String, org: Uuid| {
@@ -810,13 +815,13 @@ use super::*;
             async move { delete_as(&app, Some(&auth), &uri(org)).await }
         };
         assert_eq!(delete(stranger, org).await.0, StatusCode::FORBIDDEN, "someone who does not administer the organization");
-        assert_eq!(keys(run).await.len(), 1, "a refused request deletes nothing");
+        assert_eq!(keys(run).await.len(), 4, "a refused request deletes nothing");
         let (status, deleted) = delete(human.clone(), org).await;
-        assert_eq!((status, deleted["deleted"].as_u64()), (StatusCode::OK, Some(1)), "{deleted}");
+        assert_eq!((status, deleted["deleted"].as_u64()), (StatusCode::OK, Some(4)), "{deleted}");
         assert!(keys(run).await.is_empty());
         assert_eq!(held(all_keys).await, Vec::<i32>::new(), "no body of the organization is left");
         let other_keys = keys(other_run).await;
-        assert_eq!(other_keys.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [2, 3, 4], "another organization's journal is not touched");
+        assert_eq!(other_keys.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [1, 2, 3, 4], "another organization's journal links are not touched");
         assert_eq!(held(other_keys).await, [2, 3, 4]);
         let (status, still_there) = get_json_as(&mine.app, Some(&human), &format!("/repos/{}/agent-runs/{run}", mine.repo_id.as_uuid())).await;
         assert_eq!(status, StatusCode::OK, "the run stays: {still_there}");

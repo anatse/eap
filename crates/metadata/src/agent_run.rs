@@ -172,6 +172,7 @@ pub struct JournalEntryRow {
     pub truncated: bool,
     pub content_sha256: String,
     pub blob_key: String,
+    pub deleted_at: Option<DateTime<Utc>>,
 }
 
 /// The classes of REQ-ACI-011, the only ones a failure may carry. The database repeats the list in a
@@ -448,7 +449,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
 
     async fn journal_entries(&self, run_id: Uuid, after_seq: i32, limit: i64) -> Result<Vec<JournalEntryRow>> {
         sqlx::query_as(
-            "SELECT seq, kind, round, recorded_at, size_bytes, original_size_bytes, truncated, content_sha256, blob_key
+            "SELECT seq, kind, round, recorded_at, size_bytes, original_size_bytes, truncated, content_sha256, blob_key, deleted_at
                FROM agent_run_journal_entry WHERE run_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
         )
         .bind(run_id)

@@ -134,10 +134,11 @@ impl AiReviewReviewerRepository for PostgresAiReviewReviewerRepository {
         if body.trim().is_empty() {
             return Err(Error::InvalidInput("the reviewer result must not be empty".to_owned()));
         }
-        let row: (String, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+        let row: Option<(String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "INSERT INTO ai_review_reviewer_result (repo_id, mr_id, head_sha, generation, kind, position, body) \
              VALUES ($1, $2, $3, $4, $5, $6, $7) \
              ON CONFLICT (repo_id, mr_id, head_sha, generation, kind, position) DO UPDATE SET body = EXCLUDED.body, updated_at = now() \
+               WHERE ai_review_reviewer_result.deleted_at IS NULL \
              RETURNING body, created_at, updated_at",
         )
         .bind(job.repo_id.as_uuid())
@@ -147,9 +148,10 @@ impl AiReviewReviewerRepository for PostgresAiReviewReviewerRepository {
         .bind(job.kind.as_str())
         .bind(job.position)
         .bind(body)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to record the AI review reviewer result: {e}")))?;
+        let row = row.ok_or_else(|| Error::Conflict("an expired AI review result cannot be restored".to_owned()))?;
         Ok(AiReviewReviewerResult { job: job.clone(), body: row.0, created_at: row.1, updated_at: row.2 })
     }
 
@@ -160,6 +162,7 @@ impl AiReviewReviewerRepository for PostgresAiReviewReviewerRepository {
              FROM ai_review_reviewer_job job \
              JOIN ai_review_reviewer_result result USING (repo_id, mr_id, head_sha, generation, kind, position) \
              WHERE job.repo_id = $1 AND job.mr_id = $2 AND job.head_sha = $3 AND job.generation = $4 \
+               AND result.deleted_at IS NULL \
              ORDER BY (result.kind = 'synthesis'), result.position",
         )
         .bind(repo_id.as_uuid())
