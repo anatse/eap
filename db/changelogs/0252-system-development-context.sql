@@ -3,7 +3,7 @@
 -- S2 task 2.1: line identity and immutable binding generations. Existing
 -- changes stay on the compatibility line until their historical target is
 -- proven by a later, scoped decision.
---changeset ai-author:0252-system-development-context-schema
+--changeset ai-author:0252-system-development-context-schema splitStatements:false
 CREATE TABLE system_line (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     system_id UUID NOT NULL REFERENCES organization(id) ON DELETE CASCADE,
@@ -131,7 +131,7 @@ ALTER TABLE spec_change_snapshot
 
 -- Backfill is deliberately repeatable: UUIDs and every execution/snapshot
 -- row remain untouched; no default branch is used as historical evidence.
---changeset ai-author:0252-system-development-context-backfill
+--changeset ai-author:0252-system-development-context-backfill splitStatements:false
 INSERT INTO system_line(system_id, line_key)
 SELECT DISTINCT system_id, 'legacy' FROM spec_change
 ON CONFLICT (system_id, line_key) DO NOTHING;
@@ -176,6 +176,7 @@ SELECT rc.spec_change_id, rc.repo_id, 'MERGE_REQUEST', mr.id::text,
 FROM agent_task task
 JOIN repository_change rc ON rc.id = task.repository_change_id
 JOIN merge_request mr ON mr.id = task.merge_request_id AND mr.target_repo_id = rc.repo_id
+WHERE rc.spec_change_id IS NOT NULL
 ON CONFLICT (spec_change_id, source, source_id, repo_id) DO NOTHING;
 
 INSERT INTO spec_change_target_evidence(spec_change_id, repo_id, source, source_id, ref_name, sha)
@@ -185,6 +186,7 @@ SELECT rc.spec_change_id, rc.repo_id, 'PROVENANCE', provenance.id::text,
 FROM agent_provenance provenance
 JOIN repository_change rc ON rc.id = provenance.repository_change_id
 JOIN merge_request mr ON mr.id = provenance.merge_request_id AND mr.target_repo_id = rc.repo_id
+WHERE rc.spec_change_id IS NOT NULL
 ON CONFLICT (spec_change_id, source, source_id, repo_id) DO NOTHING;
 
 --rollback DROP TABLE spec_change_target_decision;
