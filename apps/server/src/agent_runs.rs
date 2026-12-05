@@ -442,6 +442,13 @@ pub struct AgentRunPolicyEvaluationResponse {
     pub requested_paths: Vec<String>,
     pub facts_hash: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Present when a human already approved this exact evaluation. The
+    /// evaluation's own `verdict` stays `human_gate`/`escalate` (it is an
+    /// immutable fact); approval is a separate row. The UI must use this to
+    /// stop showing an approved evaluation as pending.
+    pub approval_id: Option<Uuid>,
+    pub approved_by: Option<String>,
+    pub approved_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// One `agent_run_policy_evaluation` row awaiting a human decision, with
@@ -1142,11 +1149,14 @@ pub async fn get_agent_run_policy_evaluations(
         return error_response(error);
     }
     let rows: Result<Vec<AgentRunPolicyEvaluationResponse>, sqlx::Error> = sqlx::query_as(
-        "SELECT id, agent_run_id, action, verdict, policy_version, risk_class, facts, decision,
-                reason, requested_paths, facts_hash, created_at
-         FROM agent_run_policy_evaluation
-         WHERE agent_run_id = $1
-         ORDER BY created_at ASC",
+        "SELECT e.id, e.agent_run_id, e.action, e.verdict, e.policy_version, e.risk_class, e.facts, e.decision,
+                e.reason, e.requested_paths, e.facts_hash, e.created_at,
+                a.id AS approval_id, a.approved_by, a.created_at AS approved_at
+         FROM agent_run_policy_evaluation e
+         LEFT JOIN agent_run_policy_approval a
+                ON a.agent_run_id = e.agent_run_id AND a.policy_evaluation_id = e.id
+         WHERE e.agent_run_id = $1
+         ORDER BY e.created_at ASC",
     )
     .bind(run_id)
     .fetch_all(&state.db_pool)

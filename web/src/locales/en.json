@@ -1439,6 +1439,7 @@
     "human_action_title": "Human action required",
     "human_action_loading": "Checking for a pending approval…",
     "human_action_no_policy": "No pending policy approval was found for this run.",
+    "approval_recorded": "Decision saved: approved by {{by}} at {{at}}. The evaluation is no longer pending.",
     "run_context_loading": "Loading task and specification…",
     "run_context_task_error": "Could not load the run's task.",
     "run_context_task": "Task",
