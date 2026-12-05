@@ -1209,7 +1209,8 @@ use super::*;
             "INSERT INTO agent_run_policy_approval (agent_run_id, policy_evaluation_id, action, risk_class, facts_hash, approved_by, approver_kind) \
              SELECT agent_run_id, id, action, risk_class, facts_hash, 'human', 'human' FROM agent_run_policy_evaluation WHERE id = $1",
         ).bind(evaluation_id).execute(&pool).await.unwrap();
-        let request = Request::builder().method("GET").uri(format!("/repos/{repo_id}/agent-runs/{run_id}/policy-evaluations")).header("authorization", &agent_bearer).body(Body::empty()).unwrap();
+        let request = Request::builder().method("GET").uri(format!("/repos/{repo_id}/agent-runs/{run_id}/policy-evaluations"));
+        let request = request.header("authorization", authenticated_as(&pool, &subject).await).body(Body::empty()).unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
