@@ -304,6 +304,159 @@ async fn a_merged_amendment_pins_its_actual_merge_commit_for_tasks() {
     assert_eq!(change.numbers_adopted().await, vec!["1.1", "1.2"]);
 }
 
+/// A later ordinary reviewed MR that extends tasks.md is the accepted snapshot
+/// even though it is not a conversation `proposal_updated` amendment.
+#[tokio::test]
+async fn a_later_merged_change_mr_pins_the_stored_tasks_without_a_proposal_update() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let amended_tasks = checklist(&[
+        ("1.1", "Write the gateway"),
+        ("1.2", "Write the worker"),
+    ]);
+    let main_tip = crate::merge_requests::resolve_branch_tip(change.state.git_backend.as_ref(), change.repo, "main").await.unwrap();
+    let tree = change.state.git_backend.write_tree_with_files(change.repo, main_tip.clone(), &[git::FileOp::Write {
+        path: format!("openspec/changes/{}/tasks.md", change.slug),
+        mode: git::FileMode::Regular,
+        content: amended_tasks.as_bytes().to_vec(),
+    }]).await.unwrap();
+    let commit = change.state.git_backend.create_commit(
+        change.repo, tree, std::slice::from_ref(&main_tip),
+        git::Signature { name: "human-reviewer".to_string(), email: "reviewer@example.invalid".to_string() },
+        "extend the checklist in a reviewed change MR",
+    ).await.unwrap();
+    let branch = format!("docs/change-{}", Uuid::new_v4().simple());
+    change.state.git_backend.update_ref(change.repo, &format!("refs/heads/{branch}"), common::Oid::new("0".repeat(40)).unwrap(), commit).await.unwrap();
+    let mr_id = Uuid::new_v4();
+    change.state.merge_requests.create(mr_id, change.repo, "main", change.repo, &branch, "Extend the task checklist", "", "human-reviewer", false, None).await.unwrap();
+    let human = authenticated_as(&change.pool, "human-reviewer").await;
+    let app = build_app(change.state.clone());
+    let (merge_status, merge_body) = post_json_as(
+        &app, Some(&human),
+        &format!("/repos/{}/merge-requests/{mr_id}/merge", change.repo),
+        serde_json::json!({}),
+    ).await;
+    assert_eq!(merge_status, StatusCode::OK, "the normal merge route accepts the later change MR: {merge_body}");
+    let merge_commit: String = sqlx::query_scalar("SELECT merge_commit_oid FROM merge_request WHERE id = $1")
+        .bind(mr_id)
+        .fetch_one(&change.pool)
+        .await
+        .unwrap();
+
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("A change adopted over preview".to_string()),
+        proposal: Some("Adopted from the later accepted change MR".to_string()),
+        created_from_sha: merge_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&amended_tasks).unwrap(),
+    }]).await.unwrap();
+
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["identity"]["source_commit"], merge_commit, "the later accepted MR is the pin: {preview}");
+    assert_eq!(preview["identity"]["source_merge_request_id"], mr_id.to_string(), "{preview}");
+    assert_eq!(preview["identity"]["approved_commit"], change.approved_commit, "the original conversation approval remains visible");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "the later accepted snapshot matches the stored tasks: {preview}");
+    let added: Vec<&str> = preview["plan"]["added"].as_array().unwrap()
+        .iter().filter_map(|task| task["number"].as_str()).collect();
+    assert_eq!(added, vec!["1.1", "1.2"], "{preview}");
+    let (apply_status, apply_body) = change.adopt(serde_json::json!({"pinned_commit": merge_commit})).await;
+    assert_eq!(apply_status, StatusCode::OK, "the later accepted snapshot applies: {apply_body}");
+    assert_eq!(change.numbers_adopted().await, vec!["1.1", "1.2"]);
+}
+
+/// The preview must not get slower with every merged MR in the repository.
+/// The accepted snapshot comes from one walk of the change's own branch line,
+/// so a ten-thousand-merge history costs nothing. The pre-fix code listed every
+/// merged MR and opened the repository twice per row; this fails on the scan
+/// coming back, not on machine noise.
+#[tokio::test]
+async fn the_preview_does_not_scale_with_the_number_of_merged_merge_requests() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let base_sha: String = sqlx::query_scalar("SELECT created_from_sha FROM spec_change WHERE id = $1")
+        .bind(change.spec_change_id)
+        .fetch_one(&change.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, description, \
+                                    author_subject, status, merge_commit_oid, merged_at) \
+         SELECT gen_random_uuid(), $1, 'main', $1, 'unrelated/' || g, 'unrelated merge', '', 'human-reviewer', 'merged', $2, \
+                (SELECT max(merged_at) FROM merge_request WHERE target_repo_id = $1) + (g || ' seconds')::interval \
+         FROM generate_series(1, 10000) g",
+    )
+    .bind(change.repo.as_uuid())
+    .bind(&base_sha)
+    .execute(&change.pool)
+    .await
+    .unwrap();
+
+    // The importer moves the change tip onto the proposal merge after the merge.
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("A change adopted over preview".to_string()),
+        proposal: Some("Adopted from the pinned commit".to_string()),
+        created_from_sha: change.merge_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&checklist(&[("1.1", "Write the gateway")])).unwrap(),
+    }]).await.unwrap();
+
+    let started = std::time::Instant::now();
+    let (status, preview) = change.preview().await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["identity"]["source_commit"], change.merge_commit, "the accepted proposal merge is still the pin: {preview}");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "{preview}");
+    let added: Vec<&str> = preview["plan"]["added"].as_array().unwrap()
+        .iter().filter_map(|task| task["number"].as_str()).collect();
+    assert_eq!(added, vec!["1.1"], "{preview}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "preview took {elapsed:?} with 10000 unrelated merged MRs -- the source must stay one first-parent walk, not a per-MR scan",
+    );
+}
+
+/// A line renumbered after adoption (`1a.2` -> `1.6`) leaves the old row behind.
+/// It is the same checklist line, not source drift, and must not block adoption.
+#[tokio::test]
+async fn a_renumbered_checklist_line_does_not_block_adoption() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let stale_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) \
+         VALUES ($1, $2, '1. Plan', NULL, '1a.1 Write the gateway (GPT-6; REQ-X-001)', false, 1)",
+    )
+    .bind(stale_id)
+    .bind(change.spec_change_id)
+    .execute(&change.pool)
+    .await
+    .unwrap();
+    let repository_change_id: Uuid = sqlx::query_scalar("SELECT id FROM repository_change WHERE spec_change_id = $1 LIMIT 1")
+        .bind(change.spec_change_id)
+        .fetch_one(&change.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_task (id, repo_id, title, status, priority, author_subject, spec_change_task_id, repository_change_id) \
+         VALUES ($1, $2, 'stale renumbered line', 'open', 'normal', 'mirror-test', $3, $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(change.repo.as_uuid())
+    .bind(stale_id)
+    .bind(repository_change_id)
+    .execute(&change.pool)
+    .await
+    .unwrap();
+
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "a renumbered line is not drift: {preview}");
+}
+
 /// An external proposal uses the real accepted MR merge commit and never needs conversation approval.
 #[tokio::test]
 async fn a_merged_external_proposal_uses_its_merge_commit_without_approval() {
@@ -428,6 +581,7 @@ async fn a_legacy_import_without_merge_request_keeps_its_created_from_pin() {
     sqlx::query("DELETE FROM conversation_event WHERE session_id = $1").bind(session_id).execute(&change.pool).await.unwrap();
     sqlx::query("DELETE FROM conversation_version_approval WHERE session_id = $1").bind(session_id).execute(&change.pool).await.unwrap();
     sqlx::query("DELETE FROM conversation_session WHERE id = $1").bind(session_id).execute(&change.pool).await.unwrap();
+    sqlx::query("DELETE FROM merge_request WHERE source_branch = $1").bind(&change.branch).execute(&change.pool).await.unwrap();
 
     let tasks_md = checklist(&[("1.1", "Write the gateway")]);
     // First import of this change: the direct push commit is the only provenance it has.
@@ -453,9 +607,10 @@ async fn a_legacy_import_without_merge_request_keeps_its_created_from_pin() {
     assert_eq!(change.numbers_adopted().await, vec!["1.1"]);
 }
 
-/// A later unrelated merge commit must not acquire approval for this change's checklist.
+/// A later unrelated merge must not become the source snapshot; the earlier
+/// merged MR that actually changed tasks.md remains the accepted source.
 #[tokio::test]
-async fn an_unrelated_merged_request_cannot_approve_a_change_tasks_file() {
+async fn a_later_unrelated_merge_does_not_become_the_source_snapshot() {
     let change = fenced_change(&[("1.1", "Write the gateway")]).await;
     let session_id: Uuid = sqlx::query_scalar(
         "SELECT session_id FROM conversation_event WHERE kind = 'provenance' AND payload->>'branch' = $1",
@@ -505,12 +660,19 @@ async fn an_unrelated_merged_request_cannot_approve_a_change_tasks_file() {
         tasks: spec::parse_tasks(&tasks_md).unwrap(),
     }]).await.unwrap();
 
-    let (_, preview) = change.preview().await;
-    let blockers: Vec<&str> = preview["blockers"].as_array().unwrap().iter().filter_map(|b| b["code"].as_str()).collect();
-    assert!(blockers.contains(&"source_merge_request_unrelated"), "the unrelated merge cannot supply approval: {preview}");
-    let (apply_status, _) = change.adopt(serde_json::json!({})).await;
-    assert_eq!(apply_status, StatusCode::CONFLICT);
-    assert_eq!(change.adopted_task_count().await, 0);
+    let initial_mr_id: Uuid = sqlx::query_scalar("SELECT id FROM merge_request WHERE source_branch = $1")
+        .bind(&change.branch).fetch_one(&change.pool).await.unwrap();
+    let initial_merge_commit: String = sqlx::query_scalar("SELECT merge_commit_oid FROM merge_request WHERE id = $1")
+        .bind(initial_mr_id).fetch_one(&change.pool).await.unwrap();
+
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["identity"]["source_commit"], initial_merge_commit, "the earlier accepted MR is the pin: {preview}");
+    assert_eq!(preview["identity"]["source_merge_request_id"], initial_mr_id.to_string(), "{preview}");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "the unrelated merge is ignored, not treated as a blocker: {preview}");
+    let (apply_status, apply_body) = change.adopt(serde_json::json!({"pinned_commit": initial_merge_commit})).await;
+    assert_eq!(apply_status, StatusCode::OK, "the earlier accepted snapshot applies: {apply_body}");
+    assert_eq!(change.numbers_adopted().await, vec!["1.1"]);
 }
 
 /// The classic path keeps working: a merged proposal whose branch is untouched adopts through REST.

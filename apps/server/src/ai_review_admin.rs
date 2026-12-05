@@ -213,7 +213,9 @@ async fn ensure_ai_review_profile_presets(
                 .body
                 .get("allowed_tools")
                 .and_then(serde_json::Value::as_array)
-                .is_none_or(|tools| !tools.is_empty())
+                .is_none_or(|tools| tools.iter().any(|tool| {
+                    tool.as_str().is_none_or(|name| !agent_controller_core::REVIEW_CONTEXT_TOOLS.contains(&name))
+                }))
         {
             return Err(Error::Conflict(format!(
                 "catalog profile slug {preset_slug} is reserved for the managed review preset"
@@ -262,7 +264,7 @@ fn review_preset_body(
         "review_preset": preset,
         "ready": true,
         "capabilities": [role, "read-only"],
-        "allowed_tools": [],
+        "allowed_tools": agent_controller_core::REVIEW_CONTEXT_TOOLS,
         "isolation": required("isolation")?,
         "image": image,
         "service_account": required("service_account")?,
@@ -863,7 +865,7 @@ pub async fn put_ai_review_rule(
         return error_response(error);
     }
     if config.enabled {
-        if !crate::ai_review_redaction::is_available() {
+        if !agent_controller_core::review_redaction::is_available() {
             return error_response(Error::Conflict(
                 "managed review cannot be enabled because request redaction is unavailable".into(),
             ));
@@ -875,7 +877,7 @@ pub async fn put_ai_review_rule(
             .chain(config.synthesizer_model.iter().map(String::as_str));
         for model in models {
             if let Err(reason) =
-                crate::ai_review_worker::resolve_deployment(&state.db_pool, repo_id, model).await
+                metadata::ai_review_policy::resolve_deployment(&state.db_pool, repo_id, model, None).await
             {
                 return error_response(Error::InvalidInput(format!(
                     "managed review cannot be enabled: {reason}"
@@ -931,6 +933,7 @@ pub async fn rerun_ai_review(
         AiReviewTriggerMode::Tags => {
             let deps = crate::ai_review_trigger::AiReviewTriggerDeps {
                 rules: &rules,
+                check_runs: state.check_runs.as_ref(),
                 merge_requests: state.merge_requests.as_ref(),
                 git_backend: state.git_backend.as_ref(),
                 metadata: state.metadata.as_ref(),
@@ -972,6 +975,16 @@ pub async fn rerun_ai_review(
         Ok(run) => run,
         Err(error) => return error_response(error),
     };
+    if let Err(error) = crate::ai_review_check::queue(
+        state.check_runs.as_ref(),
+        crate::ai_review_check::Identity::from(&run),
+        &mr,
+        rule.trigger_mode,
+    )
+    .await
+    {
+        return error_response(error);
+    }
     if let Err(error) = rules.cancel_runs_except_identity(
         repo_id,
         mr_id,

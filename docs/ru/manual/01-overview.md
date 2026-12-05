@@ -18,7 +18,7 @@ Agentic Engineering Platform (AEP) — платформа хостинга git-�
 Ядро REST/MCP/Git API сейчас поставляется одним Rust-бинарником `server` и
 может масштабироваться горизонтально как несколько stateless-реплик без
 sticky-роутинга (координация записи в один репозиторий идёт через
-Postgres-лизинг). Для managed execution отдельно
+Postgres-лизинг, см. `ARCHITECTURE.md` §4.3). Для managed execution отдельно
 собираются Rust-бинарники agent controller и worker; временные validation и
 managed execution Jobs — отдельные workload'ы Kubernetes.
 
@@ -31,7 +31,7 @@ managed execution Jobs — отдельные workload'ы Kubernetes.
 | **PostgreSQL** (+ PgBouncer) | Единственное хранилище метаданных: репозитории, org-дерево, права, MR/review, check-run'ы, аудит, лизинг блокировок записи, casbin-политики. Сами git-объекты в Postgres никогда не попадают. |
 | **Redpanda** (протокол Kafka, через `rdkafka`) | Шина доменных событий (`RepositoryUpdated`, `PolicyChanged` и т. д.) — на ней построены поиск, аудит, индексатор коммитов, вебхуки, code intelligence. |
 | **Keycloak** | Внешний identity-провайдер: OIDC-логин для людей через браузер (Authorization Code + PKCE), федерация LDAP/SAML/Kerberos, группы для команд. Платформа никогда не реализует эти протоколы сама — только проверяет уже выпущенный JWT по JWKS Keycloak. |
-| **MinIO / S3-совместимое хранилище** | `BlobStore` — LFS-объекты, артефакты, кэши. Сами git-пакфайлы и loose-объекты (`RepositoryStorage`) лежат на POSIX-файловой системе (локальный диск/CephFS/NFS), а не в объектном хранилище. |
+| **MinIO / S3-совместимое хранилище** | `BlobStore` — LFS-объекты, артефакты, кэши. Сами git-пакфайлы и loose-объекты (`RepositoryStorage`) лежат на POSIX-файловой системе (локальный диск/CephFS/NFS), а не в объектном хранилище — обоснование в `ARCHITECTURE.md` §4.9. |
 | **HashiCorp Vault** (dev-режим Transit) | KMS для конвертной шифрации секретов (`SecretStore`) — ключи вебхуков, учётные данные зеркал. В Postgres хранится только шифротекст. |
 | **OpenObserve** | Приёмник трасс/логов по OTLP — сквозная распределённая трассировка запроса через внутренние модули (опционально, выключено по умолчанию). |
 | **Kubernetes** (опционально для базового хостинга) | Используется для изолированных validation Jobs, managed-agent controller/worker и dev-stack. Это не означает, что Kubernetes обязателен для одиночного сервера или что в репозитории есть готовый production Helm chart. |

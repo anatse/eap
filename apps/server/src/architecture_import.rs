@@ -525,7 +525,7 @@ async fn resolve_source_location(deps: &ArchitectureImportDeps, declaring_repo_i
     Ok((target_repo_id, target_oid))
 }
 
-async fn resolve_ref_to_oid(git_backend: &dyn GitBackend, repo_id: RepoId, rref: &str) -> Result<Oid, String> {
+pub(crate) async fn resolve_ref_to_oid(git_backend: &dyn GitBackend, repo_id: RepoId, rref: &str) -> Result<Oid, String> {
     let refs = git_backend.list_refs(repo_id).await.map_err(|e| format!("failed to list refs for repo {repo_id}: {e}"))?;
     for candidate in [format!("refs/heads/{rref}"), format!("refs/tags/{rref}"), rref.to_string()] {
         if let Some(r) = refs.iter().find(|r| r.name == candidate) {

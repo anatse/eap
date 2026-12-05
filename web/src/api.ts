@@ -24,6 +24,8 @@ export interface RepoSummary {
   /// means the repository has no mirror; the remote URL and secrets are never
   /// part of it.
   mirror?: RepoMirrorSummary;
+  /// Whether this caller may open the admin-only mirror history.
+  can_admin?: boolean;
 }
 
 export interface RepoMirrorSummary {
@@ -35,8 +37,10 @@ export interface RepoMirrorEntry {
   direction: string;
   last_pull_status?: string;
   last_pull_synced_at?: string;
+  last_pull_outcome?: string;
   last_push_status?: string;
   last_push_synced_at?: string;
+  last_push_outcome?: string;
 }
 
 export interface TreeEntry {
@@ -380,6 +384,9 @@ export interface MrDiff {
   /// itself is always complete, so this is the only way to tell "nothing
   /// more changed" apart from "the backend stopped paying for content."
   truncated: boolean;
+  /// Content is loaded for a window of files; the offset of the next window,
+  /// `null` when the whole list is covered.
+  next_offset?: number | null;
 }
 
 /// `GET /repos/{id}/commits/{sha}/diff` (UI-2d) -- a single commit's own
@@ -584,8 +591,10 @@ export interface MirrorInfo {
   credentials_secret_id?: string;
   last_pull_status?: string;
   last_pull_synced_at?: string;
+  last_pull_outcome?: string;
   last_push_status?: string;
   last_push_synced_at?: string;
+  last_push_outcome?: string;
 }
 
 export interface MirrorSyncAttempt {
@@ -2206,8 +2215,9 @@ export async function rerunMergeRequestVerification(repoId: string, mrId: string
 /// throws `MergeFailureError` instead of the generic HTTP-status message
 /// `expectOk` would otherwise produce, so a caller can show the real
 /// files or the blocking merge request rather than just "request failed".
-export async function mergeMergeRequest(repoId: string, mrId: string): Promise<MergeRequestInfo> {
-  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/merge`, "POST");
+export async function mergeMergeRequest(repoId: string, mrId: string, deleteSourceBranch = false): Promise<MergeRequestInfo> {
+  const qs = deleteSourceBranch ? "?delete_source_branch=true" : "";
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/merge${qs}`, "POST");
   if (res.status === 409) {
     const text = await res.text().catch(() => "");
     const body = text ? ((): MergeFailureBody | null => { try { return JSON.parse(text) as MergeFailureBody; } catch { return null; } })() : null;
@@ -2264,8 +2274,9 @@ export async function removeRequestedReviewer(repoId: string, mrId: string, subj
 
 /// `GET /repos/{id}/merge-requests/{mrId}/diff` (UI-4a) -- the real diff
 /// content between this MR's target and source tips.
-export async function getMrDiff(repoId: string, mrId: string): Promise<MrDiff> {
-  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/diff`), "GET diff");
+export async function getMrDiff(repoId: string, mrId: string, offset = 0, limit = 50): Promise<MrDiff> {
+  const qs = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/diff?${qs}`), "GET diff");
   return (await res.json()) as MrDiff;
 }
 
@@ -3033,6 +3044,7 @@ export interface ArchitectureSourceInfo {
   dialect: string;
   layer_index: number;
   git_ref: string | null;
+  source_sha?: string | null;
   repo: string | null;
   visible: boolean;
   editable: boolean;
@@ -3074,6 +3086,7 @@ export interface ArchitectureDiagramNodeInfo {
 
 export interface ArchitectureInfo {
   source_sha: string;
+  line_ref?: string;
   parse_error: string | null;
   elements: ArchitectureElementInfo[];
   relations: ArchitectureRelationInfo[];
@@ -3084,8 +3097,9 @@ export interface ArchitectureInfo {
 /// A `NotFound` (with the backend's own real reason text) on a 404 --
 /// same "a repo that never declared `architecture.yaml` is a normal
 /// state, not an error" contract `getTree`/`getBlob` already follow.
-export async function getArchitecture(repoId: string): Promise<ArchitectureInfo | NotFound> {
-  const res = await apiFetch(`/repos/${repoId}/architecture`);
+export async function getArchitecture(repoId: string, lineRef?: string | null): Promise<ArchitectureInfo | NotFound> {
+  const query = lineRef ? `?ref=${encodeURIComponent(lineRef)}` : "";
+  const res = await apiFetch(`/repos/${repoId}/architecture${query}`);
   if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "this repository has never declared an architecture.yaml" };
   await expectOk(res, "GET architecture");
   return (await res.json()) as ArchitectureInfo;
@@ -3171,6 +3185,7 @@ export interface SpecCapabilitySummaryInfo {
 /// broken push looks like it did nothing.
 export interface SpecInfo {
   source_sha: string;
+  line_ref?: string;
   last_good_sha: string | null;
   parse_error: string | null;
   scope: "SYSTEM" | "REPOSITORY";
@@ -3248,6 +3263,7 @@ export interface SpecChangeSummaryInfo {
   /// Optional for rolling deployments: an older server still returns the
   /// original summary shape, in which case the UI must not guess progress.
   completed_task_count?: number;
+  catalog_origin?: "inherited" | "line";
 }
 
 export interface SpecChangeDeltaInfo {
@@ -3358,13 +3374,16 @@ export interface SpecChangeInfo extends SpecChangeSummaryInfo {
   /// scenario a stale-but-still-running backend hits) -- the UI must
   /// degrade to "no workspaces known" rather than crash.
   workspaces?: SpecChangeWorkspaceInfo[];
+  source_sha?: string;
+  line_ref?: string;
 }
 
 /// A `NotFound` (with the backend's own real reason text) on a 404 --
 /// same "a repo that never declared this tree is a normal state, not an
 /// error" contract `getArchitecture`/`getTree`/`getBlob` already follow.
-export async function getSpec(repoId: string): Promise<SpecInfo | NotFound> {
-  const res = await apiFetch(`/repos/${repoId}/spec`);
+export async function getSpec(repoId: string, lineRef?: string | null): Promise<SpecInfo | NotFound> {
+  const query = lineRef ? `?ref=${encodeURIComponent(lineRef)}` : "";
+  const res = await apiFetch(`/repos/${repoId}/spec${query}`);
   if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "this repository has never declared an openspec/specs/ tree" };
   await expectOk(res, "GET spec");
   return (await res.json()) as SpecInfo;
@@ -3649,8 +3668,12 @@ export async function getWorkingAgreement(repoId: string): Promise<WorkingAgreem
 /// `GET /repos/{id}/spec/capabilities/{key}` -- the full requirement list
 /// (with scenarios) for one capability, loaded lazily as each capability
 /// is expanded rather than all at once with `getSpec`.
-export async function getSpecCapability(repoId: string, key: string): Promise<SpecCapabilityInfo | NotFound> {
-  const res = await apiFetch(`/repos/${repoId}/spec/capabilities/${encodeURIComponent(key)}`);
+export async function getSpecCapability(repoId: string, key: string, lineRef?: string | null, sourceSha?: string | null): Promise<SpecCapabilityInfo | NotFound> {
+  const params = new URLSearchParams();
+  if (lineRef) params.set("ref", lineRef);
+  if (sourceSha) params.set("source_sha", sourceSha);
+  const query = params.size ? `?${params}` : "";
+  const res = await apiFetch(`/repos/${repoId}/spec/capabilities/${encodeURIComponent(key)}${query}`);
   if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "no such capability" };
   await expectOk(res, "GET spec capability");
   return (await res.json()) as SpecCapabilityInfo;
@@ -3658,16 +3681,24 @@ export async function getSpecCapability(repoId: string, key: string): Promise<Sp
 
 /// `GET /systems/{id}/spec/changes` -- the history projection is owned by a
 /// System because one change can coordinate several implementation repos.
-export async function getSpecChanges(systemId: string): Promise<SpecChangeSummaryInfo[]> {
-  const res = await apiFetch(`/systems/${systemId}/spec/changes`);
+export async function getSpecChanges(systemId: string, lineRef?: string | null, sourceSha?: string | null): Promise<SpecChangeSummaryInfo[]> {
+  const params = new URLSearchParams();
+  if (lineRef) params.set("ref", lineRef);
+  if (sourceSha) params.set("source_sha", sourceSha);
+  const query = params.size ? `?${params}` : "";
+  const res = await apiFetch(`/systems/${systemId}/spec/changes${query}`);
   await expectOk(res, "GET spec changes");
   return (await res.json()) as SpecChangeSummaryInfo[];
 }
 
 /// `GET /systems/{id}/spec/changes/{slug}` -- load one change lazily so the
 /// history list stays small while expanded rows show the actual traceability.
-export async function getSpecChange(systemId: string, slug: string): Promise<SpecChangeInfo> {
-  const res = await apiFetch(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}`);
+export async function getSpecChange(systemId: string, slug: string, lineRef?: string | null, sourceSha?: string | null): Promise<SpecChangeInfo> {
+  const params = new URLSearchParams();
+  if (lineRef) params.set("ref", lineRef);
+  if (sourceSha) params.set("source_sha", sourceSha);
+  const query = params.size ? `?${params}` : "";
+  const res = await apiFetch(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}${query}`);
   await expectOk(res, "GET spec change");
   return (await res.json()) as SpecChangeInfo;
 }
@@ -3884,6 +3915,13 @@ export async function getSpecChangeAdoptionPreview(systemId: string, slug: strin
 export async function adoptSpecChange(systemId: string, slug: string, repoId: string): Promise<void> {
   const res = await apiMutate(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}/repositories/${repoId}/adopt`, "POST");
   await expectOk(res, "POST spec change adopt");
+}
+
+/// D-02: the owner names the line further work on an uncertain change continues
+/// on. The server records the decision without rewriting the historical snapshot.
+export async function confirmSpecChangeTarget(systemId: string, slug: string, lineKey: string, reason: string): Promise<void> {
+  const res = await apiMutate(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}/target`, "POST", { line_key: lineKey, reason });
+  await expectOk(res, "POST spec change target");
 }
 
 // ------------------------------------------------------------------

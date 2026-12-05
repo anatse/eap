@@ -10,7 +10,7 @@ export interface SpecChanges {
 
 /// The System's change history, loaded once for the whole page: the navigator,
 /// the breadcrumbs and the overview list all read the same array.
-export function useSpecChanges(systemId: string | null): SpecChanges {
+export function useSpecChanges(systemId: string | null, lineRef?: string | null, sourceSha?: string | null): SpecChanges {
   const [state, setState] = useState<SpecChanges>({ changes: null, agentActivity: [], error: null });
 
   useEffect(() => {
@@ -22,7 +22,7 @@ export function useSpecChanges(systemId: string | null): SpecChanges {
     setState({ changes: null, agentActivity: [], error: null });
     void (async () => {
       try {
-        const result = await getSpecChanges(systemId);
+        const result = await getSpecChanges(systemId, lineRef, sourceSha);
         if (cancelled) return;
         setState({ changes: result, agentActivity: [], error: null });
 
@@ -31,7 +31,7 @@ export function useSpecChanges(systemId: string | null): SpecChanges {
         // MCP actions while preserving ACLs: a 403 simply means the caller
         // can read the System projection but not the SPEC repo's activity.
         const sourceRepoId = result[0]?.source_repo_id;
-        if (sourceRepoId) {
+        if (sourceRepoId && !lineRef) {
           try {
             const activity = await listAgentActivity(sourceRepoId);
             if (!cancelled) setState((prev) => ({ ...prev, agentActivity: activity }));
@@ -46,7 +46,7 @@ export function useSpecChanges(systemId: string | null): SpecChanges {
     return () => {
       cancelled = true;
     };
-  }, [systemId]);
+  }, [systemId, lineRef, sourceSha]);
 
   return state;
 }
@@ -60,7 +60,7 @@ export interface ChangeDetails {
 
 /// Lazy per-change detail cache (the owner remounts it per System, so no reset) shared by the navigator (which derives a
 /// change's artifacts from it) and the content pane.
-export function useChangeDetails(systemId: string | null): ChangeDetails {
+export function useChangeDetails(systemId: string | null, lineRef?: string | null, sourceSha?: string | null): ChangeDetails {
   const [details, setDetails] = useState<ReadonlyMap<string, SpecChangeInfo>>(new Map());
   const [errors, setErrors] = useState<ReadonlyMap<string, string>>(new Map());
   const requested = useRef(new Set<string>());
@@ -69,11 +69,11 @@ export function useChangeDetails(systemId: string | null): ChangeDetails {
     (slug: string) => {
       if (!systemId || requested.current.has(slug)) return;
       requested.current.add(slug);
-      void getSpecChange(systemId, slug)
+      void getSpecChange(systemId, slug, lineRef, sourceSha)
         .then((detail) => setDetails((prev) => new Map(prev).set(slug, detail)))
         .catch((e) => setErrors((prev) => new Map(prev).set(slug, String(e))));
     },
-    [systemId]
+    [systemId, lineRef, sourceSha]
   );
 
   return { details, load, errors };

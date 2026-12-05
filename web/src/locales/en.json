@@ -147,6 +147,9 @@
     "no_match": "No repository matches \"{{filter}}\".",
     "load_more": "Load more",
     "showing_x_of_y": "Showing {{shown}} of {{total}}",
+    "mirror_badge": "Mirror",
+    "mirror_history": "Sync history",
+    "mirror_error": "error",
     "create_dialog": {
       "title": "New repository",
       "path_placeholder": "my-project",
@@ -183,7 +186,9 @@
     "something_went_wrong": "Something went wrong",
     "not_found": "Not found",
     "loading": "Loading…",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "reading_line": "Reading line",
+    "default_view": "Default view"
   },
   "markdown": {
     "copy_code": "Copy code",
@@ -1592,6 +1597,7 @@
     "filter_task_status_all": "Any task status",
     "active": "active",
     "archived": "archived",
+    "change_origin": { "inherited": "Inherited", "line": "Line" },
     "change_counts": "{{deltas}} requirement changes · {{tasks}} tasks",
     "tasks_completed": "complete",
     "tasks_in_progress_short": "{{done}}/{{total}} tasks · in progress",
@@ -1638,6 +1644,10 @@
       "approval_badge": "approval {{commit}}",
       "proposal_merge_request_badge": "proposal MR {{id}}",
       "blockers": "Blockers",
+      "confirm_target_title": "The change's historical target is uncertain",
+      "confirm_target_hint": "Confirm that further work continues on the primary line. The decision is recorded separately; historical snapshots and SHAs stay unchanged.",
+      "confirm_target_reason": "Why this line is the continuation (required)",
+      "confirm_primary": "Confirm primary line",
       "depends_on": "depends on {{numbers}}",
       "orphaned": "orphaned queue rows:",
       "orphaned_unnumbered": "unnumbered",

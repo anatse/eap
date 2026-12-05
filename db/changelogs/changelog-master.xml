@@ -269,4 +269,10 @@
     <include file="0248-ai-review-managed-process.sql" relativeToChangelogFile="true"/>
     <include file="0249-ai-review-generation-selection.sql" relativeToChangelogFile="true"/>
     <include file="0250-ai-review-process-version.sql" relativeToChangelogFile="true"/>
+    <include file="0251-ai-review-context-pack.sql" relativeToChangelogFile="true"/>
+    <include file="0251-mirror-live-outcome.sql" relativeToChangelogFile="true"/>
+    <include file="0252-ai-review-eval.sql" relativeToChangelogFile="true"/>
+    <include file="0252-system-development-context.sql" relativeToChangelogFile="true"/>
+    <include file="0253-ai-review-queue.sql" relativeToChangelogFile="true"/>
+    <include file="0254-system-development-context-primary-target.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

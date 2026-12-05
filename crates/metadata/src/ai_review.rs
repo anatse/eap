@@ -68,7 +68,9 @@ impl AiReviewTriggerMode {
         match value {
             "title" => Ok(Self::Title),
             "tags" => Ok(Self::Tags),
-            other => Err(Error::Other(format!("unknown ai_review_rule.trigger_mode {other:?} in a stored row"))),
+            other => Err(Error::Other(format!(
+                "unknown ai_review_rule.trigger_mode {other:?} in a stored row"
+            ))),
         }
     }
 }
@@ -271,6 +273,12 @@ pub struct AiReviewRun {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiReviewDeploymentSlot {
+    Acquired(Uuid),
+    Busy(DateTime<Utc>),
+}
+
 #[async_trait]
 pub trait AiReviewRuleRepository: Send + Sync {
     async fn list_processes(
@@ -308,10 +316,7 @@ pub trait AiReviewRuleRepository: Send + Sync {
 
     /// Inserts the run for its identity, answering `None` when that identity
     /// already exists (a re-delivered event or a concurrent duplicate).
-    async fn enqueue_run(
-        &self,
-        run: NewAiReviewRun<'_>,
-    ) -> Result<Option<AiReviewRun>>;
+    async fn enqueue_run(&self, run: NewAiReviewRun<'_>) -> Result<Option<AiReviewRun>>;
 
     async fn get_run(&self, id: Uuid) -> Result<Option<AiReviewRun>>;
 
@@ -323,6 +328,25 @@ pub trait AiReviewRuleRepository: Send + Sync {
         repo_id: Option<RepoId>,
         stale_after_seconds: i64,
     ) -> Result<Option<AiReviewRun>>;
+
+    async fn retry_count(&self, run_id: Uuid) -> Result<i32>;
+
+    async fn reschedule_run(
+        &self,
+        run_id: Uuid,
+        retry_at: DateTime<Utc>,
+        retry_limit: Option<i32>,
+    ) -> Result<bool>;
+
+    async fn acquire_deployment_slot(
+        &self,
+        deployment_id: Uuid,
+        run_id: Uuid,
+        max_concurrency: i32,
+        lease_seconds: i32,
+    ) -> Result<AiReviewDeploymentSlot>;
+
+    async fn release_deployment_slot(&self, slot_id: Uuid) -> Result<()>;
 
     /// Cancels the queued/running runs of one `(repo, MR)`, sparing the run
     /// whose `head_sha` is `keep_head_sha` (the one just enqueued for the
@@ -361,16 +385,31 @@ pub struct PostgresAiReviewRuleRepository {
     pool: PgPool,
 }
 
+#[derive(sqlx::FromRow)]
+struct ClaimedAiReviewRunRow {
+    id: Uuid,
+    repo_id: Uuid,
+    mr_id: Uuid,
+    head_sha: String,
+    base_sha: String,
+    selected_tag: String,
+    process_id: Option<Uuid>,
+    process_version: Option<i32>,
+    current_stage: i16,
+    generation: i64,
+    state: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    fairness_key: Uuid,
+}
+
 impl PostgresAiReviewRuleRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
 
     /// Creates one new generation for a human rerun, idempotent by caller key.
-    pub async fn manual_rerun(
-        &self,
-        request: ManualAiReviewRerun<'_>,
-    ) -> Result<AiReviewRun> {
+    pub async fn manual_rerun(&self, request: ManualAiReviewRerun<'_>) -> Result<AiReviewRun> {
         let ManualAiReviewRerun {
             id,
             repo_id,
@@ -384,15 +423,23 @@ impl PostgresAiReviewRuleRepository {
             process_version,
         } = request;
         if idempotency_key.trim().is_empty() || idempotency_key.len() > 200 {
-            return Err(Error::InvalidInput("Idempotency-Key must contain 1 to 200 characters".to_owned()));
+            return Err(Error::InvalidInput(
+                "Idempotency-Key must contain 1 to 200 characters".to_owned(),
+            ));
         }
-        let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| Error::Other(error.to_string()))?;
         let lock_key = format!("ai-review-rerun:{repo_id}:{mr_id}:{idempotency_key}");
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(lock_key)
             .execute(&mut *tx)
             .await
-            .map_err(|error| Error::Other(format!("failed to lock AI review rerun key: {error}")))?;
+            .map_err(|error| {
+                Error::Other(format!("failed to lock AI review rerun key: {error}"))
+            })?;
         let existing: Option<ManualAiReviewRunRow> = sqlx::query_as(
             "SELECT run.id, run.repo_id, run.mr_id, run.head_sha, run.base_sha, run.selected_tag, run.process_id, run.process_version, run.current_stage, run.generation, run.state, run.created_at, run.updated_at \
              FROM ai_review_manual_request request JOIN ai_review_run run ON run.id = request.review_run_id \
@@ -405,7 +452,9 @@ impl PostgresAiReviewRuleRepository {
         .await
         .map_err(|error| Error::Other(format!("failed to read AI review rerun key: {error}")))?;
         if let Some(row) = existing {
-            tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+            tx.commit()
+                .await
+                .map_err(|error| Error::Other(error.to_string()))?;
             return run_from_manual_row(row);
         }
         let generation: i64 = sqlx::query_scalar(
@@ -446,7 +495,9 @@ impl PostgresAiReviewRuleRepository {
             .bind(repo_id.as_uuid()).bind(mr_id).bind(idempotency_key).bind(id)
             .execute(&mut *tx).await
             .map_err(|error| Error::Other(format!("failed to store AI review rerun key: {error}")))?;
-        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|error| Error::Other(error.to_string()))?;
         run_from_manual_row(row)
     }
 }
@@ -511,7 +562,9 @@ fn validate(config: &AiReviewRuleConfig) -> Result<()> {
         ));
     }
     if config.enabled && config.token_budget.is_none() {
-        return Err(Error::InvalidInput("an enabled AI review rule needs a positive token budget".to_owned()));
+        return Err(Error::InvalidInput(
+            "an enabled AI review rule needs a positive token budget".to_owned(),
+        ));
     }
     if config.enabled
         && config.trigger_mode == AiReviewTriggerMode::Title
@@ -584,17 +637,28 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             return Ok(None);
         };
         let uuid_field = |name: &str| -> Result<Option<Uuid>> {
-            config.get(name).and_then(serde_json::Value::as_str)
+            config
+                .get(name)
+                .and_then(serde_json::Value::as_str)
                 .map(Uuid::parse_str)
                 .transpose()
-                .map_err(|error| Error::Other(format!("invalid {name} in AI review process history: {error}")))
+                .map_err(|error| {
+                    Error::Other(format!(
+                        "invalid {name} in AI review process history: {error}"
+                    ))
+                })
         };
-        let tag = config.get("tag").and_then(serde_json::Value::as_str)
+        let tag = config
+            .get("tag")
+            .and_then(serde_json::Value::as_str)
             .ok_or_else(|| Error::Other("AI review process history has no tag".to_owned()))?;
         let stages = serde_json::from_value(config.get("stages").cloned().unwrap_or_default())
-            .map_err(|error| Error::Other(format!("invalid AI review process history stages: {error}")))?;
-        let supervisor_profile_id = uuid_field("supervisor_profile_id")?
-            .ok_or_else(|| Error::Other("AI review process history has no supervisor profile".to_owned()))?;
+            .map_err(|error| {
+                Error::Other(format!("invalid AI review process history stages: {error}"))
+            })?;
+        let supervisor_profile_id = uuid_field("supervisor_profile_id")?.ok_or_else(|| {
+            Error::Other("AI review process history has no supervisor profile".to_owned())
+        })?;
         Ok(Some(AiReviewProcess {
             id,
             org_id: uuid_field("org_id")?,
@@ -822,13 +886,13 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .fetch_one(&self.pool)
         .await
         .map_err(|e| Error::Other(format!("failed to record the AI review selection: {e}")))?;
-        Ok(AiReviewGeneration { generation, marker_present })
+        Ok(AiReviewGeneration {
+            generation,
+            marker_present,
+        })
     }
 
-    async fn enqueue_run(
-        &self,
-        run: NewAiReviewRun<'_>,
-    ) -> Result<Option<AiReviewRun>> {
+    async fn enqueue_run(&self, run: NewAiReviewRun<'_>) -> Result<Option<AiReviewRun>> {
         let NewAiReviewRun {
             id,
             repo_id,
@@ -859,7 +923,20 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to enqueue the AI review run: {e}")))?;
         row.map(
-            |(id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at)| {
+            |(
+                id,
+                mr_id,
+                head_sha,
+                base_sha,
+                selected_tag,
+                process_id,
+                process_version,
+                current_stage,
+                generation,
+                state,
+                created_at,
+                updated_at,
+            )| {
                 Ok(AiReviewRun {
                     id,
                     repo_id,
@@ -889,7 +966,21 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to read the AI review run: {e}")))?;
         row.map(
-            |(id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at)| {
+            |(
+                id,
+                repo_id,
+                mr_id,
+                head_sha,
+                base_sha,
+                selected_tag,
+                process_id,
+                process_version,
+                current_stage,
+                generation,
+                state,
+                created_at,
+                updated_at,
+            )| {
                 Ok(AiReviewRun {
                     id,
                     repo_id: RepoId::new(repo_id),
@@ -915,41 +1006,206 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         repo_id: Option<RepoId>,
         stale_after_seconds: i64,
     ) -> Result<Option<AiReviewRun>> {
-        let row: Option<(Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
-            "UPDATE ai_review_run SET state = 'running', updated_at = now() \
-             WHERE id = ( \
-                 SELECT id FROM ai_review_run \
-                 WHERE ($2::uuid IS NULL OR repo_id = $2) \
-                   AND (state = 'queued' OR (state = 'running' AND updated_at < now() - ($1::double precision * interval '1 second'))) \
-                 ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED \
+        let mut tx = self.pool.begin().await.map_err(|error| {
+            Error::Other(format!(
+                "failed to open the AI review claim transaction: {error}"
+            ))
+        })?;
+        sqlx::query(
+            "INSERT INTO ai_review_queue_schedule (fairness_key) \
+             SELECT DISTINCT COALESCE(repository.org_id, repository.id) \
+             FROM ai_review_run \
+             JOIN repository ON repository.id = ai_review_run.repo_id \
+             WHERE ($1::uuid IS NULL OR ai_review_run.repo_id = $1) \
+               AND ai_review_run.state IN ('queued', 'running') \
+             ON CONFLICT (fairness_key) DO NOTHING",
+        )
+        .bind(repo_id.map(|repo_id| repo_id.as_uuid()))
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            Error::Other(format!(
+                "failed to prepare AI review organization queue: {error}"
+            ))
+        })?;
+
+        let row: Option<ClaimedAiReviewRunRow> = sqlx::query_as(
+            "WITH candidate AS ( \
+                 SELECT run.id, COALESCE(repository.org_id, repository.id) AS fairness_key \
+                 FROM ai_review_run run \
+                 JOIN repository ON repository.id = run.repo_id \
+                 JOIN ai_review_queue_schedule schedule ON schedule.fairness_key = COALESCE(repository.org_id, repository.id) \
+                 WHERE ($2::uuid IS NULL OR run.repo_id = $2) \
+                   AND ((run.state = 'queued' AND run.retry_at <= now()) OR \
+                        (run.state = 'running' AND run.updated_at < now() - ($1::double precision * interval '1 second'))) \
+                 ORDER BY schedule.last_claimed_at NULLS FIRST, run.created_at, run.id \
+                 LIMIT 1 FOR UPDATE OF schedule, run SKIP LOCKED \
              ) \
-             RETURNING id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
+             UPDATE ai_review_run run SET state = 'running', updated_at = now() \
+             FROM candidate \
+             WHERE run.id = candidate.id \
+             RETURNING run.id, run.repo_id, run.mr_id, run.head_sha, run.base_sha, run.selected_tag, \
+                       run.process_id, run.process_version, run.current_stage, run.generation, run.state, \
+                       run.created_at, run.updated_at, candidate.fairness_key",
         )
         .bind(stale_after_seconds)
         .bind(repo_id.map(|repo_id| repo_id.as_uuid()))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| Error::Other(format!("failed to claim an AI review run: {e}")))?;
-        row.map(
-            |(id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at)| {
-                Ok(AiReviewRun {
-                    id,
-                    repo_id: RepoId::new(repo_id),
-                    mr_id,
-                    head_sha,
-                    base_sha,
-                    selected_tag,
-                    process_id,
-                    process_version,
-                    current_stage,
-                    generation,
-                    state: AiReviewRunState::parse(&state)?,
-                    created_at,
-                    updated_at,
-                })
-            },
-        )
+        .map_err(|error| Error::Other(format!("failed to claim an AI review run: {error}")))?;
+        if let Some(row) = &row {
+            sqlx::query("UPDATE ai_review_queue_schedule SET last_claimed_at = now() WHERE fairness_key = $1")
+                .bind(row.fairness_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| Error::Other(format!("failed to record AI review organization service: {error}")))?;
+        }
+        tx.commit().await.map_err(|error| {
+            Error::Other(format!("failed to commit the AI review claim: {error}"))
+        })?;
+        row.map(|row| {
+            Ok(AiReviewRun {
+                id: row.id,
+                repo_id: RepoId::new(row.repo_id),
+                mr_id: row.mr_id,
+                head_sha: row.head_sha,
+                base_sha: row.base_sha,
+                selected_tag: row.selected_tag,
+                process_id: row.process_id,
+                process_version: row.process_version,
+                current_stage: row.current_stage,
+                generation: row.generation,
+                state: AiReviewRunState::parse(&row.state)?,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            })
+        })
         .transpose()
+    }
+
+    async fn retry_count(&self, run_id: Uuid) -> Result<i32> {
+        sqlx::query_scalar("SELECT retry_count FROM ai_review_run WHERE id = $1")
+            .bind(run_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|error| {
+                Error::Other(format!("failed to read AI review retry count: {error}"))
+            })?
+            .ok_or_else(|| Error::NotFound(format!("AI review run {run_id} is not available")))
+    }
+
+    async fn reschedule_run(
+        &self,
+        run_id: Uuid,
+        retry_at: DateTime<Utc>,
+        retry_limit: Option<i32>,
+    ) -> Result<bool> {
+        let query = match retry_limit {
+            Some(_) => {
+                "UPDATE ai_review_run SET state = 'queued', retry_at = $2, retry_count = retry_count + 1, updated_at = now() WHERE id = $1 AND state = 'running' AND retry_count < $3"
+            }
+            None => {
+                "UPDATE ai_review_run SET state = 'queued', retry_at = $2, updated_at = now() WHERE id = $1 AND state = 'running'"
+            }
+        };
+        let mut request = sqlx::query(query).bind(run_id).bind(retry_at);
+        if let Some(retry_limit) = retry_limit {
+            request = request.bind(retry_limit);
+        }
+        let changed = request
+            .execute(&self.pool)
+            .await
+            .map_err(|error| Error::Other(format!("failed to reschedule AI review run: {error}")))?
+            .rows_affected();
+        Ok(changed == 1)
+    }
+
+    async fn acquire_deployment_slot(
+        &self,
+        deployment_id: Uuid,
+        run_id: Uuid,
+        max_concurrency: i32,
+        lease_seconds: i32,
+    ) -> Result<AiReviewDeploymentSlot> {
+        if max_concurrency < 1 || lease_seconds < 1 {
+            return Err(Error::InvalidInput(
+                "AI review deployment slot limits must be positive".to_owned(),
+            ));
+        }
+        let mut tx = self.pool.begin().await.map_err(|error| {
+            Error::Other(format!(
+                "failed to open AI review deployment slot transaction: {error}"
+            ))
+        })?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(deployment_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| {
+                Error::Other(format!(
+                    "failed to lock AI review deployment slots: {error}"
+                ))
+            })?;
+        sqlx::query("DELETE FROM ai_review_deployment_slot WHERE deployment_id = $1 AND expires_at <= now()")
+            .bind(deployment_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| Error::Other(format!("failed to clear expired AI review deployment slots: {error}")))?;
+        let active: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM ai_review_deployment_slot WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| {
+            Error::Other(format!(
+                "failed to count AI review deployment slots: {error}"
+            ))
+        })?;
+        let result = if active >= i64::from(max_concurrency) {
+            let retry_at: DateTime<Utc> = sqlx::query_scalar(
+                "SELECT min(expires_at) FROM ai_review_deployment_slot WHERE deployment_id = $1",
+            )
+            .bind(deployment_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| {
+                Error::Other(format!(
+                    "failed to read AI review deployment slot expiry: {error}"
+                ))
+            })?;
+            AiReviewDeploymentSlot::Busy(retry_at)
+        } else {
+            let slot_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO ai_review_deployment_slot (id, deployment_id, run_id, expires_at) VALUES ($1, $2, $3, now() + ($4::double precision * interval '1 second'))")
+                .bind(slot_id)
+                .bind(deployment_id)
+                .bind(run_id)
+                .bind(lease_seconds)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| Error::Other(format!("failed to acquire AI review deployment slot: {error}")))?;
+            AiReviewDeploymentSlot::Acquired(slot_id)
+        };
+        tx.commit().await.map_err(|error| {
+            Error::Other(format!(
+                "failed to commit AI review deployment slot: {error}"
+            ))
+        })?;
+        Ok(result)
+    }
+
+    async fn release_deployment_slot(&self, slot_id: Uuid) -> Result<()> {
+        sqlx::query("DELETE FROM ai_review_deployment_slot WHERE id = $1")
+            .bind(slot_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| {
+                Error::Other(format!(
+                    "failed to release AI review deployment slot: {error}"
+                ))
+            })?;
+        Ok(())
     }
 
     async fn cancel_outstanding_runs(
@@ -1030,6 +1286,34 @@ mod tests {
             .bind(id.as_uuid())
             .bind(format!("repo-{id}"))
             .bind(format!("/tmp/repo-{id}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn make_org(pool: &PgPool) -> Uuid {
+        let id = Uuid::new_v4();
+        let slug = format!("org_{}", id.simple());
+        sqlx::query(
+            "INSERT INTO organization (id, name, slug, path) VALUES ($1, $2, $3, text2ltree($3))",
+        )
+        .bind(id)
+        .bind(&slug)
+        .bind(&slug)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn make_repo_in_org(pool: &PgPool, org_id: Uuid) -> RepoId {
+        let id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path, org_id) VALUES ($1, $2, $3, $4)")
+            .bind(id.as_uuid())
+            .bind(format!("repo-{id}"))
+            .bind(format!("/tmp/repo-{id}"))
+            .bind(org_id)
             .execute(pool)
             .await
             .unwrap();
@@ -1351,6 +1635,67 @@ mod tests {
         assert_eq!(
             rules.get_run(run.id).await.unwrap().unwrap().state,
             AiReviewRunState::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn claiming_a_run_services_another_organization_before_the_same_org_again() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let first_org = make_org(&pool).await;
+        let second_org = make_org(&pool).await;
+        let first_repo = make_repo_in_org(&pool, first_org).await;
+        let second_repo = make_repo_in_org(&pool, second_org).await;
+        let rules = PostgresAiReviewRuleRepository::new(pool.clone());
+
+        let mut queued = Vec::new();
+        for (repo_id, marker) in [(first_repo, "a"), (first_repo, "b"), (second_repo, "c")] {
+            let mr_id = make_mr(&pool, repo_id).await;
+            let generation = rules
+                .observe_title(repo_id, mr_id, true)
+                .await
+                .unwrap()
+                .generation;
+            let head = marker.repeat(40);
+            let run = rules
+                .enqueue_run(NewAiReviewRun {
+                    id: Uuid::new_v4(),
+                    repo_id,
+                    mr_id,
+                    head_sha: &head,
+                    base_sha: "base",
+                    selected_tag: "AI Review",
+                    process_id: None,
+                    process_version: None,
+                    generation,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            queued.push(run);
+        }
+        sqlx::query("UPDATE ai_review_run SET created_at = CASE id WHEN $1 THEN '2020-01-01T00:00:00Z'::timestamptz WHEN $2 THEN '2020-01-02T00:00:00Z'::timestamptz ELSE '2020-01-03T00:00:00Z'::timestamptz END WHERE id = ANY($3)")
+            .bind(queued[0].id)
+            .bind(queued[1].id)
+            .bind(queued.iter().map(|run| run.id).collect::<Vec<_>>())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let claimed = rules.claim_run(None, 600).await.unwrap().unwrap();
+        assert_eq!(claimed.id, queued[0].id);
+        rules
+            .set_run_state(
+                claimed.id,
+                Some(AiReviewRunState::Running),
+                AiReviewRunState::Published,
+            )
+            .await
+            .unwrap();
+
+        let next = rules.claim_run(None, 600).await.unwrap().unwrap();
+        assert_eq!(
+            next.id, queued[2].id,
+            "an older second run from one organization must not starve another organization"
         );
     }
 

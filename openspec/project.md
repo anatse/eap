@@ -92,7 +92,7 @@ P1, V0.
 | `agent-run-action-scoped-protection` | оставшаяся задача 3.1 |
 | `evidence-confirmation-without-row` | оставшаяся задача |
 
-**Заморожено (14)** — концепции не противоречит, но не сейчас. Открытые задачи отменены
+**Заморожено (13)** — концепции не противоречит, но не сейчас. Открытые задачи отменены
 (`evidence/2.4-cancelled-tasks.md`). Возврат только по названному условию.
 
 | Change | Условие возврата |
@@ -106,11 +106,12 @@ P1, V0.
 | `agent-authored-proposal` | Воронка L1 покажет стадию `specification` узким местом |
 | `propose-role-quality` | Вместе с `agent-authored-proposal` |
 | `model-provider-admin` | Допуск роли `propose` понадобится на пути «задача → MR» |
-| `explore-answer-quality` | Explore войдёт в путь метрики |
 | `explorer-answer-shows-model` | Малый; можно отдать слабой модели как задачу набора P0 |
 | `public-dialogs` | Диалоги войдут в путь метрики |
 | `task-webhooks` | Заказчику понадобятся исходящие события |
 | `build-log-console` | Журнал сборки станет блокером метрики |
+
+Change `explore-answer-quality` заархивирован 2026-12-05 ([`archive/2026-12-05-explore-answer-quality`](changes/archive/2026-12-05-explore-answer-quality/proposal.md)); дельта REQ-EAQ-001…005 слита в `specs/explore-answer-quality`. Explore читает найденное требование через `get_requirement` и засчитывает его источником; ответ с выдуманным ключом получает ровно один повторный ход; карточки инструментов несут подсказки «когда вызывать / когда нет», а порядок идёт от общего к узкому. Доказательство входа модели — `the_explore_input_is_the_platform_cards_with_hints_in_the_offered_order` плюс `worker::explore::tests` (91) и `tool_skills::tests` (7).
 
 Заархивированы 2026-11-12 в рамках курса: `architecture-v2` (дорожная карта Ф6–Ф9 заменена
 планом, PDD-D17), `managed-agent-execution` и `architecture-driven-dev-verification` (без
@@ -303,7 +304,7 @@ Change ограничен Dev и внешним Jenkins; управляемый 
 
 Проверено в текущем кластере, три факта:
 
-1. **Нода одна** (`fedora`, `192.0.2.89`), а не две.
+1. **Нода одна** (`fedora`, `192.168.1.89`), а не две.
 2. **`minikube` не видит собственный кластер** — `minikube profile list` падает
    с «no such container minikube», конфиг профиля говорит `driver: podman`, но
    контейнера нет, а нода названа по имени хоста. То есть «добавить вторую

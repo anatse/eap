@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { DockContext, type PinnedConversation } from "./conversationDockContext";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 
 /**
  * A conversation pinned to the right edge of the app (user feedback on the
@@ -10,7 +9,21 @@ import { DockContext, type PinnedConversation } from "./conversationDockContext"
  * remembered in localStorage: a reload or a new tab keeps it.
  */
 
+export interface PinnedConversation {
+  repoId: string;
+  sessionId: string;
+}
+
+interface DockState {
+  pinned: PinnedConversation | null;
+  pin: (conversation: PinnedConversation) => void;
+  unpin: () => void;
+  isPinned: (repoId: string, sessionId: string) => boolean;
+}
+
 const STORAGE_KEY = "aep.pinnedConversation";
+
+const DockContext = createContext<DockState | null>(null);
 
 function readStored(): PinnedConversation | null {
   try {
@@ -41,4 +54,9 @@ export function ConversationDockProvider({ children }: { children: ReactNode }) 
 
   const value = useMemo(() => ({ pinned, pin, unpin, isPinned }), [pinned, pin, unpin, isPinned]);
   return <DockContext.Provider value={value}>{children}</DockContext.Provider>;
+}
+
+/** Outside the provider (tests rendering a page alone) pinning is simply unavailable. */
+export function useConversationDock(): DockState | null {
+  return useContext(DockContext);
 }

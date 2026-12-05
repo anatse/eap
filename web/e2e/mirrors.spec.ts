@@ -51,7 +51,7 @@ test("importing a repository through the real UI pulls real content and can be d
   // /repos/import requires admin on the target org, same as plain repo
   // creation). ---
   await page.getByRole("link", { name: "Organizations" }).click();
-  await expect(page).toHaveURL(/\/orgs$/);
+  await expect(page).toHaveURL(/\\/orgs$/);
   await page.getByRole("button", { name: "New organization" }).click();
   await page.getByPlaceholder("Name", { exact: true }).fill(orgName);
   await page.getByPlaceholder("Slug", { exact: true }).fill(orgSlug);
@@ -170,4 +170,12 @@ test("creating a mirror with an org credential exposes its direction and sync hi
   await expect(page.getByRole("button", { name: "Close history" })).toBeVisible();
   await expect(page.getByText("No synchronization attempts yet.")).toBeVisible();
   await page.screenshot({ path: "test-results/mirror-sync-history.png", fullPage: true });
+
+  // REQ-RMR-013: the repository list shows the mirror badge from its own
+  // list response and expands to the per-direction summary.
+  await page.goto("/");
+  await page.getByPlaceholder(/Find a repository/).fill("mirror-ui");
+  await expect(page.locator("summary", { hasText: "Mirror" }).first()).toBeVisible();
+  await page.locator("summary", { hasText: "Mirror" }).first().click();
+  await expect(page.getByText("Sync history")).toBeVisible();
 });

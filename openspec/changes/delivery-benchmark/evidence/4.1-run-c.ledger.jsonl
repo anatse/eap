@@ -1,0 +1,108 @@
+{"event": "task", "repo": "e03de966-38f0-4cbf-a713-88d8e6c348a9", "slot": "mar12|1", "task_id": "14aada72-4acf-4a1a-a0d2-3d7f09de548f"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "66b514ca-b901-4fef-863e-9c0944a6c530", "slot": "mar12|1"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "ffa25807-82ec-4e7f-815a-df3092e603c0", "slot": "mar12|1"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "efd706b5-2381-48ce-90f0-2044f31fa9b2", "slot": "mar12|1"}
+{"event": "final", "slot": "mar12|1", "task_id": "14aada72-4acf-4a1a-a0d2-3d7f09de548f", "terminal": true, "verdict": null}
+{"event": "task", "repo": "b5d64830-0e74-40b9-a753-3487ba3d928d", "slot": "peb21|1", "task_id": "dd31e27e-153e-4314-9367-ae5ace324b87"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "087ab5ce-94e0-4af8-a7c0-6e7fac7347ef", "slot": "peb21|1"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "bd96e06c-c23d-470c-99b1-312de35c0013", "slot": "peb21|1"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "8fa958de-4e11-49de-a7cd-97e85740c815", "slot": "peb21|1"}
+{"event": "final", "slot": "peb21|1", "task_id": "dd31e27e-153e-4314-9367-ae5ace324b87", "terminal": true, "verdict": null}
+{"event": "task", "repo": "bc828a59-dfd0-4261-b5a8-3bc9e579e219", "slot": "mar31|1", "task_id": "98435c2e-86d3-4089-b416-ff0f8f95fdbf"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "2b9d132c-47c0-4d6d-9a15-11297c1f2f72", "slot": "mar31|1"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "4bd89f9a-d5c8-4182-839c-c0698827940c", "slot": "mar31|1"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "f5c07f21-1243-429f-b7af-7f599996d951", "slot": "mar31|1"}
+{"event": "final", "slot": "mar31|1", "task_id": "98435c2e-86d3-4089-b416-ff0f8f95fdbf", "terminal": true, "verdict": null}
+{"event": "task", "repo": "efcfc285-42a1-48c6-9ffb-ca3752635d5f", "slot": "mro12|1", "task_id": "1f342701-4080-434f-886a-deeaf5a9380f"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "d17af3c0-d448-4955-8268-d1d0913ff070", "slot": "mro12|1"}
+{"event": "final", "slot": "mro12|1", "task_id": "1f342701-4080-434f-886a-deeaf5a9380f", "terminal": true, "verdict": null}
+{"event": "task", "repo": "04289ae7-1551-45e2-8bb3-63a84be01995", "slot": "mar41|1", "task_id": "db8f0f0f-8fb8-4868-ab14-ee6e7a7e027e"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "42338930-4c61-4ea9-a7e4-78d0bad41bf3", "slot": "mar41|1"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "2ddf2eec-bfca-46ae-9926-277cb5408a66", "slot": "mar41|1"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "eb13f52e-d542-4806-a7da-184f8f646f79", "slot": "mar41|1"}
+{"event": "final", "slot": "mar41|1", "task_id": "db8f0f0f-8fb8-4868-ab14-ee6e7a7e027e", "terminal": true, "verdict": null}
+{"event": "task", "repo": "2e0b2087-ea82-4674-8cad-68f07edd56e5", "slot": "mar71|1", "task_id": "0c1306a6-81a8-49ac-b028-2c59132aa474"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "fd7691a2-09de-45f4-b108-260d95cd9ed4", "slot": "mar71|1"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "51b9afdc-66e2-449b-8106-03941f6aa2d0", "slot": "mar71|1"}
+{"event": "final", "slot": "mar71|1", "task_id": "0c1306a6-81a8-49ac-b028-2c59132aa474", "terminal": true, "verdict": null}
+{"event": "task", "repo": "b67806a4-676c-45da-8772-7299884d1284", "slot": "peb15|1", "task_id": "0843617f-469f-443c-b736-f6e755b918aa"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "7a633efe-7a13-4faa-a542-8a0f29c4623a", "slot": "peb15|1"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "de7ab82a-c8f7-4a5d-8433-47a5875b2632", "slot": "peb15|1"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "64bc3b4f-9423-4561-932b-98f217d93d54", "slot": "peb15|1"}
+{"event": "final", "slot": "peb15|1", "task_id": "0843617f-469f-443c-b736-f6e755b918aa", "terminal": true, "verdict": null}
+{"event": "task", "repo": "e0c4f045-6f1b-4824-b8c0-2ae12cb0315c", "slot": "mar69|1", "task_id": "d230f685-1cf3-4cf6-ba2c-77c1b8f9d117"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "cedb70a4-e33a-4e6d-9af6-4b637e777cd5", "slot": "mar69|1"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "4ffa521d-8c01-4940-bb2e-813cab44c996", "slot": "mar69|1"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "41238100-29ad-4eb8-ae64-a075beac7978", "slot": "mar69|1"}
+{"event": "final", "slot": "mar69|1", "task_id": "d230f685-1cf3-4cf6-ba2c-77c1b8f9d117", "terminal": true, "verdict": null}
+{"event": "task", "repo": "e03de966-38f0-4cbf-a713-88d8e6c348a9", "slot": "mar12|2", "task_id": "16c252cf-b441-49cd-b4d2-d838f2ca24b2"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "adbcaea8-a0d3-4af6-b097-826f84d2c5ce", "slot": "mar12|2"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "cc827571-64d1-4509-8a95-2d7faf58da86", "slot": "mar12|2"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "6f2f5c42-45f8-4613-ad2d-faa06d341b63", "slot": "mar12|2"}
+{"event": "final", "slot": "mar12|2", "task_id": "16c252cf-b441-49cd-b4d2-d838f2ca24b2", "terminal": true, "verdict": null}
+{"event": "task", "repo": "b5d64830-0e74-40b9-a753-3487ba3d928d", "slot": "peb21|2", "task_id": "4b84e786-94da-476e-89ad-a88d4b00717b"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "a03ce57b-eaa4-4c1f-a6d8-fea6dfeae9e3", "slot": "peb21|2"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "d7405b33-c40e-4e5c-8b1b-82f9a98980b8", "slot": "peb21|2"}
+{"event": "final", "slot": "peb21|2", "task_id": "4b84e786-94da-476e-89ad-a88d4b00717b", "terminal": true, "verdict": null}
+{"event": "task", "repo": "bc828a59-dfd0-4261-b5a8-3bc9e579e219", "slot": "mar31|2", "task_id": "321b62ec-3199-4bd2-b40c-64478e5bbd9c"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "0ea33705-6eee-4dbc-91cb-bebf11aff097", "slot": "mar31|2"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "bcb79784-b922-4731-96c7-a269410bd4a3", "slot": "mar31|2"}
+{"event": "final", "slot": "mar31|2", "task_id": "321b62ec-3199-4bd2-b40c-64478e5bbd9c", "terminal": true, "verdict": null}
+{"event": "task", "repo": "efcfc285-42a1-48c6-9ffb-ca3752635d5f", "slot": "mro12|2", "task_id": "059c321d-e354-4005-8741-dc7f27c01ea3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "1ae59057-48bb-4166-8952-ce7f15f6d42c", "slot": "mro12|2"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "a32b3cb8-9e4d-42d3-b314-0b030051313a", "slot": "mro12|2"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "bb32efe5-bc72-479a-ae3a-58efd00f8691", "slot": "mro12|2"}
+{"event": "final", "slot": "mro12|2", "task_id": "059c321d-e354-4005-8741-dc7f27c01ea3", "terminal": true, "verdict": null}
+{"event": "task", "repo": "04289ae7-1551-45e2-8bb3-63a84be01995", "slot": "mar41|2", "task_id": "0fb7a042-4231-43f4-a810-0848fe562a0b"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "bd28a19c-f435-4575-b8ca-797c8dbadb64", "slot": "mar41|2"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "1053c8d0-6780-4c26-bdab-a39a634038a4", "slot": "mar41|2"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "852d9cb4-a71a-4f0b-b76f-a974b447d161", "slot": "mar41|2"}
+{"event": "final", "slot": "mar41|2", "task_id": "0fb7a042-4231-43f4-a810-0848fe562a0b", "terminal": true, "verdict": null}
+{"event": "task", "repo": "2e0b2087-ea82-4674-8cad-68f07edd56e5", "slot": "mar71|2", "task_id": "e9f68619-4475-444a-bf63-137b004297f4"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "c7329654-6a53-41b9-94cf-97fa2f790902", "slot": "mar71|2"}
+{"event": "final", "slot": "mar71|2", "task_id": "e9f68619-4475-444a-bf63-137b004297f4", "terminal": true, "verdict": null}
+{"event": "task", "repo": "b67806a4-676c-45da-8772-7299884d1284", "slot": "peb15|2", "task_id": "425cb941-d5d8-4019-b797-657a250d4299"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "1f1b8060-0227-457c-ab07-a617cbe12102", "slot": "peb15|2"}
+{"event": "final", "slot": "peb15|2", "task_id": "425cb941-d5d8-4019-b797-657a250d4299", "terminal": true, "verdict": null}
+{"event": "task", "repo": "e0c4f045-6f1b-4824-b8c0-2ae12cb0315c", "slot": "mar69|2", "task_id": "f679af03-1ac8-43cd-905c-f4380c6b7628"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "1cc11a47-9bf4-4d5c-9ca1-e489f6ba5362", "slot": "mar69|2"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "7b2bda83-3c0a-4221-ae1f-c0edbd22369b", "slot": "mar69|2"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "39f21fbd-7277-4885-bb44-d738f8395238", "slot": "mar69|2"}
+{"event": "final", "slot": "mar69|2", "task_id": "f679af03-1ac8-43cd-905c-f4380c6b7628", "terminal": true, "verdict": null}
+{"event": "task", "repo": "e03de966-38f0-4cbf-a713-88d8e6c348a9", "slot": "mar12|3", "task_id": "ed9838a9-d73c-4f8c-884a-10be2b58af54"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "e8cd5292-5a00-440d-8556-4bab0098b680", "slot": "mar12|3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "dbb58c31-68e2-4f0c-9296-d6ff9fe4b951", "slot": "mar12|3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "78651c37-29ab-40fc-9533-9e0d79549cf2", "slot": "mar12|3"}
+{"event": "final", "slot": "mar12|3", "task_id": "ed9838a9-d73c-4f8c-884a-10be2b58af54", "terminal": true, "verdict": null}
+{"event": "task", "repo": "b5d64830-0e74-40b9-a753-3487ba3d928d", "slot": "peb21|3", "task_id": "e0b0b48c-8348-4b0a-87ca-1ee6796c6410"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "5682fbed-4aa0-443a-8bbe-73a0a26a43eb", "slot": "peb21|3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "1f308490-19e1-4730-b8fd-ff025eed6a03", "slot": "peb21|3"}
+{"event": "final", "slot": "peb21|3", "task_id": "e0b0b48c-8348-4b0a-87ca-1ee6796c6410", "terminal": true, "verdict": null}
+{"event": "task", "repo": "bc828a59-dfd0-4261-b5a8-3bc9e579e219", "slot": "mar31|3", "task_id": "9bb9efee-f73f-4856-84d1-ba4ee94f614b"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "36d023ce-12af-47dd-a07d-aeecf0dbaed3", "slot": "mar31|3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "239c2c60-983c-4b73-b16a-fc3c276c350f", "slot": "mar31|3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "484a0cfb-6dfa-4d00-a608-cf8e89462b24", "slot": "mar31|3"}
+{"event": "final", "slot": "mar31|3", "task_id": "9bb9efee-f73f-4856-84d1-ba4ee94f614b", "terminal": true, "verdict": null}
+{"event": "task", "repo": "efcfc285-42a1-48c6-9ffb-ca3752635d5f", "slot": "mro12|3", "task_id": "2722632b-bcc9-48f6-b782-3831483dfc05"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "e60cf7cc-d5a7-4cf7-a761-6b9213901c0d", "slot": "mro12|3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "30a2841a-ff18-4618-9ee4-db383d3973b2", "slot": "mro12|3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "5dd40a5f-8570-4e62-8e82-67937acf06de", "slot": "mro12|3"}
+{"event": "final", "slot": "mro12|3", "task_id": "2722632b-bcc9-48f6-b782-3831483dfc05", "terminal": true, "verdict": null}
+{"event": "task", "repo": "04289ae7-1551-45e2-8bb3-63a84be01995", "slot": "mar41|3", "task_id": "b4f2e68f-ea9d-4815-b2ed-437a06cc9fac"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "df90e117-c2e9-4ce9-81b7-0f90eea509b0", "slot": "mar41|3"}
+{"event": "final", "slot": "mar41|3", "task_id": "b4f2e68f-ea9d-4815-b2ed-437a06cc9fac", "terminal": true, "verdict": null}
+{"event": "task", "repo": "2e0b2087-ea82-4674-8cad-68f07edd56e5", "slot": "mar71|3", "task_id": "01ff636e-a140-4393-9fe3-9458f90e74f6"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "383b5a4b-5de3-4b34-8f88-8ab4bc1b7bcc", "slot": "mar71|3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "d42e037e-6e88-497a-bcec-af54b578432b", "slot": "mar71|3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "bc2ed546-b9e0-4c05-8df8-335dd0b320a3", "slot": "mar71|3"}
+{"event": "final", "slot": "mar71|3", "task_id": "01ff636e-a140-4393-9fe3-9458f90e74f6", "terminal": true, "verdict": null}
+{"event": "task", "repo": "b67806a4-676c-45da-8772-7299884d1284", "slot": "peb15|3", "task_id": "66a7dcf6-9fbb-4e93-b098-27972db2267d"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "b1eeb1d3-964a-4d80-ba78-d5c2c83a7a62", "slot": "peb15|3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "d61b0d03-30b7-4eee-9ac0-805df3423366", "slot": "peb15|3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "2cf013b3-e869-445d-9be4-bf2e647eca7e", "slot": "peb15|3"}
+{"event": "final", "slot": "peb15|3", "task_id": "66a7dcf6-9fbb-4e93-b098-27972db2267d", "terminal": true, "verdict": null}
+{"event": "task", "repo": "e0c4f045-6f1b-4824-b8c0-2ae12cb0315c", "slot": "mar69|3", "task_id": "93c23e3d-ba56-4a9d-9514-527fc21905e3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "fcadf9cc-3df1-4342-a847-6d65de99dadd", "slot": "mar69|3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "93330e92-b86c-4e26-89d7-41032b4ffa9f", "slot": "mar69|3"}
+{"digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd", "event": "digest", "run": "cff7e6ef-3613-4bc0-9969-be0ecb82cc5e", "slot": "mar69|3"}
+{"event": "final", "slot": "mar69|3", "task_id": "93c23e3d-ba56-4a9d-9514-527fc21905e3", "terminal": true, "verdict": null}

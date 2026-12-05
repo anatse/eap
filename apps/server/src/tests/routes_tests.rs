@@ -165,6 +165,8 @@ use super::*;
         RouteSpec { method: "GET", path: "/systems/{id}/spec/changes/{slug}", body: None },
         RouteSpec { method: "GET", path: "/systems/{id}/spec/changes/{slug}/tasks", body: None },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/snapshot", body: Some("{}") },
+        RouteSpec { method: "GET", path: "/systems/{id}/spec/changes/{slug}/snapshot", body: None },
+        RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/target", body: Some(r#"{"line_key":"main","reason":"reviewed"}"#) },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt", body: None },
         RouteSpec { method: "GET", path: "/systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adoption-preview", body: None },
         RouteSpec { method: "POST", path: "/systems/{id}/spec/changes/{slug}/workspaces/{workspace_id}/merge", body: Some("{}") },

@@ -17,8 +17,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { NavLink, useLocation } from "react-router";
 import { getCurrentUser, type CurrentUser } from "@/api";
-import { ConversationDockProvider } from "@/components/ConversationDock";
-import { useConversationDock } from "@/components/conversationDockContext";
+import { ConversationDockProvider, useConversationDock } from "@/components/ConversationDock";
 import { GlobalSearch } from "@/components/GlobalSearch";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { cn } from "@/lib/utils";

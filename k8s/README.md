@@ -1,8 +1,12 @@
 # Kubernetes manifests — Kata Containers `runtimeClass` readiness (P4-4)
 
-This directory includes a Kubernetes Job manifest with a Kata Containers
-`runtimeClassName`. It shows how a CI controller can request VM isolation
-for jobs that run contributions from public forks.
+**What this directory is:** the real design artifact `DELIVERY_PLAN.md`'s
+Phase 4 asks for — a `runtimeClassName`-bearing Kubernetes `Job` manifest
+matching `ARCHITECTURE.md` §2.4's own framing ("still an ordinary
+Kubernetes Job from the controller's point of view, no bespoke
+VM-executor code required"). It is the shape a Phase 6 CI Controller's
+Kubernetes Job Executor would emit per pipeline job triggered from an
+untrusted source (a public fork's MR, §2.4's own example).
 
 **Update, 2026-08-16 — no longer design-only.** The user granted
 passwordless sudo specifically to revisit this, superseding the
@@ -11,7 +15,12 @@ passwordless sudo specifically to revisit this, superseding the
 dev machine, and a real bare-metal Kubernetes cluster
 (`minikube --driver=none --container-runtime=containerd`) is running.
 `kata-runtimeclass.yaml` has been `kubectl apply`'d for real against it
-on the development cluster. A Pod scheduled through Kubernetes with this RuntimeClass was still unverified at the time. The
+— not a dry run. See `tasks/phase-4-context.md`'s own
+"P4-4 revisited" entry for the full story, including a real incident
+(an SELinux/systemd restart-loop flood, found and fixed) and the one
+thing still genuinely unproven (a Pod scheduled *through* Kubernetes
+with this `RuntimeClass`, blocked on this specific machine's own memory
+pressure — unrelated desktop load, not the Kata wiring itself). The
 original 2026-08-15 framing below is preserved for context, not because
 it's still current.
 
@@ -37,7 +46,8 @@ it's still current.
    real container executing inside a real, separate VM. Found and fixed
    a real Fedora packaging gap along the way (the RPM's own
    osbuilder-generated initrd was missing `libseccomp.so.2`, crashing
-   `kata-agent` on boot).
+   `kata-agent` on boot) — see `tasks/phase-4-context.md`'s "P4-4
+   revisited" entry for the full story.
 2. **A real bare-metal Kubernetes cluster is running**
    (`minikube --driver=none --container-runtime=containerd`, kubeadm,
    flannel CNI, kube-proxy — the latter two needed real, manual fixes

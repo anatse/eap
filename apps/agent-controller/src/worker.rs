@@ -88,6 +88,155 @@ const RELAYED_EVENTS: &[&str] = &[
 /// Longest string a relayed event carries: a milestone says what happened, it is not the output of a command.
 const RELAYED_STRING_CHARS: usize = 600;
 
+/// Operator-tunable worker harness limits (`AGENT_WORKER_*`). The constants
+/// above are the defaults; the controller forwards overrides into every Job.
+#[derive(Clone, Debug)]
+struct WorkerLimits {
+    /// `AGENT_WORKER_MAX_TOOL_OUTPUT_BYTES` — bytes of one tool result kept in
+    /// the model context before it is cut. Default 65536 (64 KiB).
+    max_tool_output: usize,
+    /// `AGENT_WORKER_MAX_FAILURE_EVIDENCE_BYTES` — bytes of a failed check's
+    /// output quoted in the attempt failure. Default 4000.
+    max_failure_evidence: usize,
+    /// `AGENT_WORKER_MAX_PROCESS_STATE_BYTES` — bytes of the resumable process
+    /// state stored in a checkpoint. Default 65536 (64 KiB).
+    max_process_state_bytes: usize,
+    /// `AGENT_WORKER_MAX_MODEL_ROUNDS_CAP` — hard ceiling on a run's model
+    /// rounds, applied on top of the profile's own `max_model_rounds`.
+    /// Default 128; it can tighten the profile bound, never raise it above the
+    /// catalog schema's 128.
+    max_model_rounds: usize,
+    /// `AGENT_WORKER_MAX_RESET_WAIT_SECONDS` — longest provider reset wait the
+    /// worker accepts before failing the attempt. Default 604800 (7 days).
+    max_reset_wait_seconds: u64,
+    /// `AGENT_WORKER_INPUT_KEPT_RECENT_ROUNDS` — recent conversation rounds the
+    /// input bound always keeps. Default 4.
+    input_bound_kept_recent_rounds: usize,
+    /// `AGENT_WORKER_SEARCH_PATTERN_MAX_CHARS` — longest `search_code` pattern.
+    /// Default 200.
+    search_pattern_max_chars: usize,
+    /// `AGENT_WORKER_SEARCH_LINES_PER_FILE` — matching lines shown per file in
+    /// `search_code`. Default 4.
+    search_lines_per_file: usize,
+    /// `AGENT_WORKER_SEARCH_MAX_MATCHES` — total matches returned by
+    /// `search_code`. Default 40.
+    search_max_matches: usize,
+    /// `AGENT_WORKER_SEARCH_LINE_MAX_CHARS` — characters of one matching line
+    /// shown. Default 200.
+    search_line_max_chars: usize,
+    /// `AGENT_WORKER_RELAYED_STRING_CHARS` — longest string in a relayed
+    /// harness event. Default 600.
+    relayed_string_chars: usize,
+    /// `AGENT_WORKER_READ_WHOLE_FILE_BYTES` — a whole file is returned up to
+    /// this size; larger files are paginated. Default 24576 (24 KiB).
+    read_whole_file_bytes: usize,
+    /// `AGENT_WORKER_READ_RANGE_MAX_LINES` — lines returned by one ranged
+    /// read. Default 400.
+    read_range_max_lines: u64,
+    /// `AGENT_WORKER_WRITE_TEST_ROUND_NOTICES` — comma-separated rounds left
+    /// at which the write_test stage warns the model. Default `8,4,2`.
+    write_test_round_notices: Vec<usize>,
+}
+
+impl Default for WorkerLimits {
+    fn default() -> Self {
+        Self {
+            max_tool_output: MAX_TOOL_OUTPUT,
+            max_failure_evidence: MAX_FAILURE_EVIDENCE,
+            max_process_state_bytes: MAX_PROCESS_STATE_BYTES,
+            max_model_rounds: MAX_MODEL_ROUNDS,
+            max_reset_wait_seconds: MAX_RESET_WAIT_SECONDS,
+            input_bound_kept_recent_rounds: INPUT_BOUND_KEPT_RECENT_ROUNDS,
+            search_pattern_max_chars: SEARCH_PATTERN_MAX_CHARS,
+            search_lines_per_file: SEARCH_LINES_PER_FILE,
+            search_max_matches: SEARCH_MAX_MATCHES,
+            search_line_max_chars: SEARCH_LINE_MAX_CHARS,
+            relayed_string_chars: RELAYED_STRING_CHARS,
+            read_whole_file_bytes: READ_WHOLE_FILE_BYTES,
+            read_range_max_lines: READ_RANGE_MAX_LINES,
+            write_test_round_notices: WRITE_TEST_ROUND_NOTICES.to_vec(),
+        }
+    }
+}
+
+impl WorkerLimits {
+    fn from_env() -> Result<Self, String> {
+        Self::from_lookup(&|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let text = |name: &str| lookup(name).map(|value| value.trim().to_owned()).filter(|value| !value.is_empty());
+        let number = |name: &str, default: usize| -> Result<usize, String> {
+            match text(name) {
+                Some(value) => value.parse::<usize>().map_err(|_| format!("{name} must be a valid number")),
+                None => Ok(default),
+            }
+        };
+        let number_u64 = |name: &str, default: u64| -> Result<u64, String> {
+            match text(name) {
+                Some(value) => value.parse::<u64>().map_err(|_| format!("{name} must be a valid number")),
+                None => Ok(default),
+            }
+        };
+        let defaults = Self::default();
+        let notices = match text("AGENT_WORKER_WRITE_TEST_ROUND_NOTICES") {
+            Some(value) => {
+                let parsed: Result<Vec<usize>, _> = value.split(',').map(|part| part.trim().parse::<usize>()).collect();
+                let parsed = parsed.map_err(|_| "AGENT_WORKER_WRITE_TEST_ROUND_NOTICES must be comma-separated integers".to_owned())?;
+                if parsed.is_empty() { return Err("AGENT_WORKER_WRITE_TEST_ROUND_NOTICES must not be empty".into()); }
+                parsed
+            }
+            None => defaults.write_test_round_notices,
+        };
+        let limits = Self {
+            max_tool_output: number("AGENT_WORKER_MAX_TOOL_OUTPUT_BYTES", defaults.max_tool_output)?,
+            max_failure_evidence: number("AGENT_WORKER_MAX_FAILURE_EVIDENCE_BYTES", defaults.max_failure_evidence)?,
+            max_process_state_bytes: number("AGENT_WORKER_MAX_PROCESS_STATE_BYTES", defaults.max_process_state_bytes)?,
+            max_model_rounds: number("AGENT_WORKER_MAX_MODEL_ROUNDS_CAP", defaults.max_model_rounds)?,
+            max_reset_wait_seconds: number_u64("AGENT_WORKER_MAX_RESET_WAIT_SECONDS", defaults.max_reset_wait_seconds)?,
+            input_bound_kept_recent_rounds: number("AGENT_WORKER_INPUT_KEPT_RECENT_ROUNDS", defaults.input_bound_kept_recent_rounds)?,
+            search_pattern_max_chars: number("AGENT_WORKER_SEARCH_PATTERN_MAX_CHARS", defaults.search_pattern_max_chars)?,
+            search_lines_per_file: number("AGENT_WORKER_SEARCH_LINES_PER_FILE", defaults.search_lines_per_file)?,
+            search_max_matches: number("AGENT_WORKER_SEARCH_MAX_MATCHES", defaults.search_max_matches)?,
+            search_line_max_chars: number("AGENT_WORKER_SEARCH_LINE_MAX_CHARS", defaults.search_line_max_chars)?,
+            relayed_string_chars: number("AGENT_WORKER_RELAYED_STRING_CHARS", defaults.relayed_string_chars)?,
+            read_whole_file_bytes: number("AGENT_WORKER_READ_WHOLE_FILE_BYTES", defaults.read_whole_file_bytes)?,
+            read_range_max_lines: number_u64("AGENT_WORKER_READ_RANGE_MAX_LINES", defaults.read_range_max_lines)?,
+            write_test_round_notices: notices,
+        };
+        for (name, value) in [
+            ("AGENT_WORKER_MAX_TOOL_OUTPUT_BYTES", limits.max_tool_output),
+            ("AGENT_WORKER_MAX_FAILURE_EVIDENCE_BYTES", limits.max_failure_evidence),
+            ("AGENT_WORKER_MAX_PROCESS_STATE_BYTES", limits.max_process_state_bytes),
+            ("AGENT_WORKER_MAX_MODEL_ROUNDS_CAP", limits.max_model_rounds),
+            ("AGENT_WORKER_MAX_RESET_WAIT_SECONDS", limits.max_reset_wait_seconds as usize),
+            ("AGENT_WORKER_INPUT_KEPT_RECENT_ROUNDS", limits.input_bound_kept_recent_rounds),
+            ("AGENT_WORKER_SEARCH_PATTERN_MAX_CHARS", limits.search_pattern_max_chars),
+            ("AGENT_WORKER_SEARCH_LINES_PER_FILE", limits.search_lines_per_file),
+            ("AGENT_WORKER_SEARCH_MAX_MATCHES", limits.search_max_matches),
+            ("AGENT_WORKER_SEARCH_LINE_MAX_CHARS", limits.search_line_max_chars),
+            ("AGENT_WORKER_RELAYED_STRING_CHARS", limits.relayed_string_chars),
+            ("AGENT_WORKER_READ_WHOLE_FILE_BYTES", limits.read_whole_file_bytes),
+            ("AGENT_WORKER_READ_RANGE_MAX_LINES", limits.read_range_max_lines as usize),
+        ] {
+            if value == 0 { return Err(format!("{name} must be greater than zero")); }
+        }
+        Ok(limits)
+    }
+}
+
+static WORKER_LIMITS: std::sync::OnceLock<WorkerLimits> = std::sync::OnceLock::new();
+
+fn limits() -> &'static WorkerLimits {
+    WORKER_LIMITS.get_or_init(WorkerLimits::default)
+}
+
+fn init_limits() -> Result<(), String> {
+    let limits = WorkerLimits::from_env()?;
+    let _ = WORKER_LIMITS.set(limits);
+    Ok(())
+}
+
 fn clip_strings(value: &mut Value, max_chars: usize) {
     match value {
         Value::String(text) if text.chars().count() > max_chars => {
@@ -245,7 +394,7 @@ fn bound_request_input(messages: &mut [Value], tools: &[Value], budget: agent_co
     }
     // Results of the newest round have not been shown to the model yet: they are the part that must be sent.
     let shown = rounds.len().saturating_sub(1);
-    let kept_from = rounds.len().saturating_sub(INPUT_BOUND_KEPT_RECENT_ROUNDS);
+    let kept_from = rounds.len().saturating_sub(limits().input_bound_kept_recent_rounds);
     let round_of: std::collections::HashMap<&str, usize> = rounds.iter().enumerate().flat_map(|(index, ids)| ids.iter().map(move |id| (id.as_str(), index))).collect();
     let (mut results, mut freed) = (0usize, 0usize);
     // First the rounds older than the newest few; only when that is not enough, the few as well (oldest first, the newest round never).
@@ -650,6 +799,10 @@ pub struct WorkerConfig {
     pub platform_token: String,
     pub repository_url: String,
     pub base_ref: String,
+    /// The ref a published artifact targets; differs from `base_ref` when a
+    /// checkpoint continuation clones its restored branch but publishes onto
+    /// the interrupted run's original base.
+    pub publish_base_ref: String,
     pub workspace: PathBuf,
     pub model_url: String,
     pub model_id: String,
@@ -763,6 +916,7 @@ impl WorkerConfig {
         if !(1..=4096).contains(&max_tool_calls) {
             bail!("AGENT_WORKER_MAX_TOOL_CALLS must be between 1 and 4096");
         }
+        let base_ref = env::var("AGENT_WORKER_BASE_REF").unwrap_or_else(|_| "master".into());
         Ok(Self {
             mode,
             repository_id: required("AGENT_WORKER_REPOSITORY_ID")?,
@@ -774,7 +928,8 @@ impl WorkerConfig {
                 .to_owned(),
             platform_token: required("AGENT_WORKER_PLATFORM_TOKEN")?,
             repository_url: coding_only("AGENT_WORKER_REPOSITORY_URL")?,
-            base_ref: env::var("AGENT_WORKER_BASE_REF").unwrap_or_else(|_| "master".into()),
+            base_ref: base_ref.clone(),
+            publish_base_ref: env::var("AGENT_WORKER_PUBLISH_BASE_REF").unwrap_or(base_ref),
             workspace: PathBuf::from(
                 env::var("AGENT_WORKER_WORKSPACE").unwrap_or_else(|_| "/tmp/workspace".into()),
             ),
@@ -1227,7 +1382,7 @@ fn seconds_until_reset_in_body(body: &str, now: std::time::SystemTime) -> Option
         .filter(|value| value.is_finite() && *value > 0.0)
         .map(|value| value.ceil() as u64)
         .max();
-    [openrouter, google].into_iter().flatten().filter(|seconds| *seconds <= MAX_RESET_WAIT_SECONDS).max()
+    [openrouter, google].into_iter().flatten().filter(|seconds| *seconds <= limits().max_reset_wait_seconds).max()
 }
 
 /// Where the wait came from, as the failure's `limit_source` names it.
@@ -1251,7 +1406,7 @@ impl LimitSource {
 /// The wait the answer names, from the headers or the error body, the later one winning as in [`seconds_until_reset`].
 /// The body is read only for the statuses that are the provider's state (`402`, `429`, `5xx`).
 fn reset_wait(status: u16, headers: &header::HeaderMap, body: &str, now: std::time::SystemTime) -> (Option<u64>, LimitSource) {
-    let from_headers = seconds_until_reset(headers, now).filter(|seconds| *seconds <= MAX_RESET_WAIT_SECONDS);
+    let from_headers = seconds_until_reset(headers, now).filter(|seconds| *seconds <= limits().max_reset_wait_seconds);
     let from_body = match status {
         402 | 429 | 500..=599 => seconds_until_reset_in_body(body, now),
         _ => None,
@@ -2281,7 +2436,7 @@ fn classify_failed_check(edited: bool, signals: &EditSignals, exit_code: i32, ou
         return ("no_edit", json!({}));
     }
     let class = if check_output_is_compile_error(output) { "compile_error" } else { "test_failed" };
-    (class, json!({ "exit_code": exit_code, "output_tail": tail(output, MAX_FAILURE_EVIDENCE) }))
+    (class, json!({ "exit_code": exit_code, "output_tail": tail(output, limits().max_failure_evidence) }))
 }
 
 /// How the task's evidence test is run when the deployment names no other runner (ACI28 path A).
@@ -2406,6 +2561,9 @@ pub struct Worker {
     /// instead of building the history of a new attempt.
     resume_messages: Option<Vec<Value>>,
     checkpoint_continuation: bool,
+    /// The base commit a restored continuation publishes against; `None` for a
+    /// fresh run, whose artifact is the last commit it makes.
+    restored_base: Option<String>,
     terminal_usage: Option<(u64, u64)>,
     known_usage_count: u64,
     /// Calls whose completed read-only results the bound on the input of a coding request has replaced by pointers
@@ -2433,6 +2591,7 @@ impl Worker {
     }
 
     pub fn new(config: WorkerConfig) -> Result<Self> {
+        init_limits().map_err(|error| anyhow::anyhow!("invalid AGENT_WORKER_* harness limits: {error}"))?;
         let model = OpenAiCompatibleAdapter::new(&config)?;
         let mcp = McpBridge::new(&config)?;
         Ok(Self {
@@ -2451,6 +2610,7 @@ impl Worker {
             resume_state: None,
             resume_messages: None,
             checkpoint_continuation: false,
+            restored_base: None,
             terminal_usage: Some((0, 0)),
             known_usage_count: 0,
             input_compacted: std::collections::BTreeSet::new(),
@@ -2543,7 +2703,15 @@ impl Worker {
         if !verified {
             bail!("the process has no verify stage; refusing to publish unverified work");
         }
-        if !changed && !self.has_changes().await? {
+        // A restored continuation already has the checkpoint's change committed
+        // by the platform. A clean working tree is then not a no-op: the diff
+        // against the interrupted run's base is the artifact to publish.
+        let uncommitted = self.has_changes().await?;
+        let restored_work = match &self.restored_base {
+            Some(base) => !self.diff_is_empty(base).await?,
+            None => false,
+        };
+        if !changed && !uncommitted && !restored_work {
             let reason = "check passed and the model produced no workspace diff";
             self.emit(HarnessEvent::NoOp {
                 reason: reason.into(),
@@ -2554,7 +2722,7 @@ impl Worker {
             });
             return Ok(());
         }
-        let sha = self.commit_workspace().await?;
+        let sha = if uncommitted { self.commit_workspace().await? } else { self.head_sha().await? };
         self.emit(HarnessEvent::Committed { sha: sha.clone() });
         let (branch, merge_request_id, published_commit) = self.publish_artifact(&sha).await?;
         self.emit(HarnessEvent::MergeRequestOpened {
@@ -2588,7 +2756,7 @@ impl Worker {
                     "agent_run_id": self.config.agent_run_id,
                     "agent_task_id": self.config.agent_task_id,
                     "repository_change_id": self.config.repository_change_id,
-                    "base_ref": self.config.base_ref,
+                    "base_ref": self.config.publish_base_ref,
                     "new_branch": branch,
                     "author_name": "Enterprise Git Platform managed worker",
                     "author_email": "managed-worker@invalid",
@@ -2618,7 +2786,7 @@ impl Worker {
                     "agent_task_id": self.config.agent_task_id,
                     "repository_change_id": self.config.repository_change_id,
                     "source_branch": published_branch,
-                    "target_branch": self.config.base_ref,
+                    "target_branch": self.config.publish_base_ref,
                     "title": "Managed worker task artifact",
                     "description": format!("Managed worker produced commit {published_commit} from Agent Run {}.", self.config.agent_run_id),
                     "is_draft": true
@@ -2636,7 +2804,10 @@ impl Worker {
 
     async fn changed_files(&self) -> Result<Vec<Value>> {
         let result = self
-            .run_sandbox_command(&git_name_status_args(&["HEAD^", "HEAD"]))
+            .run_sandbox_command(&match &self.restored_base {
+                Some(base) => git_name_status_args(&[base.as_str(), "HEAD"]),
+                None => git_name_status_args(&["HEAD^", "HEAD"]),
+            })
             .await?;
         if result["exit_code"].as_i64() != Some(0) {
             bail!("git diff failed: {}", result["output"]);
@@ -2744,7 +2915,7 @@ impl Worker {
             }).collect::<Result<Vec<_>>>()?;
             process_state["source_hashes"]["stage_skillsets"] = json!(pinned_sources);
             let bytes = serde_json::to_vec(&process_state).map_or(usize::MAX, |value| value.len());
-            if bytes > MAX_PROCESS_STATE_BYTES {
+            if bytes > limits().max_process_state_bytes {
                 return Err(MandatoryCheckpointStateTooLarge { bytes }.into());
             }
             let summary = json!({
@@ -2792,14 +2963,19 @@ impl Worker {
         let Some(checkpoint) = reply.get("checkpoint").filter(|checkpoint| !checkpoint.is_null()) else { return Ok(()) };
         let id = checkpoint["id"].as_str().unwrap_or_default().to_owned();
         let continuation = reply["continuation"].as_bool() == Some(true);
+        // A continuation run's workspace was already restored by the platform
+        // from this checkpoint, so its HEAD is the restored commit, not the
+        // checkpoint's source_sha. Applying the artifacts again is wrong; what
+        // matters is resuming the process stages from the stored state.
+        let workspace_restored = reply["workspace_restored"].as_bool() == Some(true);
         let head = self.run_sandbox_command(&["git".into(), "rev-parse".into(), "HEAD".into()]).await?;
         let head = head["output"].as_str().unwrap_or_default().trim().to_owned();
-        if checkpoint["manifest"]["repository"]["source_sha"].as_str() != Some(head.as_str()) {
+        if !workspace_restored && checkpoint["manifest"]["repository"]["source_sha"].as_str() != Some(head.as_str()) {
             self.emit(HarnessEvent::CheckpointNotRestored { id, reason: "it was taken on another base commit".into() });
             return Ok(());
         }
         let mut files = 0;
-        for artifact in checkpoint["artifacts"].as_array().into_iter().flatten() {
+        for artifact in checkpoint["artifacts"].as_array().into_iter().flatten().filter(|_| !workspace_restored) {
             let path = artifact["path"].as_str().context("a checkpoint artifact has no path")?;
             let relative = std::path::Path::new(path);
             if relative.is_absolute() || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) || relative.starts_with(".git") {
@@ -2826,6 +3002,11 @@ impl Worker {
         if continuation {
             self.checkpoint_continuation = true;
             self.resume_state = Some(checkpoint["manifest"]["process_state"].clone()).filter(|state| !state.is_null());
+            if workspace_restored {
+                let base = checkpoint["manifest"]["repository"]["source_sha"].as_str().unwrap_or_default();
+                self.ensure_restored_base(base).await?;
+                self.restored_base = Some(base.to_owned());
+            }
         }
         self.emit(HarnessEvent::CheckpointRestored { id, from_run_id, rank, files, continuation });
         Ok(())
@@ -3212,8 +3393,8 @@ impl Worker {
     /// a cap on the whole answer keep a common word from filling the model's history.
     async fn search_workspace(&self, pattern: &str, path: Option<&str>) -> Result<Value> {
         let pattern = pattern.trim();
-        if !(2..=SEARCH_PATTERN_MAX_CHARS).contains(&pattern.chars().count()) || pattern.contains('\n') {
-            bail!("pattern must be one line of 2 to {SEARCH_PATTERN_MAX_CHARS} characters");
+        if !(2..=limits().search_pattern_max_chars).contains(&pattern.chars().count()) || pattern.contains('\n') {
+            bail!("pattern must be one line of 2 to {} characters", limits().search_pattern_max_chars);
         }
         let mut command = Command::new("git");
         command.args(["--literal-pathspecs", "grep", "-n", "-I", "-F", "--untracked", "--exclude-standard", "--no-color", "-e", pattern]);
@@ -3245,8 +3426,8 @@ impl Worker {
                 in_file = 0;
             }
             in_file += 1;
-            if in_file <= SEARCH_LINES_PER_FILE && matches.len() < SEARCH_MAX_MATCHES {
-                matches.push(json!({ "path": file, "line": number.parse::<u64>().unwrap_or(0), "text": found.trim().chars().take(SEARCH_LINE_MAX_CHARS).collect::<String>() }));
+            if in_file <= limits().search_lines_per_file && matches.len() < limits().search_max_matches {
+                matches.push(json!({ "path": file, "line": number.parse::<u64>().unwrap_or(0), "text": found.trim().chars().take(limits().search_line_max_chars).collect::<String>() }));
             }
         }
         Ok(json!({ "matches": matches, "found_total": total, "files": files, "shown": matches.len() }))
@@ -3392,6 +3573,64 @@ impl Worker {
         Ok(!result["output"].as_str().unwrap_or_default().trim().is_empty())
     }
 
+    /// The continuation clones its restored branch with `--depth 1`, so the
+    /// commit it was restored from is absent and `git diff <base> HEAD` fails
+    /// with "bad object". Deepen the shallow history by that one commit.
+    async fn ensure_restored_base(&self, base: &str) -> Result<()> {
+        if base.trim().is_empty() {
+            bail!("the restored checkpoint names no base commit");
+        }
+        let known = self
+            .run_sandbox_command(&["git".into(), "cat-file".into(), "-e".into(), format!("{base}^{{commit}}")])
+            .await?;
+        if known["exit_code"].as_i64() == Some(0) {
+            return Ok(());
+        }
+        let authorization = base64::engine::general_purpose::STANDARD
+            .encode(format!("git:{}", self.config.platform_token));
+        let mut command = Command::new("git");
+        command
+            .args(["fetch", "--deepen=1", "origin", &self.config.base_ref])
+            .current_dir(&self.config.workspace)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {authorization}"));
+        if self.config.tls_insecure {
+            command.env("GIT_SSL_NO_VERIFY", "true");
+        }
+        let output = command.output().await.context("fetch the restored base commit")?;
+        if !output.status.success() {
+            bail!("git fetch --deepen failed: {}", truncate(&String::from_utf8_lossy(&output.stderr)));
+        }
+        let known = self
+            .run_sandbox_command(&["git".into(), "cat-file".into(), "-e".into(), format!("{base}^{{commit}}")])
+            .await?;
+        if known["exit_code"].as_i64() != Some(0) {
+            bail!("the restored base {base} is not in the fetched history");
+        }
+        Ok(())
+    }
+
+    async fn head_sha(&self) -> Result<String> {
+        let sha = self.run_sandbox_command(&["git".into(), "rev-parse".into(), "HEAD".into()]).await?;
+        if sha["exit_code"].as_i64() != Some(0) {
+            bail!("git rev-parse failed: {}", sha["output"]);
+        }
+        Ok(sha["output"].as_str().unwrap_or_default().trim().to_owned())
+    }
+
+    /// Whether `git diff <base> HEAD` is empty; 0 means no difference, 1 a difference.
+    async fn diff_is_empty(&self, base: &str) -> Result<bool> {
+        let result = self
+            .run_sandbox_command(&["git".into(), "diff".into(), "--quiet".into(), base.to_owned(), "HEAD".into()])
+            .await?;
+        match result["exit_code"].as_i64() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("git diff failed: {}", result["output"]),
+        }
+    }
+
     async fn commit_workspace(&self) -> Result<String> {
         let add = self.run_sandbox_command(&["git".into(), "add".into(), "-A".into()]).await?;
         if add["exit_code"].as_i64() != Some(0) {
@@ -3462,7 +3701,7 @@ impl Worker {
             if let Some(fields) = value.as_object_mut() {
                 fields.remove("event");
             }
-            clip_strings(&mut value, RELAYED_STRING_CHARS);
+            clip_strings(&mut value, limits().relayed_string_chars);
             let _ = tx.send(json!({ "event": name, "data": value }));
         }
         println!(
@@ -3600,11 +3839,11 @@ fn structured_result(result: &Value) -> &Value {
 }
 
 fn truncate(value: &str) -> String {
-    if value.len() <= MAX_TOOL_OUTPUT {
+    if value.len() <= limits().max_tool_output {
         return value.to_owned();
     }
     // Never inside a multi-byte character: slicing there panics.
-    let mut cut = MAX_TOOL_OUTPUT;
+    let mut cut = limits().max_tool_output;
     while !value.is_char_boundary(cut) {
         cut -= 1;
     }
@@ -3651,28 +3890,28 @@ const READ_RANGE_MAX_LINES: u64 = 400;
 /// inclusive; `total_lines` says how long the file is.
 fn read_window(content: &str, start_line: Option<u64>, end_line: Option<u64>) -> Result<Value> {
     let total_lines = content.lines().count() as u64;
-    if start_line.is_none() && end_line.is_none() && content.len() <= READ_WHOLE_FILE_BYTES {
+    if start_line.is_none() && end_line.is_none() && content.len() <= limits().read_whole_file_bytes {
         return Ok(json!({ "content": content }));
     }
     let lines: Vec<&str> = content.split_inclusive('\n').collect();
     let (start, end, note) = if start_line.is_none() && end_line.is_none() {
         let (mut shown, mut bytes) = (0usize, 0usize);
-        while shown < lines.len() && bytes + lines[shown].len() <= READ_WHOLE_FILE_BYTES {
+        while shown < lines.len() && bytes + lines[shown].len() <= limits().read_whole_file_bytes {
             bytes += lines[shown].len();
             shown += 1;
         }
         (1, shown.max(1) as u64, Some(format!("The file has {total_lines} lines and only the first are shown. Ask for the lines you need with start_line and end_line (workspace__search gives line numbers).")))
     } else {
         let start = start_line.unwrap_or(1).max(1);
-        let wanted_end = end_line.unwrap_or(start + READ_RANGE_MAX_LINES - 1);
+        let wanted_end = end_line.unwrap_or(start + limits().read_range_max_lines - 1);
         if wanted_end < start {
             bail!("end_line must not be before start_line");
         }
         if start > total_lines {
             bail!("the file has {total_lines} lines; start_line {start} is past the end");
         }
-        let end = wanted_end.min(start + READ_RANGE_MAX_LINES - 1).min(total_lines);
-        let note = (end < wanted_end && end < total_lines).then(|| format!("At most {READ_RANGE_MAX_LINES} lines are returned at once; ask again from line {} for the rest.", end + 1));
+        let end = wanted_end.min(start + limits().read_range_max_lines - 1).min(total_lines);
+        let note = (end < wanted_end && end < total_lines).then(|| format!("At most {} lines are returned at once; ask again from line {} for the rest.", limits().read_range_max_lines, end + 1));
         (start, end, note)
     };
     let window: String = lines[(start - 1) as usize..(end as usize).min(lines.len())].concat();
@@ -3876,7 +4115,7 @@ impl CodingStages<'_> {
         // One round of the budget is kept for the answer: a model that explores until the budget is gone would otherwise be cut
         // off with its test written and no turn left to name it (defect dd7e7449).
         let chain_used = self.stage_rounds_used.values().fold(0usize, |sum, rounds| sum.saturating_add(*rounds));
-        let round_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        let round_limit = self.worker.config.max_model_rounds.min(limits().max_model_rounds);
         let available = round_limit.saturating_sub(chain_used);
         // Leave room for the first compiler result to be actionable. Repairs
         // draw from the remaining shared budget without another reservation.
@@ -3980,7 +4219,7 @@ impl CodingStages<'_> {
             return Err(error);
         };
         let spent = self.stage_rounds_used.values().fold(0usize, |sum, rounds| sum.saturating_add(*rounds));
-        let limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        let limit = self.worker.config.max_model_rounds.min(limits().max_model_rounds);
         let diagnostics = failure.data["output_tail"].as_str().unwrap_or(&failure.text);
         if spent >= limit {
             return Err(AttemptFailure::new(
@@ -4068,7 +4307,7 @@ impl CodingStages<'_> {
             return Err(AttemptFailure::new(
                 "evidence_invalid",
                 format!("evidence_invalid: the declared check {} was {} on the base", broken.context, broken.verdict),
-                json!({ "context": broken.context, "verdict": broken.verdict, "output_tail": tail(&broken.logs_tail, MAX_FAILURE_EVIDENCE) }),
+                json!({ "context": broken.context, "verdict": broken.verdict, "output_tail": tail(&broken.logs_tail, limits().max_failure_evidence) }),
             )
             .into());
         }
@@ -4102,7 +4341,7 @@ impl CodingStages<'_> {
                     return Err(AttemptFailure::new(
                         "compile_error",
                         "the test listing does not compile after writing the evidence test".into(),
-                        json!({ "stage": "write_test", "exit_code": exit_code, "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
+                        json!({ "stage": "write_test", "exit_code": exit_code, "output_tail": tail(&output, limits().max_failure_evidence) }),
                     ).into());
                 }
                 return Ok(None);
@@ -4133,7 +4372,7 @@ impl CodingStages<'_> {
                     return Err(AttemptFailure::new(
                         "compile_error",
                         format!("compile_error: the evidence test {} does not compile", test.name),
-                        json!({ "stage": "prove_red", "test": test.name, "exit_code": exit_code, "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
+                        json!({ "stage": "prove_red", "test": test.name, "exit_code": exit_code, "output_tail": tail(&output, limits().max_failure_evidence) }),
                     )
                     .into())
                 }
@@ -4141,7 +4380,7 @@ impl CodingStages<'_> {
                     return Err(AttemptFailure::new(
                         "test_not_red",
                         format!("test_not_red: the evidence test {} was {} before the edit, not red", test.name, verdict.name()),
-                        json!({ "name": test.name, "verdict": verdict.name(), "tests_run": verdict.tests_run(), "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
+                        json!({ "name": test.name, "verdict": verdict.name(), "tests_run": verdict.tests_run(), "output_tail": tail(&output, limits().max_failure_evidence) }),
                     )
                     .into())
                 }
@@ -4208,13 +4447,13 @@ impl CodingStages<'_> {
             EvidenceVerdict::CompileError => Err(AttemptFailure::new(
                 "compile_error",
                 format!("compile_error: the evidence test {} does not compile", test.name),
-                json!({ "stage": "prove_red", "test": test.name, "exit_code": exit_code, "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
+                json!({ "stage": "prove_red", "test": test.name, "exit_code": exit_code, "output_tail": tail(&output, limits().max_failure_evidence) }),
             )
             .into()),
             verdict => Err(AttemptFailure::new(
                 "test_not_red",
                 format!("test_not_red: the evidence test {} was {} before the edit, not red", test.name, verdict.name()),
-                json!({ "package": test.package, "name": test.name, "verdict": verdict.name(), "tests_run": verdict.tests_run(), "output_tail": tail(&output, MAX_FAILURE_EVIDENCE) }),
+                json!({ "package": test.package, "name": test.name, "verdict": verdict.name(), "tests_run": verdict.tests_run(), "output_tail": tail(&output, limits().max_failure_evidence) }),
             )
             .into()),
         }
@@ -4328,7 +4567,7 @@ impl CodingStages<'_> {
         self.stage_rounds_used = serde_json::from_value(state["stage_rounds_used"].clone()).unwrap_or_default();
         self.tool_calls_used = state["tool_calls_used"].as_u64().unwrap_or(0) as usize;
         self.signals.rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, count| sum.saturating_add(*count));
-        self.signals.rounds_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        self.signals.rounds_limit = self.worker.config.max_model_rounds.min(limits().max_model_rounds);
         self.signals.tool_calls_used = self.tool_calls_used;
         self.signals.tool_calls_limit = self.worker.config.max_tool_calls;
         self.no_progress = serde_json::from_value(state["no_progress"].clone()).unwrap_or_default();
@@ -4379,7 +4618,7 @@ struct MandatoryCheckpointStateTooLarge { bytes: usize }
 
 impl std::fmt::Display for MandatoryCheckpointStateTooLarge {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "mandatory_checkpoint_state_exceeds_budget: {} bytes exceeds {}", self.bytes, MAX_PROCESS_STATE_BYTES)
+        write!(formatter, "mandatory_checkpoint_state_exceeds_budget: {} bytes exceeds {}", self.bytes, limits().max_process_state_bytes)
     }
 }
 
@@ -4402,7 +4641,7 @@ impl CodingStages<'_> {
         let rounds = self.stage_rounds_used.entry(stage).or_default();
         *rounds = rounds.saturating_add(1);
         self.signals.rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, count| sum.saturating_add(*count));
-        self.signals.rounds_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        self.signals.rounds_limit = self.worker.config.max_model_rounds.min(limits().max_model_rounds);
     }
 
     async fn checkpoint_before_model_request(&mut self, reason: &str) -> Result<()> {
@@ -4444,18 +4683,18 @@ impl CodingStages<'_> {
     fn checkpoint_state(&self) -> Option<Value> {
         let size = |state: &Value| serde_json::to_vec(state).map_or(usize::MAX, |bytes| bytes.len());
         let mut state = self.process_state();
-        if size(&state) <= MAX_PROCESS_STATE_BYTES {
+        if size(&state) <= limits().max_process_state_bytes {
             return Some(state);
         }
         let mut dropped = vec!["found_paths".to_owned()];
         state["found_paths"] = json!([]);
-        if size(&state) > MAX_PROCESS_STATE_BYTES {
+        if size(&state) > limits().max_process_state_bytes {
             dropped.push("declared_checks".to_owned());
             state["declared_checks"] = json!([]);
             state["checks"] = json!([]);
         }
         let bytes = size(&state);
-        if bytes > MAX_PROCESS_STATE_BYTES {
+        if bytes > limits().max_process_state_bytes {
             self.worker.emit(HarnessEvent::ProcessStateDropped { bytes });
             return None;
         }
@@ -4791,8 +5030,8 @@ impl CodingStages<'_> {
         let mut last_text = String::new();
         let mut ended = false;
         let stage_key = self.current_stage.clone().unwrap_or_else(|| "unknown".into());
-        let rounds_used = self.stage_rounds_used.get(&stage_key).copied().unwrap_or(0).min(MAX_MODEL_ROUNDS);
-        let round_limit = self.worker.config.max_model_rounds.min(MAX_MODEL_ROUNDS);
+        let rounds_used = self.stage_rounds_used.get(&stage_key).copied().unwrap_or(0).min(limits().max_model_rounds);
+        let round_limit = self.worker.config.max_model_rounds.min(limits().max_model_rounds);
         self.signals.rounds_limit = round_limit;
         self.signals.tool_calls_limit = self.worker.config.max_tool_calls;
         let chain_rounds_used = self.stage_rounds_used.values().fold(0usize, |sum, rounds| sum.saturating_add(*rounds));
@@ -4801,7 +5040,7 @@ impl CodingStages<'_> {
         for round in rounds_used..rounds_used.saturating_add(remaining_rounds) {
             if self.writing_test {
                 let left = rounds_used.saturating_add(remaining_rounds).saturating_sub(round);
-                if WRITE_TEST_ROUND_NOTICES.contains(&left) {
+                if limits().write_test_round_notices.contains(&left) {
                     self.messages.push(json!({ "role": "user", "content": format!(
                         "Round budget: {left} model rounds left in this stage. Write the test with workspace__edit_file before they run out; the last round is kept for naming it.") }));
                 }
@@ -5214,6 +5453,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             workspace: PathBuf::from("/tmp/workspace"),
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
@@ -5283,6 +5523,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             workspace,
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
@@ -5367,6 +5608,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             workspace,
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
@@ -6966,6 +7208,141 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    /// A continuation clones its restored branch with `--depth 1`; the commit
+    /// the branch was restored from is not in that clone, so the artifact diff
+    /// failed with "bad object". The worker deepens the history by that commit.
+    #[tokio::test]
+    async fn a_shallow_continuation_fetches_the_base_it_was_restored_from() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evidence/fixtures")
+            .join(format!("basefetch-src-{unique}"));
+        fs::create_dir_all(source.join("src")).unwrap();
+        fs::write(source.join("src/lib.rs"), "pub fn base() -> bool { false }\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&source).status().unwrap().success(), "git {args:?}");
+        }
+        let base = String::from_utf8(StdCommand::new("git").args(["rev-parse", "HEAD"]).current_dir(&source).output().unwrap().stdout).unwrap().trim().to_owned();
+        fs::write(source.join("src/lib.rs"), "pub fn base() -> bool { true }\n").unwrap();
+        for args in [&["add", "-A"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "restored"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&source).status().unwrap().success(), "git {args:?}");
+        }
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evidence/fixtures")
+            .join(format!("basefetch-{unique}"));
+        assert!(StdCommand::new("git")
+            .args(["clone", "-q", "--depth", "1", "--branch", "master", &format!("file://{}", source.display()), workspace.to_str().unwrap()])
+            .status().unwrap().success());
+        let present = || StdCommand::new("git").args(["cat-file", "-e", &format!("{base}^{{commit}}")]).current_dir(&workspace).status().unwrap().success();
+        assert!(!present(), "the shallow clone must not have the restored base");
+        let mut worker = evidence_worker(workspace.clone(), "http://127.0.0.1:1");
+        worker.config.base_ref = "master".into();
+        worker.ensure_restored_base(&base).await.unwrap();
+        assert!(present(), "the base is fetched before publishing");
+        fs::remove_dir_all(workspace).unwrap();
+        fs::remove_dir_all(source).unwrap();
+    }
+
+    /// The continuation publishes the change the platform restored, not a new
+    /// commit: the tree is clean, so `commit_workspace` would fail and the
+    /// no-op guard would drop the artifact. The proposal targets the original
+    /// base, never the continuation branch it cloned from.
+    #[tokio::test]
+    async fn a_restored_continuation_publishes_the_committed_change_on_the_original_base() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evidence/fixtures")
+            .join(format!("coding-publish-{unique}"));
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/lib.rs"), "pub fn base() -> bool { false }\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&workspace).status().unwrap().success(), "git {args:?}");
+        }
+        let base = String::from_utf8(StdCommand::new("git").args(["rev-parse", "HEAD"]).current_dir(&workspace).output().unwrap().stdout).unwrap().trim().to_owned();
+        fs::write(workspace.join("src/lib.rs"), "pub fn base() -> bool { true }\n").unwrap();
+        fs::write(workspace.join("src/extra.rs"), "pub fn extra() -> bool { true }\n").unwrap();
+        for args in [&["add", "-A"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "restored"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&workspace).status().unwrap().success(), "git {args:?}");
+        }
+        let restored = String::from_utf8(StdCommand::new("git").args(["rev-parse", "HEAD"]).current_dir(&workspace).output().unwrap().stdout).unwrap().trim().to_owned();
+        let (platform, calls) = mock_platform_answering(json!({})).await;
+        let mut worker = evidence_worker(workspace.clone(), "http://127.0.0.1:1");
+        worker.config.platform_url = platform;
+        worker.config.base_ref = "agent/continuation/run-1".into();
+        worker.config.publish_base_ref = "master".into();
+        worker.restored_base = Some(base);
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+
+        let (branch, mr, commit) = worker.publish_artifact(&restored).await.unwrap();
+        assert_eq!((branch.as_str(), mr.as_str(), commit.as_str()), ("agent/managed/test", "mr-1", "deadbeef"));
+        let head = String::from_utf8(StdCommand::new("git").args(["rev-parse", "HEAD"]).current_dir(&workspace).output().unwrap().stdout).unwrap().trim().to_owned();
+        assert_eq!(head, restored, "the restored commit is published, not replaced by a new one");
+        let calls = calls.lock().unwrap().clone();
+        let propose = calls.iter().find(|call| call["name"] == "propose_file_change").expect("a proposal is published");
+        assert_eq!(propose["arguments"]["base_ref"], "master", "the artifact targets the original base, not the continuation branch");
+        assert_eq!(propose["arguments"]["files"], json!([
+            { "path": "src/extra.rs", "content": "pub fn extra() -> bool { true }\n", "mode": "regular" },
+            { "path": "src/lib.rs", "content": "pub fn base() -> bool { true }\n", "mode": "regular" },
+        ]), "the whole artifact since the base, not only the last commit");
+        let mr = calls.iter().find(|call| call["name"] == "open_merge_request").expect("a merge request is opened");
+        assert_eq!(mr["arguments"]["target_branch"], "master");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// A checkpoint-resumed run's workspace is already the restored tree: its
+    /// HEAD is the restored commit, not the checkpoint's source_sha. Applying
+    /// the artifacts again would overwrite the restored work, and skipping the
+    /// stage state made the worker rerun `write_test`/`prove_red` on a tree
+    /// that already contains the change, failing with `test_not_red`.
+    #[tokio::test]
+    async fn a_platform_restored_continuation_resumes_stages_without_reapplying_artifacts() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evidence/fixtures")
+            .join(format!("coding-restored-{unique}"));
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/lib.rs"), "pub fn restored() -> bool { true }\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "restored"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&workspace).status().unwrap().success(), "git {args:?}");
+        }
+        let best = json!({
+            "checkpoint": {
+                "id": "restored", "run_id": "parent-run",
+                "manifest": {
+                    "repository": { "source_sha": "0".repeat(40) },
+                    "process_state": {
+                        "schema": 2,
+                        "process": { "id": "coding", "version": 1 },
+                        "source_hashes": { "stage_skillsets": [] },
+                        "completed_stages": ["locate", "write_test", "prove_red", "plan", "edit", "verify", "classify"],
+                        "stage_outputs": { "prove_red": { "red_seen": true } },
+                        "next": "stage classify finished",
+                    },
+                },
+                "artifacts": [{
+                    "path": "src/lib.rs", "is_deleted": false,
+                    "content_base64": base64::engine::general_purpose::STANDARD.encode("pub fn restored() -> bool { false }\n"),
+                }],
+            },
+            "rank": 2, "continuation": true, "workspace_restored": true,
+        });
+        let (platform, _) = mock_platform_answering_best(json!({}), best).await;
+        let mut worker = evidence_worker(workspace.clone(), "http://127.0.0.1:1");
+        worker.config.platform_url = platform;
+        worker.config.allowed_commands.push("git".into());
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        worker.restore_best_checkpoint().await.unwrap();
+        assert_eq!(fs::read(workspace.join("src/lib.rs")).unwrap(), b"pub fn restored() -> bool { true }\n", "artifacts are not applied over a workspace the platform already restored");
+        assert!(worker.checkpoint_continuation);
+        let state = worker.resume_state.take().unwrap();
+        let mut stages = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+        stages.process_identity = json!({ "id": "coding", "version": 1 });
+        stages.resume_from(&state);
+        assert!(stages.red_seen, "the earlier attempt's red is part of the resumed state");
+        assert!(stages.skips("prove_red") && stages.skips("edit"), "finished stages are not replayed");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     #[tokio::test]
     async fn coding_budget_refusal_checkpoints_workspace_and_the_last_completed_stage() {
         let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -7477,6 +7854,8 @@ mod tests {
                 let content = match request["params"]["name"].as_str() {
                     Some("prove_task_evidence") => declared.clone(),
                     Some("get_best_checkpoint") => best.clone(),
+                    Some("propose_file_change") => json!({ "branch": "agent/managed/test", "commit": "deadbeef" }),
+                    Some("open_merge_request") => json!({ "id": "mr-1" }),
                     _ => json!({ "id": "checkpoint" }),
                 };
                 recorded.lock().unwrap().push(request["params"].clone());
@@ -9306,6 +9685,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"),
             model_id: "internal-coder".into(),
@@ -9350,7 +9730,7 @@ mod tests {
         let config = WorkerConfig {
             mode: WorkerMode::Propose,
             repository_id: "repo".into(), agent_run_id: "run".into(), agent_task_id: "task".into(), repository_change_id: "change".into(),
-            platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
+            platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), publish_base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, command_hard_cap_seconds: 3600, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
@@ -9390,6 +9770,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"),
             model_id: "qwen2.5-coder:1.5b-instruct".into(),
@@ -9504,4 +9885,27 @@ mod tests {
         assert_eq!(call.name, "mcp__transition_agent_run");
         assert_eq!(call.arguments["status"], "waiting_human");
     }
+    /// Harness limits are deployment settings: the defaults are the former
+    /// constants, an `AGENT_WORKER_*` value overrides one without a rebuild,
+    /// and a zero is refused rather than silently disabling a bound.
+    #[test]
+    fn worker_harness_limits_read_overrides_and_refuse_zero() {
+        let defaults = super::WorkerLimits::from_lookup(&|_| None).unwrap();
+        assert_eq!(defaults.max_tool_output, super::MAX_TOOL_OUTPUT);
+        assert_eq!(defaults.max_process_state_bytes, super::MAX_PROCESS_STATE_BYTES);
+        assert_eq!(defaults.write_test_round_notices, super::WRITE_TEST_ROUND_NOTICES);
+
+        let custom = super::WorkerLimits::from_lookup(&|name| match name {
+            "AGENT_WORKER_MAX_TOOL_OUTPUT_BYTES" => Some("1024".into()),
+            "AGENT_WORKER_WRITE_TEST_ROUND_NOTICES" => Some("5,1".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(custom.max_tool_output, 1024);
+        assert_eq!(custom.write_test_round_notices, vec![5, 1]);
+
+        let zero = super::WorkerLimits::from_lookup(&|name| (name == "AGENT_WORKER_SEARCH_MAX_MATCHES").then(|| "0".into()));
+        assert!(zero.unwrap_err().contains("AGENT_WORKER_SEARCH_MAX_MATCHES"));
+    }
+
 }

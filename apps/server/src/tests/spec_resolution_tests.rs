@@ -114,6 +114,269 @@ async fn a_repository_outside_a_system_reads_its_own_projection() {
     assert_eq!(spec["capabilities"][0]["key"], "own-cap");
 }
 
+/// S1: the selected line is resolved from a real Git branch on the HTTP path,
+/// even when a tag with the same name points elsewhere.
+#[tokio::test]
+async fn selected_spec_line_reads_the_exact_branch_tip_and_reports_its_sha() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let state = authz_test_state(repo_root.path(), "http://localhost".to_owned()).await;
+    let pool = state.db_pool.clone();
+    let org_id = common::OrgId::generate();
+    state
+        .organizations
+        .create_organization(
+            org_id,
+            None,
+            "Line Org",
+            common::OrgSlug::new(format!("line_{}", Uuid::new_v4().simple())).unwrap(),
+        )
+        .await
+        .unwrap();
+    let repo_id = resolution_repo(&state, org_id).await;
+    let dependency_id = resolution_repo(&state, org_id).await;
+    let dependency_name = state
+        .metadata
+        .get_repository(dependency_id)
+        .await
+        .unwrap()
+        .path
+        .to_string();
+    let dependency_tree = state
+        .git_backend
+        .write_tree_with_files(
+            dependency_id,
+            common::Oid::new(git::EMPTY_TREE_OID).unwrap(),
+            &[git::FileOp::Write {
+                path: "deploy/prod.yaml".into(),
+                mode: git::FileMode::Regular,
+                content: b"version: master\n".to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+    let dependency_master = state
+        .git_backend
+        .create_commit(
+            dependency_id,
+            dependency_tree,
+            &[],
+            git::Signature {
+                name: "test".into(),
+                email: "test@example.invalid".into(),
+            },
+            "dependency master",
+        )
+        .await
+        .unwrap();
+    let dependency_tree = state
+        .git_backend
+        .write_tree_with_files(
+            dependency_id,
+            common::Oid::new(git::EMPTY_TREE_OID).unwrap(),
+            &[git::FileOp::Write {
+                path: "deploy/prod.yaml".into(),
+                mode: git::FileMode::Regular,
+                content: b"version: release\n".to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+    let dependency_release = state
+        .git_backend
+        .create_commit(
+            dependency_id,
+            dependency_tree,
+            &[],
+            git::Signature {
+                name: "test".into(),
+                email: "test@example.invalid".into(),
+            },
+            "dependency release",
+        )
+        .await
+        .unwrap();
+    let zero = common::Oid::new("0000000000000000000000000000000000000000").unwrap();
+    for (name, oid) in [
+        ("refs/heads/master", dependency_master.clone()),
+        ("refs/heads/release/2.4", dependency_release.clone()),
+    ] {
+        state
+            .git_backend
+            .update_ref(dependency_id, name, zero.clone(), oid)
+            .await
+            .unwrap();
+    }
+    let mut line_commits = Vec::new();
+    for (requirement, element) in [
+        ("Master version.", "Master architecture"),
+        ("Release version.", "Release architecture"),
+    ] {
+        let content = format!(
+            "# checkout\n\n## Requirements\n\n### Requirement: Same name\n<!-- id: REQ-LINE-001 -->\n{requirement}\n\n#### Scenario: one\n- **WHEN** read\n- **THEN** exact\n"
+        );
+        let tree = state.git_backend.write_tree_with_files(repo_id, common::Oid::new(git::EMPTY_TREE_OID).unwrap(), &[git::FileOp::Write {
+            path: "openspec/specs/checkout/spec.md".into(), mode: git::FileMode::Regular, content: content.into_bytes(),
+        }, git::FileOp::Write {
+            path: "architecture.yaml".into(), mode: git::FileMode::Regular, content: format!("elements:\n  - name: {element}\n    kind: component\nenvironments:\n  - name: prod\n    sources:\n      - path: local.yaml\n        dialect: yaml\n      - repo: {dependency_name}\n        path: deploy/prod.yaml\n        dialect: yaml\n      - repo: {dependency_name}\n        ref: refs/heads/master\n        path: deploy/prod.yaml\n        dialect: yaml\n").into_bytes(),
+        }, git::FileOp::Write {
+            path: "local.yaml".into(), mode: git::FileMode::Regular, content: b"local: true\n".to_vec(),
+        }]).await.unwrap();
+        line_commits.push(
+            state
+                .git_backend
+                .create_commit(
+                    repo_id,
+                    tree,
+                    &[],
+                    git::Signature {
+                        name: "test".into(),
+                        email: "test@example.invalid".into(),
+                    },
+                    "line spec",
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    let master = line_commits[0].clone();
+    let release = line_commits[1].clone();
+    for (name, oid) in [
+        ("refs/heads/master", master.clone()),
+        ("refs/heads/release/2.4", release.clone()),
+        ("refs/tags/release/2.4", master.clone()),
+        ("refs/tags/release/2.5", master.clone()),
+    ] {
+        state
+            .git_backend
+            .update_ref(repo_id, name, zero.clone(), oid)
+            .await
+            .unwrap();
+    }
+    let auth_subject = format!("line-reader-{}", Uuid::new_v4().simple());
+    bind_and_invalidate(
+        &state,
+        org_id,
+        &auth_subject,
+        metadata::Role::Maintainer,
+        metadata::Effect::Allow,
+    )
+    .await;
+    let auth = authenticated_as(&pool, &auth_subject).await;
+    let app = build_app(state);
+    let (status, body) = get_json_as(
+        &app,
+        Some(&auth),
+        &format!(
+            "/repos/{}/spec?ref=refs/heads/release/2.4",
+            repo_id.as_uuid()
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source_sha"], release.to_string());
+    assert_eq!(body["capabilities"][0]["key"], "checkout");
+    let (status, architecture) = get_json_as(
+        &app,
+        Some(&auth),
+        &format!(
+            "/repos/{}/architecture?ref=refs/heads/release/2.4",
+            repo_id.as_uuid()
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{architecture}");
+    assert_eq!(architecture["source_sha"], release.to_string());
+    assert_eq!(architecture["line_ref"], "refs/heads/release/2.4");
+    assert_eq!(architecture["elements"][0]["name"], "Release architecture");
+    let sources = architecture["environments"][0]["sources"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        sources[0]["source_sha"],
+        release.to_string(),
+        "local source without ref uses the declaring branch SHA"
+    );
+    assert_eq!(
+        sources[1]["source_sha"],
+        dependency_release.to_string(),
+        "external source without ref follows the mapped branch"
+    );
+    assert_eq!(
+        sources[2]["source_sha"],
+        dependency_master.to_string(),
+        "explicit source ref resolves independently"
+    );
+    let (status, body) = get_json_as(
+        &app,
+        Some(&auth),
+        &format!(
+            "/repos/{}/spec/requirements/REQ-LINE-001?ref=refs/heads/release/2.4",
+            repo_id.as_uuid()
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["text"], "Release version.");
+    assert_eq!(body["source_sha"], release.to_string());
+
+    let (status, body) = get_json_as(
+        &app,
+        Some(&auth),
+        &format!(
+            "/repos/{}/spec?ref=refs/heads/release/2.5",
+            repo_id.as_uuid()
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "same-named tag must not become the selected branch: {body}"
+    );
+    let unauthorized =
+        authenticated_as(&pool, &format!("line-denied-{}", Uuid::new_v4().simple())).await;
+    let (status, _) = get_json_as(
+        &app,
+        Some(&unauthorized),
+        &format!(
+            "/repos/{}/spec?ref=refs/heads/release/2.4",
+            repo_id.as_uuid()
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "line reads preserve repository visibility"
+    );
+
+    let agent_auth = format!(
+        "Bearer {}",
+        auth::pat::create_agent(&pool, &auth_subject, "line reader", None)
+            .await
+            .unwrap()
+            .token
+    );
+    let session = mcp_initialize(&app).await;
+    let list = mcp_call_tool(
+        &app,
+        &session,
+        Some(&agent_auth),
+        "list_capabilities",
+        serde_json::json!({"repo_id": repo_id.as_uuid(), "ref": "refs/heads/release/2.4"}),
+    )
+    .await;
+    let output = &list["result"]["structuredContent"];
+    assert_eq!(output["source_sha"], release.to_string(), "{list}");
+    assert_eq!(output["line_ref"], "refs/heads/release/2.4", "{list}");
+    let requirement = mcp_call_tool(&app, &session, Some(&agent_auth), "get_requirement", serde_json::json!({"repo_id": repo_id.as_uuid(), "requirement_key": "REQ-LINE-001", "ref": "refs/heads/release/2.4"})).await;
+    assert_eq!(
+        requirement["result"]["structuredContent"]["requirement"]["text"], "Release version.",
+        "{requirement}"
+    );
+}
+
+
 async fn resolution_repo(state: &AppState, org_id: common::OrgId) -> RepoId {
     let repo_id = RepoId::generate();
     state.git_backend.create_repo(repo_id).await.unwrap();

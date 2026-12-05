@@ -172,7 +172,7 @@ services:
   # local dev, which this mirrors via the image instead of a second
   # network fetch).
   extract-liquibase-lib:
-    image: docker.io/anatolse/entegit@sha256:485303b66710344c131058fd5dcdef1efd145237ea27edb02c370866358e4b47
+    image: anatolse/entegit:server
     network_mode: host
     entrypoint: ["/bin/sh", "-c"]
     command: ["cp -a /liquibase-lib/. /out/"]
@@ -233,7 +233,17 @@ services:
     restart: "no"
 
   server:
-    image: docker.io/anatolse/entegit@sha256:485303b66710344c131058fd5dcdef1efd145237ea27edb02c370866358e4b47
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # Dockerfile's last stage is `runtime-intelligence` (an optional,
+      # ~465MB-heavier variant with the embedding model baked in -- see its
+      # own doc comment there and DEMO.md). Docker/Buildx default to the
+      # *last* stage when no target is given, so this pin is what keeps a
+      # plain `docker compose build` producing the small `runtime` image,
+      # not silently building and pulling down the model every time.
+      target: runtime
+    image: anatolse/entegit:server
     network_mode: host
     depends_on:
       postgres:
@@ -307,7 +317,10 @@ services:
     restart: unless-stopped
 
   web:
-    image: docker.io/anatolse/entegit@sha256:ee1b8677a9e31694e3ad322c09a1fc62933c774287ddf59d3e9931e61e7763c4
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+    image: anatolse/entegit:web
     network_mode: host
     depends_on:
       server:

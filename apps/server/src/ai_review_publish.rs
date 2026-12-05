@@ -7,7 +7,7 @@
 //! and posts no second comment -- and the previous generation is marked stale exactly once, with a
 //! reply that tells its discussion about the replacement.
 
-use crate::ai_review_findings::{FindingSeverity, ValidatedFinding, normalize_title};
+use crate::ai_review_findings::{FindingSeverity, ValidatedFinding, fingerprint_token, normalize_title};
 use crate::ai_review_trigger::title_carries_marker;
 use crate::merge_requests::resolve_branch_tip;
 use common::Error;
@@ -15,14 +15,14 @@ use git::GitBackend;
 use metadata::{
     AgentTaskPriority, AgentTaskRepository, AiReviewFollowUpKey, AiReviewFollowUpRepository,
     AiReviewRuleRepository, AiReviewRun, AiReviewRunState, AiReviewSummary,
-    AiReviewSummaryIdentity, AiReviewSummaryRepository, CommentAttribution, CommentTarget,
-    CommitCommentRepository,
+    AiReviewSummaryIdentity, AiReviewSummaryRepository, CommentAttribution, CommentCategory,
+    CommentSeverity, CommentTarget, CommitCommentRepository, DiffAnchor, DiffSide,
     MergeRequestRepository, MergeRequestStatus, ReplyTo, ReviewAuthorKind,
 };
+use std::collections::HashSet;
 use uuid::Uuid;
 
-/// Only these findings are published in the default summary; inline comments and minor/info items
-/// are a later, separately enabled surface (D4).
+/// Findings below this threshold are not published by the default review policy.
 const PUBLISHED_SEVERITIES: [FindingSeverity; 2] =
     [FindingSeverity::Major, FindingSeverity::Critical];
 
@@ -52,12 +52,16 @@ pub(crate) async fn publish_review(
     author_subject: &str,
     findings: &[ValidatedFinding],
     follow_up_allowed: bool,
+    outcome: Option<(&str, Option<&str>)>,
 ) -> Result<AiReviewPublishOutcome, Error> {
     let run = deps
         .runs
         .get_run(run_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("AI review run {run_id} is not available")))?;
+    let dismissed = dismissed_fingerprints(deps, run.mr_id).await?;
+    let findings = filter_dismissed_findings(findings, &dismissed);
+    let findings = findings.as_slice();
     if matches!(
         run.state,
         AiReviewRunState::Cancelled | AiReviewRunState::Stale
@@ -104,6 +108,7 @@ pub(crate) async fn publish_review(
         })
         .await?
     {
+        publish_inline_comments(deps, &run, author_subject, findings).await?;
         return Ok(AiReviewPublishOutcome::Published(existing));
     }
 
@@ -162,7 +167,7 @@ pub(crate) async fn publish_review(
             ));
         }
     }
-    let body = render_summary(&run, findings, &tracked);
+    let body = render_summary(&run, findings, &tracked, outcome);
     let comment = deps
         .comments
         .create_comment(
@@ -261,10 +266,203 @@ pub(crate) async fn publish_review(
                 .await?;
         }
     }
-    deps.runs
-        .set_run_state(run.id, None, AiReviewRunState::Published)
-        .await?;
+    publish_inline_comments(deps, &run, author_subject, findings).await?;
     Ok(AiReviewPublishOutcome::Published(summary))
+}
+
+async fn publish_inline_comments(
+    deps: &AiReviewPublishDeps<'_>,
+    run: &AiReviewRun,
+    author_subject: &str,
+    findings: &[ValidatedFinding],
+) -> Result<(), Error> {
+    for finding in findings.iter().filter(|finding| {
+        PUBLISHED_SEVERITIES.contains(&finding.severity) && finding.line.is_some()
+    }) {
+        let Some(line) = finding.line else { continue };
+        let key = format!(
+            "{}:{}:{}:{}",
+            run.id,
+            finding.file,
+            finding.category.as_str(),
+            normalize_title(&finding.title)
+        );
+        let comment_id = deterministic_uuid(Uuid::NAMESPACE_OID, key.as_bytes());
+        let marker = format!(
+            "<!-- ai-review-inline:g{}:{}:{} -->",
+            run.generation,
+            comment_id,
+            fingerprint_token(&finding.file, finding.category, &finding.title)
+        );
+        let body = format!(
+            "**{}: {}**\n\n{}\n\nReviewers: {}\n{}",
+            finding.severity.as_str(),
+            finding.title,
+            finding.reason,
+            finding
+                .provenance
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            marker
+        );
+        let severity = match finding.severity {
+            FindingSeverity::Major => CommentSeverity::Major,
+            FindingSeverity::Critical => CommentSeverity::Blocking,
+            FindingSeverity::Info | FindingSeverity::Minor => continue,
+        };
+        deps.comments
+            .create_comment(
+                comment_id,
+                run.repo_id,
+                CommentTarget::MergeRequest(run.mr_id),
+                author_subject,
+                &body,
+                Some(&finding.file),
+                Some(i32::try_from(line).map_err(|_| {
+                    Error::InvalidInput("finding line exceeds supported range".to_owned())
+                })?),
+                Some(CommentCategory::Issue),
+                Some(severity),
+                Some(DiffAnchor {
+                    base_sha: &common::Oid::new(run.base_sha.clone())?,
+                    head_sha: &common::Oid::new(run.head_sha.clone())?,
+                    side: DiffSide::New,
+                    line_end: None,
+                }),
+                Some(CommentAttribution {
+                    author_kind: ReviewAuthorKind::Agent,
+                    grant_id: None,
+                    grant_name: None,
+                    agent_run_id: None,
+                }),
+                None,
+            )
+            .await?;
+    }
+
+    let comments = deps.comments.list_comments_for_mr(run.mr_id).await?;
+    for old in comments.iter().filter(|comment| {
+        comment.parent_id.is_none()
+            && comment.body.contains("<!-- ai-review-inline:")
+            && (!comment
+                .body
+                .contains(&format!("<!-- ai-review-inline:g{}:", run.generation))
+                || comment
+                    .diff_head_sha
+                    .as_ref()
+                    .is_some_and(|sha| sha.as_str() != run.head_sha)
+                || comment
+                    .diff_base_sha
+                    .as_ref()
+                    .is_some_and(|sha| sha.as_str() != run.base_sha))
+    }) {
+        deps.comments
+            .mark_superseded_review_task(
+                old.id,
+                &format!("superseded by AI review generation {}", run.generation),
+            )
+            .await?;
+        let reply_id = deterministic_uuid(old.id, run.id.as_bytes());
+        let marker = format!("<!-- ai-review-superseded:{} -->", run.id);
+        let body = format!(
+            "Superseded by AI review generation {} of `{}`.\n{}",
+            run.generation,
+            short_sha(&run.head_sha),
+            marker
+        );
+        deps.comments
+            .create_comment(
+                reply_id,
+                run.repo_id,
+                CommentTarget::MergeRequest(run.mr_id),
+                author_subject,
+                &body,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(CommentAttribution {
+                    author_kind: ReviewAuthorKind::Agent,
+                    grant_id: None,
+                    grant_name: None,
+                    agent_run_id: None,
+                }),
+                Some(ReplyTo {
+                    parent_id: old.id,
+                    root_id: old.id,
+                }),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+async fn dismissed_fingerprints(
+    deps: &AiReviewPublishDeps<'_>,
+    mr_id: Uuid,
+) -> Result<HashSet<String>, Error> {
+    Ok(deps
+        .comments
+        .list_comments_for_mr(mr_id)
+        .await?
+        .into_iter()
+        .filter(|comment| {
+            comment.review_state == Some(metadata::ReviewTaskState::Dismissed)
+                && comment.author_kind == Some(ReviewAuthorKind::Agent)
+        })
+        .filter_map(|comment| finding_fingerprint_marker(&comment.body).map(str::to_owned))
+        .collect())
+}
+
+fn filter_dismissed_findings(
+    findings: &[ValidatedFinding],
+    dismissed: &HashSet<String>,
+) -> Vec<ValidatedFinding> {
+    findings
+        .iter()
+        .filter(|finding| {
+            !dismissed.contains(&fingerprint_token(
+                &finding.file,
+                finding.category,
+                &finding.title,
+            ))
+        })
+        .cloned()
+        .collect()
+}
+
+fn finding_fingerprint_marker(body: &str) -> Option<&str> {
+    body.lines().find_map(|line| {
+        let marker = line
+            .trim()
+            .strip_prefix("<!-- ai-review-inline:")?
+            .strip_suffix(" -->")?;
+        let fingerprint = marker.rsplit(':').next()?;
+        (fingerprint.len() == 64 && fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then_some(fingerprint)
+    })
+}
+
+fn deterministic_uuid(namespace: Uuid, value: &[u8]) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(namespace.as_bytes());
+    hasher.update(value);
+    let mut bytes = [0; 16];
+    for (target, source) in bytes.iter_mut().zip(hasher.finalize().iter()) {
+        *target = *source;
+    }
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        if index == 6 {
+            *byte = (*byte & 0x0f) | 0x80;
+        } else if index == 8 {
+            *byte = (*byte & 0x3f) | 0x80;
+        }
+    }
+    Uuid::from_bytes(bytes)
 }
 
 async fn refuse(
@@ -286,6 +484,7 @@ pub(crate) fn render_summary(
     run: &AiReviewRun,
     findings: &[ValidatedFinding],
     tracked: &[(String, String, String, Uuid)],
+    outcome: Option<(&str, Option<&str>)>,
 ) -> String {
     let selected: Vec<&ValidatedFinding> = findings
         .iter()
@@ -296,6 +495,15 @@ pub(crate) fn render_summary(
         run.generation,
         short_sha(&run.head_sha)
     );
+    if let Some((status, reason)) = outcome
+        && matches!(status, "incomplete" | "unavailable")
+    {
+        body.push_str(&format!("**Review status: {status}.**\n"));
+        if let Some(reason) = reason {
+            body.push_str(&format!("{reason}\n"));
+        }
+        body.push('\n');
+    }
     if selected.is_empty() {
         body.push_str("No major or critical findings.\n");
         return body;
@@ -355,12 +563,63 @@ mod tests {
         PostgresAiReviewSummaryRepository,
     };
 
+    #[test]
+    fn incomplete_summary_explains_why_a_partial_result_is_not_complete() {
+        let now = chrono::Utc::now();
+        let run = AiReviewRun {
+            id: Uuid::new_v4(),
+            repo_id: RepoId::new(Uuid::new_v4()),
+            mr_id: Uuid::new_v4(),
+            head_sha: "1234567890".to_owned(),
+            base_sha: "0987654321".to_owned(),
+            selected_tag: "AI Review".to_owned(),
+            process_id: None,
+            process_version: None,
+            current_stage: 0,
+            generation: 1,
+            state: AiReviewRunState::Running,
+            created_at: now,
+            updated_at: now,
+        };
+        let body = render_summary(
+            &run,
+            &[],
+            &[],
+            Some(("incomplete", Some("provider unavailable"))),
+        );
+        assert!(body.contains("Review status: incomplete"));
+        assert!(body.contains("provider unavailable"));
+        assert!(body.contains("No major or critical findings."));
+    }
+
+    #[test]
+    fn a_human_dismissed_fingerprint_is_filtered_without_affecting_other_findings() {
+        let finding = ValidatedFinding {
+            category: FindingCategory::Correctness,
+            severity: FindingSeverity::Critical,
+            file: "src/lib.rs".to_owned(),
+            line: Some(12),
+            title: "Handle error".to_owned(),
+            reason: "reason".to_owned(),
+            provenance: vec![1],
+        };
+        let dismissed = HashSet::from([fingerprint_token(
+            &finding.file,
+            finding.category,
+            &finding.title,
+        )]);
+
+        assert!(filter_dismissed_findings(std::slice::from_ref(&finding), &dismissed).is_empty());
+        assert_eq!(filter_dismissed_findings(&[finding.clone()], &HashSet::new()), vec![finding]);
+    }
+
     struct Fixture {
         state: crate::AppState,
         pool: sqlx::PgPool,
         repo: RepoId,
         mr: Uuid,
         head: String,
+        base: String,
         _root: tempfile::TempDir,
     }
 
@@ -427,6 +686,7 @@ mod tests {
             repo,
             mr,
             head: head.to_string(),
+            base: main.to_string(),
             _root: repo_root,
         }
     }
@@ -439,7 +699,7 @@ mod tests {
                     repo_id: self.repo,
                     mr_id: self.mr,
                     head_sha: &self.head,
-                    base_sha: "base",
+                    base_sha: &self.base,
                     selected_tag: "AI Review",
                     process_id: None,
                     process_version: None,
@@ -476,9 +736,15 @@ mod tests {
                 agent_tasks: self.state.agent_tasks.as_ref(),
                 follow_ups: &follow_ups,
             };
-            publish_review(&deps, run.id, "ai-review", findings, follow_up_allowed)
+            let outcome = publish_review(&deps, run.id, "ai-review", findings, follow_up_allowed, None)
                 .await
-                .expect("test operation succeeds")
+                .expect("test operation succeeds");
+            if matches!(outcome, AiReviewPublishOutcome::Published(_)) {
+                runs.set_run_state(run.id, None, AiReviewRunState::Published)
+                    .await
+                    .expect("test operation succeeds");
+            }
+            outcome
         }
 
         async fn enabled_rule(&self) {
@@ -540,7 +806,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_summary_is_one_comment_and_a_retry_posts_no_second() {
+    async fn the_summary_and_inline_comment_retry_without_duplicates() {
         let fixture = fixture("AI Review").await;
         PostgresAiReviewRuleRepository::new(fixture.pool.clone())
             .observe_title(fixture.repo, fixture.mr, true)
@@ -557,24 +823,39 @@ mod tests {
         let comments = fixture.comments().await;
         assert_eq!(
             comments.len(),
-            1,
-            "one summary comment, no inline comments: {comments:?}"
+            2,
+            "one summary and one inline comment: {comments:?}"
         );
-        let comment = comments.first().expect("the summary comment exists");
-        assert_eq!(comment.id, summary.comment_id);
+        let comment = comments
+            .iter()
+            .find(|comment| comment.id == summary.comment_id)
+            .expect("the summary comment exists");
         assert!(comment.body.contains("A real problem"));
         assert!(
             !comment.body.contains("Style only"),
             "minor findings are not in the default summary"
         );
         assert_eq!(comment.author_kind, Some(ReviewAuthorKind::Agent));
+        let inline = comments
+            .iter()
+            .find(|comment| comment.file_path.is_some())
+            .expect("line finding is inline");
+        assert_eq!(inline.file_path.as_deref(), Some("a.rs"));
+        assert_eq!(inline.line, Some(5));
+        assert_eq!(inline.side, Some(metadata::DiffSide::New));
+        assert_eq!(
+            inline.diff_head_sha.as_ref().map(|sha| sha.as_str()),
+            Some(run.head_sha.as_str())
+        );
+        assert_eq!(inline.review_state, Some(metadata::ReviewTaskState::Open));
+        assert!(inline.body.contains("<!-- ai-review-inline:g1:"));
 
         let again = fixture.publish(&run, &findings).await;
         assert!(matches!(again, AiReviewPublishOutcome::Published(_)));
         assert_eq!(
             fixture.comments().await.len(),
-            1,
-            "a retry must not create a second comment"
+            2,
+            "a retry must not create duplicate summary or inline comments"
         );
         assert_eq!(
             PostgresAiReviewRuleRepository::new(fixture.pool.clone())
@@ -585,6 +866,65 @@ mod tests {
                 .state,
             AiReviewRunState::Published
         );
+    }
+
+    #[tokio::test]
+    async fn a_human_dismissal_is_audited_and_suppresses_the_fingerprint_next_generation() {
+        let fixture = fixture("AI Review").await;
+        PostgresAiReviewRuleRepository::new(fixture.pool.clone())
+            .observe_title(fixture.repo, fixture.mr, true)
+            .await
+            .expect("test operation succeeds");
+        let finding = finding(FindingSeverity::Critical, "A real problem", Some(5));
+        let first_run = fixture.run(1).await;
+        fixture.publish(&first_run, std::slice::from_ref(&finding)).await;
+        let inline = fixture
+            .comments()
+            .await
+            .into_iter()
+            .find(|comment| comment.file_path.is_some())
+            .expect("the finding is an inline issue");
+
+        fixture
+            .state
+            .commit_comments
+            .transition_review_task(
+                fixture.repo,
+                inline.id,
+                metadata::ReviewTaskState::Dismissed,
+                "alice",
+                ReviewAuthorKind::Human,
+                None,
+                None,
+                None,
+                Some("false positive"),
+            )
+            .await
+            .expect("a human can dismiss the issue with a reason");
+        let history = fixture
+            .state
+            .commit_comments
+            .list_review_task_history(fixture.repo, inline.id)
+            .await
+            .expect("test operation succeeds");
+        assert_eq!(history.last().map(|event| event.to_state), Some(metadata::ReviewTaskState::Dismissed));
+
+        let second_run = fixture.run(2).await;
+        let second = published_summary(
+            fixture
+                .publish(&second_run, std::slice::from_ref(&finding))
+                .await,
+        )
+        .expect("the next generation publishes a summary");
+        assert!(!second.body.contains("A real problem"));
+        let inline_comments: Vec<_> = fixture
+            .comments()
+            .await
+            .into_iter()
+            .filter(|comment| comment.body.contains("<!-- ai-review-inline:"))
+            .collect();
+        assert_eq!(inline_comments.len(), 1, "dismissal is retained and the finding is not republished");
+        assert_eq!(inline_comments[0].review_state, Some(metadata::ReviewTaskState::Dismissed));
     }
 
     #[tokio::test]
@@ -676,13 +1016,15 @@ mod tests {
             .await
             .expect("test operation succeeds");
         let first_run = fixture.run(1).await;
-        let first = published_summary(fixture
-            .publish(
-                &first_run,
-                &[finding(FindingSeverity::Major, "First", Some(4))],
-            )
-            .await)
-            .expect("the first generation publishes its summary");
+        let first = published_summary(
+            fixture
+                .publish(
+                    &first_run,
+                    &[finding(FindingSeverity::Major, "Repeated problem", Some(4))],
+                )
+                .await,
+        )
+        .expect("the first generation publishes its summary");
 
         rules
             .observe_title(fixture.repo, fixture.mr, false)
@@ -695,14 +1037,17 @@ mod tests {
             .generation;
         assert_eq!(generation, 2);
         let second_run = fixture.run(generation).await;
-        let second = published_summary(fixture
-            .publish(
-                &second_run,
-                &[finding(FindingSeverity::Major, "Second", Some(4))],
-            )
-            .await)
-            .expect("the second generation publishes its summary");
+        let second = published_summary(
+            fixture
+                .publish(
+                    &second_run,
+                    &[finding(FindingSeverity::Major, "Repeated problem", Some(4))],
+                )
+                .await,
+        )
+        .expect("the second generation publishes its summary");
         assert_ne!(first.comment_id, second.comment_id);
+        assert!(second.body.contains("Repeated problem"), "system-resolved feedback must not suppress a finding");
         let stale = summaries
             .get(AiReviewSummaryIdentity {
                 repo_id: fixture.repo,
@@ -722,8 +1067,8 @@ mod tests {
         let comments = fixture.comments().await;
         assert_eq!(
             comments.len(),
-            3,
-            "old summary, its stale reply, new summary: {comments:?}"
+            6,
+            "two generations, inline and summary comments, plus two superseded replies: {comments:?}"
         );
         let reply = comments
             .iter()
@@ -731,18 +1076,30 @@ mod tests {
             .expect("test operation succeeds");
         assert_eq!(reply.parent_id, Some(first.comment_id));
         assert!(reply.body.contains("generation 2"));
-
+        let old_inline = comments
+            .iter()
+            .find(|comment| comment.body.contains("<!-- ai-review-inline:g1:"))
+            .expect("the old inline discussion exists");
+        assert_eq!(
+            old_inline.review_state,
+            Some(metadata::ReviewTaskState::Resolved)
+        );
+        let inline_reply = comments
+            .iter()
+            .find(|comment| comment.parent_id == Some(old_inline.id))
+            .expect("the old inline discussion is superseded");
+        assert!(inline_reply.body.contains("generation 2"));
         let retry = fixture
             .publish(
                 &second_run,
-                &[finding(FindingSeverity::Major, "Second", Some(4))],
+                &[finding(FindingSeverity::Major, "Repeated problem", Some(4))],
             )
             .await;
         assert!(matches!(retry, AiReviewPublishOutcome::Published(_)));
         assert_eq!(
             fixture.comments().await.len(),
-            3,
-            "a retry marks nothing stale twice and replies nowhere again"
+            6,
+            "a retry marks nothing stale twice and duplicates no summary, inline comment, or reply"
         );
     }
 

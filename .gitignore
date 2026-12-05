@@ -2,7 +2,6 @@
 /target
 **/target
 /.worktrees
-/tmp????????.json
 Cargo.lock.bak
 
 # Local env / secrets
@@ -50,4 +49,4 @@ data
 # `git stash -u` or `git clean` in any checkout cannot sweep it away.
 /.mcp.json
 
-/vendor/
+!vendor/**/tmp/

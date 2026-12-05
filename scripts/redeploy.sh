@@ -75,7 +75,7 @@ else
     echo "no settings file found (looked in \$REDEPLOY_CONF, \$APP_RUNTIME_DIR, $ROOT_DIR/.. and $ROOT_DIR): the deploy scripts get the environment as it is" >&2
 fi
 
-COMMON="apps crates Cargo.toml Cargo.lock .cargo Dockerfile"
+COMMON="apps crates Cargo.toml Cargo.lock .cargo vendor Dockerfile"
 
 paths_for() {
     case "$1" in

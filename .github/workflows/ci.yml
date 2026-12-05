@@ -1,0 +1,112 @@
+# CI (P1-1). Brings up the real target stack (IMPLEMENTATION_PRINCIPLES.md
+# §1 — no substitutes even in CI), applies migrations, provisions the two
+# extra real resources P1-9/P1-10 need, then builds, lints the
+# crate-dependency graph (ARCHITECTURE.md §4.1's forbidden edges), and runs
+# the full workspace test suite — the same steps a session runs locally,
+# just automated on every push/PR.
+#
+# NOTE (like docker-compose.yml's own healthchecks): authored without a
+# real GitHub Actions runner available to verify against in this session's
+# sandbox (Podman only, no `gh`/Actions access) — the forbidden-edge lint
+# itself (`cargo run -p xtask -- lint-deps`) *was* run and verified for
+# real (see tasks/phase-1-context.md's P1-1 entry), but this workflow
+# file's own mechanics (the health-wait loop, `docker compose` availability
+# on the runner image) are not yet confirmed by a real green run. Correct
+# from real CI results the first time this actually runs, the same way
+# docker-compose.yml's healthchecks got corrected in Phase 0.
+#
+# Finding 6 (2026-07-30 review): `cargo test --workspace` could not
+# actually pass here before this — P1-9's real-MinIO BlobStore tests and
+# P1-10's real-shared-filesystem RepositoryStorage/multi-node tests
+# deliberately `assert!` rather than silently skip when their resource is
+# missing (a silently-skipped test would be a green suite that proved
+# nothing), and neither `./scripts/init-minio-bucket.sh` nor
+# `./scripts/setup-shared-fs-mount.sh` was ever wired into this workflow.
+# The MinIO step should be solid (the same container this workflow already
+# starts). The shared-fs step is the one real unknown named rather than
+# assumed: it needs `sshd`/`sshfs`/FUSE on the runner, none of which this
+# repo has confirmed are available on a GitHub-hosted `ubuntu-latest`
+# image, for the same reason the rest of this file's mechanics aren't yet
+# confirmed by a real green run either. If that step turns out not to work
+# here, the honest fix is to mark the shared-fs-backed tests as a
+# local/staging-only gate (e.g. `--skip`, documented as such) rather than
+# have them silently pass for the wrong reason — not to paper over it.
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Start dev stack (Postgres, Redpanda, Keycloak, MinIO, Vault)
+        run: docker compose up -d
+
+      - name: Wait for dev stack to report healthy
+        run: |
+          for i in $(seq 1 60); do
+            ids=$(docker compose ps -q)
+            total=$(echo "$ids" | grep -c . || true)
+            healthy=0
+            for id in $ids; do
+              status=$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}healthy{{end}}' "$id")
+              [ "$status" = "healthy" ] && healthy=$((healthy + 1))
+            done
+            if [ "$total" -gt 0 ] && [ "$healthy" -eq "$total" ]; then
+              echo "all $total services healthy"
+              exit 0
+            fi
+            echo "waiting for services to become healthy ($healthy/$total)..."
+            sleep 5
+          done
+          echo "dev stack did not become healthy in time:"
+          docker compose ps
+          docker compose logs
+          exit 1
+
+      - name: Apply Liquibase changelogs
+        run: ./scripts/migrate.sh
+
+      - name: Provision MinIO bucket for BlobStore contract tests (P1-9)
+        run: ./scripts/init-minio-bucket.sh
+
+      - name: Provision shared-filesystem mount for RepositoryStorage contract tests (P1-10)
+        run: ./scripts/setup-shared-fs-mount.sh
+
+      - name: Provision Vault Transit KEK for SecretStore contract tests (P1-11)
+        run: ./scripts/init-vault-transit.sh
+
+      - name: cargo build --workspace
+        run: cargo build --workspace --all-targets
+
+      - name: Forbidden-edge lint (ARCHITECTURE.md §4.1)
+        run: cargo run -p xtask -- lint-deps
+
+      - name: Contract-trait lint (REQ-WSB-002)
+        run: cargo run -p xtask -- lint-spi
+
+      - name: Truncated tool output in tracked files
+        run: cargo run -p xtask -- lint-truncated
+
+      - name: Process-definition scenarios (REQ-LCT-003)
+        run: cargo run -p xtask -- lifecycle-test openspec/processes apps/xtask/fixtures/lifecycle
+
+      - name: cargo test --workspace
+        run: cargo test --workspace

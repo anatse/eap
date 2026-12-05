@@ -28,7 +28,6 @@ import {
   closeMergeRequest,
   completeTask,
   createTask,
-  deleteBranch,
   getCurrentUser,
   getMergeRequest,
   getMrComments,
@@ -543,15 +542,10 @@ export function MergeRequestDetailPage() {
                 disabled={actionPending || mr.is_draft || mr.mergeability?.status === "CONFLICT" || mr.mergeability?.status === "GATE_BLOCKED" || !!mr.mergeability?.blocked_by_base}
                 onClick={() =>
                   void runAction(async () => {
-                    await mergeMergeRequest(repoId, mrId);
-                    if (deleteBranchOnMerge) {
-                      try {
-                        await deleteBranch(mr.source_repo_id, mr.source_branch);
-                      } catch {
-                        // Best-effort: the merge already landed -- a branch-protection
-                        // rejection or a race here must not read as a failed merge.
-                      }
-                    }
+                    // The server deletes the source branch after the merge in
+                    // the same request, so a closed tab or a second client
+                    // cannot leave it behind. Same-repository sources only.
+                    await mergeMergeRequest(repoId, mrId, deleteBranchOnMerge);
                   })
                 }
               >

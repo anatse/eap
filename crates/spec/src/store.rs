@@ -342,6 +342,7 @@ pub struct RepositoryChangeProgress {
 pub struct ChangeSnapshotInput {
     pub repo_id: RepoId,
     pub base_sha: String,
+    pub target_ref: String,
 }
 
 /// One immutable baseline row for a system-level change (D16).
@@ -350,7 +351,26 @@ pub struct StoredChangeSnapshot {
     pub spec_change_id: Uuid,
     pub repo_id: RepoId,
     pub base_sha: String,
+    pub target_ref: Option<String>,
+    pub binding_generation_id: Option<Uuid>,
     pub taken_at: DateTime<Utc>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ChangeSnapshotRow {
+    spec_change_id: Uuid,
+    repo_id: Uuid,
+    base_sha: String,
+    target_ref: Option<String>,
+    binding_generation_id: Option<Uuid>,
+    taken_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FutureTargetDecisionInput {
+    pub repo_id: RepoId,
+    pub target_ref: String,
+    pub observed_sha: String,
 }
 
 /// One `openspec/changes/<slug>/` (or its archived counterpart), ready for
@@ -3171,14 +3191,25 @@ impl SpecStore {
     /// [`SpecScope::Repository`].
     pub async fn replace_changes(&self, repo_id: RepoId, system_id: Uuid, changes: &[ParsedChangeInput]) -> Result<()> {
         let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start transaction: {e}")))?;
+        sqlx::query("INSERT INTO system_line(system_id, line_key) VALUES ($1, 'legacy') ON CONFLICT (system_id, line_key) DO NOTHING")
+            .bind(system_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to ensure legacy change line: {e}")))?;
+        let legacy_line_id: Uuid = sqlx::query_scalar("SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy'")
+            .bind(system_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to resolve legacy change line: {e}")))?;
 
         let slugs: Vec<String> = changes.iter().map(|change| change.slug.clone()).collect();
         // Only changes that disappeared from Git are deleted. Existing rows
         // keep their id, so repository_change foreign keys and execution
         // status survive an unrelated edit in the spec repository.
-        sqlx::query("DELETE FROM spec_change WHERE repo_id = $1 AND NOT (slug = ANY($2::text[]))")
+        sqlx::query("DELETE FROM spec_change WHERE repo_id = $1 AND line_id = $3 AND NOT (slug = ANY($2::text[]))")
             .bind(repo_id.as_uuid())
             .bind(&slugs)
+            .bind(legacy_line_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Other(format!("failed to remove deleted changes: {e}")))?;
@@ -3191,7 +3222,7 @@ impl SpecStore {
             // previous commit unless the projection below actually changes.
             let stored: Option<StoredChangeHeader> = sqlx::query_as(
                 "SELECT id, repo_id, title, proposal, created_from_sha, archived_at FROM spec_change \
-                 WHERE system_id = $1 AND slug = $2 FOR UPDATE",
+                 WHERE system_id = $1 AND slug = $2 AND line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') FOR UPDATE",
             )
             .bind(system_id)
             .bind(&change.slug)
@@ -3246,15 +3277,16 @@ impl SpecStore {
                 _ => change.created_from_sha.clone(),
             };
             let change_id: Uuid = sqlx::query_scalar(
-                "INSERT INTO spec_change (id, system_id, repo_id, slug, title, proposal, created_from_sha, archived_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-                 ON CONFLICT (system_id, slug) DO UPDATE SET \
+                "INSERT INTO spec_change (id, system_id, line_id, repo_id, slug, title, proposal, created_from_sha, archived_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                 ON CONFLICT (line_id, slug) DO UPDATE SET \
                    repo_id = EXCLUDED.repo_id, title = EXCLUDED.title, proposal = EXCLUDED.proposal, \
                    created_from_sha = EXCLUDED.created_from_sha, archived_at = EXCLUDED.archived_at \
                  RETURNING id",
             )
             .bind(Uuid::new_v4())
             .bind(system_id)
+            .bind(legacy_line_id)
             .bind(repo_id.as_uuid())
             .bind(&change.slug)
             .bind(&change.title)
@@ -3403,7 +3435,7 @@ impl SpecStore {
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT rc.repo_id FROM repository_change rc \
              JOIN spec_change c ON c.id = rc.spec_change_id \
-             WHERE c.system_id = $1 AND c.slug = $2 \
+             WHERE c.system_id = $1 AND c.slug = $2 AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') \
              ORDER BY rc.position, rc.repo_id",
         )
         .bind(system_id)
@@ -3523,15 +3555,20 @@ impl SpecStore {
     /// repository UUID to keep agent reads deterministic; status is never
     /// inferred from the spec tree.
     pub async fn list_repository_changes(&self, system_id: Uuid, slug: &str) -> Result<Vec<StoredRepositoryChange>> {
+        self.list_repository_changes_for_line(system_id, "legacy", slug).await
+    }
+
+    pub async fn list_repository_changes_for_line(&self, system_id: Uuid, line_key: &str, slug: &str) -> Result<Vec<StoredRepositoryChange>> {
         type RepositoryChangeRow = (Uuid, Uuid, Uuid, String);
         let rows: Vec<RepositoryChangeRow> = sqlx::query_as(
             "SELECT rc.id, rc.spec_change_id, rc.repo_id, rc.status \
              FROM repository_change rc \
              JOIN spec_change c ON c.id = rc.spec_change_id \
-             WHERE c.system_id = $1 AND c.slug = $2 \
+             WHERE c.system_id = $1 AND c.slug = $3 AND (c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2) OR (c.active_target_line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2) AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') AND NOT EXISTS (SELECT 1 FROM spec_change selected WHERE selected.system_id = c.system_id AND selected.slug = c.slug AND selected.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2)))) \
              ORDER BY rc.repo_id",
         )
         .bind(system_id)
+        .bind(line_key)
         .bind(slug)
         .fetch_all(&self.db_pool)
         .await
@@ -3654,21 +3691,20 @@ impl SpecStore {
     /// Returns the SPEC repository plus every repository declared in the
     /// change scope. `UNION` intentionally de-duplicates the SPEC repository
     /// if a scope file mentions it; D16 stores one baseline per repository.
-    pub async fn list_snapshot_targets(&self, system_id: Uuid, slug: &str) -> Result<Vec<RepoId>> {
-        let rows: Vec<(Uuid,)> = sqlx::query_as(
-            "SELECT repo_id FROM (\
-                 SELECT c.repo_id FROM spec_change c WHERE c.system_id = $1 AND c.slug = $2 \
-                 UNION \
-                 SELECT rc.repo_id FROM repository_change rc \
-                 JOIN spec_change c ON c.id = rc.spec_change_id \
-                 WHERE c.system_id = $1 AND c.slug = $2\
-             ) AS targets ORDER BY repo_id",
+    pub async fn list_snapshot_targets(&self, system_id: Uuid, line_key: &str, slug: &str) -> Result<Vec<RepoId>> {
+        let change_id: Uuid = sqlx::query_scalar(
+            "SELECT c.id FROM spec_change c WHERE c.system_id = $1 AND c.slug = $2 AND (c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3) OR (c.active_target_line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3) AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') AND NOT EXISTS (SELECT 1 FROM spec_change selected WHERE selected.system_id = $1 AND selected.slug = $2 AND selected.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3)))) LIMIT 1",
         )
         .bind(system_id)
         .bind(slug)
-        .fetch_all(&self.db_pool)
+        .bind(line_key)
+        .fetch_optional(&self.db_pool)
         .await
-        .map_err(|e| Error::Other(format!("failed to read snapshot targets: {e}")))?;
+        .map_err(|e| Error::Other(format!("failed to resolve snapshot change identity: {e}")))?
+        .ok_or_else(|| Error::NotFound(format!("spec change {slug:?} on line {line_key:?}")))?;
+        let rows: Vec<(Uuid,)> = sqlx::query_as("SELECT repo_id FROM (SELECT repo_id FROM spec_change WHERE id = $1 UNION SELECT repo_id FROM repository_change WHERE spec_change_id = $1) targets ORDER BY repo_id")
+            .bind(change_id).fetch_all(&self.db_pool).await
+            .map_err(|e| Error::Other(format!("failed to read snapshot targets: {e}")))?;
         Ok(rows.into_iter().map(|(repo_id,)| RepoId::new(repo_id)).collect())
     }
 
@@ -3676,11 +3712,17 @@ impl SpecStore {
     /// change. The set must exactly match the current SPEC repository plus
     /// the declared scope. Repeating the same request is idempotent; trying
     /// to replace an existing repository's SHA is rejected (D16).
-    pub async fn create_change_snapshot(&self, system_id: Uuid, slug: &str, inputs: &[ChangeSnapshotInput]) -> Result<Vec<StoredChangeSnapshot>> {
+    pub async fn create_change_snapshot(&self, system_id: Uuid, line_key: &str, slug: &str, inputs: &[ChangeSnapshotInput]) -> Result<Vec<StoredChangeSnapshot>> {
         let mut requested = HashMap::with_capacity(inputs.len());
         for input in inputs {
             if input.base_sha.trim().is_empty() {
                 return Err(Error::InvalidInput(format!("snapshot base sha for repository {} is empty", input.repo_id)));
+            }
+            if !input.target_ref.starts_with("refs/heads/") || input.target_ref.len() == "refs/heads/".len() {
+                return Err(Error::InvalidInput(format!("snapshot target for repository {} must be a full refs/heads/... name", input.repo_id)));
+            }
+            if line_key.starts_with("refs/heads/") && input.target_ref != line_key {
+                return Err(Error::InvalidInput(format!("snapshot target {} does not match selected line {line_key}", input.target_ref)));
             }
             if requested.insert(input.repo_id.as_uuid(), input.base_sha.as_str()).is_some() {
                 return Err(Error::InvalidInput(format!("snapshot lists repository {} more than once", input.repo_id)));
@@ -3688,13 +3730,36 @@ impl SpecStore {
         }
 
         let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start snapshot transaction: {e}")))?;
-        let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
+        sqlx::query("INSERT INTO system_line(system_id, line_key) VALUES ($1, $2) ON CONFLICT (system_id, line_key) DO NOTHING")
+            .bind(system_id)
+            .bind(line_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::InvalidInput(format!("invalid or unavailable system line {line_key:?}: {e}")))?;
+        let line_id: Uuid = sqlx::query_scalar("SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2 FOR UPDATE")
+            .bind(system_id)
+            .bind(line_key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to resolve change line: {e}")))?
+            .ok_or_else(|| Error::NotFound(format!("system line {line_key:?}")))?;
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT c.id FROM spec_change c WHERE c.system_id = $1 AND c.slug = $2 AND (c.line_id = $3 OR (c.active_target_line_id = $3 AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') AND NOT EXISTS (SELECT 1 FROM spec_change selected WHERE selected.system_id = $1 AND selected.slug = $2 AND selected.line_id = $3))) LIMIT 1")
             .bind(system_id)
             .bind(slug)
+            .bind(line_id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| Error::Other(format!("failed to find spec change for snapshot: {e}")))?
             .ok_or_else(|| Error::NotFound(format!("spec change {slug:?}")))?;
+
+        let (historical_state, active_target): (String, Option<Uuid>) = sqlx::query_as("SELECT historical_target_state, active_target_line_id FROM spec_change WHERE id = $1")
+            .bind(spec_change_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to read confirmed target: {e}")))?;
+        if (historical_state == "UNCERTAIN" && active_target != Some(line_id)) || active_target.is_some_and(|target| target != line_id) {
+            return Err(Error::InvalidInput("change target is uncertain or belongs to a different line; owner confirmation is required".into()));
+        }
 
         let expected_rows: Vec<(Uuid,)> = sqlx::query_as(
             "SELECT repo_id FROM (\
@@ -3716,32 +3781,54 @@ impl SpecStore {
 
         let taken_at = Utc::now();
         for input in inputs {
+            let current_binding: Option<(Uuid, String, Option<String>, String)> = sqlx::query_as(
+                "SELECT id, ref_name, observed_sha, continuity FROM system_line_binding_generation WHERE line_id = $1 AND repo_id = $2 AND is_current FOR UPDATE",
+            )
+            .bind(line_id)
+            .bind(input.repo_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to read current line binding for repository {}: {e}", input.repo_id)))?;
+            let generation_id = match current_binding {
+                Some((id, ref_name, Some(sha), continuity)) if ref_name == input.target_ref && sha == input.base_sha && continuity == "CONTINUOUS" => id,
+                Some((_, _, _, _)) => return Err(Error::InvalidInput(format!("line binding for repository {} needs an owner continuity decision before snapshot", input.repo_id))),
+                None => {
+                    let id = Uuid::new_v4();
+                    sqlx::query("INSERT INTO system_line_binding_generation (id, line_id, repo_id, ref_name, observed_sha, is_current, continuity) VALUES ($1, $2, $3, $4, $5, true, 'CONTINUOUS')")
+                        .bind(id).bind(line_id).bind(input.repo_id.as_uuid()).bind(&input.target_ref).bind(&input.base_sha)
+                        .execute(&mut *tx).await
+                        .map_err(|e| Error::Other(format!("failed to create initial line binding for repository {}: {e}", input.repo_id)))?;
+                    id
+                }
+            };
             sqlx::query(
-                "INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at) \
-                 VALUES ($1, $2, $3, $4) \
+                "INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at, target_ref, binding_generation_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
                  ON CONFLICT (spec_change_id, repo_id) DO NOTHING",
             )
             .bind(spec_change_id)
             .bind(input.repo_id.as_uuid())
             .bind(&input.base_sha)
             .bind(taken_at)
+            .bind(&input.target_ref)
+            .bind(generation_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Other(format!("failed to insert immutable snapshot for repository {}: {e}", input.repo_id)))?;
 
-            let stored_sha: String = sqlx::query_scalar("SELECT base_sha FROM spec_change_snapshot WHERE spec_change_id = $1 AND repo_id = $2")
+            let stored: (String, Option<String>, Option<Uuid>) = sqlx::query_as("SELECT base_sha, target_ref, binding_generation_id FROM spec_change_snapshot WHERE spec_change_id = $1 AND repo_id = $2")
                 .bind(spec_change_id)
                 .bind(input.repo_id.as_uuid())
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|e| Error::Other(format!("failed to verify immutable snapshot for repository {}: {e}", input.repo_id)))?;
-            if stored_sha != input.base_sha {
-                return Err(Error::InvalidInput(format!("snapshot for repository {} is immutable: stored {}, requested {}", input.repo_id, stored_sha, input.base_sha)));
+            if stored != (input.base_sha.clone(), Some(input.target_ref.clone()), Some(generation_id)) {
+                return Err(Error::InvalidInput(format!("snapshot for repository {} is immutable and belongs to a different target", input.repo_id)));
             }
         }
 
-        let rows: Vec<(Uuid, Uuid, String, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT spec_change_id, repo_id, base_sha, taken_at \
+        let rows: Vec<ChangeSnapshotRow> = sqlx::query_as(
+            "SELECT spec_change_id, repo_id, base_sha, target_ref, binding_generation_id, taken_at \
              FROM spec_change_snapshot WHERE spec_change_id = $1 ORDER BY repo_id",
         )
         .bind(spec_change_id)
@@ -3751,27 +3838,128 @@ impl SpecStore {
         tx.commit().await.map_err(|e| Error::Other(format!("failed to commit snapshot transaction: {e}")))?;
         Ok(rows
             .into_iter()
-            .map(|(spec_change_id, repo_id, base_sha, taken_at)| StoredChangeSnapshot { spec_change_id, repo_id: RepoId::new(repo_id), base_sha, taken_at })
+            .map(|row| StoredChangeSnapshot {
+                spec_change_id: row.spec_change_id,
+                repo_id: RepoId::new(row.repo_id),
+                base_sha: row.base_sha,
+                target_ref: row.target_ref,
+                binding_generation_id: row.binding_generation_id,
+                taken_at: row.taken_at,
+            })
             .collect())
+    }
+
+    pub async fn confirm_future_target(
+        &self,
+        system_id: Uuid,
+        slug: &str,
+        line_key: &str,
+        actor: &str,
+        reason: &str,
+        targets: &[FutureTargetDecisionInput],
+    ) -> Result<()> {
+        if actor.trim().is_empty() || reason.trim().is_empty() || targets.is_empty() {
+            return Err(Error::InvalidInput("target confirmation requires an actor, reason, and repository targets".into()));
+        }
+        let mut by_repo = HashMap::with_capacity(targets.len());
+        for target in targets {
+            if !target.target_ref.starts_with("refs/heads/") || target.target_ref.len() == "refs/heads/".len() || target.observed_sha.trim().is_empty() {
+                return Err(Error::InvalidInput(format!("invalid future target for repository {}", target.repo_id)));
+            }
+            if line_key.starts_with("refs/heads/") && target.target_ref != line_key {
+                return Err(Error::InvalidInput(format!("target {} does not match line {line_key}", target.target_ref)));
+            }
+            if by_repo.insert(target.repo_id.as_uuid(), target).is_some() {
+                return Err(Error::InvalidInput(format!("repository {} appears more than once in target confirmation", target.repo_id)));
+            }
+        }
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start target confirmation: {e}")))?;
+        let line_id: Uuid = sqlx::query_scalar("INSERT INTO system_line(system_id, line_key) VALUES ($1, $2) ON CONFLICT (system_id, line_key) DO UPDATE SET line_key = EXCLUDED.line_key RETURNING id")
+            .bind(system_id).bind(line_key).fetch_one(&mut *tx).await
+            .map_err(|e| Error::InvalidInput(format!("invalid system line {line_key:?}: {e}")))?;
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2 AND line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') FOR UPDATE")
+            .bind(system_id).bind(slug).fetch_optional(&mut *tx).await
+            .map_err(|e| Error::Other(format!("failed to resolve legacy spec change: {e}")))?
+            .ok_or_else(|| Error::NotFound(format!("spec change {slug:?}")))?;
+        let expected: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT repo_id FROM (SELECT repo_id FROM spec_change_snapshot WHERE spec_change_id = $1 UNION SELECT repo_id FROM repository_change WHERE spec_change_id = $1) AS target_repos ORDER BY repo_id",
+        ).bind(spec_change_id).fetch_all(&mut *tx).await
+            .map_err(|e| Error::Other(format!("failed to resolve change target scope: {e}")))?;
+        let mut provided: Vec<Uuid> = by_repo.keys().copied().collect();
+        provided.sort_unstable();
+        if expected.is_empty() || expected != provided {
+            return Err(Error::InvalidInput(format!("confirmed targets must exactly match the existing snapshot and change scope: expected {expected:?}, got {provided:?}")));
+        }
+        for target in targets {
+            let current: Option<(String, Option<String>)> = sqlx::query_as("SELECT ref_name, observed_sha FROM system_line_binding_generation WHERE line_id = $1 AND repo_id = $2 AND is_current FOR UPDATE")
+                .bind(line_id).bind(target.repo_id.as_uuid()).fetch_optional(&mut *tx).await
+                .map_err(|e| Error::Other(format!("failed to inspect the current target generation: {e}")))?;
+            if !matches!(current.as_ref(), Some((ref_name, Some(sha))) if ref_name == &target.target_ref && sha == &target.observed_sha) {
+                sqlx::query("UPDATE system_line_binding_generation SET is_current = false WHERE line_id = $1 AND repo_id = $2 AND is_current")
+                    .bind(line_id).bind(target.repo_id.as_uuid()).execute(&mut *tx).await
+                    .map_err(|e| Error::Other(format!("failed to close previous target generation: {e}")))?;
+                let generation_id = Uuid::new_v4();
+                sqlx::query("INSERT INTO system_line_binding_generation (id, line_id, repo_id, ref_name, observed_sha, is_current, continuity) VALUES ($1, $2, $3, $4, $5, true, 'CONTINUOUS')")
+                    .bind(generation_id).bind(line_id).bind(target.repo_id.as_uuid()).bind(&target.target_ref).bind(&target.observed_sha)
+                    .execute(&mut *tx).await
+                    .map_err(|e| Error::Other(format!("failed to record confirmed target generation: {e}")))?;
+            }
+            sqlx::query("INSERT INTO spec_change_target_decision (spec_change_id, line_id, repo_id, actor, reason, observed_sha) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (spec_change_id, line_id, repo_id, actor, reason, observed_sha) DO NOTHING")
+                .bind(spec_change_id).bind(line_id).bind(target.repo_id.as_uuid()).bind(actor).bind(reason).bind(&target.observed_sha)
+                .execute(&mut *tx).await
+                .map_err(|e| Error::Other(format!("failed to record future target decision: {e}")))?;
+        }
+        sqlx::query("UPDATE spec_change SET active_target_line_id = $2 WHERE id = $1")
+            .bind(spec_change_id).bind(line_id).execute(&mut *tx).await
+            .map_err(|e| Error::Other(format!("failed to enable the confirmed target: {e}")))?;
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit future target confirmation: {e}")))
     }
 
     /// Reads the immutable baseline for one change. This read is intentionally
     /// separate from mutable `repository_change` status (D16).
     pub async fn list_change_snapshots(&self, system_id: Uuid, slug: &str) -> Result<Vec<StoredChangeSnapshot>> {
-        let rows: Vec<(Uuid, Uuid, String, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT s.spec_change_id, s.repo_id, s.base_sha, s.taken_at \
-             FROM spec_change_snapshot s \
-             JOIN spec_change c ON c.id = s.spec_change_id \
-             WHERE c.system_id = $1 AND c.slug = $2 ORDER BY s.repo_id",
+        self.list_change_snapshots_for_line(system_id, "legacy", slug).await
+    }
+
+    pub async fn list_change_merge_request_targets(&self, system_id: Uuid, slug: &str) -> Result<Vec<(RepoId, String)>> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "WITH target_change AS (SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2 AND line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy')) \
+             SELECT DISTINCT mr.target_repo_id, mr.target_branch FROM merge_request mr WHERE mr.id IN ( \
+                 SELECT wr.merge_request_id FROM agent_workspace_repository wr JOIN agent_workspace w ON w.id = wr.workspace_id JOIN target_change c ON c.id = w.spec_change_id WHERE wr.merge_request_id IS NOT NULL \
+                 UNION SELECT t.merge_request_id FROM agent_task t JOIN repository_change rc ON rc.id = t.repository_change_id JOIN target_change c ON c.id = rc.spec_change_id WHERE t.merge_request_id IS NOT NULL \
+                 UNION SELECT p.merge_request_id FROM agent_provenance p JOIN repository_change rc ON rc.id = p.repository_change_id JOIN target_change c ON c.id = rc.spec_change_id WHERE p.merge_request_id IS NOT NULL) ORDER BY mr.target_repo_id, mr.target_branch",
         )
         .bind(system_id)
+        .bind(slug)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read historical merge-request targets: {e}")))?;
+        Ok(rows.into_iter().map(|(repo_id, target_branch)| (RepoId::new(repo_id), target_branch)).collect())
+    }
+
+    pub async fn list_change_snapshots_for_line(&self, system_id: Uuid, line_key: &str, slug: &str) -> Result<Vec<StoredChangeSnapshot>> {
+        let rows: Vec<ChangeSnapshotRow> = sqlx::query_as(
+            "SELECT s.spec_change_id, s.repo_id, s.base_sha, s.target_ref, s.binding_generation_id, s.taken_at \
+             FROM spec_change_snapshot s \
+             JOIN spec_change c ON c.id = s.spec_change_id \
+             WHERE c.system_id = $1 AND c.slug = $3 AND (c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2) OR (c.active_target_line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2) AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') AND NOT EXISTS (SELECT 1 FROM spec_change selected WHERE selected.system_id = $1 AND selected.slug = $3 AND selected.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2)))) ORDER BY s.repo_id",
+        )
+        .bind(system_id)
+        .bind(line_key)
         .bind(slug)
         .fetch_all(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to read spec change snapshot: {e}")))?;
         Ok(rows
             .into_iter()
-            .map(|(spec_change_id, repo_id, base_sha, taken_at)| StoredChangeSnapshot { spec_change_id, repo_id: RepoId::new(repo_id), base_sha, taken_at })
+            .map(|row| StoredChangeSnapshot {
+                spec_change_id: row.spec_change_id,
+                repo_id: RepoId::new(row.repo_id),
+                base_sha: row.base_sha,
+                target_ref: row.target_ref,
+                binding_generation_id: row.binding_generation_id,
+                taken_at: row.taken_at,
+            })
             .collect())
     }
 
@@ -3789,7 +3977,7 @@ impl SpecStore {
             "SELECT rc.id, rc.spec_change_id, rc.status \
              FROM repository_change rc \
              JOIN spec_change c ON c.id = rc.spec_change_id \
-             WHERE c.system_id = $1 AND c.slug = $2 AND rc.repo_id = $3",
+             WHERE c.system_id = $1 AND c.slug = $2 AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') AND rc.repo_id = $3",
         )
         .bind(system_id)
         .bind(slug)
@@ -3826,6 +4014,16 @@ impl SpecStore {
         slug: &str,
         repo_id: RepoId,
     ) -> Result<RepositoryChangeProgress> {
+        self.reconcile_repository_change_for_line(system_id, "legacy", slug, repo_id).await
+    }
+
+    pub async fn reconcile_repository_change_for_line(
+        &self,
+        system_id: Uuid,
+        line_key: &str,
+        slug: &str,
+        repo_id: RepoId,
+    ) -> Result<RepositoryChangeProgress> {
         type ChangeRow = (Uuid, Uuid, String);
         type CountRow = (i64, i64, i64, i64, i64, i64);
         let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start lifecycle reconciliation: {e}")))?;
@@ -3833,10 +4031,11 @@ impl SpecStore {
             "SELECT rc.id, rc.spec_change_id, rc.status
              FROM repository_change rc
              JOIN spec_change c ON c.id = rc.spec_change_id
-             WHERE c.system_id = $1 AND c.slug = $2 AND rc.repo_id = $3
+             WHERE c.system_id = $1 AND c.slug = $3 AND (c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2) OR (c.active_target_line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2) AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') AND NOT EXISTS (SELECT 1 FROM spec_change selected WHERE selected.system_id = c.system_id AND selected.slug = c.slug AND selected.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2)))) AND rc.repo_id = $4
              FOR UPDATE",
         )
         .bind(system_id)
+        .bind(line_key)
         .bind(slug)
         .bind(repo_id.as_uuid())
         .fetch_optional(&mut *tx)
@@ -3925,7 +4124,7 @@ impl SpecStore {
             "SELECT rc.id, rc.spec_change_id, rc.status \
              FROM repository_change rc \
              JOIN spec_change c ON c.id = rc.spec_change_id \
-             WHERE c.system_id = $1 AND c.slug = $2 AND rc.repo_id = $3 \
+             WHERE c.system_id = $1 AND c.slug = $2 AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') AND rc.repo_id = $3 \
              FOR UPDATE",
         )
         .bind(system_id)
@@ -3997,6 +4196,10 @@ impl SpecStore {
     /// is included so a history list can expose implementation progress
     /// without loading every change's full task list.
     pub async fn get_changes(&self, system_id: Uuid) -> Result<Vec<StoredChangeSummary>> {
+        self.get_changes_for_line(system_id, "legacy").await
+    }
+
+    pub async fn get_changes_for_line(&self, system_id: Uuid, line_key: &str) -> Result<Vec<StoredChangeSummary>> {
         type ChangeSummaryRow = (Uuid, String, Option<String>, String, Option<DateTime<Utc>>, i64, i64, i64);
         // `t.done` is a one-shot snapshot of the `tasks.md` checkbox taken
         // at import time and never updated afterward -- once a task is
@@ -4024,11 +4227,12 @@ impl SpecStore {
                  WHERE spec_change_task_id IS NOT NULL \
                  GROUP BY spec_change_task_id \
              ) at_done ON at_done.spec_change_task_id = t.id \
-             WHERE c.system_id = $1 \
+             WHERE c.system_id = $1 AND (c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2) OR (c.active_target_line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2) AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') AND NOT EXISTS (SELECT 1 FROM spec_change selected WHERE selected.system_id = c.system_id AND selected.slug = c.slug AND selected.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2)))) \
              GROUP BY c.id, c.slug, c.title, c.created_from_sha, c.archived_at \
              ORDER BY c.slug",
         )
         .bind(system_id)
+        .bind(line_key)
         .fetch_all(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to read spec_change: {e}")))?;
@@ -4052,12 +4256,17 @@ impl SpecStore {
     /// date-prefixed basename** (`0067`'s own migration comment) — with
     /// its deltas and tasks in the source file's own order.
     pub async fn get_change(&self, system_id: Uuid, slug: &str) -> Result<Option<StoredChange>> {
+        self.get_change_for_line(system_id, "legacy", slug).await
+    }
+
+    pub async fn get_change_for_line(&self, system_id: Uuid, line_key: &str, slug: &str) -> Result<Option<StoredChange>> {
         type ChangeRow = (Uuid, Uuid, Option<String>, Option<String>, String, Option<DateTime<Utc>>);
         let Some((id, source_repo_id, title, proposal, created_from_sha, archived_at)) = sqlx::query_as::<_, ChangeRow>(
-            "SELECT id, repo_id, title, proposal, created_from_sha, archived_at FROM spec_change WHERE system_id = $1 AND slug = $2",
+            "SELECT c.id, c.repo_id, c.title, c.proposal, c.created_from_sha, c.archived_at FROM spec_change c WHERE c.system_id = $1 AND c.slug = $2 AND (c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3) OR (c.active_target_line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3) AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') AND NOT EXISTS (SELECT 1 FROM spec_change selected WHERE selected.system_id = c.system_id AND selected.slug = c.slug AND selected.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3))))",
         )
         .bind(system_id)
         .bind(slug)
+        .bind(line_key)
         .fetch_optional(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to read spec_change: {e}")))?
@@ -4148,6 +4357,146 @@ mod tests {
             .await
             .unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn system_line_identity_is_available_after_the_real_changelog_path() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let table_exists: bool = sqlx::query_scalar("SELECT to_regclass('public.system_line') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(table_exists, "the registered database schema must contain the persistent system-line identity used by change addresses");
+    }
+
+    #[tokio::test]
+    async fn system_context_backfill_changeset_is_idempotent() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let system_id = make_system(&pool).await;
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid()).bind(format!("migration-{repo_id}")).bind(format!("/tmp/{repo_id}"))
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'source')")
+            .bind(repo_id.as_uuid()).bind(system_id).execute(&pool).await.unwrap();
+        let change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'legacy-address', 'source')")
+            .bind(change_id).bind(system_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE spec_change SET historical_target_state = 'UNCERTAIN' WHERE id = $1")
+            .bind(change_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at) VALUES ($1, $2, 'shared-sha', now())")
+            .bind(change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let merge_request_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) VALUES ($1, $2, 'release/2.4', $2, 'feature/legacy', 'historical target', 'migration-test')")
+            .bind(merge_request_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let workspace_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) VALUES ($1, $2, $3, 'old-workspace', 'agent/old', 'READY', 'migration-test')")
+            .bind(workspace_id).bind(system_id).bind(change_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, baseline_sha, status, merge_request_id) VALUES ($1, $2, $3, 'agent/old', 'shared-sha', 'CREATED', $4)")
+            .bind(workspace_id).bind(Uuid::new_v4()).bind(repo_id.as_uuid()).bind(merge_request_id).execute(&pool).await.unwrap();
+        let migration = include_str!("../../../db/changelogs/0252-system-development-context.sql");
+        let backfill = test_support::extract_changeset(
+            migration,
+            "ai-author:0252-system-development-context-backfill",
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(backfill.clone())).execute(&pool).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(backfill)).execute(&pool).await.unwrap();
+
+        let violations: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM spec_change sc LEFT JOIN system_line sl ON sl.id = sc.line_id WHERE sl.id IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(violations, 0, "every existing change must retain a line identity after repeated backfill");
+        let stored: (Uuid, String, String, String) = sqlx::query_as(
+            "SELECT sc.id, sl.line_key, s.base_sha, sc.historical_target_state FROM spec_change sc JOIN system_line sl ON sl.id = sc.line_id JOIN spec_change_snapshot s ON s.spec_change_id = sc.id WHERE sc.id = $1",
+        ).bind(change_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(stored, (change_id, "legacy".to_owned(), "shared-sha".to_owned(), "UNCERTAIN".to_owned()));
+        let evidence_count: i64 = sqlx::query_scalar("SELECT count(*) FROM spec_change_target_evidence WHERE spec_change_id = $1")
+            .bind(change_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(evidence_count, 2, "the repeated backfill must not duplicate snapshot and workspace evidence");
+        let evidence: String = sqlx::query_scalar("SELECT ref_name FROM spec_change_target_evidence WHERE spec_change_id = $1 AND source = 'WORKSPACE'")
+            .bind(change_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(evidence, "refs/heads/release/2.4");
+        let repository_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')")
+            .bind(repository_change_id).bind(change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let task_line_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, text, done, position) VALUES ($1, $2, 'queued work', false, 0)")
+            .bind(task_line_id).bind(change_id).execute(&pool).await.unwrap();
+        let queued_task = sqlx::query("INSERT INTO agent_task (repo_id, title, author_subject, repository_change_id, spec_change_task_id) VALUES ($1, 'queued work', 'migration-test', $2, $3)")
+            .bind(repo_id.as_uuid()).bind(repository_change_id).bind(task_line_id).execute(&pool).await;
+        assert!(queued_task.is_err(), "an uncertain historical change cannot enqueue new work through the old task path");
+        let queued_run = sqlx::query("INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, subject, token_kind, harness) VALUES ($1, $2, $3, $4, 'migration-test', 'human', 'test')")
+            .bind(Uuid::new_v4()).bind(repo_id.as_uuid()).bind(system_id).bind(change_id).execute(&pool).await;
+        assert!(queued_run.is_err(), "an uncertain historical change cannot start a queued run through the old run path");
+    }
+
+    #[tokio::test]
+    async fn legacy_slug_lookup_does_not_cross_into_another_line() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let system_id = make_system(&pool).await;
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid()).bind(format!("line-lookup-{repo_id}")).bind(format!("/tmp/{repo_id}"))
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'source')")
+            .bind(repo_id.as_uuid()).bind(system_id).execute(&pool).await.unwrap();
+        let release_line: Uuid = sqlx::query_scalar("INSERT INTO system_line(system_id, line_key) VALUES ($1, 'refs/heads/release/2.4') RETURNING id")
+            .bind(system_id).fetch_one(&pool).await.unwrap();
+        let legacy_id = Uuid::new_v4();
+        let release_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, proposal, created_from_sha) VALUES ($1, $2, $3, 'same-slug', 'legacy proposal', 'legacy-sha')")
+            .bind(legacy_id).bind(system_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, line_id, repo_id, slug, proposal, created_from_sha) VALUES ($1, $2, $3, $4, 'same-slug', 'release proposal', 'release-sha')")
+            .bind(release_id).bind(system_id).bind(release_line).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+
+        let store = SpecStore::new(pool);
+        let legacy = store.get_change(system_id, "same-slug").await.unwrap().unwrap();
+        assert_eq!(legacy.proposal.as_deref(), Some("legacy proposal"));
+        assert_eq!(legacy.created_from_sha, "legacy-sha");
+        assert_eq!(store.get_changes(system_id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn snapshot_keeps_its_selected_ref_sha_and_binding_generation() {
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'source')")
+            .bind(repo_id.as_uuid()).bind(system_id).execute(&store.db_pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'snapshot-line', 'source')")
+            .bind(Uuid::new_v4()).bind(system_id).bind(repo_id.as_uuid()).execute(&store.db_pool).await.unwrap();
+        sqlx::query("UPDATE spec_change SET historical_target_state = 'CONFIRMED' WHERE system_id = $1 AND slug = 'snapshot-line'")
+            .bind(system_id).execute(&store.db_pool).await.unwrap();
+
+        let input = ChangeSnapshotInput { repo_id, base_sha: "a".repeat(40), target_ref: "refs/heads/master".into() };
+        let first = store.create_change_snapshot(system_id, "legacy", "snapshot-line", std::slice::from_ref(&input)).await.unwrap();
+        let repeated = store.create_change_snapshot(system_id, "legacy", "snapshot-line", &[input.clone()]).await.unwrap();
+        assert_eq!(first, repeated, "retry must preserve the same immutable target and binding generation");
+        assert_eq!(first[0].target_ref.as_deref(), Some("refs/heads/master"));
+        assert!(first[0].binding_generation_id.is_some());
+
+        let moved = ChangeSnapshotInput { base_sha: "b".repeat(40), ..input };
+        assert!(store.create_change_snapshot(system_id, "legacy", "snapshot-line", &[moved]).await.is_err());
+        store.confirm_future_target(system_id, "snapshot-line", "refs/heads/release/2.4", "owner", "continue release line", &[FutureTargetDecisionInput {
+            repo_id, target_ref: "refs/heads/release/2.4".into(), observed_sha: "c".repeat(40),
+        }]).await.unwrap();
+        assert_eq!(store.get_changes_for_line(system_id, "refs/heads/release/2.4").await.unwrap().len(), 1);
+        assert!(store.get_change_for_line(system_id, "refs/heads/release/2.4", "snapshot-line").await.unwrap().is_some());
+        assert_eq!(store.list_change_snapshots_for_line(system_id, "refs/heads/release/2.4", "snapshot-line").await.unwrap()[0], first[0]);
+        let count_before_repeat: i64 = sqlx::query_scalar("SELECT count(*) FROM system_line_binding_generation WHERE repo_id = $1")
+            .bind(repo_id.as_uuid()).fetch_one(&store.db_pool).await.unwrap();
+        store.confirm_future_target(system_id, "snapshot-line", "refs/heads/release/2.4", "owner", "continue release line", &[FutureTargetDecisionInput {
+            repo_id, target_ref: "refs/heads/release/2.4".into(), observed_sha: "c".repeat(40),
+        }]).await.unwrap();
+        let count_after_repeat: i64 = sqlx::query_scalar("SELECT count(*) FROM system_line_binding_generation WHERE repo_id = $1")
+            .bind(repo_id.as_uuid()).fetch_one(&store.db_pool).await.unwrap();
+        assert_eq!(count_after_repeat, count_before_repeat, "repeating owner confirmation must not create another generation");
+        assert!(store.create_change_snapshot(system_id, "legacy", "snapshot-line", &[ChangeSnapshotInput {
+            repo_id, base_sha: "c".repeat(40), target_ref: "refs/heads/release/2.4".into(),
+        }]).await.is_err(), "future target confirmation must not rewrite the original snapshot");
+        assert_eq!(store.list_change_snapshots(system_id, "snapshot-line").await.unwrap()[0], first[0]);
     }
 
     fn stable(id: &str) -> RequirementId {

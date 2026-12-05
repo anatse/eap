@@ -530,7 +530,7 @@ async fn require_catalog_version(
 /// change content (worth [`record_error`], the same "parse everything,
 /// then write" discipline [`import`]'s own capability loop already
 /// follows).
-enum ChangesReadError {
+pub(crate) enum ChangesReadError {
     Retry(String),
     ParseFailed(String),
 }
@@ -541,7 +541,7 @@ enum ChangesReadError {
 /// **Nothing is written to [`spec::SpecStore`] from here** — [`import`]
 /// only calls [`spec::SpecStore::replace_changes`] once every change in
 /// the push parsed cleanly.
-async fn parse_changes_tree(
+pub(crate) async fn parse_changes_tree(
     deps: &SpecImportDeps,
     repo_id: RepoId,
     oid: &Oid,

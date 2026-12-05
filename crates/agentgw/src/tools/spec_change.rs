@@ -394,15 +394,18 @@ impl AgentGateway {
             return Err(McpError::invalid_request("title must not be empty", None));
         }
 
-        type WorkspaceIdentity = (Uuid, String);
-        let (system_id, slug): WorkspaceIdentity =
-            sqlx::query_as("SELECT w.system_id, c.slug FROM agent_workspace w JOIN spec_change c ON c.id = w.spec_change_id WHERE w.id = $1")
+        type WorkspaceIdentity = (Uuid, String, String, Uuid, Option<Uuid>);
+        let (system_id, slug, historical_state, line_id, active_target): WorkspaceIdentity =
+            sqlx::query_as("SELECT w.system_id, c.slug, c.historical_target_state, c.line_id, c.active_target_line_id FROM agent_workspace w JOIN spec_change c ON c.id = w.spec_change_id WHERE w.id = $1")
                 .bind(params.workspace_id)
                 .fetch_optional(&self.db_pool)
                 .await
                 .map_err(|e| McpError::internal_error(format!("failed to resolve workspace: {e}"), None))?
                 .ok_or_else(|| McpError::invalid_request(format!("no workspace {} exists", params.workspace_id), None))?;
         self.authorize_system_tool(&claims, system_id, Action::Write, "open_change_set").await?;
+        if (historical_state == "UNCERTAIN" && active_target != Some(line_id)) || active_target.is_some_and(|target| target != line_id) {
+            return Err(McpError::invalid_request("opening merge requests is blocked until the change target is owner-confirmed for this workflow line", None));
+        }
 
         self.validate_agent_run_for_system(system_id, params.agent_run_id, &claims.subject, claims.agent_scope.agent_run_id).await?;
         if let Some(agent_run_id) = params.agent_run_id {
@@ -567,7 +570,7 @@ impl AgentGateway {
         self.authorize_system_tool(&claims, params.system_id, Action::Read, "list_spec_changes").await?;
         let changes = self
             .spec
-            .get_changes(params.system_id)
+            .get_changes_for_line(params.system_id, params.line_key.as_deref().unwrap_or("legacy"))
             .await
             .map_err(|e| McpError::internal_error(format!("failed to list spec changes: {e}"), None))?;
         Ok(Json(ListSpecChangesOutput {
@@ -583,6 +586,74 @@ impl AgentGateway {
                 })
                 .collect(),
         }))
+    }
+
+    async fn spec_change_snapshot_inputs(
+        &self,
+        params: &SpecChangeSnapshotParams,
+        parts: &http::request::Parts,
+        claims: &auth::Claims,
+        kind: auth::pat::TokenKind,
+        action: Action,
+        tool: &'static str,
+    ) -> Result<Vec<spec::ChangeSnapshotInput>, McpError> {
+        let line_key = params.line_key.as_deref().unwrap_or("legacy");
+        if line_key != "legacy" && line_key != "main" && (!line_key.starts_with("refs/heads/") || line_key.len() == "refs/heads/".len()) {
+            return Err(McpError::invalid_request("line_key must be main, legacy, or a full refs/heads/... name", None));
+        }
+        let members = self.system_repositories.list_for_system(OrgId::new(params.system_id)).await
+            .map_err(|error| McpError::internal_error(format!("failed to list System repositories: {error}"), None))?;
+        if !members.iter().any(|member| member.role == SystemRepositoryRole::Spec) {
+            return Err(McpError::invalid_request("System has no SPEC repository to snapshot", None));
+        }
+        let targets = self.spec.list_snapshot_targets(params.system_id, line_key, &params.slug).await
+            .map_err(|error| McpError::invalid_request(format!("failed to resolve snapshot scope: {error}"), None))?;
+        let mut inputs = Vec::with_capacity(targets.len());
+        for repo_id in targets {
+            self.authorize_and_record(parts, claims, kind, ToolCall { repo_id, action, tool, path: None, resource_ref: &params.slug }).await?;
+            let target_ref = if line_key.starts_with("refs/heads/") {
+                line_key.to_owned()
+            } else {
+                let branch = self.git_backend.resolve_head(repo_id).await
+                    .map_err(|error| McpError::internal_error(format!("failed to resolve repository default branch: {error}"), None))?
+                    .ok_or_else(|| McpError::invalid_request(format!("repository {repo_id} has no committed default branch"), None))?;
+                if branch.starts_with("refs/heads/") { branch } else { format!("refs/heads/{}", branch.trim_start_matches("refs/heads/")) }
+            };
+            let sha = self.git_backend.list_refs(repo_id).await
+                .map_err(|error| McpError::internal_error(format!("failed to resolve selected branch: {error}"), None))?
+                .into_iter().find(|reference| reference.name == target_ref).map(|reference| reference.target)
+                .ok_or_else(|| McpError::invalid_request(format!("selected branch {target_ref:?} does not exist in repository {repo_id}"), None))?;
+            inputs.push(spec::ChangeSnapshotInput { repo_id, base_sha: sha.to_string(), target_ref });
+        }
+        Ok(inputs)
+    }
+
+    pub(crate) async fn preview_spec_change_snapshot_impl(&self, params: SpecChangeSnapshotParams, parts: http::request::Parts) -> Result<Json<serde_json::Value>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let inputs = self.spec_change_snapshot_inputs(&params, &parts, &claims, kind, Action::Read, "preview_spec_change_snapshot").await?;
+        Ok(Json(serde_json::json!({
+            "slug": params.slug,
+            "line_key": params.line_key.as_deref().unwrap_or("legacy"),
+            "targets": inputs.into_iter().map(|input| serde_json::json!({
+                "repo_id": input.repo_id.as_uuid(), "ref": input.target_ref, "sha": input.base_sha
+            })).collect::<Vec<_>>()
+        })))
+    }
+
+    pub(crate) async fn create_spec_change_snapshot_impl(&self, params: SpecChangeSnapshotParams, parts: http::request::Parts) -> Result<Json<serde_json::Value>, McpError> {
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let line_key = params.line_key.as_deref().unwrap_or("legacy");
+        let inputs = self.spec_change_snapshot_inputs(&params, &parts, &claims, kind, Action::Write, "create_spec_change_snapshot").await?;
+        let snapshots = self.spec.create_change_snapshot(params.system_id, line_key, &params.slug, &inputs).await
+            .map_err(|error| McpError::invalid_request(format!("failed to save immutable change snapshot: {error}"), None))?;
+        Ok(Json(serde_json::json!({"snapshots": snapshots.into_iter().map(|snapshot| serde_json::json!({
+            "spec_change_id": snapshot.spec_change_id,
+            "repo_id": snapshot.repo_id.as_uuid(),
+            "base_sha": snapshot.base_sha,
+            "target_ref": snapshot.target_ref,
+            "binding_generation_id": snapshot.binding_generation_id,
+            "taken_at": snapshot.taken_at,
+        })).collect::<Vec<_>>()})))
     }
 
     pub(crate) async fn list_product_process_executions_impl(&self, params: ListProductProcessExecutionsParams, parts: http::request::Parts) -> Result<Json<serde_json::Value>, McpError> {
@@ -708,29 +779,30 @@ impl AgentGateway {
     pub(crate) async fn get_spec_change_impl(&self, params: GetSpecChangeParams, parts: http::request::Parts) -> Result<Json<GetSpecChangeOutput>, McpError> {
         let claims = self.authenticate(&parts).await?;
         self.authorize_system_tool(&claims, params.system_id, Action::Read, "get_spec_change").await?;
+        let line_key = params.line_key.as_deref().unwrap_or("legacy");
         let change = self
             .spec
-            .get_change(params.system_id, &params.slug)
+            .get_change_for_line(params.system_id, line_key, &params.slug)
             .await
             .map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?
             .ok_or_else(|| McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None))?;
         let repository_changes = self
             .spec
-            .list_repository_changes(params.system_id, &params.slug)
+            .list_repository_changes_for_line(params.system_id, line_key, &params.slug)
             .await
             .map_err(|e| McpError::internal_error(format!("failed to read repository change scope: {e}"), None))?;
         let mut lifecycle = Vec::with_capacity(repository_changes.len());
         for row in repository_changes {
             lifecycle.push(
                 self.spec
-                    .reconcile_repository_change(params.system_id, &params.slug, row.repo_id)
+                    .reconcile_repository_change_for_line(params.system_id, line_key, &params.slug, row.repo_id)
                     .await
                     .map_err(|e| McpError::internal_error(format!("failed to reconcile repository change: {e}"), None))?,
             );
         }
         let snapshots = self
             .spec
-            .list_change_snapshots(params.system_id, &params.slug)
+            .list_change_snapshots_for_line(params.system_id, line_key, &params.slug)
             .await
             .map_err(|e| McpError::internal_error(format!("failed to read change snapshots: {e}"), None))?;
         Ok(Json(GetSpecChangeOutput {
@@ -782,10 +854,75 @@ impl AgentGateway {
                     spec_change_id: snapshot.spec_change_id,
                     repo_id: snapshot.repo_id.as_uuid(),
                     base_sha: snapshot.base_sha,
+                    target_ref: snapshot.target_ref,
+                    binding_generation_id: snapshot.binding_generation_id,
                     taken_at: snapshot.taken_at,
                 })
                 .collect(),
         }))
+    }
+
+    pub(crate) async fn confirm_spec_change_target_impl(&self, params: ConfirmSpecChangeTargetParams, parts: http::request::Parts) -> Result<Json<serde_json::Value>, McpError> {
+        let claims = self.authenticate(&parts).await?;
+        self.authorize_system_tool(&claims, params.system_id, Action::Admin, "confirm_spec_change_target").await?;
+        if params.reason.trim().is_empty() || (params.line_key != "main" && !params.line_key.starts_with("refs/heads/")) {
+            return Err(McpError::invalid_request("target confirmation needs a reason and main or a full refs/heads/... line", None));
+        }
+        let change = self.spec.get_change(params.system_id, &params.slug).await
+            .map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no legacy spec change {:?} exists", params.slug), None))?;
+        let snapshots = self.spec.list_change_snapshots(params.system_id, &params.slug).await
+            .map_err(|e| McpError::internal_error(format!("failed to read immutable change snapshots: {e}"), None))?;
+        // D-02: without a snapshot, the recorded change scope is the base the
+        // owner confirms from; only the source repository carries a known SHA.
+        let scope: Vec<RepoId> = if snapshots.is_empty() {
+            let scope = self.spec.change_scope(params.system_id, &params.slug).await
+                .map_err(|e| McpError::internal_error(format!("failed to read the change scope: {e}"), None))?;
+            if scope.is_empty() {
+                return Err(McpError::invalid_request("owner confirmation requires at least one repository in the change scope", None));
+            }
+            scope
+        } else {
+            snapshots.iter().map(|snapshot| snapshot.repo_id).collect()
+        };
+        let mut decisions = Vec::with_capacity(scope.len());
+        for repo_id in scope {
+            self.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await
+                .map_err(|_| McpError::invalid_request("target repository is not writable", None))?;
+            let target_ref = if params.line_key.starts_with("refs/heads/") {
+                params.line_key.clone()
+            } else {
+                let branch = self.git_backend.resolve_head(repo_id).await
+                    .map_err(|e| McpError::internal_error(format!("failed to resolve target repository default branch: {e}"), None))?
+                    .ok_or_else(|| McpError::invalid_request(format!("repository {repo_id} has no default branch"), None))?;
+                if branch.starts_with("refs/heads/") { branch } else { format!("refs/heads/{}", branch.trim_start_matches("refs/heads/")) }
+            };
+            let tip = self.git_backend.list_refs(repo_id).await
+                .map_err(|e| McpError::internal_error(format!("failed to resolve target repository ref: {e}"), None))?
+                .into_iter().find(|reference| reference.name == target_ref)
+                .map(|reference| reference.target)
+                .ok_or_else(|| McpError::invalid_request(format!("target branch {target_ref:?} does not exist in repository {repo_id}"), None))?;
+            let base_sha = snapshots.iter().find(|snapshot| snapshot.repo_id == repo_id).map(|snapshot| snapshot.base_sha.clone())
+                .or_else(|| (repo_id == change.source_repo_id).then(|| change.created_from_sha.clone()));
+            if let Some(base_sha) = base_sha {
+                let base = common::Oid::new(base_sha).map_err(|_| McpError::invalid_request("known base has no verifiable Git SHA", None))?;
+                match self.git_backend.merge_base(repo_id, base.clone(), tip.clone(), None).await {
+                    Ok(merge_base) if merge_base == base => {},
+                    _ => return Err(McpError::invalid_request(format!("target {target_ref} is not a fast-forward continuation of repository {repo_id}'s known base"), None)),
+                }
+            }
+            decisions.push(spec::FutureTargetDecisionInput { repo_id, target_ref, observed_sha: tip.to_string() });
+        }
+        for (repo_id, branch) in self.spec.list_change_merge_request_targets(params.system_id, &params.slug).await
+            .map_err(|e| McpError::internal_error(format!("failed to read historical merge-request targets: {e}"), None))? {
+            let expected_ref = if branch.starts_with("refs/heads/") { branch } else { format!("refs/heads/{branch}") };
+            if !decisions.iter().any(|target| target.repo_id == repo_id && target.target_ref == expected_ref) {
+                return Err(McpError::invalid_request(format!("saved merge requests target a different branch in repository {repo_id}; this change cannot be retargeted automatically"), None));
+            }
+        }
+        self.spec.confirm_future_target(params.system_id, &params.slug, &params.line_key, &claims.subject, &params.reason, &decisions).await
+            .map_err(|e| McpError::invalid_request(format!("future target was not confirmed: {e}"), None))?;
+        Ok(Json(serde_json::json!({"slug": params.slug, "line_key": params.line_key, "targets": decisions.into_iter().map(|target| serde_json::json!({"repo_id": target.repo_id.as_uuid(), "ref": target.target_ref, "sha": target.observed_sha})).collect::<Vec<_>>()})))
     }
 
     pub(crate) async fn get_change_trace_impl(&self, params: GetChangeTraceParams, parts: http::request::Parts) -> Result<Json<GetChangeTraceOutput>, McpError> {

@@ -56,7 +56,7 @@ const SELECT_CLASS = "h-8 w-full rounded-lg border border-input bg-transparent p
 
 /// A provider outside the platform's own network: data from the repository
 /// leaves it in every request, so the UI says so and asks before enabling.
-function isExternalUrl(url: string): boolean {
+export function isExternalUrl(url: string): boolean {
   let host: string;
   try {
     host = new URL(url).hostname.toLowerCase();
@@ -76,7 +76,7 @@ function isExternalUrl(url: string): boolean {
 /// Catalog slugs become platform-secret names for a newly entered provider key.
 /// Keep this aligned with the server validation so the form refuses an invalid
 /// value before it can issue a secret write.
-function isValidCatalogSlug(value: string): boolean {
+export function isValidCatalogSlug(value: string): boolean {
   return /^[a-z0-9][a-z0-9-]{0,62}$/.test(value);
 }
 
@@ -963,7 +963,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const validRequestTimeout = requestTimeout.trim() === "" || (Number.isInteger(Number(requestTimeout)) && Number(requestTimeout) >= 10 && Number(requestTimeout) <= 3600);
   const validPromptCache = promptCacheMode !== "explicit" || gatewayMode === "enforce";
   const breakerEmpty = breakerThreshold.trim() === "" && breakerCooldown.trim() === "";
-  const validMasking = (maskWindow.trim() === "") === (maskMinChars.trim() === "");
+  const validMasking = maskWindow.trim() === "" === (maskMinChars.trim() === "");
   const validInputBudget = (inputHigh.trim() === "" && inputLow.trim() === "")
     || (Number.isInteger(Number(inputHigh)) && Number.isInteger(Number(inputLow)) && inputHigh.trim() !== "" && inputLow.trim() !== "" && Number(inputLow) > 0 && Number(inputHigh) > Number(inputLow));
   const validCommandOutput = commandOutputBytes.trim() === "" || (Number.isSafeInteger(Number(commandOutputBytes)) && Number(commandOutputBytes) > 0);
@@ -1261,7 +1261,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
 /// The skills profile to save. It starts from what the deployment already had, so a
 /// field this form does not edit (or does not know yet) is kept rather than dropped;
 /// notes and tools are set when filled in and removed when cleared.
-function buildSkills(
+export function buildSkills(
   existing: Record<string, unknown> | null | undefined,
   maxChars: number,
   form: string,
@@ -1309,7 +1309,7 @@ function buildCommandOutput(maxBytes: string): { max_bytes: number } | null {
 }
 
 /// The body of a skill set: a name, and notes and tools when filled in.
-function buildSkillset(displayName: string, notes: string, tools: string): Record<string, unknown> {
+export function buildSkillset(displayName: string, notes: string, tools: string): Record<string, unknown> {
   const next: Record<string, unknown> = { display_name: displayName.trim() };
   if (notes.trim()) next.notes = notes.trim();
   const names = tools.split("\n").map((line) => line.trim()).filter(Boolean);

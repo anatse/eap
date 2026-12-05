@@ -28,7 +28,7 @@
 
 use common::{Error, Oid, RepoId};
 use git::GitBackend;
-use metadata::{AgentTaskRepository, MergeRequest, MergeRequestRepository};
+use metadata::{AgentTaskRepository, MergeRequestRepository};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::HashSet;
@@ -208,6 +208,9 @@ pub async fn preview_adoption(source: &AdoptionSourceCtx<'_>, system_id: Uuid, s
     let (change, repository_change) = scoped(source, system_id, slug, repo_id).await?;
     let (fence, mut blockers) = resolve_fence(source, &change, repository_change.spec_change_id).await;
     blockers.extend(content_blockers(source, system_id, repository_change.spec_change_id, &change.source_repo_id, &change.slug, repo_id, &fence).await);
+    if let Some(blocker) = uncertain_target_blocker(source, repository_change.spec_change_id).await? {
+        blockers.push(blocker);
+    }
 
     match source.spec.tasks_bound_to_repository_change(source.metadata, system_id, slug, repository_change.id).await {
         Ok(bound_ids) if bound_ids.is_empty() => blockers.push(AdoptionBlocker {
@@ -315,6 +318,9 @@ pub async fn apply_adoption(
     pin: Option<AdoptionApplyPin>,
 ) -> Result<AdoptionApplied, Error> {
     let (change, repository_change) = scoped(source, system_id, slug, repo_id).await?;
+    if let Some(blocker) = uncertain_target_blocker(source, repository_change.spec_change_id).await? {
+        return Err(Error::Conflict(format!("adoption is blocked: [{}] {}", blocker.code, blocker.detail)));
+    }
     let (fence, mut blockers) = resolve_fence(source, &change, repository_change.spec_change_id).await;
     blockers.extend(content_blockers(source, system_id, repository_change.spec_change_id, &change.source_repo_id, &change.slug, repo_id, &fence).await);
     if !blockers.is_empty() {
@@ -377,6 +383,35 @@ pub async fn apply_adoption(
         tasks,
         identity: fence.identity,
     })
+}
+
+async fn uncertain_target_blocker(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid) -> Result<Option<AdoptionBlocker>, Error> {
+    let row: (String, Uuid, Option<Uuid>, Uuid) = sqlx::query_as(
+        "SELECT historical_target_state, line_id, active_target_line_id, system_id FROM spec_change WHERE id = $1",
+    )
+    .bind(spec_change_id)
+    .fetch_one(source.db_pool)
+    .await
+    .map_err(|e| Error::Other(format!("failed to resolve change target status: {e}")))?;
+    let (historical_state, line_id, active_target, system_id) = row;
+    // D-02: the owner may confirm the primary line, the line execution already
+    // uses (each repository's default branch). Any other confirmed line still
+    // waits for line-aware execution.
+    let primary_line: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'main'",
+    )
+    .bind(system_id)
+    .fetch_optional(source.db_pool)
+    .await
+    .map_err(|e| Error::Other(format!("failed to resolve the primary line: {e}")))?;
+    let targets_primary = active_target.is_some() && active_target == primary_line;
+    if !targets_primary && ((historical_state == "UNCERTAIN" && active_target != Some(line_id)) || active_target.is_some_and(|target| target != line_id)) {
+        return Ok(Some(AdoptionBlocker {
+            code: "uncertain_target".to_owned(),
+            detail: "the change's historical target is uncertain or owner-confirmed for another line; adoption is disabled until execution supports that line".to_owned(),
+        }));
+    }
+    Ok(None)
 }
 
 /// scenario-evidence-contract REQ-SEC-001: what each adopted task proves, resolved from the delta specs, the accepted specs and
@@ -493,49 +528,24 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     };
 
     let Some(ProposalProvenanceRow { session_id, action, branch, proposal_commit, intent_sha: proposal_intent_sha, spec_sha: proposal_spec_sha, mr_status, mr_id }) = proposal_row else {
-        // No conversation produced this change: the source import is the only provenance, and
-        // the identity says so instead of pretending an approval fence exists. An imported
-        // merge commit is an accepted source only when that merge changed this change's file.
-        let source_merge_request = match Oid::new(change.created_from_sha.clone()) {
-            Ok(commit) => match source.merge_requests.find_by_merge_commit(change.source_repo_id, &commit).await {
-                Ok(mr) => mr,
-                Err(error) => {
-                    blockers.push(AdoptionBlocker {
-                        code: "source_lookup_failed".to_owned(),
-                        detail: format!("the source merge request could not be resolved: {error}"),
-                    });
-                    None
-                }
-            },
-            Err(error) => {
-                blockers.push(AdoptionBlocker {
-                    code: "source_content_unavailable".to_owned(),
-                    detail: format!("source commit {} is invalid: {error}", change.created_from_sha),
-                });
-                None
-            }
-        };
-        let source_merge_request_id = source_merge_request.as_ref().map(|mr| mr.id);
-        if let Some(mr) = source_merge_request.as_ref() {
-            match merge_changed_path(source, &change.source_repo_id, mr, &format!("openspec/changes/{}/tasks.md", change.slug)).await {
-                Ok(true) => {}
-                Ok(false) => blockers.push(AdoptionBlocker {
-                    code: "source_merge_request_unrelated".to_owned(),
-                    detail: format!("merge request {} did not change openspec/changes/{}/tasks.md", mr.id, change.slug),
-                }),
-                Err(error) => blockers.push(AdoptionBlocker {
-                    code: "source_lookup_failed".to_owned(),
-                    detail: format!("the source merge diff could not be verified: {error}"),
-                }),
-            }
-        }
+        // No conversation produced this change. The accepted source is the latest
+        // merged MR that actually changed this change's tasks.md; the commit the
+        // importer last saw is often just the newest unrelated merge on the branch.
+        // A direct push import without such an MR keeps created_from_sha.
+        let path = format!("openspec/changes/{}/tasks.md", change.slug);
+        let (source_commit, source_merge_request_id, navigation) =
+            match latest_accepted_tasks_snapshot(source, &change.source_repo_id, &change.created_from_sha, &path).await {
+                Some((commit, id)) => (commit, Some(id), "accepted_merge_request"),
+                None => (change.created_from_sha.clone(), None, "created_from_sha"),
+            };
+        fence.pinned_commit = Some(source_commit.clone());
         fence.identity = Some(AdoptionIdentity {
             source_repo_id: change.source_repo_id.as_uuid(),
             branch: None,
-            source_commit: Some(change.created_from_sha.clone()),
+            source_commit: Some(source_commit),
             source_merge_request_id,
             approved_commit: None,
-            navigation: if source_merge_request_id.is_some() { "accepted_merge_request" } else { "created_from_sha" }.to_owned(),
+            navigation: navigation.to_owned(),
             intent_sha: None,
             spec_sha: None,
             proposal_merge_request_id: None,
@@ -657,9 +667,21 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     // The authorized System Write adoption call is the explicit approval to enqueue its tasks;
     // no Conversation approval row is required for imported or conversation-originated changes.
 
-    // The pin is the accepted merge snapshot, not the moving `created_from_sha` the importer
-    // writes on every push; the original approval stays visible beside it.
-    let source_commit = merge_commit.unwrap_or_else(|| change.created_from_sha.clone());
+    // A later ordinary MR that extended tasks.md is an accepted snapshot too:
+    // the change is routinely amended by reviewed docs MRs after its proposal,
+    // and those edits are not conversation `proposal_updated` events. The
+    // original approval still fences the intent/spec; this only moves the pin.
+    let (source_commit, source_merge_request_id) = match latest_accepted_tasks_snapshot(
+        source,
+        &change.source_repo_id,
+        &change.created_from_sha,
+        &format!("openspec/changes/{}/tasks.md", change.slug),
+    )
+    .await
+    {
+        Some((commit, id)) => (commit, id),
+        None => (merge_commit.clone().unwrap_or_else(|| change.created_from_sha.clone()), mr_id),
+    };
     fence.pinned_commit = Some(source_commit.clone());
     fence.approved_commit = Some(approved_commit.clone());
     fence.approved_intent_sha = Some(intent_sha.clone());
@@ -668,7 +690,7 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
         source_repo_id: change.source_repo_id.as_uuid(),
         branch: Some(branch),
         source_commit: Some(source_commit),
-        source_merge_request_id: Some(mr_id),
+        source_merge_request_id: Some(source_merge_request_id),
         approved_commit: Some(approved_commit),
         navigation,
         intent_sha: Some(intent_sha),
@@ -680,15 +702,27 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     (fence, blockers)
 }
 
-/// Whether this merge's first-parent diff changed the exact tasks file being adopted.
-async fn merge_changed_path(source: &AdoptionSourceCtx<'_>, repo_id: &RepoId, mr: &MergeRequest, path: &str) -> Result<bool, Error> {
-    let Some(merge_commit) = mr.merge_commit_oid.clone() else { return Ok(false) };
-    let commits = source.git_backend.commit_log_page(*repo_id, merge_commit.clone(), 1).await?;
-    let Some(commit) = commits.into_iter().find(|commit| commit.oid == merge_commit) else {
-        return Err(Error::Other(format!("merge commit {} could not be read", merge_commit)));
-    };
-    let Some(parent) = commit.parents.first().cloned() else { return Ok(false) };
-    Ok(source.git_backend.diff_tree_paths(*repo_id, parent, merge_commit).await?.iter().any(|change| change.path == path))
+/// The latest merged MR whose first-parent diff changed this change's
+/// `tasks.md` and whose merge commit the imported projection already contains.
+/// This is how a later reviewed MR that extends the checklist becomes the
+/// accepted source snapshot without pretending it was a conversation amendment.
+async fn latest_accepted_tasks_snapshot(
+    source: &AdoptionSourceCtx<'_>,
+    repo_id: &RepoId,
+    created_from_sha: &str,
+    path: &str,
+) -> Option<(String, Uuid)> {
+    let created = Oid::new(created_from_sha.to_owned()).ok()?;
+    // The candidate set is the handful of commits on the imported branch's own
+    // line that touched this file, not every merged MR in the repository: the
+    // former is one git walk with a pathspec, the latter is a git read per MR.
+    let touching = source.git_backend.first_parent_commits_touching_path(*repo_id, created, path).await.ok()?;
+    for merge_oid in touching {
+        if let Ok(Some(mr)) = source.merge_requests.find_by_merge_commit(*repo_id, &merge_oid).await {
+            return Some((merge_oid.to_string(), mr.id));
+        }
+    }
+    None
 }
 
 /// With the branch gone, the merge is the only copy of the submitted proposal left in Git;
@@ -850,6 +884,19 @@ async fn repository_label(source: &AdoptionSourceCtx<'_>, id: Uuid) -> String {
     }
 }
 
+/// A checklist line the parser could not number keeps its ordinal in the text
+/// (`1a.2 ...`). When a later commit renumbers it (`1.6 ...`), the stored row is
+/// the same line, not drift.
+fn normalized_line_text(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    let Some((token, rest)) = trimmed.split_once(char::is_whitespace) else { return trimmed };
+    let mut parts = token.split('.');
+    let (Some(major), Some(minor), None) = (parts.next(), parts.next(), parts.next()) else { return trimmed };
+    let major_ok = !major.is_empty() && major.chars().all(|character| character.is_ascii_alphanumeric()) && major.chars().any(|character| character.is_ascii_digit());
+    let minor_ok = !minor.is_empty() && minor.chars().all(|character| character.is_ascii_digit());
+    if major_ok && minor_ok { rest.trim_start() } else { trimmed }
+}
+
 async fn pin_content_blockers(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid, source_repo_id: &RepoId, slug: &str, pinned: &str) -> Vec<AdoptionBlocker> {
     let path = format!("openspec/changes/{slug}/tasks.md");
     let Ok(pin_oid) = Oid::new(pinned.to_owned()) else {
@@ -897,7 +944,17 @@ async fn pin_content_blockers(source: &AdoptionSourceCtx<'_>, spec_change_id: Uu
         .iter()
         .filter(|task| !retired.contains(&(task.section.as_deref(), task.number.as_deref())))
         .collect();
-    let stored: Vec<_> = rows.iter().filter(|row| !row.retired).collect();
+    let parsed_texts: HashSet<&str> = visible.iter().map(|task| normalized_line_text(&task.text)).collect();
+    let stored: Vec<_> = rows
+        .iter()
+        .filter(|row| !row.retired)
+        .filter(|row| {
+            // A row the pinned file no longer carries under this number, but whose
+            // text is still present, is a renumbered line, not a dropped one.
+            let number_present = visible.iter().any(|task| task.number.as_deref() == row.number.as_deref());
+            number_present || !parsed_texts.contains(normalized_line_text(&row.text))
+        })
+        .collect();
     let mismatch = visible.len() != stored.len()
         || visible
             .iter()

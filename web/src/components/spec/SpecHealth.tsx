@@ -1,6 +1,6 @@
 import { AlertTriangle, FileWarning, ScrollText } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import type { SpecFindingInfo, SpecInfo } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -22,6 +22,7 @@ export function ProjectionSourceBanner({ spec }: { spec: SpecInfo }) {
 
 function NonOwnProjectionBanner({ spec }: { spec: SpecInfo }) {
   const { t } = useTranslation();
+  const [searchParams] = useSearchParams();
   const sourceRepoId = spec.source_repo_id ?? "";
   const sourceRepoName = useRepoDisplayName(sourceRepoId);
   const showsSystem = spec.resolution === "system";
@@ -37,7 +38,7 @@ function NonOwnProjectionBanner({ spec }: { spec: SpecInfo }) {
             : t("repo_spec_page.system_spec_missing_desc")}
         </p>
         {showsSystem && sourceRepoId && (
-          <Link className="text-primary hover:underline" to={`/repos/${sourceRepoId}/spec`}>
+          <Link className="text-primary hover:underline" to={{ pathname: `/repos/${sourceRepoId}/spec`, search: searchParams.toString() }}>
             {t("repo_spec_page.system_spec_open_source")}
           </Link>
         )}

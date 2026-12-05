@@ -10,6 +10,7 @@
             resolution: "system".to_string(),
             requested_repo_has_own_projection: true,
             source_sha: "deadbeef".to_string(),
+            line_ref: None,
             last_good_sha: None,
             parse_error: None,
             system_registration_out_of_date: false,

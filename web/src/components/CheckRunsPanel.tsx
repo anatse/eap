@@ -33,7 +33,7 @@ function hasDetails(v: unknown): boolean {
 /// `details_json` has no fixed shape (`report_check_run`'s own doc: a
 /// reporter's free-form JSON), so this stays defensive rather than
 /// assuming the field exists or is a string.
-function isJenkinsTarget(targetUrl: string): boolean {
+export function isJenkinsTarget(targetUrl: string): boolean {
   try {
     const url = new URL(targetUrl, "https://platform.invalid");
     const hostname = url.hostname.toLowerCase();

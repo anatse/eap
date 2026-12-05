@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, GitFork, History, KeyRound, Pencil, Plus, RefreshCw, Unlink, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
@@ -142,22 +142,25 @@ export function RepoMirrorsPage() {
         <Card className="p-0">
           <ul className="divide-y">
             {mirrors.map((mirror) => (
-              <li key={mirror.id} className="flex items-center gap-3 px-4 py-3">
-                <GitFork className="size-4 shrink-0 text-muted-foreground" />
-                <div className="min-w-0 flex-1">
-                  <p className="truncate font-mono text-sm">{mirror.remote_url}</p>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    {t(`repo_mirrors_page.directions.${mirror.direction}`, { defaultValue: mirror.direction })}
-                  </p>
-                  <div className="mt-1 flex flex-col gap-1">
-                    {(mirror.direction === "pull" || mirror.direction === "both") && (
-                      <DirectionSyncStatus label={t("repo_mirrors_page.directions.pull")} status={mirror.last_pull_status} at={mirror.last_pull_synced_at} />
-                    )}
-                    {(mirror.direction === "push" || mirror.direction === "both") && (
-                      <DirectionSyncStatus label={t("repo_mirrors_page.directions.push")} status={mirror.last_push_status} at={mirror.last_push_synced_at} />
-                    )}
+              <li key={mirror.id} className="flex flex-col gap-3 px-4 py-3">
+                <div className="flex min-w-0 flex-1 items-start gap-3">
+                  <GitFork className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-mono text-sm" title={mirror.remote_url}>{mirror.remote_url}</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      {t(`repo_mirrors_page.directions.${mirror.direction}`, { defaultValue: mirror.direction })}
+                    </p>
+                    <div className="mt-1 flex flex-col gap-1">
+                      {(mirror.direction === "pull" || mirror.direction === "both") && (
+                        <DirectionSyncStatus label={t("repo_mirrors_page.directions.pull")} status={mirror.last_pull_status} at={mirror.last_pull_synced_at} />
+                      )}
+                      {(mirror.direction === "push" || mirror.direction === "both") && (
+                        <DirectionSyncStatus label={t("repo_mirrors_page.directions.push")} status={mirror.last_push_status} at={mirror.last_push_synced_at} />
+                      )}
+                    </div>
                   </div>
                 </div>
+                <div className="flex flex-wrap items-center gap-1 pl-7">
                 {(mirror.direction === "pull" || mirror.direction === "both") && (
                   <Button
                     variant="ghost"
@@ -195,6 +198,7 @@ export function RepoMirrorsPage() {
                   <Unlink className="size-3.5" />
                   {detaching === mirror.id ? t("repo_mirrors_page.detaching") : t("repo_mirrors_page.detach")}
                 </Button>
+                </div>
               </li>
             ))}
             {mirrors.length === 0 && <li className="px-4 py-6 text-center text-sm text-muted-foreground">{t("repo_mirrors_page.no_mirrors")}</li>}
@@ -205,7 +209,7 @@ export function RepoMirrorsPage() {
       {historyFor && <Card className="mt-4 p-4" aria-label={t("repo_mirrors_page.history")}>
         <div className="mb-3 flex items-center justify-between"><h2 className="font-medium">{t("repo_mirrors_page.history")}</h2><Button variant="ghost" size="sm" onClick={() => setHistoryFor(null)}>{t("repo_mirrors_page.close_history")}</Button></div>
         {syncs.length === 0 ? <p className="text-sm text-muted-foreground">{t("repo_mirrors_page.no_history")}</p> : <ul className="space-y-3">{syncs.map((sync) => <li key={sync.id} className="border-b pb-3 text-sm">
-          <div className="flex flex-wrap gap-2"><Badge variant="outline">{sync.direction}</Badge><Badge variant="outline">{sync.status}</Badge><span>{new Date(sync.started_at).toLocaleString(i18n.language)}</span>{sync.duration_ms != null && <span>{sync.duration_ms} ms</span>}</div>
+          <div className="flex flex-wrap items-center gap-2"><Badge variant="outline">{sync.direction}</Badge><SyncStatusBadge status={sync.status} /><span>{new Date(sync.started_at).toLocaleString(i18n.language)}</span>{sync.duration_ms != null && <span>{sync.duration_ms} ms</span>}</div>
           {sync.updated_refs.length > 0 && <p className="mt-1">{t("repo_mirrors_page.updated_refs")}: <code>{sync.updated_refs.join(", ")}</code></p>}
           {sync.rejected_refs.length > 0 && <p className="mt-1 text-amber-700">{t("repo_mirrors_page.rejected_refs")}: <code>{sync.rejected_refs.join("; ")}</code></p>}
           {sync.error && <pre className="mt-1 whitespace-pre-wrap break-words rounded bg-muted p-2 text-xs">{sync.error}</pre>}
@@ -288,7 +292,7 @@ function CredentialManagementDialog({
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const loadCredentials = useCallback(async () => {
+  async function loadCredentials() {
     if (!orgId) return;
     try {
       setCredentials(await listMirrorCredentials(orgId));
@@ -296,11 +300,11 @@ function CredentialManagementDialog({
     } catch (e) {
       setError(String(e));
     }
-  }, [orgId]);
+  }
 
   useEffect(() => {
     if (open) void loadCredentials();
-  }, [open, loadCredentials]);
+  }, [open, orgId]);
 
   function clearEditor() {
     setEditingId(null);

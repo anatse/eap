@@ -1132,7 +1132,15 @@ pub(super) mod tests {
                         "get_tool_skills" if skills_fail => json!({"isError": true, "content": [{"type": "text", "text": "skills are down"}]}),
                         "get_tool_skills" => {
                             let asked: Vec<String> = body["params"]["arguments"]["tools"].as_array().map(|t| t.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-                            let skills: Vec<Value> = asked.iter().map(|tool| json!({"tool": tool, "summary": format!("Skill text of {tool}."), "required": ["query"], "optional": [], "example_arguments": {"query": "<query>"}})).collect();
+                            let skills: Vec<Value> = asked.iter().map(|tool| json!({
+                                "tool": tool,
+                                "summary": format!("Skill text of {tool}."),
+                                "use_when": format!("Use it for {tool} questions."),
+                                "not_for": "Do not use it for other topics.".to_owned(),
+                                "required": ["query"],
+                                "optional": [],
+                                "example_arguments": {"query": "<query>"},
+                            })).collect();
                             json!({"structuredContent": {"skills": skills}})
                         }
                         "get_requirement" => match body["params"]["arguments"]["requirement_key"].as_str() {
@@ -1217,6 +1225,7 @@ pub(super) mod tests {
             platform_token: "grant".into(),
             repository_url: String::new(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             workspace: PathBuf::from("/nonexistent/explore-never-touches-the-disk"),
             model_url: format!("http://{model}"),
             model_id: "test-model".into(),
@@ -2425,6 +2434,32 @@ pub(super) mod tests {
         assert_eq!(positions.split_off(0), sorted, "the cards appear in the offered order");
     }
 
+    /// REQ-EAQ-003: the model input is the platform's own cards, in the offered
+    /// order, and every card carries the platform's "when to call / when not"
+    /// hint. The assertion reads the request the worker really sends, not a
+    /// string built in this test.
+    #[tokio::test]
+    async fn the_explore_input_is_the_platform_cards_with_hints_in_the_offered_order() {
+        let (mcp, calls) = mock_mcp(json!([])).await;
+        let (model, requests) = mock_model(vec![Ok("nothing")]).await;
+        let config = with_skills(explore_config(model, mcp), r#"{"max_chars":8000,"form":"json-call"}"#);
+        let (result, _) = run_explore(config).await;
+        result.unwrap();
+        let expected = ["semantic_search_specifications", "semantic_search_architecture", "semantic_search_files", "get_requirement", "get_file_content", "find_code_references"];
+        let offered: Vec<String> = requests.lock().unwrap()[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_owned)).collect();
+        assert_eq!(offered, expected.iter().map(|n| format!("mcp__{n}")).collect::<Vec<_>>());
+        let asked = calls.lock().unwrap().iter().find(|(n, _)| n == "get_tool_skills").map(|(_, a)| a.clone()).expect("cards are asked for over MCP");
+        assert_eq!(asked["tools"], json!(expected), "the worker asks for the cards in the offered order");
+        let system = system_message(&requests);
+        let cards: Vec<&str> = system.lines().filter(|line| line.starts_with("- mcp__")).collect();
+        assert_eq!(cards.len(), expected.len(), "exactly one card per offered tool: {system}");
+        for (line, name) in cards.iter().zip(expected) {
+            assert!(line.starts_with(&format!("- mcp__{name}:")), "the {name} card is in the offered order: {line}");
+            assert!(line.contains("Use it for"), "the {name} card says when to call it: {line}");
+            assert!(line.contains("Do not use it"), "the {name} card says when not to call it: {line}");
+        }
+    }
+
     /// `model-skill-binding` REQ-MSB-003: what an administrator chose for this model
     /// is what it is shown, in that order -- in the tool list and in the cards.
     /// Tools the profile does not name follow in the general-to-narrow order and get
@@ -2637,15 +2672,18 @@ pub(super) mod tests {
     async fn a_budget_smaller_than_the_cards_cuts_and_names_the_dropped_tools() {
         let (mcp, _) = mock_mcp(json!([])).await;
         let (model, requests) = mock_model(vec![Ok("nothing")]).await;
-        let config = with_skills(explore_config(model, mcp), r#"{"max_chars":150,"form":"native"}"#);
+        let config = with_skills(explore_config(model, mcp), r#"{"max_chars":400,"form":"native"}"#);
         let (result, events) = run_explore(config).await;
         result.unwrap();
         let injected = events.iter().find(|e| e["event"] == "skills_injected").unwrap();
-        // The offered order is the priority order: what fits is the most general
-        // search, and what is cut is named, in that order.
-        assert_eq!(injected["tools"], json!(["mcp__semantic_search_specifications"]), "{injected}");
-        assert_eq!(injected["omitted"], json!(["mcp__semantic_search_architecture", "mcp__semantic_search_files", "mcp__get_requirement", "mcp__get_file_content", "mcp__find_code_references"]), "{injected}");
-        assert!(!system_message(&requests).contains("mcp__get_file_content: Skill"), "a dropped card reached the model");
+        // The offered order is the priority order: what fits is a prefix of it,
+        // and what is cut is named in that order.
+        let expected = ["mcp__semantic_search_specifications", "mcp__semantic_search_architecture", "mcp__semantic_search_files", "mcp__get_requirement", "mcp__get_file_content", "mcp__find_code_references"];
+        let included: Vec<String> = injected["tools"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        assert!(!included.is_empty() && included.len() < expected.len(), "a small budget must cut some cards but keep the first: {injected}");
+        assert_eq!(included, expected[..included.len()], "the kept cards are the priority prefix: {injected}");
+        assert_eq!(injected["omitted"], json!(expected[included.len()..]), "{injected}");
+        assert!(!system_message(&requests).contains("mcp__find_code_references: Skill"), "a dropped card reached the model");
     }
 
     #[tokio::test]

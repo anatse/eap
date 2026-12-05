@@ -1829,6 +1829,39 @@
     }
   },
   {
+    "description": "As a System administrator, confirm the future target line for an uncertain historical change after checking repository write access and fast-forward compatibility with every immutable snapshot. The decision is recorded separately and does not change historical SHAs.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "line_key": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "system_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system_id",
+        "slug",
+        "line_key",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "confirm_spec_change_target",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
+    }
+  },
+  {
     "description": "Create a durable agent execution and receive its short-lived repository-scoped MCP grant. harness (required) is free-text attribution for which coding agent/tool is driving this run, e.g. 'codex', 'claude', 'opencode' -- not a fixed enum, any short lowercase identifier for your own tool is equally valid.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2445,6 +2478,99 @@
     }
   },
   {
+    "description": "Create a durable eval run and bind its versioned cases to open reviewer tasks pinned to exact profile versions; this does not create or modify merge requests",
+    "inputSchema": {
+      "$defs": {
+        "AiReviewEvalCaseInput": {
+          "properties": {
+            "agent_task_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "case_id": {
+              "type": "string"
+            },
+            "profile_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "profile_role": {
+              "type": "string"
+            },
+            "profile_version": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "case_id",
+            "profile_role",
+            "profile_id",
+            "profile_version",
+            "agent_task_id"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "cases": {
+          "items": {
+            "$ref": "#/$defs/AiReviewEvalCaseInput"
+          },
+          "type": "array"
+        },
+        "dataset_version": {
+          "type": "string"
+        },
+        "eval_run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id",
+        "eval_run_id",
+        "dataset_version",
+        "cases"
+      ],
+      "type": "object"
+    },
+    "name": "create_ai_review_eval_run",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "dataset_version": {
+          "type": "string"
+        },
+        "expected_cases": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "profile_versions": true,
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "dataset_version",
+        "expected_cases",
+        "profile_versions",
+        "status"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Persist an immutable Agent Run checkpoint and its binary artifacts in BlobStore",
     "inputSchema": {
       "$defs": {
@@ -2905,6 +3031,38 @@
         "changed_by",
         "changed_at"
       ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Persist immutable selected-line refs and SHAs for a System change after checking repository write access",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "line_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "slug": {
+          "type": "string"
+        },
+        "system_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system_id",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "name": "create_spec_change_snapshot",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     }
   },
@@ -3945,6 +4103,51 @@
     }
   },
   {
+    "description": "Store an eval report after every case is terminal; incomplete or unavailable cases keep the eval run incomplete",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "eval_run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "report": true
+      },
+      "required": [
+        "repo_id",
+        "eval_run_id",
+        "report"
+      ],
+      "type": "object"
+    },
+    "name": "finish_ai_review_eval_run",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "finished_at": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "finished_at"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Read one durable agent execution",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -4619,6 +4822,123 @@
       "required": [
         "run",
         "entries"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Read the durable cases, managed run ids, saved results and report for one AI review eval run",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "eval_run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id",
+        "eval_run_id"
+      ],
+      "type": "object"
+    },
+    "name": "get_ai_review_eval_run",
+    "outputSchema": {
+      "$defs": {
+        "AiReviewEvalCaseOutput": {
+          "properties": {
+            "agent_run_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "agent_task_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "case_id": {
+              "type": "string"
+            },
+            "cost_micros": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "latency_ms": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "profile_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "profile_role": {
+              "type": "string"
+            },
+            "profile_version": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "result": true,
+            "status": {
+              "type": "string"
+            },
+            "usage_receipts": true
+          },
+          "required": [
+            "case_id",
+            "profile_role",
+            "profile_id",
+            "profile_version",
+            "agent_task_id",
+            "status"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "cases": {
+          "items": {
+            "$ref": "#/$defs/AiReviewEvalCaseOutput"
+          },
+          "type": "array"
+        },
+        "dataset_version": {
+          "type": "string"
+        },
+        "expected_cases": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "profile_versions": true,
+        "report": true,
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "dataset_version",
+        "expected_cases",
+        "profile_versions",
+        "status",
+        "cases"
       ],
       "type": "object"
     }
@@ -6972,6 +7292,13 @@
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "ref": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "repo_id": {
           "format": "uuid",
           "type": "string"
@@ -7041,8 +7368,27 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "line_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "requirement": {
           "$ref": "#/$defs/RequirementOutput"
+        },
+        "source_repo_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -7056,6 +7402,13 @@
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "line_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "slug": {
           "type": "string"
         },
@@ -7078,6 +7431,13 @@
             "base_sha": {
               "type": "string"
             },
+            "binding_generation_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "repo_id": {
               "format": "uuid",
               "type": "string"
@@ -7089,6 +7449,12 @@
             "taken_at": {
               "format": "date-time",
               "type": "string"
+            },
+            "target_ref": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -10085,6 +10451,13 @@
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "ref": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "repo_id": {
           "format": "uuid",
           "type": "string"
@@ -10137,6 +10510,12 @@
           "type": "array"
         },
         "last_good_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line_ref": {
           "type": [
             "string",
             "null"
@@ -11841,6 +12220,13 @@
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "line_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "system_id": {
           "format": "uuid",
           "type": "string"
@@ -13431,6 +13817,38 @@
     }
   },
   {
+    "description": "Resolve the selected line's exact repository refs and SHAs for a System change without writing a snapshot",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "line_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "slug": {
+          "type": "string"
+        },
+        "system_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system_id",
+        "slug"
+      ],
+      "type": "object"
+    },
+    "name": "preview_spec_change_snapshot",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
+    }
+  },
+  {
     "description": "Preview, without writing anything, what moving this repository's own openspec/specs into its System would involve: capabilities the System lacks, requirements the System lacks with whether their id is already allocated, identical requirements, and collisions (same id with different text, same capability with different title/purpose). The transfer itself is a change in the SPEC repository with human approval; this tool only names what that change would have to resolve.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -13928,6 +14346,57 @@
     }
   },
   {
+    "description": "Store this managed run's result for its pinned AI review eval case; eval results are isolated from merge requests and Merge Gate",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "agent_run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "result": true
+      },
+      "required": [
+        "repo_id",
+        "agent_run_id",
+        "result"
+      ],
+      "type": "object"
+    },
+    "name": "publish_ai_review_eval_result",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "case_id": {
+          "type": "string"
+        },
+        "eval_run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "profile_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "profile_version": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "eval_run_id",
+        "case_id",
+        "profile_id",
+        "profile_version"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Publish an explore run's tool trace, sources and answer into the conversation whose question this run is answering. The conversation is derived from the run's own task, not from arguments.",
     "inputSchema": {
       "$defs": {
@@ -14127,6 +14596,16 @@
         "repo_id": {
           "format": "uuid",
           "type": "string"
+        },
+        "stage": {
+          "description": "Present for a managed process stage task.",
+          "format": "int16",
+          "maximum": 32767,
+          "minimum": -32768,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [

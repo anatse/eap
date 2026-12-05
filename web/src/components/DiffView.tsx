@@ -1,8 +1,8 @@
-import { createContext, Fragment, useContext, useEffect, useState } from "react";
+import { createContext, Fragment, useContext, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, FileDiff as FileDiffIcon, MessageSquarePlus, XCircle } from "lucide-react";
 import { highlightLines } from "@/highlight";
-import { createComment, createMrComment, getBlobRaw, getMrComments, isNotFound, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange } from "@/api";
+import { createComment, createMrComment, getBlobRaw, getMrComments, getMrDiff, isNotFound, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -104,9 +104,38 @@ export function DiffView({
 }) {
   const [comments, setComments] = useState<CommitComment[] | null>(null);
   const [activeCompose, setActiveCompose] = useState<ActiveCompose | null>(null);
+  // The backend sends every changed path but reads content only for a window
+  // of files. A selection outside the loaded window asks for that one page --
+  // one request for 50 files, never one request per file.
+  const PAGE_SIZE = 50;
+  const [files, setFiles] = useState<FileChange[]>(diff.files);
+  const loadedPages = useRef<Set<number>>(new Set([0]));
+  const loadingPages = useRef<Set<number>>(new Set());
   const [selectedPath, setSelectedPath] = useState<string | null>(diff.files[0]?.path ?? null);
   const [reloadTick, setReloadTick] = useState(0);
+  // The file tree is resizable and scrolls independently of the selected
+  // file, so a large diff's path list never pushes the content off-screen.
+  const [treeWidth, setTreeWidth] = useState(() => {
+    if (typeof window === "undefined") return 224;
+    const stored = Number(window.localStorage.getItem("mr_diff_tree_width"));
+    return Number.isFinite(stored) && stored >= 160 && stored <= 640 ? stored : 224;
+  });
+  const treeDrag = useRef<{ startX: number; startWidth: number } | null>(null);
   const allowComments = Boolean(mrId) && mrOpen;
+
+  useEffect(() => {
+    setFiles(diff.files);
+    loadedPages.current = new Set([0]);
+    loadingPages.current = new Set();
+  }, [diff]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("mr_diff_tree_width", String(treeWidth));
+    } catch {
+      // A private-mode browser may refuse storage; the width still works for this view.
+    }
+  }, [treeWidth]);
 
   useEffect(() => {
     let cancelled = false;
@@ -204,10 +233,6 @@ export function DiffView({
     setActiveCompose(null);
   }
 
-  if (diff.files.length === 0) {
-    return <p className="py-6 text-center text-sm text-muted-foreground">No changes.</p>;
-  }
-
   const threadContext = {
     repliesFor: (rootId: string) => (comments ?? []).filter((c) => c.root_id === rootId),
     hasMore: (root: CommitComment) => hasMoreReplies(root, comments ?? []),
@@ -220,26 +245,81 @@ export function DiffView({
           }
         : undefined,
   };
-  const selectedFile = diff.files.find((f) => f.path === selectedPath) ?? diff.files[0];
-  const truncatedFileCount = diff.files.filter((f) => f.truncated).length;
+  const selectedFile = files.find((f) => f.path === selectedPath) ?? files[0];
+  const truncatedFileCount = files.filter((f) => f.truncated).length;
+
+  useEffect(() => {
+    if (!mrId || !selectedFile?.truncated) return;
+    const index = files.findIndex((f) => f.path === selectedFile.path);
+    if (index < 0) return;
+    const page = Math.floor(index / PAGE_SIZE) * PAGE_SIZE;
+    if (loadedPages.current.has(page) || loadingPages.current.has(page)) return;
+    loadingPages.current.add(page);
+    getMrDiff(repoId, mrId, page, PAGE_SIZE)
+      .then((loaded) => {
+        setFiles((previous) => {
+          const byPath = new Map(loaded.files.map((file) => [file.path, file]));
+          return previous.map((file) => byPath.get(file.path) ?? file);
+        });
+        loadedPages.current.add(page);
+      })
+      .catch(() => {
+        // Leave the file's metadata visible; selecting it again retries.
+      })
+      .finally(() => loadingPages.current.delete(page));
+  }, [mrId, repoId, selectedFile?.path, selectedFile?.truncated, files]);
+
+  if (files.length === 0) {
+    return <p className="py-6 text-center text-sm text-muted-foreground">No changes.</p>;
+  }
 
   return (
     <ThreadContext.Provider value={threadContext}>
     <div className="flex flex-col gap-4">
-      {diff.truncated && (
+      {truncatedFileCount > 0 && (
         <Alert>
           <AlertTriangle />
           <AlertDescription>
-            This diff is too large to show in full. {truncatedFileCount} of {diff.files.length} changed file
-            {truncatedFileCount === 1 ? "" : "s"} {truncatedFileCount === 1 ? "is" : "are"} not shown below.
+            This diff is large. Content loads page by page ({PAGE_SIZE} files at a time); select a file
+            to load its page. {truncatedFileCount} of {files.length} changed file
+            {truncatedFileCount === 1 ? "" : "s"} {truncatedFileCount === 1 ? "is" : "are"} not loaded yet.
           </AlertDescription>
         </Alert>
       )}
-      <div className="flex gap-4">
-        <div className="w-56 shrink-0 overflow-y-auto border-r pr-2">
-          <DiffFileTree files={diff.files} selected={selectedFile.path} onSelect={setSelectedPath} />
+      <div className="flex min-h-0 gap-2 rounded-md border p-2" style={{ height: "72vh", minHeight: 320 }}>
+        <div className="shrink-0 overflow-y-auto border-r pr-2" style={{ width: treeWidth, minWidth: 160, maxWidth: 640 }}>
+          <DiffFileTree files={files} selected={selectedFile.path} onSelect={setSelectedPath} />
         </div>
-        <div className="min-w-0 flex-1">
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize file list"
+          title="Drag or use the arrow keys to resize the file list"
+          tabIndex={0}
+          className="w-1.5 shrink-0 cursor-col-resize self-stretch rounded bg-border hover:bg-accent focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          onPointerDown={(event) => {
+            treeDrag.current = { startX: event.clientX, startWidth: treeWidth };
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            const drag = treeDrag.current;
+            if (!drag) return;
+            setTreeWidth(Math.min(640, Math.max(160, drag.startWidth + event.clientX - drag.startX)));
+          }}
+          onPointerUp={(event) => {
+            treeDrag.current = null;
+            event.currentTarget.releasePointerCapture(event.pointerId);
+          }}
+          onPointerCancel={() => {
+            treeDrag.current = null;
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+            event.preventDefault();
+            setTreeWidth((width) => Math.min(640, Math.max(160, width + (event.key === "ArrowRight" ? 16 : -16))));
+          }}
+        />
+        <div className="min-w-0 flex-1 overflow-y-auto pl-2">
           <FileDiffCard
             key={`${selectedFile.path}:${selectedFile.from ?? ""}`}
             repoId={repoId}

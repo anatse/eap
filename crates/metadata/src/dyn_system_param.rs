@@ -9,13 +9,28 @@
 //! An absent or invalid row is the definition's default; this module never turns "missing" into zero.
 
 use common::{Error, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::PgPool;
 
 /// How many manual/acceptance validation executions one principal may run at once.
 pub const VALIDATION_OPERATOR_MAX_ACTIVE: &str = "validation.concurrent.operator_max_active";
 /// How many automatic (`agent/validate`) validation executions one principal may run at once.
 pub const VALIDATION_AUTOMATIC_MAX_ACTIVE: &str = "validation.concurrent.automatic_max_active";
+pub const AI_REVIEW_QUEUE_POLL_INTERVAL_SECONDS: &str = "ai_review.queue.poll_interval_seconds";
+pub const AI_REVIEW_QUEUE_STALE_RUN_SECONDS: &str = "ai_review.queue.stale_run_seconds";
+pub const AI_REVIEW_QUEUE_RETRY_LIMIT: &str = "ai_review.queue.retry_limit";
+pub const AI_REVIEW_QUEUE_RETRY_BASE_SECONDS: &str = "ai_review.queue.retry_base_seconds";
+pub const AI_REVIEW_QUEUE_RETRY_MAX_SECONDS: &str = "ai_review.queue.retry_max_seconds";
+pub const AI_REVIEW_DEPLOYMENT_SLOT_LEASE_SECONDS: &str = "ai_review.deployment.slot_lease_seconds";
+pub const AI_REVIEW_RUN_MAX_DURATION_SECONDS: &str = "ai_review.run.max_duration_seconds";
+
+pub const AI_REVIEW_QUEUE_POLL_INTERVAL_DEFAULT: i64 = 10;
+pub const AI_REVIEW_QUEUE_STALE_RUN_DEFAULT: i64 = 660;
+pub const AI_REVIEW_QUEUE_RETRY_LIMIT_DEFAULT: i64 = 5;
+pub const AI_REVIEW_QUEUE_RETRY_BASE_DEFAULT: i64 = 30;
+pub const AI_REVIEW_QUEUE_RETRY_MAX_DEFAULT: i64 = 900;
+pub const AI_REVIEW_DEPLOYMENT_SLOT_LEASE_DEFAULT: i64 = 660;
+pub const AI_REVIEW_RUN_MAX_DURATION_DEFAULT: i64 = 600;
 
 /// The value type a parameter's editor and validation use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -69,21 +84,35 @@ impl DynSystemParamDefinition {
     pub fn validate(&self, value: &Value) -> Result<()> {
         match self.kind {
             DynParamKind::Integer => {
-                let number = value.as_i64().ok_or_else(|| Error::InvalidInput(format!("{} must be an integer", self.key)))?;
+                let number = value.as_i64().ok_or_else(|| {
+                    Error::InvalidInput(format!("{} must be an integer", self.key))
+                })?;
                 if let Some(minimum) = self.minimum
                     && number < minimum
                 {
-                    return Err(Error::InvalidInput(format!("{} must be at least {minimum}", self.key)));
+                    return Err(Error::InvalidInput(format!(
+                        "{} must be at least {minimum}",
+                        self.key
+                    )));
                 }
                 if let Some(maximum) = self.maximum
                     && number > maximum
                 {
-                    return Err(Error::InvalidInput(format!("{} must be at most {maximum}", self.key)));
+                    return Err(Error::InvalidInput(format!(
+                        "{} must be at most {maximum}",
+                        self.key
+                    )));
                 }
                 Ok(())
             }
-            DynParamKind::Boolean => value.as_bool().map(|_| ()).ok_or_else(|| Error::InvalidInput(format!("{} must be a boolean", self.key))),
-            DynParamKind::Text => value.as_str().map(|_| ()).ok_or_else(|| Error::InvalidInput(format!("{} must be a string", self.key))),
+            DynParamKind::Boolean => value
+                .as_bool()
+                .map(|_| ())
+                .ok_or_else(|| Error::InvalidInput(format!("{} must be a boolean", self.key))),
+            DynParamKind::Text => value
+                .as_str()
+                .map(|_| ())
+                .ok_or_else(|| Error::InvalidInput(format!("{} must be a string", self.key))),
         }
     }
 }
@@ -109,10 +138,75 @@ pub const DYNAMIC_PARAMETERS: &[DynSystemParamDefinition] = &[
         minimum: Some(1),
         maximum: Some(8),
     },
+    DynSystemParamDefinition {
+        key: AI_REVIEW_QUEUE_POLL_INTERVAL_SECONDS,
+        display_name: "AI review queue poll interval (seconds)",
+        description: "Idle delay between durable AI review queue checks. The next poll reads it without a restart.",
+        kind: DynParamKind::Integer,
+        default: DynParamDefault::Integer(AI_REVIEW_QUEUE_POLL_INTERVAL_DEFAULT),
+        minimum: Some(1),
+        maximum: Some(300),
+    },
+    DynSystemParamDefinition {
+        key: AI_REVIEW_QUEUE_STALE_RUN_SECONDS,
+        display_name: "AI review stale run timeout (seconds)",
+        description: "How long an AI review run may remain running before another worker can recover it.",
+        kind: DynParamKind::Integer,
+        default: DynParamDefault::Integer(AI_REVIEW_QUEUE_STALE_RUN_DEFAULT),
+        minimum: Some(60),
+        maximum: Some(3600),
+    },
+    DynSystemParamDefinition {
+        key: AI_REVIEW_QUEUE_RETRY_LIMIT,
+        display_name: "AI review retry limit",
+        description: "Maximum provider or quota retries for an AI review run before it becomes incomplete or unavailable.",
+        kind: DynParamKind::Integer,
+        default: DynParamDefault::Integer(AI_REVIEW_QUEUE_RETRY_LIMIT_DEFAULT),
+        minimum: Some(1),
+        maximum: Some(20),
+    },
+    DynSystemParamDefinition {
+        key: AI_REVIEW_QUEUE_RETRY_BASE_SECONDS,
+        display_name: "AI review retry base delay (seconds)",
+        description: "Base delay for bounded exponential backoff when the provider does not give a retry time.",
+        kind: DynParamKind::Integer,
+        default: DynParamDefault::Integer(AI_REVIEW_QUEUE_RETRY_BASE_DEFAULT),
+        minimum: Some(1),
+        maximum: Some(3600),
+    },
+    DynSystemParamDefinition {
+        key: AI_REVIEW_QUEUE_RETRY_MAX_SECONDS,
+        display_name: "AI review retry maximum delay (seconds)",
+        description: "Maximum delay for bounded exponential backoff when the provider does not give a retry time.",
+        kind: DynParamKind::Integer,
+        default: DynParamDefault::Integer(AI_REVIEW_QUEUE_RETRY_MAX_DEFAULT),
+        minimum: Some(1),
+        maximum: Some(86400),
+    },
+    DynSystemParamDefinition {
+        key: AI_REVIEW_DEPLOYMENT_SLOT_LEASE_SECONDS,
+        display_name: "AI review deployment slot lease (seconds)",
+        description: "How long an AI review deployment slot remains occupied if its worker exits without releasing it.",
+        kind: DynParamKind::Integer,
+        default: DynParamDefault::Integer(AI_REVIEW_DEPLOYMENT_SLOT_LEASE_DEFAULT),
+        minimum: Some(60),
+        maximum: Some(3600),
+    },
+    DynSystemParamDefinition {
+        key: AI_REVIEW_RUN_MAX_DURATION_SECONDS,
+        display_name: "AI review run maximum duration (seconds)",
+        description: "Maximum wall-clock time for one legacy title-triggered AI review run.",
+        kind: DynParamKind::Integer,
+        default: DynParamDefault::Integer(AI_REVIEW_RUN_MAX_DURATION_DEFAULT),
+        minimum: Some(60),
+        maximum: Some(3600),
+    },
 ];
 
 pub fn definition(key: &str) -> Option<&'static DynSystemParamDefinition> {
-    DYNAMIC_PARAMETERS.iter().find(|definition| definition.key == key)
+    DYNAMIC_PARAMETERS
+        .iter()
+        .find(|definition| definition.key == key)
 }
 
 /// A parameter as a generic editor sees it: its definition plus its current value.
@@ -158,13 +252,24 @@ impl DynSystemParams {
 
     /// A registered integer parameter, or `fallback` when the definition is missing or the stored value is invalid.
     pub async fn integer(&self, key: &str, fallback: i32) -> i32 {
-        let Some(definition) = definition(key) else { return fallback };
+        let Some(definition) = definition(key) else {
+            return fallback;
+        };
         self.value_of(definition)
             .await
             .as_i64()
             .and_then(|value| i32::try_from(value).ok())
             .filter(|value| *value >= 1)
             .unwrap_or(fallback)
+    }
+
+    /// A registered integer parameter, using its declared default when absent or invalid.
+    pub async fn registered_integer(&self, key: &str) -> Option<i32> {
+        let definition = definition(key)?;
+        self.value_of(definition)
+            .await
+            .as_i64()
+            .and_then(|value| i32::try_from(value).ok())
     }
 
     /// Every registered parameter with its current value, in registry order.
@@ -186,8 +291,15 @@ impl DynSystemParams {
     }
 
     /// Writes a registered parameter after validating it against its definition, and returns its view.
-    pub async fn set_checked(&self, key: &str, value: Value, actor: &str) -> Result<DynSystemParamView> {
-        let definition = definition(key).ok_or_else(|| Error::InvalidInput(format!("{key} is not a registered dynamic parameter")))?;
+    pub async fn set_checked(
+        &self,
+        key: &str,
+        value: Value,
+        actor: &str,
+    ) -> Result<DynSystemParamView> {
+        let definition = definition(key).ok_or_else(|| {
+            Error::InvalidInput(format!("{key} is not a registered dynamic parameter"))
+        })?;
         definition.validate(&value)?;
         sqlx::query(
             "INSERT INTO dyn_system_param (key, value, updated_by) VALUES ($1, $2, $3) \
@@ -222,24 +334,58 @@ mod tests {
         let pool = test_support::ephemeral_db_pool().await;
         let params = DynSystemParams::new(pool.clone());
 
-        let definition = definition(VALIDATION_OPERATOR_MAX_ACTIVE).expect("the parameter is registered");
-        assert_eq!((definition.display_name.is_empty(), definition.description.is_empty()), (false, false), "a person can recognise it");
-        assert_eq!((definition.kind, definition.minimum, definition.maximum), (DynParamKind::Integer, Some(1), Some(8)));
+        let definition =
+            definition(VALIDATION_OPERATOR_MAX_ACTIVE).expect("the parameter is registered");
+        assert_eq!(
+            (
+                definition.display_name.is_empty(),
+                definition.description.is_empty()
+            ),
+            (false, false),
+            "a person can recognise it"
+        );
+        assert_eq!(
+            (definition.kind, definition.minimum, definition.maximum),
+            (DynParamKind::Integer, Some(1), Some(8))
+        );
 
-        assert_eq!(params.integer("dynamic.test.absent", 7).await, 7, "an absent registered/default uses the definition default, not zero");
+        assert_eq!(
+            params.integer("dynamic.test.absent", 7).await,
+            7,
+            "an absent registered/default uses the definition default, not zero"
+        );
 
-        let saved = params.set_checked(VALIDATION_OPERATOR_MAX_ACTIVE, json!(4), "test").await.unwrap();
+        let saved = params
+            .set_checked(VALIDATION_OPERATOR_MAX_ACTIVE, json!(4), "test")
+            .await
+            .unwrap();
         assert_eq!(saved.value, json!(4));
         assert_eq!(params.integer(VALIDATION_OPERATOR_MAX_ACTIVE, 1).await, 4);
 
-        let refused = params.set_checked(VALIDATION_OPERATOR_MAX_ACTIVE, json!(9), "test").await;
-        assert!(matches!(refused, Err(Error::InvalidInput(_))), "a value above the bound is refused: {refused:?}");
-        let refused = params.set_checked(VALIDATION_OPERATOR_MAX_ACTIVE, json!("four"), "test").await;
-        assert!(matches!(refused, Err(Error::InvalidInput(_))), "a value of another type is refused: {refused:?}");
+        let refused = params
+            .set_checked(VALIDATION_OPERATOR_MAX_ACTIVE, json!(9), "test")
+            .await;
+        assert!(
+            matches!(refused, Err(Error::InvalidInput(_))),
+            "a value above the bound is refused: {refused:?}"
+        );
+        let refused = params
+            .set_checked(VALIDATION_OPERATOR_MAX_ACTIVE, json!("four"), "test")
+            .await;
+        assert!(
+            matches!(refused, Err(Error::InvalidInput(_))),
+            "a value of another type is refused: {refused:?}"
+        );
 
         let listed = params.list().await.unwrap();
-        let operator = listed.iter().find(|view| view.key == VALIDATION_OPERATOR_MAX_ACTIVE).unwrap();
-        assert_eq!((operator.kind, operator.value.clone()), ("integer", json!(4)));
+        let operator = listed
+            .iter()
+            .find(|view| view.key == VALIDATION_OPERATOR_MAX_ACTIVE)
+            .unwrap();
+        assert_eq!(
+            (operator.kind, operator.value.clone()),
+            ("integer", json!(4))
+        );
         assert_eq!(listed.len(), DYNAMIC_PARAMETERS.len());
     }
 }

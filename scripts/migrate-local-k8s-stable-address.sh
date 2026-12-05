@@ -8,7 +8,7 @@ set -euo pipefail
 # value fixed rather than accepting an override that would disappear at reboot.
 STABLE_IP=10.254.254.1
 NODE_NAME="${EGP_K8S_NODE_NAME:-fedora}"
-OLD_IP="${EGP_K8S_OLD_IP:-192.0.2.89}"
+OLD_IP="${EGP_K8S_OLD_IP:-192.168.1.89}"
 KUBELET_DROPIN=/etc/systemd/system/kubelet.service.d/10-kubeadm.conf
 APISERVER_MANIFEST=/etc/kubernetes/manifests/kube-apiserver.yaml
 ETCD_MANIFEST=/etc/kubernetes/manifests/etcd.yaml

@@ -77,7 +77,9 @@ controller/worker; dev-stack также имеет Kubernetes-профиль. В
 
 Все переменные — `APP_<ИМЯ_ПОЛЯ_ВЕРХНИМ_РЕГИСТРОМ>`, например поле
 `bind_addr` → `APP_BIND_ADDR`. Список ниже сверен напрямую с
-`apps/server/src/config.rs`.
+`apps/server/src/config.rs` (единственный источник истины — не с
+`README.md`/`DEMO.md`, где встречаются устаревшие имена, см. врезку в
+конце раздела).
 
 ### Сеть и протоколы
 
@@ -203,7 +205,7 @@ controller/worker; dev-stack также имеет Kubernetes-профиль. В
 
 Сами git-пакфайлы и loose-объекты (`RepositoryStorage`, `APP_REPO_ROOT`
 ниже) в объектное хранилище никогда не попадают — только LFS-объекты и
-артефакты релизов.
+артефакты релизов, см. `ARCHITECTURE.md` §4.9.
 
 ### Задачи (task tracker)
 
@@ -345,6 +347,14 @@ controller/worker; dev-stack также имеет Kubernetes-профиль. В
 Задаётся через манифест развёртывания, а не смену исходного кода — так
 удержание памяти аллокатором остаётся операторской политикой уровня
 окружения, а не скрытым лимитом в коде.
+
+> **Расхождения между `README.md`/`DEMO.md` и реальным кодом.** Оба файла
+> в отдельных местах называют переменную `APP_INTELLIGENCE_BACKFILL_ENABLED`
+> — такого поля в `AppConfig` нет и никогда не было; реальное имя —
+> `APP_INTELLIGENCE_BACKFILL_MODE` (значения `off`/`missing`/`full`, не
+> булево). Тот же класс расхождения между текстом документа и кодом, что
+> уже отмечен в разделах 3.3 и 4.4 этого руководства — ориентируйтесь на
+> `apps/server/src/config.rs`, таблицы выше сверены с ним напрямую.
 
 ### Переменные web-клиента
 
@@ -877,7 +887,8 @@ images». Профили, созданные до появления образ�
 который есть в словаре организации, уходит только на профиль с образом этого стека; если такого профиля нет, задача не
 диспатчится и на странице задач пишет «в организации нет образа стека …: зарегистрируйте образ и профиль на нём». Тег
 вне словаря выбор профиля не ограничивает. **Ловушка стенда:** пока тег задачи не внесён в словарь, задача уходит на любой
-свободный профиль, в том числе в образе по умолчанию.
+свободный профиль, в том числе в образе по умолчанию (так было на живом прогоне, см.
+`openspec/changes/agent-images-and-run-journal/evidence/3.1-live-run-2026-10-08.md`).
 
 **Registry стенда.** На стенде registry — обычный `distribution` (`k8s/dev-stack/registry.yaml`, порт 5000 на хосте).
 Скрипты `demo/stand-registry.sh` (`up`, `push`, `register`, `status`) и `demo/stand-live-image-run.sh` описаны в `demo/README.md`;
@@ -903,7 +914,9 @@ managed-запуска, контроллер просит у платформы 
 в журнал аудита каталога моделей (`registry_secret_resolved`) с запуском и без значения. Выдача доступна только администратору
 организации (контроллеру), только для запуска, который не завершён. У registry без учётных данных Job не меняется. Пароль не попадает
 в ленту каталога, манифест Job'а и логи. Если платформа отказывает в выдаче (запуск завершён, профиль без образа, секрет не в формате
-`user:password`, учётные данные хранятся вне платформы), Job не создаётся, причина видна в ошибке контроллера. Скрипт `demo/stand-locked-registry.sh` поднимает registry с паролем на `127.0.0.1:5001`. Без Secret Pod переходит в `ImagePullBackOff`.
+`user:password`, учётные данные хранятся вне платформы), Job не создаётся, причина видна в ошибке контроллера. Проверено на стенде:
+`demo/stand-locked-registry.sh` поднимает registry с паролем на `127.0.0.1:5001`, свидетельство —
+`openspec/changes/registry-pull-secret/evidence/2.1-live-run-2026-10-08.md` (при том же образе без Secret'а Pod стоит в `ImagePullBackOff`).
 
 **Recovery (возобновление после потери контроллера).** Job возобновления идёт на образе **профиля, который закрепил прерванный запуск**:
 сервер копирует `profile_id` и `profile_version` прерванного запуска в новый и возвращает их в ответе `resume`. Берётся закреплённая
@@ -971,7 +984,7 @@ kubectl get pods -n platform-dev
 но с тем же постоянным путём данных, который использовался до перезагрузки:
 
 ```sh
-APP_RUNTIME_DIR=/home/developer/enterprise-git-platform-runtime sh ./run-platform.sh up
+APP_RUNTIME_DIR=/home/tolik/enterprise-git-platform-runtime sh ./run-platform.sh up
 ```
 
 #### Model Gateway для managed worker и проверок моделей
@@ -1072,7 +1085,7 @@ kubectl -n platform-dev port-forward service/model-gateway 18081:8081
 При следующем запуске платформы укажите доступный локальному серверу адрес:
 
 ```sh
-APP_RUNTIME_DIR=/home/developer/enterprise-git-platform-runtime \
+APP_RUNTIME_DIR=/home/tolik/enterprise-git-platform-runtime \
 APP_MODEL_GATEWAY_URL=http://127.0.0.1:18081 sh ./run-platform.sh up
 ```
 
@@ -1151,9 +1164,10 @@ Compose v2 (не `podman-compose`/legacy `docker-compose` v1 — использ�
 напрямую). По умолчанию `APP_INTELLIGENCE_ENABLED=false` — стартует без
 модели вообще; включение semantic search требует смонтировать офлайн-бандл
 (`APP_EMBEDDING_MODEL_HOST_DIR`) и явно выставить
-`APP_INTELLIGENCE_ENABLED=true`. См. [инструкцию установки](../demo-install.md). Переменные веб-образа
-`API_BASE_URL`, `KEYCLOAK_ISSUER`, `KEYCLOAK_CLIENT_ID` и `SSH_CLONE_HOST`
-читаются при старте контейнера.
+`APP_INTELLIGENCE_ENABLED=true`. Полная инструкция, включая таблицу
+конфигурации веб-образа (`API_BASE_URL`/`KEYCLOAK_ISSUER`/
+`KEYCLOAK_CLIENT_ID`/`SSH_CLONE_HOST`, читаются при **старте контейнера**,
+не запечены в сборку) и объяснение `network_mode: host` — `DEMO.md`.
 
 **Чего в demo-бандле нет.** `validate_proposed_change` (раздел 11.6) без
 реального Kubernetes-кластера сообщает ошибку конфигурации при вызове —
@@ -1171,7 +1185,7 @@ Multi-node/гео-репликация тоже не поднимаются — 
 |-----|-------|
 | `:server` | сервер (`--target runtime`) |
 | `:web` | веб-интерфейс (`web/Dockerfile`) |
-| `:server-intelligence` | сервер со встроенной embedding-моделью (`--target runtime-intelligence`, необязательный вариант) |
+| `:server-intelligence` | сервер со встроенной embedding-моделью (`--target runtime-intelligence`, необязательный вариант, см. DEMO.md) |
 | `:agent-controller` | контроллер managed-пула (`--target runtime-controller`) |
 | `:model-gateway` | model gateway (`--target runtime-model-gateway`) |
 | `:managed-agent-worker` | эфемерный worker Job (`--target runtime-managed-agent-worker`) |

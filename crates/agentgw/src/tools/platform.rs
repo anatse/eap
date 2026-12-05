@@ -4,6 +4,111 @@
 use crate::*;
 
 impl AgentGateway {
+    async fn specs_on_line(
+        &self,
+        claims: &auth::Claims,
+        repo_id: RepoId,
+        line_ref: &str,
+        tool: &str,
+    ) -> Result<(RepoId, common::Oid, Vec<spec::Capability>), McpError> {
+        let memberships = self
+            .system_repositories
+            .list_for_repo(repo_id)
+            .await
+            .map_err(|e| {
+                McpError::internal_error(format!("failed to resolve System membership: {e}"), None)
+            })?;
+        let mut systems = memberships
+            .iter()
+            .map(|m| m.system_id.as_uuid())
+            .collect::<Vec<_>>();
+        systems.sort_unstable();
+        systems.dedup();
+        let source_repo_id = match systems.as_slice() {
+            [] => repo_id,
+            [system_id] => {
+                self.authorize_system_tool(claims, *system_id, Action::Read, tool)
+                    .await?;
+                self.system_repositories
+                    .list_for_system(common::OrgId::new(*system_id))
+                    .await
+                    .map_err(|e| {
+                        McpError::internal_error(
+                            format!("failed to resolve System repositories: {e}"),
+                            None,
+                        )
+                    })?
+                    .into_iter()
+                    .find(|m| m.role == metadata::SystemRepositoryRole::Spec)
+                    .map(|m| m.repo_id)
+                    .ok_or_else(|| {
+                        McpError::invalid_request("System has no SPEC repository", None)
+                    })?
+            }
+            _ => {
+                return Err(McpError::invalid_request(
+                    "repository belongs to multiple Systems; selected spec source is ambiguous",
+                    None,
+                ));
+            }
+        };
+        if !line_ref.starts_with("refs/heads/") || line_ref.len() == "refs/heads/".len() {
+            return Err(McpError::invalid_request(
+                "line ref must be a full refs/heads/... name",
+                None,
+            ));
+        }
+        let refs = self
+            .git_backend
+            .list_refs(source_repo_id)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to list refs: {e}"), None))?;
+        let sha = refs
+            .into_iter()
+            .find(|item| item.name == line_ref)
+            .map(|item| item.target)
+            .ok_or_else(|| McpError::invalid_request("selected branch does not exist", None))?;
+        let entries = self
+            .git_backend
+            .list_tree(source_repo_id, sha.clone(), "openspec/specs")
+            .await
+            .map_err(|e| {
+                McpError::internal_error(
+                    format!("failed to read selected OpenSpec tree: {e}"),
+                    None,
+                )
+            })?
+            .ok_or_else(|| {
+                McpError::invalid_request("selected branch has no openspec/specs directory", None)
+            })?;
+        let mut capabilities = Vec::new();
+        for entry in entries.into_iter().filter(|entry| entry.is_dir) {
+            let path = format!("openspec/specs/{}/spec.md", entry.name);
+            let Some(bytes) = self
+                .git_backend
+                .read_blob_at_path(source_repo_id, sha.clone(), &path)
+                .await
+                .map_err(|e| {
+                    McpError::internal_error(format!("failed to read {path}: {e}"), None)
+                })?
+            else {
+                continue;
+            };
+            let content = String::from_utf8(bytes).map_err(|_| {
+                McpError::invalid_request(format!("{path} is not valid UTF-8"), None)
+            })?;
+            capabilities.push(
+                spec::parse(&entry.name, &content)
+                    .map_err(|e| McpError::invalid_request(format!("{path}: {e}"), None))?,
+            );
+        }
+        spec::check_unique_ids(&capabilities).map_err(|e| {
+            McpError::invalid_request(format!("duplicate requirement ids: {e:?}"), None)
+        })?;
+        Ok((source_repo_id, sha, capabilities))
+    }
+
+
     pub(crate) async fn get_backend_build_info_impl(&self, GetBackendBuildInfoParams {}: GetBackendBuildInfoParams, parts: http::request::Parts) -> Result<Json<BackendBuildInfo>, McpError> {
         let claims = self.authenticate(&parts).await?;
         self.check_tool_allowed(&claims, "get_backend_build_info")?;
@@ -48,10 +153,51 @@ impl AgentGateway {
         Ok(Json(GetToolSkillsOutput { skills }))
     }
 
-    pub(crate) async fn list_capabilities_impl(&self, params: ListCapabilitiesParams, parts: http::request::Parts) -> Result<Json<ListCapabilitiesOutput>, McpError> {
+    pub(crate) async fn list_capabilities_impl(
+        &self,
+        params: ListCapabilitiesParams,
+        parts: http::request::Parts,
+    ) -> Result<Json<ListCapabilitiesOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "list_capabilities", path: None, resource_ref: "" }).await?;
+        self.authorize_and_record(
+            &parts,
+            &claims,
+            kind,
+            ToolCall {
+                repo_id,
+                action: Action::Read,
+                tool: "list_capabilities",
+                path: None,
+                resource_ref: "",
+            },
+        )
+        .await?;
+        if let Some(line_ref) = params.line_ref.as_deref() {
+            let (source_repo_id, sha, capabilities) = self
+                .specs_on_line(&claims, repo_id, line_ref, "list_capabilities")
+                .await?;
+            return Ok(Json(ListCapabilitiesOutput {
+                system_id: None,
+                source_repo_id: source_repo_id.as_uuid(),
+                resolution: "own".to_owned(),
+                requested_repo_has_own_projection: false,
+                source_sha: sha.to_string(),
+                line_ref: Some(line_ref.to_owned()),
+                last_good_sha: None,
+                parse_error: None,
+                system_registration_out_of_date: false,
+                capabilities: capabilities
+                    .into_iter()
+                    .map(|capability| CapabilitySummary {
+                        key: capability.id,
+                        title: capability.title,
+                        purpose: capability.purpose,
+                        requirement_count: capability.requirements.len(),
+                    })
+                    .collect(),
+            }));
+        }
         // Task 1.6: an implementation repository resolves to its System's own
         // specification, so an agent never has to know where the specs live.
         // Shared with the REST routes through the store (REQ-AGENT-SDD-021).
@@ -59,8 +205,18 @@ impl AgentGateway {
             .spec
             .resolve_specs_for(repo_id)
             .await
-            .map_err(|e| McpError::invalid_request(format!("failed to resolve the spec projection: {e}"), None))?
-            .ok_or_else(|| McpError::invalid_request("neither this repository nor its System has a projected OpenSpec tree", None))?;
+            .map_err(|e| {
+                McpError::invalid_request(
+                    format!("failed to resolve the spec projection: {e}"),
+                    None,
+                )
+            })?
+            .ok_or_else(|| {
+                McpError::invalid_request(
+                    "neither this repository nor its System has a projected OpenSpec tree",
+                    None,
+                )
+            })?;
         let capabilities = stored
             .capabilities
             .into_iter()
@@ -77,6 +233,7 @@ impl AgentGateway {
             resolution: stored.resolution.as_str().to_string(),
             requested_repo_has_own_projection: stored.requested_repo_has_own_projection,
             source_sha: stored.source_sha,
+            line_ref: None,
             last_good_sha: stored.last_good_sha,
             parse_error: stored.parse_error,
             system_registration_out_of_date: stored.system_registration_out_of_date,
@@ -165,10 +322,67 @@ impl AgentGateway {
         }))
     }
 
-    pub(crate) async fn get_requirement_impl(&self, params: GetRequirementParams, parts: http::request::Parts) -> Result<Json<GetRequirementOutput>, McpError> {
+    pub(crate) async fn get_requirement_impl(
+        &self,
+        params: GetRequirementParams,
+        parts: http::request::Parts,
+    ) -> Result<Json<GetRequirementOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
-        self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_requirement", path: None, resource_ref: "" }).await?;
+        self.authorize_and_record(
+            &parts,
+            &claims,
+            kind,
+            ToolCall {
+                repo_id,
+                action: Action::Read,
+                tool: "get_requirement",
+                path: None,
+                resource_ref: "",
+            },
+        )
+        .await?;
+        if let Some(line_ref) = params.line_ref.as_deref() {
+            let (source_repo_id, sha, capabilities) = self
+                .specs_on_line(&claims, repo_id, line_ref, "get_requirement")
+                .await?;
+            let found = capabilities.iter().find_map(|capability| {
+                capability
+                    .requirements
+                    .iter()
+                    .find(|requirement| requirement.id.as_str() == params.requirement_key)
+                    .map(|requirement| (capability, requirement))
+            });
+            let Some((capability, requirement)) = found else {
+                return Err(McpError::invalid_request(
+                    format!(
+                        "no requirement {:?} exists on selected branch",
+                        params.requirement_key
+                    ),
+                    None,
+                ));
+            };
+            return Ok(Json(GetRequirementOutput {
+                requirement: RequirementOutput {
+                    id: requirement.id.as_str().to_owned(),
+                    is_stable: requirement.id.is_stable(),
+                    name: requirement.name.clone(),
+                    text: requirement.text.clone(),
+                    scenarios: requirement
+                        .scenarios
+                        .iter()
+                        .map(|scenario| ScenarioOutput {
+                            name: scenario.name.clone(),
+                            text: scenario.text.clone(),
+                        })
+                        .collect(),
+                    capability_key: capability.id.clone(),
+                },
+                source_repo_id: Some(source_repo_id.as_uuid()),
+                source_sha: Some(sha.to_string()),
+                line_ref: Some(line_ref.to_owned()),
+            }));
+        }
         // Task 1.6: an implementation repository resolves to its System's own
         // specification, so an agent never has to know where the specs live.
         // Shared with the REST routes through the store (REQ-AGENT-SDD-021).
@@ -176,8 +390,18 @@ impl AgentGateway {
             .spec
             .resolve_specs_for(repo_id)
             .await
-            .map_err(|e| McpError::invalid_request(format!("failed to resolve the spec projection: {e}"), None))?
-            .ok_or_else(|| McpError::invalid_request("neither this repository nor its System has a projected OpenSpec tree", None))?;
+            .map_err(|e| {
+                McpError::invalid_request(
+                    format!("failed to resolve the spec projection: {e}"),
+                    None,
+                )
+            })?
+            .ok_or_else(|| {
+                McpError::invalid_request(
+                    "neither this repository nor its System has a projected OpenSpec tree",
+                    None,
+                )
+            })?;
         let found = stored.capabilities.iter().find_map(|capability| {
             capability
                 .requirements
@@ -186,18 +410,40 @@ impl AgentGateway {
                 .map(|requirement| (capability.id.as_str(), requirement))
         });
         let Some((capability_key, requirement)) = found else {
-            return Err(McpError::invalid_request(format!("no requirement {:?} exists in the current projection", params.requirement_key), None));
+            return Err(McpError::invalid_request(
+                format!(
+                    "no requirement {:?} exists in the current projection",
+                    params.requirement_key
+                ),
+                None,
+            ));
         };
-        self.note_run_sources(&claims, "get_requirement", "requirement", vec![requirement.id.as_str().to_string()]).await;
+        self.note_run_sources(
+            &claims,
+            "get_requirement",
+            "requirement",
+            vec![requirement.id.as_str().to_string()],
+        )
+        .await;
         Ok(Json(GetRequirementOutput {
             requirement: RequirementOutput {
                 id: requirement.id.as_str().to_string(),
                 is_stable: requirement.id.is_stable(),
                 name: requirement.name.clone(),
                 text: requirement.text.clone(),
-                scenarios: requirement.scenarios.iter().map(|scenario| ScenarioOutput { name: scenario.name.clone(), text: scenario.text.clone() }).collect(),
+                scenarios: requirement
+                    .scenarios
+                    .iter()
+                    .map(|scenario| ScenarioOutput {
+                        name: scenario.name.clone(),
+                        text: scenario.text.clone(),
+                    })
+                    .collect(),
                 capability_key: capability_key.to_string(),
             },
+            source_repo_id: Some(stored.source_repo_id.as_uuid()),
+            source_sha: None,
+            line_ref: None,
         }))
     }
 

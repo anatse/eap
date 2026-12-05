@@ -148,7 +148,7 @@ tasks:
     type: test
     contexts: [ci/change-adoption-approval-external-pin]
     services: [postgres-vector]
-    command: ["sh", "-lc", "cargo test --locked -p server spec_adoption_preview_tests::a_merged_external_proposal_uses_its_merge_commit_without_approval -- --nocapture --test-threads=1 && cargo test --locked -p server spec_adoption_preview_tests::a_merged_amendment_pins_its_actual_merge_commit_for_tasks -- --nocapture --test-threads=1 && cargo test --locked -p server spec_adoption_preview_tests::an_unrelated_merged_request_cannot_approve_a_change_tasks_file -- --nocapture --test-threads=1 && cargo test --locked -p server spec_adoption_preview_tests::a_legacy_import_without_merge_request_keeps_its_created_from_pin -- --nocapture --test-threads=1"]
+    command: ["sh", "-lc", "cargo test --locked -p server spec_adoption_preview_tests::a_merged_external_proposal_uses_its_merge_commit_without_approval -- --nocapture --test-threads=1 && cargo test --locked -p server spec_adoption_preview_tests::a_merged_amendment_pins_its_actual_merge_commit_for_tasks -- --nocapture --test-threads=1 && cargo test --locked -p server spec_adoption_preview_tests::a_later_unrelated_merge_does_not_become_the_source_snapshot -- --nocapture --test-threads=1 && cargo test --locked -p server spec_adoption_preview_tests::a_legacy_import_without_merge_request_keeps_its_created_from_pin -- --nocapture --test-threads=1"]
   - id: mirror-sync-work-queue
     type: test
     contexts: [ci/mirror-sync-work-queue]

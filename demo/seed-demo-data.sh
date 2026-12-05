@@ -83,7 +83,7 @@ seed_repo() {
   repo_leaf="$1"
   work="$WORKDIR/$repo_leaf"
 
-  echo "== creating repository '$repo_leaf' ==" >&2
+  echo "== creating repository '$repo_leaf' =="
   repo_resp_file="$WORKDIR/$repo_leaf.json"
   status="$(curl $CURL_EXTRA_ARGS -s -o "$repo_resp_file" -w '%{http_code}' -X POST "$BASE/repos" \
     -H "$AUTH" -H 'Content-Type: application/json' \
@@ -158,18 +158,16 @@ git -C "$WORK" commit -q -m "Add a health_check endpoint"
 git -C "$WORK" $GIT_EXTRA_ARGS -c "http.extraHeader=$AUTH" push -q origin feature/add-health-check
 
 MR_RESP_FILE="$WORKDIR/mr.json"
-MR_BODY="$(jq -n --arg repo "$SAMPLE_ID" '{
-  source_repo_id: $repo,
-  source_branch: "feature/add-health-check",
-  target_branch: "main",
-  title: "Add a health_check endpoint",
-  description: "Adds a simple health_check function alongside the existing handler."
-}')"
 status="$(curl $CURL_EXTRA_ARGS -s -o "$MR_RESP_FILE" -w '%{http_code}' -X POST "$BASE/repos/$SAMPLE_ID/merge-requests" \
-  -H "$AUTH" -H 'Content-Type: application/json' -d "$MR_BODY")"
-if [ "$status" != "201" ]; then
-  echo "failed to open the sample merge request (HTTP $status)" >&2
-  exit 1
+  -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"source_branch":"feature/add-health-check","target_branch":"main","title":"Add a health_check endpoint","description":"Adds a simple health_check function alongside the existing handler."}')"
+if [ "$status" = "201" ]; then
+  MR_ID="$(jq -r '.id' "$MR_RESP_FILE")"
+  curl $CURL_EXTRA_ARGS -sf -o /dev/null -X POST "$BASE/repos/$SAMPLE_ID/merge-requests/$MR_ID/reviews" \
+    -H "$AUTH" -H 'Content-Type: application/json' \
+    -d '{"state":"commented","body":"Looks good -- might be worth adding a status code too, but fine as a first pass."}'
+else
+  echo "warning: failed to open the sample merge request ($status): $(cat "$MR_RESP_FILE")" >&2
 fi
 
 echo

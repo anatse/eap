@@ -18,7 +18,7 @@
 # Environment: W = a spare git worktree of the repository (it is checked out and cleaned here),
 #              OUT = directory for <run_id>.verdict.json and <run_id>.log (default: next to the manifest).
 set -u
-export TMPDIR=${TMPDIR:-/home/developer/.cache/claude-tmp}
+export TMPDIR=${TMPDIR:-/home/tolik/.cache/claude-tmp}
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$TMPDIR/target-evk21}
 S=apps/server/src/tests
 

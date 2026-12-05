@@ -9,8 +9,14 @@ pub mod lesson;
 pub mod openai_stream;
 pub mod plan;
 pub mod propose;
+pub mod review_redaction;
 pub mod stages;
 pub mod start_diagnostics;
+
+/// The repository reads that may be offered to the model in a review.
+pub const REVIEW_CONTEXT_TOOLS: &[&str] = &[
+    "get_repo_tree", "get_file_content", "get_requirement", "search_commits", "explain_commit",
+];
 
 const KUBERNETES_LABEL_MAX_LENGTH: usize = 63;
 const KUBERNETES_HASH_LENGTH: usize = 16;

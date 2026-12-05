@@ -105,6 +105,20 @@
     }
 
     #[test]
+    fn review_roles_keep_the_pack_and_read_tools_without_repository_writes() {
+        let repo = RepoId::generate();
+        let profile = ["get_file_content".to_owned(), "propose_file_change".to_owned()];
+        for role in ["reviewer", "supervisor"] {
+            let scope = run_scope_for_task(repo, &AgentScope::default(), &[role.to_owned()], Some(&profile))
+                .tool_allowlist.unwrap();
+            for tool in ["get_file_content", "create_context_pack", "publish_reviewer_result"] {
+                assert!(scope.iter().any(|held| held == tool), "{role} is missing {tool}");
+            }
+            assert!(!scope.iter().any(|held| held == "propose_file_change"), "{role} can write");
+        }
+    }
+
+    #[test]
     fn a_profile_can_only_narrow_the_task_and_caller_run_grant() {
         let repo = RepoId::generate();
         let scope = run_scope_for_task(
@@ -195,6 +209,17 @@
             assert!(!other.iter().any(|t| t == "prove_task_evidence"), "{tag}: {other:?}");
             if tag == "explore" { assert!(other.iter().any(|t| t == "create_checkpoint") && other.iter().any(|t| t == "get_explore_context"), "{tag}: {other:?}"); }
         }
+    }
+
+    /// A continuation runs the same coding worker, so it performs the same startup bookkeeping before its
+    /// first model call. A continuation grant without `get_best_checkpoint` failed its Job at start.
+    #[test]
+    fn a_continuation_grant_carries_the_tools_the_worker_calls_by_itself() {
+        let scope = pilot_continuation_scope(RepoId::generate(), &AgentScope::default()).tool_allowlist.unwrap();
+        for tool in ["get_best_checkpoint", "create_context_pack", "compile_context_pack", "create_checkpoint", "prove_task_evidence", "transition_agent_run", "record_agent_run_usage"] {
+            assert!(scope.iter().any(|t| t == tool), "{tool} must stay in a continuation grant");
+        }
+        assert!(!scope.iter().any(|t| t == "create_task" || t == "adopt_spec_change"), "a continuation still cannot mint tasks or adopt changes: {scope:?}");
     }
 
     /// The tools a worker calls for its own bookkeeping, not at the model's request, stay in its grant whatever tools the profile

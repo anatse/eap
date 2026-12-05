@@ -123,6 +123,7 @@ function SpecChangeRow({
 }) {
   const { t } = useTranslation();
   const [searchParams] = useSearchParams();
+  const lineRef = searchParams.get("ref");
   const [expanded, setExpanded] = useState(false);
   const [adoptedTasks, setAdoptedTasks] = useState<SpecChangeTasks | null>(null);
 
@@ -130,7 +131,7 @@ function SpecChangeRow({
   // adopted queue (agent_task rows, with their own runs/commits/MRs),
   // loaded lazily only once this row is actually opened.
   useEffect(() => {
-    if (!expanded || adoptedTasks !== null) return;
+    if (!expanded || adoptedTasks !== null || lineRef) return;
     let cancelled = false;
     void getSpecChangeTasks(systemId, change.slug).then((result) => {
       if (!cancelled) setAdoptedTasks(result);
@@ -142,7 +143,7 @@ function SpecChangeRow({
     return () => {
       cancelled = true;
     };
-  }, [expanded, systemId, change.slug, adoptedTasks]);
+  }, [expanded, systemId, change.slug, adoptedTasks, lineRef]);
 
   // Newer servers include completed_task_count in the compact history
   // response. During a rolling deployment an older server does not; load
@@ -167,6 +168,7 @@ function SpecChangeRow({
           <span className="font-mono text-xs text-muted-foreground">{highlightMatches(change.slug, query)}</span>
           <span className="font-medium">{highlightMatches(change.title ?? change.slug, query)}</span>
           <Badge variant={change.archived_at ? "secondary" : "outline"} className="ml-auto text-[10px]">{statusLabel}</Badge>
+          {change.catalog_origin && <Badge variant="secondary" className="text-[10px]">{t(`repo_spec_page.change_origin.${change.catalog_origin}`)}</Badge>}
           <ChangeTaskProgressBadge progress={taskProgress} />
           <span className="text-xs text-muted-foreground">{t("repo_spec_page.change_counts", { deltas: change.delta_count, tasks: change.task_count })}</span>
         </button>
@@ -179,7 +181,7 @@ function SpecChangeRow({
         <div className="mt-3 flex flex-col gap-3 border-t pt-3">
           {detailError && <Alert variant="destructive"><AlertDescription>{detailError}</AlertDescription></Alert>}
           {detail === null && !detailError && <Skeleton className="h-24 w-full rounded-lg" />}
-          {detail && <SpecChangeDetail detail={detail} agentActivity={related} adoptedTasks={adoptedTasks} />}
+          {detail && <SpecChangeDetail detail={detail} agentActivity={lineRef ? [] : related} adoptedTasks={lineRef ? null : adoptedTasks} />}
         </div>
       )}
     </Card>

@@ -143,6 +143,9 @@ pub struct RepoResponse {
     /// `path` alone is the repository's own name and does not resolve; set only by `get_repo`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clone_path: Option<String>,
+    /// REQ-RMR-013: whether this caller may open the admin-only mirror
+    /// history from the list. The summary itself is shown to every reader.
+    pub can_admin: bool,
     /// REQ-RMR-013: the mirror summary the repository list needs, resolved in
     /// one bulk query for the whole page. `None` means "no mirror"; it never
     /// carries the remote URL or any credential value.
@@ -161,8 +164,10 @@ pub struct RepoMirrorEntry {
     pub direction: String,
     pub last_pull_status: Option<String>,
     pub last_pull_synced_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_pull_outcome: Option<String>,
     pub last_push_status: Option<String>,
     pub last_push_synced_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_push_outcome: Option<String>,
 }
 
 impl From<metadata::Repository> for RepoResponse {
@@ -180,6 +185,7 @@ impl From<metadata::Repository> for RepoResponse {
             description: repository.description,
             default_branch: None,
             clone_path: None,
+            can_admin: false,
             mirror: None,
         }
     }
@@ -906,7 +912,10 @@ pub async fn list_repos(State(state): State<AppState>, headers: HeaderMap, Query
                         Err(e) => return error_response(e),
                     }
                 }
-                repos.push(RepoResponse::from(repository));
+                let can_admin = state.authorizer.enforce(&claims, Resource::Repository(id), Action::Admin).await.is_ok();
+                let mut response = RepoResponse::from(repository);
+                response.can_admin = can_admin;
+                repos.push(response);
             }
             // A repo listed a moment ago and deleted since is a real,
             // ordinary race under concurrent writers -- skip it, don't
@@ -948,8 +957,10 @@ pub async fn list_repos(State(state): State<AppState>, headers: HeaderMap, Query
                     direction: mirror.direction.as_str().to_string(),
                     last_pull_status: mirror.last_pull_status,
                     last_pull_synced_at: mirror.last_pull_synced_at,
+                    last_pull_outcome: mirror.last_pull_outcome,
                     last_push_status: mirror.last_push_status,
                     last_push_synced_at: mirror.last_push_synced_at,
+                    last_push_outcome: mirror.last_push_outcome,
                 });
             }
             for repo in &mut repos {

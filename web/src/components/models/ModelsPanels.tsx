@@ -9,8 +9,7 @@ import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 import { cn } from "@/lib/utils";
 import { AdmissionBadge, type BudgetState, DeploymentBudgetStatus, GatewayKeyBadge, VerificationBadge } from "./badges";
 import { type CatalogGraph, type DeploymentChecks, chainBreak, displayName, isOn, misleadingWord, roleOf } from "./catalogGraph";
-import { RoleChip } from "./CatalogSchema";
-import { KIND_ICON } from "./catalogIcons";
+import { KIND_ICON, RoleChip } from "./CatalogSchema";
 
 export type ModelsView = "schema" | "models" | "workers" | "access";
 

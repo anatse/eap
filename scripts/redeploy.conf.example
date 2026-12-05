@@ -16,7 +16,7 @@ redeploy_env() {
             export APP_VALIDATION_POSTGRES_VECTOR_IMAGE
             APP_VALIDATION_POSTGRES_VECTOR_IMAGE=$(podman image inspect --format '{{index .RepoDigests 0}}' docker.io/pgvector/pgvector:pg17)
             export APP_JENKINS_BASE_URL=http://127.0.0.1:8090
-            export APP_MODEL_GATEWAY_URL=http://192.0.2.203:8081
+            export APP_MODEL_GATEWAY_URL=http://10.105.166.203:8081
             ;;
         agents | gateway)
             # Optional disposable Postgres for managed workers in benchmark repositories.

@@ -1703,7 +1703,9 @@ rules:
         let agent_token = auth::pat::create_agent(&pool, "delete-branch-agent", "delete branch agent", None).await.unwrap();
         let bearer = format!("Bearer {}", agent_token.token);
         let git_backend = state.git_backend.clone();
+        let merge_requests = state.merge_requests.clone();
         let app = build_app(state);
+        let human = authenticated_as(&pool, "delete-branch-agent").await;
 
         let session_id = mcp_initialize(&app).await;
         let ok_base = mcp_call_tool(
@@ -1732,6 +1734,33 @@ rules:
         )
         .await;
         assert!(protected_base["result"]["structuredContent"]["commit"].is_string(), "protected seed branch must be created, got {protected_base}");
+
+        // An open merge request keeps its branch: deleting it is refused over
+        // both MCP and the REST route, and works only after the MR is closed.
+        let session_id = mcp_initialize(&app).await;
+        let opened = mcp_call_tool(
+            &app,
+            &session_id,
+            Some(&bearer),
+            "open_merge_request",
+            serde_json::json!({
+                "repo_id": repo_id.as_uuid(), "source_branch": "agent/delete-me", "target_branch": "main",
+                "title": "keep this branch", "is_draft": false,
+            }),
+        )
+        .await;
+        let mr_id = opened["result"]["structuredContent"]["id"].as_str().unwrap_or_else(|| panic!("{opened}")).to_owned();
+        let session_id = mcp_initialize(&app).await;
+        let refused_by_mcp = mcp_call_tool(&app, &session_id, Some(&bearer), "delete_branch", serde_json::json!({ "repo_id": repo_id.as_uuid(), "branch": "agent/delete-me" })).await;
+        assert!(
+            refused_by_mcp["error"].is_object() || refused_by_mcp["result"]["isError"] == serde_json::json!(true),
+            "MCP must refuse deleting the source branch of an open MR: {refused_by_mcp}"
+        );
+        let (status, body) = delete_as(&app, Some(&human), &format!("/repos/{repo_id}/branches/agent%2Fdelete-me")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "REST must refuse it too: {body}");
+        let refs = git_backend.list_refs(repo_id).await.unwrap();
+        assert!(refs.iter().any(|r| r.name == "refs/heads/agent/delete-me"), "the branch is still there after both refusals");
+        merge_requests.close(Uuid::parse_str(&mr_id).unwrap()).await.unwrap();
 
         // The real delete: the unprotected branch is really gone afterward.
         let session_id = mcp_initialize(&app).await;

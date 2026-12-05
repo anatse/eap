@@ -817,6 +817,17 @@ impl AgentGateway {
         };
         let current_target = current.target.clone();
 
+        // A branch an open merge request uses as its source or target is not
+        // deletable: that would break the request. Merged/closed ones are free.
+        let open = self.merge_requests.find_open_touching(repo_id, &params.branch).await
+            .map_err(|e| McpError::internal_error(format!("failed to check open merge requests: {e}"), None))?;
+        if let Some(mr) = open.first() {
+            return Err(McpError::invalid_request(
+                format!("branch {:?} is used by open merge request {}; close or merge it first", params.branch, mr.id),
+                None,
+            ));
+        }
+
         let update = auth::branch_protection::RefUpdate { old: current_target.to_string(), new: "0".repeat(40), refname: ref_name.clone() };
         match auth::branch_protection::evaluate_ref_updates(
             self.branch_protection.as_ref(),

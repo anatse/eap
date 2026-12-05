@@ -7,3 +7,4 @@
 *.xlsx binary
 *.zip binary
 *.wasm binary
+vendor/**/* binary

@@ -79,32 +79,30 @@ pub async fn list_branches(State(state): State<AppState>, headers: HeaderMap, Pa
     let default_ref = default_branch.map(|b| format!("refs/heads/{b}"));
     let default_tip = default_ref.as_deref().and_then(|name| refs.iter().find(|r| r.name == name)).map(|r| r.target.clone());
 
-    let mut branches = Vec::new();
-    for r in refs.into_iter().filter(|r| r.name.starts_with("refs/heads/")) {
+    // One repository open and one count-only walk per branch, instead of two
+    // `commit_log` calls per branch (each reopened the repo and loaded every
+    // commit's metadata): the branch list stays responsive on a large repo.
+    let branches_only: Vec<_> = refs.into_iter().filter(|r| r.name.starts_with("refs/heads/")).collect();
+    let non_default: Vec<_> = branches_only.iter().filter(|r| default_ref.as_deref() != Some(r.name.as_str())).collect();
+    let divergence: Vec<(i64, i64)> = match &default_tip {
+        Some(default_tip) if !non_default.is_empty() => {
+            let tips: Vec<_> = non_default.iter().map(|r| r.target.clone()).collect();
+            match state.git_backend.branch_divergence(repo_id, default_tip.clone(), tips).await {
+                Ok(counts) => counts,
+                Err(e) => {
+                    tracing::error!(error = %e, repo_id = %repo_id, "branch_divergence failed while listing branches");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "failed to compute ahead/behind").into_response();
+                }
+            }
+        }
+        _ => vec![(0, 0); non_default.len()],
+    };
+    let mut divergence = divergence.into_iter();
+    let branches: Vec<BranchResponse> = branches_only.into_iter().map(|r| {
         let is_default = default_ref.as_deref() == Some(r.name.as_str());
-        let (ahead, behind) = if is_default {
-            (0, 0)
-        } else if let Some(default_tip) = &default_tip {
-            let ahead = match state.git_backend.commit_log(repo_id, Some(default_tip.clone()), r.target.clone()).await {
-                Ok(commits) => commits.len() as i64,
-                Err(e) => {
-                    tracing::error!(error = %e, repo_id = %repo_id, r#ref = %r.name, "commit_log (ahead) failed while listing branches");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "failed to compute ahead/behind").into_response();
-                }
-            };
-            let behind = match state.git_backend.commit_log(repo_id, Some(r.target.clone()), default_tip.clone()).await {
-                Ok(commits) => commits.len() as i64,
-                Err(e) => {
-                    tracing::error!(error = %e, repo_id = %repo_id, r#ref = %r.name, "commit_log (behind) failed while listing branches");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "failed to compute ahead/behind").into_response();
-                }
-            };
-            (ahead, behind)
-        } else {
-            (0, 0)
-        };
-        branches.push(BranchResponse { name: r.name, target: r.target.to_string(), is_default, ahead, behind });
-    }
+        let (ahead, behind): (i64, i64) = if is_default { (0, 0) } else { divergence.next().unwrap_or((0, 0)) };
+        BranchResponse { name: r.name, target: r.target.to_string(), is_default, ahead, behind }
+    }).collect();
     Json(branches).into_response()
 }
 
@@ -195,42 +193,62 @@ pub async fn delete_branch(State(state): State<AppState>, headers: HeaderMap, Pa
         Ok(claims) => claims,
         Err(response) => return response,
     };
+    match delete_branch_ref(&state, repo_id, &claims.subject, &name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err((status, message)) => (status, message).into_response(),
+    }
+}
 
+/// Deletes one branch after branch-protection evaluation. `write` on the
+/// repository is the caller's responsibility: the REST route checks it, and
+/// the merge route only calls this for a same-repository source branch, where
+/// its own `write` check already covers it.
+pub(crate) async fn delete_branch_ref(
+    state: &AppState,
+    repo_id: RepoId,
+    subject: &str,
+    name: &str,
+) -> Result<(), (StatusCode, String)> {
     let refname = format!("refs/heads/{name}");
-    let refs = match state.git_backend.list_refs(repo_id).await {
-        Ok(refs) => refs,
-        Err(e) => {
-            tracing::error!(error = %e, repo_id = %repo_id, "list_refs failed while deleting a branch");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to delete branch").into_response();
-        }
-    };
+    let refs = state.git_backend.list_refs(repo_id).await.map_err(|e| {
+        tracing::error!(error = %e, repo_id = %repo_id, "list_refs failed while deleting a branch");
+        (StatusCode::INTERNAL_SERVER_ERROR, "failed to delete branch".to_string())
+    })?;
     let Some(current) = refs.iter().find(|r| r.name == refname) else {
-        return (StatusCode::NOT_FOUND, format!("branch {name:?} not found")).into_response();
+        return Err((StatusCode::NOT_FOUND, format!("branch {name:?} not found")));
     };
     let current_target = current.target.clone();
 
+    // Deleting a branch an open merge request still uses as its source or
+    // target would break that request; a merged/closed one does not count.
+    let open = state.merge_requests.find_open_touching(repo_id, name).await.map_err(|e| {
+        tracing::error!(error = %e, repo_id = %repo_id, branch = %name, "find_open_touching failed while deleting a branch");
+        (StatusCode::INTERNAL_SERVER_ERROR, "failed to check open merge requests".to_string())
+    })?;
+    if let Some(mr) = open.first() {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("branch {name:?} is used by open merge request {}; close or merge it first", mr.id),
+        ));
+    }
+
     let update = branch_protection::RefUpdate { old: current_target.to_string(), new: ZERO_OID.to_string(), refname: refname.clone() };
-    match branch_protection::evaluate_ref_updates(&state, repo_id, &claims.subject, std::slice::from_ref(&update), None).await {
+    match branch_protection::evaluate_ref_updates(state, repo_id, subject, std::slice::from_ref(&update), None).await {
         Ok(RefUpdateDecision::Allowed) => {}
         Ok(RefUpdateDecision::Denied(rejection)) => {
-            return (
-                StatusCode::FORBIDDEN,
-                format!("branch protection: {} matches protected pattern {:?}; admin required", rejection.refname, rejection.pattern),
-            )
-                .into_response();
+            return Err((StatusCode::FORBIDDEN, format!("branch protection: {} matches protected pattern {:?}; admin required", rejection.refname, rejection.pattern)));
         }
         Err(e) => {
             tracing::error!(error = %e, repo_id = %repo_id, "failed to evaluate branch protection for delete_branch");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to evaluate branch protection").into_response();
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "failed to evaluate branch protection".to_string()));
         }
     }
 
     let zero = common::Oid::new(ZERO_OID).expect("ZERO_OID is a constant, always valid hex");
-    if let Err(e) = state.git_backend.update_ref(repo_id, &refname, current_target, zero).await {
+    state.git_backend.update_ref(repo_id, &refname, current_target, zero).await.map_err(|e| {
         tracing::error!(error = %e, repo_id = %repo_id, branch = %name, "update_ref failed for delete_branch");
-        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to delete branch").into_response();
-    }
-
-    tracing::info!(actor = %claims.subject, repo_id = %repo_id, branch = %name, "branch deleted");
-    StatusCode::NO_CONTENT.into_response()
+        (StatusCode::INTERNAL_SERVER_ERROR, "failed to delete branch".to_string())
+    })?;
+    tracing::info!(actor = %subject, repo_id = %repo_id, branch = %name, "branch deleted");
+    Ok(())
 }

@@ -147,6 +147,9 @@
     "no_match": "Ничего не найдено по запросу «{{filter}}».",
     "load_more": "Показать ещё",
     "showing_x_of_y": "Показано {{shown}} из {{total}}",
+    "mirror_badge": "Зеркало",
+    "mirror_history": "История синхронизаций",
+    "mirror_error": "ошибка",
     "create_dialog": {
       "title": "Новый репозиторий",
       "path_placeholder": "my-project",
@@ -183,7 +186,9 @@
     "something_went_wrong": "Что-то пошло не так",
     "not_found": "Не найдено",
     "loading": "Загрузка…",
-    "cancel": "Отмена"
+    "cancel": "Отмена",
+    "reading_line": "Линия чтения",
+    "default_view": "Версия по умолчанию"
   },
   "markdown": {
     "copy_code": "Скопировать код",
@@ -1620,6 +1625,7 @@
     "filter_task_status_all": "Любой статус задач",
     "active": "активно",
     "archived": "архивировано",
+    "change_origin": { "inherited": "Унаследовано", "line": "Линия" },
     "change_counts": "{{deltas}} изменений требований · {{tasks}} задач",
     "tasks_completed": "выполнено",
     "tasks_in_progress_short": "{{done}}/{{total}} задач · в работе",
@@ -1666,6 +1672,10 @@
       "approval_badge": "подтверждение {{commit}}",
       "proposal_merge_request_badge": "MR предложения {{id}}",
       "blockers": "Блокеры",
+      "confirm_target_title": "Историческая цель изменения не определена",
+      "confirm_target_hint": "Подтвердите, что дальнейшая работа продолжается на основной линии. Решение записывается отдельно; исторические снимки и SHA не меняются.",
+      "confirm_target_reason": "Почему эта линия — продолжение (обязательно)",
+      "confirm_primary": "Подтвердить основную линию",
       "depends_on": "зависит от {{numbers}}",
       "orphaned": "осиротевшие строки очереди:",
       "orphaned_unnumbered": "без номера",

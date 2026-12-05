@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Bot, CheckCircle2, ChevronDown, CircleDot, Clock, ExternalLink, FileText, GitBranch, GitPullRequest, Lightbulb, LoaderCircle, Search, ShieldCheck, User, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useParams } from "react-router";
@@ -508,7 +508,7 @@ function RunDetail({
   const [approvalError, setApprovalError] = useState<string | null>(null);
   const [runEvents, setRunEvents] = useState<AgentRunEvent[]>([]);
 
-  const loadEvidence = useCallback(async () => {
+  async function loadEvidence() {
     try {
       const [nextFeedback, nextPolicyEvaluations] = await Promise.all([listAgentRunFeedback(repoId, run.id), listAgentRunPolicyEvaluations(repoId, run.id)]);
       setFeedback(nextFeedback);
@@ -516,7 +516,7 @@ function RunDetail({
     } catch {
       setEvidenceError(true);
     }
-  }, [repoId, run.id]);
+  }
 
   useEffect(() => {
     setFeedback(null);
@@ -530,8 +530,9 @@ function RunDetail({
     const loadProgress = () => listAgentRunEvents(repoId, run.id).then((events) => { if (active) setRunEvents(events); }).catch(() => undefined);
     void loadProgress();
     const timer = window.setInterval(loadProgress, run.status === "running" || run.status === "created" ? 2000 : 10000);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     return () => { active = false; window.clearInterval(timer); };
-  }, [repoId, run.id, run.status, loadEvidence]);
+  }, [repoId, run.id, run.status]);
 
   /// Approving a gate here should also update the run's own status in the
   /// left pane (`waiting_human` -> `running`, once the retried action

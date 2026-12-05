@@ -334,6 +334,10 @@ struct ManagedWorkerConfig {
     platform_url: String,
     repository_url: String,
     base_ref: String,
+    /// The ref a published artifact targets when it differs from the ref the
+    /// worker clones: a checkpoint continuation clones its restored branch but
+    /// publishes onto the interrupted run's original base.
+    publish_base_ref: String,
     model_url: String,
     model_id: String,
     model_tool_call_mode: String,
@@ -389,8 +393,15 @@ struct ManagedWorkerConfig {
     gateway_mode: Option<String>,
 }
 
-fn profile_default_max_model_rounds() -> u32 { 32 }
-fn profile_default_max_tool_calls() -> u32 { 256 }
+/// Legacy fallbacks for a profile that names no budget. Profiles are required
+/// to name both, so these only cover old catalog rows; an operator can still
+/// change them without a rebuild.
+fn profile_default_max_model_rounds() -> u32 {
+    std::env::var("APP_WORKER_DEFAULT_MAX_MODEL_ROUNDS").ok().and_then(|value| value.trim().parse().ok()).unwrap_or(32)
+}
+fn profile_default_max_tool_calls() -> u32 {
+    std::env::var("APP_WORKER_DEFAULT_MAX_TOOL_CALLS").ok().and_then(|value| value.trim().parse().ok()).unwrap_or(256)
+}
 
 impl AdvisorSettings {
     /// Where the worker reads the advisor's key: from the run Secret, under its own entry, when the key lives
@@ -476,6 +487,7 @@ trait AgentExecutionAdapter: Send + Sync {
         &self,
         spec: &agent_controller_core::ManagedJobSpec,
         recovery: &ResumedAgentRun,
+        deployment: &agent_controller_core::ModelDeployment,
         worker_platform_base_url: &str,
         platform: &PlatformTaskClient,
     ) -> anyhow::Result<()>;
@@ -573,10 +585,6 @@ fn tool_call_mode_for(compatibility_profile: &str) -> anyhow::Result<&'static st
 }
 
 impl ManagedWorkerConfig {
-    fn from_env(platform_url: &str, task_prompt: Option<&str>) -> anyhow::Result<Self> {
-        Self::build(platform_url, task_prompt, &|name| std::env::var(name).ok(), None)
-    }
-
     /// `env` is injected so the choice of what comes from where can be tested
     /// without touching the process environment.
     fn build(
@@ -627,12 +635,14 @@ impl ManagedWorkerConfig {
             Some(deployment) => tool_call_mode_for(&deployment.compatibility_profile)?.to_owned(),
             None => env("APP_WORKER_MODEL_TOOL_CALL_MODE").unwrap_or_else(|| "standard".into()),
         };
+        let base_ref = env("APP_WORKER_BASE_REF").unwrap_or_else(|| "master".into());
         let mut config = Self {
             platform_url: platform_url.to_owned(),
             // The repository to clone is the task's, found when the Job is created (`PlatformTaskClient::repository_checkout`);
             // what stands here is only the value of a deployment that still sets it, never required.
             repository_url: env("APP_WORKER_REPOSITORY_URL").unwrap_or_default(),
-            base_ref: env("APP_WORKER_BASE_REF").unwrap_or_else(|| "master".into()),
+            base_ref: base_ref.clone(),
+            publish_base_ref: env("AGENT_WORKER_PUBLISH_BASE_REF").unwrap_or(base_ref),
             model_url: model("APP_WORKER_MODEL_URL", deployment.map(|d| d.base_url.clone()))?,
             model_id: model("APP_WORKER_MODEL_ID", deployment.map(|d| d.model_id.clone()))?,
             model_tool_call_mode: tool_call_mode,
@@ -719,6 +729,10 @@ pub struct CreatedAgentRun {
 pub struct ResumedAgentRun {
     #[serde(default)]
     pub repo_id: String,
+    /// The repository's organization, so recovery dispatch applies the same
+    /// organization and assignment rules as the original dispatch.
+    #[serde(default)]
+    pub organization_id: Option<String>,
     pub run_id: String,
     pub parent_run_id: String,
     pub task_id: String,
@@ -747,19 +761,35 @@ pub struct ResumedAgentRun {
 fn recovery_selection(
     catalog: &agent_controller_core::DispatchCatalog,
     recovery: &ResumedAgentRun,
-) -> Result<agent_controller_core::ProfileSelection, String> {
+) -> Result<agent_controller_core::DispatchSelection, String> {
     let requirements = agent_controller_core::TaskRequirements {
         required_capabilities: Vec::new(),
         optional_capabilities: Vec::new(),
         minimum_isolation: agent_controller_core::IsolationClass::Standard,
     };
+    // Recovery dispatch must carry the same repository and organization facts
+    // as the original dispatch: dropping them rejects every repository-scoped
+    // assignment with `not_assigned` and leaves the continuation without a Job.
+    let select = |catalog: &agent_controller_core::DispatchCatalog| {
+        catalog
+            .dispatch(&agent_controller_core::DispatchRequest {
+                repo_id: recovery.repo_id.clone(),
+                organization_id: recovery.organization_id.clone(),
+                role: agent_controller_core::ProfileRole::Coding,
+                requirements: requirements.clone(),
+                in_flight: std::collections::BTreeMap::new(),
+            })
+            .map_err(|agent_controller_core::DispatchError::NoEligibleProfile { excluded }| {
+                agent_controller_core::ProfileError::NoReadyProfile { excluded }
+            })
+    };
     let (catalog, pinned) = match (recovery.profile_id.as_deref(), recovery.profile_version) {
-        (None, None) => return catalog.select(&requirements).map_err(|error| format!("no eligible worker profile: {error:?}")),
+        (None, None) => return select(catalog).map_err(|error| format!("no eligible worker profile: {error:?}")),
         // A profile without a version would resolve to the current one: the platform sends both or neither.
         (Some(id), Some(version)) => (catalog.for_profile(id, Some(version)), format!("{id}@{version}")),
         _ => return Err("the resumed run names a profile without its version, or a version without its profile".into()),
     };
-    catalog.select(&requirements).map_err(|error| match error {
+    select(&catalog).map_err(|error| match error {
         agent_controller_core::ProfileError::NoReadyProfile { excluded } if excluded.is_empty() => {
             format!("the profile {pinned} of the interrupted run is not in the catalog, or has no runtime")
         }
@@ -1186,6 +1216,7 @@ impl KubernetesJobClient {
         if let Some(base_ref) = checkout.base_ref {
             worker_config.base_ref = base_ref;
         }
+        worker_config.publish_base_ref = worker_config.base_ref.clone();
         let advisor_in_platform = advisor.as_ref().is_some_and(|advisor| advisor.credential_ref.store == "platform");
         let secret_name = format!("agent-managed-run-{}", label_value(run_id));
         if let Some(advisor) = &advisor {
@@ -1411,15 +1442,20 @@ impl KubernetesJobClient {
         &self,
         spec: &agent_controller_core::ManagedJobSpec,
         recovery: &ResumedAgentRun,
+        deployment: &agent_controller_core::ModelDeployment,
         worker_platform_base_url: &str,
         platform: &PlatformTaskClient,
     ) -> anyhow::Result<()> {
         if worker_platform_base_url.trim().is_empty() {
             anyhow::bail!("worker-visible platform base URL is empty");
         }
-        let mut worker_config = ManagedWorkerConfig::from_env(
+        // The recovery runs the deployment its run pinned, exactly as the
+        // dispatch does. Reading APP_WORKER_MODEL_* instead sent the gateway a
+        // model id from the deployment-wide default and the provider refused it.
+        let mut worker_config = ManagedWorkerConfig::from_env_for_deployment(
             worker_platform_base_url,
             Some(&recovery.task_prompt),
+            deployment,
         )?;
         apply_run_limits(&mut worker_config, spec);
         worker_config.max_model_rounds = recovery.max_model_rounds;
@@ -1429,6 +1465,14 @@ impl KubernetesJobClient {
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(|pins| pins.to_string());
         worker_config.base_ref = recovery.workspace.branch.clone();
+        // The clone target is the run's own repository, exactly as at dispatch;
+        // the controller's APP_WORKER_REPOSITORY_URL is only a deployment default
+        // and pointed every recovery at the wrong repository.
+        let checkout = platform.repository_checkout(&recovery.repo_id, worker_platform_base_url).await?;
+        worker_config.repository_url = checkout.clone_url;
+        if let Some(base_ref) = checkout.base_ref {
+            worker_config.publish_base_ref = base_ref;
+        }
         // The recovery Secret carries only the grant, so whether the run is routed changes nothing here.
         let _ = platform.configure_worker_gateway(
             &mut worker_config, &recovery.repo_id, &recovery.run_id,
@@ -1584,6 +1628,7 @@ impl AgentExecutionAdapter for KubernetesJobClient {
         &self,
         spec: &agent_controller_core::ManagedJobSpec,
         recovery: &ResumedAgentRun,
+        deployment: &agent_controller_core::ModelDeployment,
         worker_platform_base_url: &str,
         platform: &PlatformTaskClient,
     ) -> anyhow::Result<()> {
@@ -1592,7 +1637,7 @@ impl AgentExecutionAdapter for KubernetesJobClient {
         {
             return Ok(());
         }
-        self.create_recovery(spec, recovery, worker_platform_base_url, platform)
+        self.create_recovery(spec, recovery, deployment, worker_platform_base_url, platform)
             .await
     }
 
@@ -1887,6 +1932,7 @@ fn job_manifest_for_run(
             },
             {"name": "AGENT_WORKER_REPOSITORY_URL", "value": worker_config.repository_url},
             {"name": "AGENT_WORKER_BASE_REF", "value": worker_config.base_ref},
+            {"name": "AGENT_WORKER_PUBLISH_BASE_REF", "value": worker_config.publish_base_ref},
             {"name": "AGENT_WORKER_WORKSPACE", "value": "/workspace"},
             {"name": "AGENT_WORKER_MODEL_URL", "value": worker_config.model_url},
             {"name": "AGENT_WORKER_MODEL_ID", "value": worker_config.model_id},
@@ -1924,6 +1970,32 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_COMMAND_HARD_CAP_SECONDS", "value": worker_config.command_hard_cap_seconds},
             {"name": "AGENT_WORKER_TLS_INSECURE", "value": worker_config.tls_insecure}
         ]);
+    // Harness limits are operational settings of the stand: forward the ones
+    // the controller deployment names, so changing a ConfigMap value changes
+    // every worker Job without rebuilding the image.
+    let worker_limit_env = [
+        "AGENT_WORKER_MAX_TOOL_OUTPUT_BYTES",
+        "AGENT_WORKER_MAX_FAILURE_EVIDENCE_BYTES",
+        "AGENT_WORKER_MAX_PROCESS_STATE_BYTES",
+        "AGENT_WORKER_MAX_MODEL_ROUNDS_CAP",
+        "AGENT_WORKER_MAX_RESET_WAIT_SECONDS",
+        "AGENT_WORKER_INPUT_KEPT_RECENT_ROUNDS",
+        "AGENT_WORKER_SEARCH_PATTERN_MAX_CHARS",
+        "AGENT_WORKER_SEARCH_LINES_PER_FILE",
+        "AGENT_WORKER_SEARCH_MAX_MATCHES",
+        "AGENT_WORKER_SEARCH_LINE_MAX_CHARS",
+        "AGENT_WORKER_RELAYED_STRING_CHARS",
+        "AGENT_WORKER_READ_WHOLE_FILE_BYTES",
+        "AGENT_WORKER_READ_RANGE_MAX_LINES",
+        "AGENT_WORKER_WRITE_TEST_ROUND_NOTICES",
+    ];
+    if let Some(env) = body.data["spec"]["template"]["spec"]["containers"][0]["env"].as_array_mut() {
+        for name in worker_limit_env {
+            if let Ok(value) = std::env::var(name) {
+                env.push(serde_json::json!({"name": name, "value": value}));
+            }
+        }
+    }
     if let Some(mode) = &worker_config.gateway_mode {
         // The worker of an enforce run neither admits nor reports: the gateway does both (REQ-MGW-008).
         body.data["spec"]["template"]["spec"]["containers"][0]["env"]
@@ -2679,6 +2751,20 @@ impl PlatformTaskClient {
             .send()
             .await?;
         let status = response.status();
+        if status == reqwest::StatusCode::CONFLICT {
+            // A completed external resume leaves the fence occupied. The
+            // platform answers that retry with the existing continuation
+            // payload (and a fresh grant) so the controller can still create
+            // the managed Job; a true concurrent loser has no payload and
+            // keeps the ordinary conflict.
+            let bytes = response.bytes().await?;
+            if let Ok(resumed) = serde_json::from_slice::<ResumedAgentRun>(&bytes)
+                && !resumed.run_id.is_empty()
+            {
+                return Ok(resumed);
+            }
+            anyhow::bail!("platform checkpoint resume returned HTTP {status}");
+        }
         if !status.is_success() {
             anyhow::bail!("platform checkpoint resume returned HTTP {status}");
         }
@@ -4609,7 +4695,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                             resumed.max_model_rounds = selection.profile.max_model_rounds;
                             resumed.max_tool_calls = selection.profile.max_tool_calls;
                             let operation_key = format!("recovery:{}:{}", recovery.repo_id, recovery.checkpoint_id);
-                            let spec = match agent_controller_core::build_job_spec(&operation_key, &selection) {
+                            let spec = match agent_controller_core::build_job_spec(&operation_key, &selection.profile_selection()) {
                                 Ok(spec) => spec,
                                 Err(error) => {
                                     metrics.set_state(ControllerState::Waiting);
@@ -4631,6 +4717,7 @@ pub async fn run_event_loop(config: RuntimeConfig, brokers: &str) -> anyhow::Res
                                     .submit_recovery(
                                         &spec,
                                         &resumed,
+                                        &selection.deployment,
                                         &worker_platform_base_url,
                                         client,
                                     )
@@ -5596,6 +5683,7 @@ mod tests {
             platform_url: "https://platform.internal:8080".into(),
             repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
             base_ref: recovery.workspace.branch.clone(),
+            publish_base_ref: "master".into(),
             model_url: "https://model.internal/v1".into(),
             model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(),
@@ -5661,7 +5749,7 @@ mod tests {
     fn test_worker_config() -> ManagedWorkerConfig {
         ManagedWorkerConfig {
             platform_url: "https://platform.internal:8080".into(), repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
-            base_ref: "master".into(), model_url: "https://model.internal/v1".into(), model_id: "internal-model".into(),
+            base_ref: "master".into(), publish_base_ref: "master".into(), model_url: "https://model.internal/v1".into(), model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(), model_secret_key: "api_key".into(), task_prompt: "Implement the task".into(),
             check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             compile_check_command: String::new(),
@@ -6089,6 +6177,7 @@ mod tests {
             platform_url: "https://platform.internal:8080".into(),
             repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             model_url: "https://model.internal/v1".into(),
             model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(),
@@ -6197,6 +6286,7 @@ mod tests {
             platform_url: "https://platform.internal:8080".into(),
             repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
             base_ref: "master".into(),
+            publish_base_ref: "master".into(),
             model_url: "https://model.internal/v1".into(),
             model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(),
@@ -6840,6 +6930,29 @@ mod tests {
         assert!(image(&half).unwrap_err().contains("without its version"), "a profile with no version is never resolved to the current one");
     }
 
+    /// A repository-scoped assignment only matches when recovery dispatch
+    /// carries the run's repository and organization. Dropping them rejected
+    /// the pinned profile with `not_assigned`, so the continuation never got a
+    /// Job even though the resume itself succeeded.
+    #[test]
+    fn a_recovery_dispatches_with_the_repository_and_organization_of_its_run() {
+        let mut catalog = recovery_catalog();
+        for runtime in &mut catalog.runtimes {
+            runtime.organization_id = Some("org-1".into());
+        }
+        catalog.assignments = vec![agent_controller_core::ProfileAssignment {
+            profile_id: "coder".into(),
+            profile_version: 3,
+            scope: agent_controller_core::ProfileAssignmentScope::Repository { repo_id: "r1".into() },
+            effect: agent_controller_core::ProfileAssignmentEffect::Allow,
+        }];
+        let mut run = resumed(Some(("coder", 3)));
+        run.organization_id = Some("org-1".into());
+        assert_eq!(recovery_selection(&catalog, &run).map(|selection| selection.profile.image_digest), Ok("img-coder-3".to_owned()));
+        run.organization_id = Some("org-2".into());
+        assert!(recovery_selection(&catalog, &run).unwrap_err().contains("not_assigned"), "another organization must not inherit the assignment");
+    }
+
     /// A Kubernetes API stand-in: Secrets and Jobs of one namespace, kept in memory, every request recorded as (method, path, body).
     /// A Job is refused with 422 when `reject_jobs` is set.
     struct FakeCluster {
@@ -7007,6 +7120,7 @@ mod tests {
             &self,
             _spec: &agent_controller_core::ManagedJobSpec,
             _recovery: &ResumedAgentRun,
+            _deployment: &agent_controller_core::ModelDeployment,
             _worker_platform_base_url: &str,
             _platform: &PlatformTaskClient,
         ) -> anyhow::Result<()> {
@@ -7376,5 +7490,19 @@ mod tests {
         assert_eq!(settle_intent_without_profile(&client, &intent(Some("run-1"), "run_created"), &error).await, "blocked", "has a run: ended");
         assert_eq!(settle_intent_without_profile(&client, &intent(None, "run_created"), &error).await, "blocked", "past pending without a run: ended");
         assert_eq!(seen.lock().unwrap().len(), 3, "each answer is written to the platform");
+    }
+
+    /// A resume that already succeeded through the external route leaves the
+    /// fence occupied. The platform returns the existing continuation with a
+    /// fresh grant; the controller must accept that as a resume instead of
+    /// dropping the recovery event and leaving the continuation without a Job.
+    #[tokio::test]
+    async fn a_resume_conflict_with_an_existing_continuation_is_accepted() {
+        let body = r#"{"repo_id":"r","run_id":"child","parent_run_id":"parent","task_id":"t","repository_change_id":"c","task_prompt":"p","checkpoint_id":"cp","fencing_epoch":2,"grant_token":"pat_x","workspace":{"branch":"b","ref":"refs/heads/b","base_sha":"a","commit_sha":"b"}}"#;
+        let (base, _) = recording_platform(vec![("POST /repos/r/agent-runs/parent/checkpoints/cp/resume", "409 Conflict", body)]).await;
+        let client = PlatformTaskClient::new(&base, "token").unwrap();
+        let resumed = client.resume_checkpoint("r", "parent", "cp").await.expect("a conflict carrying the existing continuation is a resume");
+        assert_eq!(resumed.run_id, "child");
+        assert_eq!(resumed.grant_token, "pat_x");
     }
 }

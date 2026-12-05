@@ -1,12 +1,20 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, Box, Cpu, PowerOff } from "lucide-react";
+import { ArrowRight, Box, Cloud, Cpu, Database, Layers, PowerOff, Workflow } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { CatalogEntity, CatalogKind } from "@/api";
 import { cn } from "@/lib/utils";
 import { type CatalogGraph, type DeploymentChecks, type Role, type RoleStatus, ROLES, displayName, isOn, roleOf } from "./catalogGraph";
-import { KIND_ICON } from "./catalogIcons";
 
-const ROLE_TONE: Record<Role, string> = {
+export const KIND_ICON: Record<string, typeof Cpu> = {
+  provider: Cloud,
+  deployment: Cpu,
+  runtime: Workflow,
+  profile: Box,
+  image: Layers,
+  registry: Database,
+};
+
+export const ROLE_TONE: Record<Role, string> = {
   explore: "border-sky-500/60 text-sky-600 dark:text-sky-300",
   propose: "border-violet-500/60 text-violet-600 dark:text-violet-300",
   coding: "border-amber-500/60 text-amber-600 dark:text-amber-300",

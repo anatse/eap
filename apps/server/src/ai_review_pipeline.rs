@@ -2,7 +2,7 @@
 //! pipeline. It decides *what* is sent to which model and in which order, and
 //! enforces the run's two hard limits before and while doing it:
 //!
-//! - the whole run fits one wall-clock deadline (ten minutes in production);
+//! - the whole run fits the wall-clock deadline loaded from dynamic parameters;
 //! - the finite total token budget is estimated **before the first model call**
 //!   from the exact request bodies — reviewers plus their reserved output plus
 //!   the synthesizer — and a run that does not fit performs no call at all.
@@ -13,21 +13,17 @@
 //! and the diff is framed as untrusted data, which is what makes them
 //! read-only regardless of the executor.
 //!
-//! The executor is not wired to a production run yet: submitting a managed
-//! review run and collecting its structured result is the open piece named in
-//! the task report, and 1.4/2.1 own draining `ai_review_run` and storing the
-//! findings.
+//! The executor is selected by the durable queue worker and reports retry
+//! timing so the queue can preserve provider backoff across restarts.
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use common::RepoId;
 use metadata::{AiReviewRule, AiReviewSequenceMode, MAX_REVIEWERS};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
-/// A whole review run, reviewers and synthesizer together, ends by this
-/// deadline (REQ-CR-014: ten minutes).
-pub const AI_REVIEW_MAX_DURATION: Duration = Duration::from_secs(600);
 /// The response reserve of one reviewer call, counted into the pre-flight
 /// budget before the call is made.
 pub const REVIEWER_MAX_OUTPUT_TOKENS: u64 = 2_048;
@@ -44,7 +40,44 @@ pub trait AiReviewExecutor: Send + Sync {
         repo_id: RepoId,
         request: &Value,
         redacted_values: usize,
-    ) -> Result<String, String>;
+    ) -> Result<String, AiReviewExecutionError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiReviewExecutionError {
+    pub detail: String,
+    pub retryable: bool,
+    pub consume_retry: bool,
+    pub retry_at: Option<DateTime<Utc>>,
+}
+
+impl AiReviewExecutionError {
+    pub fn permanent(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            retryable: false,
+            consume_retry: false,
+            retry_at: None,
+        }
+    }
+
+    pub fn temporary(detail: impl Into<String>, retry_at: Option<DateTime<Utc>>) -> Self {
+        Self {
+            detail: detail.into(),
+            retryable: true,
+            consume_retry: true,
+            retry_at,
+        }
+    }
+
+    pub fn deferred(detail: impl Into<String>, retry_at: DateTime<Utc>) -> Self {
+        Self {
+            detail: detail.into(),
+            retryable: true,
+            consume_retry: false,
+            retry_at: Some(retry_at),
+        }
+    }
 }
 
 /// What the review is about. `diff` is untrusted input and is never treated as
@@ -64,9 +97,9 @@ pub struct AiReviewLimits {
 }
 
 impl AiReviewLimits {
-    pub fn production() -> Self {
+    pub fn production(max_duration: Duration) -> Self {
         Self {
-            max_duration: AI_REVIEW_MAX_DURATION,
+            max_duration,
             max_reviewers: MAX_REVIEWERS,
         }
     }
@@ -83,18 +116,31 @@ pub struct ReviewerOutput {
 pub struct AiReviewOutcome {
     pub reviewers: Vec<ReviewerOutput>,
     pub synthesis: String,
+    pub failure: Option<AiReviewFailure>,
 }
 
 /// Why a run ended without a result. `BudgetExceeded` and `BudgetUnconfirmed`
 /// are the two refusals that are reached with zero model calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiReviewFailure {
-    TooManyReviewers { count: usize, max: usize },
+    TooManyReviewers {
+        count: usize,
+        max: usize,
+    },
     BudgetUnconfirmed,
-    BudgetExceeded { estimated: u64, budget: i64 },
+    BudgetExceeded {
+        estimated: u64,
+        budget: i64,
+    },
     TimedOut,
     RedactionUnavailable,
-    ModelFailed { model: String, detail: String },
+    ModelFailed {
+        model: String,
+        detail: String,
+        retryable: bool,
+        consume_retry: bool,
+        retry_at: Option<DateTime<Utc>>,
+    },
 }
 
 impl std::fmt::Display for AiReviewFailure {
@@ -115,7 +161,7 @@ impl std::fmt::Display for AiReviewFailure {
             AiReviewFailure::RedactionUnavailable => {
                 write!(f, "the review request could not be safely redacted")
             }
-            AiReviewFailure::ModelFailed { model, detail } => {
+            AiReviewFailure::ModelFailed { model, detail, .. } => {
                 write!(f, "model {model} failed: {detail}")
             }
         }
@@ -259,27 +305,43 @@ pub async fn run_review(
     }
 
     let deadline = Instant::now() + limits.max_duration;
-    let mut outputs = run_reviewers(rule, run_id, repo_id, executor, subject, deadline).await?;
-
-    let synthesis_request = synthesizer_request(
-        rule.synthesizer_model.as_deref().unwrap_or_default(),
-        subject,
-        &outputs,
-    );
-    let synthesis = call(
-        run_id,
-        repo_id,
-        executor,
-        rule.synthesizer_model.as_deref().unwrap_or_default(),
-        &synthesis_request,
-        deadline,
-    )
-    .await?;
-    outputs.sort_by_key(|output| output.position);
+    let mut batch = run_reviewers(rule, run_id, repo_id, executor, subject, deadline).await;
+    batch.outputs.sort_by_key(|output| output.position);
+    let synthesis = if batch.failure.is_none() {
+        let synthesis_request = synthesizer_request(
+            rule.synthesizer_model.as_deref().unwrap_or_default(),
+            subject,
+            &batch.outputs,
+        );
+        match call(
+            run_id,
+            repo_id,
+            executor,
+            rule.synthesizer_model.as_deref().unwrap_or_default(),
+            &synthesis_request,
+            deadline,
+        )
+        .await
+        {
+            Ok(synthesis) => synthesis,
+            Err(failure) => {
+                batch.failure = Some(failure);
+                String::new()
+            }
+        }
+    } else {
+        String::new()
+    };
     Ok(AiReviewOutcome {
-        reviewers: outputs,
+        reviewers: batch.outputs,
         synthesis,
+        failure: batch.failure,
     })
+}
+
+struct ReviewerBatch {
+    outputs: Vec<ReviewerOutput>,
+    failure: Option<AiReviewFailure>,
 }
 
 async fn run_reviewers(
@@ -289,10 +351,11 @@ async fn run_reviewers(
     executor: &dyn AiReviewExecutor,
     subject: &AiReviewSubject<'_>,
     deadline: Instant,
-) -> Result<Vec<ReviewerOutput>, AiReviewFailure> {
+) -> ReviewerBatch {
     match rule.sequence_mode {
         AiReviewSequenceMode::Sequential => {
             let mut outputs = Vec::with_capacity(rule.reviewers.len());
+            let mut failure = None;
             for (index, reviewer) in rule.reviewers.iter().enumerate() {
                 let request =
                     reviewer_request(&reviewer.model, &reviewer.focus, &reviewer.skills, subject);
@@ -304,14 +367,18 @@ async fn run_reviewers(
                     &request,
                     deadline,
                 )
-                .await?;
-                outputs.push(ReviewerOutput {
-                    position: i16::try_from(index + 1).unwrap_or(i16::MAX),
-                    model: reviewer.model.clone(),
-                    text,
-                });
+                .await;
+                match text {
+                    Ok(text) => outputs.push(ReviewerOutput {
+                        position: i16::try_from(index + 1).unwrap_or(i16::MAX),
+                        model: reviewer.model.clone(),
+                        text,
+                    }),
+                    Err(error) if failure.is_none() => failure = Some(error),
+                    Err(_) => {}
+                }
             }
-            Ok(outputs)
+            ReviewerBatch { outputs, failure }
         }
         AiReviewSequenceMode::Parallel => {
             // Every reviewer starts before any of them has to finish: a sequential
@@ -328,17 +395,26 @@ async fn run_reviewers(
                         &request,
                         deadline,
                     )
-                    .await?;
-                    Ok::<_, AiReviewFailure>(ReviewerOutput {
+                    .await;
+                    text.map(|text| ReviewerOutput {
                         position: i16::try_from(index + 1).unwrap_or(i16::MAX),
                         model: reviewer.model.clone(),
                         text,
                     })
                 }
             });
-            let outputs: Vec<Result<ReviewerOutput, AiReviewFailure>> =
+            let results: Vec<Result<ReviewerOutput, AiReviewFailure>> =
                 futures::future::join_all(calls).await;
-            outputs.into_iter().collect()
+            let mut outputs = Vec::with_capacity(results.len());
+            let mut failure = None;
+            for result in results {
+                match result {
+                    Ok(output) => outputs.push(output),
+                    Err(error) if failure.is_none() => failure = Some(error),
+                    Err(_) => {}
+                }
+            }
+            ReviewerBatch { outputs, failure }
         }
     }
 }
@@ -351,8 +427,9 @@ async fn call(
     request: &Value,
     deadline: Instant,
 ) -> Result<String, AiReviewFailure> {
-    let (redacted, redacted_values) = crate::ai_review_redaction::redact_request(request)
-        .map_err(|_| AiReviewFailure::RedactionUnavailable)?;
+    let (redacted, redacted_values) =
+        agent_controller_core::review_redaction::redact_request(request)
+            .map_err(|_| AiReviewFailure::RedactionUnavailable)?;
     match timeout_at(
         deadline,
         executor.execute(run_id, repo_id, &redacted, redacted_values),
@@ -360,9 +437,12 @@ async fn call(
     .await
     {
         Ok(Ok(text)) => Ok(text),
-        Ok(Err(detail)) => Err(AiReviewFailure::ModelFailed {
+        Ok(Err(error)) => Err(AiReviewFailure::ModelFailed {
             model: model.to_owned(),
-            detail,
+            detail: error.detail,
+            retryable: error.retryable,
+            consume_retry: error.consume_retry,
+            retry_at: error.retry_at,
         }),
         Err(_) => Err(AiReviewFailure::TimedOut),
     }
@@ -407,12 +487,12 @@ mod tests {
             _repo_id: RepoId,
             request: &Value,
             _redacted_values: usize,
-        ) -> Result<String, String> {
+        ) -> Result<String, AiReviewExecutionError> {
             let model = request["model"].as_str().unwrap_or_default().to_owned();
             self.calls.lock().await.push(model.clone());
             self.requests.lock().await.push(request.clone());
             if let Some(fail) = &self.fail {
-                return Err(fail.clone());
+                return Err(AiReviewExecutionError::permanent(fail.clone()));
             }
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
@@ -423,6 +503,32 @@ mod tests {
                 barrier.wait().await;
             }
             Ok(format!("output of {model}"))
+        }
+    }
+
+    struct OneReviewerUnavailable;
+
+    #[async_trait]
+    impl AiReviewExecutor for OneReviewerUnavailable {
+        async fn authorize(&self, _repo_id: RepoId, _model: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn execute(
+            &self,
+            _run_id: uuid::Uuid,
+            _repo_id: RepoId,
+            request: &Value,
+            _redacted_values: usize,
+        ) -> Result<String, AiReviewExecutionError> {
+            if request["model"] == "reviewer-1" {
+                Err(AiReviewExecutionError::temporary(
+                    "provider unavailable",
+                    None,
+                ))
+            } else {
+                Ok("one valid reviewer result".to_owned())
+            }
         }
     }
 
@@ -457,14 +563,9 @@ mod tests {
 
     fn limits() -> AiReviewLimits {
         AiReviewLimits {
-            max_duration: AI_REVIEW_MAX_DURATION,
+            max_duration: Duration::from_secs(600),
             max_reviewers: MAX_REVIEWERS,
         }
-    }
-
-    #[test]
-    fn the_production_deadline_is_ten_minutes() {
-        assert_eq!(AI_REVIEW_MAX_DURATION, Duration::from_secs(600));
     }
 
     #[tokio::test]
@@ -629,6 +730,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_partial_reviewer_set_survives_a_provider_failure_for_bounded_retry() {
+        let rule = rule(AiReviewSequenceMode::Parallel, 2, Some(i64::MAX));
+        let result = run_review(
+            &rule,
+            uuid::Uuid::new_v4(),
+            RepoId::generate(),
+            &OneReviewerUnavailable,
+            &subject(),
+            limits(),
+        )
+        .await
+        .expect("provider failure preserves completed reviewer output");
+
+        assert_eq!(result.reviewers.len(), 1);
+        assert_eq!(result.reviewers[0].model, "reviewer-0");
+        assert!(result.synthesis.is_empty());
+        assert!(matches!(
+            result.failure,
+            Some(AiReviewFailure::ModelFailed {
+                retryable: true,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
     async fn a_run_that_passes_its_deadline_is_stopped() {
         let mut fake = Fake::new();
         fake.delay = Duration::from_millis(200);
@@ -638,17 +765,20 @@ mod tests {
         };
         let rule = rule(AiReviewSequenceMode::Sequential, 1, Some(i64::MAX));
         let subject = subject();
-        assert_eq!(
-            run_review(
-                &rule,
-                uuid::Uuid::new_v4(),
-                RepoId::generate(),
-                &fake,
-                &subject,
-                tight
-            )
-            .await,
-            Err(AiReviewFailure::TimedOut)
-        );
+        // Degradation keeps the completed work and records the timeout in the
+        // outcome; the worker turns that into a failed, non-retrying run.
+        let outcome = run_review(
+            &rule,
+            uuid::Uuid::new_v4(),
+            RepoId::generate(),
+            &fake,
+            &subject,
+            tight,
+        )
+        .await
+        .expect("a deadline ends the review with a recorded failure, not a transport error");
+        assert_eq!(outcome.failure, Some(AiReviewFailure::TimedOut));
+        assert!(outcome.reviewers.is_empty());
+        assert!(outcome.synthesis.is_empty());
     }
 }

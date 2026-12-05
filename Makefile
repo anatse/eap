@@ -5,11 +5,12 @@
 # integration") can run instead of remembering the right `cargo`/`npm`
 # incantation.
 #
-# `pr` is the fast gate: compile, lint, dependency-direction
+# `pr` is the fast gate: format, compile, lint, dependency-direction
 # check, and the web frontend's own build/lint -- everything that needs
 # no external infrastructure. Deliberately does NOT run `cargo test
 # --workspace` (needs a real reachable Postgres/Kafka, and one test
-# needs a real Kubernetes cluster + DOCKER_HOST)
+# needs a real Kubernetes cluster + DOCKER_HOST -- see every phase
+# context log in tasks/ for that same "real infra, no mocks" discipline)
 # -- a PR gate that needs a whole dev-stack up before it can even start
 # defeats its own purpose. `ci` is `pr` plus the real test suite, for a
 # environment that does have that infra reachable (this project's own
@@ -35,7 +36,7 @@ help:
 	@echo "  test          cargo test --workspace --release (needs real infra)"
 	@echo "  web-build     web/: npm ci && npm run build (tsc + vite)"
 	@echo "  web-lint      web/: npm ci && oxlint --deny-warnings (via xtask weblint-report)"
-	@echo "  pr            check + lint + web-lint + web-build (the fast PR gate)"
+	@echo "  pr            fmt-check + check + lint + web-lint + web-build (the fast PR gate)"
 	@echo "  ci            pr + test (needs the real dev-stack reachable)"
 	@echo "  clean         cargo clean + web build artifacts"
 

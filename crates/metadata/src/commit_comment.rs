@@ -319,6 +319,9 @@ pub trait CommitCommentRepository: Send + Sync {
     /// single-row lookup in this codebase already uses.
     async fn get_comment(&self, id: Uuid) -> Result<CommitComment>;
 
+    /// Resolves an obsolete AI review issue, preserving dismissed or already resolved states.
+    async fn mark_superseded_review_task(&self, comment_id: Uuid, reason: &str) -> Result<()>;
+
     /// `review-work-items` task 2.2 (design.md R1: "Загрузка дерева
     /// ограничена/постранично"): one discussion's own replies, oldest
     /// first, `limit` at a time. `after` is the last reply's own
@@ -502,9 +505,10 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
             "INSERT INTO commit_comment (id, repo_id, sha, mr_id, author_subject, body, file_path, line, category, severity, diff_base_sha, diff_head_sha, side, line_end, \
              author_kind, grant_id, grant_name_snapshot, agent_run_id, parent_id, root_id, review_state) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, CASE WHEN $9 = 'issue' THEN 'open' ELSE NULL END) \
+             ON CONFLICT (id) DO NOTHING \
              RETURNING {COMMENT_COLUMNS}"
         );
-        let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(id)
             .bind(repo_id.as_uuid())
             .bind(sha)
@@ -525,9 +529,37 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
             .bind(agent_run_id)
             .bind(parent_id)
             .bind(root_id)
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
+        let row = match row {
+            Some(row) => row,
+            None => {
+                let query = format!("SELECT {COMMENT_COLUMNS} FROM commit_comment WHERE id = $1");
+                let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Other(e.to_string()))?;
+                let existing = row_to_comment(row)?;
+                let same_target = existing.sha.as_ref().map(|oid| oid.as_str()) == sha && existing.mr_id == mr_id;
+                let same_anchor = existing.diff_base_sha.as_ref().map(|oid| oid.as_str()) == diff_base_sha
+                    && existing.diff_head_sha.as_ref().map(|oid| oid.as_str()) == diff_head_sha
+                    && existing.side.map(|value| value.as_str()) == side && existing.line_end == line_end;
+                let same_attribution = existing.author_kind == attribution.map(|value| value.author_kind)
+                    && existing.grant_id == grant_id && existing.grant_name_snapshot.as_deref() == grant_name
+                    && existing.agent_run_id == agent_run_id;
+                if existing.repo_id != repo_id || !same_target || existing.author_subject != author_subject
+                    || existing.body != body || existing.file_path.as_deref() != file_path || existing.line != line
+                    || existing.category != category || existing.severity != severity || !same_anchor
+                    || !same_attribution || existing.parent_id != parent_id || existing.root_id != root_id
+                {
+                    return Err(Error::Conflict(format!("comment id {id} already belongs to a different comment")));
+                }
+                tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+                return Ok(existing);
+            }
+        };
 
         if let (Some(task_id), Some(root_comment_id)) = (follow_up_task_id, root_id) {
             let updated = sqlx::query(
@@ -579,6 +611,41 @@ impl CommitCommentRepository for PostgresCommitCommentRepository {
             .map_err(|e| Error::Other(e.to_string()))?;
 
         rows.into_iter().map(row_to_comment).collect()
+    }
+
+    async fn mark_superseded_review_task(&self, comment_id: Uuid, reason: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT review_state FROM commit_comment WHERE id = $1 AND category = 'issue' FOR UPDATE",
+        )
+        .bind(comment_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?
+        .flatten();
+        let Some(previous) = previous else {
+            tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+            return Ok(());
+        };
+        if !matches!(previous.as_str(), "open" | "addressed") {
+            tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+            return Ok(());
+        }
+        sqlx::query("UPDATE commit_comment SET review_state = 'resolved' WHERE id = $1")
+            .bind(comment_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        sqlx::query("INSERT INTO commit_comment_review_history (id, comment_id, from_state, to_state, actor_subject, reason) VALUES ($1, $2, $3, 'resolved', 'ai-review', $4)")
+            .bind(Uuid::new_v4())
+            .bind(comment_id)
+            .bind(previous)
+            .bind(reason)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        Ok(())
     }
 
     async fn count_replies(&self, root_id: Uuid) -> Result<i64> {

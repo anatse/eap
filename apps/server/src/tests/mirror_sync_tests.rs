@@ -575,7 +575,7 @@ async fn the_repository_list_carries_the_mirror_summary_in_bulk() {
     state.mirrors.record_sync_result(push_mirror, MirrorDirection::Push, "error: rejected", chrono::Utc::now()).await.unwrap();
 
     let admin = authenticated_as(&pool, "mirror-push-admin").await;
-    let app = build_app(state);
+    let app = build_app(state.clone());
     let (status, body) = get_json_as(&app, Some(&admin), &format!("/repos?org_id={org_id}")).await;
     assert_eq!(status, StatusCode::OK, "got {body}");
     let rows = body.as_array().unwrap();
@@ -586,6 +586,7 @@ async fn the_repository_list_carries_the_mirror_summary_in_bulk() {
     assert_eq!(pull["mirror"]["mirrors"][0]["last_pull_status"], "success");
     assert!(pull["mirror"]["mirrors"][0].get("remote_url").is_none(), "the summary never carries the remote URL");
     assert!(pull["mirror"]["mirrors"][0].get("credentials_secret_id").is_none());
+    assert_eq!(pull["can_admin"], true);
 
     let push = row(push_repo);
     assert_eq!(push["mirror"]["mirrors"][0]["direction"], "push");
@@ -594,4 +595,16 @@ async fn the_repository_list_carries_the_mirror_summary_in_bulk() {
 
     let plain = row(plain_repo);
     assert!(plain.get("mirror").is_none(), "a repository without a mirror has no summary: {plain}");
+
+    // REQ-RMR-013: the same summary is visible to a reader who is not an
+    // admin; only the admin-only history link is withheld.
+    bind_and_invalidate(&state, org_id, "mirror-reader", metadata::Role::Reader, metadata::Effect::Allow).await;
+    let reader = authenticated_as(&pool, "mirror-reader").await;
+    let (reader_status, reader_body) = get_json_as(&app, Some(&reader), &format!("/repos?org_id={org_id}")).await;
+    assert_eq!(reader_status, StatusCode::OK, "got {reader_body}");
+    let reader_rows = reader_body.as_array().unwrap();
+    let reader_pull = reader_rows.iter().find(|row| row["id"] == pull_repo.as_uuid().to_string()).unwrap();
+    assert_eq!(reader_pull["mirror"]["mirrors"][0]["last_pull_status"], "success", "a reader sees the mirror summary: {reader_pull}");
+    assert_eq!(reader_pull["can_admin"], false, "a reader cannot open the admin-only history");
+    assert!(reader_pull["mirror"]["mirrors"][0].get("remote_url").is_none());
 }

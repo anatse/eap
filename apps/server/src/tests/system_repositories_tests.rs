@@ -349,8 +349,13 @@
                 .bind(repository_change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
             sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, repository_change_id) VALUES ($1, $2, 'checkpoint HTTP', $3, $4)")
                 .bind(task_id).bind(repo_id.as_uuid()).bind("checkpoint-alice").bind(repository_change_id).execute(&pool).await.unwrap();
-            sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, subject, token_kind, harness) VALUES ($1, $2, $3, $4, $5, 'human', 'checkpoint-test')")
-                .bind(run_id).bind(repo_id.as_uuid()).bind(task_id).bind(repository_change_id).bind("checkpoint-alice").execute(&pool).await.unwrap();
+            let deployment_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
+                .bind(deployment_id).bind(org_id.as_uuid()).bind(format!("checkpoint-{}", Uuid::new_v4().simple())).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, subject, token_kind, harness, gateway_mode, deployment_catalog_entity_id) VALUES ($1, $2, $3, $4, $5, 'human', 'checkpoint-test', 'enforce', $6)")
+                .bind(run_id).bind(repo_id.as_uuid()).bind(task_id).bind(repository_change_id).bind("checkpoint-alice").bind(deployment_id).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO agent_run_policy_decision (id, agent_run_id, policy_version, risk_class, facts, decision) VALUES ($1, $2, 3, 'MEDIUM', '{\"task\":\"checkpoint\"}'::jsonb, '{\"action\":\"allow\"}'::jsonb)")
+                .bind(Uuid::new_v4()).bind(run_id).execute(&pool).await.unwrap();
             let app = build_app(state.clone());
             let (status, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/checkpoints"), serde_json::json!({ "task_id": task_id, "schema_version": 1, "manifest": { "next": "verify", "task_prompt": "resume this checkpoint", "repository": { "source_sha": source_sha } }, "artifacts": [{ "path": "bin.dat", "content_base64": base64::engine::general_purpose::STANDARD.encode([0, 255, 1]), "required": true }] })).await;
             assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -375,8 +380,17 @@
             assert_eq!(resumed["parent_run_id"], run_id.to_string());
             assert_eq!(resumed["repository_change_id"], repository_change_id.to_string());
             assert_eq!(resumed["task_prompt"], "resume this checkpoint");
+            assert_eq!(resumed["organization_id"].as_str(), Some(org_id.to_string().as_str()), "recovery dispatch needs the repository organization: {resumed}");
+            let (continuation_mode, continuation_deployment): (String, Option<Uuid>) = sqlx::query_as("SELECT gateway_mode, deployment_catalog_entity_id FROM agent_run WHERE id = $1")
+                .bind(Uuid::parse_str(resumed["run_id"].as_str().expect("continuation must return the new run id")).unwrap()).fetch_one(&pool).await.unwrap();
+            assert_eq!(continuation_mode, "enforce", "the continuation inherits the interrupted run's gateway binding: {resumed}");
+            assert_eq!(continuation_deployment, Some(deployment_id), "the continuation inherits the pinned deployment: {resumed}");
             let continuation_pack_id = resumed["context_pack_id"].as_str().expect("continuation must receive a context pack");
             let continuation_run_id = resumed["run_id"].as_str().expect("continuation must return the new run id");
+            let (policy_version, risk_class, facts, decision): (String, String, serde_json::Value, serde_json::Value) = sqlx::query_as(
+                "SELECT policy_version, risk_class, facts, decision FROM agent_run_policy_decision WHERE agent_run_id = $1",
+            ).bind(Uuid::parse_str(continuation_run_id).unwrap()).fetch_one(&pool).await.expect("the continuation needs the parent's persisted risk boundary to write at all");
+            assert_eq!((policy_version.as_str(), risk_class.as_str(), facts["task"].as_str(), decision["action"].as_str()), ("3", "MEDIUM", Some("checkpoint"), Some("allow")));
             let (status, continuation_pack) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{continuation_run_id}/context-pack")).await;
             assert_eq!(status, StatusCode::OK, "continuation context pack must be readable: {continuation_pack}");
             assert_eq!(continuation_pack["id"].as_str(), Some(continuation_pack_id));
@@ -396,8 +410,12 @@
             let late_old_grant = auth::pat::create_agent_scoped_for_run(&pool, "checkpoint-alice", "late-old-run", None, auth::pat::AgentScope::default(), run_id).await.unwrap();
             let fenced_write = mcp_call_tool(&app, &session, Some(&format!("Bearer {}", late_old_grant.token)), "create_checkpoint", serde_json::json!({ "repo_id": repo_id.as_uuid(), "run_id": run_id, "task_id": task_id, "schema_version": 1, "manifest": { "next": "stale" }, "artifacts": [{ "path": "stale.bin", "content_base64": "YQ==" }] })).await;
             assert!(fenced_write["result"]["isError"] == true || fenced_write["error"].is_object(), "a late write from the old fenced epoch must be rejected: {fenced_write}");
-            let (status, _) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/resume"), serde_json::json!({})).await;
+            let (status, second) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/checkpoints/{checkpoint_id}/resume"), serde_json::json!({})).await;
             assert_eq!(status, StatusCode::CONFLICT, "a second continuation must not create a second owner");
+            assert_eq!(second["run_id"].as_str(), Some(continuation_run_id), "the conflict names the existing continuation for a managed recovery: {second}");
+            assert!(second["grant_token"].as_str().is_some_and(|token| !token.is_empty()), "the existing continuation gets a fresh grant: {second}");
+            assert_eq!(second["already_resumed"], true, "{second}");
+            assert_eq!(second["organization_id"].as_str(), Some(org_id.to_string().as_str()), "the existing continuation keeps its organization for recovery dispatch: {second}");
 
             let race_task_id = Uuid::new_v4();
             let race_run_id = Uuid::new_v4();

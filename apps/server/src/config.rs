@@ -284,6 +284,29 @@ pub struct AppConfig {
     /// compile-time constant. Bounded by `validate` so it can never become an
     /// unbounded credential (the run's end revokes it anyway).
     pub agent_run_grant_ttl_seconds: i64,
+    /// `APP_CHECKPOINT_MAX_ARTIFACTS` — maximum number of artifacts in one
+    /// checkpoint. Default 256, allowed 1..=4096.
+    pub checkpoint_max_artifacts: usize,
+    /// `APP_CHECKPOINT_MAX_ARTIFACT_BYTES` — maximum size of one artifact.
+    /// Default 8 MiB, allowed 1 B..=512 MiB.
+    pub checkpoint_max_artifact_bytes: u64,
+    /// `APP_CHECKPOINT_MAX_TOTAL_BYTES` — maximum total size of a checkpoint's
+    /// artifacts. Default 64 MiB, allowed 1 B..=4 GiB; never below
+    /// `checkpoint_max_artifact_bytes`.
+    pub checkpoint_max_total_bytes: u64,
+    /// `APP_CHECKPOINT_DOWNLOAD_URL_TTL_SECONDS` — lifetime of a presigned
+    /// artifact download URL. Default 900 s, allowed 60..=86400.
+    pub checkpoint_download_url_ttl_seconds: u64,
+    /// `APP_CHECKPOINT_RETENTION_DAYS` — how long a published checkpoint stays
+    /// recoverable. Default 30, allowed 1..=3650.
+    pub checkpoint_retention_days: i64,
+    /// `APP_CONTINUATION_PACK_MAX_BYTES` — size cap of the continuation
+    /// context pack written on resume. Default 32 KiB, allowed 1 B..=4 MiB.
+    pub continuation_pack_max_bytes: usize,
+    /// `APP_MR_DIFF_MAX_CONTENT_BYTES` — blob content one MR diff page may
+    /// read for hunks. Default 4194304 (4 MiB), allowed 1 B..=256 MiB. The
+    /// changed-path list is never cut by this bound.
+    pub mr_diff_max_content_bytes: u64,
     /// Minimum delay before retrying a failed pull mirror. The delay is
     /// doubled for each consecutive failure and capped by the max below.
     /// These are operator settings so demo, pilot and production can choose
@@ -507,6 +530,13 @@ impl Default for AppConfig {
             agent_run_budget_high_actions: 10,
             agent_run_allowed_path_globs: "**/src/**,**/tests/**".to_string(),
             agent_run_grant_ttl_seconds: 86_400,
+            checkpoint_max_artifacts: 256,
+            checkpoint_max_artifact_bytes: 8 * 1024 * 1024,
+            checkpoint_max_total_bytes: 64 * 1024 * 1024,
+            checkpoint_download_url_ttl_seconds: 15 * 60,
+            checkpoint_retention_days: 30,
+            continuation_pack_max_bytes: 32 * 1024,
+            mr_diff_max_content_bytes: 4 * 1024 * 1024,
             mirror_failure_backoff_base_secs: 900,
             mirror_failure_backoff_max_secs: 21600,
             mirror_scheduler_interval_secs: 300,
@@ -583,6 +613,22 @@ impl AppConfig {
                 self.agent_run_grant_ttl_seconds
             ));
         }
+        for (name, value, min, max) in [
+            ("APP_CHECKPOINT_MAX_ARTIFACTS", self.checkpoint_max_artifacts as u64, 1, 4096),
+            ("APP_CHECKPOINT_MAX_ARTIFACT_BYTES", self.checkpoint_max_artifact_bytes, 1, 512 * 1024 * 1024),
+            ("APP_CHECKPOINT_MAX_TOTAL_BYTES", self.checkpoint_max_total_bytes, 1, 4 * 1024 * 1024 * 1024),
+            ("APP_CHECKPOINT_DOWNLOAD_URL_TTL_SECONDS", self.checkpoint_download_url_ttl_seconds, 60, 86_400),
+            ("APP_CHECKPOINT_RETENTION_DAYS", self.checkpoint_retention_days as u64, 1, 3_650),
+            ("APP_CONTINUATION_PACK_MAX_BYTES", self.continuation_pack_max_bytes as u64, 1, 4 * 1024 * 1024),
+            ("APP_MR_DIFF_MAX_CONTENT_BYTES", self.mr_diff_max_content_bytes, 1, 256 * 1024 * 1024),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(format!("{name} ({value}) must be between {min} and {max}"));
+            }
+        }
+        if self.checkpoint_max_artifact_bytes > self.checkpoint_max_total_bytes {
+            return Err("APP_CHECKPOINT_MAX_ARTIFACT_BYTES must not exceed APP_CHECKPOINT_MAX_TOTAL_BYTES".into());
+        }
 
         let replica_roots: Vec<_> = self.git_replica_roots.split(',').map(str::trim).filter(|root| !root.is_empty()).collect();
         if replica_roots.is_empty() {
@@ -608,6 +654,26 @@ impl AppConfig {
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // see main.rs's own test-module comment for why
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_limits_have_documented_defaults_and_validation() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.checkpoint_max_artifacts, 256);
+        assert_eq!(cfg.checkpoint_max_artifact_bytes, 8 * 1024 * 1024);
+        assert_eq!(cfg.checkpoint_max_total_bytes, 64 * 1024 * 1024);
+        assert_eq!(cfg.checkpoint_download_url_ttl_seconds, 900);
+        assert_eq!(cfg.checkpoint_retention_days, 30);
+        assert_eq!(cfg.continuation_pack_max_bytes, 32 * 1024);
+        assert!(cfg.validate().is_ok(), "the defaults are a valid configuration");
+
+        let mut bad = AppConfig::default();
+        bad.checkpoint_max_artifacts = 0;
+        assert!(bad.validate().unwrap_err().contains("APP_CHECKPOINT_MAX_ARTIFACTS"));
+
+        let mut bad = AppConfig::default();
+        bad.checkpoint_max_artifact_bytes = bad.checkpoint_max_total_bytes + 1;
+        assert!(bad.validate().unwrap_err().contains("must not exceed APP_CHECKPOINT_MAX_TOTAL_BYTES"));
+    }
 
     #[test]
     fn defaults_when_no_env_set() {
@@ -707,7 +773,7 @@ mod tests {
             jail.set_env("APP_EMBEDDING_INTRA_THREADS", "2");
             jail.set_env("APP_EMBEDDING_MODEL_DIR", "/opt/platform/models/multilingual-e5-small");
             jail.set_env("APP_EMBEDDING_BATCH_SIZE", "7");
-            jail.set_env("APP_MCP_ALLOWED_HOSTS", "mcp.example.com,192.0.2.89:8080");
+            jail.set_env("APP_MCP_ALLOWED_HOSTS", "mcp.example.com,192.168.1.89:8080");
             jail.set_env("APP_MCP_SESSION_KEEP_ALIVE_SECS", "7200");
             let cfg = AppConfig::load().expect("config should load");
             assert_eq!(cfg.bind_addr, "127.0.0.1:9999");
@@ -733,7 +799,7 @@ mod tests {
             assert_eq!(cfg.embedding_intra_threads, 2);
             assert_eq!(cfg.embedding_model_dir, "/opt/platform/models/multilingual-e5-small");
             assert_eq!(cfg.embedding_batch_size, 7);
-            assert_eq!(cfg.mcp_allowed_hosts, "mcp.example.com,192.0.2.89:8080");
+            assert_eq!(cfg.mcp_allowed_hosts, "mcp.example.com,192.168.1.89:8080");
             assert_eq!(cfg.mcp_session_keep_alive_secs, 7200);
             Ok(())
         });

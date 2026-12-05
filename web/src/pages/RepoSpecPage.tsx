@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, LoaderCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { useParams } from "react-router";
+import { useParams, useSearchParams } from "react-router";
 import { type SpecInfo, getSpec, getSpecStatus, isNotFound } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Card } from "@/components/ui/card";
@@ -10,6 +10,7 @@ import { NoSpecsGuide } from "@/components/spec/SpecHealth";
 import { SpecBreadcrumbs } from "@/components/spec/SpecBreadcrumbs";
 import { SpecProjection } from "@/components/spec/SpecProjection";
 import { useRepoDisplayName } from "@/lib/useRepoDisplayName";
+import { LineSelector } from "@/components/LineSelector";
 
 /// Task 9a-8: the view of the OpenSpec projection built by 9a's own
 /// import/store slices -- `GET /repos/{id}/spec` and
@@ -21,6 +22,8 @@ export function RepoSpecPage() {
   const { t } = useTranslation();
   const { repoId = "" } = useParams<{ repoId: string }>();
   const repoName = useRepoDisplayName(repoId);
+  const [searchParams] = useSearchParams();
+  const lineRef = searchParams.get("ref");
 
   const [spec, setSpec] = useState<SpecInfo | null | "not-found" | "pending">(null);
   const [error, setError] = useState<string | null>(null);
@@ -31,10 +34,14 @@ export function RepoSpecPage() {
     setError(null);
     void (async () => {
       try {
-        const result = await getSpec(repoId);
+        const result = await getSpec(repoId, lineRef);
         if (cancelled) return;
         if (!isNotFound(result)) {
           setSpec(result);
+          return;
+        }
+        if (lineRef) {
+          setSpec("not-found");
           return;
         }
 
@@ -55,7 +62,7 @@ export function RepoSpecPage() {
           status = await getSpecStatus(repoId);
           if (cancelled) return;
           if (status.status === "ready" || status.status === "error") {
-            const refreshed = await getSpec(repoId);
+            const refreshed = await getSpec(repoId, lineRef);
             if (!cancelled && !isNotFound(refreshed)) setSpec(refreshed);
             return;
           }
@@ -67,14 +74,15 @@ export function RepoSpecPage() {
     return () => {
       cancelled = true;
     };
-  }, [repoId]);
+  }, [repoId, lineRef]);
 
   const projection = spec && spec !== "not-found" && spec !== "pending" ? spec : null;
 
   return (
     <div className="w-full px-4 py-8 lg:px-6">
+      <div className="mb-4 flex justify-end"><LineSelector repoId={projection?.source_repo_id ?? repoId} /></div>
       {projection ? (
-        <SpecProjection key={projection.system_id ?? repoId} repoId={repoId} repoName={repoName} spec={projection} />
+        <SpecProjection key={`${projection.system_id ?? repoId}:${lineRef ?? "default"}`} repoId={repoId} repoName={repoName} spec={projection} />
       ) : (
         <>
           <div className="mb-4">

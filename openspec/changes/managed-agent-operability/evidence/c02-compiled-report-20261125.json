@@ -1,0 +1,44 @@
+{
+ "set_version": "v1",
+ "config": {
+  "deployment_id": "cf810361-5d70-4e3d-b8fa-92b22fb78461",
+  "deployment_version": 17,
+  "platform_snapshot_digest": "95b9f38f40626890f48548d69cca123d2285b058dd1b978fab7ebc5edbd35a80",
+  "process_definition_version": "unobserved",
+  "profile_id": "ab-coding-compiled",
+  "profile_version": 5,
+  "set_version": "v1",
+  "tool_commit": "9c378b92c5d9189954ba81b85ddb2da13dbc441f",
+  "tool_list_hash": "unobserved",
+  "worker_image_digest": "localhost:5000/agents/managed-agent-worker@sha256:b5fc28c7d69f7b55188949bc054665e9a07c2c1c25e26ce20d31df3c3c57d20f"
+ },
+ "overall": {
+  "trials": 1,
+  "accepted": 0,
+  "share": "0 из 1",
+  "total_credit": 0,
+  "unknown_credit_runs": [
+   "80463bd9-208a-4886-bfa4-a38691d3e2c6",
+   "53882143-ba70-4a48-9f88-1699d48a2bfa"
+  ],
+  "cost_per_accepted": null,
+  "cost_is_lower_bound": true,
+  "trial_verdicts": [
+   {
+    "task_id": "e7388048-57af-4b97-839e-afe90cf93c85",
+    "accepted": false,
+    "reason": "последняя попытка failed",
+    "human_actions": [],
+    "human_unknown": []
+   }
+  ]
+ },
+ "groups": {
+  "поведение": {"trials": 0, "accepted": 0, "share": "0 из 0", "total_credit": 0, "unknown_credit_runs": [], "cost_per_accepted": null, "cost_is_lower_bound": false, "trial_verdicts": []},
+  "имя названо": {"trials": 0, "accepted": 0, "share": "0 из 0", "total_credit": 0, "unknown_credit_runs": [], "cost_per_accepted": null, "cost_is_lower_bound": false, "trial_verdicts": []},
+  "имя не названо": {"trials": 1, "accepted": 0, "share": "0 из 1", "total_credit": 0, "unknown_credit_runs": ["80463bd9-208a-4886-bfa4-a38691d3e2c6", "53882143-ba70-4a48-9f88-1699d48a2bfa"], "cost_per_accepted": null, "cost_is_lower_bound": true, "trial_verdicts": [{"task_id": "e7388048-57af-4b97-839e-afe90cf93c85", "accepted": false, "reason": "последняя попытка failed", "human_actions": [], "human_unknown": []}]}
+ },
+ "mixed": false,
+ "findings": [],
+ "unverified": ["platform_snapshot_digest", "process_definition_version", "set_version", "tool_commit", "tool_list_hash"]
+}

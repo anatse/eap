@@ -599,8 +599,8 @@ mod tests {
         let (repo_a, repo_b) = (Uuid::new_v4(), Uuid::new_v4());
         let (spec_change, rc_spec, rc_ops) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let archived = |id: Uuid, when: Option<DateTime<Utc>>| {
-            sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha, archived_at) VALUES ($1, $2, $2, $3, 'sha', $4)")
-                .bind(id).bind(Uuid::new_v4()).bind(id.to_string()).bind(when)
+            sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, line_id, slug, created_from_sha, archived_at) VALUES ($1, $2, $2, $3, $4, 'sha', $5)")
+                .bind(id).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(id.to_string()).bind(when)
         };
         let change = |id: Uuid, spec: Option<Uuid>, repo: Uuid, kind: &'static str| {
             sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, kind) VALUES ($1, $2, $3, $4)").bind(id).bind(spec).bind(repo).bind(kind)

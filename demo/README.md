@@ -83,7 +83,13 @@ touch the kubelet and is safe.
 
 ## Agent-Ready partner showcase
 
-Follow the [requirement-to-MR walkthrough](../docs/agent-delivery.md).
+Product materials:
+
+- [`../agent-scebnario.md`](../agent-scebnario.md) — зафиксированный сценарий и результат последнего прогона;
+- [`../agent-scenario-errors.md`](../agent-scenario-errors.md) — ошибки, найденные во время реального прогона;
+- [`../tasks/phase-9f-errors.md`](../tasks/phase-9f-errors.md) — ошибки и ограничения структурной проверки traceability;
+- [`agent-product-presentation.html`](agent-product-presentation.html) — презентация для показа в браузере;
+- [`../docs/ru/product-presentation.md`](../docs/ru/product-presentation.md) — редактируемая Markdown-версия.
 
 `run-agent-demo.sh` is the reproducible evidence run for the agent-ready demo.
 
@@ -432,7 +438,10 @@ P2-11's full reference integration, against a real Jenkins instance
 
 P2-12's ArgoCD reference integration — a real HTTP double
 (`scripts/argocd-reference-server.py`), not a real Kubernetes cluster or
-real ArgoCD. Same two-tier
+real ArgoCD: this sandbox has no `kubectl`/`k3s`/`k3d`/`minikube`/`kind`
+(checked when the task was reached, not assumed — see
+`tasks/phase-2-context.md`'s P2-12 scope entry for the user's own call
+between this and bootstrapping a real cluster). Same two-tier
 reference-double shape as P2-7's `TaskTrackerConnector` double:
 
 1. An org, a repo inside it, and `argocd-bot-demo` onboarded with a real

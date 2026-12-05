@@ -27,7 +27,7 @@ import { Textarea } from "@/components/ui/textarea";
 /// takes its image from. A person never types a tag here: the server turns the chosen tag into a digest.
 
 const SELECT_CLASS = "h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50";
-const IMAGE_ROLES = ["explore", "propose", "coding"] as const;
+export const IMAGE_ROLES = ["explore", "propose", "coding"] as const;
 
 const text = (body: Record<string, unknown>, key: string): string => (typeof body[key] === "string" ? (body[key] as string) : "");
 const strings = (body: Record<string, unknown>, key: string): string[] => (Array.isArray(body[key]) ? (body[key] as unknown[]).filter((v): v is string => typeof v === "string") : []);

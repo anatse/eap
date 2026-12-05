@@ -1,6 +1,6 @@
 # Sizing: RAM / CPU / disk overhead per hosted repo
 
-Every number below is a real
+NF-30 (`tasks/new_features_plan.md`). Every number below is a real
 measurement taken against the live production binary — none are
 estimated, extrapolated from a spec sheet, or carried over from a
 different project. Where a real per-repo or per-commit rate doesn't

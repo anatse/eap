@@ -454,8 +454,8 @@ async fn predefined_review_profiles_are_created_once_from_an_organization_worker
         );
         assert_eq!(
             profile.body["allowed_tools"],
-            serde_json::json!([]),
-            "review presets carry no explicit write tools"
+            serde_json::json!(agent_controller_core::REVIEW_CONTEXT_TOOLS),
+            "review presets offer only the declared read tools"
         );
     }
 

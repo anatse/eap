@@ -1,0 +1,85 @@
+{"event": "task", "repo": "e03de966-38f0-4cbf-a713-88d8e6c348a9", "slot": "mar12|1", "task_id": "6c791908-6ac2-46f9-9ad2-eb1bfcfab58b"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "a12c0f5e-72a0-47eb-ad3b-362dace7df03", "slot": "mar12|1"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "6b6cd4ec-1724-428b-9839-be35f752ca95", "slot": "mar12|1"}
+{"event": "final", "slot": "mar12|1", "task_id": "6c791908-6ac2-46f9-9ad2-eb1bfcfab58b", "terminal": true, "verdict": null}
+{"event": "task", "repo": "b5d64830-0e74-40b9-a753-3487ba3d928d", "slot": "peb21|1", "task_id": "692af1ae-ef24-4e44-bf69-35f9b6acf557"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "2db3e291-9650-4415-b519-306b27a56eb1", "slot": "peb21|1"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "f11c7338-508e-47f3-8ec6-ef79e912c096", "slot": "peb21|1"}
+{"event": "final", "slot": "peb21|1", "task_id": "692af1ae-ef24-4e44-bf69-35f9b6acf557", "terminal": true, "verdict": null}
+{"event": "task", "repo": "bc828a59-dfd0-4261-b5a8-3bc9e579e219", "slot": "mar31|1", "task_id": "1935e067-c163-49ea-90a2-c705ec699c28"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "408434ff-0d90-45fc-b4ed-746bd0d9d736", "slot": "mar31|1"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "e474f242-9ed6-4607-9295-0a87bd173c3d", "slot": "mar31|1"}
+{"event": "final", "slot": "mar31|1", "task_id": "1935e067-c163-49ea-90a2-c705ec699c28", "terminal": true, "verdict": null}
+{"event": "task", "repo": "efcfc285-42a1-48c6-9ffb-ca3752635d5f", "slot": "mro12|1", "task_id": "6eb6d0bb-c0f0-4640-b6f8-63b88cec2bcf"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "a58871b7-8aed-4e46-8be5-970faa10f596", "slot": "mro12|1"}
+{"event": "final", "slot": "mro12|1", "task_id": "6eb6d0bb-c0f0-4640-b6f8-63b88cec2bcf", "terminal": true, "verdict": null}
+{"event": "task", "repo": "04289ae7-1551-45e2-8bb3-63a84be01995", "slot": "mar41|1", "task_id": "4039e26b-a632-439b-a717-ba22ab743fd6"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "19f4375c-b5e6-4c7f-9476-7f08515036d2", "slot": "mar41|1"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "e9af3b4b-c8cb-460e-8a5c-8162f7963067", "slot": "mar41|1"}
+{"event": "final", "slot": "mar41|1", "task_id": "4039e26b-a632-439b-a717-ba22ab743fd6", "terminal": true, "verdict": null}
+{"event": "task", "repo": "2e0b2087-ea82-4674-8cad-68f07edd56e5", "slot": "mar71|1", "task_id": "b4514619-e40a-4bdc-b02e-3db54a4abde5"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "808b8ae4-ae2d-46c3-a019-553629c955b5", "slot": "mar71|1"}
+{"event": "final", "slot": "mar71|1", "task_id": "b4514619-e40a-4bdc-b02e-3db54a4abde5", "terminal": true, "verdict": null}
+{"event": "task", "repo": "b67806a4-676c-45da-8772-7299884d1284", "slot": "peb15|1", "task_id": "2d5007bf-0c1d-43bc-aa34-fab347ebef45"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "ef8a3704-f92c-4096-9ad3-6670ed9ebd7c", "slot": "peb15|1"}
+{"event": "final", "slot": "peb15|1", "task_id": "2d5007bf-0c1d-43bc-aa34-fab347ebef45", "terminal": true, "verdict": null}
+{"event": "task", "repo": "e0c4f045-6f1b-4824-b8c0-2ae12cb0315c", "slot": "mar69|1", "task_id": "43900db4-ff57-42ca-8f76-913f8c4a688a"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "76d98d40-5ad5-4376-9eba-990014a36a03", "slot": "mar69|1"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "3fea061d-0187-47c2-b45b-e5ba15640086", "slot": "mar69|1"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "0b8057c5-3d82-4b38-96a5-c958ce711256", "slot": "mar69|1"}
+{"event": "final", "slot": "mar69|1", "task_id": "43900db4-ff57-42ca-8f76-913f8c4a688a", "terminal": true, "verdict": null}
+{"event": "task", "repo": "e03de966-38f0-4cbf-a713-88d8e6c348a9", "slot": "mar12|2", "task_id": "0005cb02-866a-4d99-afaa-9c6962e5c18a"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "576ba041-6872-4938-9243-ab0488eb57a4", "slot": "mar12|2"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "5438f64d-0911-4de4-8283-ee41baadd6ea", "slot": "mar12|2"}
+{"event": "final", "slot": "mar12|2", "task_id": "0005cb02-866a-4d99-afaa-9c6962e5c18a", "terminal": true, "verdict": null}
+{"event": "task", "repo": "b5d64830-0e74-40b9-a753-3487ba3d928d", "slot": "peb21|2", "task_id": "06e28fdd-275f-489e-8fe4-5ee060a92eb9"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "1d264c1e-eb50-4a59-aa57-adc2d7f8bf64", "slot": "peb21|2"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "9568a276-65dd-44d4-bfc3-5009b8ed4c6d", "slot": "peb21|2"}
+{"event": "final", "slot": "peb21|2", "task_id": "06e28fdd-275f-489e-8fe4-5ee060a92eb9", "terminal": true, "verdict": null}
+{"event": "task", "repo": "bc828a59-dfd0-4261-b5a8-3bc9e579e219", "slot": "mar31|2", "task_id": "77f484f6-a48a-4d70-b86b-ca263ee2161e"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "d385b80e-0322-4ef1-b2ad-264e82c20e04", "slot": "mar31|2"}
+{"event": "final", "slot": "mar31|2", "task_id": "77f484f6-a48a-4d70-b86b-ca263ee2161e", "terminal": true, "verdict": null}
+{"event": "task", "repo": "efcfc285-42a1-48c6-9ffb-ca3752635d5f", "slot": "mro12|2", "task_id": "fc4c7d2b-34bf-48d2-bf3f-e56c05e03421"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "7020f26f-5cfc-4289-ad61-067b2864ce17", "slot": "mro12|2"}
+{"event": "final", "slot": "mro12|2", "task_id": "fc4c7d2b-34bf-48d2-bf3f-e56c05e03421", "terminal": true, "verdict": null}
+{"event": "task", "repo": "04289ae7-1551-45e2-8bb3-63a84be01995", "slot": "mar41|2", "task_id": "00defda1-4325-41a5-8bba-ff126ffa35fb"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "552d4bcd-da7e-406d-b0ab-c2bfa63ac340", "slot": "mar41|2"}
+{"event": "final", "slot": "mar41|2", "task_id": "00defda1-4325-41a5-8bba-ff126ffa35fb", "terminal": true, "verdict": null}
+{"event": "task", "repo": "2e0b2087-ea82-4674-8cad-68f07edd56e5", "slot": "mar71|2", "task_id": "ef781556-8651-4e56-8edd-42ccabe57c67"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "35e89d8b-4251-46c1-be59-ee318e53bc72", "slot": "mar71|2"}
+{"event": "final", "slot": "mar71|2", "task_id": "ef781556-8651-4e56-8edd-42ccabe57c67", "terminal": true, "verdict": null}
+{"event": "task", "repo": "b67806a4-676c-45da-8772-7299884d1284", "slot": "peb15|2", "task_id": "f412f3d6-5ad6-43a2-afe7-b522fb23c3ef"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "34012693-1b13-4ddf-aaf0-e16d130e4878", "slot": "peb15|2"}
+{"event": "final", "slot": "peb15|2", "task_id": "f412f3d6-5ad6-43a2-afe7-b522fb23c3ef", "terminal": true, "verdict": null}
+{"event": "task", "repo": "e0c4f045-6f1b-4824-b8c0-2ae12cb0315c", "slot": "mar69|2", "task_id": "aeb5f6cd-cf46-466b-941b-ca637781aacb"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "483397dd-7630-46b2-ba76-958490a5b91a", "slot": "mar69|2"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "c9d1d739-12c3-45ce-b760-842d8c0eae6a", "slot": "mar69|2"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "a9a019b2-c9e2-4b23-9632-73a31190ff7b", "slot": "mar69|2"}
+{"event": "final", "slot": "mar69|2", "task_id": "aeb5f6cd-cf46-466b-941b-ca637781aacb", "terminal": true, "verdict": null}
+{"event": "task", "repo": "e03de966-38f0-4cbf-a713-88d8e6c348a9", "slot": "mar12|3", "task_id": "6f66ba56-3789-496e-a0f3-3d298ce22de2"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "a76767e4-1779-4740-9fa8-be3ba38ce5d6", "slot": "mar12|3"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "f45f763f-8366-4af4-9151-f5303eeac57c", "slot": "mar12|3"}
+{"event": "final", "slot": "mar12|3", "task_id": "6f66ba56-3789-496e-a0f3-3d298ce22de2", "terminal": true, "verdict": null}
+{"event": "task", "repo": "b5d64830-0e74-40b9-a753-3487ba3d928d", "slot": "peb21|3", "task_id": "18b50037-4bf2-46dd-9240-b79206edce6f"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "f9f3f4e1-45fb-4261-a859-6aa84a84636e", "slot": "peb21|3"}
+{"event": "final", "slot": "peb21|3", "task_id": "18b50037-4bf2-46dd-9240-b79206edce6f", "terminal": true, "verdict": null}
+{"event": "task", "repo": "bc828a59-dfd0-4261-b5a8-3bc9e579e219", "slot": "mar31|3", "task_id": "c809a157-617c-4db8-8567-fbe040da844c"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "b876df4f-a5f1-44d4-9fd4-da05a0b4edac", "slot": "mar31|3"}
+{"event": "final", "slot": "mar31|3", "task_id": "c809a157-617c-4db8-8567-fbe040da844c", "terminal": true, "verdict": null}
+{"event": "task", "repo": "efcfc285-42a1-48c6-9ffb-ca3752635d5f", "slot": "mro12|3", "task_id": "c5c63738-439e-472b-9566-cdc08a6baf55"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "28054a16-c32d-45de-b97e-1bf9f9655079", "slot": "mro12|3"}
+{"event": "final", "slot": "mro12|3", "task_id": "c5c63738-439e-472b-9566-cdc08a6baf55", "terminal": true, "verdict": null}
+{"event": "task", "repo": "04289ae7-1551-45e2-8bb3-63a84be01995", "slot": "mar41|3", "task_id": "5c5b3e5d-7e4c-4dd1-b2b2-d269f31dbd6e"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "f876f1b8-4b0c-4c9b-9808-140252ca7f1f", "slot": "mar41|3"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "79c4d605-9506-470b-9d99-b07f504f20ac", "slot": "mar41|3"}
+{"event": "final", "slot": "mar41|3", "task_id": "5c5b3e5d-7e4c-4dd1-b2b2-d269f31dbd6e", "terminal": true, "verdict": null}
+{"event": "task", "repo": "2e0b2087-ea82-4674-8cad-68f07edd56e5", "slot": "mar71|3", "task_id": "59de96a2-46c3-407a-9edc-3a10acd4272c"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "6ea12b81-cb4b-445e-8746-bddcc130e202", "slot": "mar71|3"}
+{"event": "final", "slot": "mar71|3", "task_id": "59de96a2-46c3-407a-9edc-3a10acd4272c", "terminal": true, "verdict": null}
+{"event": "task", "repo": "b67806a4-676c-45da-8772-7299884d1284", "slot": "peb15|3", "task_id": "c9f04720-6d2b-4bee-a3df-77160e42610b"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "9824de56-c0d9-4df5-a4be-0510e56051e8", "slot": "peb15|3"}
+{"event": "final", "slot": "peb15|3", "task_id": "c9f04720-6d2b-4bee-a3df-77160e42610b", "terminal": true, "verdict": null}
+{"event": "task", "repo": "e0c4f045-6f1b-4824-b8c0-2ae12cb0315c", "slot": "mar69|3", "task_id": "933eff53-cd49-4bbb-bf58-47d916edba9d"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "8d4eb24b-ba00-453b-831f-ee0dc31c447d", "slot": "mar69|3"}
+{"digest": "localhost/enterprise-git-platform/managed-agent-worker@sha256:a0caa303c577c54a8ef65b3834b6a1ad9a091acf6fd136296e0a23a71ee24097", "event": "digest", "run": "0b86e76d-8920-4a62-9559-7e7fa228ea4f", "slot": "mar69|3"}
+{"event": "final", "slot": "mar69|3", "task_id": "933eff53-cd49-4bbb-bf58-47d916edba9d", "terminal": true, "verdict": null}

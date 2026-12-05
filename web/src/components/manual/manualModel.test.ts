@@ -83,5 +83,5 @@ test("search finds the sections that hold every word, title hits first, with a s
   const marked = [page(1, "m", "# M\n\nСм. [раздел **7**](7.md) и `route` write здесь.")];
   const snip = searchManual(marked, "write")[0]!.snippet!;
   assert.ok(snip.text.endsWith("См. раздел 7 и route write здесь."));
-  assert.ok(!/[*`\][]/.test(snip.text));
+  assert.ok(!/[*`\]\[]/.test(snip.text));
 });

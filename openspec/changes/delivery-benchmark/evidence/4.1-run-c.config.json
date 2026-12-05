@@ -1,0 +1,12 @@
+{
+ "deployment_id": "924e1634-31a1-4631-9d52-36cabf8fbdd9",
+ "deployment_version": 11,
+ "platform_snapshot_digest": "95b9f38f40626890f48548d69cca123d2285b058dd1b978fab7ebc5edbd35a80",
+ "process_definition_version": "unobserved",
+ "profile_id": "openai-compatible-coding-worker",
+ "profile_version": 70,
+ "set_version": "v1",
+ "tool_commit": "1f2ddbae8c8840639c938dad329aef018e9007d2",
+ "tool_list_hash": "unobserved",
+ "worker_image_digest": "localhost:5000/agents/managed-agent-worker@sha256:c3f47dc0b3d250ab6aa737fe53633fc234ac99068bea40b10e8cea48a14076bd"
+}
