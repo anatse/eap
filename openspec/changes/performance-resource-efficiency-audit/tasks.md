@@ -222,10 +222,11 @@ fixtures, исполнимого бюджета и доступности нео
   - Agent Run: `ebfc998b-8b57-4150-991d-94e3307a19ea` (create_agent_run, status=created,
     harness=opencode, gateway_mode=shadow).
   Trace используется для открытия Draft MR (task done, run created — согласованно).
-- [ ] 13.3 Открытие Draft MR/PR в master — через MCP `open_merge_request` с трейсом:
+- [x] 13.3 Открытие Draft MR/PR в master — через MCP `open_merge_request` с трейсом:
   agent_run_id=`ebfc998b-8b57-4150-991d-94e3307a19ea`,
   repository_change_id=`440f8f5b-8be2-4c7c-be00-1a8a6e17ac4d`,
   agent_task_id=`4e6b8c0f-73c4-4b82-82f8-5dd4856eea7f`.
+  MR id: `920c7d2f-79ed-4906-ab90-18d04e512eb7` (is_draft=true).
   Слияние — только человеком (владелец/ревизор); агент не сливает свой MR.
 
 ## 14. Программа измерений (принята владельцем)
