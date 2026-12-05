@@ -3917,6 +3917,13 @@ export async function adoptSpecChange(systemId: string, slug: string, repoId: st
   await expectOk(res, "POST spec change adopt");
 }
 
+/// D-02: the owner names the line further work on an uncertain change continues
+/// on. The server records the decision without rewriting the historical snapshot.
+export async function confirmSpecChangeTarget(systemId: string, slug: string, lineKey: string, reason: string): Promise<void> {
+  const res = await apiMutate(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}/target`, "POST", { line_key: lineKey, reason });
+  await expectOk(res, "POST spec change target");
+}
+
 // ------------------------------------------------------------------
 // Backlog item 2: the "about this repository" sidebar.
 // ------------------------------------------------------------------

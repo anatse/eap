@@ -10,6 +10,7 @@ import {
   type SpecChangeSummaryInfo,
   type SpecChangeTasks,
   adoptSpecChange,
+  confirmSpecChangeTarget,
   getSpecChangeAdoptionPreview,
 } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -52,6 +53,7 @@ export function AdoptionPreview({
   const [applied, setApplied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
+  const [targetReason, setTargetReason] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -97,6 +99,24 @@ export function AdoptionPreview({
     }
   }
 
+  // D-02: the owner's decision is a separate fact from the historical target.
+  // The primary line is the one execution already uses, so it is the line this
+  // panel can confirm without asking which branch execution should follow.
+  async function confirmPrimaryLine() {
+    setBusy(true);
+    setApplied(false);
+    setError(null);
+    try {
+      await confirmSpecChangeTarget(systemId, change.slug, "main", targetReason.trim());
+      setTargetReason("");
+      setRevision((v) => v + 1);
+    } catch (e) {
+      note(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div data-testid="adoption-preview" className="rounded-lg border p-3">
       <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -118,6 +138,30 @@ export function AdoptionPreview({
         <div className="flex flex-col gap-2 text-xs">
           <IdentityLine identity={preview.identity} />
           <Blockers blockers={blockers} />
+          {blockers.some((blocker) => blocker.code === "uncertain_target") && (
+            <div data-testid="adoption-confirm-target" className="flex flex-col gap-1.5 rounded-md border px-2.5 py-2">
+              <span className="font-medium">{t("repo_spec_page.adoption_preview.confirm_target_title")}</span>
+              <span className="text-muted-foreground">{t("repo_spec_page.adoption_preview.confirm_target_hint")}</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={targetReason}
+                  onChange={(event) => setTargetReason(event.target.value)}
+                  placeholder={t("repo_spec_page.adoption_preview.confirm_target_reason")}
+                  className="min-w-0 flex-1 rounded border bg-background px-2 py-1 text-xs"
+                  aria-label={t("repo_spec_page.adoption_preview.confirm_target_reason")}
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  data-testid="adoption-confirm-primary"
+                  disabled={busy || targetReason.trim() === ""}
+                  onClick={() => void confirmPrimaryLine()}
+                >
+                  {t("repo_spec_page.adoption_preview.confirm_primary")}
+                </Button>
+              </div>
+            </div>
+          )}
           <Plan plan={preview.plan} repoId={preview.repo_id} />
           <div className="flex items-center gap-2">
             <Button
