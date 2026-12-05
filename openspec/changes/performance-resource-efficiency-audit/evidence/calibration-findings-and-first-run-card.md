@@ -342,3 +342,48 @@ benchmark deployment) и benchmark-only assignment на repo.
 **run не запускается** (блокер назван).
 
 
+
+## 12. Benchmark environment setup + dispatch attempt (showcase-session-auth)
+
+Owner: benchmark repo = `showcase-session-auth` (`d3b25498-a149-4f0c-a2bb-812f52cc2573`),
+repo head `dae69aa461e1cd8c9ed1ea199c014219937d40b6`. Fixture: `src/auth/session.rs`
+stub `is_valid(_expires,_now)->true`; REQ-AUTH-001 requires rejecting expired
+sessions; independent oracle `.platform/verify.yaml`.
+
+**Создано (org `71bfb26b…`, изолированно, существующие не менялись):**
+- deployment `bench-calib-deepseek-v4-flash` (id `35d1dfe1…`, v2, enabled,
+  provider `deepseek`, model `deepseek-v4.1-flash-1017`, `token_limit=1 000 000`,
+  `token_window_seconds=3600`, `max_output_tokens=16000`, `output_cap=max_tokens`);
+  **Verify пройден** (model_listed, streaming 10 chunks, tool_call), usage
+  303 input + 37 output. Предупреждение verify: «режим квоты приблизительный;
+  оценка input и поддержка output cap провайдером не подтверждены; размер
+  перерасхода не гарантируется».
+- profile `bench-calib-coding` (id `80588704…`, v1): image `mwa-loc`, ready,
+  `max_attempts=1`, `deadline_seconds=1800`, `max_model_rounds=32`,
+  `max_tool_calls=256`, `advisor_deployment=null` (advisor off — нет advisor-escape),
+  caps `[mvp, managed-agent-execution]`.
+- runtime `bench-calib-coding-runtime` (`61da5e21…`, v1): role coding, priority 200,
+  deployment `bench-calib-deepseek-v4-flash`, profile v1, max_concurrency 1.
+- assignment `bench-calib-allow-repository-showcase` (`d08eb04a…`, v1): scope repo
+  `d3b25498…`, effect allow, enabled, profile v1.
+- profile подтверждён в `list_agent_profiles` с runtime+assignment.
+
+**Trigger:** операция `00e07bc5…` + task `e5a11858-4e37-42a7-be9d-051110db5664`
+в showcase (Implement session expiry per REQ-AUTH-001).
+
+**БЛОКЕР:** task остаётся `open`, run **не создан** (runs for task = 0; последний
+managed run в showcase — 2026-12-04T16:14Z). Managed controller **не диспатчит**
+(вероятно, не работает после рестарта сервера 2026-12-05T14:52Z). Согласно working
+agreement, перезапуск общего runtime — за владельцем; агент его не перезапускает.
+Пока контроллер не поднят — managed run выполнить нельзя (конкретный блокер).
+
+**Историческое (реальная managed-эффективность на showcase, 30 runs):**
+большинство — `failed`, причина `test_not_red`: «the evidence test <имя> was green
+before the edit, not red» и «the write_test stage named no evidence test».
+Journal failed-run показывает реальные правки (`src/lib.rs`, `Cargo.lock`) и
+`cargo test --lib <имя>`. Т.е. managed coding harness требует **red-тест как
+evidence** (prove_red), и агент его не обеспечивает (выбирает уже-зелёный/несуществующий
+тест либо не называет). Есть также `completed_with_merge_request` и `waiting_human`
+(риск). Классификация: COMPLETION_PROTOCOL / TASK_DEFINITION / HARNESS_LOOP;
+уровень — PROBABLE (по summary+journal). Это прямая причина наблюдения владельца
+«большинство managed-прогонов неуспешны».

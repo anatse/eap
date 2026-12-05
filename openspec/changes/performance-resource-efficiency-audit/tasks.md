@@ -406,5 +406,19 @@ stop-loss).
   (`ensure_system_for_repository` только регистрирует существующий). Нужен benchmark-
   репозиторий от владельца (UI/REST POST /repos) или явное указание существующего
   не-production репо (showcase-session-auth уже с assignment). До этого run не запускается.
+- [x] 19.15 Owner: benchmark repo = `showcase-session-auth` (`d3b25498…`), head
+  `dae69aa…`. Fixture: `src/auth/session.rs` stub `is_valid()->true`; REQ-AUTH-001.
+- [x] 19.16 Создан изолированный benchmark env (org `71bfb26b…`, существующие не менялись):
+  deployment `bench-calib-deepseek-v4-flash` (token_limit 1 000 000, window 3600,
+  max_output_tokens 16000, verify PASS, usage 303/37); profile `bench-calib-coding`
+  (max_attempts 1, deadline 1800, advisor off); runtime priority 200; assignment
+  на showcase. Token budget технически обеспечен (per-deployment window 1M).
+- [x] 19.17 Создан task `e5a11858…` в showcase. **БЛОКЕР:** managed controller не
+  диспатчит (run не создан; последний managed run 2026-12-04). Перезапуск runtime —
+  за владельцем. Managed run не выполнен.
+- [x] 19.18 Историческое finding (30 managed runs showcase): большинство failed с
+  `test_not_red` («evidence test … was green before the edit» / «write_test stage
+  named no evidence test») — COMPLETION_PROTOCOL/TASK_DEFINITION/HARNESS_LOOP,
+  PROBABLE. Это причина наблюдения владельца «большинство managed-прогонов неуспешны».
 
 
