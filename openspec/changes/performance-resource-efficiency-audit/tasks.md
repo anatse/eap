@@ -392,6 +392,39 @@ stop-loss).
 - [ ] 19.10 Один платный managed Coding run — HOLD до: выбора варианта (A/B/C),
   тарифа для денежного потолка, согласования реальных лимитов, финального Owner GO.
 
+## 20. Dispatch & Harness Failure Analysis (Owner GO)
+
+- [x] 20.1 Безопасность: task `e5a11858` переведена в `in_progress` (claimed) через
+  `claim_task` → не в open-списке, авто-dispatch исключён. `cancel_task` требует
+  человека (Owner Action). Конфигурация benchmark сохранена.
+- [x] 20.2 Причина отсутствия dispatch — CONFIRMED: dispatch-offer SQL требует
+  skill tag `coding`/`explore`/`propose`/`agent:*`/`product-process-profile:*`;
+  у задачи `skill_tags` пусты → никогда не предлагалась. Это первый несостоявшийся
+  переход (eligibility), не controller liveness, не admission, не Job.
+- [x] 20.3 Минимальная read-only диагностика controller для владельца (namespace
+  `platform-dev`, deploy `agent-controller`, /healthz, env ENABLED/MODE/interval/
+  Kafka/бase URL; лидер-выборы через DB-аренды) — в evidence §2.
+- [x] 20.4 Статистика 30 showcase managed runs: 2 completed_with_MR, 11 waiting_human
+  (риск, не провал), 9 test_not_red, 5 recovery Job failed, 1 needs_clarification,
+  2 cancelled. Не экстраполировать; негативные тесты ≠ неудача агента.
+- [x] 20.5 Реальные test_not_red: «evidence test X was green before the edit» (7),
+  «write_test stage named no evidence test» (2); журнал — реальные правки + cargo test.
+- [x] 20.6 Карта Write Test/Prove Red (15 вопросов) — evidence §5. Red→green инвариант
+  сохранён; harness корректно отклоняет некачественный result.
+- [x] 20.7 Причины отказов с evidence/уверенностью: MODEL_CAPABILITY/instruction
+  (PROBABLE), TASK_DEFINITION (CONFIRMED), ENVIRONMENT_FAILURE recovery Job
+  (CONFIRMED), waiting_human (риск-гейт, CONFIRMED).
+- [x] 20.8 T1 fixture пригоден (showcase session-auth; baseline red по инспекции;
+  oracle `.platform/verify.yaml` отделён от evidence-теста; команды
+  `cargo test -p agent-showcase <name> -- --exact`). D2 сохранён для след. уровня.
+- [x] 20.9 T1 = Managed Coding without Advisor; benchmark-профиль отличается от
+  штатного (advisor off, max_attempts 1, image mwa-loc) — не эквивалентен.
+- [x] 20.10 Token budget: строгий stop-loss НЕ доказан (verify: приблизительная
+  квота, output cap провайдером не подтверждён; settle может превысить резерв).
+  Остаточный риск + варианты ограничения — evidence §9. Paid run HOLD.
+- [ ] 20.11 Минимальное действие для первого run: решение по остаточному риску бюджета;
+  создать dispatch-задачу со skill_tags ["coding"], open, без intent; capture-during-run.
+
 - [x] 19.13 Token budget feasibility (owner: 1M total, 1 attempt, 1800s): per-run
   token budget в платформе НЕТ; бюджет — per-deployment token window
   (`token_limit`+`token_window_seconds`). У существующих deepseek-деплойментов
