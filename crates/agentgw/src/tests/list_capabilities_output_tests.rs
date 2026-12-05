@@ -13,6 +13,7 @@
             line_ref: None,
             last_good_sha: None,
             parse_error: None,
+        line_ref: None,
             system_registration_out_of_date: false,
             capabilities: vec![CapabilitySummary {
                 key: "agent-work-continuity".to_string(),

@@ -247,9 +247,9 @@ pub struct BrowsingLineQuery {
     pub line_key: Option<String>,
 }
 
-fn check_line_version(sha: &common::Oid, expected: Option<&str>) -> Result<(), Response> {
+fn check_line_version(sha: &common::Oid, expected: Option<&str>) -> Result<(), Box<Response>> {
     if expected.is_some_and(|expected| expected != sha.to_string()) {
-        return Err((StatusCode::CONFLICT, "selected branch moved since this view was loaded; refresh the line view").into_response());
+        return Err(Box::new((StatusCode::CONFLICT, "selected branch moved since this view was loaded; refresh the line view").into_response()));
     }
     Ok(())
 }
@@ -259,37 +259,37 @@ pub(crate) async fn resolve_line_ref(
     state: &AppState,
     repo_id: RepoId,
     rref: &str,
-) -> Result<common::Oid, Response> {
+) -> Result<common::Oid, Box<Response>> {
     if !rref.starts_with("refs/heads/") || rref.len() == "refs/heads/".len() {
-        return Err((
+        return Err(Box::new((
             StatusCode::BAD_REQUEST,
             "line ref must be a full refs/heads/... name",
         )
-            .into_response());
+            .into_response()));
     }
     let refs = state
         .git_backend
         .list_refs(repo_id)
         .await
-        .map_err(|error| {
+        .map_err(|error| Box::new({
             tracing::error!(%error, %repo_id, "failed to list refs for line-aware OpenSpec read");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "failed to resolve selected branch",
             )
                 .into_response()
-        })?;
+        }))?;
     refs.into_iter()
         .find(|candidate| candidate.name == rref)
         .map(|candidate| candidate.target)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "selected branch does not exist").into_response())
+        .ok_or_else(|| Box::new((StatusCode::NOT_FOUND, "selected branch does not exist").into_response()))
 }
 
 async fn selected_spec_source(
     state: &AppState,
     headers: &HeaderMap,
     repo_id: RepoId,
-) -> Result<(RepoId, Option<Uuid>), Response> {
+) -> Result<(RepoId, Option<Uuid>), Box<Response>> {
     let memberships = state
         .system_repositories
         .list_for_repo(repo_id)
@@ -328,11 +328,11 @@ async fn selected_spec_source(
                 })?;
             Ok((spec_repo, Some(system_id.as_uuid())))
         }
-        _ => Err((
+        _ => Err(Box::new((
             StatusCode::CONFLICT,
             "repository belongs to multiple Systems; selected spec source is ambiguous",
         )
-            .into_response()),
+            .into_response())),
     }
 }
 
@@ -340,7 +340,7 @@ async fn parse_specs_at(
     state: &AppState,
     repo_id: RepoId,
     sha: &common::Oid,
-) -> Result<Vec<spec::Capability>, Response> {
+) -> Result<Vec<spec::Capability>, Box<Response>> {
     let entries = state
         .git_backend
         .list_tree(repo_id, sha.clone(), "openspec/specs")
@@ -995,16 +995,16 @@ pub async fn get_spec(
         let (source_repo_id, system_id) =
             match selected_spec_source(&state, &headers, repo_id).await {
                 Ok(value) => value,
-                Err(response) => return response,
+                Err(response) => return *response,
             };
         let sha = match resolve_line_ref(&state, source_repo_id, rref).await {
             Ok(sha) => sha,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
-        if let Err(response) = check_line_version(&sha, query.source_sha.as_deref()) { return response; }
+        if let Err(response) = check_line_version(&sha, query.source_sha.as_deref()) { return *response; }
         let parsed = match parse_specs_at(&state, source_repo_id, &sha).await {
             Ok(value) => value,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
         return Json(SpecResponse {
             source_sha: sha.to_string(),
@@ -1582,16 +1582,16 @@ pub async fn get_spec_capability(
     if let Some(rref) = query.rref.as_deref() {
         let (source_repo_id, _) = match selected_spec_source(&state, &headers, repo_id).await {
             Ok(value) => value,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
         let sha = match resolve_line_ref(&state, source_repo_id, rref).await {
             Ok(sha) => sha,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
-        if let Err(response) = check_line_version(&sha, query.source_sha.as_deref()) { return response; }
+        if let Err(response) = check_line_version(&sha, query.source_sha.as_deref()) { return *response; }
         let parsed = match parse_specs_at(&state, source_repo_id, &sha).await {
             Ok(value) => value,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
         let Some(capability) = parsed.iter().find(|capability| capability.id == key) else {
             return (
@@ -1667,16 +1667,16 @@ pub async fn get_spec_requirement(
     if let Some(rref) = query.rref.as_deref() {
         let (source_repo_id, _) = match selected_spec_source(&state, &headers, repo_id).await {
             Ok(value) => value,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
         let sha = match resolve_line_ref(&state, source_repo_id, rref).await {
             Ok(sha) => sha,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
-        if let Err(response) = check_line_version(&sha, query.source_sha.as_deref()) { return response; }
+        if let Err(response) = check_line_version(&sha, query.source_sha.as_deref()) { return *response; }
         let parsed = match parse_specs_at(&state, source_repo_id, &sha).await {
             Ok(value) => value,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
         let found = parsed.iter().find_map(|c| {
             c.requirements
@@ -1766,14 +1766,14 @@ pub async fn get_spec_changes(State(state): State<AppState>, headers: HeaderMap,
         let Some(spec_repo) = members.iter().find(|member| member.role == SystemRepositoryRole::Spec).map(|member| member.repo_id) else {
             return (StatusCode::NOT_FOUND, "System has no SPEC repository").into_response();
         };
-        let line_sha = match resolve_line_ref(&state, spec_repo, line_ref).await { Ok(sha) => sha, Err(response) => return response };
-        if let Err(response) = check_line_version(&line_sha, query.source_sha.as_deref()) { return response; }
-        let line_changes = match parse_line_changes(&state, spec_repo, &line_sha).await { Ok(changes) => changes, Err(response) => return response };
+        let line_sha = match resolve_line_ref(&state, spec_repo, line_ref).await { Ok(sha) => sha, Err(response) => return *response };
+        if let Err(response) = check_line_version(&line_sha, query.source_sha.as_deref()) { return *response; }
+        let line_changes = match parse_line_changes(&state, spec_repo, &line_sha).await { Ok(changes) => changes, Err(response) => return *response };
         let default_changes = match state.git_backend.resolve_head(spec_repo).await {
             Ok(Some(branch)) => match resolve_line_ref(&state, spec_repo, &format!("refs/heads/{}", branch.trim_start_matches("refs/heads/"))).await {
-                Ok(sha) if sha != line_sha => match parse_line_changes(&state, spec_repo, &sha).await { Ok(changes) => changes, Err(response) => return response },
+                Ok(sha) if sha != line_sha => match parse_line_changes(&state, spec_repo, &sha).await { Ok(changes) => changes, Err(response) => return *response },
                 Ok(_) => line_changes.clone(),
-                Err(response) => return response,
+                Err(response) => return *response,
             },
             Ok(None) => Vec::new(),
             Err(error) => return error_response(error),
@@ -1794,15 +1794,15 @@ pub async fn get_spec_changes(State(state): State<AppState>, headers: HeaderMap,
     }
 }
 
-async fn parse_line_changes(state: &AppState, repo_id: RepoId, sha: &common::Oid) -> Result<Vec<spec::ParsedChangeInput>, Response> {
+async fn parse_line_changes(state: &AppState, repo_id: RepoId, sha: &common::Oid) -> Result<Vec<spec::ParsedChangeInput>, Box<Response>> {
     let entries = state.git_backend.list_tree(repo_id, sha.clone(), "openspec/changes").await
         .map_err(|error| { tracing::error!(%error, %repo_id, %sha, "failed to read selected OpenSpec changes"); (StatusCode::INTERNAL_SERVER_ERROR, "failed to read selected OpenSpec changes").into_response() })?
         .unwrap_or_default();
     let deps = crate::spec_import::SpecImportDeps { git_backend: state.git_backend.clone(), system_repositories: state.system_repositories.clone(), metadata: state.metadata.clone(), model_catalog: state.model_catalog.clone(), store: state.spec.as_ref().clone() };
-    crate::spec_import::parse_changes_tree(&deps, repo_id, sha, entries, &sha.to_string()).await.map_err(|error| match error {
+    crate::spec_import::parse_changes_tree(&deps, repo_id, sha, entries, &sha.to_string()).await.map_err(|error| Box::new(match error {
         crate::spec_import::ChangesReadError::Retry(_) => (StatusCode::INTERNAL_SERVER_ERROR, "failed to read selected OpenSpec change files").into_response(),
         crate::spec_import::ChangesReadError::ParseFailed(detail) => (StatusCode::UNPROCESSABLE_ENTITY, detail).into_response(),
-    })
+    }))
 }
 
 /// `GET /systems/{id}/spec/changes/{slug}` — one change by its stable slug,
@@ -1819,9 +1819,9 @@ pub async fn get_spec_change(State(state): State<AppState>, headers: HeaderMap, 
         let Some(spec_repo) = members.iter().find(|member| member.role == SystemRepositoryRole::Spec).map(|member| member.repo_id) else {
             return (StatusCode::NOT_FOUND, "System has no SPEC repository").into_response();
         };
-        let sha = match resolve_line_ref(&state, spec_repo, line_ref).await { Ok(sha) => sha, Err(response) => return response };
-        if let Err(response) = check_line_version(&sha, query.source_sha.as_deref()) { return response; }
-        let changes = match parse_line_changes(&state, spec_repo, &sha).await { Ok(changes) => changes, Err(response) => return response };
+        let sha = match resolve_line_ref(&state, spec_repo, line_ref).await { Ok(sha) => sha, Err(response) => return *response };
+        if let Err(response) = check_line_version(&sha, query.source_sha.as_deref()) { return *response; }
+        let changes = match parse_line_changes(&state, spec_repo, &sha).await { Ok(changes) => changes, Err(response) => return *response };
         let Some(change) = changes.into_iter().find(|change| change.slug == slug) else { return (StatusCode::NOT_FOUND, "no such change on selected line").into_response() };
         return Json(SpecChangeResponse {
             source_repo_id: spec_repo.as_uuid(), slug: change.slug, title: change.title, proposal: change.proposal,

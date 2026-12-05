@@ -384,6 +384,9 @@ export interface MrDiff {
   /// itself is always complete, so this is the only way to tell "nothing
   /// more changed" apart from "the backend stopped paying for content."
   truncated: boolean;
+  /// Content is loaded for a window of files; the offset of the next window,
+  /// `null` when the whole list is covered.
+  next_offset?: number | null;
 }
 
 /// `GET /repos/{id}/commits/{sha}/diff` (UI-2d) -- a single commit's own
@@ -2212,8 +2215,9 @@ export async function rerunMergeRequestVerification(repoId: string, mrId: string
 /// throws `MergeFailureError` instead of the generic HTTP-status message
 /// `expectOk` would otherwise produce, so a caller can show the real
 /// files or the blocking merge request rather than just "request failed".
-export async function mergeMergeRequest(repoId: string, mrId: string): Promise<MergeRequestInfo> {
-  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/merge`, "POST");
+export async function mergeMergeRequest(repoId: string, mrId: string, deleteSourceBranch = false): Promise<MergeRequestInfo> {
+  const qs = deleteSourceBranch ? "?delete_source_branch=true" : "";
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/merge${qs}`, "POST");
   if (res.status === 409) {
     const text = await res.text().catch(() => "");
     const body = text ? ((): MergeFailureBody | null => { try { return JSON.parse(text) as MergeFailureBody; } catch { return null; } })() : null;
@@ -2270,8 +2274,9 @@ export async function removeRequestedReviewer(repoId: string, mrId: string, subj
 
 /// `GET /repos/{id}/merge-requests/{mrId}/diff` (UI-4a) -- the real diff
 /// content between this MR's target and source tips.
-export async function getMrDiff(repoId: string, mrId: string): Promise<MrDiff> {
-  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/diff`), "GET diff");
+export async function getMrDiff(repoId: string, mrId: string, offset = 0, limit = 50): Promise<MrDiff> {
+  const qs = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/diff?${qs}`), "GET diff");
   return (await res.json()) as MrDiff;
 }
 

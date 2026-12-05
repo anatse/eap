@@ -623,6 +623,7 @@ TWO (unrelated to feature)
         let (status, diff) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/diff")).await;
         assert_eq!(status, StatusCode::OK, "{diff}");
         assert_eq!(diff["truncated"], true, "an MR diff over budget must say so at the top level: {diff}");
+        assert_eq!(diff["next_offset"], serde_json::Value::Null, "two files fit the default page: {diff}");
         let files = diff["files"].as_array().unwrap();
         let paths: Vec<&str> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
         assert_eq!(paths.len(), 2, "the changed-path list must stay complete regardless of the budget: {paths:?}");
@@ -633,6 +634,11 @@ TWO (unrelated to feature)
         let small = files.iter().find(|f| f["path"] == "small.txt").unwrap();
         assert_eq!(small["truncated"], false, "a file that fit the budget must not be marked truncated: {small}");
         assert!(!small["hunks"].as_array().unwrap().is_empty(), "a file that fit the budget must carry its real hunks: {small}");
+
+        let (status, page) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/diff?offset=0&limit=1")).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["files"].as_array().unwrap().len(), 2, "a page still carries the complete path list: {page}");
+        assert_eq!(page["next_offset"], 1, "the next window starts after the one file whose content was loaded: {page}");
 
         // Same diff, over MCP -- this task's own named trap is REST
         // truncating while the MCP tool keeps returning everything.

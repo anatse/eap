@@ -456,6 +456,12 @@ pub trait GitBackend: Send + Sync {
     /// path is always returned, with [`FileChange::truncated`] marking the
     /// ones whose content was skipped.
     async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid, budget: DiffBudget) -> Result<TreeDiff>;
+    /// Like [`GitBackend::diff_tree`], but reads blob content only for the
+    /// `[offset, offset + limit)` window of changed files. The file list is
+    /// complete on every call and the window is stable, so a UI can load a
+    /// large diff page by page instead of one request per file: each call opens
+    /// the repository once and walks the tree once, never N+1.
+    async fn diff_tree_page(&self, id: RepoId, from: Oid, to: Oid, budget: DiffBudget, offset: usize, limit: usize) -> Result<TreeDiff>;
     /// REQ-OPS-011: the composition of a diff — changed paths, their kind,
     /// and old/new oids, including rename/copy detection — without building
     /// line hunks or reading any blob content. Not the same as calling
@@ -531,6 +537,12 @@ pub trait GitBackend: Send + Sync {
     /// indexer upserts each row independently, so order is not a
     /// correctness property this method needs to guarantee.
     async fn commit_log(&self, id: RepoId, exclude: Option<Oid>, include: Oid) -> Result<Vec<CommitInfo>>;
+    /// Counts `ahead`/`behind` for many tips against one base, opening the
+    /// repository once and decoding no commit metadata. The branch list used to
+    /// call `commit_log` twice per branch, which re-opened the repository and
+    /// loaded every commit's author, committer and message just to count them;
+    /// that made a large branch list take seconds.
+    async fn branch_divergence(&self, id: RepoId, base: Oid, tips: Vec<Oid>) -> Result<Vec<(i64, i64)>>;
     /// Implemented for UI-2a (`tasks/ui-workstream.md`) — a real page of
     /// history for a commit-list UI, not `commit_log`'s own "the entire
     /// range" shape. Walks from `start` (inclusive) newest-first by commit

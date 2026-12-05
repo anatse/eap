@@ -229,7 +229,7 @@ pub async fn get_architecture(
         }
         let sha = match crate::spec_api::resolve_line_ref(&state, repo_id, line_ref).await {
             Ok(sha) => sha,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
         let bytes = match state
             .git_backend
@@ -290,10 +290,10 @@ pub async fn get_architecture(
         }
     };
 
-    if query.line_ref.is_none() {
-        if let Err(response) = authorize_shape(&state, &claims, repo_id, stored.org_id).await {
-            return response;
-        }
+    if query.line_ref.is_none()
+        && let Err(response) = authorize_shape(&state, &claims, repo_id, stored.org_id).await
+    {
+        return response;
     }
 
     let mut elements = Vec::with_capacity(stored.model.elements.len());
@@ -369,7 +369,7 @@ pub async fn get_architecture(
         .await
         {
             Ok(v) => v,
-            Err(response) => return response,
+            Err(response) => return *response,
         }
     } else {
         match environment_responses(&state, &claims, repo_id).await {
@@ -439,7 +439,7 @@ async fn selected_environment_responses(
     model: &architecture::Model,
     line_ref: &str,
     declaring_sha: &str,
-) -> Result<Vec<EnvironmentResponse>, Response> {
+) -> Result<Vec<EnvironmentResponse>, Box<Response>> {
     let mut result = Vec::new();
     for env in &model.environments {
         let mut sources = Vec::new();
@@ -529,11 +529,11 @@ async fn selected_environment_responses(
                 .map_err(error_response)?
                 .is_none()
             {
-                return Err((
+                return Err(Box::new((
                     StatusCode::NOT_FOUND,
                     "architecture source file is missing at selected ref",
                 )
-                    .into_response());
+                    .into_response()));
             }
             let repo_name = if target_repo == declaring_repo {
                 None

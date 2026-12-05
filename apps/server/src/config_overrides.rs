@@ -77,6 +77,24 @@ pub(crate) async fn apply_config(state: &mut AppState, cfg: &AppConfig, keycloak
     )
     .unwrap_or_else(|error| panic!("invalid Agent Run allowed-path configuration: {error}"));
     state.agent_run_grant_ttl_seconds = cfg.agent_run_grant_ttl_seconds;
+    tracing::info!(
+        max_artifacts = cfg.checkpoint_max_artifacts,
+        max_artifact_bytes = cfg.checkpoint_max_artifact_bytes,
+        max_total_bytes = cfg.checkpoint_max_total_bytes,
+        download_url_ttl_seconds = cfg.checkpoint_download_url_ttl_seconds,
+        retention_days = cfg.checkpoint_retention_days,
+        continuation_pack_max_bytes = cfg.continuation_pack_max_bytes,
+        "effective checkpoint limits"
+    );
+    state.mr_diff_max_content_bytes = cfg.mr_diff_max_content_bytes;
+    state.checkpoint_limits = crate::agent_checkpoints::CheckpointLimits {
+        max_artifacts: cfg.checkpoint_max_artifacts,
+        max_artifact_bytes: cfg.checkpoint_max_artifact_bytes,
+        max_checkpoint_bytes: cfg.checkpoint_max_total_bytes,
+        download_url_ttl: std::time::Duration::from_secs(cfg.checkpoint_download_url_ttl_seconds),
+        retention_days: cfg.checkpoint_retention_days,
+        max_continuation_pack_bytes: cfg.continuation_pack_max_bytes,
+    };
     // The state builder is shared by a large test fixture set and keeps a
     // conservative lazy default. Production boot replaces only this cheap
     // wrapper before any consumer can call `embed()`, applying the

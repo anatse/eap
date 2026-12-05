@@ -1,0 +1,20 @@
+{
+  "version": "v1",
+  "cases": [
+    {
+      "id": "unchecked-parse-result",
+      "diff": "diff --git a/src/config.rs b/src/config.rs\n+let config = parse(input).unwrap_or_default();",
+      "expected_findings": [
+        {"file": "src/config.rs", "category": "correctness", "title": "Parse errors are silently discarded"}
+      ]
+    },
+    {
+      "id": "missing-boundary-test",
+      "diff": "diff --git a/src/range.rs b/src/range.rs\n+if offset <= data.len() { read(data, offset) }",
+      "expected_findings": [
+        {"file": "src/range.rs", "category": "correctness", "title": "Boundary permits an out-of-range read"},
+        {"file": "src/range.rs", "category": "tests", "title": "No test covers the end boundary"}
+      ]
+    }
+  ]
+}

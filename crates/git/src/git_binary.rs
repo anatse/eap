@@ -832,9 +832,21 @@ fn text_hunks(old_data: &[u8], new_data: &[u8]) -> Vec<DiffHunk> {
 /// Every branch below checks the cost *from the object header* first and
 /// returns a path-only `FileChange` when it does not fit, so content that
 /// exceeds the budget is never read, not read-and-discarded.
-fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff::ChangeDetached, remaining: &mut u64) -> Result<Option<FileChange>> {
+fn file_change_from_gix(repo: &gix::Repository, change: gix::object::tree::diff::ChangeDetached, remaining: &mut u64, read_content: bool) -> Result<Option<FileChange>> {
     use gix::bstr::ByteSlice;
     use gix::object::tree::diff::ChangeDetached;
+
+    if !read_content {
+        return Ok(path_change_from_gix(change)?.map(|path_change| FileChange {
+            path: path_change.path,
+            kind: path_change.kind,
+            old_oid: path_change.old_oid,
+            new_oid: path_change.new_oid,
+            is_binary: false,
+            hunks: Vec::new(),
+            truncated: true,
+        }));
+    }
 
     match &change {
         ChangeDetached::Addition { entry_mode, .. } | ChangeDetached::Deletion { entry_mode, .. } | ChangeDetached::Modification { entry_mode, .. } => {
@@ -1033,6 +1045,7 @@ fn walk_commits_newest_first(repo: &gix::Repository, starts: Vec<gix::ObjectId>,
     }
 
     Ok(commits)
+
 }
 
 #[async_trait]
@@ -1242,27 +1255,11 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
     /// uniformly), so a caller diffing two commits doesn't need to resolve
     /// trees itself first.
     async fn diff_tree(&self, id: RepoId, from: Oid, to: Oid, budget: DiffBudget) -> Result<TreeDiff> {
-        let dir = self.storage.repo_dir(id);
-        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+        diff_tree_window(self, id, from, to, budget, 0, usize::MAX).await
+    }
 
-        let from_tree = resolve_to_tree(&repo, &from)?;
-        let to_tree = resolve_to_tree(&repo, &to)?;
-
-        let changes = repo
-            .diff_tree_to_tree(Some(&from_tree), Some(&to_tree), None)
-            .map_err(|e| Error::Other(format!("tree diff between {from} and {to} failed: {e}")))?;
-
-        let mut files = Vec::with_capacity(changes.len());
-        let mut remaining = budget.max_content_bytes;
-        let mut truncated = false;
-        for change in changes {
-            if let Some(file) = file_change_from_gix(&repo, change, &mut remaining)? {
-                truncated |= file.truncated;
-                files.push(file);
-            }
-        }
-
-        Ok(TreeDiff { files, truncated })
+    async fn diff_tree_page(&self, id: RepoId, from: Oid, to: Oid, budget: DiffBudget, offset: usize, limit: usize) -> Result<TreeDiff> {
+        diff_tree_window(self, id, from, to, budget, offset, limit).await
     }
 
     /// REQ-OPS-011. Same tree-diff walk `diff_tree` uses, but
@@ -1437,6 +1434,24 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         }
 
         Ok(commits)
+    }
+
+    async fn branch_divergence(&self, id: RepoId, base: Oid, tips: Vec<Oid>) -> Result<Vec<(i64, i64)>> {
+        let dir = self.storage.repo_dir(id);
+        let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+        let base_id = gix::ObjectId::from_hex(base.as_str().as_bytes()).map_err(|e| Error::InvalidInput(format!("invalid oid {base}: {e}")))?;
+        let mut counts = Vec::with_capacity(tips.len());
+        for tip in tips {
+            let tip_id = gix::ObjectId::from_hex(tip.as_str().as_bytes()).map_err(|e| Error::InvalidInput(format!("invalid oid {tip}: {e}")))?;
+            let ahead = repo.rev_walk([tip_id]).with_hidden([base_id]).all()
+                .map_err(|e| Error::Other(format!("failed to walk ahead of {tip}: {e}")))?
+                .count() as i64;
+            let behind = repo.rev_walk([base_id]).with_hidden([tip_id]).all()
+                .map_err(|e| Error::Other(format!("failed to walk behind {tip}: {e}")))?
+                .count() as i64;
+            counts.push((ahead, behind));
+        }
+        Ok(counts)
     }
 
     async fn commit_log_page(&self, id: RepoId, start: Oid, limit: usize) -> Result<Vec<CommitInfo>> {
@@ -2210,6 +2225,43 @@ async fn is_ancestor(git_binary: &std::path::Path, dir: &std::path::Path, ancest
     }
 }
 
+
+async fn diff_tree_window<S: RepositoryStorage>(
+    backend: &GitBinaryBackend<S>,
+    id: RepoId,
+    from: Oid,
+    to: Oid,
+    budget: DiffBudget,
+    offset: usize,
+    limit: usize,
+) -> Result<TreeDiff> {
+    let dir = backend.storage.repo_dir(id);
+    let repo = gix::open(&dir).map_err(|e| Error::Other(format!("gix failed to open {}: {e}", dir.display())))?;
+
+    let from_tree = resolve_to_tree(&repo, &from)?;
+    let to_tree = resolve_to_tree(&repo, &to)?;
+
+    let changes = repo
+        .diff_tree_to_tree(Some(&from_tree), Some(&to_tree), None)
+        .map_err(|e| Error::Other(format!("tree diff between {from} and {to} failed: {e}")))?;
+
+    let end = offset.saturating_add(limit);
+    let mut files = Vec::with_capacity(changes.len());
+    let mut remaining = budget.max_content_bytes;
+    let mut truncated = false;
+    let mut index = 0usize;
+    for change in changes {
+        let in_window = index >= offset && index < end;
+        if let Some(file) = file_change_from_gix(&repo, change, &mut remaining, in_window)? {
+            truncated |= file.truncated;
+            files.push(file);
+            index += 1;
+        }
+    }
+
+    Ok(TreeDiff { files, truncated })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2439,6 +2491,45 @@ mod tests {
             .unwrap();
         let expected = String::from_utf8_lossy(&output.stdout).trim().to_string();
         assert_eq!(refs[0].target.as_str(), expected);
+    }
+
+    #[tokio::test]
+    async fn branch_divergence_matches_the_full_commit_log_it_replaces() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        run_git(&["init", "--initial-branch=main"], work.path()).await;
+        run_git(&["config", "user.email", "test@example.com"], work.path()).await;
+        run_git(&["config", "user.name", "Test"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"one\n").unwrap();
+        run_git(&["add", "f.txt"], work.path()).await;
+        run_git(&["commit", "-qm", "one"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+        run_git(&["checkout", "-qb", "feature"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"two\n").unwrap();
+        run_git(&["commit", "-qam", "two"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"three\n").unwrap();
+        run_git(&["commit", "-qam", "three"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "feature"], work.path()).await;
+        run_git(&["checkout", "-q", "main"], work.path()).await;
+        std::fs::write(work.path().join("f.txt"), b"main\n").unwrap();
+        run_git(&["commit", "-qam", "main"], work.path()).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], work.path()).await;
+
+        let refs = backend.list_refs(id).await.unwrap();
+        let tip = |name: &str| refs.iter().find(|r| r.name == name).unwrap().target.clone();
+        let main = tip("refs/heads/main");
+        let feature = tip("refs/heads/feature");
+        let counts = backend.branch_divergence(id, main.clone(), vec![feature.clone()]).await.unwrap();
+        let ahead = backend.commit_log(id, Some(main.clone()), feature.clone()).await.unwrap().len() as i64;
+        let behind = backend.commit_log(id, Some(feature.clone()), main.clone()).await.unwrap().len() as i64;
+        assert_eq!(counts, vec![(ahead, behind)]);
+        assert_eq!(counts[0], (2, 1), "feature has two commits main lacks, main has one feature lacks");
     }
 
     #[tokio::test]
@@ -5834,6 +5925,40 @@ mod tests {
 
         storage.synchronize(id).await.unwrap();
         assert_eq!(git_stdout(&["rev-parse", "refs/heads/main"], &dirs[0]).await, second);
+    }
+
+    #[tokio::test]
+    async fn diff_tree_page_loads_one_window_of_content_and_keeps_the_whole_list() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let bare_path = storage.repo_dir(id);
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(w.join(name), format!("{name}\n")).unwrap();
+        }
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-qm", "three files"], w).await;
+        run_git(&["push", bare_path.to_str().unwrap(), "main"], w).await;
+        let tip = Oid::new(rev_parse(w, "main").await).unwrap();
+        let empty = Oid::new(crate::EMPTY_TREE_OID.to_string()).unwrap();
+
+        let first = backend.diff_tree_page(id, empty.clone(), tip.clone(), DiffBudget::default(), 0, 1).await.unwrap();
+        let second = backend.diff_tree_page(id, empty.clone(), tip.clone(), DiffBudget::default(), 1, 1).await.unwrap();
+        assert_eq!(first.files.len(), 3, "every page carries the complete path list");
+        assert_eq!(second.files.len(), 3);
+        assert_eq!(first.files.iter().filter(|f| !f.hunks.is_empty()).count(), 1, "one window, one file's content");
+        assert_eq!(first.files.iter().filter(|f| f.truncated).count(), 2, "files outside the window are marked, not read");
+        let first_loaded = first.files.iter().find(|f| !f.hunks.is_empty()).unwrap().path.clone();
+        let second_loaded = second.files.iter().find(|f| !f.hunks.is_empty()).unwrap().path.clone();
+        assert_ne!(first_loaded, second_loaded, "the next window advances to the next file");
     }
 
 }

@@ -2478,6 +2478,99 @@
     }
   },
   {
+    "description": "Create a durable eval run and bind its versioned cases to open reviewer tasks pinned to exact profile versions; this does not create or modify merge requests",
+    "inputSchema": {
+      "$defs": {
+        "AiReviewEvalCaseInput": {
+          "properties": {
+            "agent_task_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "case_id": {
+              "type": "string"
+            },
+            "profile_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "profile_role": {
+              "type": "string"
+            },
+            "profile_version": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "case_id",
+            "profile_role",
+            "profile_id",
+            "profile_version",
+            "agent_task_id"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "cases": {
+          "items": {
+            "$ref": "#/$defs/AiReviewEvalCaseInput"
+          },
+          "type": "array"
+        },
+        "dataset_version": {
+          "type": "string"
+        },
+        "eval_run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id",
+        "eval_run_id",
+        "dataset_version",
+        "cases"
+      ],
+      "type": "object"
+    },
+    "name": "create_ai_review_eval_run",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "dataset_version": {
+          "type": "string"
+        },
+        "expected_cases": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "profile_versions": true,
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "dataset_version",
+        "expected_cases",
+        "profile_versions",
+        "status"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Persist an immutable Agent Run checkpoint and its binary artifacts in BlobStore",
     "inputSchema": {
       "$defs": {
@@ -4010,6 +4103,51 @@
     }
   },
   {
+    "description": "Store an eval report after every case is terminal; incomplete or unavailable cases keep the eval run incomplete",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "eval_run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "report": true
+      },
+      "required": [
+        "repo_id",
+        "eval_run_id",
+        "report"
+      ],
+      "type": "object"
+    },
+    "name": "finish_ai_review_eval_run",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "finished_at": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "finished_at"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Read one durable agent execution",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -4684,6 +4822,123 @@
       "required": [
         "run",
         "entries"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Read the durable cases, managed run ids, saved results and report for one AI review eval run",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "eval_run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id",
+        "eval_run_id"
+      ],
+      "type": "object"
+    },
+    "name": "get_ai_review_eval_run",
+    "outputSchema": {
+      "$defs": {
+        "AiReviewEvalCaseOutput": {
+          "properties": {
+            "agent_run_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "agent_task_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "case_id": {
+              "type": "string"
+            },
+            "cost_micros": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "latency_ms": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "profile_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "profile_role": {
+              "type": "string"
+            },
+            "profile_version": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "result": true,
+            "status": {
+              "type": "string"
+            },
+            "usage_receipts": true
+          },
+          "required": [
+            "case_id",
+            "profile_role",
+            "profile_id",
+            "profile_version",
+            "agent_task_id",
+            "status"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "cases": {
+          "items": {
+            "$ref": "#/$defs/AiReviewEvalCaseOutput"
+          },
+          "type": "array"
+        },
+        "dataset_version": {
+          "type": "string"
+        },
+        "expected_cases": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "profile_versions": true,
+        "report": true,
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "dataset_version",
+        "expected_cases",
+        "profile_versions",
+        "status",
+        "cases"
       ],
       "type": "object"
     }
@@ -14086,6 +14341,57 @@
       "required": [
         "sha",
         "checks"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Store this managed run's result for its pinned AI review eval case; eval results are isolated from merge requests and Merge Gate",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "agent_run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "result": true
+      },
+      "required": [
+        "repo_id",
+        "agent_run_id",
+        "result"
+      ],
+      "type": "object"
+    },
+    "name": "publish_ai_review_eval_result",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "case_id": {
+          "type": "string"
+        },
+        "eval_run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "profile_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "profile_version": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "eval_run_id",
+        "case_id",
+        "profile_id",
+        "profile_version"
       ],
       "type": "object"
     }

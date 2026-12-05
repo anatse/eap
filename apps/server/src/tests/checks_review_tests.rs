@@ -598,8 +598,14 @@ use super::*;
         let ids: Vec<&str> = listed.as_array().unwrap_or_else(|| panic!("{listed}")).iter().filter_map(|row| row["execution_id"].as_str()).collect();
         assert_eq!(ids, vec![bound.as_str()], "the merge request lists the validation of its own commit and not the one of main: {listed}");
 
-        let (status, merged) = post_json_as(&app, Some(&human), &format!("/repos/{repo_id}/merge-requests/{mr_merge}/merge"), serde_json::json!({})).await;
+        let (status, merged) = post_json_as(&app, Some(&human), &format!("/repos/{repo_id}/merge-requests/{mr_merge}/merge?delete_source_branch=true"), serde_json::json!({})).await;
         assert_eq!((status, merged["status"].clone()), (StatusCode::OK, serde_json::json!("merged")), "{merged}");
+        let (status, branches) = get_json_as(&app, Some(&human), &format!("/repos/{repo_id}/branches")).await;
+        assert_eq!(status, StatusCode::OK, "{branches}");
+        assert!(
+            !branches.as_array().unwrap().iter().any(|b| b["name"] == "refs/heads/bound-merge"),
+            "the merge request's own delete_source_branch flag removes the source branch server-side: {branches}"
+        );
         let status_of = |id: String| {
             let app = app.clone();
             let human = human.clone();
