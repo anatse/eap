@@ -113,6 +113,14 @@ export function DiffView({
   const loadingPages = useRef<Set<number>>(new Set());
   const [selectedPath, setSelectedPath] = useState<string | null>(diff.files[0]?.path ?? null);
   const [reloadTick, setReloadTick] = useState(0);
+  // The file tree is resizable and scrolls independently of the selected
+  // file, so a large diff's path list never pushes the content off-screen.
+  const [treeWidth, setTreeWidth] = useState(() => {
+    if (typeof window === "undefined") return 224;
+    const stored = Number(window.localStorage.getItem("mr_diff_tree_width"));
+    return Number.isFinite(stored) && stored >= 160 && stored <= 640 ? stored : 224;
+  });
+  const treeDrag = useRef<{ startX: number; startWidth: number } | null>(null);
   const allowComments = Boolean(mrId) && mrOpen;
 
   useEffect(() => {
@@ -120,6 +128,14 @@ export function DiffView({
     loadedPages.current = new Set([0]);
     loadingPages.current = new Set();
   }, [diff]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("mr_diff_tree_width", String(treeWidth));
+    } catch {
+      // A private-mode browser may refuse storage; the width still works for this view.
+    }
+  }, [treeWidth]);
 
   useEffect(() => {
     let cancelled = false;
@@ -270,11 +286,40 @@ export function DiffView({
           </AlertDescription>
         </Alert>
       )}
-      <div className="flex gap-4">
-        <div className="w-56 shrink-0 overflow-y-auto border-r pr-2">
+      <div className="flex min-h-0 gap-2 rounded-md border p-2" style={{ height: "72vh", minHeight: 320 }}>
+        <div className="shrink-0 overflow-y-auto border-r pr-2" style={{ width: treeWidth, minWidth: 160, maxWidth: 640 }}>
           <DiffFileTree files={files} selected={selectedFile.path} onSelect={setSelectedPath} />
         </div>
-        <div className="min-w-0 flex-1">
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize file list"
+          title="Drag or use the arrow keys to resize the file list"
+          tabIndex={0}
+          className="w-1.5 shrink-0 cursor-col-resize self-stretch rounded bg-border hover:bg-accent focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          onPointerDown={(event) => {
+            treeDrag.current = { startX: event.clientX, startWidth: treeWidth };
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            const drag = treeDrag.current;
+            if (!drag) return;
+            setTreeWidth(Math.min(640, Math.max(160, drag.startWidth + event.clientX - drag.startX)));
+          }}
+          onPointerUp={(event) => {
+            treeDrag.current = null;
+            event.currentTarget.releasePointerCapture(event.pointerId);
+          }}
+          onPointerCancel={() => {
+            treeDrag.current = null;
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+            event.preventDefault();
+            setTreeWidth((width) => Math.min(640, Math.max(160, width + (event.key === "ArrowRight" ? 16 : -16))));
+          }}
+        />
+        <div className="min-w-0 flex-1 overflow-y-auto pl-2">
           <FileDiffCard
             key={`${selectedFile.path}:${selectedFile.from ?? ""}`}
             repoId={repoId}
