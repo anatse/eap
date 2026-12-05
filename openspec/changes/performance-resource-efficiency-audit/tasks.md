@@ -336,4 +336,22 @@ stop-loss).
   analysis §11 (калибровочный managed run после подключения deployment). Не запускался.
 - [ ] 17.14 Следующий отчёт владельцу (10 пунктов) — формируется по завершении P0.3a.
 
+## 18. Managed Calibration Preparation — выполнено (Owner GO)
+
+- [x] 18.1 Статус MR: merged владельцем (`1c0203f1`), ветка `p0-3a-calibration-prep` от origin/master.
+- [x] 18.2 Целевой поиск managed runs: окно `list_agent_runs` упирается в 200, `offset`
+  игнорируется; 1 managed run в окне; нет в других репо; наблюдалась нестабильность
+  (OK → транзиентный 404 → выпадение из окна). Исторические managed runs вне окна
+  недоступны — см. evidence/calibration-preparation.md §2.
+- [x] 18.3 Инструкция владельцу по регистрации deployment (UI/API, без придуманных
+  элементов; ключи только в секретное поле) — calibration-preparation.md §3.
+- [x] 18.4 Диагностический Coding fixture D2 (task_line red→green на `7610c7238`) —
+  calibration-preparation.md §4.
+- [x] 18.5 План запуска — calibration-preparation.md §5.
+- [x] 18.6 Diagnostic Evidence Contract (12 пунктов, capture-during-run) — §6.
+- [x] 18.7 Предлагаемые ограничения калибровочного run — §7.
+- [x] 18.8 Lifecycle finding (abandoned_created, sweep новее базы) — §9.
+- [x] 18.9 Оставшиеся блокеры — §8.
+- [ ] 18.10 Один диагностический managed run — HOLD до Owner GO и утверждения денежного потолка.
+
 
