@@ -543,9 +543,14 @@ function RunDetail({
     await onRunsChanged();
   }
 
-  const blockingPolicy = run.status === "waiting_human"
-    ? [...(policyEvaluations ?? [])].sort((a, b) => a.created_at.localeCompare(b.created_at)).reverse().find((evaluation) => isGatedVerdict(evaluation.verdict))
-    : undefined;
+  const gatedEvaluations = run.status === "waiting_human"
+    ? [...(policyEvaluations ?? [])].sort((a, b) => a.created_at.localeCompare(b.created_at)).reverse()
+    : [];
+  // A gated evaluation stays gated after approval (its verdict is immutable;
+  // the approval is a separate row). Only an evaluation without approval_id
+  // still needs the human, so a recorded approval must not look pending.
+  const blockingPolicy = gatedEvaluations.find((evaluation) => isGatedVerdict(evaluation.verdict) && !evaluation.approval_id);
+  const approvedPolicy = gatedEvaluations.find((evaluation) => isGatedVerdict(evaluation.verdict) && evaluation.approval_id);
 
   async function approveBlockingPolicy() {
     if (!blockingPolicy) return;
@@ -602,6 +607,10 @@ function RunDetail({
                     <p className="mt-1 text-sm text-foreground">{blockingPolicy.reason}</p>
                     {blockingPolicy.requested_paths.length > 0 && <p className="mt-1 break-all font-mono text-xs text-muted-foreground">{blockingPolicy.requested_paths.join(", ")}</p>}
                   </>
+                ) : approvedPolicy ? (
+                  <p className="mt-1 text-sm text-emerald-700 dark:text-emerald-300" data-testid="policy-approval-recorded">
+                    {t("agent_activity_page.approval_recorded", { by: approvedPolicy.approved_by ?? "", at: approvedPolicy.approved_at ?? "" })}
+                  </p>
                 ) : (
                   <p className="mt-1 text-sm text-muted-foreground">
                     {policyEvaluations === null

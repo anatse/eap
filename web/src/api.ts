@@ -744,6 +744,11 @@ export interface AgentRunPolicyEvaluation {
   requested_paths: string[];
   facts_hash: string;
   created_at: string;
+  /// Set when a human already approved this evaluation; the evaluation's
+  /// `verdict` stays `human_gate`/`escalate` regardless.
+  approval_id?: string | null;
+  approved_by?: string | null;
+  approved_at?: string | null;
 }
 
 /// One `agent_run_policy_evaluation` row still awaiting a human decision,
