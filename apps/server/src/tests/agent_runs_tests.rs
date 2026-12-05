@@ -1168,3 +1168,54 @@ use super::*;
         let none = pack_of("4.1").await;
         assert_eq!(none["state"], "no_scope", "a task naming no file has nothing to resolve yet: {none}");
     }
+
+    /// S1 (Human Approval Reliability): once a human approves a gated evaluation,
+    /// the per-run evaluations endpoint reports that approval alongside the row.
+    /// The evaluation's own `verdict` stays `escalate` (an immutable fact), so a
+    /// client that keys on the verdict alone keeps showing it as pending -- the
+    /// bug this fix closes. The test hits the real endpoint, not a copy of its SQL.
+    #[tokio::test]
+    async fn an_approved_policy_evaluation_carries_its_approval_in_the_per_run_list() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        let suffix = Uuid::new_v4().simple().to_string();
+        state.organizations.create_organization(org_id, None, "S1 org", common::OrgSlug::new(format!("s1_{suffix}")).unwrap()).await.unwrap();
+        let subject = format!("s1-agent-{suffix}");
+        bind_and_invalidate(&state, org_id, &subject, metadata::Role::Developer, metadata::Effect::Allow).await;
+        let repo_id = RepoId::generate();
+        state.git_backend.create_repo(repo_id).await.unwrap();
+        state.metadata.create_repository(repo_id, common::RepoPath::new(format!("s1-{suffix}")).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        state.branch_protection.create_rule(Uuid::new_v4(), repo_id, "release/*", true, true, 0, 0, &[], &[]).await.unwrap();
+        let agent_token = auth::pat::create_agent(&pool, &subject, "s1 agent", None).await.unwrap();
+        let agent_bearer = format!("Bearer {}", agent_token.token);
+        let app = build_app(state);
+        let sid = mcp_initialize(&app).await;
+        let created = mcp_call_tool(&app, &sid, Some(&agent_bearer), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "s1-test" })).await;
+        let run = created["result"]["structuredContent"].clone();
+        let run_id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
+        let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap());
+        let refused = propose_in_run(&app, &grant, repo_id, run_id, "release/v2", "src/lib.rs").await;
+        assert!(is_refusal(&refused), "{refused}");
+        let evaluation_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM agent_run_policy_evaluation WHERE agent_run_id = $1 AND verdict IN ('human_gate','escalate') ORDER BY created_at DESC LIMIT 1",
+        ).bind(run_id).fetch_one(&pool).await.unwrap();
+        // The human decision: the approval row is what the endpoint must surface.
+        sqlx::query(
+            "INSERT INTO agent_run_policy_approval (agent_run_id, policy_evaluation_id, action, risk_class, facts_hash, approved_by, approver_kind) \
+             SELECT agent_run_id, id, action, risk_class, facts_hash, 'human', 'human' FROM agent_run_policy_evaluation WHERE id = $1",
+        ).bind(evaluation_id).execute(&pool).await.unwrap();
+        let request = Request::builder().method("GET").uri(format!("/repos/{repo_id}/agent-runs/{run_id}/policy-evaluations")).header("authorization", &agent_bearer).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let list: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let ev = list.as_array().unwrap().iter().find(|e| e["id"] == serde_json::json!(evaluation_id)).expect("evaluation present in the per-run list");
+        assert_eq!(ev["verdict"], "escalate", "the verdict stays immutable: {ev}");
+        assert!(ev["approval_id"].is_string(), "the recorded approval must be surfaced: {ev}");
+        assert_eq!(ev["approved_by"], "human", "{ev}");
+    }
