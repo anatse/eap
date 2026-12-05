@@ -1,0 +1,74 @@
+{
+  "generated_at": "2026-12-05T16:27:14.291142+00:00",
+  "measurement_phase": "P0.2a Measurement Setup (first wave)",
+  "eap": {
+    "commit_sha": "ee63298a3da3f92aaf182c5d63cb50d4722a92e1",
+    "branch": "p0-1-measurement-readiness",
+    "repository": "enterprise-git-platform",
+    "base_sha_audit": "7610c7238"
+  },
+  "benchmark_fixture": {
+    "sha": "7610c7238",
+    "note": "D1/D2/D3 fixtures pinned in design.md §8"
+  },
+  "host": {
+    "os": "Linux-7.3.6-300.fc45.x86_64-x86_64-with-glibc2.44",
+    "machine": "x86_64",
+    "python": "3.15.2"
+  },
+  "toolchain": {
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "node": "v22.23.1",
+    "npm": "10.9.8"
+  },
+  "kubernetes": {
+    "available": "unknown (no stand access verified yet)",
+    "events": "unknown",
+    "pod_lifecycle": "unknown",
+    "cpu_memory_metrics": "unknown",
+    "requests_limits": "unknown",
+    "cfs_throttling": "unknown",
+    "container_runtime": "unknown",
+    "runtime_class": "unknown",
+    "node_characteristics": "unknown"
+  },
+  "storage_network": {
+    "storage_metrics": "unknown",
+    "network_metrics": "unknown",
+    "registry_throughput": "unknown"
+  },
+  "caches": {
+    "image_cache": "unknown",
+    "git_object_cache": "unknown",
+    "dependency_cache": "unknown",
+    "build_cache": "unknown",
+    "filesystem_cache": "unknown"
+  },
+  "model": {
+    "deployment": "unknown (model catalog empty at this repo)",
+    "available_version": "unknown",
+    "temperature": "unknown",
+    "seed": "unknown",
+    "sampling_parameters": "unknown"
+  },
+  "agent": {
+    "profile": "unknown",
+    "skillsets": "unknown",
+    "budgets": "unknown",
+    "retry_policy": "unknown"
+  },
+  "instrumentation": {
+    "used": [
+      "list_agent_runs (MCP)",
+      "get_agent_run_journal (MCP)",
+      "list_checkpoints (MCP)"
+    ],
+    "notes": "Production instrumentation I1-I4 HOLD (owner decision). No new large monitoring subsystem."
+  },
+  "acceptance_contract": "P0.2a first wave: D1-D3 fixtures, independent acceptance checks",
+  "cache_state_matrix": [
+    "ABSENT",
+    "PRESENT_UNPACKED"
+  ]
+}
