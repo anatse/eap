@@ -392,4 +392,19 @@ stop-loss).
 - [ ] 19.10 Один платный managed Coding run — HOLD до: выбора варианта (A/B/C),
   тарифа для денежного потолка, согласования реальных лимитов, финального Owner GO.
 
+- [x] 19.13 Token budget feasibility (owner: 1M total, 1 attempt, 1800s): per-run
+  token budget в платформе НЕТ; бюджет — per-deployment token window
+  (`token_limit`+`token_window_seconds`). У существующих deepseek-деплойментов
+  `token_limit: null` → cap нет. Техническое обеспечение 1M возможно только через
+  **выделенный benchmark-deployment** (token_limit=1M, окно≥1800, max_output_tokens
+  задан) + изолированный профиль (max_attempts=1, advisor off — иначе advisor
+  списывает пакет вне окна) + runtime + benchmark-only assignment.
+  `create/update/verify` требуют Org Admin — токен Admin org `71bfb26b…` (list_agent_profiles
+  отработал). Риск: verify делает реальный вызов; `list_provider_models` → endpoint
+  unreachable (chat доступность не подтверждена).
+- [x] 19.14 Блокер, не решаемый через MCP: **нет инструмента создания репозитория**
+  (`ensure_system_for_repository` только регистрирует существующий). Нужен benchmark-
+  репозиторий от владельца (UI/REST POST /repos) или явное указание существующего
+  не-production репо (showcase-session-auth уже с assignment). До этого run не запускается.
+
 

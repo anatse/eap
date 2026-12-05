@@ -292,3 +292,53 @@ PASS/FAIL/INCONCLUSIVE. При неуспехе: последнее успешн
 6. G6 (K8s/cgroups) BLOCKED — функциональный запуск не блокирует; CPU/memory/CFS/
    cold-start остаются INCONCLUSIVE.
 
+## 11. Token budget enforcement feasibility (для CONDITIONAL GO)
+
+Владелец: общий бюджет ≤ 1 000 000 токенов (input ≤900k, output ≤100k), одна
+attempt, deadline 1800 с, профильные rounds/tool calls, без авто-повторов;
+проверить техническую обеспеченность совокупного бюджета.
+
+**Факт по коду (crates/model-core):** пер-ранового token budget **нет**. Бюджет —
+**per-deployment token window** (`token_limit` + `token_window_seconds`); admission
+резервирует `estimated_input + max_output_tokens` на deployment-окно; при
+исчерпании окна — отказ (`BudgetRefused`). Значения `max_output_tokens` (лимит
+ответа одного call), context window, совокупный input/output budget, reservation
+Gateway, зарегистрированный usage и фактическое списание провайдера — **разные
+величины**, не эквивалентны.
+
+**Существующие deployment:** у всех deepseek-деплойментов `token_limit: null`,
+`max_output_tokens: null` → **технического cap на 1 000 000 нет**.
+
+**Как обеспечить технически (единственный путь без изменения прод-конфигурации):**
+создать **выделенный benchmark-deployment** на существующем provider `deepseek` /
+модели `deepseek-v4.1-flash-1017` с `token_limit = 1 000 000`,
+`token_window_seconds ≥ 1800` (напр. 3600, чтобы окно не сбросилось посреди run),
+`max_output_tokens` (напр. 16000) — тогда все вызовы рана резервируются в этом
+окне и при исчерпании 1M дальнейшие вызовы отклоняются. Плюс **изолированный
+профиль** с `max_attempts = 1`, `deadline_seconds 1800`, **advisor off**
+(иначе advisor-модель `deepseek-v4-pro` списывает токены пакета вне этого окна —
+advisor escape), стандартные rounds/tool calls. Плюс runtime (role coding →
+benchmark deployment) и benchmark-only assignment на repo.
+- Проверено: `create_model_catalog_entity`/`update_model_catalog_entity`/
+  `verify_model_deployment` требуют **Org Admin**; `list_agent_profiles(org=71bfb26b…)`
+  отработал → токен Admin этой org есть, создание сущностей возможно.
+- **Риск:** `verify_model_deployment` делает реальный вызов провайдера; живой
+  `list_provider_models` вернул «endpoint could not be reached» — значит verify
+  нового deployment может не пройти (chat-endpoint может работать отдельно — не
+  подтверждено без вызова).
+
+**Блокер, который нельзя решить через MCP:** нет инструмента создания
+**репозитория**. `ensure_system_for_repository` только регистрирует существующий.
+«Выделенный benchmark-репозиторий» агентом не создаётся; нужен репозиторий от
+владельца (UI/REST `POST /repos`) **или** явное указание существующего
+не-production репозитория как benchmark (напр., `showcase-session-auth`, у которого
+уже есть assignment, либо benchmark-ветка enterprise-git-platform).
+
+**Вердикт CONDITIONAL GO:** техническое обеспечение token budget **возможно** через
+выделенный benchmark-deployment (§11), но два условия не выполнены без
+дополнительного действия: (1) нет benchmark-репозитория (MCP не создаёт репозитории);
+(2) требуется создание benchmark deployment/profile/runtime/assignment (Admin есть) и
+успешный Verify (зависит от доступности provider chat-endpoint). Пока (1) не решено —
+**run не запускается** (блокер назван).
+
+
