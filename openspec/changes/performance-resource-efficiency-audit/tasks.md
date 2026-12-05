@@ -356,10 +356,15 @@ stop-loss).
 
 ## 19. Existing Deployment Resolution & Findings (Owner GO)
 
-- [x] 19.1 F1 (расхождение model catalog): `0411f04d` — это system_id (молча пусто),
-  реальный org-скоуп (repo_id) → «not authorized to administer this organization»;
-  модели подключены (владелец + managed run `ab9e762d` на deepseek-v4.1-flash-1017).
-  Вывод «каталог пуст» пересмотрен — это scope-ловушка + авторизация, не отсутствие.
+- [x] 19.1 F1 (расхождение model catalog): владелец показал UI — модели есть (org
+  «Unclaimed», роли explore/propose/coding работают, coding → `ab-flash-compiled`+
+  `ab-advisor-off`, модели deepseek-v4-flash/pro). Причина пустого ответа: `0411f04d`
+  — org **System** (пуста, токен её админ), а модели в org «Unclaimed»; её UUID MCP
+  не раскрывает (`list_repositories` скрывает org_id), и сессионный токен не её
+  Admin. Инструменты управления моделями в MCP есть (`list_model_catalog`,
+  `create_model_catalog_entity`, `update_model_catalog_entity`,
+  `verify_model_deployment`), требуют Admin на организацию. Вывод «каталог пуст»
+  отозван.
 - [x] 19.2 F2 (потолок `list_agent_runs` 200, offset игнорируется).
 - [x] 19.3 F3 (нестабильная доступность journal исторического managed run: OK→404→выпадение).
 - [x] 19.4 Версия живой платформы `acf2c34d` (schema 0252) и fixture SHA `7610c7238`

@@ -20,29 +20,49 @@ Existing Deployment Resolution GO; модель `deepseek-v4.1-flash-1017`;
 
 ### F1 — расхождение между подключёнными моделями и результатом model catalog
 
-**Наблюдение.** `list_model_catalog({organization_id: "<system_id 0411f04d>"})`
-возвращает **0 entities без ошибки**. `list_model_catalog({organization_id:
-"<repo_id b55623ed>"})` → **«not authorized to administer this organization»**.
-`list_agent_profiles({organization_id: "<repo_id>"})` → та же ошибка авторизации.
+**Наблюдение (после уточнения владельцем: модели подключены, осн. `deepseek-v4.1-flash-1017`).**
+Владелец показал UI: организация **«Unclaimed»** (18 репозиториев, 3 участника),
+роли explore/propose/coding «Работает»; coding → deployment `ab-flash-compiled` +
+профиль `ab-advisor-off`; модели `deepseek-v4-flash`, `deepseek-v4-pro`; provider
+`DeepSeek`. Т.е. каталог НЕ пуст.
 
-**Evidence.**
-- `0411f04d-b91e-424a-96b5-e390ba24dcee` — это **system_id** (из `list_capabilities`),
-  не organization_id; переданный как org, он молча даёт пустой список.
-- Реальный org-скоуп (repo_id `b55623ed-…`) отвечает отказом авторизации:
-  агентский токен **не администратор организации** и не может читать каталог.
-- Владелец подтверждает, что модели подключены; исторический managed run
-  `ab9e762d` исполнялся на `deepseek-v4.1-flash-1017` с профилем
-  `openai-compatible-explore-worker` — значит deployment/profile **существуют**.
+Поведение MCP-инструментов (evidence):
+- `list_model_catalog({organization_id: "0411f04d…"})` → **0 entities** (даже с
+  `include_deleted=true`); `list_provider_models({organization_id:"0411f04d…",
+  provider_slug:"deepseek"})` → «provider was not found». Ответ авторизации —
+  **OK** (токен админ этой орг), но каталог этой орг пуст.
+- `list_model_catalog({organization_id: "<repo_id b55623ed>"})` →
+  **«not authorized to administer this organization»** (repo_id — не org id).
+- `list_repositories` отдаёт только `{id, path}` — **org_id репозитория через MCP
+  не раскрывается**.
+- `ensure_system_for_repository(repo_id)` → `system_id=0411f04d`,
+  `system_slug=enterprise_git_platform_system`, `created=false`; org «Unclaimed»
+  не возвращается.
+- `list_agent_profiles({organization_id:"0411f04d…"})` → 0 профилей.
 
-**Влияние на агента:** нельзя перечислить deployments/profiles/runtime через MCP;
-нельзя прочитать лимиты/тариф deployment.
-**Влияние на владельца:** неверный вывод «моделей нет» → риск ненужной повторной
-регистрации (владелец запретил). Нужна авторизация на чтение или передача данных.
-**Доказательность:** CONFIRMED (по ответам инструментов) — «каталог пуст» **ложно**;
-«модели подключены» подтверждается владельцем и историческим run.
-**Возможные причины:** (a) scope-ловушка system_id vs organization_id; (b) у
-агентского токена нет admin-права на чтение каталога; (c) возможно, org-скоуп
-определяется иначе (не repo_id) — требует уточнения владельцем.
+**Причина (CONFIRMED):** `list_model_catalog` фильтрует по `org_id` и требует
+**Admin на организацию**. `0411f04d` — это **org самого System** (OpenSpec-метка,
+отдельная от размещения репозитория), она пуста. Модели живут в организации
+**«Unclaimed»** — это org репозитория; её UUID через доступные MCP-tools **не
+раскрывается**, и сессионный агентский токен **не является её администратором**
+(иначе `list_model_catalog` по её id вернул бы сущности). Запрос «пустой каталог»
+был сделан по системной орг, а не по «Unclaimed».
+
+**Влияние на агента:** без org UUID «Unclaimed» и Admin-права нельзя перечислить
+deployments/profiles и прочитать лимиты/тариф.
+**Влияние на владельца:** риск ложного вывода «моделей нет». Модели есть; нужен
+org-скоуп.
+**Доказательность:** CONFIRMED (по ответам инструментов и UI владельца).
+**Возможные причины (уточнить):** (a) сессионный токен не Admin «Unclaimed»;
+(b) org UUID «Unclaimed» не выводится MCP-инструментами; (c) возможно, нужен
+другой (admin) токен для управления каталогом.
+
+**MCP умеет управлять моделями** — инструменты `list_model_catalog`,
+`create_model_catalog_entity`, `update_model_catalog_entity`,
+`verify_model_deployment`, `list_provider_models` существуют и требуют **Admin
+на организацию**; ограничение — в правах/скоупе сессионного токена, а не в
+отсутствии функциональности.
+
 
 ### F2 — потолок list_agent_runs 200 записей без пагинации
 
@@ -80,23 +100,29 @@ assignment на репозиторий — эти данные требуютс�
 
 ## 3. Один запрос владельцу: недостающие сведения
 
-Пожалуйста, предоставьте (или выдайте агенту read-право на каталог
-организации, без admin):
+Нужен **org UUID организации «Unclaimed»** (он же в URL `/orgs/<org-id>/models`)
+и подтверждение/выдача **Admin на эту организацию сессионному агентскому токену**
+— тогда `list_model_catalog`/`list_provider_models`/`update_model_catalog_entity`
+прочитают существующие модели и я сам соберу данные. Либо (если правильнее не
+выдавать Admin агенту) владелец предоставляет:
 
-1. **Organization_id**, к которому относится репозиторий `enterprise-git-platform`
-   (подтвердить, что это не `b55623ed…` и не system `0411f04d…`), и подтверждение,
-   что агентский токен не имеет admin-права на чтение каталога.
-2. **Deployment** для `deepseek-v4.1-flash-1017`: identifier, provider slug,
-   `model_id`, `max_output_tokens`, включён ли (`enabled`), `gateway_mode`,
-   token budget и **схема тарификации** (цена за input/output токены).
-3. **Managed Coding profile**: identifier, version, capabilities (`coding`),
-   image digest, `ready`; и **Runtime** (роль `coding`) + **Assignment** на
-   репозиторий `enterprise-git-platform`.
-4. Подтверждение, что worker image/SA/сеть для этого профиля готовы (оператор).
+1. **Organization_id** «Unclaimed» (подтвердить, что это не `0411f04d…` — это org
+   System — и не repo_id `b55623ed…`).
+2. **Deployment** для `deepseek-v4.1-flash-1017` (в UI — `deepseek-v4-flash` /
+   coding `ab-flash-compiled`): identifier, provider slug, `model_id`,
+   `max_output_tokens`, `enabled`, `gateway_mode`, token budget, **схема
+   тарификации** (цена input/output).
+3. **Managed Coding profile**: identifier/version (UI: `ab-advisor-off`,
+   `ab-coding-compiled`, `openai-compatible-coding-worker` — какой из них
+   назначен роли coding), image digest, `ready`; **Runtime** (роль coding) +
+   **Assignment** на репозиторий `enterprise-git-platform`.
+4. Подтверждение готовности worker image/SA/сети для этого профиля.
 
-Если выдача read-права предпочтительнее — владелец может выдать агенту
-**read-only** доступ к каталогу организации (без admin, без секретов), и я
-прочитаю §3.2–3.3 сам.
+Примечание: в UI видно 3 перекрывающихся coding-связки (`ab-flash-compiled` +
+`ab-advisor-off`, `openai-compatible-coding-worker`, `ab-coding-compiled`). Нужно
+указать, какая именно назначена репозиторию, чтобы диагностический run шёл на
+однозначном deployment/profile.
+
 
 ## 4. D2 fixture — принят (scope уточнён)
 
