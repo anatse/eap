@@ -300,3 +300,40 @@ stop-loss).
   deployments и тарифов. Бесплатная часть P0.2a (исторические runs, базовые
   скрипты, фикстуры) готова и может идти независимо.
 
+## 17. P0.3a Free Component Baseline — выполнено (GO владельцем)
+
+Приоритет смещён на Managed Agent Effectiveness / Failure Analysis (Owner Clarification).
+
+- [x] 17.1 Раздельная статистика External vs Managed:
+  managed 1 / external 199 / unknown 0 (n=200) — evidence/managed-agent-effectiveness-analysis.md.
+- [x] 17.2 Классификация cancelled (144): 143 «never started» (abandoned_created, lifecycle
+  sweep ~24–38 ч), 1 UNKNOWN; 0 started-then-cancelled. Это не неудачи агентов.
+- [x] 17.3 Managed run analysis: единственный managed run `ab9e762d` — completed,
+  explore, 10 с, deepseek-v4.1-flash-1017, tokens 5352/326, успех. Форензика
+  недоступна (get_agent_run/journal → 404) → gap G7.
+- [x] 17.4 Матрица причин отказов external (13 failed): ENVIRONMENT_FAILURE /
+  TOOL_UNAVAILABLE / AUTHORIZATION (AI review off, ревьюеры, процесс) — CONFIRMED;
+  TASK_DECOMPOSITION / BUILD_TEST_FAILURE (proposal check) — PROBABLE. См. analysis §4.
+- [x] 17.5 Объяснение пробелов telemetry: `add_terminal_usage` пишет токены только при
+  `known_usage_count>0`; внешние харнессы не передают usage/cost (по владельцу);
+  managed run удалён ретенцией. Не дефект EAP автоматически. См. analysis §4a.
+- [x] 17.6 Context Fabric: единственный managed run journal недоступен → INCONCLUSIVE,
+  gap G7. Без evidence недостаточность контекста не утверждается.
+- [x] 17.7 Harness/model: external completed показывают успешные инженерные стадии;
+  разделение harness/model без журналов невозможно. См. analysis §6.
+- [x] 17.8 Explainability: UI/API даёт статус/outcome/summary, но не стадию/tool calls/
+  контекст managed run (n=1, журнал недоступен). Gap зарегистрирован. См. analysis §7.
+- [x] 17.9 Сравнительные fixtures (D2 — фикс task_line red→green; D3 — scope.yaml
+  validator + xtask) — design.md §8; не содержат готового решения external run.
+- [x] 17.10 Free component baseline measured: cold `cargo check -p spec` 47.88 с vs
+  warm 1.02 с; git clone --depth 1 (1.3 GB) 9.78 с; `cargo test -p spec` 1 m 31 с
+  (131 passed, 1 pre-existing red `task_line`) — evidence/component-baseline-2026-12-05.md.
+- [x] 17.11 Найден pre-existing red test `task_line::every_real_line_with_a_dependency_clause_yields_dependencies`
+  на чистом master — зафиксировано; D2 использует его как мишень.
+- [x] 17.12 Read-only stand diagnostic script: `scripts/bench/stand-diagnostics.sh`
+  (kubectl get/describe/logs/top/metrics; без write/RBAC/Secrets/cluster-admin/cache deletion).
+- [x] 17.13 Минимальный план диагностических прогонов для отдельного Owner GO —
+  analysis §11 (калибровочный managed run после подключения deployment). Не запускался.
+- [ ] 17.14 Следующий отчёт владельцу (10 пунктов) — формируется по завершении P0.3a.
+
+

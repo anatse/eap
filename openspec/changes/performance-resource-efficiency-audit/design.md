@@ -327,29 +327,40 @@ post-hoc наблюдения за подтверждение заранее с�
 
 ### D2 — Средний репозиторий (изолированная копия EAP, компиляция затрагиваемых компонентов)
 - Repository: `enterprise-git-platform`, изолированный локальный клон, commit `7610c7238`.
-- Постановка: pequeñas самодостаточная правка в одном крате (`crates/spec`) с компиляцией
-  и прогоном его тестов.
-- Объём изменения: один crate `crates/spec`, пара функций.
-- Исполнительный профиль: coding; model deployment: не зарегистрировано (справочно —
-  исторические model_id `deepseek-flash`/`gpt-6.2-sol`).
-- Build/test команды: `cargo check --locked -p spec`; `cargo test --locked -p spec`.
-- Acceptance criteria: cargo check чист; тесты `crates/spec` зелёные; без регрессий в крате.
+- Постановка (конкретное инженерное изменение): исправить извлечение зависимости из
+  реальной строки `tasks.md` change `propose-onto-existing-branch` — тест
+  `crates/spec/tests/task_line.rs::every_real_line_with_a_dependency_clause_yields_dependencies`
+  **падает на исходном коде** (подтверждено на чистом `7610c7238`). Требуемый результат:
+  зависимость `0.1 (D1)` извлекается из реальной строки, тест зелёный.
+- Объём изменения: `crates/spec` (парсер строки задачи), один файл.
+- Исполнительный профиль: coding; model deployment: не зарегистрировано.
+- Build/test команды: `cargo check --locked -p spec`; `cargo test --locked -p spec --test task_line`.
+- Acceptance criteria (независимая проверка, отличающая исходное от требуемого):
+  `cargo test -p spec --test task_line` зелёный (исходно — 1 failed). **Обнаружение
+  отсутствия изменения доказано:** тест красный до правки, зелёный после; мутация
+  «не извлекать зависимость» возвращает красный.
 - Reset procedure: `git checkout -- .`.
-- Ресурсные ограничения: средние (проверка одного крата, нет полной сборки workspace).
+- Ресурсные ограничения: средние (один крат, без полной сборки workspace). Известный
+  pre-existing красный тест `task_line` (см. evidence/component-baseline-2026-12-05.md)
+  не засчитывается как дефект аудита; он — мишень D2.
 
 ### D3 — Крупный репозиторий (полноценный build/test, несколько инж. стадий)
 - Repository: `enterprise-git-platform`, изолированный локальный клон, commit `7610c7238`.
-- Постановка: многостадийная правка, затрагивающая `crates/spec` + `crates/metadata` +
-  `apps/server`, со сборкой, прогоном тестов и линтером на затронутых кратах.
-- Объём изменения: 3 крата, несколько инж. стадий.
-- Исполнительный профиль: coding; model deployment: не зарегистрировано (справочно —
-  исторические model_id).
-- Build/test команды: `cargo build --locked -p spec -p metadata -p server`;
-  `cargo test --locked -p spec -p metadata`; `cargo clippy --locked -p spec -p metadata -p server -D warnings`.
-- Acceptance criteria: сборка затронутых кратов чиста; тесты spec+metadata зелёные;
-  clippy чист на затронутых кратах.
+- Постановка (конкретное многостадийное изменение): добавить в `crates/spec` проверку
+  согласованности `scope.yaml` change'а с репозиториями задачи и подключить её в
+  `apps/xtask` (новая подкоманда или шаг lint). Стадии: (1) реализация проверки +
+  unit-тест, (2) подключение в xtask + smoke-команда, (3) прогон на реальном дереве.
+- Объём изменения: `crates/spec` + `apps/xtask`, несколько стадий.
+- Исполнительный профиль: coding; model deployment: не зарегистрировано.
+- Build/test команды: `cargo check --locked -p spec -p xtask`;
+  `cargo test --locked -p spec --lib`; `cargo clippy --locked -p spec -p xtask -D warnings`;
+  smoke-команда xtask на реальном дереве.
+- Acceptance criteria (независимая проверка): новый unit-тест проверки красный до
+  реализации и зелёный после; smoke-команда xtask выявляет намеренно испорченный
+  `scope.yaml` (exit ≠ 0) и проходит на корректном (exit 0). **Обнаружение отсутствия
+  доказано:** unit-тест и smoke-команда красные без реализации.
 - Reset procedure: `git checkout -- .`.
-- Ресурсные ограничения: высокие (сборка workspace-части, несколько стадий).
+- Ресурсные ограничения: высокие (сборка двух кратов, несколько стадий).
 
 D1 не подменяется сценариями Explore/Proposal. Остальные сценарии первой волны
 (Idle resource efficiency, Short Explore, OpenSpec Proposal, Cold/warm startup,
@@ -688,16 +699,19 @@ contracts, System Development Context, без новых крупных подс
 ## 19. Итоговая рекомендация
 
 **PARTIAL — REQUIRED DECISIONS.** P0.1/P0.1R документация принята (ACCEPTED);
-P0.2a Measurement Setup — GO (владелец). Фикстуры D1–D3 зафиксированы на
+P0.2a Measurement Setup — GO (владелец); P0.3a Free Component Baseline — GO (владелец);
+оптимизации O1–O7 — HOLD; Local Runtime — out of scope. Приоритет аудита смещён на
+Managed Agent Effectiveness и Failure Analysis (см.
+`evidence/managed-agent-effectiveness-analysis.md`). Фикстуры D1–D3 зафиксированы на
 коммите `7610c7238` (изолированные клоны); исполнимый бюджет Economy Pilot
-утверждён как предварительный верхний ориентир;benchmark scripts собраны и
+утверждён как предварительный верхний ориентир; benchmark scripts собраны и
 пройден бесплатный smoke check. Gate остаётся условным до: утверждения владельцем
 полного бюджета P0.2–P0.3 с денежным потолком и stop-loss; получения read-only
 доступа к стенду (G6); утверждения model deployments и тарифов. Владельцу требуется
 утвердить: вариант бюджета, программу измерений, фикстуры, а также разрешить/запретить
 production instrumentation. Остановиться на повторном Owner Measurement Readiness Review.
 
-**Branch:** `p0-1-measurement-readiness` | **Base SHA:** `7610c7238` | **Head SHA:** `ee63298a3`.
-Draft MR `920c7d2f-79ed-4906-ab90-18d04e512eb7` (is_draft) открыт в master
+**Branch:** `p0-1-measurement-readiness` | **Base SHA:** `7610c7238` | **Head SHA:** `3a4985c6e`.
+Draft MR `920c7d2f-79ed-4906-ab90-18d04e512eb7` (open, MERGEABLE, no gate reasons) в master
 с записанным EAP write trace. Слияние — только человеком (владелец/ревизор);
 агент не сливает свой MR.
