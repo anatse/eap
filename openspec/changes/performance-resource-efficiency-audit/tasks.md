@@ -170,7 +170,7 @@
 
 - [x] 11.1 Идентичность репозитория зафиксирована (design.md §P0.1R.1, proposal.md):
   canonical dev repo `ssh://git@127.0.0.1:2233/unclaimed/enterprise-git-platform.git`
-  (origin); ветка `master`; base `7610c7238`; head `d6752f11e`; публичный GitHub
+  (origin); ветка `master`; base `7610c7238`; head `ee63298a3`; публичный GitHub
   `anatse/eap` (`main`) не содержит эти коммиты; зеркалирование не менялось;
   чужой feature `repository-mirrors` не затронут.
 - [x] 11.2 REQ-MAE-002 / REQ-MAE-009: происхождение документа установлено
@@ -185,8 +185,9 @@
 - [x] 11.4 Инструментационные gaps повторно классифицированы (классы A/B/C) и
   решения FIX / ACCEPT / DROP SCENARIO уточнены (design.md §6); начальный baseline
   без production changes обоснован.
-- [x] 11.5 Конкретные фикстуры D1–D3 и остальных сценариев подобраны с альтернативами
-  (design.md §8); точные репо+SHA pin'ятся на пилоте P0.2 после выбора владельца.
+- [x] 11.5 Конкретные фикстуры D1–D3 зафиксированы с commit `7610c7238`
+  (изолированные клоны, production-репозитории не изменяются) — design.md §8;
+  pinning не откладывается до платного пилота.
 - [x] 11.6 Pre-registration и Sampling Plan зафиксированы до baseline
   (design.md §7, §13); максимальные размеры выборки не перенесены на P0.2.
 - [x] 11.7 Бюджет P0.2–P0.3: три варианта (Economy / Balanced / Extended) с
@@ -213,7 +214,7 @@ fixtures, исполнимого бюджета и доступности нео
 ## 13. Подготовка к Draft MR/PR (write trace установлен, MR не открыт агентом)
 
 - [x] 13.1 Ветка `p0-1-measurement-readiness` готова к открытию Draft MR/PR
-  (Head `c07440173`, base `7610c7238`; push в канонический origin разрешён
+  (Head `ee63298a3`, base `7610c7238`; push в канонический origin разрешён
   владельцем; слияние не выполнять самостоятельно).
 - [x] 13.2 EAP write trace установлен через MCP (не обходить требования Agent Run
   и принятой задачи):
@@ -258,3 +259,36 @@ Balanced — резерв для обоснованного расширения
 дополнить бюджет (input/output tokens, cached token accounting, model deployments,
 реальные тарифы, расчётная и максимальная денежная стоимость, стоимость одного run,
 stop-loss).
+
+## 16. P0.2a Measurement Setup — выполнено (GO владельцем)
+
+- [x] 16.1 Конкретные фикстуры D1–D3 зафиксированы с коммитом `7610c7238`
+  (изолированные клоны, production-репозитории не изменяются) — design.md §8.
+- [x] 16.2 Независимые приёмочные проверки для D1–D3 — design.md §8a;
+  скрипт проверки D1 `scripts/bench/verify_openspec_schema.py`.
+- [x] 16.3 Рабочие benchmark scripts:
+  `scripts/bench/p02a_collect.py` (сбор статистики из raw-дампа `list_agent_runs`),
+  `scripts/bench/p02a_manifest.py` (environment manifest по §8.2),
+  `scripts/bench/p02a_smoke.sh` (бесплатный smoke check).
+- [x] 16.4 Evidence бесплатного smoke check: пройден (collector + manifest +
+  валидация, exit 0; нет MCP/сети/production-изменений/затрат).
+  Статистика сохранена в `tmp/p02a_historical_runs_stats.json` (run_time smoke).
+- [x] 16.5 Фактические данные исторических Agent Runs:
+  `evidence/measurements/historical_runs_summary_2026-12-05.md` (200 runs:
+  created 12 / running 4 / completed 27 / cancelled 144 / failed 13;
+  средняя длительность completed ~14 406 с; токены 1/200, стоимость 0/200;
+  журналы исторических runs пустые).
+- [x] 16.6 Проверенная доступность источников измерений — design.md §5.2
+  (Measurement Availability Register): CONFIRMED / SOURCE_EXISTS / BLOCKED / GAP.
+  G6 (реальные ресурсы K8s/cgroups) — основной инфраструктурный блокер.
+- [x] 16.7 Исполнимый бюджет Economy Pilot — design.md §12 (вариант Economy как
+  верхний ориентир: model calls ≤120, e2e ≤15, component ≤12, replay ≤5,
+  CPU-hours ≤4, memory-time ≤8 GiB·ч, стенд ≤1 день, инж. время ≤8 ч, календарь ≤5 дней).
+- [x] 16.8 Максимальные token/model-call лимиты и денежный потолок — design.md §12;
+  денежные расходы по формуле (тариф неизвестен — параметр не выдуман).
+- [x] 16.9 Окончательный Sampling Plan первой волны — design.md §13.
+- [x] 16.10 Конкретный запрос на недостающий read-only доступ к стенду —
+  дизайн.md §6 (G6 BLOCKED); формулировка запроса владельцу подготовлена.
+- [ ] 16.11 Окончательные блокеры и рекомендация GO / BLOCKED для платного пилота
+  — формируются после ответа владельца по доступу к стенду и бюджету.
+
