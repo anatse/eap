@@ -201,7 +201,7 @@ impl Fixture {
     }
 
     async fn comments(&self) -> i64 {
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM ai_review_summary WHERE mr_id = $1")
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM ai_review_summary WHERE mr_id = $1 AND stale_at IS NULL")
             .bind(self.mr)
             .fetch_one(&self.pool)
             .await
