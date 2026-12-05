@@ -356,28 +356,40 @@ stop-loss).
 
 ## 19. Existing Deployment Resolution & Findings (Owner GO)
 
-- [x] 19.1 F1 (расхождение model catalog) — РАЗРЕШЕНО: org «Unclaimed» id =
-  `71bfb26b-71d2-48c4-aa13-3eba67e0517c` (от владельца). `list_model_catalog` читает
-  45 сущностей **без admin** — просмотр прав не требует. Прежний «пустой каталог»
-  был ошибкой: запрос шёл по org System `0411f04d…` (пуста), а не по «Unclaimed».
+- [x] 19.1 F1 — ПЕРЕКЛАССИФИЦИРОВАНО: это ошибка использования MCP, НЕ архитектурный
+  дефект EAP. Владелец дал org id «Unclaimed» = `71bfb26b-71d2-48c4-aa13-3eba67e0517c`;
+  `list_model_catalog` читает 45 сущностей **без Admin** (просмотр прав не требует).
+  Ошибки: неверный org scope (системная `0411f04d…` вместо org репозитория), неверная
+  трактовка пустого ответа, неверная трактовка «not authorized» как требование Admin
+  на просмотр, лишние циклы Owner Review. Документация/tool-описания недостаточны для
+  discoverability org scope («administers» ≠ admin; org id репозитория не выводится
+  MCP) — наблюдение, реализацию не инициировать. Effective Execution Configuration
+  Discovery — предварительная гипотеза.
 - [x] 19.2 F2 (потолок `list_agent_runs` 200, offset игнорируется).
 - [x] 19.3 F3 (нестабильная доступность journal исторического managed run: OK→404→выпадение).
 - [x] 19.4 Версия живой платформы `acf2c34d` (schema 0252) и fixture SHA `7610c7238`.
-- [x] 19.5 Deployment `deepseek-v4.1-flash-1017` найден: `ab-flash-compiled` v17 /
-  `deepseek-v4-flash` v11 / `ab-flash-legacy` v7 (provider deepseek, enforce,
-  `max_output_tokens:null`, `token_limit:null`, `output_cap=max_tokens`).
-  Coding-профили: `ab-coding-compiled` v5 (mwa-loc), `openai-compatible-coding-worker`
-  v73 (mwa-bea9549cf), `ab-advisor-off` v2.
+- [x] 19.5 Execution Configuration получен через MCP (org `71bfb26b…`): deployment
+  `ab-flash-compiled` v17 / `deepseek-v4-flash` v11 / `ab-flash-legacy` v7
+  (model_id `deepseek-v4.1-flash-1017`, provider `deepseek`,
+  `base_url https://ai.starimg.ru/v1`, external; caps tool_calling/streaming;
+  `max_output_tokens:null`, `token_limit:null`, output cap `max_tokens`;
+  context window в теле отсутствует; provider live model-list недоступен).
+  Coding-профили: `ab-coding-compiled` v5, `openai-compatible-coding-worker` v73,
+  `ab-advisor-off` v2 (deadline 1800s, max_model_rounds 32–48, max_tool_calls
+  256–384, max_attempts 3). Runtimes и mapping к deployment зафиксированы.
 - [x] 19.6 D2 scope уточнён (менять только код извлечения зависимости; тест неизменен).
-- [x] 19.7 Декларативные owner-лимиты 30/80/0-retries **не обеспечиваются** существующим
-  профилем (реально: 32–48 раундов, 256–384 tool calls, 3 attempts, deadline 1800с);
-  token budget выключен → денежного stop-loss технически нет. Требует согласования.
-- [x] 19.8 Capture-during-run проверено: run/journal/checkpoints доступны через MCP.
+- [x] 19.7 Декларативные owner-лимиты 30/80/0-retries не обеспечиваются профилем
+  (реально 32–48 раундов, 256–384 tool calls, 3 attempts); token budget выключен.
+- [x] 19.8 Capture-during-run проверено.
 - [x] 19.9 Карточка первого запуска — calibration-findings-and-first-run-card.md §8.
-- [x] 19.11 Assignment: единственный assignment — для repo `d3b25498…` (profile
-  openai-compatible-coding-worker v73); у `enterprise-git-platform` (`b55623ed`) его
-  НЕТ → managed-dispatch не подберёт coding-профиль без назначения (решение владельца).
-- [ ] 19.10 Один платный managed Coding run — HOLD до: выбора repo с assignment (или
-  назначения профиля), тарифа для денежного потолка, согласования реальных лимитов.
+- [x] 19.11 Assignment: единственный — profile `openai-compatible-coding-worker` v73,
+  repo `d3b25498…` = `showcase-session-auth`. Алгоритм `assignment_allows` (org-изоляция;
+  profile+version+scope; пустой каталог=allow-all; иначе deny>allow, default false).
+  У `enterprise-git-platform` assignment нет → managed-dispatch заблокирован.
+- [x] 19.12 Предложены варианты run: A — на `showcase-session-auth` с эквивалентным
+  D2 (рекомендуется, без изменения конфигурации); B — назначить профиль на
+  `enterprise-git-platform` (HOLD); C — другой repo с assignment.
+- [ ] 19.10 Один платный managed Coding run — HOLD до: выбора варианта (A/B/C),
+  тарифа для денежного потолка, согласования реальных лимитов, финального Owner GO.
 
 
