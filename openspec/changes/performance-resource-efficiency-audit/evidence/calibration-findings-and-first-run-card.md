@@ -20,48 +20,41 @@ Existing Deployment Resolution GO; модель `deepseek-v4.1-flash-1017`;
 
 ### F1 — расхождение между подключёнными моделями и результатом model catalog
 
-**Наблюдение (после уточнения владельцем: модели подключены, осн. `deepseek-v4.1-flash-1017`).**
-Владелец показал UI: организация **«Unclaimed»** (18 репозиториев, 3 участника),
-роли explore/propose/coding «Работает»; coding → deployment `ab-flash-compiled` +
-профиль `ab-advisor-off`; модели `deepseek-v4-flash`, `deepseek-v4-pro`; provider
-`DeepSeek`. Т.е. каталог НЕ пуст.
+**Наблюдение (владелец: модели подключены, осн. `deepseek-v4.1-flash-1017`; роли
+explore/propose/coding «Работает»).** UI org «Unclaimed»: coding → `ab-flash-compiled`
++ `ab-advisor-off`; модели `deepseek-v4-flash`/`deepseek-v4-pro`; provider DeepSeek.
+Деплой `deepseek-v4-flash`: режим `enforce`, лимит ответа `max_tokens`, tool skills
+on, без истории, **токеновый бюджет выключен**.
 
-Поведение MCP-инструментов (evidence):
-- `list_model_catalog({organization_id: "0411f04d…"})` → **0 entities** (даже с
-  `include_deleted=true`); `list_provider_models({organization_id:"0411f04d…",
-  provider_slug:"deepseek"})` → «provider was not found». Ответ авторизации —
-  **OK** (токен админ этой орг), но каталог этой орг пуст.
-- `list_model_catalog({organization_id: "<repo_id b55623ed>"})` →
-  **«not authorized to administer this organization»** (repo_id — не org id).
-- `list_repositories` отдаёт только `{id, path}` — **org_id репозитория через MCP
-  не раскрывается**.
-- `ensure_system_for_repository(repo_id)` → `system_id=0411f04d`,
-  `system_slug=enterprise_git_platform_system`, `created=false`; org «Unclaimed»
-  не возвращается.
-- `list_agent_profiles({organization_id:"0411f04d…"})` → 0 профилей.
+Поведение MCP (evidence):
+- `list_model_catalog({organization_id:"0411f04d…"})` → **0 entities** (даже
+  include_deleted); `list_provider_models({organization_id:"0411f04d…", "deepseek"})`
+  → «provider was not found in this org»; `list_agent_profiles({organization_id:
+  "0411f04d…"})` → 0.
+- `list_model_catalog({organization_id:"<repo_id b55623ed>"})` → «not authorized to
+  administer this organization» (repo_id — не org id).
+- `list_repositories` отдаёт только `{id, path}`; `ensure_system_for_repository` →
+  `system_id=0411f04d`, `system_slug=enterprise_git_platform_system`, `created=false`;
+  org UUID «Unclaimed» MCP-инструментами не раскрывается.
 
-**Причина (CONFIRMED):** `list_model_catalog` фильтрует по `org_id` и требует
-**Admin на организацию**. `0411f04d` — это **org самого System** (OpenSpec-метка,
-отдельная от размещения репозитория), она пуста. Модели живут в организации
-**«Unclaimed»** — это org репозитория; её UUID через доступные MCP-tools **не
-раскрывается**, и сессионный агентский токен **не является её администратором**
-(иначе `list_model_catalog` по её id вернул бы сущности). Запрос «пустой каталог»
-был сделан по системной орг, а не по «Unclaimed».
+**Причина (CONFIRMED):** `0411f04d` — org самого **System** (OpenSpec-метка), она
+пуста; модели живут в организации **«Unclaimed»**. Запрос каталога был сделан по
+системной орг → пусто. Это **не** отсутствие моделей и **не** нехватка админ-прав
+для просмотра: просмотр не требует Admin (владелец); Admin нужен только на
+конфигурацию провайдеров (не требуется здесь). Разрыв — в **скоупе org**
+(сессионный токен запрашивает системную орг, а не org репозитория).
 
-**Влияние на агента:** без org UUID «Unclaimed» и Admin-права нельзя перечислить
-deployments/profiles и прочитать лимиты/тариф.
-**Влияние на владельца:** риск ложного вывода «моделей нет». Модели есть; нужен
-org-скоуп.
-**Доказательность:** CONFIRMED (по ответам инструментов и UI владельца).
-**Возможные причины (уточнить):** (a) сессионный токен не Admin «Unclaimed»;
-(b) org UUID «Unclaimed» не выводится MCP-инструментами; (c) возможно, нужен
-другой (admin) токен для управления каталогом.
+**Важно для калибровки:** чтение каталога **не требуется**. Платформа сама
+разрешает рабочий coding-deployment/profile при диспетчеризации (роль coding
+«Работает»). Админ/регистрация/изменение конфигурации провайдеров не запрашиваются.
 
-**MCP умеет управлять моделями** — инструменты `list_model_catalog`,
-`create_model_catalog_entity`, `update_model_catalog_entity`,
-`verify_model_deployment`, `list_provider_models` существуют и требуют **Admin
-на организацию**; ограничение — в правах/скоупе сессионного токена, а не в
-отсутствии функциональности.
+**Влияние на агента/владельца:** ранее ошибочный вывод «каталог пуст» отозван;
+риск ненужной регистрации снят. Для запуска достаточно рабочей роли coding.
+**Доказательность:** CONFIRMED по ответам инструментов и UI.
+**Причины (уточнить при желании):** (a) сессионный токен скоуплен в системную орг;
+(b) UUID «Unclaimed» не выводится MCP; лечится не админом, а скоупом/идентичностью,
+и для калибровки не блокирует.
+
 
 
 ### F2 — потолок list_agent_runs 200 записей без пагинации
@@ -87,41 +80,65 @@ recency; старые runs вытесняются (managed `ab9e762d` у кра�
 окно/ретенция/флап API — не установлена без server-side доступа).
 **Причины:** кандидаты — recency-окно 200 + ретенция + транзиентные сбои API.
 
-## 2. Существующий deployment — резолюция (Existing Deployment Resolution)
+## 3. Существующий deployment — резолюция (Existing Deployment Resolution)
 
-Не регистрировать новый provider; не создавать `calib-coding`; credentials и
-конфигурацию моделей не менять. Model catalog чтение через MCP недоступно
-(F1: авторизация). Подготовлен **один конкретный запрос владельцу** (§3).
+Org id организации **«Unclaimed» = `71bfb26b-71d2-48c4-aa13-3eba67e0517c`**
+(получен от владельца). С ним `list_model_catalog` возвращает **45 сущностей**
+без admin — просмотр моделей admin не требует (подтверждено). Прежний вывод
+«каталог пуст» был ошибкой: запрос шёл по org System (`0411f04d…`), которая пуста.
 
-Из исторического run `ab9e762d` известно (без новых запросов): модель
-`deepseek-v4.1-flash-1017`, профиль `openai-compatible-explore-worker`
-(роль explore). Для **Coding** нужен профиль роли `coding` и его runtime
-assignment на репозиторий — эти данные требуются от владельца.
+Фактические данные (read-only, org `71bfb26b…`):
 
-## 3. Один запрос владельцу: недостающие сведения
+**Deployments для `deepseek-v4.1-flash-1017`** (provider `deepseek`,
+`https://ai.starimg.ru/v1`, external):
+- `ab-flash-compiled` v17 — `enforce`, `max_output_tokens: null`,
+  `token_limit: null`, `max_concurrency:1`, `context_mode: compiled`,
+  `output_cap_parameter: max_tokens`;
+- `deepseek-v4-flash` v11 — `enforce`, `max_output_tokens: null`,
+  `token_limit: null`, `max_concurrency:3`, `input_budget: null`;
+- `ab-flash-legacy` v7 — `enforce`, `max_output_tokens: null`, `context_mode: legacy`.
+- Прочие: `mcs-4-2-deepseek-v4-flash` (v2, `deepseek-v4-flash`), `deepseek-v4-pro`
+  (shadow, `deepseek-v4-pro-0813`), `qwen-coder` (disabled).
 
-Нужен **org UUID организации «Unclaimed»** (он же в URL `/orgs/<org-id>/models`)
-и подтверждение/выдача **Admin на эту организацию сессионному агентскому токену**
-— тогда `list_model_catalog`/`list_provider_models`/`update_model_catalog_entity`
-прочитают существующие модели и я сам соберу данные. Либо (если правильнее не
-выдавать Admin агенту) владелец предоставляет:
+**Coding-профили** (все `ready:true`, образы `mwa-*`):
+- `ab-coding-compiled` v5 — image `mwa-loc`, `deadline_seconds 1800`,
+  `max_model_rounds 32`, `max_tool_calls 256`, `max_attempts 3`,
+  `advisor_deployment: deepseek-v4-pro`;
+- `openai-compatible-coding-worker` v73 — image `mwa-bea9549cf`, те же лимиты,
+  `advisor_deployment: deepseek-v4-pro`;
+- `ab-advisor-off` v2 — image `mwa-loc`, `max_model_rounds 48`,
+  `max_tool_calls 384`, `advisor_deployment: null`.
 
-1. **Organization_id** «Unclaimed» (подтвердить, что это не `0411f04d…` — это org
-   System — и не repo_id `b55623ed…`).
-2. **Deployment** для `deepseek-v4.1-flash-1017` (в UI — `deepseek-v4-flash` /
-   coding `ab-flash-compiled`): identifier, provider slug, `model_id`,
-   `max_output_tokens`, `enabled`, `gateway_mode`, token budget, **схема
-   тарификации** (цена input/output).
-3. **Managed Coding profile**: identifier/version (UI: `ab-advisor-off`,
-   `ab-coding-compiled`, `openai-compatible-coding-worker` — какой из них
-   назначен роли coding), image digest, `ready`; **Runtime** (роль coding) +
-   **Assignment** на репозиторий `enterprise-git-platform`.
-4. Подтверждение готовности worker image/SA/сети для этого профиля.
+**Runtimes (role coding, enabled):** `ab-coding-compiled-runtime` v17
+(`ab-flash-compiled`, profile `ab-coding-compiled` v3 — **version mismatch** с v5),
+`openai-compatible-coding-worker-coding-qwen-coder` v51 (`deepseek-v4-flash`,
+profile `openai-compatible-coding-worker` v73), `ab-coding-legacy-runtime`,
+`ab-advisor-off-runtime`, `ab-advisor-on-runtime`.
 
-Примечание: в UI видно 3 перекрывающихся coding-связки (`ab-flash-compiled` +
-`ab-advisor-off`, `openai-compatible-coding-worker`, `ab-coding-compiled`). Нужно
-указать, какая именно назначена репозиторию, чтобы диагностический run шёл на
-однозначном deployment/profile.
+**Assignment (единственный, kind=assignment):** profile
+`openai-compatible-coding-worker` v73, `effect:allow`, scope = **repository
+`d3b25498-a149-4f0c-a2bb-812f52cc2573`** — это **НЕ** `enterprise-git-platform`
+(`b55623ed…`). У нашего репозитория назначения coding-профиля в каталоге нет.
+
+Выводы:
+1. Модель/deployment есть; читаются без admin (org `71bfb26b…`).
+2. **Денежный/токенный бюджет не задан** (`token_limit: null`, `max_output_tokens:
+   null`) — технического token/money stop-loss у deployment нет.
+3. Реальные встроенные лимиты профиля: `deadline_seconds 1800` (30 мин),
+   `max_model_rounds 32–48`, `max_tool_calls 256–384`, `max_attempts 3`.
+4. **Assignment есть только для repo `d3b25498…`**, не для `enterprise-git-platform`;
+   без назначения managed-dispatch не подберёт coding-профиль для нашего репо.
+
+### Что нужно от владельца (без админа, без изменения конфигурации)
+1. Тариф `deepseek` (цена input/output) — для денежного потолка.
+2. Либо подтвердить запуск на **repo `d3b25498…`** (где assignment есть), либо
+   разрешить назначить coding-профиль на `enterprise-git-platform` (это изменение
+   конфигурации — вне текущего HOLD; решение владельца).
+3. Согласовать: применять ли существующие лимиты профиля (30 мин, 32 раунда,
+   256 tool calls, 3 attempts) как реальный бюджет run — вместо декларативных
+   30/80/0, которые существующим профилем **не обеспечиваются** без изменения конфигурации.
+
+
 
 
 ## 4. D2 fixture — принят (scope уточнён)
@@ -152,20 +169,32 @@ assignment на репозиторий — эти данные требуютс�
 
 ## 6. Реальные token limits и денежный потолок
 
-Ограничения deployment (max_output_tokens/budget/tarif) недоступны через MCP
-(F1). Наблюдение исторического managed run `ab9e762d`: input 5352 / output 326
-(explore, 10 с). Для coding-задачи контекст больше.
+Прочитано из каталога (org `71bfb26b…`), факты:
+- deployment `ab-flash-compiled` / `deepseek-v4-flash` / `ab-flash-legacy`:
+  `max_output_tokens: null`, `token_limit: null` — **explicit token budget/limit
+  не задан**; `output_cap_parameter: max_tokens` (имя поля лимита ответа);
+  `input_budget: null` (у `deepseek-v4-flash`).
+- Встроенные лимиты профиля: `deadline_seconds 1800` (30 мин),
+  `max_model_rounds 32–48`, `max_tool_calls 256–384`, `max_attempts 3`.
+- Тариф (`deepseek`, `https://ai.starimg.ru/v1`) через MCP не отдаётся — нужен
+  от владельца или из биллинга провайдера.
 
-Не применять отклонённый общий лимит 6000/4000. **Требуется от владельца** (§3.2):
-`max_output_tokens` deployment, token budget и схема тарификации. После получения —
-рассчитать: max input/output на run, стоимость одного run, денежный потолок.
+Наблюдение исторического managed run `ab9e762d`: input 5352 / output 326
+(explore, 10 с).
 
-**Пока данных нет — запуск не проводить** (HOLD). Если платформа не обеспечивает
-денежный stop-loss технически (у deployment есть token budget и
-`provider_circuit_breaker`, но отдельного денежного стопа нет) — безопасное
-ограничение: deployment token budget как жёсткий технический предел + owner
-monitoring; **остаточный риск** — тариф может отличаться от ожидаемого, и token
-budget ≠ денежный потолок. Это надо назвать явно.
+Следствия:
+- Общий отклонённый лимит 6000/4000 **не применяется**.
+- Декларативные owner-лимиты 30 model calls / 80 tool calls / 0 retries **не
+  обеспечиваются** существующим профилем без изменения конфигурации (HOLD):
+  профиль допускает 32–48 раундов, 256–384 tool calls, 3 attempts. Реально
+  обеспеченные пределы — лимиты профиля + `deadline_seconds`.
+- Денежный stop-loss технически **не обеспечен** (token budget выключен).
+  Безопасный способ: ограничить run лимитами профиля (30 мин, 32 раунда,
+  256 tool calls, 1 attempt если профиль позволит) + owner monitoring; тариф —
+  от владельца для расчёта. **Остаточный риск:** без token budget и при
+  неизвестном тарифе денежную стоимость одного run заранее не ограничить жёстко;
+  рекомендуется один run + немедленная остановка после него.
+
 
 ## 7. Проверка capture-during-run
 
@@ -181,20 +210,29 @@ budget ≠ денежный потолок. Это надо назвать яв�
 |---|---|
 | Категория | Managed Coding (не Explore) |
 | Fixture | D2, repo `enterprise-git-platform` @ `7610c7238` (изолированный клон) |
-| Модель | `deepseek-v4.1-flash-1017` (существующий deployment; identifier — от владельца §3.2) |
-| Agent profile | Coding-профиль существующего deployment (identifier — от владельца §3.3) |
+| Модель | `deepseek-v4.1-flash-1017` (deployment `ab-flash-compiled`/`deepseek-v4-flash`, provider `deepseek`) |
+| Agent profile | `ab-coding-compiled` (image `mwa-loc`) **или** `openai-compatible-coding-worker` (image `mwa-bea9549cf`) |
 | Task | фикс red-теста `task_line::every_real_line_with_a_dependency_clause_yields_dependencies` |
 | Acceptance | `cargo test -p spec --test task_line` FAIL→PASS; тест неизменен |
 | Context policy | штатный Context Fabric, без ручного обогащения |
-| model calls | ≤ 30 |
-| tool calls | ≤ 80 |
-| timeout | ≤ 30 мин |
-| retries | 0 |
-| token limits | от deployment (нужны данные §3.2); не 6000/4000 |
-| денежный потолок | по тарифу §3.2; технически — deployment token budget + owner monitoring (остаточный риск назван) |
+| model calls | профиль: `max_model_rounds 32` (реально enforced); owner-лимит 30 не enforced без изменения конфигурации |
+| tool calls | профиль: `max_tool_calls 256` (реально enforced); owner-лимит 80 не enforced |
+| timeout | профиль `deadline_seconds 1800` = 30 мин (совпадает) |
+| retries | профиль `max_attempts 3`; owner-лимит 0 не enforced — согласовать |
+| token limits | `max_output_tokens: null`, `token_limit: null` (не заданы); output cap = `max_tokens` |
+| денежный потолок | тариф от владельца; технически не обеспечен (бюджет выключен) + owner monitoring |
 | evidence | capture-during-run: run/journal/checkpoints/acceptance |
 | изоляция | изолированный клон; production не менять |
-| stop-loss | остановка при любом лимите; сохранить partial evidence |
+| stop-loss | остановка после одного run; сохранить partial evidence |
+
+### Критическая зависимость: assignment
+Единственный assignment в каталоге — для **repo `d3b25498-a149-4f0c-a2bb-812f52cc2573`**
+(profile `openai-compatible-coding-worker` v73). У `enterprise-git-platform`
+(`b55623ed…`) назначения **нет** → managed-dispatch не подберёт coding-профиль.
+Варианты (решение владельца): (a) запустить диагностический run на repo
+`d3b25498…`; (b) разрешить назначить профиль на `enterprise-git-platform`
+(изменение конфигурации — вне HOLD); (c) указать другой repo с назначением.
+
 
 ## 9. Оценка результата (принято)
 

@@ -356,28 +356,28 @@ stop-loss).
 
 ## 19. Existing Deployment Resolution & Findings (Owner GO)
 
-- [x] 19.1 F1 (расхождение model catalog): владелец показал UI — модели есть (org
-  «Unclaimed», роли explore/propose/coding работают, coding → `ab-flash-compiled`+
-  `ab-advisor-off`, модели deepseek-v4-flash/pro). Причина пустого ответа: `0411f04d`
-  — org **System** (пуста, токен её админ), а модели в org «Unclaimed»; её UUID MCP
-  не раскрывает (`list_repositories` скрывает org_id), и сессионный токен не её
-  Admin. Инструменты управления моделями в MCP есть (`list_model_catalog`,
-  `create_model_catalog_entity`, `update_model_catalog_entity`,
-  `verify_model_deployment`), требуют Admin на организацию. Вывод «каталог пуст»
-  отозван.
+- [x] 19.1 F1 (расхождение model catalog) — РАЗРЕШЕНО: org «Unclaimed» id =
+  `71bfb26b-71d2-48c4-aa13-3eba67e0517c` (от владельца). `list_model_catalog` читает
+  45 сущностей **без admin** — просмотр прав не требует. Прежний «пустой каталог»
+  был ошибкой: запрос шёл по org System `0411f04d…` (пуста), а не по «Unclaimed».
 - [x] 19.2 F2 (потолок `list_agent_runs` 200, offset игнорируется).
 - [x] 19.3 F3 (нестабильная доступность journal исторического managed run: OK→404→выпадение).
-- [x] 19.4 Версия живой платформы `acf2c34d` (schema 0252) и fixture SHA `7610c7238`
-  зафиксированы отдельно; поведение живой платформы не выдаётся за контракт базы.
-- [x] 19.5 Один конкретный запрос владельцу (org id + read-право или данные deployment/
-  profile/runtime/тариф) — calibration-findings-and-first-run-card.md §3.
+- [x] 19.4 Версия живой платформы `acf2c34d` (schema 0252) и fixture SHA `7610c7238`.
+- [x] 19.5 Deployment `deepseek-v4.1-flash-1017` найден: `ab-flash-compiled` v17 /
+  `deepseek-v4-flash` v11 / `ab-flash-legacy` v7 (provider deepseek, enforce,
+  `max_output_tokens:null`, `token_limit:null`, `output_cap=max_tokens`).
+  Coding-профили: `ab-coding-compiled` v5 (mwa-loc), `openai-compatible-coding-worker`
+  v73 (mwa-bea9549cf), `ab-advisor-off` v2.
 - [x] 19.6 D2 scope уточнён (менять только код извлечения зависимости; тест неизменен).
-- [x] 19.7 Token limits/денежный потолок: реальные от deployment требуются от владельца;
-  общий лимит 6000/4000 не применяется; token budget + owner monitoring как технический
-  предел, остаточный риск назван.
+- [x] 19.7 Декларативные owner-лимиты 30/80/0-retries **не обеспечиваются** существующим
+  профилем (реально: 32–48 раундов, 256–384 tool calls, 3 attempts, deadline 1800с);
+  token budget выключен → денежного stop-loss технически нет. Требует согласования.
 - [x] 19.8 Capture-during-run проверено: run/journal/checkpoints доступны через MCP.
 - [x] 19.9 Карточка первого запуска — calibration-findings-and-first-run-card.md §8.
-- [ ] 19.10 Один платный managed Coding run — HOLD до подтверждения deployment, бюджета,
-  готовности evidence capture и финального Owner GO.
+- [x] 19.11 Assignment: единственный assignment — для repo `d3b25498…` (profile
+  openai-compatible-coding-worker v73); у `enterprise-git-platform` (`b55623ed`) его
+  НЕТ → managed-dispatch не подберёт coding-профиль без назначения (решение владельца).
+- [ ] 19.10 Один платный managed Coding run — HOLD до: выбора repo с assignment (или
+  назначения профиля), тарифа для денежного потолка, согласования реальных лимитов.
 
 
