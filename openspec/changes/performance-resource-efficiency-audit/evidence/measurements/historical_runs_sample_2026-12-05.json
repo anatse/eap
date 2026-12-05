@@ -1,0 +1,49 @@
+{
+  "collected_at": "2026-12-05T16:25:30Z",
+  "source": "list_agent_runs(repo_id, limit=200) — smoke-test sample (real terminal runs)",
+  "repo_id": "b55623ed-10b1-414b-8985-3f8da06df039",
+  "base_sha": "7610c7238",
+  "count": 3,
+  "note": "Sample of real historical terminal runs used to smoke-test p02a_collect.py. Full 200-run dump reproducible via list_agent_runs.",
+  "runs": [
+    {
+      "id": "c13c8288-8385-4aa7-b65f-a40e1031b327",
+      "status": "completed",
+      "harness": "codex",
+      "model_id": "gpt-6.2",
+      "created_at": "2026-12-04T16:02:56.515631Z",
+      "started_at": "2026-12-04T16:03:22.735693Z",
+      "finished_at": "2026-12-04T17:57:44.164703Z",
+      "input_tokens": null,
+      "output_tokens": null,
+      "reported_cost_micros": null,
+      "outcome": "completed"
+    },
+    {
+      "id": "fca06d8d-18cf-45ad-8740-1e3be487b866",
+      "status": "completed",
+      "harness": "codex",
+      "model_id": null,
+      "created_at": "2026-12-04T15:43:35.148781Z",
+      "started_at": "2026-12-04T15:43:45.757258Z",
+      "finished_at": "2026-12-04T15:50:52.533641Z",
+      "input_tokens": null,
+      "output_tokens": null,
+      "reported_cost_micros": null,
+      "outcome": "completed"
+    },
+    {
+      "id": "c1d5219d-4a23-455a-a019-29b20e54b44b",
+      "status": "failed",
+      "harness": "codex",
+      "model_id": null,
+      "created_at": "2026-12-03T16:08:46.666163Z",
+      "started_at": "2026-12-03T16:09:02.080678Z",
+      "finished_at": "2026-12-03T16:11:28.284948Z",
+      "input_tokens": null,
+      "output_tokens": null,
+      "reported_cost_micros": null,
+      "outcome": null
+    }
+  ]
+}
