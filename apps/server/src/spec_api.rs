@@ -2429,38 +2429,57 @@ pub async fn confirm_spec_change_target(
         Err(error) => return error_response(error),
     };
     let snapshots = match state.spec.list_change_snapshots(system_id.as_uuid(), &slug).await {
-        Ok(snapshots) if !snapshots.is_empty() => snapshots,
-        Ok(_) => return (StatusCode::CONFLICT, "owner confirmation requires an existing immutable snapshot").into_response(),
+        Ok(snapshots) => snapshots,
         Err(error) => return error_response(error),
     };
+    // D-02: a change that never had a snapshot is still confirmable from the
+    // scope the importer recorded. The only known base there is the change's
+    // source commit, so the fast-forward check applies to that repository and
+    // the other scope repositories are pinned at their observed tips.
     let mut decisions = Vec::with_capacity(snapshots.len());
-    for snapshot in snapshots {
-        if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(snapshot.repo_id), Action::Write).await {
+    let scope: Vec<RepoId> = if snapshots.is_empty() {
+        match state.spec.change_scope(system_id.as_uuid(), &slug).await {
+            Ok(scope) if !scope.is_empty() => scope,
+            Ok(_) => return (StatusCode::CONFLICT, "owner confirmation requires at least one repository in the change scope").into_response(),
+            Err(error) => return error_response(error),
+        }
+    } else {
+        snapshots.iter().map(|snapshot| snapshot.repo_id).collect()
+    };
+    for repo_id in scope {
+        if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await {
             return authn::forbidden(error);
         }
         let target_ref = if body.line_key.starts_with("refs/heads/") {
             body.line_key.clone()
         } else {
-            match state.git_backend.resolve_head(snapshot.repo_id).await {
+            match state.git_backend.resolve_head(repo_id).await {
                 Ok(Some(branch)) if branch.starts_with("refs/heads/") => branch,
                 Ok(Some(branch)) => format!("refs/heads/{}", branch.trim_start_matches("refs/heads/")),
-                Ok(None) => return (StatusCode::CONFLICT, format!("repository {} has no default branch", snapshot.repo_id)).into_response(),
+                Ok(None) => return (StatusCode::CONFLICT, format!("repository {repo_id} has no default branch")).into_response(),
                 Err(error) => return error_response(error),
             }
         };
-        let tip = match resolve_line_ref(&state, snapshot.repo_id, &target_ref).await {
+        let tip = match resolve_line_ref(&state, repo_id, &target_ref).await {
             Ok(tip) => tip,
             Err(response) => return *response,
         };
-        let base = match common::Oid::new(snapshot.base_sha.clone()) {
-            Ok(base) => base,
-            Err(_) => return (StatusCode::CONFLICT, format!("snapshot for repository {} has no verifiable Git SHA", snapshot.repo_id)).into_response(),
-        };
-        match state.git_backend.merge_base(snapshot.repo_id, base.clone(), tip.clone(), None).await {
-            Ok(merge_base) if merge_base == base => {},
-            _ => return (StatusCode::CONFLICT, format!("target {target_ref} is not a fast-forward continuation of repository {} snapshot", snapshot.repo_id)).into_response(),
+        let base_sha = snapshots
+            .iter()
+            .find(|snapshot| snapshot.repo_id == repo_id)
+            .map(|snapshot| snapshot.base_sha.clone())
+            .or_else(|| (repo_id == change.source_repo_id).then(|| change.created_from_sha.clone()));
+        if let Some(base_sha) = base_sha {
+            let base = match common::Oid::new(base_sha) {
+                Ok(base) => base,
+                Err(_) => return (StatusCode::CONFLICT, format!("repository {repo_id} has no verifiable Git SHA")).into_response(),
+            };
+            match state.git_backend.merge_base(repo_id, base.clone(), tip.clone(), None).await {
+                Ok(merge_base) if merge_base == base => {},
+                _ => return (StatusCode::CONFLICT, format!("target {target_ref} is not a fast-forward continuation of repository {repo_id}'s known base")).into_response(),
+            }
         }
-        decisions.push(spec::FutureTargetDecisionInput { repo_id: snapshot.repo_id, target_ref, observed_sha: tip.to_string() });
+        decisions.push(spec::FutureTargetDecisionInput { repo_id, target_ref, observed_sha: tip.to_string() });
     }
     let historical_mrs = match state.spec.list_change_merge_request_targets(system_id.as_uuid(), &slug).await {
         Ok(rows) => rows,

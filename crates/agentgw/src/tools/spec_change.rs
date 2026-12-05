@@ -868,37 +868,50 @@ impl AgentGateway {
         if params.reason.trim().is_empty() || (params.line_key != "main" && !params.line_key.starts_with("refs/heads/")) {
             return Err(McpError::invalid_request("target confirmation needs a reason and main or a full refs/heads/... line", None));
         }
-        self.spec.get_change(params.system_id, &params.slug).await
+        let change = self.spec.get_change(params.system_id, &params.slug).await
             .map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?
             .ok_or_else(|| McpError::invalid_request(format!("no legacy spec change {:?} exists", params.slug), None))?;
         let snapshots = self.spec.list_change_snapshots(params.system_id, &params.slug).await
             .map_err(|e| McpError::internal_error(format!("failed to read immutable change snapshots: {e}"), None))?;
-        if snapshots.is_empty() {
-            return Err(McpError::invalid_request("owner confirmation requires an existing immutable snapshot", None));
-        }
-        let mut decisions = Vec::with_capacity(snapshots.len());
-        for snapshot in snapshots {
-            self.authorizer.enforce(&claims, Resource::Repository(snapshot.repo_id), Action::Write).await
+        // D-02: without a snapshot, the recorded change scope is the base the
+        // owner confirms from; only the source repository carries a known SHA.
+        let scope: Vec<RepoId> = if snapshots.is_empty() {
+            let scope = self.spec.change_scope(params.system_id, &params.slug).await
+                .map_err(|e| McpError::internal_error(format!("failed to read the change scope: {e}"), None))?;
+            if scope.is_empty() {
+                return Err(McpError::invalid_request("owner confirmation requires at least one repository in the change scope", None));
+            }
+            scope
+        } else {
+            snapshots.iter().map(|snapshot| snapshot.repo_id).collect()
+        };
+        let mut decisions = Vec::with_capacity(scope.len());
+        for repo_id in scope {
+            self.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await
                 .map_err(|_| McpError::invalid_request("target repository is not writable", None))?;
             let target_ref = if params.line_key.starts_with("refs/heads/") {
                 params.line_key.clone()
             } else {
-                let branch = self.git_backend.resolve_head(snapshot.repo_id).await
+                let branch = self.git_backend.resolve_head(repo_id).await
                     .map_err(|e| McpError::internal_error(format!("failed to resolve target repository default branch: {e}"), None))?
-                    .ok_or_else(|| McpError::invalid_request(format!("repository {} has no default branch", snapshot.repo_id), None))?;
+                    .ok_or_else(|| McpError::invalid_request(format!("repository {repo_id} has no default branch"), None))?;
                 if branch.starts_with("refs/heads/") { branch } else { format!("refs/heads/{}", branch.trim_start_matches("refs/heads/")) }
             };
-            let tip = self.git_backend.list_refs(snapshot.repo_id).await
+            let tip = self.git_backend.list_refs(repo_id).await
                 .map_err(|e| McpError::internal_error(format!("failed to resolve target repository ref: {e}"), None))?
                 .into_iter().find(|reference| reference.name == target_ref)
                 .map(|reference| reference.target)
-                .ok_or_else(|| McpError::invalid_request(format!("target branch {target_ref:?} does not exist in repository {}", snapshot.repo_id), None))?;
-            let base = common::Oid::new(snapshot.base_sha.clone()).map_err(|_| McpError::invalid_request("stored snapshot has no verifiable Git SHA", None))?;
-            match self.git_backend.merge_base(snapshot.repo_id, base.clone(), tip.clone(), None).await {
-                Ok(merge_base) if merge_base == base => {},
-                _ => return Err(McpError::invalid_request(format!("target {target_ref} is not a fast-forward continuation of repository {} snapshot", snapshot.repo_id), None)),
+                .ok_or_else(|| McpError::invalid_request(format!("target branch {target_ref:?} does not exist in repository {repo_id}"), None))?;
+            let base_sha = snapshots.iter().find(|snapshot| snapshot.repo_id == repo_id).map(|snapshot| snapshot.base_sha.clone())
+                .or_else(|| (repo_id == change.source_repo_id).then(|| change.created_from_sha.clone()));
+            if let Some(base_sha) = base_sha {
+                let base = common::Oid::new(base_sha).map_err(|_| McpError::invalid_request("known base has no verifiable Git SHA", None))?;
+                match self.git_backend.merge_base(repo_id, base.clone(), tip.clone(), None).await {
+                    Ok(merge_base) if merge_base == base => {},
+                    _ => return Err(McpError::invalid_request(format!("target {target_ref} is not a fast-forward continuation of repository {repo_id}'s known base"), None)),
+                }
             }
-            decisions.push(spec::FutureTargetDecisionInput { repo_id: snapshot.repo_id, target_ref, observed_sha: tip.to_string() });
+            decisions.push(spec::FutureTargetDecisionInput { repo_id, target_ref, observed_sha: tip.to_string() });
         }
         for (repo_id, branch) in self.spec.list_change_merge_request_targets(params.system_id, &params.slug).await
             .map_err(|e| McpError::internal_error(format!("failed to read historical merge-request targets: {e}"), None))? {

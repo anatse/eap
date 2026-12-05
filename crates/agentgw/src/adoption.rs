@@ -386,15 +386,26 @@ pub async fn apply_adoption(
 }
 
 async fn uncertain_target_blocker(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid) -> Result<Option<AdoptionBlocker>, Error> {
-    let row: (String, Uuid, Option<Uuid>) = sqlx::query_as(
-        "SELECT historical_target_state, line_id, active_target_line_id FROM spec_change WHERE id = $1",
+    let row: (String, Uuid, Option<Uuid>, Uuid) = sqlx::query_as(
+        "SELECT historical_target_state, line_id, active_target_line_id, system_id FROM spec_change WHERE id = $1",
     )
     .bind(spec_change_id)
     .fetch_one(source.db_pool)
     .await
     .map_err(|e| Error::Other(format!("failed to resolve change target status: {e}")))?;
-    let (historical_state, line_id, active_target) = row;
-    if (historical_state == "UNCERTAIN" && active_target != Some(line_id)) || active_target.is_some_and(|target| target != line_id) {
+    let (historical_state, line_id, active_target, system_id) = row;
+    // D-02: the owner may confirm the primary line, the line execution already
+    // uses (each repository's default branch). Any other confirmed line still
+    // waits for line-aware execution.
+    let primary_line: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'main'",
+    )
+    .bind(system_id)
+    .fetch_optional(source.db_pool)
+    .await
+    .map_err(|e| Error::Other(format!("failed to resolve the primary line: {e}")))?;
+    let targets_primary = active_target.is_some() && active_target == primary_line;
+    if !targets_primary && ((historical_state == "UNCERTAIN" && active_target != Some(line_id)) || active_target.is_some_and(|target| target != line_id)) {
         return Ok(Some(AdoptionBlocker {
             code: "uncertain_target".to_owned(),
             detail: "the change's historical target is uncertain or owner-confirmed for another line; adoption is disabled until execution supports that line".to_owned(),

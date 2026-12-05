@@ -765,17 +765,20 @@ mod tests {
         };
         let rule = rule(AiReviewSequenceMode::Sequential, 1, Some(i64::MAX));
         let subject = subject();
-        assert_eq!(
-            run_review(
-                &rule,
-                uuid::Uuid::new_v4(),
-                RepoId::generate(),
-                &fake,
-                &subject,
-                tight
-            )
-            .await,
-            Err(AiReviewFailure::TimedOut)
-        );
+        // Degradation keeps the completed work and records the timeout in the
+        // outcome; the worker turns that into a failed, non-retrying run.
+        let outcome = run_review(
+            &rule,
+            uuid::Uuid::new_v4(),
+            RepoId::generate(),
+            &fake,
+            &subject,
+            tight,
+        )
+        .await
+        .expect("a deadline ends the review with a recorded failure, not a transport error");
+        assert_eq!(outcome.failure, Some(AiReviewFailure::TimedOut));
+        assert!(outcome.reviewers.is_empty());
+        assert!(outcome.synthesis.is_empty());
     }
 }
