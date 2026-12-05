@@ -219,6 +219,19 @@ pub(crate) async fn delete_branch_ref(
     };
     let current_target = current.target.clone();
 
+    // Deleting a branch an open merge request still uses as its source or
+    // target would break that request; a merged/closed one does not count.
+    let open = state.merge_requests.find_open_touching(repo_id, name).await.map_err(|e| {
+        tracing::error!(error = %e, repo_id = %repo_id, branch = %name, "find_open_touching failed while deleting a branch");
+        (StatusCode::INTERNAL_SERVER_ERROR, "failed to check open merge requests".to_string())
+    })?;
+    if let Some(mr) = open.first() {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("branch {name:?} is used by open merge request {}; close or merge it first", mr.id),
+        ));
+    }
+
     let update = branch_protection::RefUpdate { old: current_target.to_string(), new: ZERO_OID.to_string(), refname: refname.clone() };
     match branch_protection::evaluate_ref_updates(state, repo_id, subject, std::slice::from_ref(&update), None).await {
         Ok(RefUpdateDecision::Allowed) => {}

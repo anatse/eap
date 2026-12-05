@@ -191,6 +191,11 @@ pub trait MergeRequestRepository: Send + Sync {
     /// signature is kept, and the list now holds one at most.
     async fn find_open_by_source(&self, source_repo_id: RepoId, source_branch: &str) -> Result<Vec<MergeRequest>>;
 
+    /// Every open MR that uses this repository's branch either as its source or
+    /// as its target. Deleting such a branch would break the MR, so the branch
+    /// routes refuse it; a merged/closed MR does not count.
+    async fn find_open_touching(&self, repo_id: RepoId, branch: &str) -> Result<Vec<MergeRequest>>;
+
     /// Every MR (any status, newest first) whose `stacked_on_mr_id` is
     /// `parent_mr_id` -- the UI-facing "Stack" list on the parent's own
     /// detail page. Deliberately **not** status-filtered, unlike
@@ -548,6 +553,22 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
         rows.into_iter().map(row_to_mr).collect()
     }
 
+    async fn find_open_touching(&self, repo_id: RepoId, branch: &str) -> Result<Vec<MergeRequest>> {
+        let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                       title, description, author_subject, status, is_draft, merge_commit_oid, \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags \
+             FROM merge_request WHERE status = 'open' \
+               AND ((source_repo_id = $1 AND source_branch = $2) OR (target_repo_id = $1 AND target_branch = $2)) \
+             ORDER BY created_at";
+        let rows: Vec<Row> = sqlx::query_as(query)
+            .bind(repo_id.as_uuid())
+            .bind(branch)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        rows.into_iter().map(row_to_mr).collect()
+    }
+
     async fn list_children(&self, parent_mr_id: Uuid) -> Result<Vec<MergeRequest>> {
         let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
@@ -869,6 +890,21 @@ mod tests {
 
         repo.merge_into(open_mr.id, Oid::new("e".repeat(40)).unwrap()).await.unwrap();
         assert_eq!(repo.find_open_by_source(source, "feature").await.unwrap(), vec![], "a merged MR's own branch must not come back from an 'open' lookup");
+    }
+
+    #[tokio::test]
+    async fn find_open_touching_finds_a_source_or_target_branch_and_excludes_merged_ones() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (target, source) = make_two_repos(&pool).await;
+        let repo = PostgresMergeRequestRepository::new(pool);
+
+        let by_source = repo.create(Uuid::new_v4(), target, "main", source, "feature", "Title", "Desc", "alice", false, None).await.unwrap();
+        let by_target = repo.create(Uuid::new_v4(), target, "release", source, "other", "Title", "Desc", "alice", false, None).await.unwrap();
+        assert_eq!(repo.find_open_touching(source, "feature").await.unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), vec![by_source.id], "an open MR's source branch is in use");
+        assert_eq!(repo.find_open_touching(target, "release").await.unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), vec![by_target.id], "an open MR's target branch is in use");
+        assert!(repo.find_open_touching(target, "unused").await.unwrap().is_empty(), "a branch no open MR names is free");
+        repo.merge_into(by_source.id, Oid::new("d".repeat(40)).unwrap()).await.unwrap();
+        assert!(repo.find_open_touching(source, "feature").await.unwrap().is_empty(), "a merged MR no longer blocks its branch");
     }
 
     #[tokio::test]
