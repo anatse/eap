@@ -199,11 +199,19 @@
 - [x] 11.10 Бюджет P0.1R: один сеанс ≤ 4 инж. часов, без платных серий и production
   изменений (design.md §18).
 
-## 12. Подготовка к Draft MR/PR
+## 12. Подготовка к Draft MR/PR (write trace установлен, MR не открыт агентом)
 
-- [ ] 12.1 Ветка `p0-1-measurement-readiness` готова к открытию Draft MR/PR
-  (Head `d6752f11e`, base `7610c7238`).
-- [ ] 12.2 Открытие MR — через владельца/MCP с трейсом (Agent Run +采用тая задача);
-  слияние только человеком (не выполнять самостоятельно).
-- [ ] 12.3 С 작성ом MR соблюдать EAP write trace (adopt_spec_change / ensure_operations_change +
-  create_agent_run + propose_file_change с agent_run_id, repository_change_id, agent_task_id).
+- [x] 12.1 Ветка `p0-1-measurement-readiness` готова к открытию Draft MR/PR
+  (Head `6dfa4bac2`, base `7610c7238`; не синхронизирована с origin по инструкции
+  владельца — не менять зеркалирование, не пушить в рамках этого задания).
+- [x] 12.2 EAP write trace установлен через MCP (не обходить требования Agent Run
+  и принятой задачи):
+  - operations change: `440f8f5b-8be2-4c7c-be00-1a8a6e17ac4d` (ensure_operations_change);
+  - задача: `4e6b8c0f-73c4-4b82-82f8-5dd4856eea7f` (create_task, status=open);
+  - Agent Run: `ebfc998b-8b57-4150-991d-94e3307a19ea` (create_agent_run, status=created,
+    harness=opencode, gateway_mode=shadow).
+- [ ] 12.3 Открытие Draft MR/PR и слияние — только человеком (владелец/ревизор);
+  агент не сливает свой MR. При открытии MR через MCP нести трейс:
+  agent_run_id=`ebfc998b-8b57-4150-991d-94e3307a19ea`,
+  repository_change_id=`440f8f5b-8be2-4c7c-be00-1a8a6e17ac4d`,
+  agent_task_id=`4e6b8c0f-73c4-4b82-82f8-5dd4856eea7f`.
