@@ -354,3 +354,93 @@ Diagnostic PARTIAL.
   новые attempts не создаются автоматически сверх profile; возможны дополнительные
   model/advisor вызовы в пределах deadline 1800с / rounds 32 / tools 256; deployment
   v73 `token_limit:null` → **жёсткого token cap нет**, остаток пакета 71 081 514.
+
+## 14. Risk policy & human approval review (run 2df0fb10)
+
+### Факты run
+- Policy evaluations (timeline): `prove_task_evidence` verdict **allow** MEDIUM
+  (17:34:24); `propose_file_change` verdict **escalate**, risk **HIGH**, reason
+  «concrete change facts increased the minimum risk» (17:35:00, eval `6360b9af…`).
+- `human_decision`: action `propose_file_change`, verdict allow, by
+  `11111111…` (human), at **17:36:14** → **approval владельца ЗАФИКСИРОВАН**.
+- Baseline run `risk_class` = MEDIUM (policy_decision 788284a6); action eval raised HIGH.
+
+### Почему кнопка активна и run не продолжился
+- **Approval записан** (human_decision). Оценка `agent_run_policy_evaluation` неизменяема,
+  её `verdict` остаётся `escalate`; approval — отдельная строка `agent_run_policy_approval`.
+- **Frontend defect (CONFIRMED, текущий код):** `web/src/pages/AgentActivityPage.tsx:546-548,791`
+  `blockingPolicy` выбирается по `verdict ∈ {human_gate,escalate}` и **не проверяет
+  наличие approval** → кнопка и панель остаются. `handleApproved` перезагружает данные,
+  но verdict тот же → кнопка активна. (Repo-wide `RepoApprovalsPage` использует
+  `GET …/policy-evaluations/pending`, который approval **исключает** — поэтому там корректно.)
+- **Continuation/lifecycle:** approval разблокирует **следующий вызов того же действия**
+  (тот же `facts_hash`) через `approved_by_for_run` (lineage). Он **не перезапускает**
+  worker: Job уже завершился (`worker_failed`, diagnostics seq 9), повторного вызова нет,
+  а controller **не возобновляет** `waiting_human` автоматически (sweep только чистит;
+  нужен явный checkpoint continuation/resume). → run остаётся waiting_human.
+- Server-side REQ-AEP-003 выполнен: pending исключает одобренные, approve идемпотентен
+  (`ON CONFLICT DO NOTHING`), human-only. Дефект — в отображении run-страницы и в
+  отсутствии auto-continuation, это **разные** дефекты.
+
+### Правила риска (crates/metadata/src/risk_policy.rs)
+- Факты: repository_count, file_count, sensitive_path_count, changes_security,
+  changes_infrastructure, changes_public_api, changes_shared_dependency,
+  protected_branch, required_check_count(+contexts), contains_deletion, contains_binary,
+  changes_permission_mode.
+- HIGH (жёстко в коде): sensitive path, **changes_security** (`auth`/`security`/`crypto`
+  сегмент → `src/auth/session.rs`), infrastructure (`k8s/`,`terraform/`…), public API
+  (`openapi`,`api/`,`routes/`), **changes_shared_dependency** (`Cargo.lock`,`Cargo.toml`,
+  `package*.json`, `go.mod`… → `Cargo.lock`), protected_branch, deletion, binary,
+  permission-mode.
+- MEDIUM: multi-repo, >20 files, required checks. LOW: иначе.
+- `allow = !high`; HIGH → human_gate. **Сработали:** `changes_security` (src/auth/**) и
+  `changes_shared_dependency` (Cargo.lock) → HIGH → escalate.
+- **Конфигурируемо:** allowlist путей LOW/MEDIUM (`agent_run_path_policy`, repo→org→
+  deployment, REQ-AEP-002); action budget (`agent_run_action_budget_override` low/medium/
+  high); branch protection rules. **Не конфигурируемо (код):** сам набор HIGH-фактов и
+  пороги; нельзя разрешить auth/Cargo.lock без изменения кода; нет политики автономии
+  по классу риска.
+
+### Архитектура (A/B/C/D)
+- Мелко: разделить **risk classification** (что изменилось), **authorization**
+  (что агенту разрешено), **human approval policy** (когда нужен человек), **merge
+  policy** (что требует review/merge).
+- Направление: агент в утверждённом scope пишет в изолированную ветку, проходит
+  обязательные проверки, публикует commit, открывает Draft MR; HIGH отражается в
+  требованиях к **review/merge**, а не блокирует каждую запись в изолированной ветке;
+  production, секреты, protected branches, расширение полномочий остаются защищёнными.
+- **Пересечение:** active change `agent-run-action-scoped-protection` (REQ-AEP-010/011)
+  уже переносит `protected_branch` на действие — не дублировать. Но security/dependency/
+  infra HIGH он не трогает. Нужен **новый** proposal про настраиваемую автономию
+  (условно `agent-autonomy-policy`), ссылаясь на agent-run-action-scoped-protection и
+  `repo-scoped-agent-path-policy`. Не реализовывать до Owner Design Review.
+
+### Настройка автономности (наследование Deployment→Org→Repo→Task)
+Минимальная ещё не существует. Обсуждаемые пресеты (не реализовывать): Strict Control;
+Standard Engineering Autonomy; Isolated Benchmark; Custom Policy. Эскалация по классу
+риска → требуемое действие (подтверждение перед записью/commit/push/MR/merge). Нижестоящий
+уровень не может ослабить обязательные вышестоящие ограничения (org→repo).
+
+### UX замечания (по скриншоту + коду)
+- managed run как «Demo User / Человек» — subject `11111111…` + token_kind human
+  (причина: run принадлежит human-токену, который "запустил" managed run) — UX/идентичность.
+- причина остановки — только summary string; не показаны сработавшие правила
+  (`reasons`: security change, shared dependency) и risk facts.
+- нет diff/сводки изменённых путей в панели решения (paths есть только как requested_paths).
+- не показано, какое действие разрешает approval и последствия.
+- нет видимого подтверждения сохранения решения (approval записан, но панель не меняется).
+- уже одобренная оценка остаётся «ожидающей» (frontend defect).
+- `worker_failed` диагностика видна при `waiting_human` — сбивает.
+- расход не показан (usage_receipts есть — advisor 231; run in/out null до терминала).
+- «отклонения решения» нет как отдельного понятия (только approve).
+- ожидаемое: панель показывает точное действие, правила+facts, diff/пути, red/green,
+  кнопку с явным результатом (approved → «решение сохранено» + «продолжить»), причину
+  невозможности continuation.
+
+### Acceptance criteria (черновик, из задания)
+AC-01…AC-15 (см. раздел 8 задания) — принять как основу; различать display defect
+(AC-03/04/05/06), lifecycle (AC-08/09/10), autonomy policy (AC-11/12/13/14), invariants (AC-15).
+
+### Пересечения
+`agent-run-action-scoped-protection` (per-action protected_branch), `repo-scoped-agent-path-policy`
+(path allowlist), `agent-native-sdd` (risk facts), `managed-agent-operability`.
