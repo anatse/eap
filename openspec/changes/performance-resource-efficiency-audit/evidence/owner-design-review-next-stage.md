@@ -78,3 +78,48 @@ token budget). Новые benchmark runs не запускать. Checkpoints/ev
 ## 6. Решения владельца
 
 См. `openspec/changes/agent-autonomy-policy/design.md` §10.
+
+## 7. Пересечения с активными changes (не дублировать; предпочитать завершение существующих задач)
+
+Проверено на `origin/master` = `16aa08277`. Все шесть направлений существуют.
+
+- **managed-agent-operability** (активен, часть задач done): уже предусматривает
+  durable-диагностику ожидания/старта, безопасные cancel/retry/requeue и human
+  recovery command с CAS/requeue (task 3.1), adoption с preview/approval.
+  **Носитель для HAR (A).** Расширить существующие задачи: отображение
+  policy-approval (одобрено vs pending), явное подтверждение, идемпотентный
+  continuation после approval поверх checkpoint/recovery. Новый HAR-change не
+  заводить.
+- **managed-retry-handoff** (активен): урок/передача результата предыдущей попытки
+  (в т.ч. для operations-change run'ов), advisor по провалу, цепочка `test_not_red`.
+  **Носитель для D (Managed Harness Effectiveness).** Наши исторические
+  `test_not_red`/`write_test named no evidence test` ложатся сюда — завершать
+  существующие задачи, не изобретать механизм.
+- **long-run-grant-and-advisor-reachability** (активен): grant короче run, advisor
+  недостижим, evidence-red. Пересекается с continuation (run дольше токена) и
+  анализом advisor. ECI-pinning (B) и advisor-наблюдения ссылаются сюда.
+- **model-deployment-token-budget** (активен/принят): token limit + скользящее окно,
+  резерв токенов на deployment, замена резерва фактическим usage, usage обязателен
+  при включённой квоте. **Носитель для B (ECI) в части token/usage/limits** —
+  расширять, не реализовывать заново.
+- **agent-run-action-scoped-protection** (активен, REQ-AEP-010/011): `protected_branch`
+  вычисляется по действию. **C (Autonomy Policy) строится поверх**, не дублирует.
+- **repo-agent-run-action-budget** (активен): action budget на репозиторий —
+  переиспользовать в матрице C.
+- **system-development-context** (активен, приоритет): идентичность линии
+  разработки; adoption/approval/execution/resume привязаны к конкретному change.
+  Continuation и autonomy policy обязаны использовать существующую привязку change,
+  не параллельную модель идентичности.
+- **agent-execution-policy** (принята, REQ-AEP-001/002/003): C расширяет.
+
+**Вывод:** новый change только `agent-autonomy-policy` (C). Направления A/B/D —
+завершение задач существующих changes (`managed-agent-operability`,
+`managed-retry-handoff`, `long-run-grant-and-advisor-reachability`,
+`model-deployment-token-budget`). Дублирующих механизмов не создавать.
+
+## 8. Публичный CI — зарегистрировано
+
+GitHub issue: https://github.com/anatse/eap/issues/11 — CI run 47550254480 не может
+поднять dev stack: `docker.io/minio/minio:latest` → `pull access denied`. Отнесено к
+направлению публичного демостенда/воспроизводимого развёртывания (нужен публично
+pull-able MinIO image/digest, без зависимости от `minio/minio:latest`).
