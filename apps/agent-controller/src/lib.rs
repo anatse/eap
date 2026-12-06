@@ -817,6 +817,10 @@ struct AgentRunStatusResponse {
     gateway_mode: Option<String>,
     #[serde(default)]
     deployment_catalog_entity_id: Option<String>,
+    /// REQ-ECI-004: the durable deployment version of this run, read by a
+    /// retry so it continues the same configuration.
+    #[serde(default)]
+    deployment_version: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3499,6 +3503,7 @@ pub async fn run_until_shutdown(config: RuntimeConfig) -> Result<(), std::io::Er
 fn persisted_profile_selection(
     catalog: &agent_controller_core::DispatchCatalog,
     intent: &ManagedJobIntent,
+    expected_deployment: Option<&(String, u32)>,
 ) -> anyhow::Result<agent_controller_core::DispatchSelection> {
     let profile = catalog
         .profiles
@@ -3533,6 +3538,22 @@ fn persisted_profile_selection(
                 intent.profile_version
             )
         })?;
+    // REQ-ECI-004: a started chain continues the deployment it was created
+    // with. A runtime assignment that now points elsewhere is a mismatch, not
+    // a new choice; the old code silently re-resolved it here.
+    if let Some((expected_id, expected_version)) = expected_deployment
+        && (runtime.deployment_id != *expected_id || runtime.deployment_version != *expected_version)
+    {
+        anyhow::bail!(
+            "durable intent is pinned to deployment {}@{}, but runtime {}@{} now resolves {}@{}",
+            expected_id,
+            expected_version,
+            intent.profile_id,
+            intent.profile_version,
+            runtime.deployment_id,
+            runtime.deployment_version
+        );
+    }
     let deployment = catalog
         .deployments
         .iter()
@@ -3568,6 +3589,16 @@ fn persisted_profile_selection(
         excluded: Vec::new(),
         unmatched_optional_capabilities: Vec::new(),
     })
+}
+
+/// REQ-ECI-004: the deployment an intent's own selection recorded, when its
+/// `selection_explanation` still carries it. A pre-S3 intent may lack it; the
+/// caller then falls back to the Run's durable fields or blocks.
+fn deployment_from_explanation(explanation: Option<&serde_json::Value>) -> Option<(String, u32)> {
+    let selected = explanation?.get("selected")?;
+    let id = selected.get("deployment_id")?.as_str()?.to_owned();
+    let version = u32::try_from(selected.get("deployment_version")?.as_u64()?).ok()?;
+    Some((id, version))
 }
 
 /// Reconciles the dangerous case where the platform still records a live
@@ -3772,7 +3803,40 @@ async fn reconcile_managed_intents(
     let repositories: std::collections::HashSet<String> = intents.iter().map(|intent| intent.repo_id.clone()).collect();
     for intent in intents {
         let target = DiagnosticTarget::intent(&intent);
-        let selection = match persisted_profile_selection(catalog, &intent) {
+        // REQ-ECI-004 / ECI-R4: a chain that already has a Run continues the
+        // deployment recorded there (or in its own selection explanation). A
+        // pre-S3 intent without that record is blocked, never re-resolved.
+        let expected = match deployment_from_explanation(intent.selection_explanation.as_ref()) {
+            Some(deployment) => Ok(Some(deployment)),
+            None => match intent.run_id.as_deref() {
+                None => Ok(None),
+                Some(run_id) => client.agent_run_status(&intent.repo_id, run_id).await.map(|run| {
+                    match (run.deployment_catalog_entity_id, run.deployment_version) {
+                        (Some(id), Some(version)) => Some((id, version)),
+                        _ => None,
+                    }
+                }),
+            },
+        };
+        let expected = match expected {
+            Ok(expected) => expected,
+            Err(error) => {
+                metrics.blocked();
+                let state = settle_intent_without_profile(client, &intent, &error).await;
+                target.report(client, StartDiagnosticCode::RetryProfileUnavailable).await;
+                tracing::warn!(intent_id = %intent.id, %error, state, "managed intent reconciliation cannot read its recorded deployment");
+                continue;
+            }
+        };
+        if intent.run_id.is_some() && expected.is_none() {
+            metrics.blocked();
+            let error = anyhow::anyhow!("durable intent has no recorded deployment to continue; refusing to re-resolve it silently");
+            let state = settle_intent_without_profile(client, &intent, &error).await;
+            target.report(client, StartDiagnosticCode::RetryProfileUnavailable).await;
+            tracing::warn!(intent_id = %intent.id, %error, state, "managed intent reconciliation is blocked by a missing deployment record");
+            continue;
+        }
+        let selection = match persisted_profile_selection(catalog, &intent, expected.as_ref()) {
             Ok(selection) => selection,
             Err(error) => {
                 metrics.set_state(ControllerState::Waiting);
@@ -4275,7 +4339,37 @@ async fn reconcile_managed_retries(
             last_error: retry.last_error.clone(), selection_explanation: None, lease_owner: None,
             next_reconcile_at: None, retry_at: None, process: None,
         };
-        let selection = match persisted_profile_selection(catalog, &intent) {
+        // REQ-ECI-004: a retry on the same profile continues the parent Run's
+        // deployment. A deliberate escalation to another profile is allowed to
+        // resolve that profile's deployment once; it is not a silent change.
+        let escalated = retry.escalation_level > 0 || retry.profile_id != retry.root_profile_id;
+        let expected = if escalated {
+            None
+        } else {
+            let run = match client.agent_run_status(&retry.repo_id, &retry.parent_run_id).await {
+                Ok(run) => run,
+                Err(error) => {
+                    let message = format!("the parent run's deployment could not be read: {error}");
+                    let _ = client.update_managed_retry(&retry.repo_id, &retry.id, "blocked", Some(&message)).await;
+                    metrics.blocked();
+                    tracing::warn!(retry_id = %retry.id, %error, "managed retry cannot read its parent deployment");
+                    DiagnosticTarget::retry(&retry).report(client, StartDiagnosticCode::RetryProfileUnavailable).await;
+                    continue;
+                }
+            };
+            match (run.deployment_catalog_entity_id, run.deployment_version) {
+                (Some(id), Some(version)) => Some((id, version)),
+                _ => {
+                    let message = "the parent run has no recorded deployment to continue; refusing to re-resolve it silently";
+                    let _ = client.update_managed_retry(&retry.repo_id, &retry.id, "blocked", Some(message)).await;
+                    metrics.blocked();
+                    tracing::warn!(retry_id = %retry.id, "managed retry is blocked by a missing parent deployment record");
+                    DiagnosticTarget::retry(&retry).report(client, StartDiagnosticCode::RetryProfileUnavailable).await;
+                    continue;
+                }
+            }
+        };
+        let selection = match persisted_profile_selection(catalog, &intent, expected.as_ref()) {
             Ok(value) => value,
             Err(error) => {
                 let message = error.to_string();
@@ -5136,7 +5230,7 @@ mod tests {
     /// server, or an attempt that did nothing would end the chain as a success.
     #[test]
     fn a_completed_verified_noop_goes_to_the_server_for_its_decision() {
-        let run = |status: &str, outcome: Option<&str>| AgentRunStatusResponse { status: status.into(), outcome: outcome.map(str::to_owned), agent_task_id: None, gateway_mode: None, deployment_catalog_entity_id: None };
+        let run = |status: &str, outcome: Option<&str>| AgentRunStatusResponse { status: status.into(), outcome: outcome.map(str::to_owned), agent_task_id: None, gateway_mode: None, deployment_catalog_entity_id: None, deployment_version: None };
         assert!(continues_after_run(&run("completed", Some("verified_noop"))));
         assert!(continues_after_run(&run("failed", Some("verified_noop"))));
         assert!(continues_after_run(&run("failed", Some("failed"))));
@@ -7141,11 +7235,28 @@ mod tests {
             lease_owner: None, process: None,
             next_reconcile_at: None, retry_at: None,
         };
-        let selection = persisted_profile_selection(&catalog, &intent).unwrap();
+        let selection = persisted_profile_selection(&catalog, &intent, Some(&("model".into(), 1))).unwrap();
         assert_eq!(selection.profile.id, "rust");
         assert_eq!(selection.profile.version, 3);
         assert_eq!(selection.deployment.model_id, "model");
         assert_eq!(selection.deployment.credential_ref.name, "model-credentials");
+
+        // REQ-ECI-004: a runtime that now points elsewhere is a mismatch, not
+        // a new deployment for an already started chain.
+        let mismatch = persisted_profile_selection(&catalog, &intent, Some(&("other".into(), 2))).unwrap_err().to_string();
+        assert!(mismatch.contains("pinned to deployment other@2"), "{mismatch}");
+        assert!(mismatch.contains("model@1"), "{mismatch}");
+    }
+
+    /// REQ-ECI-004 / ECI-R4: only a recorded deployment pair is reused for a
+    /// started chain; a missing or partial explanation is not guessed.
+    #[test]
+    fn deployment_from_explanation_reads_only_a_recorded_pair() {
+        let recorded = serde_json::json!({"selected": {"deployment_id": "model", "deployment_version": 2}});
+        assert_eq!(deployment_from_explanation(Some(&recorded)), Some(("model".into(), 2)));
+        assert_eq!(deployment_from_explanation(None), None);
+        assert_eq!(deployment_from_explanation(Some(&serde_json::json!({"selected": {}}))), None);
+        assert_eq!(deployment_from_explanation(Some(&serde_json::json!({"selected": {"deployment_id": "model"}}))), None);
     }
 
     #[test]

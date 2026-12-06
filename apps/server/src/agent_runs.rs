@@ -46,6 +46,11 @@ pub struct AgentRunResponse {
     pub agent_identity_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_catalog_entity_id: Option<Uuid>,
+    /// REQ-ECI-004: the deployment version the run was created with, so a
+    /// retry/recovery can prove it continues the same configuration instead of
+    /// re-resolving a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_version: Option<i32>,
     pub gateway_mode: String,
     pub status: &'static str,
     pub context_pack_id: Option<Uuid>,
@@ -164,6 +169,7 @@ impl From<AgentRun> for AgentRunResponse {
             profile_version: run.profile_version,
             agent_identity_id: None,
             deployment_catalog_entity_id: run.deployment_catalog_entity_id,
+            deployment_version: run.deployment_version,
             gateway_mode: run.gateway_mode,
             status: run.status.as_str(),
             context_pack_id: run.context_pack_id,
