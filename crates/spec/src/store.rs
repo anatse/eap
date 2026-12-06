@@ -4538,7 +4538,7 @@ mod tests {
 
         let input = ChangeSnapshotInput { repo_id, base_sha: "a".repeat(40), target_ref: "refs/heads/master".into() };
         let first = store.create_change_snapshot(system_id, "legacy", "snapshot-line", std::slice::from_ref(&input)).await.unwrap();
-        let repeated = store.create_change_snapshot(system_id, "legacy", "snapshot-line", &[input.clone()]).await.unwrap();
+        let repeated = store.create_change_snapshot(system_id, "legacy", "snapshot-line", std::slice::from_ref(&input)).await.unwrap();
         assert_eq!(first, repeated, "retry must preserve the same immutable target and binding generation");
         assert_eq!(first[0].target_ref.as_deref(), Some("refs/heads/master"));
         assert!(first[0].binding_generation_id.is_some());

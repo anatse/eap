@@ -14,9 +14,14 @@ const BATCH_SIZE: i64 = 200;
 const MAX_BATCHES_PER_CALL: usize = 500;
 
 type EntryKey = (Uuid, i32, String);
+const EXPIRED_BODY: &str = "[AI review content expired]";
 
 /// Removes the bodies of the given entries and then, for those the store removed, their rows. Returns how many entries are gone.
-async fn remove_entries(pool: &PgPool, blobs: &Arc<dyn storage::BlobStore>, entries: Vec<EntryKey>) -> Result<u64, sqlx::Error> {
+async fn remove_entries(
+    pool: &PgPool,
+    blobs: &Arc<dyn storage::BlobStore>,
+    entries: Vec<EntryKey>,
+) -> Result<u64, sqlx::Error> {
     let mut removed = 0;
     for (run_id, seq, blob_key) in entries {
         if let Err(error) = blobs.delete(&blob_key).await {
@@ -24,32 +29,126 @@ async fn remove_entries(pool: &PgPool, blobs: &Arc<dyn storage::BlobStore>, entr
             tracing::warn!(%error, %run_id, seq, "journal body could not be removed; its index row is kept for the next sweep");
             continue;
         }
-        removed += sqlx::query("DELETE FROM agent_run_journal_entry WHERE run_id = $1 AND seq = $2").bind(run_id).bind(seq).execute(pool).await?.rows_affected();
+        removed +=
+            sqlx::query("DELETE FROM agent_run_journal_entry WHERE run_id = $1 AND seq = $2")
+                .bind(run_id)
+                .bind(seq)
+                .execute(pool)
+                .await?
+                .rows_affected();
     }
     Ok(removed)
 }
 
 /// One bounded batch of entries older than the term of their organization (`organization.agent_run_journal_retention_days`).
 /// Every server node may run it: removing a body and a row twice is harmless.
-pub async fn purge_expired(pool: &PgPool, blobs: &Arc<dyn storage::BlobStore>) -> Result<u64, sqlx::Error> {
+pub async fn purge_expired(
+    pool: &PgPool,
+    blobs: &Arc<dyn storage::BlobStore>,
+) -> Result<u64, sqlx::Error> {
     let expired: Vec<EntryKey> = sqlx::query_as(
         "SELECT e.run_id, e.seq, e.blob_key
            FROM agent_run_journal_entry e
            JOIN agent_run r ON r.id = e.run_id
            JOIN repository repo ON repo.id = r.repo_id
            JOIN organization o ON o.id = repo.org_id
-          WHERE e.recorded_at < now() - make_interval(days => o.agent_run_journal_retention_days)
+          WHERE e.deleted_at IS NULL
+            AND e.recorded_at < now() - make_interval(days => o.agent_run_journal_retention_days)
           ORDER BY e.recorded_at
           LIMIT $1",
     )
     .bind(BATCH_SIZE)
     .fetch_all(pool)
     .await?;
-    remove_entries(pool, blobs, expired).await
+    let journals = expire_entries(pool, blobs, expired).await?;
+    Ok(journals + purge_ai_review_content(pool).await?)
+}
+
+async fn expire_entries(
+    pool: &PgPool,
+    blobs: &Arc<dyn storage::BlobStore>,
+    entries: Vec<EntryKey>,
+) -> Result<u64, sqlx::Error> {
+    let mut expired = 0;
+    for (run_id, seq, blob_key) in entries {
+        if let Err(error) = blobs.delete(&blob_key).await {
+            tracing::warn!(%error, %run_id, seq, "expired journal body could not be removed; it will be retried");
+            continue;
+        }
+        expired += sqlx::query(
+            "UPDATE agent_run_journal_entry SET deleted_at = now() WHERE run_id = $1 AND seq = $2 AND deleted_at IS NULL",
+        )
+        .bind(run_id)
+        .bind(seq)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    }
+    Ok(expired)
+}
+
+async fn purge_ai_review_content(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let results = sqlx::query(
+        "WITH expired AS (
+             SELECT result.repo_id, result.mr_id, result.head_sha, result.generation, result.kind, result.position
+               FROM ai_review_reviewer_result result
+               JOIN repository repo ON repo.id = result.repo_id
+               JOIN organization org ON org.id = repo.org_id
+              WHERE result.deleted_at IS NULL
+                AND result.updated_at < now() - make_interval(days => org.agent_run_journal_retention_days)
+              ORDER BY result.updated_at
+              LIMIT $1 FOR UPDATE OF result SKIP LOCKED
+         )
+         UPDATE ai_review_reviewer_result result
+            SET body = $2, deleted_at = now(), updated_at = now()
+           FROM expired
+          WHERE (result.repo_id, result.mr_id, result.head_sha, result.generation, result.kind, result.position) =
+                (expired.repo_id, expired.mr_id, expired.head_sha, expired.generation, expired.kind, expired.position)",
+    )
+    .bind(BATCH_SIZE)
+    .bind(EXPIRED_BODY)
+    .execute(pool)
+    .await?
+    .rows_affected();
+
+    let mut tx = pool.begin().await?;
+    let summaries = sqlx::query(
+        "WITH expired AS (
+             SELECT summary.repo_id, summary.mr_id, summary.head_sha, summary.base_sha, summary.generation, summary.selected_tag, summary.comment_id
+               FROM ai_review_summary summary
+               JOIN repository repo ON repo.id = summary.repo_id
+               JOIN organization org ON org.id = repo.org_id
+              WHERE summary.deleted_at IS NULL
+                AND summary.created_at < now() - make_interval(days => org.agent_run_journal_retention_days)
+              ORDER BY summary.created_at
+              LIMIT $1 FOR UPDATE OF summary SKIP LOCKED
+         ), scrubbed_comments AS (
+             UPDATE commit_comment comment SET body = $2, body_deleted_at = COALESCE(comment.body_deleted_at, now())
+               FROM expired WHERE comment.id = expired.comment_id
+             RETURNING comment.id
+         )
+         UPDATE ai_review_summary summary
+            SET body = $2, deleted_at = now()
+           FROM expired
+          WHERE (summary.repo_id, summary.mr_id, summary.head_sha, summary.base_sha, summary.generation, summary.selected_tag) =
+                (expired.repo_id, expired.mr_id, expired.head_sha, expired.base_sha, expired.generation, expired.selected_tag)
+            AND EXISTS (SELECT 1 FROM scrubbed_comments WHERE id = expired.comment_id)",
+    )
+    .bind(BATCH_SIZE)
+    .bind(EXPIRED_BODY)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(results + summaries)
 }
 
 /// "Delete journals" (REQ-ARJ-004): every journal entry of every run of the organization, bodies and rows; the runs stay. Returns how many.
-pub async fn purge_organization(pool: &PgPool, blobs: &Arc<dyn storage::BlobStore>, org_id: Uuid) -> Result<u64, sqlx::Error> {
+pub async fn purge_organization(
+    pool: &PgPool,
+    blobs: &Arc<dyn storage::BlobStore>,
+    org_id: Uuid,
+) -> Result<u64, sqlx::Error> {
     let mut total = 0;
     for _ in 0..MAX_BATCHES_PER_CALL {
         let batch: Vec<EntryKey> = sqlx::query_as(
@@ -84,9 +183,14 @@ pub fn spawn_scheduler(state: &AppState, interval: Duration) -> tokio::task::Joi
         loop {
             tokio::time::sleep(interval).await;
             match purge_expired(&pool, &blobs).await {
-                Ok(0) => tracing::debug!("run journal retention sweep found nothing expired"),
-                Ok(removed) => tracing::info!(removed, "removed run journal entries older than their organization's term"),
-                Err(error) => tracing::error!(%error, "run journal retention sweep failed; entries are kept for retry"),
+                Ok(0) => tracing::debug!("journal and AI Review retention sweep found nothing expired"),
+                Ok(removed) => tracing::info!(
+                    removed,
+                    "scrubbed journal and AI Review content older than their organization's term"
+                ),
+                Err(error) => {
+                    tracing::error!(%error, "run journal retention sweep failed; entries are kept for retry")
+                }
             }
         }
     })

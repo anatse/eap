@@ -67,12 +67,37 @@ pub async fn read_page(
             cut_early = true;
             break;
         }
-        let (body, error) = match storage::read_verified(blobs.as_ref(), &row.blob_key, &row.content_sha256, u64::try_from(row.size_bytes).unwrap_or(0), MAX_BODY_BYTES).await {
-            Ok(object) => match serde_json::from_slice::<Value>(&object) {
-                Ok(mut envelope) => (Some(envelope.get_mut("body").map(Value::take).unwrap_or(Value::Null)), None),
-                Err(_) => (None, Some("the stored entry is not JSON".to_owned())),
-            },
-            Err(error) => (None, Some(format!("the stored entry could not be read back whole: {error}"))),
+        let (body, error) = if row.deleted_at.is_some() {
+            (None, Some("entry expired by retention policy".to_owned()))
+        } else {
+            match storage::read_verified(
+                blobs.as_ref(),
+                &row.blob_key,
+                &row.content_sha256,
+                u64::try_from(row.size_bytes).unwrap_or(0),
+                MAX_BODY_BYTES,
+            )
+            .await
+            {
+                Ok(object) => match serde_json::from_slice::<Value>(&object) {
+                    Ok(mut envelope) => (
+                        Some(
+                            envelope
+                                .get_mut("body")
+                                .map(Value::take)
+                                .unwrap_or(Value::Null),
+                        ),
+                        None,
+                    ),
+                    Err(_) => (None, Some("the stored entry is not JSON".to_owned())),
+                },
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "the stored entry could not be read back whole: {error}"
+                    )),
+                ),
+            }
         };
         entries.push(JournalEntryOutput { seq: row.seq, kind: row.kind, round: row.round, recorded_at: row.recorded_at, truncated: row.truncated, original_size_bytes: row.original_size_bytes, body, error });
     }

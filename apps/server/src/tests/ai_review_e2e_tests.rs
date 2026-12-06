@@ -14,6 +14,8 @@ use axum::routing::post;
 use metadata::{
     AiReviewProcessTaskRepository, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewRunState, AiReviewSequenceMode, NewAiReviewReviewer,
     PostgresAiReviewFollowUpRepository, PostgresAiReviewProcessTaskRepository, PostgresAiReviewRuleRepository,
+    AgentTaskPriority, AiReviewReviewerJob, AiReviewReviewerKind, AiReviewReviewerRepository,
+    PostgresAgentTaskRepository, PostgresAiReviewReviewerRepository,
     PostgresAiReviewSummaryRepository,
 };
 use std::sync::Arc;
@@ -165,6 +167,12 @@ impl Fixture {
     }
 
     async fn drain(&self) -> AiReviewDrainOutcome {
+        sqlx::query("UPDATE ai_review_run SET retry_at = now() WHERE repo_id = $1 AND mr_id = $2 AND state = 'queued'")
+            .bind(self.repo.as_uuid())
+            .bind(self.mr)
+            .execute(&self.pool)
+            .await
+            .unwrap();
         let runs = PostgresAiReviewRuleRepository::new(self.pool.clone());
         let summaries = PostgresAiReviewSummaryRepository::new(self.pool.clone());
         let process_tasks = PostgresAiReviewProcessTaskRepository::new(self.pool.clone());
@@ -192,8 +200,12 @@ impl Fixture {
         PostgresAiReviewRuleRepository::new(self.pool.clone()).get_run(run_id).await.unwrap().unwrap().state
     }
 
-    async fn comments(&self) -> usize {
-        self.state.commit_comments.list_comments_for_mr(self.mr).await.unwrap().len()
+    async fn comments(&self) -> i64 {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM ai_review_summary WHERE mr_id = $1 AND stale_at IS NULL")
+            .bind(self.mr)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
     }
 }
 
@@ -237,6 +249,56 @@ async fn a_published_run_is_real_model_calls_one_summary_and_a_retry_does_nothin
 
     assert!(matches!(fixture.drain().await, AiReviewDrainOutcome::Nothing), "a drained queue has nothing to do");
     assert_eq!(fixture.comments().await, 1, "a retry creates no second summary");
+}
+
+#[tokio::test]
+async fn ai_review_retention_scrubs_results_and_summary_but_keeps_links_and_call_audit() {
+    let fixture = fixture(10_000_000).await;
+    let rules = PostgresAiReviewRuleRepository::new(fixture.pool.clone());
+    let generation = rules.observe_title(fixture.repo, fixture.mr, true).await.unwrap().generation;
+    fixture.enqueue(generation, &fixture.head).await;
+    assert!(matches!(fixture.drain().await, AiReviewDrainOutcome::Published { .. }));
+
+    let task = PostgresAgentTaskRepository::new(fixture.pool.clone())
+        .create(Uuid::new_v4(), fixture.repo, &format!("Retention fixture {}", Uuid::new_v4()),
+            "review result retention fixture", AgentTaskPriority::Normal, "alice", None, None, &["reviewer".to_owned()])
+        .await.unwrap();
+    let reviewers = PostgresAiReviewReviewerRepository::new(fixture.pool.clone());
+    let job = AiReviewReviewerJob {
+        repo_id: fixture.repo, mr_id: fixture.mr, head_sha: fixture.head.clone(), generation,
+        kind: AiReviewReviewerKind::Reviewer, position: 1, agent_task_id: task.id,
+    };
+    reviewers.create_job(&job).await.unwrap();
+    reviewers.record_result(&job, "reviewer result that will expire").await.unwrap();
+
+    sqlx::query("UPDATE organization SET agent_run_journal_retention_days = 1 WHERE id = $1")
+        .bind(fixture.org_id.as_uuid()).execute(&fixture.pool).await.unwrap();
+    sqlx::query("UPDATE ai_review_reviewer_result SET updated_at = now() - interval '2 days' WHERE repo_id = $1 AND mr_id = $2")
+        .bind(fixture.repo.as_uuid()).bind(fixture.mr).execute(&fixture.pool).await.unwrap();
+    sqlx::query("UPDATE ai_review_summary SET created_at = now() - interval '2 days' WHERE repo_id = $1 AND mr_id = $2")
+        .bind(fixture.repo.as_uuid()).bind(fixture.mr).execute(&fixture.pool).await.unwrap();
+    let audit_before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_event WHERE event_type = 'managed-review-model-call'")
+        .fetch_one(&fixture.pool).await.unwrap();
+    let comment_id: Uuid = sqlx::query_scalar("SELECT comment_id FROM ai_review_summary WHERE repo_id = $1 AND mr_id = $2")
+        .bind(fixture.repo.as_uuid()).bind(fixture.mr).fetch_one(&fixture.pool).await.unwrap();
+
+    agent_run_journal_retention::purge_expired(&fixture.pool, &fixture.state.blob_store).await.unwrap();
+
+    let reviewer_bodies: Vec<String> = sqlx::query_scalar("SELECT body FROM ai_review_reviewer_result WHERE repo_id = $1 AND mr_id = $2")
+        .bind(fixture.repo.as_uuid()).bind(fixture.mr).fetch_all(&fixture.pool).await.unwrap();
+    assert!(!reviewer_bodies.is_empty());
+    assert!(reviewer_bodies.iter().all(|body| body == "[AI review content expired]"));
+    assert!(reviewers.list_results(fixture.repo, fixture.mr, &fixture.head, generation).await.unwrap().is_empty());
+    assert!(matches!(reviewers.record_result(&job, "late result").await, Err(common::Error::Conflict(_))));
+    let summary_body: String = sqlx::query_scalar("SELECT body FROM ai_review_summary WHERE repo_id = $1 AND mr_id = $2")
+        .bind(fixture.repo.as_uuid()).bind(fixture.mr).fetch_one(&fixture.pool).await.unwrap();
+    let comment: (String, Uuid) = sqlx::query_as("SELECT body, id FROM commit_comment WHERE id = $1")
+        .bind(comment_id).fetch_one(&fixture.pool).await.unwrap();
+    assert_eq!(summary_body, "[AI review content expired]");
+    assert_eq!(comment, ("[AI review content expired]".to_owned(), comment_id));
+    let audit_after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_event WHERE event_type = 'managed-review-model-call'")
+        .fetch_one(&fixture.pool).await.unwrap();
+    assert_eq!(audit_after, audit_before, "model-call audit remains intact");
 }
 
 #[tokio::test]
