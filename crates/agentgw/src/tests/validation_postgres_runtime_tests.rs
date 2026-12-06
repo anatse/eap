@@ -67,8 +67,14 @@
         };
         let job = job_with_profile(&[], Some(profile));
         let pod = &job["spec"]["template"]["spec"];
-        assert_eq!(pod["initContainers"][0]["name"], "validation-build-cache-setup");
+        let setup = &pod["initContainers"][0];
+        assert_eq!(setup["name"], "validation-build-cache-setup");
+        assert_eq!(setup["image"], "docker.io/alpine/git:latest");
+        assert_eq!(setup["volumeMounts"][0]["name"], "validation-build-cache");
+        assert!(setup["volumeMounts"][0].get("subPath").is_none());
         let container = &pod["containers"][0];
+        assert_eq!(container["image"], "ccache-image:1");
+        assert_eq!(container["volumeMounts"][1]["name"], "validation-build-cache");
         let env = container["env"].as_array().unwrap();
         assert!(env.iter().any(|item| item["name"] == "BUILD_MODE" && item["value"] == "debug"));
         assert!(env.iter().any(|item| item["name"] == "CCACHE_DIR" && item["value"] == "/cache"));
