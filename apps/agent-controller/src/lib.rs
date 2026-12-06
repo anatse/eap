@@ -1851,9 +1851,7 @@ fn catalog_for_task(catalog: &agent_controller_core::DispatchCatalog, skill_tags
 /// last-good snapshot may be stale, so both fail closed. An unpinned task keeps
 /// the automatic resolution it had from any catalog the controller holds.
 pub fn pinned_dispatch_block(status: &catalog_sync::CatalogStatus, pin: Option<&ExecutionPin>) -> Option<&'static str> {
-    if pin.is_none() {
-        return None;
-    }
+    pin?;
     match status.source {
         catalog_sync::CatalogSource::Platform if status.error.is_none() => None,
         catalog_sync::CatalogSource::Platform => Some(

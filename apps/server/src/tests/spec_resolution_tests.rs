@@ -262,7 +262,7 @@ async fn selected_spec_line_reads_the_exact_branch_tip_and_reports_its_sha() {
     )
     .await;
     let auth = authenticated_as(&pool, &auth_subject).await;
-    let app = build_app(state);
+    let app = build_app(state.clone());
     let (status, body) = get_json_as(
         &app,
         Some(&auth),
@@ -306,6 +306,30 @@ async fn selected_spec_line_reads_the_exact_branch_tip_and_reports_its_sha() {
         dependency_master.to_string(),
         "explicit source ref resolves independently"
     );
+    let (status, edit) = post_json_as(
+        &app,
+        Some(&auth),
+        &format!("/repos/{}/architecture/edits", repo_id.as_uuid()),
+        serde_json::json!({
+            "source_sha": release.to_string(),
+            "target_ref": "refs/heads/release/2.4",
+            "content": "elements:\n  - name: Edited release architecture\n    kind: component\n",
+            "branch": "line-edit/release",
+            "title": "Edit release architecture"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{edit}");
+    let mr_id = Uuid::parse_str(edit["mr_id"].as_str().unwrap()).unwrap();
+    let (target_branch,): (String,) = sqlx::query_as("SELECT target_branch FROM merge_request WHERE id = $1")
+        .bind(mr_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(target_branch, "release/2.4", "manual architecture edits must open their MR against the viewed line");
+    let edit_ref = state.git_backend.list_refs(repo_id).await.unwrap().into_iter().find(|r| r.name == "refs/heads/line-edit/release").unwrap();
+    let commit = state.git_backend.commit_log_page(repo_id, edit_ref.target, 1).await.unwrap().remove(0);
+    assert_eq!(commit.parents, vec![release.clone()], "the edit commit must be based on the release source SHA");
     let (status, body) = get_json_as(
         &app,
         Some(&auth),

@@ -45,8 +45,41 @@ pub async fn mirror_transaction(
     repo_id: Uuid,
     updates: &[(String, String, String)],
 ) -> sqlx::Result<()> {
+    mirror_transaction_with_fast_forwards(pool, repo_id, updates, &[]).await
+}
+
+pub async fn mirror_transaction_with_fast_forwards(
+    pool: &PgPool,
+    repo_id: Uuid,
+    updates: &[(String, String, String)],
+    fast_forward_refs: &[String],
+) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
-    for (_old, new, name) in updates {
+    for (old, new, name) in updates {
+        if name.starts_with("refs/heads/") {
+            let binding: Option<(Uuid, Option<String>, String)> = sqlx::query_as(
+                "SELECT id, observed_sha, continuity FROM system_line_binding_generation \
+                 WHERE repo_id = $1 AND ref_name = $2 AND is_current FOR UPDATE",
+            )
+            .bind(repo_id)
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((id, observed_sha, _)) = binding.filter(|(_, _, state)| state == "CONTINUOUS") {
+                if observed_sha.as_deref() == Some(new.as_str()) {
+                    // Replaying an already mirrored event leaves the binding continuous.
+                } else if is_deletion(new)
+                    || observed_sha.as_deref() != Some(old.as_str())
+                    || !fast_forward_refs.iter().any(|fast_forward_ref| fast_forward_ref == name)
+                {
+                    sqlx::query("UPDATE system_line_binding_generation SET continuity = 'BROKEN' WHERE id = $1")
+                        .bind(id).execute(&mut *tx).await?;
+                } else if old != new {
+                    sqlx::query("UPDATE system_line_binding_generation SET observed_sha = $2 WHERE id = $1")
+                        .bind(id).bind(new).execute(&mut *tx).await?;
+                }
+            }
+        }
         if is_deletion(new) {
             sqlx::query("DELETE FROM ref WHERE repo_id = $1 AND name = $2")
                 .bind(repo_id)

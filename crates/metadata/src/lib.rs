@@ -66,6 +66,7 @@ pub mod mr_requested_reviewer;
 pub mod mr_review;
 pub mod organization;
 pub mod outbox;
+pub mod ref_lock;
 pub mod release;
 pub mod repo_default_reviewer;
 pub mod repo_star;

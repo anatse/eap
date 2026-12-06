@@ -588,7 +588,7 @@ impl AgentGateway {
         }))
     }
 
-    async fn spec_change_snapshot_inputs(
+    pub(crate) async fn spec_change_snapshot_inputs(
         &self,
         params: &SpecChangeSnapshotParams,
         parts: &http::request::Parts,
@@ -865,8 +865,9 @@ impl AgentGateway {
     pub(crate) async fn confirm_spec_change_target_impl(&self, params: ConfirmSpecChangeTargetParams, parts: http::request::Parts) -> Result<Json<serde_json::Value>, McpError> {
         let claims = self.authenticate(&parts).await?;
         self.authorize_system_tool(&claims, params.system_id, Action::Admin, "confirm_spec_change_target").await?;
-        if params.reason.trim().is_empty() || (params.line_key != "main" && !params.line_key.starts_with("refs/heads/")) {
-            return Err(McpError::invalid_request("target confirmation needs a reason and main or a full refs/heads/... line", None));
+        let decision = params.decision.as_deref().unwrap_or("new_generation");
+        if params.reason.trim().is_empty() || (params.line_key != "main" && !params.line_key.starts_with("refs/heads/")) || !matches!(decision, "restore" | "new_generation") {
+            return Err(McpError::invalid_request("target confirmation needs a reason, main or a full refs/heads/... line, and decision restore or new_generation", None));
         }
         let change = self.spec.get_change(params.system_id, &params.slug).await
             .map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?
@@ -885,10 +886,16 @@ impl AgentGateway {
         } else {
             snapshots.iter().map(|snapshot| snapshot.repo_id).collect()
         };
-        let mut decisions = Vec::with_capacity(scope.len());
-        for repo_id in scope {
-            self.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await
+        for repo_id in &scope {
+            self.authorizer.enforce(&claims, Resource::Repository(*repo_id), Action::Write).await
                 .map_err(|_| McpError::invalid_request("target repository is not writable", None))?;
+        }
+        let repo_ids: Vec<Uuid> = scope.iter().map(|repo_id| repo_id.as_uuid()).collect();
+        let _ref_lock = metadata::ref_lock::acquire_many(&self.db_pool, &repo_ids).await
+            .map_err(|e| McpError::internal_error(format!("failed to lock target refs: {e}"), None))?;
+        let mut decisions = Vec::with_capacity(scope.len());
+        let mut restorations = Vec::with_capacity(scope.len());
+        for repo_id in scope {
             let target_ref = if params.line_key.starts_with("refs/heads/") {
                 params.line_key.clone()
             } else {
@@ -911,6 +918,28 @@ impl AgentGateway {
                     _ => return Err(McpError::invalid_request(format!("target {target_ref} is not a fast-forward continuation of repository {repo_id}'s known base"), None)),
                 }
             }
+            if decision == "restore" {
+                let binding: Option<(Uuid, String, Option<String>)> = sqlx::query_as(
+                    "SELECT binding.id, binding.ref_name, binding.observed_sha FROM system_line_binding_generation binding JOIN system_line line ON line.id = binding.line_id WHERE line.system_id = $1 AND line.line_key = $2 AND binding.repo_id = $3 AND binding.is_current",
+                ).bind(params.system_id).bind(&params.line_key).bind(repo_id.as_uuid()).fetch_optional(&self.db_pool).await
+                    .map_err(|e| McpError::internal_error(format!("failed to inspect target generation for restoration: {e}"), None))?;
+                let Some((generation_id, bound_ref, Some(previous_sha))) = binding else {
+                    return Err(McpError::invalid_request(format!("repository {repo_id} has no observed generation to restore"), None));
+                };
+                if bound_ref != target_ref {
+                    return Err(McpError::invalid_request(format!("current generation in repository {repo_id} is bound to {bound_ref}, not {target_ref}"), None));
+                }
+                let previous = common::Oid::new(previous_sha.clone()).map_err(|_| McpError::invalid_request("observed target has no valid Git SHA", None))?;
+                match self.git_backend.merge_base(repo_id, previous.clone(), tip.clone(), None).await {
+                    Ok(merge_base) if merge_base == previous => {}
+                    _ => return Err(McpError::invalid_request(format!("target {target_ref} is not a fast-forward continuation of the observed generation in repository {repo_id}"), None)),
+                }
+                restorations.push(spec::BindingRestoreDecisionInput {
+                    target: spec::FutureTargetDecisionInput { repo_id, target_ref: target_ref.clone(), observed_sha: tip.to_string() },
+                    generation_id,
+                    expected_observed_sha: previous_sha,
+                });
+            }
             decisions.push(spec::FutureTargetDecisionInput { repo_id, target_ref, observed_sha: tip.to_string() });
         }
         for (repo_id, branch) in self.spec.list_change_merge_request_targets(params.system_id, &params.slug).await
@@ -920,9 +949,12 @@ impl AgentGateway {
                 return Err(McpError::invalid_request(format!("saved merge requests target a different branch in repository {repo_id}; this change cannot be retargeted automatically"), None));
             }
         }
-        self.spec.confirm_future_target(params.system_id, &params.slug, &params.line_key, &claims.subject, &params.reason, &decisions).await
-            .map_err(|e| McpError::invalid_request(format!("future target was not confirmed: {e}"), None))?;
-        Ok(Json(serde_json::json!({"slug": params.slug, "line_key": params.line_key, "targets": decisions.into_iter().map(|target| serde_json::json!({"repo_id": target.repo_id.as_uuid(), "ref": target.target_ref, "sha": target.observed_sha})).collect::<Vec<_>>()})))
+        if decision == "restore" {
+            self.spec.restore_binding_generation(params.system_id, &params.slug, &params.line_key, &claims.subject, &params.reason, &restorations).await
+        } else {
+            self.spec.confirm_future_target(params.system_id, &params.slug, &params.line_key, &claims.subject, &params.reason, &decisions).await
+        }.map_err(|e| McpError::invalid_request(format!("future target was not confirmed: {e}"), None))?;
+        Ok(Json(serde_json::json!({"slug": params.slug, "line_key": params.line_key, "decision": decision, "targets": decisions.into_iter().map(|target| serde_json::json!({"repo_id": target.repo_id.as_uuid(), "ref": target.target_ref, "sha": target.observed_sha})).collect::<Vec<_>>()})))
     }
 
     pub(crate) async fn get_change_trace_impl(&self, params: GetChangeTraceParams, parts: http::request::Parts) -> Result<Json<GetChangeTraceOutput>, McpError> {

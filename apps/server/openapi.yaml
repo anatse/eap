@@ -4382,6 +4382,11 @@ paths:
                   type: string
                 reason:
                   type: string
+                decision:
+                  type: string
+                  enum: [restore, new_generation]
+                  default: new_generation
+                  description: Восстановить существующее поколение привязки или создать новое.
       responses:
         "200":
           description: Подтверждённые refs и фактические SHA по всем участникам change.
