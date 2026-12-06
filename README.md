@@ -97,7 +97,7 @@ This is an active engineering hypothesis. The [November 19, 2026 baseline](opens
 
 ## For contributors
 
-[Contribution guide](CONTRIBUTING.md) · [Architecture](ARCHITECTURE.md) · [Deployment and operations (RU)](docs/ru/manual/13-devops-and-deployment.md) · [Agent working agreement](openspec/specs/agent-working-agreement/spec.md). The [previous developer README](https://github.com/anatse/eap/blob/120f0ead074ff9223f60fb4d98c3f1e399c427b4/README.md) is retained in Git history for reference; consult the current contracts and deployment guide before running its historical commands.
+[Contribution guide](CONTRIBUTING.md) · [Architecture](docs/ru/manual/09-architecture-model.md) · [Deployment and operations (RU)](docs/ru/manual/13-devops-and-deployment.md) · [Agent working agreement](openspec/specs/agent-working-agreement/spec.md). The [previous developer README](https://github.com/anatse/eap/blob/120f0ead074ff9223f60fb4d98c3f1e399c427b4/README.md) is retained in Git history for reference; consult the current contracts and deployment guide before running its historical commands.
 
 ## License
 

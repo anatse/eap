@@ -97,7 +97,7 @@ EAP использует OpenSpec и дополняет внешние инст�
 
 ## Разработчикам платформы
 
-[Участие в проекте](CONTRIBUTING.md) · [Архитектура](ARCHITECTURE.md) · [Развёртывание и эксплуатация](docs/ru/manual/13-devops-and-deployment.md) · [Правила работы агента](openspec/specs/agent-working-agreement/spec.md). [Прежняя техническая версия README](https://github.com/anatse/eap/blob/120f0ead074ff9223f60fb4d98c3f1e399c427b4/README.md) сохранена в истории Git; перед использованием её команд сверяйтесь с действующими контрактами и руководством.
+[Участие в проекте](CONTRIBUTING.md) · [Архитектура](docs/ru/manual/09-architecture-model.md) · [Развёртывание и эксплуатация](docs/ru/manual/13-devops-and-deployment.md) · [Правила работы агента](openspec/specs/agent-working-agreement/spec.md). [Прежняя техническая версия README](https://github.com/anatse/eap/blob/120f0ead074ff9223f60fb4d98c3f1e399c427b4/README.md) сохранена в истории Git; перед использованием её команд сверяйтесь с действующими контрактами и руководством.
 
 ## Лицензия
 
