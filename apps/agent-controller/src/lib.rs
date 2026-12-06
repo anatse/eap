@@ -1822,11 +1822,24 @@ fn execution_pin(skill_tags: &[String]) -> anyhow::Result<Option<ExecutionPin>> 
     }
 }
 
+/// REQ-ECI-001/002: the catalog a task may select from. Auto Resolution keeps
+/// the whole catalog. A Partial Pin fixes the profile. A Full Pin additionally
+/// fixes the deployment and keeps only the runtime that names exactly it, so
+/// an assignment pointing elsewhere is a mismatch, not a different choice.
 fn catalog_for_task(catalog: &agent_controller_core::DispatchCatalog, skill_tags: &[String]) -> anyhow::Result<agent_controller_core::DispatchCatalog> {
-    if let Some(pin) = execution_pin(skill_tags)? {
-        return Ok(catalog.for_profile(&pin.profile_id, Some(pin.profile_version)));
+    let Some(pin) = execution_pin(skill_tags)? else {
+        return Ok(catalog.clone());
+    };
+    let mut eligible = catalog.for_profile(&pin.profile_id, Some(pin.profile_version));
+    if let Some((deployment_id, deployment_version)) = &pin.deployment {
+        eligible
+            .deployments
+            .retain(|deployment| deployment.id == *deployment_id && deployment.version == *deployment_version);
+        eligible.runtimes.retain(|runtime| {
+            runtime.deployment_id == *deployment_id && runtime.deployment_version == *deployment_version
+        });
     }
-    Ok(catalog.clone())
+    Ok(eligible)
 }
 
 #[cfg(test)]
@@ -1876,6 +1889,56 @@ mod product_process_profile_tests {
         assert_eq!((partial.profile_id.as_str(), partial.profile_version, partial.deployment), ("bench", 7, None));
 
         assert!(execution_pin(&["explore".into()]).unwrap().is_none(), "no pin is Auto Resolution");
+    }
+
+    /// REQ-ECI-001: Full Pin keeps only the pinned deployment and the runtime
+    /// that names it; Partial Pin fixes the profile but keeps the assignment's
+    /// deployment; Auto Resolution keeps the whole catalog.
+    #[test]
+    fn full_partial_and_auto_pins_restrict_the_catalog_as_decided() {
+        let profile = |id: &str| agent_controller_core::AgentProfile { unready_reason: None,
+            id: id.into(), version: if id == "bench" { 7 } else { 1 }, ready: true,
+            capabilities: vec!["coding".into()], allowed_tools: Vec::new(),
+            isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
+            deadline_seconds: 60, max_attempts: 1, escalation_depth: 0, advisor_consultations_per_attempt: 0,
+            max_model_rounds: 32, max_tool_calls: 256,
+            budget_source: agent_controller_core::ProfileBudgetSource::Profile,
+            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 30, max_model_limit_wait_seconds: 3600, idle_seconds: 900, hard_ceiling_seconds: 14_400,
+        };
+        let deployment = |id: &str| agent_controller_core::ModelDeployment {
+            id: id.into(), version: 1, provider: "openai-compatible".into(), model_id: "m".into(),
+            base_url: "http://model/v1".into(), compatibility_profile: "ollama-json-content-v1".into(),
+            credential_ref: agent_controller_core::SecretRef { store: "kubernetes".into(), name: "k".into(), version: None },
+            skills: None, history: None, masking: None, input_budget: None, command_output: None,
+            capabilities: Vec::new(), ready: true, unready_reason: None, max_concurrency: 1, request_timeout_seconds: None,
+        };
+        let runtime = |deployment_id: &str| agent_controller_core::ProfileRuntime {
+            profile_id: "bench".into(), profile_version: 7, role: agent_controller_core::ProfileRole::Coding,
+            organization_id: None, deployment_id: deployment_id.into(), deployment_version: 1,
+            priority: 1, max_concurrency: 1, allowed_networks: Vec::new(),
+        };
+        let catalog = agent_controller_core::DispatchCatalog {
+            profiles: vec![profile("bench"), profile("other")],
+            deployments: vec![deployment("d1"), deployment("d2")],
+            runtimes: vec![runtime("d1"), runtime("d2")],
+            ..Default::default()
+        };
+
+        let full = catalog_for_task(&catalog, &[
+            "product-process-profile:bench@7".into(),
+            "product-process-deployment:d2@1".into(),
+        ]).unwrap();
+        assert_eq!(full.profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["bench"]);
+        assert_eq!(full.deployments.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec!["d2"]);
+        assert_eq!(full.runtimes.iter().map(|r| r.deployment_id.as_str()).collect::<Vec<_>>(), vec!["d2"]);
+
+        let partial = catalog_for_task(&catalog, &["product-process-profile:bench@7".into()]).unwrap();
+        assert_eq!(partial.deployments.len(), 2, "Partial Pin leaves the deployment to the existing resolver");
+        assert_eq!(partial.runtimes.len(), 2);
+
+        let auto = catalog_for_task(&catalog, &["coding".into()]).unwrap();
+        assert_eq!(auto.profiles.len(), 2, "Auto Resolution keeps the whole catalog");
     }
 
     /// REQ-ECI-001: a malformed, zero-version, duplicate or orphan deployment
