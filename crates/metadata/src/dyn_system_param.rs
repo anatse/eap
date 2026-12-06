@@ -144,7 +144,7 @@ pub const DYNAMIC_PARAMETERS: &[DynSystemParamDefinition] = &[
         display_name: "Профили сборки validation Jobs",
         description: "JSON-объект, сопоставляющий точный image ref с переменными окружения и необязательным cache volume. Настройки применяются к следующему Job без перезапуска сервера; по умолчанию cache volume не подключён.",
         kind: DynParamKind::Text,
-        default: DynParamDefault::Text(r#"{\"localhost/enterprise-git-platform/rust-validation:1.98.1-cargo-cache\":{\"environment\":{\"PATH\":\"/opt/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/opt/rustup/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\",\"CARGO_BUILD_TARGET\":\"x86_64-unknown-linux-gnu\",\"RUSTFLAGS\":\"\",\"ORT_LIB_PATH\":\"/opt/onnxruntime\",\"ORT_SKIP_DOWNLOAD\":\"1\",\"CARGO_BUILD_JOBS\":\"4\"}}}"#),
+        default: DynParamDefault::Text(r#"{"localhost/enterprise-git-platform/rust-validation:1.98.1-cargo-cache":{"environment":{"PATH":"/opt/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/opt/rustup/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","CARGO_BUILD_TARGET":"x86_64-unknown-linux-gnu","RUSTFLAGS":"","ORT_LIB_PATH":"/opt/onnxruntime","ORT_SKIP_DOWNLOAD":"1","CARGO_BUILD_JOBS":"4"}}}"#),
         minimum: None,
         maximum: None,
     },
