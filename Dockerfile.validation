@@ -102,7 +102,7 @@ RUN rustup target add x86_64-unknown-linux-musl && \
     rustup component add clippy rustfmt && \
     rustup toolchain install nightly && \
     rustup +nightly component add miri && \
-    env CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTFLAGS= cargo install cargo-audit cargo-auditable cargo-fuzz && \
+    env CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTFLAGS= cargo install cargo-audit cargo-auditable cargo-fuzz sccache && \
     rm -rf "$RUSTUP_HOME/toolchains/"*/share/doc \
            "$RUSTUP_HOME/toolchains/"*/share/man \
            "$CARGO_HOME/registry/cache"

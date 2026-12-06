@@ -66,6 +66,7 @@ impl AgentGateway {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_validation_job(
         &self,
+        repo_id: RepoId,
         execution_id: Uuid,
         lease_token: Uuid,
         clone_url: &str,
@@ -106,8 +107,15 @@ impl AgentGateway {
         }
 
         let job_name = metadata::validation_job_name(execution_id);
+        let parameter = metadata::dyn_system_param_definition(metadata::VALIDATION_BUILD_PROFILES)
+            .ok_or_else(|| McpError::internal_error("validation build profiles parameter is not registered", None))?;
+        let profiles_value = metadata::DynSystemParams::new(self.db_pool.clone()).value_of(parameter).await;
+        let profiles = validation_build_profiles::parse(profiles_value.as_str().unwrap_or(""))
+            .map_err(|error| McpError::internal_error(error, None))?;
         let job = build_validation_job(ValidationJobSpec {
             job_name: &job_name,
+            repo_id: repo_id.as_uuid(),
+            build_profile: profiles.get(image),
             clone_url,
             pat_token,
             sha,

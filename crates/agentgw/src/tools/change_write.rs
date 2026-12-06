@@ -506,6 +506,7 @@ impl AgentGateway {
             None => match runner {
                 jenkins_runner::Runner::Local => {
                     self.run_validation_job(
+                        repo_id,
                         execution_id,
                         lease_token,
                         &clone_url,
@@ -928,7 +929,7 @@ impl AgentGateway {
         let started_at = chrono::Utc::now();
         let result = match runner_name {
             "local" => self.run_validation_job(
-                lease.id, lease.lease_token, &clone_url, &job_pat.token, sha.as_str(), &image, &commands,
+                lease.repo_id, lease.id, lease.lease_token, &clone_url, &job_pat.token, sha.as_str(), &image, &commands,
                 &sandbox_profile, &services,
             ).await,
             "jenkins" => {
