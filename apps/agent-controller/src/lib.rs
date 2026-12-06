@@ -1767,31 +1767,71 @@ fn waiting_explanation(catalog: &agent_controller_core::DispatchCatalog, request
     })
 }
 
-fn pinned_product_process_profile(skill_tags: &[String]) -> anyhow::Result<Option<(&str, u32)>> {
-    let mut selected = None;
+/// REQ-ECI-001: the execution configuration a task pins. A profile pin is the
+/// existing product-process binding; a deployment pin is its optional sibling.
+/// The platform authorises who may write these tags, and the controller only
+/// reads them: it never sets or changes an owner's pin (REQ-ECI-005).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutionPin {
+    pub profile_id: String,
+    pub profile_version: u32,
+    /// `None` is a Partial Pin: the profile is fixed, its deployment is resolved
+    /// once by the existing runtime assignment and then frozen in the intent.
+    pub deployment: Option<(String, u32)>,
+}
+
+fn parse_pin_binding<'a>(binding: &'a str, what: &str) -> anyhow::Result<(&'a str, u32)> {
+    let (id, version) = binding
+        .rsplit_once('@')
+        .ok_or_else(|| anyhow::anyhow!("invalid {what} pin: expected <id>@<version>"))?;
+    let version: u32 = version
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid {what} pin version"))?;
+    if id.is_empty() || version == 0 || id.chars().any(char::is_whitespace) {
+        anyhow::bail!("invalid {what} pin");
+    }
+    Ok((id, version))
+}
+
+fn execution_pin(skill_tags: &[String]) -> anyhow::Result<Option<ExecutionPin>> {
+    let mut profile = None;
+    let mut deployment = None;
     for tag in skill_tags {
         if let Some(binding) = tag.strip_prefix("product-process-profile:") {
-            let (profile_id, version) = binding.rsplit_once('@').ok_or_else(|| anyhow::anyhow!("invalid product-process profile binding"))?;
-            let version: u32 = version.parse().map_err(|_| anyhow::anyhow!("invalid product-process profile version"))?;
-            if profile_id.is_empty() || version == 0 || selected.is_some() {
-                anyhow::bail!("invalid or duplicate product-process profile binding");
+            if profile.is_some() {
+                anyhow::bail!("duplicate product-process profile pin");
             }
-            selected = Some((profile_id, version));
+            let (id, version) = parse_pin_binding(binding, "product-process profile")?;
+            profile = Some((id.to_owned(), version));
+        } else if let Some(binding) = tag.strip_prefix("product-process-deployment:") {
+            if deployment.is_some() {
+                anyhow::bail!("duplicate product-process deployment pin");
+            }
+            let (id, version) = parse_pin_binding(binding, "product-process deployment")?;
+            deployment = Some((id.to_owned(), version));
         }
     }
-    Ok(selected)
+    match (profile, deployment) {
+        (None, Some(_)) => anyhow::bail!("a product-process deployment pin requires a profile pin"),
+        (None, None) => Ok(None),
+        (Some((profile_id, profile_version)), deployment) => Ok(Some(ExecutionPin {
+            profile_id,
+            profile_version,
+            deployment,
+        })),
+    }
 }
 
 fn catalog_for_task(catalog: &agent_controller_core::DispatchCatalog, skill_tags: &[String]) -> anyhow::Result<agent_controller_core::DispatchCatalog> {
-    if let Some((profile_id, version)) = pinned_product_process_profile(skill_tags)? {
-        return Ok(catalog.for_profile(profile_id, Some(version)));
+    if let Some(pin) = execution_pin(skill_tags)? {
+        return Ok(catalog.for_profile(&pin.profile_id, Some(pin.profile_version)));
     }
     Ok(catalog.clone())
 }
 
 #[cfg(test)]
 mod product_process_profile_tests {
-    use super::catalog_for_task;
+    use super::{catalog_for_task, execution_pin};
 
     #[test]
     fn controller_dispatch_catalog_is_restricted_to_the_pinned_explore_profile() {
@@ -1817,6 +1857,42 @@ mod product_process_profile_tests {
         let selected = catalog_for_task(&catalog, &["explore".into(), "product-process-profile:discovery-worker@1".into()]).unwrap();
         assert_eq!(selected.profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["discovery-worker"]);
         assert_eq!(selected.runtimes.iter().map(|r| r.profile_id.as_str()).collect::<Vec<_>>(), vec!["discovery-worker"]);
+    }
+
+    /// REQ-ECI-001: Full Pin names both components, Partial Pin names only the
+    /// profile, and an unpinned task is Auto Resolution.
+    #[test]
+    fn execution_pin_distinguishes_full_partial_and_auto() {
+        let full = execution_pin(&[
+            "explore".into(),
+            "product-process-profile:bench@7".into(),
+            "product-process-deployment:deepseek@3".into(),
+        ]).unwrap().expect("a full pin");
+        assert_eq!(full.profile_id, "bench");
+        assert_eq!(full.profile_version, 7);
+        assert_eq!(full.deployment, Some(("deepseek".into(), 3)));
+
+        let partial = execution_pin(&["product-process-profile:bench@7".into()]).unwrap().expect("a partial pin");
+        assert_eq!((partial.profile_id.as_str(), partial.profile_version, partial.deployment), ("bench", 7, None));
+
+        assert!(execution_pin(&["explore".into()]).unwrap().is_none(), "no pin is Auto Resolution");
+    }
+
+    /// REQ-ECI-001: a malformed, zero-version, duplicate or orphan deployment
+    /// pin blocks dispatch instead of being ignored or resolved by fallback.
+    #[test]
+    fn a_malformed_or_ambiguous_execution_pin_is_rejected() {
+        for tags in [
+            vec!["product-process-profile:bench".to_string()],
+            vec!["product-process-profile:bench@0".to_string()],
+            vec!["product-process-profile:@7".to_string()],
+            vec!["product-process-profile:bench@7".to_string(), "product-process-profile:other@1".to_string()],
+            vec!["product-process-deployment:deepseek@3".to_string()],
+            vec!["product-process-profile:bench@7".to_string(), "product-process-deployment:deepseek".to_string()],
+            vec!["product-process-profile:bench@7".to_string(), "product-process-deployment:a@1".to_string(), "product-process-deployment:b@2".to_string()],
+        ] {
+            assert!(execution_pin(&tags).is_err(), "must reject {tags:?}");
+        }
     }
 }
 
