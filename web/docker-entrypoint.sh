@@ -16,9 +16,8 @@
 # identical behavior to before this existed.
 set -eu
 
-API_BASE_URL="${API_BASE_URL:-http://127.0.0.1:8080}"
-KEYCLOAK_ISSUER="${KEYCLOAK_ISSUER:-http://127.0.0.1:8081/realms/platform}"
-KEYCLOAK_CLIENT_ID="${KEYCLOAK_CLIENT_ID:-platform-web}"
+API_BASE_URL="${API_BASE_URL:-}"
+AUTH_BASE_URL="${AUTH_BASE_URL:-}"
 SSH_CLONE_HOST="${SSH_CLONE_HOST:-127.0.0.1:2233}"
 
 # Minimal JSON-string escaping (backslash and double-quote) -- these
@@ -33,8 +32,7 @@ json_escape() {
 cat > /usr/share/nginx/html/config.json <<EOF
 {
   "apiBaseUrl": "$(json_escape "$API_BASE_URL")",
-  "keycloakIssuer": "$(json_escape "$KEYCLOAK_ISSUER")",
-  "keycloakClientId": "$(json_escape "$KEYCLOAK_CLIENT_ID")",
+  "authBaseUrl": "$(json_escape "$AUTH_BASE_URL")",
   "sshCloneHost": "$(json_escape "$SSH_CLONE_HOST")"
 }
 EOF

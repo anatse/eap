@@ -11,8 +11,8 @@
 # published image has no source to rebuild from at all) —
 # `docker-entrypoint.sh`, run automatically by the base nginx image's own
 # `/docker-entrypoint.d/` hook, generates `/config.json` from real
-# container env vars (`API_BASE_URL`/`KEYCLOAK_ISSUER`/
-# `KEYCLOAK_CLIENT_ID`/`SSH_CLONE_HOST`) at container *start*, and
+# container env vars (`API_BASE_URL`/`AUTH_BASE_URL`/
+# `SSH_CLONE_HOST`) at container *start*, and
 # `config.ts` fetches it before the app ever renders. See
 # DEMO.md's "Configuring" section for the real env vars to set.
 
@@ -32,13 +32,11 @@ COPY docs/ru/manual ./src/manual
 # 127.0.0.1, not localhost -- see web/src/config.ts's own doc: Keycloak's
 # `iss` claim is stamped from whichever literal host the browser used to
 # reach it, and apps/server checks that claim for an exact string match.
-ARG VITE_API_BASE_URL=http://127.0.0.1:8080
-ARG VITE_KEYCLOAK_ISSUER=http://127.0.0.1:8081/realms/platform
-ARG VITE_KEYCLOAK_CLIENT_ID=platform-web
+ARG VITE_API_BASE_URL=
+ARG VITE_AUTH_BASE_URL=
 ARG VITE_SSH_CLONE_HOST=127.0.0.1:2233
 ENV VITE_API_BASE_URL=$VITE_API_BASE_URL \
-    VITE_KEYCLOAK_ISSUER=$VITE_KEYCLOAK_ISSUER \
-    VITE_KEYCLOAK_CLIENT_ID=$VITE_KEYCLOAK_CLIENT_ID \
+    VITE_AUTH_BASE_URL=$VITE_AUTH_BASE_URL \
     VITE_SSH_CLONE_HOST=$VITE_SSH_CLONE_HOST
 
 RUN npm run build
