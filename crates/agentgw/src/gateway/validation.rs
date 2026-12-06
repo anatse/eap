@@ -107,7 +107,7 @@ impl AgentGateway {
         }
 
         let job_name = metadata::validation_job_name(execution_id);
-        let parameter = metadata::definition(metadata::VALIDATION_BUILD_PROFILES)
+        let parameter = metadata::dyn_system_param_definition(metadata::VALIDATION_BUILD_PROFILES)
             .ok_or_else(|| McpError::internal_error("validation build profiles parameter is not registered", None))?;
         let profiles_value = metadata::DynSystemParams::new(self.db_pool.clone()).value_of(parameter).await;
         let profiles = validation_build_profiles::parse(profiles_value.as_str().unwrap_or(""))
