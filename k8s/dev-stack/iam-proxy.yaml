@@ -1,0 +1,88 @@
+# iam-proxy in the k8s dev-stack: the browser-facing web layer (nginx, TLS
+# mkcert) plus oauth2-proxy (auth-only). Both run with hostNetwork so that
+# `127.0.0.1:8081` (Keycloak) and `127.0.0.1:8080` (backend, a host process)
+# mean the same thing inside the pod as in the browser -- the JWT `iss`
+# string must match for all three, and pods WITHOUT host networking would
+# resolve 127.0.0.1 to themselves (the issuer trap named in
+# openspec/changes/iam-proxy/design.md §9).
+#
+# The ConfigMaps below are (re)created by scripts/run-iam-proxy-k8s.sh from
+# iam-proxy/oauth2-proxy.cfg, iam-proxy/alpha-config.yaml and
+# iam-proxy/nginx-stand.conf (the repo files are the single source of
+# truth, the keycloak-realm pattern); the TLS material is a hostPath under
+# /var/lib/platform-dev-stack/iam-proxy/ that the script provisions with
+# mkcert.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: iam-proxy-oauth2
+  namespace: platform-dev
+spec:
+  # hostNetwork binds one loopback port for the whole node -- rolling surge
+  # would start a second pod that cannot bind while the first holds it
+  # (found live). Recreate: stop the old pod, then start the new one.
+  strategy:
+    type: Recreate
+  replicas: 1
+  selector:
+    matchLabels:
+      app: iam-proxy-oauth2
+  template:
+    metadata:
+      labels:
+        app: iam-proxy-oauth2
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: oauth2-proxy
+          image: quay.io/oauth2-proxy/oauth2-proxy:v7.9.0
+          args:
+            - --config=/etc/iam-proxy/oauth2-proxy.cfg
+            - --alpha-config=/etc/iam-proxy/alpha-config.yaml
+          volumeMounts:
+            - name: config
+              mountPath: /etc/iam-proxy
+      volumes:
+        - name: config
+          configMap:
+            name: iam-proxy-oauth2
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: iam-proxy-web
+  namespace: platform-dev
+spec:
+  # same reason as iam-proxy-oauth2 above: one loopback listener
+  strategy:
+    type: Recreate
+  replicas: 1
+  selector:
+    matchLabels:
+      app: iam-proxy-web
+  template:
+    metadata:
+      labels:
+        app: iam-proxy-web
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: nginx
+          image: docker.io/library/nginx:1.27-alpine
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+            - name: tls
+              mountPath: /etc/nginx/tls
+      volumes:
+        - name: config
+          configMap:
+            name: iam-proxy-web
+        # provisioned by scripts/run-iam-proxy-k8s.sh (mkcert); hostPath
+        # because the certificates are signed for this host's loopback names
+        - name: tls
+          hostPath:
+            path: /var/lib/platform-dev-stack/iam-proxy/tls
+            type: Directory

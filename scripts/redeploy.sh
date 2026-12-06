@@ -1,7 +1,7 @@
 #!/bin/sh
 # Rebuilds and restarts the dev stand, but only the parts whose inputs changed since their last successful deploy.
 #
-# Usage: scripts/redeploy.sh [status | up [server] [agents] [gateway]] [--force] [--dry-run] [--no-pull]
+# Usage: scripts/redeploy.sh [status | up [server] [agents] [gateway] [iam-proxy]] [--force] [--dry-run] [--no-pull]
 #   status    for each component: current, changed (code or settings) or never deployed. Changes nothing.
 #   up        pull master (--ff-only), then deploy every component that needs it, in the order server, agents, gateway.
 #             Stops at the first failure and records nothing for the failed component.
@@ -13,7 +13,7 @@
 # Components:
 #   server    `run-platform.sh down` then `up` (builds the release binary, starts the host process).
 #   agents    scripts/run-agent-controller-k8s.sh up (builds and loads the controller and worker images, applies config, rolls out).
-#   gateway   scripts/run-model-gateway-k8s.sh up.
+#   iam-proxy `scripts/run-iam-proxy-k8s.sh up` (oauth2-proxy + web layer; needs the public port free).
 #
 # A component is current when the signature recorded after its last success equals the one computed now. The signature is two hashes:
 #   code      git index entries, the diff against HEAD and untracked files, over the paths the component is built from. Docs, specs,
@@ -82,6 +82,7 @@ paths_for() {
         server) echo "$COMMON demo db scripts/with-model-gateway.sh run-platform.sh docker-compose.demo.yml" ;;
         agents) echo "$COMMON k8s/dev-stack/agent-controller.yaml scripts/run-agent-controller-k8s.sh" ;;
         gateway) echo "$COMMON db k8s/dev-stack/model-gateway.yaml scripts/run-model-gateway-k8s.sh scripts/migrate.sh" ;;
+        iam-proxy) echo "iam-proxy k8s/dev-stack/iam-proxy.yaml scripts/run-iam-proxy-k8s.sh" ;;
     esac
 }
 
@@ -114,7 +115,7 @@ inputs_hash() {
 settings_hash() {
     (
         redeploy_env "$1" >/dev/null 2>&1 || exit 0
-        env | grep -E '^(APP_|AGENT_|MODEL_GATEWAY_|KUBE_)' | grep -v '^APP_BUILD_' | sort | sha256sum | cut -d' ' -f1
+        env | grep -E '^(APP_|AGENT_|MODEL_GATEWAY_|KUBE_|IAM_)' | grep -v '^APP_BUILD_' | sort | sha256sum | cut -d' ' -f1
     ) || echo unavailable
 }
 
@@ -210,6 +211,7 @@ deploy() {
             ;;
         agents) run_step agents "build, load, roll out controller and worker" sh scripts/run-agent-controller-k8s.sh up ;;
         gateway) run_step gateway "build, load, roll out" sh scripts/run-model-gateway-k8s.sh up ;;
+        iam-proxy) run_step iam-proxy "render configs, apply manifests, roll out" sh scripts/run-iam-proxy-k8s.sh up ;;
     esac
 }
 
@@ -295,7 +297,7 @@ for arg in "$@"; do
         *) echo "unknown argument: $arg (see $0 --help)" >&2; exit 2 ;;
     esac
 done
-[ -n "$COMPONENTS" ] || COMPONENTS="server agents gateway"
+[ -n "$COMPONENTS" ] || COMPONENTS="server agents gateway iam-proxy"
 mkdir -p "$RUNTIME_DIR"
 
 case "$MODE" in
