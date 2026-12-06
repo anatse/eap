@@ -1370,16 +1370,29 @@ pub async fn admit_deployment_model_request(
     };
     // REQ-ECI-003/004: the run continues the deployment version it was
     // created with. A newer catalog version must not silently change the
-    // executor's model or quota; the Worker and the gateway both admit here.
-    // An advisor call names its own deployment and keeps its own pin.
-    let executor_call = request.deployment_catalog_entity_id.is_none()
-        || request.deployment_catalog_entity_id == run.deployment_catalog_entity_id;
-    if executor_call
-        && let Some(run_version) = run.deployment_version
-        && deployment.version != run_version
+    // executor's model or quota, nor the advisor's. The Worker and the
+    // gateway both admit here; an advisor call keeps the advisor pin.
+    let (advisor_id, advisor_version): (Option<Uuid>, Option<i32>) = match sqlx::query_as(
+        "SELECT advisor_deployment_catalog_entity_id, advisor_deployment_version FROM agent_run WHERE id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(&state.db_pool)
+    .await
+    {
+        Ok(pin) => pin,
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    };
+    let pinned_version = match request.deployment_catalog_entity_id {
+        None => run.deployment_version,
+        Some(id) if Some(id) == run.deployment_catalog_entity_id => run.deployment_version,
+        Some(id) if Some(id) == advisor_id => advisor_version,
+        Some(_) => None,
+    };
+    if let Some(pinned) = pinned_version
+        && deployment.version != pinned
     {
         return error_response(Error::Conflict(format!(
-            "agent run is pinned to deployment {deployment_id} version {run_version}, but the catalog now has version {}; refusing to change the execution configuration",
+            "agent run is pinned to deployment {deployment_id} version {pinned}, but the catalog now has version {}; refusing to change the execution configuration",
             deployment.version
         )));
     }

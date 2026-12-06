@@ -105,7 +105,8 @@ pub use agent_run_path_policy::{
 pub use agent_task::{
     AgentTask, AgentTaskBlockedReason, AgentTaskPage, AgentTaskPageFilters, AgentTaskPriority,
     AgentTaskRepository, AgentTaskStatus, EvidenceBindingUpdate, MAX_START_DELAY_DAYS,
-    PostgresAgentTaskRepository, cancel_pending_retries, validate_start_not_before,
+    PostgresAgentTaskRepository, cancel_pending_retries, carries_execution_pin,
+    validate_start_not_before,
 };
 pub use agent_write_trace_policy::{
     AgentWriteTracePolicyRepository, PostgresAgentWriteTracePolicyRepository, ResolvedTracePolicy,

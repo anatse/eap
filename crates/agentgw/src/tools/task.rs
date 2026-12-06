@@ -32,6 +32,14 @@ impl AgentGateway {
             }
         }
         Self::validate_skill_tags(&params.skill_tags)?;
+        // REQ-ECI-001/005 / ECI-R1: an agent may not add an owner-approved
+        // execution pin when creating a task through MCP either.
+        if kind == auth::pat::TokenKind::Agent && metadata::carries_execution_pin(&params.skill_tags) {
+            return Err(McpError::invalid_request(
+                "an agent may not create a task with an execution pin; only a person, seed or adoption may set it",
+                None,
+            ));
+        }
 
         let task = self
             .agent_tasks

@@ -473,6 +473,13 @@ pub async fn create_task(State(state): State<AppState>, headers: HeaderMap, Path
     if let Err(response) = validate_skill_tags(&req.skill_tags) {
         return response;
     }
+    // REQ-ECI-001/005 / ECI-R1: a pin is an owner-approved execution
+    // requirement, not something an agent may add when creating its own task.
+    if crate::agent_runs::token_kind(&state, &headers).await == "agent"
+        && metadata::carries_execution_pin(&req.skill_tags)
+    {
+        return (StatusCode::FORBIDDEN, "an agent may not create a task with an execution pin; only a person, seed or adoption may set it").into_response();
+    }
     if let Some(mr_id) = req.merge_request_id {
         // Same scoping check `merge_requests.rs::get_owned` uses -- a task
         // must not be linkable to an MR the caller only reached by guessing
