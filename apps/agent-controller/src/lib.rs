@@ -1842,9 +1842,92 @@ fn catalog_for_task(catalog: &agent_controller_core::DispatchCatalog, skill_tags
     Ok(eligible)
 }
 
+/// REQ-ECI-002: a pinned task is dispatched only from a catalog the platform
+/// has confirmed. The bootstrap may not know the pinned entities and a
+/// last-good snapshot may be stale, so both fail closed. An unpinned task keeps
+/// the automatic resolution it had from any catalog the controller holds.
+pub fn pinned_dispatch_block(status: &catalog_sync::CatalogStatus, pin: Option<&ExecutionPin>) -> Option<&'static str> {
+    if pin.is_none() {
+        return None;
+    }
+    match status.source {
+        catalog_sync::CatalogSource::Platform if status.error.is_none() => None,
+        catalog_sync::CatalogSource::Platform => Some(
+            "the pinned execution configuration is not confirmed: the platform catalog carries a sync error",
+        ),
+        catalog_sync::CatalogSource::Env => Some(
+            "the pinned execution configuration is not confirmed by the platform yet: the controller is still dispatching from the bootstrap catalog",
+        ),
+        catalog_sync::CatalogSource::LastGood => Some(
+            "the pinned execution configuration cannot be confirmed: the last catalog poll failed, so dispatch stays blocked instead of falling back to another runtime",
+        ),
+    }
+}
+
+/// REQ-ECI-002: the pinned components must actually be present, ready and
+/// compatible in the confirmed catalog. The reason names what was expected and
+/// what is missing; it never contains credentials. The catalog passed here is
+/// already restricted by `catalog_for_task`.
+pub fn pin_catalog_violation(catalog: &agent_controller_core::DispatchCatalog, pin: Option<&ExecutionPin>) -> Option<String> {
+    let pin = pin?;
+    let Some(profile) = catalog.profiles.iter().find(|profile| {
+        profile.id == pin.profile_id && profile.version == pin.profile_version
+    }) else {
+        return Some(format!(
+            "pinned profile {}@{} is not in the confirmed catalog",
+            pin.profile_id, pin.profile_version
+        ));
+    };
+    if !profile.ready {
+        return Some(format!(
+            "pinned profile {}@{} is not ready",
+            pin.profile_id, pin.profile_version
+        ));
+    }
+    match &pin.deployment {
+        Some((deployment_id, deployment_version)) => {
+            let Some(deployment) = catalog.deployments.iter().find(|deployment| {
+                deployment.id == *deployment_id && deployment.version == *deployment_version
+            }) else {
+                return Some(format!(
+                    "pinned deployment {deployment_id}@{deployment_version} is not in the confirmed catalog"
+                ));
+            };
+            if !deployment.ready {
+                return Some(format!("pinned deployment {deployment_id}@{deployment_version} is not ready"));
+            }
+            let linked = catalog.runtimes.iter().any(|runtime| {
+                runtime.profile_id == pin.profile_id
+                    && runtime.profile_version == pin.profile_version
+                    && runtime.deployment_id == *deployment_id
+                    && runtime.deployment_version == *deployment_version
+            });
+            if !linked {
+                return Some(format!(
+                    "no runtime assignment links pinned profile {}@{} to pinned deployment {deployment_id}@{deployment_version}",
+                    pin.profile_id, pin.profile_version
+                ));
+            }
+        }
+        None => {
+            if !catalog.runtimes.iter().any(|runtime| {
+                runtime.profile_id == pin.profile_id && runtime.profile_version == pin.profile_version
+            }) {
+                return Some(format!(
+                    "no runtime assignment exists for pinned profile {}@{}",
+                    pin.profile_id, pin.profile_version
+                ));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod product_process_profile_tests {
-    use super::{catalog_for_task, execution_pin};
+    use super::{catalog_for_task, execution_pin, pin_catalog_violation, pinned_dispatch_block, ExecutionPin};
+    use crate::catalog_sync::{CatalogSource, CatalogStatus};
+    use std::time::Duration;
 
     #[test]
     fn controller_dispatch_catalog_is_restricted_to_the_pinned_explore_profile() {
@@ -1956,6 +2039,86 @@ mod product_process_profile_tests {
         ] {
             assert!(execution_pin(&tags).is_err(), "must reject {tags:?}");
         }
+    }
+
+    fn status(source: CatalogSource, error: Option<&str>) -> CatalogStatus {
+        CatalogStatus { source, etag: Some("\"e\"".into()), age: Some(Duration::from_secs(1)), error: error.map(str::to_owned) }
+    }
+
+    fn pin(profile: (&str, u32), deployment: Option<(&str, u32)>) -> ExecutionPin {
+        ExecutionPin {
+            profile_id: profile.0.into(),
+            profile_version: profile.1,
+            deployment: deployment.map(|(id, version)| (id.into(), version)),
+        }
+    }
+
+    fn pinned_catalog() -> agent_controller_core::DispatchCatalog {
+        let profile = |ready: bool| agent_controller_core::AgentProfile { unready_reason: None,
+            id: "bench".into(), version: 7, ready, capabilities: vec!["coding".into()], allowed_tools: Vec::new(),
+            isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
+            deadline_seconds: 60, max_attempts: 1, escalation_depth: 0, advisor_consultations_per_attempt: 0,
+            max_model_rounds: 32, max_tool_calls: 256,
+            budget_source: agent_controller_core::ProfileBudgetSource::Profile,
+            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 30, max_model_limit_wait_seconds: 3600, idle_seconds: 900, hard_ceiling_seconds: 14_400,
+        };
+        let deployment = |id: &str, ready: bool| agent_controller_core::ModelDeployment {
+            id: id.into(), version: 1, provider: "openai-compatible".into(), model_id: "m".into(),
+            base_url: "http://model/v1".into(), compatibility_profile: "ollama-json-content-v1".into(),
+            credential_ref: agent_controller_core::SecretRef { store: "kubernetes".into(), name: "k".into(), version: None },
+            skills: None, history: None, masking: None, input_budget: None, command_output: None,
+            capabilities: Vec::new(), ready, unready_reason: None, max_concurrency: 1, request_timeout_seconds: None,
+        };
+        let runtime = |deployment_id: &str| agent_controller_core::ProfileRuntime {
+            profile_id: "bench".into(), profile_version: 7, role: agent_controller_core::ProfileRole::Coding,
+            organization_id: None, deployment_id: deployment_id.into(), deployment_version: 1,
+            priority: 1, max_concurrency: 1, allowed_networks: Vec::new(),
+        };
+        agent_controller_core::DispatchCatalog {
+            profiles: vec![profile(true)],
+            deployments: vec![deployment("d1", true), deployment("d2", true), deployment("disabled", false)],
+            runtimes: vec![runtime("d1"), runtime("d2")],
+            ..Default::default()
+        }
+    }
+
+    /// REQ-ECI-002: only a platform-confirmed catalog may run a pinned task; a
+    /// bootstrap or last-good snapshot fails closed. Unpinned tasks keep their
+    /// old automatic resolution from any catalog.
+    #[test]
+    fn a_pinned_task_requires_a_confirmed_catalog_while_auto_resolution_does_not() {
+        let full = pin(("bench", 7), Some(("d2", 1)));
+        assert!(pinned_dispatch_block(&status(CatalogSource::Env, None), Some(&full)).is_some());
+        assert!(pinned_dispatch_block(&status(CatalogSource::LastGood, Some("down")), Some(&full)).is_some());
+        assert!(pinned_dispatch_block(&status(CatalogSource::Platform, None), Some(&full)).is_none());
+        assert!(pinned_dispatch_block(&status(CatalogSource::Platform, Some("stale")), Some(&full)).is_some());
+        for source in [CatalogSource::Env, CatalogSource::LastGood, CatalogSource::Platform] {
+            assert!(pinned_dispatch_block(&status(source, Some("down")), None).is_none(), "{source:?}");
+        }
+    }
+
+    /// REQ-ECI-002: the pinned profile and deployment must be present, ready
+    /// and linked by the runtime; each failure names what was expected.
+    #[test]
+    fn unavailable_or_unlinked_pinned_components_are_reported() {
+        let catalog = pinned_catalog();
+        assert!(pin_catalog_violation(&catalog, Some(&pin(("bench", 7), Some(("d2", 1))))).is_none());
+        assert!(pin_catalog_violation(&catalog, Some(&pin(("bench", 7), None))).is_none(), "Partial Pin needs only the profile and a runtime");
+
+        let missing_profile = pin_catalog_violation(&catalog, Some(&pin(("missing", 1), None))).unwrap();
+        assert!(missing_profile.contains("missing@1"), "{missing_profile}");
+
+        let missing_deployment = pin_catalog_violation(&catalog, Some(&pin(("bench", 7), Some(("nope", 1))))).unwrap();
+        assert!(missing_deployment.contains("nope@1"), "{missing_deployment}");
+
+        let disabled = pin_catalog_violation(&catalog, Some(&pin(("bench", 7), Some(("disabled", 1))))).unwrap();
+        assert!(disabled.contains("not ready"), "{disabled}");
+
+        let mut unlinked = catalog.clone();
+        unlinked.runtimes.retain(|runtime| runtime.deployment_id != "d1");
+        let unlinked = pin_catalog_violation(&unlinked, Some(&pin(("bench", 7), Some(("d1", 1))))).unwrap();
+        assert!(unlinked.contains("no runtime assignment"), "{unlinked}");
     }
 }
 
@@ -4297,12 +4460,30 @@ async fn dispatch_managed_plan(
     plan: &agent_controller_core::DispatchPlan,
 ) -> anyhow::Result<()> {
         let target = DiagnosticTarget::plan(plan);
-        let catalog_now = metrics.catalog.current();
+        // REQ-ECI-002: the catalog and the status describing it come from one
+        // snapshot, so a poll that lands between them cannot pair one catalog
+        // with another snapshot's source/ETag.
+        let (catalog_now, catalog_status) = metrics.catalog.snapshot();
         let Some(catalog) = &catalog_now else {
             target.report(client, StartDiagnosticCode::CatalogUnavailable).await;
             tracing::warn!(task_id = %plan.task_id, "managed dispatch blocked: profile catalog is not configured");
             return Ok(());
         };
+        let pin = match execution_pin(&plan.skill_tags) {
+            Ok(pin) => pin,
+            Err(error) => {
+                metrics.blocked();
+                tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: invalid execution pin");
+                target.report(client, StartDiagnosticCode::BindingInvalid).await;
+                return Ok(());
+            }
+        };
+        if let Some(reason) = pinned_dispatch_block(&catalog_status, pin.as_ref()) {
+            metrics.blocked();
+            tracing::warn!(task_id = %plan.task_id, %reason, "managed dispatch blocked: pinned execution configuration is not confirmed");
+            target.report(client, StartDiagnosticCode::CatalogUnavailable).await;
+            return Ok(());
+        }
         let role = dispatch_role(&plan.skill_tags);
         let eligible_catalog = match catalog_for_task(catalog, &plan.skill_tags) {
             Ok(eligible) => eligible,
@@ -4313,6 +4494,12 @@ async fn dispatch_managed_plan(
                 return Ok(());
             }
         };
+        if let Some(violation) = pin_catalog_violation(&eligible_catalog, pin.as_ref()) {
+            metrics.blocked();
+            tracing::warn!(task_id = %plan.task_id, %violation, "managed dispatch blocked: pinned execution configuration is unavailable");
+            target.report(client, StartDiagnosticCode::BindingInvalid).await;
+            return Ok(());
+        }
         // An organization-scoped assignment can only match when the
         // repository's organization is known; so can the stack dictionary
         // that tells a stack requirement from a hint.
