@@ -49,7 +49,7 @@
   - `/` → SPA (upstream `web`: статика `web/dist`, либо Vite dev в dogfood-режиме);
   - `/oauth2/start?rd=/` → старт OIDC Authorization Code + PKCE (редирект на Keycloak);
   - `/oauth2/callback` → Keycloak возвращается сюда (суффикс `/oauth2/callback` — конвенция oauth2-proxy); обмен кода на токены; сессия в зашифрованном куки; редирект в приложение;
-  - `/oauth2/sign_out` — очистка сессии, Keycloak end-session;
+  - `/oauth2/sign_out` — очистка сессии и end-session Keycloak (`backendLogoutURL`, измерено);
   - `/api/*` → прокси на бэкенд `:8080` с инъекцией `Authorization: Bearer <сессионный access_token>`;
   - `/me` → прокси на `GET /me` бэкенда (идентификация от бэкенда).
 
@@ -61,10 +61,42 @@
 - `App.tsx`: гейт аутентификации через `GET /me` (401 → ссылка на `/login`); нет OAuth-колбэка в SPA.
 - `config.ts`: убрать `keycloakIssuer`/`keycloakClientId`/`redirectUri`; оставить `apiBaseUrl` (same-origin / через proxy) и `sshCloneHost`.
 
-### `docker-compose.demo.yml`
-- Сервис `iam-proxy` на 5173 (host-сеть, redirect URI `http://127.0.0.1:5173/oauth2/callback` клиента `platform-bff`).
-- `web` обслуживается за iam-proxy, без прямого доступа к `:8080`.
-- Открытая развилка (задача 3.2, решить здесь до реализации): oauth2-proxy отдельным сервисом с upstream `web` или в образе `web`. Отдельный сервис не меняет сборку `web` и закрывает порт браузера одним сервисом — предпочитаемый вариант, проверить на стенде.
+### TLS и доверенный сертификат (localhost)
+
+`cookie_secure=true` требует HTTPS с сертификатом, которому доверяет браузер, иначе вход ломается на
+редиректах и `Secure`-cookie. Let's Encrypt для `localhost` невозможен (нет публичной валидации);
+самоподписанный сертификат требует ручного доверия каждым браузером. Решение — **mkcert**: локальный
+CA ставится в системное хранилище один раз, сертификаты для `127.0.0.1`/`localhost` браузер принимает
+без предупреждений. Это же закрывает `web/.dev-tls` Vite dev-сервера (та же самоподписанная история).
+TLS терминирует веб-слой перед oauth2-proxy (см. развилку маршрутизации ниже); production — свой
+реальный CA, mkcert только для стенда.
+
+### Развилка маршрутизации `/` vs `/api/*` — решается до задачи 2.1
+
+`oauth2-proxy` проксирует на upstream без перезаписи путей: `uri` с путём **добавляет** префикс, а не
+срезает его — измерено на стенде: `/api/repos` доходит до бэкенда как `/api/repos` (404, маршруты
+бэкенда — `/repos`). Варианты:
+
+1. **nginx + `auth_request` перед oauth2-proxy** (рекомендация). Веб-слой (nginx уже в образе `web`)
+   терминирует TLS (mkcert), `/api/*` проксирует на бэкенд со срезанием префикса, Bearer берёт из
+   `X-Auth-Request-Access-Token` ответа `auth_request` на `/oauth2/auth`; oauth2-proxy остаётся
+   auth-only сервисом на `127.0.0.1:4180`, наружу не выставлен. Бэкенд не меняется — обещание
+   «backend unchanged» держится. HMR WebSocket идёт через nginx (`Upgrade` проксируется в Vite).
+2. Бэкенд объявляет маршруты под `/api` (`Router::nest`) и oauth2-proxy работает мульти-upstream
+   нативно. Меньше движущихся частей, но ломает обещание «backend unchanged» и правит проверенный
+   P1-5 auth-гейт.
+
+### Выход из сессии — Keycloak end-session
+
+`/oauth2/sign_out` oauth2-proxy очищает только свою куку: измерено — Keycloak SSO остаётся жив и
+молча перелогинивает. Настроено `backendLogoutURL` с `{id_token}` на end-session Keycloak: после
+`sign_out` SSO-сессия убита, повторный вход требует форму логина — измерено на стенде.
+
+### Развилка состава сервиса (задача 3.2) — снята
+
+oauth2-proxy — отдельный сервис (auth-only, `127.0.0.1:4180`), не в образе `web`: он не меняет сборку
+SPA и не выставляет порт браузера наружу. Слушателем порта браузера становится веб-слой (nginx),
+который и есть «iam-proxy» снаружи.
 ### Keycloak realm (`keycloak/realm-export.json`) — меняется
 
 Утверждение «realm без изменений» из v1 было ошибочным: oauth2-proxy сверяет `aud` токена с `--client-id` или `--oidc-extra-audience` и отвергает токен при несовпадении — без этого поток ломается на callback. Что меняется в `keycloak/realm-export.json`:
@@ -101,24 +133,30 @@
 ## 4. Серверный вход и сессия
 
 Поток входа (все серверное):
-1. Браузер → `GET /login` iam-proxy.
+1. Браузер → `GET /oauth2/start?rd=/` iam-proxy.
 2. iam-proxy генерирует PKCE code_verifier/state, сохраняет в сессию, редиректит браузер на Keycloak `/auth`.
-3. Пользователь логинится в Keycloak; Keycloak редиректит на `/callback` iam-proxy с `?code=&state=`.
+3. Пользователь логинится в Keycloak; Keycloak редиректит на `/oauth2/callback` iam-proxy с `?code=&state=`.
 4. iam-proxy проверяет state, обменивает код на токены у Keycloak (`/token`), сохраняет `access_token`, `refresh_token`, `expires_at`, `id_token` в зашифрованном сессионном куки, редиректит в SPA.
-5. Далее браузер ходит same-origin на `/api/*`; iam-proxy берет access_token из сессионного куки и инжектит `Authorization: Bearer <access_token>`; бэкенд верифицирует JWT сам.
+5. Далее браузер ходит same-origin на `/api/*`; iam-proxy инжектит `Authorization: Bearer <access_token>`; бэкенд верифицирует JWT сам.
+
+Измерено на стенде: сессия после входа — **2676 байт** в cookie при лимите 4096 (refresh token внутри,
+Keycloak RS256, минимальные claims) — запас ~35%; контроль размера остаётся в доказательстве задачи 1.1
+(см. `evidence/1.1-e2e-stand.md`), при росте realm-claims — `--session-store-type=redis` (решение тогда
+отдельное). `cookie_refresh=10m` — прокси продлевает токен сам, well inside срока жизни access token;
+`cookie_expire=12h` — срок сессии браузера.
 
 ## 5. Куки и CSRF (риск #3)
 
-CSRF-защита реализуется **встроенным механизмом `oauth2-proxy`** (`cookie_csrf_per_request`, `cookie_csrf_samesite`), а не кастомной логикой поверх него — иначе теряется смысл рекомендации «зрелое решение из коробки».
+CSRF защищает два разных места, и mechanisms разные (обе измерены на стенде):
 
-Обязательные решения (не открытые вопросы):
-- `HttpOnly` — JavaScript не читает сессионное куки (браузер никогда не видит токены).
-- `Secure` — только по HTTPS.
-- `SameSite=Lax` (same-origin SPA за прокси на 5173); при необходимости ужесточить до `Strict`.
-- Куки scoped на домен iam-proxy.
-- Для state-changing запросов (POST/PUT/PATCH/DELETE) включается встроенный CSRF-токен `oauth2-proxy`: значение выдаётся в отдельном куки, SPA возвращает его в кастомном заголовке, `oauth2-proxy` сверяет перед проксированием. Без этого прокси сам становится вектором CSRF.
-- `cookie_csrf_per_request=true` — обязательное значение, не опция: по умолчанию `false`, и параллельные state-changing запросы SPA (страница шлёт несколько POST/PATCH одновременно) дают ложные срабатывания CSRF.
-- `cookie_csrf_samesite` задаётся равным `lax`, как у сессионной куки.
+- **Поток входа** — встроенный механизм oauth2-proxy: cookie `_iam_proxy_session_…_csrf`,
+  `HttpOnly`, `Max-Age=900`, отдельная на запрос (`cookie_csrf_per_request=true` — иначе параллельные
+  входы отвергаются). Cookie HttpOnly — SPA её не читает и не пересылает вручную; oauth2-proxy
+  сверяет её сам на callback.
+- **API-запросы** — `SameSite=Lax` сессионной куки: POST/PUT/PATCH/DELETE с чужого сайта браузер
+  куку не приносит. Отдельный CSRF-токен для API не нужен и oauth2-proxy его не предоставляет;
+  собственная CSRF-логика поверх прокси MUST NOT добавляться. SPA same-origin — CORS-поверхность
+  не открывается.
 
 ## 6. Refresh token (риск #2)
 
@@ -156,18 +194,20 @@ CSRF-защита реализуется **встроенным механизм
 
 - iam-proxy входит в **продакшн-развёртывание**, а не только `docker-compose.demo.yml`. Demo — это формат проверки; продакшн получает тот же компонент.
 - Машинные клиенты (MCP, PAT, workers, git по HTTP) продолжают ходить на `:8080` напрямую, без изменений.
-- Миграция для существующих развёртываний: (1) добавить в Keycloak клиент `platform-bff` (§2); (2) развернуть iam-proxy перед существующим бэкендом, upstream — `web`; (3) открыть `:5173` только для iam-proxy; (4) обновить whitelist redirect-URI в Keycloak под адрес прокси. Бэкенд не меняется (он уже верифицирует любой Bearer).
+- Миграция для существующих развёртываний: (1) добавить в Keycloak клиент `platform-bff` (§2); (2) развернуть iam-proxy (oauth2-proxy auth-only + веб-слой с маршрутизацией, §2) перед существующим бэкендом; (3) открыть `:5173` только для веб-слоя iam-proxy; (4) обновить whitelist redirect-URI в Keycloak под адрес прокси. Бэкенд не меняется (он уже верифицирует любой Bearer).
 - Старый режим (токен в `sessionStorage`, прямой вызов `:8080` из браузера) выводится после перевода браузерных клиентов на прокси: клиент `platform-web` удаляется из realm, `web/src/auth.ts` — из кода. Пока оба режима существуют, уязвимость sessionStorage остаётся — поэтому миграция должна закончиться удалением старого режима, а не сосуществованием.
 - Старый режим (токен в `sessionStorage`, прямой вызов `:8080`) выводится после перевода браузерных клиентов на прокси.
 
 ## 9. Dev / dogfood
 
 Dogfood-режим запускается так, чтобы браузер всегда шел через iam-proxy на 5173:
-- iam-proxy локально (oauth2-proxy) на 5173 — браузерный трафик, сессия, OIDC;
-- бэкенд на `:8080` — машинный трафик (MCP, PAT, workers) и upstream для `/api/*` от iam-proxy;
-- Vite dev server на отдельном порту (например, 5174), проксируется iam-proxy для `/` (статика/SPA);
-- `/api/*` → бэкенд `:8080` с инъекцией Bearer;
-- `/login`/`/callback` → Keycloak `:8081`.
+- веб-слой (nginx образа `web` с сертификатом mkcert) слушает `5173` — TLS, SPA и маршрутизация
+  (`/oauth2/*` → oauth2-proxy на `127.0.0.1:4180` через `auth_request`; `/api/*` → бэкенд `:8080` со
+  срезанием префикса и Bearer из `X-Auth-Request-Access-Token`; остальное — SPA/Vite);
+- oauth2-proxy — auth-only сервис на `127.0.0.1:4180`, наружу не выставлен;
+- бэкенд на `:8080` — машинный трафик (MCP, PAT, workers) и upstream для `/api/*`;
+- Vite dev server — upstream веб-слоя для SPA в dogfood (HMR WebSocket через nginx);
+- Keycloak `:8081`.
 
 ## 10. Приемка (DoD) — для Owner Review
 
