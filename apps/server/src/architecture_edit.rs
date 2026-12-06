@@ -131,6 +131,9 @@ pub struct ProposeArchitectureEditRequest {
     /// `GET .../architecture`'s own `source_sha` field returned when
     /// this edit was loaded.
     pub source_sha: String,
+    /// Explicit browsing branch; omitted callers retain the legacy default-branch target.
+    #[serde(default)]
+    pub target_ref: Option<String>,
     /// The full, replacement content of `architecture.yaml`.
     pub content: String,
     pub branch: String,
@@ -152,7 +155,7 @@ pub async fn propose_architecture_edit(State(state): State<AppState>, headers: H
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    match propose_file_edit(&state, &claims, repo_id, ARCHITECTURE_FILE_PATH, &req.source_sha, req.content.into_bytes(), &req.branch, &req.title, &req.description).await {
+    match propose_file_edit(&state, &claims, repo_id, ARCHITECTURE_FILE_PATH, &req.source_sha, req.target_ref.as_deref(), req.content.into_bytes(), &req.branch, &req.title, &req.description).await {
         Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
         Err(response) => response,
     }
@@ -173,6 +176,8 @@ pub async fn propose_architecture_edit(State(state): State<AppState>, headers: H
 #[derive(Debug, Deserialize)]
 pub struct ProposeSourceEditRequest {
     pub source_sha: String,
+    #[serde(default)]
+    pub target_ref: Option<String>,
     pub path: String,
     pub content: String,
     pub branch: String,
@@ -197,7 +202,7 @@ pub async fn propose_source_edit(State(state): State<AppState>, headers: HeaderM
         return (StatusCode::BAD_REQUEST, format!("{:?} is not one of this repository's own currently-declared, same-repo environment sources", req.path)).into_response();
     }
 
-    match propose_file_edit(&state, &claims, repo_id, &req.path, &req.source_sha, req.content.into_bytes(), &req.branch, &req.title, &req.description).await {
+    match propose_file_edit(&state, &claims, repo_id, &req.path, &req.source_sha, req.target_ref.as_deref(), req.content.into_bytes(), &req.branch, &req.title, &req.description).await {
         Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
         Err(response) => response,
     }
@@ -220,6 +225,7 @@ async fn propose_file_edit(
     repo_id: RepoId,
     path: &str,
     source_sha: &str,
+    target_ref: Option<&str>,
     content: Vec<u8>,
     branch: &str,
     title: &str,
@@ -232,19 +238,24 @@ async fn propose_file_edit(
         return Err((StatusCode::BAD_REQUEST, "title must not be empty").into_response());
     }
 
-    let current = state.architecture.current_source_sha(repo_id).await.map_err(error_response)?;
+    let _ref_lock = metadata::ref_lock::acquire(&state.db_pool, repo_id.as_uuid()).await.map_err(|error| error_response(Error::Other(error.to_string())))?;
+    let current = if let Some(target_ref) = target_ref {
+        Some(crate::spec_api::resolve_line_ref(state, repo_id, target_ref).await.map_err(|response| *response)?.to_string())
+    } else {
+        state.architecture.current_source_sha(repo_id).await.map_err(error_response)?
+    };
     if current.as_deref() != Some(source_sha) {
         return Err((
             StatusCode::CONFLICT,
-            format!("the architecture model has changed since source_sha {source_sha:?} was loaded (now {current:?}) -- reload and retry"),
+            format!("the architecture source has changed since source_sha {source_sha:?} was loaded (now {current:?}) -- reload and retry"),
         )
             .into_response());
     }
     let base_oid = Oid::new(source_sha.to_string()).map_err(error_response)?;
 
-    let default_branch = match state.git_backend.resolve_head(repo_id).await.map_err(error_response)? {
-        Some(branch) => branch,
-        None => return Err((StatusCode::CONFLICT, "this repository has no commits yet").into_response()),
+    let default_branch = match target_ref {
+        Some(target_ref) => target_ref.strip_prefix("refs/heads/").filter(|name| !name.is_empty()).ok_or_else(|| (StatusCode::BAD_REQUEST, "target_ref must be a full refs/heads/... name").into_response())?.to_string(),
+        None => state.git_backend.resolve_head(repo_id).await.map_err(error_response)?.ok_or_else(|| (StatusCode::CONFLICT, "this repository has no commits yet").into_response())?,
     };
 
     let ops = [FileOp::Write { path: path.to_string(), mode: FileMode::Regular, content }];

@@ -395,23 +395,23 @@ fn execution_pin_tags(tags: &[String]) -> std::collections::BTreeSet<&str> {
         .collect()
 }
 
-fn validate_skill_tags(tags: &[String]) -> Result<(), Response> {
+fn validate_skill_tags(tags: &[String]) -> Result<(), Box<Response>> {
     if tags.len() > MAX_SKILL_TAGS {
-        return Err((StatusCode::BAD_REQUEST, format!("skill_tags must not exceed {MAX_SKILL_TAGS} entries, got {}", tags.len())).into_response());
+        return Err(Box::new((StatusCode::BAD_REQUEST, format!("skill_tags must not exceed {MAX_SKILL_TAGS} entries, got {}", tags.len())).into_response()));
     }
     let mut seen = std::collections::HashSet::with_capacity(tags.len());
     for tag in tags {
         if tag.trim().is_empty() {
-            return Err((StatusCode::BAD_REQUEST, "skill_tags must not contain an empty (or whitespace-only) entry").into_response());
+            return Err(Box::new((StatusCode::BAD_REQUEST, "skill_tags must not contain an empty (or whitespace-only) entry").into_response()));
         }
         if tag.chars().count() > MAX_SKILL_TAG_LEN {
-            return Err((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} exceeds {MAX_SKILL_TAG_LEN} characters")).into_response());
+            return Err(Box::new((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} exceeds {MAX_SKILL_TAG_LEN} characters")).into_response()));
         }
         if tag.contains('\n') || tag.contains('\r') {
-            return Err((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} must not contain a newline")).into_response());
+            return Err(Box::new((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} must not contain a newline")).into_response()));
         }
         if !seen.insert(tag.as_str()) {
-            return Err((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} is duplicated")).into_response());
+            return Err(Box::new((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} is duplicated")).into_response()));
         }
     }
     Ok(())
@@ -471,7 +471,7 @@ pub async fn create_task(State(state): State<AppState>, headers: HeaderMap, Path
         Err(response) => return response,
     };
     if let Err(response) = validate_skill_tags(&req.skill_tags) {
-        return response;
+        return *response;
     }
     // REQ-ECI-001/005 / ECI-R1: a pin is an owner-approved execution
     // requirement, not something an agent may add when creating its own task.
@@ -664,7 +664,7 @@ pub async fn patch_task(State(state): State<AppState>, headers: HeaderMap, Path(
     if let Some(tags) = &req.skill_tags
         && let Err(response) = validate_skill_tags(tags)
     {
-        return response;
+        return *response;
     }
     // The start time first: when it is refused (a run is under way, the date is too far) nothing else of the request is applied.
     if let Some(start) = req.start_not_before

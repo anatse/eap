@@ -89,6 +89,8 @@ pub struct ConfirmSpecChangeTargetParams {
     pub slug: String,
     pub line_key: String,
     pub reason: String,
+    #[serde(default)]
+    pub decision: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

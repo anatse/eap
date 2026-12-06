@@ -784,6 +784,8 @@ pub struct SpecChangeSnapshotResponse {
 pub struct ConfirmSpecChangeTargetRequest {
     pub line_key: String,
     pub reason: String,
+    #[serde(default)]
+    pub decision: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2420,8 +2422,12 @@ pub async fn confirm_spec_change_target(
     if let Err(error) = state.authorizer.enforce(&claims, Resource::Organization(system_id), Action::Admin).await {
         return authn::forbidden(error);
     }
-    if body.reason.trim().is_empty() || (body.line_key != "main" && !body.line_key.starts_with("refs/heads/")) {
-        return (StatusCode::BAD_REQUEST, "target confirmation needs a reason and main or a full refs/heads/... line").into_response();
+    let decision = body.decision.as_deref().unwrap_or("new_generation");
+    if body.reason.trim().is_empty()
+        || (body.line_key != "main" && !body.line_key.starts_with("refs/heads/"))
+        || !matches!(decision, "restore" | "new_generation")
+    {
+        return (StatusCode::BAD_REQUEST, "target confirmation needs a reason, main or a full refs/heads/... line, and decision restore or new_generation").into_response();
     }
     let change = match state.spec.get_change(system_id.as_uuid(), &slug).await {
         Ok(Some(change)) => change,
@@ -2437,6 +2443,7 @@ pub async fn confirm_spec_change_target(
     // source commit, so the fast-forward check applies to that repository and
     // the other scope repositories are pinned at their observed tips.
     let mut decisions = Vec::with_capacity(snapshots.len());
+    let mut restorations = Vec::with_capacity(snapshots.len());
     let scope: Vec<RepoId> = if snapshots.is_empty() {
         match state.spec.change_scope(system_id.as_uuid(), &slug).await {
             Ok(scope) if !scope.is_empty() => scope,
@@ -2446,10 +2453,17 @@ pub async fn confirm_spec_change_target(
     } else {
         snapshots.iter().map(|snapshot| snapshot.repo_id).collect()
     };
-    for repo_id in scope {
-        if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(repo_id), Action::Write).await {
+    for repo_id in &scope {
+        if let Err(error) = state.authorizer.enforce(&claims, Resource::Repository(*repo_id), Action::Write).await {
             return authn::forbidden(error);
         }
+    }
+    let repo_ids: Vec<Uuid> = scope.iter().map(|repo_id| repo_id.as_uuid()).collect();
+    let _ref_lock = match metadata::ref_lock::acquire_many(&state.db_pool, &repo_ids).await {
+        Ok(lock) => lock,
+        Err(error) => return error_response(Error::Other(format!("failed to lock target refs: {error}"))),
+    };
+    for repo_id in scope {
         let target_ref = if body.line_key.starts_with("refs/heads/") {
             body.line_key.clone()
         } else {
@@ -2479,6 +2493,36 @@ pub async fn confirm_spec_change_target(
                 _ => return (StatusCode::CONFLICT, format!("target {target_ref} is not a fast-forward continuation of repository {repo_id}'s known base")).into_response(),
             }
         }
+        if decision == "restore" {
+            type Binding = (Uuid, String, Option<String>);
+            let binding: Option<Binding> = match sqlx::query_as(
+                "SELECT binding.id, binding.ref_name, binding.observed_sha FROM system_line_binding_generation binding \
+                 JOIN system_line line ON line.id = binding.line_id \
+                 WHERE line.system_id = $1 AND line.line_key = $2 AND binding.repo_id = $3 AND binding.is_current",
+            ).bind(system_id.as_uuid()).bind(&body.line_key).bind(repo_id.as_uuid()).fetch_optional(&state.db_pool).await {
+                Ok(binding) => binding,
+                Err(error) => return error_response(Error::Other(format!("failed to inspect target generation for restoration: {error}"))),
+            };
+            let Some((generation_id, bound_ref, Some(previous_sha))) = binding else {
+                return (StatusCode::CONFLICT, format!("repository {repo_id} has no observed generation to restore")).into_response();
+            };
+            if bound_ref != target_ref {
+                return (StatusCode::CONFLICT, format!("current generation in repository {repo_id} is bound to {bound_ref}, not {target_ref}")).into_response();
+            }
+            let previous = match common::Oid::new(previous_sha.clone()) {
+                Ok(previous) => previous,
+                Err(_) => return (StatusCode::CONFLICT, format!("repository {repo_id} has no valid observed SHA to restore")).into_response(),
+            };
+            match state.git_backend.merge_base(repo_id, previous.clone(), tip.clone(), None).await {
+                Ok(merge_base) if merge_base == previous => {}
+                _ => return (StatusCode::CONFLICT, format!("target {target_ref} is not a fast-forward continuation of the observed generation in repository {repo_id}")).into_response(),
+            }
+            restorations.push(spec::BindingRestoreDecisionInput {
+                target: spec::FutureTargetDecisionInput { repo_id, target_ref: target_ref.clone(), observed_sha: tip.to_string() },
+                generation_id,
+                expected_observed_sha: previous_sha,
+            });
+        }
         decisions.push(spec::FutureTargetDecisionInput { repo_id, target_ref, observed_sha: tip.to_string() });
     }
     let historical_mrs = match state.spec.list_change_merge_request_targets(system_id.as_uuid(), &slug).await {
@@ -2491,10 +2535,15 @@ pub async fn confirm_spec_change_target(
             return (StatusCode::CONFLICT, format!("saved merge requests target a different branch in repository {repo_id}; this change cannot be retargeted automatically")).into_response();
         }
     }
-    if let Err(error) = state.spec.confirm_future_target(system_id.as_uuid(), &slug, &body.line_key, &claims.subject, &body.reason, &decisions).await {
+    let result = if decision == "restore" {
+        state.spec.restore_binding_generation(system_id.as_uuid(), &slug, &body.line_key, &claims.subject, &body.reason, &restorations).await
+    } else {
+        state.spec.confirm_future_target(system_id.as_uuid(), &slug, &body.line_key, &claims.subject, &body.reason, &decisions).await
+    };
+    if let Err(error) = result {
         return error_response(error);
     }
-    Json(serde_json::json!({"spec_change_id": change.slug, "line_key": body.line_key, "targets": decisions.into_iter().map(|target| serde_json::json!({"repo_id": target.repo_id.as_uuid(), "ref": target.target_ref, "sha": target.observed_sha})).collect::<Vec<_>>()})).into_response()
+    Json(serde_json::json!({"spec_change_id": change.slug, "line_key": body.line_key, "decision": decision, "targets": decisions.into_iter().map(|target| serde_json::json!({"repo_id": target.repo_id.as_uuid(), "ref": target.target_ref, "sha": target.observed_sha})).collect::<Vec<_>>()})).into_response()
 }
 
 /// `POST /systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt`

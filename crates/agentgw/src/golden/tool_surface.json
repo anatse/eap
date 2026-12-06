@@ -1833,6 +1833,13 @@
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "decision": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "line_key": {
           "type": "string"
         },
@@ -3338,12 +3345,20 @@
     }
   },
   {
-    "description": "Create or resume a durable coordinated workspace with one baseline branch per repository in a System change",
+    "description": "Create or resume a durable coordinated workspace pinned to a System change line, with one UUID-owned baseline branch per repository",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "branch_prefix": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line_key": {
+          "default": null,
+          "description": "Optional System line (`main`, `legacy`, or a full branch ref). Omission follows an owner's confirmed target.",
           "type": [
             "string",
             "null"

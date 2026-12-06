@@ -105,6 +105,9 @@ pub struct CreateWorkspaceParams {
     pub system_id: Uuid,
     pub slug: String,
     pub workspace_key: String,
+    /// Optional System line (`main`, `legacy`, or a full branch ref). Omission follows an owner's confirmed target.
+    #[serde(default)]
+    pub line_key: Option<String>,
     #[serde(default)]
     pub branch_prefix: Option<String>,
 }
