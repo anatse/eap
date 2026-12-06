@@ -35,6 +35,17 @@ providers:
     audienceClaims:
     - aud
     emailClaim: email
+  oidcConfig:
+    audienceClaims:
+    - aud
+    emailClaim: email
+    # oauth2-proxy's own audience check runs against the token it VERIFIES;
+    # the injected BEARER (the access token) carries aud=platform-api thanks
+    # to the realm's platform-api-audience scope, and this setting names it.
+    # Measured on the stand: removing it does NOT fail the login (the ID
+    # token always passes aud=client_id), so it is defense-in-depth per the
+    # oauth2-proxy docs, not the thing the backend check depends on -- that
+    # is the realm scope itself (the honest red mutation, evidence/1.1).
     extraAudiences:
     - platform-api
     issuerURL: http://127.0.0.1:8081/realms/platform

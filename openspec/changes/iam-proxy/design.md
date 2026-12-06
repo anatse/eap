@@ -71,20 +71,23 @@ CA ставится в системное хранилище один раз, с
 TLS терминирует веб-слой перед oauth2-proxy (см. развилку маршрутизации ниже); production — свой
 реальный CA, mkcert только для стенда.
 
-### Развилка маршрутизации `/` vs `/api/*` — решается до задачи 2.1
+### Развилка маршрутизации `/` vs `/api/*` — решена 2026-12-06 (Owner Review): nginx + `auth_request`
 
 `oauth2-proxy` проксирует на upstream без перезаписи путей: `uri` с путём **добавляет** префикс, а не
 срезает его — измерено на стенде: `/api/repos` доходит до бэкенда как `/api/repos` (404, маршруты
-бэкенда — `/repos`). Варианты:
+бэкенда — `/repos`). Выбран вариант **nginx + `auth_request`**; `Router::nest("/api")` в бэкенде
+отвергнут: он ломает (а) границу «бэкенд без изменений» (proposal Impact, design §8) и (б)
+REQ-AUTH-002 scenario «Машинный клиент работает как раньше» — машинные клиенты ходят на `:8080`
+напрямую по путям без префикса, и `nest` сделал бы их 404 (дублировать или переписывать маршруты —
+тот же лишний слой, ради которого не нужен второй процесс: nginx уже в образе `web`).
 
-1. **nginx + `auth_request` перед oauth2-proxy** (рекомендация). Веб-слой (nginx уже в образе `web`)
-   терминирует TLS (mkcert), `/api/*` проксирует на бэкенд со срезанием префикса, Bearer берёт из
-   `X-Auth-Request-Access-Token` ответа `auth_request` на `/oauth2/auth`; oauth2-proxy остаётся
-   auth-only сервисом на `127.0.0.1:4180`, наружу не выставлен. Бэкенд не меняется — обещание
-   «backend unchanged» держится. HMR WebSocket идёт через nginx (`Upgrade` проксируется в Vite).
-2. Бэкенд объявляет маршруты под `/api` (`Router::nest`) и oauth2-proxy работает мульти-upstream
-   нативно. Меньше движущихся частей, но ломает обещание «backend unchanged» и правит проверенный
-   P1-5 auth-гейт.
+Итоговая форма: веб-слой (nginx образа `web`) терминирует TLS (mkcert), `/api/` →
+`auth_request /oauth2/auth; auth_request_set $token $upstream_http_x_auth_request_access_token;
+proxy_set_header Authorization "Bearer $token"; proxy_pass http://127.0.0.1:8080/;` — срезание
+префикса нативное, завершающим слэшем `proxy_pass`, без `rewrite`; oauth2-proxy — auth-only на
+`127.0.0.1:4180`, наружу не выставлен. HMR WebSocket идёт через nginx (`Upgrade` проксируется в Vite).
+Контракт `X-Auth-Request-Access-Token` — документированное поведение `auth_request` в oauth2-proxy,
+проверяется прогоном в задаче 2.1.
 
 ### Выход из сессии — Keycloak end-session
 
