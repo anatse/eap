@@ -1230,6 +1230,19 @@ use super::*;
             serde_json::json!({"deployment_catalog_entity_id": deployments[0].id, "request_key":"own-1", "origin":"coding", "estimated_input_tokens":10})).await;
         assert_eq!(status, StatusCode::CREATED, "the pinned deployment is admitted: {admitted}");
         assert_eq!(rows(deployments[0].id).await, 1);
+
+        // REQ-ECI-003/004 (ECI-R3): a newer catalog version of the same
+        // deployment is not silently admitted for a run pinned to the old one.
+        state.model_catalog.new_version(
+            deployments[0].id, 1,
+            &serde_json::json!({"provider":"pin-provider", "model_id":"test-model-v2", "compatibility_profile":"openai-chat-completions-v1", "capabilities":[], "max_concurrency":1, "enabled":true}),
+            "test-admin",
+        ).await?;
+        let (status, refused) = post_json_as(&app, Some(&grant), &format!("{base}/model-requests/admit"),
+            serde_json::json!({"deployment_catalog_entity_id": deployments[0].id, "request_key":"own-2", "origin":"coding", "estimated_input_tokens":10})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a newer deployment version is refused: {refused}");
+        assert!(refused.to_string().contains("version 1"), "the refusal names the pinned version: {refused}");
+        assert_eq!(rows(deployments[0].id).await, 1, "the refused admission reserves nothing");
         Ok(())
     }
 

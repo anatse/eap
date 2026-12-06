@@ -1368,6 +1368,21 @@ pub async fn admit_deployment_model_request(
         }
         Err(error) => return error_response(error),
     };
+    // REQ-ECI-003/004: the run continues the deployment version it was
+    // created with. A newer catalog version must not silently change the
+    // executor's model or quota; the Worker and the gateway both admit here.
+    // An advisor call names its own deployment and keeps its own pin.
+    let executor_call = request.deployment_catalog_entity_id.is_none()
+        || request.deployment_catalog_entity_id == run.deployment_catalog_entity_id;
+    if executor_call
+        && let Some(run_version) = run.deployment_version
+        && deployment.version != run_version
+    {
+        return error_response(Error::Conflict(format!(
+            "agent run is pinned to deployment {deployment_id} version {run_version}, but the catalog now has version {}; refusing to change the execution configuration",
+            deployment.version
+        )));
+    }
     let outcome = match model_core::admit(
         state.model_ledger.as_ref(),
         &model_core::DeploymentSettings::from_body(&deployment.body),

@@ -1868,6 +1868,31 @@ pub fn pinned_dispatch_block(status: &catalog_sync::CatalogStatus, pin: Option<&
     }
 }
 
+/// REQ-ECI-003: the selection a dispatch is about to persist must be exactly
+/// the pinned pair. The catalog restriction should already guarantee it; this
+/// check makes a regression a named block instead of a silent substitution.
+pub fn selection_matches_pin(
+    selection: &agent_controller_core::DispatchSelection,
+    pin: Option<&ExecutionPin>,
+) -> Result<(), String> {
+    let Some(pin) = pin else { return Ok(()) };
+    if selection.profile.id != pin.profile_id || selection.profile.version != pin.profile_version {
+        return Err(format!(
+            "selected profile {}@{} does not match pinned profile {}@{}",
+            selection.profile.id, selection.profile.version, pin.profile_id, pin.profile_version
+        ));
+    }
+    if let Some((deployment_id, deployment_version)) = &pin.deployment
+        && (selection.deployment.id != *deployment_id || selection.deployment.version != *deployment_version)
+    {
+        return Err(format!(
+            "selected deployment {}@{} does not match pinned deployment {deployment_id}@{deployment_version}",
+            selection.deployment.id, selection.deployment.version
+        ));
+    }
+    Ok(())
+}
+
 /// REQ-ECI-002: the pinned components must actually be present, ready and
 /// compatible in the confirmed catalog. The reason names what was expected and
 /// what is missing; it never contains credentials. The catalog passed here is
@@ -1929,7 +1954,7 @@ pub fn pin_catalog_violation(catalog: &agent_controller_core::DispatchCatalog, p
 
 #[cfg(test)]
 mod product_process_profile_tests {
-    use super::{catalog_for_task, execution_pin, pin_catalog_violation, pinned_dispatch_block, ExecutionPin};
+    use super::{catalog_for_task, execution_pin, pin_catalog_violation, pinned_dispatch_block, selection_matches_pin, ExecutionPin};
     use crate::catalog_sync::{CatalogSource, CatalogStatus};
     use std::time::Duration;
 
@@ -2123,6 +2148,27 @@ mod product_process_profile_tests {
         unlinked.runtimes.retain(|runtime| runtime.deployment_id != "d1");
         let unlinked = pin_catalog_violation(&unlinked, Some(&pin(("bench", 7), Some(("d1", 1))))).unwrap();
         assert!(unlinked.contains("no runtime assignment"), "{unlinked}");
+    }
+
+    /// REQ-ECI-003: a selection that differs from the pin is refused before it
+    /// is persisted or turned into a Job.
+    #[test]
+    fn a_selection_that_differs_from_the_pin_is_refused() {
+        let catalog = pinned_catalog();
+        let selection = agent_controller_core::DispatchSelection {
+            profile: catalog.profiles[0].clone(),
+            runtime: catalog.runtimes[0].clone(),
+            deployment: catalog.deployments[1].clone(),
+            excluded: Vec::new(),
+            unmatched_optional_capabilities: Vec::new(),
+        };
+        assert!(selection_matches_pin(&selection, Some(&pin(("bench", 7), Some(("d2", 1))))).is_ok());
+
+        let wrong_deployment = selection_matches_pin(&selection, Some(&pin(("bench", 7), Some(("d1", 1))))).unwrap_err();
+        assert!(wrong_deployment.contains("pinned deployment d1@1"), "{wrong_deployment}");
+
+        let wrong_profile = selection_matches_pin(&selection, Some(&pin(("other", 1), None))).unwrap_err();
+        assert!(wrong_profile.contains("pinned profile other@1"), "{wrong_profile}");
     }
 }
 
@@ -4639,6 +4685,12 @@ async fn dispatch_managed_plan(
                 return Ok(());
             }
         };
+        if let Err(violation) = selection_matches_pin(&selection, pin.as_ref()) {
+            metrics.blocked();
+            tracing::warn!(task_id = %plan.task_id, %violation, "managed dispatch blocked: selection does not match the pinned execution configuration");
+            target.report(client, StartDiagnosticCode::BindingInvalid).await;
+            return Ok(());
+        }
         let max_concurrency = selection
             .runtime
             .max_concurrency
