@@ -817,6 +817,10 @@ struct AgentRunStatusResponse {
     gateway_mode: Option<String>,
     #[serde(default)]
     deployment_catalog_entity_id: Option<String>,
+    /// REQ-ECI-004: the durable deployment version of this run, read by a
+    /// retry so it continues the same configuration.
+    #[serde(default)]
+    deployment_version: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1767,31 +1771,192 @@ fn waiting_explanation(catalog: &agent_controller_core::DispatchCatalog, request
     })
 }
 
-fn pinned_product_process_profile(skill_tags: &[String]) -> anyhow::Result<Option<(&str, u32)>> {
-    let mut selected = None;
-    for tag in skill_tags {
-        if let Some(binding) = tag.strip_prefix("product-process-profile:") {
-            let (profile_id, version) = binding.rsplit_once('@').ok_or_else(|| anyhow::anyhow!("invalid product-process profile binding"))?;
-            let version: u32 = version.parse().map_err(|_| anyhow::anyhow!("invalid product-process profile version"))?;
-            if profile_id.is_empty() || version == 0 || selected.is_some() {
-                anyhow::bail!("invalid or duplicate product-process profile binding");
-            }
-            selected = Some((profile_id, version));
-        }
-    }
-    Ok(selected)
+/// REQ-ECI-001: the execution configuration a task pins. A profile pin is the
+/// existing product-process binding; a deployment pin is its optional sibling.
+/// The platform authorises who may write these tags, and the controller only
+/// reads them: it never sets or changes an owner's pin (REQ-ECI-005).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutionPin {
+    pub profile_id: String,
+    pub profile_version: u32,
+    /// `None` is a Partial Pin: the profile is fixed, its deployment is resolved
+    /// once by the existing runtime assignment and then frozen in the intent.
+    pub deployment: Option<(String, u32)>,
 }
 
-fn catalog_for_task(catalog: &agent_controller_core::DispatchCatalog, skill_tags: &[String]) -> anyhow::Result<agent_controller_core::DispatchCatalog> {
-    if let Some((profile_id, version)) = pinned_product_process_profile(skill_tags)? {
-        return Ok(catalog.for_profile(profile_id, Some(version)));
+fn parse_pin_binding<'a>(binding: &'a str, what: &str) -> anyhow::Result<(&'a str, u32)> {
+    let (id, version) = binding
+        .rsplit_once('@')
+        .ok_or_else(|| anyhow::anyhow!("invalid {what} pin: expected <id>@<version>"))?;
+    let version: u32 = version
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid {what} pin version"))?;
+    if id.is_empty() || version == 0 || id.chars().any(char::is_whitespace) {
+        anyhow::bail!("invalid {what} pin");
     }
-    Ok(catalog.clone())
+    Ok((id, version))
+}
+
+fn execution_pin(skill_tags: &[String]) -> anyhow::Result<Option<ExecutionPin>> {
+    let mut profile = None;
+    let mut deployment = None;
+    for tag in skill_tags {
+        if let Some(binding) = tag.strip_prefix("product-process-profile:") {
+            if profile.is_some() {
+                anyhow::bail!("duplicate product-process profile pin");
+            }
+            let (id, version) = parse_pin_binding(binding, "product-process profile")?;
+            profile = Some((id.to_owned(), version));
+        } else if let Some(binding) = tag.strip_prefix("product-process-deployment:") {
+            if deployment.is_some() {
+                anyhow::bail!("duplicate product-process deployment pin");
+            }
+            let (id, version) = parse_pin_binding(binding, "product-process deployment")?;
+            deployment = Some((id.to_owned(), version));
+        }
+    }
+    match (profile, deployment) {
+        (None, Some(_)) => anyhow::bail!("a product-process deployment pin requires a profile pin"),
+        (None, None) => Ok(None),
+        (Some((profile_id, profile_version)), deployment) => Ok(Some(ExecutionPin {
+            profile_id,
+            profile_version,
+            deployment,
+        })),
+    }
+}
+
+/// REQ-ECI-001/002: the catalog a task may select from. Auto Resolution keeps
+/// the whole catalog. A Partial Pin fixes the profile. A Full Pin additionally
+/// fixes the deployment and keeps only the runtime that names exactly it, so
+/// an assignment pointing elsewhere is a mismatch, not a different choice.
+fn catalog_for_task(catalog: &agent_controller_core::DispatchCatalog, skill_tags: &[String]) -> anyhow::Result<agent_controller_core::DispatchCatalog> {
+    let Some(pin) = execution_pin(skill_tags)? else {
+        return Ok(catalog.clone());
+    };
+    let mut eligible = catalog.for_profile(&pin.profile_id, Some(pin.profile_version));
+    if let Some((deployment_id, deployment_version)) = &pin.deployment {
+        eligible
+            .deployments
+            .retain(|deployment| deployment.id == *deployment_id && deployment.version == *deployment_version);
+        eligible.runtimes.retain(|runtime| {
+            runtime.deployment_id == *deployment_id && runtime.deployment_version == *deployment_version
+        });
+    }
+    Ok(eligible)
+}
+
+/// REQ-ECI-002: a pinned task is dispatched only from a catalog the platform
+/// has confirmed. The bootstrap may not know the pinned entities and a
+/// last-good snapshot may be stale, so both fail closed. An unpinned task keeps
+/// the automatic resolution it had from any catalog the controller holds.
+pub fn pinned_dispatch_block(status: &catalog_sync::CatalogStatus, pin: Option<&ExecutionPin>) -> Option<&'static str> {
+    if pin.is_none() {
+        return None;
+    }
+    match status.source {
+        catalog_sync::CatalogSource::Platform if status.error.is_none() => None,
+        catalog_sync::CatalogSource::Platform => Some(
+            "the pinned execution configuration is not confirmed: the platform catalog carries a sync error",
+        ),
+        catalog_sync::CatalogSource::Env => Some(
+            "the pinned execution configuration is not confirmed by the platform yet: the controller is still dispatching from the bootstrap catalog",
+        ),
+        catalog_sync::CatalogSource::LastGood => Some(
+            "the pinned execution configuration cannot be confirmed: the last catalog poll failed, so dispatch stays blocked instead of falling back to another runtime",
+        ),
+    }
+}
+
+/// REQ-ECI-003: the selection a dispatch is about to persist must be exactly
+/// the pinned pair. The catalog restriction should already guarantee it; this
+/// check makes a regression a named block instead of a silent substitution.
+pub fn selection_matches_pin(
+    selection: &agent_controller_core::DispatchSelection,
+    pin: Option<&ExecutionPin>,
+) -> Result<(), String> {
+    let Some(pin) = pin else { return Ok(()) };
+    if selection.profile.id != pin.profile_id || selection.profile.version != pin.profile_version {
+        return Err(format!(
+            "selected profile {}@{} does not match pinned profile {}@{}",
+            selection.profile.id, selection.profile.version, pin.profile_id, pin.profile_version
+        ));
+    }
+    if let Some((deployment_id, deployment_version)) = &pin.deployment
+        && (selection.deployment.id != *deployment_id || selection.deployment.version != *deployment_version)
+    {
+        return Err(format!(
+            "selected deployment {}@{} does not match pinned deployment {deployment_id}@{deployment_version}",
+            selection.deployment.id, selection.deployment.version
+        ));
+    }
+    Ok(())
+}
+
+/// REQ-ECI-002: the pinned components must actually be present, ready and
+/// compatible in the confirmed catalog. The reason names what was expected and
+/// what is missing; it never contains credentials. The catalog passed here is
+/// already restricted by `catalog_for_task`.
+pub fn pin_catalog_violation(catalog: &agent_controller_core::DispatchCatalog, pin: Option<&ExecutionPin>) -> Option<String> {
+    let pin = pin?;
+    let Some(profile) = catalog.profiles.iter().find(|profile| {
+        profile.id == pin.profile_id && profile.version == pin.profile_version
+    }) else {
+        return Some(format!(
+            "pinned profile {}@{} is not in the confirmed catalog",
+            pin.profile_id, pin.profile_version
+        ));
+    };
+    if !profile.ready {
+        return Some(format!(
+            "pinned profile {}@{} is not ready",
+            pin.profile_id, pin.profile_version
+        ));
+    }
+    match &pin.deployment {
+        Some((deployment_id, deployment_version)) => {
+            let Some(deployment) = catalog.deployments.iter().find(|deployment| {
+                deployment.id == *deployment_id && deployment.version == *deployment_version
+            }) else {
+                return Some(format!(
+                    "pinned deployment {deployment_id}@{deployment_version} is not in the confirmed catalog"
+                ));
+            };
+            if !deployment.ready {
+                return Some(format!("pinned deployment {deployment_id}@{deployment_version} is not ready"));
+            }
+            let linked = catalog.runtimes.iter().any(|runtime| {
+                runtime.profile_id == pin.profile_id
+                    && runtime.profile_version == pin.profile_version
+                    && runtime.deployment_id == *deployment_id
+                    && runtime.deployment_version == *deployment_version
+            });
+            if !linked {
+                return Some(format!(
+                    "no runtime assignment links pinned profile {}@{} to pinned deployment {deployment_id}@{deployment_version}",
+                    pin.profile_id, pin.profile_version
+                ));
+            }
+        }
+        None => {
+            if !catalog.runtimes.iter().any(|runtime| {
+                runtime.profile_id == pin.profile_id && runtime.profile_version == pin.profile_version
+            }) {
+                return Some(format!(
+                    "no runtime assignment exists for pinned profile {}@{}",
+                    pin.profile_id, pin.profile_version
+                ));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod product_process_profile_tests {
-    use super::catalog_for_task;
+    use super::{catalog_for_task, execution_pin, pin_catalog_violation, pinned_dispatch_block, selection_matches_pin, ExecutionPin};
+    use crate::catalog_sync::{CatalogSource, CatalogStatus};
+    use std::time::Duration;
 
     #[test]
     fn controller_dispatch_catalog_is_restricted_to_the_pinned_explore_profile() {
@@ -1817,6 +1982,202 @@ mod product_process_profile_tests {
         let selected = catalog_for_task(&catalog, &["explore".into(), "product-process-profile:discovery-worker@1".into()]).unwrap();
         assert_eq!(selected.profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["discovery-worker"]);
         assert_eq!(selected.runtimes.iter().map(|r| r.profile_id.as_str()).collect::<Vec<_>>(), vec!["discovery-worker"]);
+    }
+
+    /// REQ-ECI-001: Full Pin names both components, Partial Pin names only the
+    /// profile, and an unpinned task is Auto Resolution.
+    #[test]
+    fn execution_pin_distinguishes_full_partial_and_auto() {
+        let full = execution_pin(&[
+            "explore".into(),
+            "product-process-profile:bench@7".into(),
+            "product-process-deployment:deepseek@3".into(),
+        ]).unwrap().expect("a full pin");
+        assert_eq!(full.profile_id, "bench");
+        assert_eq!(full.profile_version, 7);
+        assert_eq!(full.deployment, Some(("deepseek".into(), 3)));
+
+        let partial = execution_pin(&["product-process-profile:bench@7".into()]).unwrap().expect("a partial pin");
+        assert_eq!((partial.profile_id.as_str(), partial.profile_version, partial.deployment), ("bench", 7, None));
+
+        assert!(execution_pin(&["explore".into()]).unwrap().is_none(), "no pin is Auto Resolution");
+    }
+
+    /// REQ-ECI-001: Full Pin keeps only the pinned deployment and the runtime
+    /// that names it; Partial Pin fixes the profile but keeps the assignment's
+    /// deployment; Auto Resolution keeps the whole catalog.
+    #[test]
+    fn full_partial_and_auto_pins_restrict_the_catalog_as_decided() {
+        let profile = |id: &str| agent_controller_core::AgentProfile { unready_reason: None,
+            id: id.into(), version: if id == "bench" { 7 } else { 1 }, ready: true,
+            capabilities: vec!["coding".into()], allowed_tools: Vec::new(),
+            isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
+            deadline_seconds: 60, max_attempts: 1, escalation_depth: 0, advisor_consultations_per_attempt: 0,
+            max_model_rounds: 32, max_tool_calls: 256,
+            budget_source: agent_controller_core::ProfileBudgetSource::Profile,
+            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 30, max_model_limit_wait_seconds: 3600, idle_seconds: 900, hard_ceiling_seconds: 14_400,
+        };
+        let deployment = |id: &str| agent_controller_core::ModelDeployment {
+            id: id.into(), version: 1, provider: "openai-compatible".into(), model_id: "m".into(),
+            base_url: "http://model/v1".into(), compatibility_profile: "ollama-json-content-v1".into(),
+            credential_ref: agent_controller_core::SecretRef { store: "kubernetes".into(), name: "k".into(), version: None },
+            skills: None, history: None, masking: None, input_budget: None, command_output: None,
+            capabilities: Vec::new(), ready: true, unready_reason: None, max_concurrency: 1, request_timeout_seconds: None,
+        };
+        let runtime = |deployment_id: &str| agent_controller_core::ProfileRuntime {
+            profile_id: "bench".into(), profile_version: 7, role: agent_controller_core::ProfileRole::Coding,
+            organization_id: None, deployment_id: deployment_id.into(), deployment_version: 1,
+            priority: 1, max_concurrency: 1, allowed_networks: Vec::new(),
+        };
+        let mut catalog = agent_controller_core::DispatchCatalog {
+            profiles: vec![profile("bench"), profile("other")],
+            deployments: vec![deployment("d1"), deployment("d2")],
+            runtimes: vec![runtime("d1"), runtime("d2")],
+            ..Default::default()
+        };
+        // AC-05: an older profile version with advisor ON must not replace the
+        // pinned v7 with advisor OFF.
+        let mut advisor_on = profile("bench");
+        advisor_on.version = 6;
+        advisor_on.advisor_consultations_per_attempt = 1;
+        advisor_on.advisor_deployment = Some("strong-advisor".into());
+        catalog.profiles.push(advisor_on);
+
+        let full = catalog_for_task(&catalog, &[
+            "product-process-profile:bench@7".into(),
+            "product-process-deployment:d2@1".into(),
+        ]).unwrap();
+        assert_eq!(full.profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["bench"]);
+        assert_eq!(full.profiles[0].version, 7);
+        assert_eq!(full.profiles[0].advisor_consultations_per_attempt, 0, "the pinned profile keeps advisor OFF");
+        assert_eq!(full.deployments.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec!["d2"]);
+        assert_eq!(full.runtimes.iter().map(|r| r.deployment_id.as_str()).collect::<Vec<_>>(), vec!["d2"]);
+
+        let partial = catalog_for_task(&catalog, &["product-process-profile:bench@7".into()]).unwrap();
+        assert_eq!(partial.deployments.len(), 2, "Partial Pin leaves the deployment to the existing resolver");
+        assert_eq!(partial.runtimes.len(), 2);
+
+        let auto = catalog_for_task(&catalog, &["coding".into()]).unwrap();
+        assert_eq!(auto.profiles.len(), 3, "Auto Resolution keeps the whole catalog");
+    }
+
+    /// REQ-ECI-001: a malformed, zero-version, duplicate or orphan deployment
+    /// pin blocks dispatch instead of being ignored or resolved by fallback.
+    #[test]
+    fn a_malformed_or_ambiguous_execution_pin_is_rejected() {
+        for tags in [
+            vec!["product-process-profile:bench".to_string()],
+            vec!["product-process-profile:bench@0".to_string()],
+            vec!["product-process-profile:@7".to_string()],
+            vec!["product-process-profile:bench@7".to_string(), "product-process-profile:other@1".to_string()],
+            vec!["product-process-deployment:deepseek@3".to_string()],
+            vec!["product-process-profile:bench@7".to_string(), "product-process-deployment:deepseek".to_string()],
+            vec!["product-process-profile:bench@7".to_string(), "product-process-deployment:a@1".to_string(), "product-process-deployment:b@2".to_string()],
+        ] {
+            assert!(execution_pin(&tags).is_err(), "must reject {tags:?}");
+        }
+    }
+
+    fn status(source: CatalogSource, error: Option<&str>) -> CatalogStatus {
+        CatalogStatus { source, etag: Some("\"e\"".into()), age: Some(Duration::from_secs(1)), error: error.map(str::to_owned) }
+    }
+
+    fn pin(profile: (&str, u32), deployment: Option<(&str, u32)>) -> ExecutionPin {
+        ExecutionPin {
+            profile_id: profile.0.into(),
+            profile_version: profile.1,
+            deployment: deployment.map(|(id, version)| (id.into(), version)),
+        }
+    }
+
+    fn pinned_catalog() -> agent_controller_core::DispatchCatalog {
+        let profile = |ready: bool| agent_controller_core::AgentProfile { unready_reason: None,
+            id: "bench".into(), version: 7, ready, capabilities: vec!["coding".into()], allowed_tools: Vec::new(),
+            isolation: agent_controller_core::IsolationClass::Standard, image_digest: "registry.example/agent@sha256:abc".into(),
+            service_account: "agent-runner".into(), cpu_limit: "100m".into(), memory_limit: "256Mi".into(),
+            deadline_seconds: 60, max_attempts: 1, escalation_depth: 0, advisor_consultations_per_attempt: 0,
+            max_model_rounds: 32, max_tool_calls: 256,
+            budget_source: agent_controller_core::ProfileBudgetSource::Profile,
+            process_ref: None, advisor_deployment: None, provider_retry_delay_seconds: 30, max_model_limit_wait_seconds: 3600, idle_seconds: 900, hard_ceiling_seconds: 14_400,
+        };
+        let deployment = |id: &str, ready: bool| agent_controller_core::ModelDeployment {
+            id: id.into(), version: 1, provider: "openai-compatible".into(), model_id: "m".into(),
+            base_url: "http://model/v1".into(), compatibility_profile: "ollama-json-content-v1".into(),
+            credential_ref: agent_controller_core::SecretRef { store: "kubernetes".into(), name: "k".into(), version: None },
+            skills: None, history: None, masking: None, input_budget: None, command_output: None,
+            capabilities: Vec::new(), ready, unready_reason: None, max_concurrency: 1, request_timeout_seconds: None,
+        };
+        let runtime = |deployment_id: &str| agent_controller_core::ProfileRuntime {
+            profile_id: "bench".into(), profile_version: 7, role: agent_controller_core::ProfileRole::Coding,
+            organization_id: None, deployment_id: deployment_id.into(), deployment_version: 1,
+            priority: 1, max_concurrency: 1, allowed_networks: Vec::new(),
+        };
+        agent_controller_core::DispatchCatalog {
+            profiles: vec![profile(true)],
+            deployments: vec![deployment("d1", true), deployment("d2", true), deployment("disabled", false)],
+            runtimes: vec![runtime("d1"), runtime("d2")],
+            ..Default::default()
+        }
+    }
+
+    /// REQ-ECI-002: only a platform-confirmed catalog may run a pinned task; a
+    /// bootstrap or last-good snapshot fails closed. Unpinned tasks keep their
+    /// old automatic resolution from any catalog.
+    #[test]
+    fn a_pinned_task_requires_a_confirmed_catalog_while_auto_resolution_does_not() {
+        let full = pin(("bench", 7), Some(("d2", 1)));
+        assert!(pinned_dispatch_block(&status(CatalogSource::Env, None), Some(&full)).is_some());
+        assert!(pinned_dispatch_block(&status(CatalogSource::LastGood, Some("down")), Some(&full)).is_some());
+        assert!(pinned_dispatch_block(&status(CatalogSource::Platform, None), Some(&full)).is_none());
+        assert!(pinned_dispatch_block(&status(CatalogSource::Platform, Some("stale")), Some(&full)).is_some());
+        for source in [CatalogSource::Env, CatalogSource::LastGood, CatalogSource::Platform] {
+            assert!(pinned_dispatch_block(&status(source, Some("down")), None).is_none(), "{source:?}");
+        }
+    }
+
+    /// REQ-ECI-002: the pinned profile and deployment must be present, ready
+    /// and linked by the runtime; each failure names what was expected.
+    #[test]
+    fn unavailable_or_unlinked_pinned_components_are_reported() {
+        let catalog = pinned_catalog();
+        assert!(pin_catalog_violation(&catalog, Some(&pin(("bench", 7), Some(("d2", 1))))).is_none());
+        assert!(pin_catalog_violation(&catalog, Some(&pin(("bench", 7), None))).is_none(), "Partial Pin needs only the profile and a runtime");
+
+        let missing_profile = pin_catalog_violation(&catalog, Some(&pin(("missing", 1), None))).unwrap();
+        assert!(missing_profile.contains("missing@1"), "{missing_profile}");
+
+        let missing_deployment = pin_catalog_violation(&catalog, Some(&pin(("bench", 7), Some(("nope", 1))))).unwrap();
+        assert!(missing_deployment.contains("nope@1"), "{missing_deployment}");
+
+        let disabled = pin_catalog_violation(&catalog, Some(&pin(("bench", 7), Some(("disabled", 1))))).unwrap();
+        assert!(disabled.contains("not ready"), "{disabled}");
+
+        let mut unlinked = catalog.clone();
+        unlinked.runtimes.retain(|runtime| runtime.deployment_id != "d1");
+        let unlinked = pin_catalog_violation(&unlinked, Some(&pin(("bench", 7), Some(("d1", 1))))).unwrap();
+        assert!(unlinked.contains("no runtime assignment"), "{unlinked}");
+    }
+
+    /// REQ-ECI-003: a selection that differs from the pin is refused before it
+    /// is persisted or turned into a Job.
+    #[test]
+    fn a_selection_that_differs_from_the_pin_is_refused() {
+        let catalog = pinned_catalog();
+        let selection = agent_controller_core::DispatchSelection {
+            profile: catalog.profiles[0].clone(),
+            runtime: catalog.runtimes[0].clone(),
+            deployment: catalog.deployments[1].clone(),
+            excluded: Vec::new(),
+            unmatched_optional_capabilities: Vec::new(),
+        };
+        assert!(selection_matches_pin(&selection, Some(&pin(("bench", 7), Some(("d2", 1))))).is_ok());
+
+        let wrong_deployment = selection_matches_pin(&selection, Some(&pin(("bench", 7), Some(("d1", 1))))).unwrap_err();
+        assert!(wrong_deployment.contains("pinned deployment d1@1"), "{wrong_deployment}");
+
+        let wrong_profile = selection_matches_pin(&selection, Some(&pin(("other", 1), None))).unwrap_err();
+        assert!(wrong_profile.contains("pinned profile other@1"), "{wrong_profile}");
     }
 }
 
@@ -3197,6 +3558,7 @@ pub async fn run_until_shutdown(config: RuntimeConfig) -> Result<(), std::io::Er
 fn persisted_profile_selection(
     catalog: &agent_controller_core::DispatchCatalog,
     intent: &ManagedJobIntent,
+    expected_deployment: Option<&(String, u32)>,
 ) -> anyhow::Result<agent_controller_core::DispatchSelection> {
     let profile = catalog
         .profiles
@@ -3231,6 +3593,22 @@ fn persisted_profile_selection(
                 intent.profile_version
             )
         })?;
+    // REQ-ECI-004: a started chain continues the deployment it was created
+    // with. A runtime assignment that now points elsewhere is a mismatch, not
+    // a new choice; the old code silently re-resolved it here.
+    if let Some((expected_id, expected_version)) = expected_deployment
+        && (runtime.deployment_id != *expected_id || runtime.deployment_version != *expected_version)
+    {
+        anyhow::bail!(
+            "durable intent is pinned to deployment {}@{}, but runtime {}@{} now resolves {}@{}",
+            expected_id,
+            expected_version,
+            intent.profile_id,
+            intent.profile_version,
+            runtime.deployment_id,
+            runtime.deployment_version
+        );
+    }
     let deployment = catalog
         .deployments
         .iter()
@@ -3266,6 +3644,16 @@ fn persisted_profile_selection(
         excluded: Vec::new(),
         unmatched_optional_capabilities: Vec::new(),
     })
+}
+
+/// REQ-ECI-004: the deployment an intent's own selection recorded, when its
+/// `selection_explanation` still carries it. A pre-S3 intent may lack it; the
+/// caller then falls back to the Run's durable fields or blocks.
+fn deployment_from_explanation(explanation: Option<&serde_json::Value>) -> Option<(String, u32)> {
+    let selected = explanation?.get("selected")?;
+    let id = selected.get("deployment_id")?.as_str()?.to_owned();
+    let version = u32::try_from(selected.get("deployment_version")?.as_u64()?).ok()?;
+    Some((id, version))
 }
 
 /// Reconciles the dangerous case where the platform still records a live
@@ -3470,7 +3858,40 @@ async fn reconcile_managed_intents(
     let repositories: std::collections::HashSet<String> = intents.iter().map(|intent| intent.repo_id.clone()).collect();
     for intent in intents {
         let target = DiagnosticTarget::intent(&intent);
-        let selection = match persisted_profile_selection(catalog, &intent) {
+        // REQ-ECI-004 / ECI-R4: a chain that already has a Run continues the
+        // deployment recorded there (or in its own selection explanation). A
+        // pre-S3 intent without that record is blocked, never re-resolved.
+        let expected = match deployment_from_explanation(intent.selection_explanation.as_ref()) {
+            Some(deployment) => Ok(Some(deployment)),
+            None => match intent.run_id.as_deref() {
+                None => Ok(None),
+                Some(run_id) => client.agent_run_status(&intent.repo_id, run_id).await.map(|run| {
+                    match (run.deployment_catalog_entity_id, run.deployment_version) {
+                        (Some(id), Some(version)) => Some((id, version)),
+                        _ => None,
+                    }
+                }),
+            },
+        };
+        let expected = match expected {
+            Ok(expected) => expected,
+            Err(error) => {
+                metrics.blocked();
+                let state = settle_intent_without_profile(client, &intent, &error).await;
+                target.report(client, StartDiagnosticCode::RetryProfileUnavailable).await;
+                tracing::warn!(intent_id = %intent.id, %error, state, "managed intent reconciliation cannot read its recorded deployment");
+                continue;
+            }
+        };
+        if intent.run_id.is_some() && expected.is_none() {
+            metrics.blocked();
+            let error = anyhow::anyhow!("durable intent has no recorded deployment to continue; refusing to re-resolve it silently");
+            let state = settle_intent_without_profile(client, &intent, &error).await;
+            target.report(client, StartDiagnosticCode::RetryProfileUnavailable).await;
+            tracing::warn!(intent_id = %intent.id, %error, state, "managed intent reconciliation is blocked by a missing deployment record");
+            continue;
+        }
+        let selection = match persisted_profile_selection(catalog, &intent, expected.as_ref()) {
             Ok(selection) => selection,
             Err(error) => {
                 metrics.set_state(ControllerState::Waiting);
@@ -3973,7 +4394,37 @@ async fn reconcile_managed_retries(
             last_error: retry.last_error.clone(), selection_explanation: None, lease_owner: None,
             next_reconcile_at: None, retry_at: None, process: None,
         };
-        let selection = match persisted_profile_selection(catalog, &intent) {
+        // REQ-ECI-004: a retry on the same profile continues the parent Run's
+        // deployment. A deliberate escalation to another profile is allowed to
+        // resolve that profile's deployment once; it is not a silent change.
+        let escalated = retry.escalation_level > 0 || retry.profile_id != retry.root_profile_id;
+        let expected = if escalated {
+            None
+        } else {
+            let run = match client.agent_run_status(&retry.repo_id, &retry.parent_run_id).await {
+                Ok(run) => run,
+                Err(error) => {
+                    let message = format!("the parent run's deployment could not be read: {error}");
+                    let _ = client.update_managed_retry(&retry.repo_id, &retry.id, "blocked", Some(&message)).await;
+                    metrics.blocked();
+                    tracing::warn!(retry_id = %retry.id, %error, "managed retry cannot read its parent deployment");
+                    DiagnosticTarget::retry(&retry).report(client, StartDiagnosticCode::RetryProfileUnavailable).await;
+                    continue;
+                }
+            };
+            match (run.deployment_catalog_entity_id, run.deployment_version) {
+                (Some(id), Some(version)) => Some((id, version)),
+                _ => {
+                    let message = "the parent run has no recorded deployment to continue; refusing to re-resolve it silently";
+                    let _ = client.update_managed_retry(&retry.repo_id, &retry.id, "blocked", Some(message)).await;
+                    metrics.blocked();
+                    tracing::warn!(retry_id = %retry.id, "managed retry is blocked by a missing parent deployment record");
+                    DiagnosticTarget::retry(&retry).report(client, StartDiagnosticCode::RetryProfileUnavailable).await;
+                    continue;
+                }
+            }
+        };
+        let selection = match persisted_profile_selection(catalog, &intent, expected.as_ref()) {
             Ok(value) => value,
             Err(error) => {
                 let message = error.to_string();
@@ -4158,12 +4609,30 @@ async fn dispatch_managed_plan(
     plan: &agent_controller_core::DispatchPlan,
 ) -> anyhow::Result<()> {
         let target = DiagnosticTarget::plan(plan);
-        let catalog_now = metrics.catalog.current();
+        // REQ-ECI-002: the catalog and the status describing it come from one
+        // snapshot, so a poll that lands between them cannot pair one catalog
+        // with another snapshot's source/ETag.
+        let (catalog_now, catalog_status) = metrics.catalog.snapshot();
         let Some(catalog) = &catalog_now else {
             target.report(client, StartDiagnosticCode::CatalogUnavailable).await;
             tracing::warn!(task_id = %plan.task_id, "managed dispatch blocked: profile catalog is not configured");
             return Ok(());
         };
+        let pin = match execution_pin(&plan.skill_tags) {
+            Ok(pin) => pin,
+            Err(error) => {
+                metrics.blocked();
+                tracing::warn!(task_id = %plan.task_id, %error, "managed dispatch blocked: invalid execution pin");
+                target.report(client, StartDiagnosticCode::BindingInvalid).await;
+                return Ok(());
+            }
+        };
+        if let Some(reason) = pinned_dispatch_block(&catalog_status, pin.as_ref()) {
+            metrics.blocked();
+            tracing::warn!(task_id = %plan.task_id, %reason, "managed dispatch blocked: pinned execution configuration is not confirmed");
+            target.report(client, StartDiagnosticCode::CatalogUnavailable).await;
+            return Ok(());
+        }
         let role = dispatch_role(&plan.skill_tags);
         let eligible_catalog = match catalog_for_task(catalog, &plan.skill_tags) {
             Ok(eligible) => eligible,
@@ -4174,6 +4643,12 @@ async fn dispatch_managed_plan(
                 return Ok(());
             }
         };
+        if let Some(violation) = pin_catalog_violation(&eligible_catalog, pin.as_ref()) {
+            metrics.blocked();
+            tracing::warn!(task_id = %plan.task_id, %violation, "managed dispatch blocked: pinned execution configuration is unavailable");
+            target.report(client, StartDiagnosticCode::BindingInvalid).await;
+            return Ok(());
+        }
         // An organization-scoped assignment can only match when the
         // repository's organization is known; so can the stack dictionary
         // that tells a stack requirement from a hint.
@@ -4219,6 +4694,12 @@ async fn dispatch_managed_plan(
                 return Ok(());
             }
         };
+        if let Err(violation) = selection_matches_pin(&selection, pin.as_ref()) {
+            metrics.blocked();
+            tracing::warn!(task_id = %plan.task_id, %violation, "managed dispatch blocked: selection does not match the pinned execution configuration");
+            target.report(client, StartDiagnosticCode::BindingInvalid).await;
+            return Ok(());
+        }
         let max_concurrency = selection
             .runtime
             .max_concurrency
@@ -4810,7 +5291,7 @@ mod tests {
     /// server, or an attempt that did nothing would end the chain as a success.
     #[test]
     fn a_completed_verified_noop_goes_to_the_server_for_its_decision() {
-        let run = |status: &str, outcome: Option<&str>| AgentRunStatusResponse { status: status.into(), outcome: outcome.map(str::to_owned), agent_task_id: None, gateway_mode: None, deployment_catalog_entity_id: None };
+        let run = |status: &str, outcome: Option<&str>| AgentRunStatusResponse { status: status.into(), outcome: outcome.map(str::to_owned), agent_task_id: None, gateway_mode: None, deployment_catalog_entity_id: None, deployment_version: None };
         assert!(continues_after_run(&run("completed", Some("verified_noop"))));
         assert!(continues_after_run(&run("failed", Some("verified_noop"))));
         assert!(continues_after_run(&run("failed", Some("failed"))));
@@ -4898,7 +5379,7 @@ mod tests {
                 // stand-in answers the honest "no recovery work" list, not the catch-all map.
                 return json(StatusCode::OK, serde_json::json!([]));
             }
-            if path == "/repos/r/agent-runs/run-1" { return json(StatusCode::OK, serde_json::json!({"status": "created"})); }
+            if path == "/repos/r/agent-runs/run-1" { return json(StatusCode::OK, serde_json::json!({"status": "created", "deployment_catalog_entity_id": "dep", "deployment_version": 1})); }
             if path.ends_with("/registry-pull-credential") { return json(StatusCode::NO_CONTENT, serde_json::Value::Null); }
             if path == "/product-process-executions/cancelling-work" || path.ends_with("/product-process-executions/pausing") {
                 return json(StatusCode::OK, serde_json::json!([]));
@@ -6815,11 +7296,28 @@ mod tests {
             lease_owner: None, process: None,
             next_reconcile_at: None, retry_at: None,
         };
-        let selection = persisted_profile_selection(&catalog, &intent).unwrap();
+        let selection = persisted_profile_selection(&catalog, &intent, Some(&("model".into(), 1))).unwrap();
         assert_eq!(selection.profile.id, "rust");
         assert_eq!(selection.profile.version, 3);
         assert_eq!(selection.deployment.model_id, "model");
         assert_eq!(selection.deployment.credential_ref.name, "model-credentials");
+
+        // REQ-ECI-004: a runtime that now points elsewhere is a mismatch, not
+        // a new deployment for an already started chain.
+        let mismatch = persisted_profile_selection(&catalog, &intent, Some(&("other".into(), 2))).unwrap_err().to_string();
+        assert!(mismatch.contains("pinned to deployment other@2"), "{mismatch}");
+        assert!(mismatch.contains("model@1"), "{mismatch}");
+    }
+
+    /// REQ-ECI-004 / ECI-R4: only a recorded deployment pair is reused for a
+    /// started chain; a missing or partial explanation is not guessed.
+    #[test]
+    fn deployment_from_explanation_reads_only_a_recorded_pair() {
+        let recorded = serde_json::json!({"selected": {"deployment_id": "model", "deployment_version": 2}});
+        assert_eq!(deployment_from_explanation(Some(&recorded)), Some(("model".into(), 2)));
+        assert_eq!(deployment_from_explanation(None), None);
+        assert_eq!(deployment_from_explanation(Some(&serde_json::json!({"selected": {}}))), None);
+        assert_eq!(deployment_from_explanation(Some(&serde_json::json!({"selected": {"deployment_id": "model"}}))), None);
     }
 
     #[test]
