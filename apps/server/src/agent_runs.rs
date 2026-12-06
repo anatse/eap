@@ -46,6 +46,11 @@ pub struct AgentRunResponse {
     pub agent_identity_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_catalog_entity_id: Option<Uuid>,
+    /// REQ-ECI-004: the deployment version the run was created with, so a
+    /// retry/recovery can prove it continues the same configuration instead of
+    /// re-resolving a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_version: Option<i32>,
     pub gateway_mode: String,
     pub status: &'static str,
     pub context_pack_id: Option<Uuid>,
@@ -164,6 +169,7 @@ impl From<AgentRun> for AgentRunResponse {
             profile_version: run.profile_version,
             agent_identity_id: None,
             deployment_catalog_entity_id: run.deployment_catalog_entity_id,
+            deployment_version: run.deployment_version,
             gateway_mode: run.gateway_mode,
             status: run.status.as_str(),
             context_pack_id: run.context_pack_id,
@@ -1362,6 +1368,34 @@ pub async fn admit_deployment_model_request(
         }
         Err(error) => return error_response(error),
     };
+    // REQ-ECI-003/004: the run continues the deployment version it was
+    // created with. A newer catalog version must not silently change the
+    // executor's model or quota, nor the advisor's. The Worker and the
+    // gateway both admit here; an advisor call keeps the advisor pin.
+    let (advisor_id, advisor_version): (Option<Uuid>, Option<i32>) = match sqlx::query_as(
+        "SELECT advisor_deployment_catalog_entity_id, advisor_deployment_version FROM agent_run WHERE id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(&state.db_pool)
+    .await
+    {
+        Ok(pin) => pin,
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    };
+    let pinned_version = match request.deployment_catalog_entity_id {
+        None => run.deployment_version,
+        Some(id) if Some(id) == run.deployment_catalog_entity_id => run.deployment_version,
+        Some(id) if Some(id) == advisor_id => advisor_version,
+        Some(_) => None,
+    };
+    if let Some(pinned) = pinned_version
+        && deployment.version != pinned
+    {
+        return error_response(Error::Conflict(format!(
+            "agent run is pinned to deployment {deployment_id} version {pinned}, but the catalog now has version {}; refusing to change the execution configuration",
+            deployment.version
+        )));
+    }
     let outcome = match model_core::admit(
         state.model_ledger.as_ref(),
         &model_core::DeploymentSettings::from_body(&deployment.body),

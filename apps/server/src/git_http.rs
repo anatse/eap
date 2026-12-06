@@ -178,6 +178,18 @@ pub async fn handler(
         None
     };
 
+    let ref_lock = if is_write_operation(&method, remainder) {
+        match metadata::ref_lock::acquire(&state.db_pool, repo_id.as_uuid()).await {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                tracing::error!(error = %error, repo_id = %repo_id, "failed to acquire repository ref lock");
+                return (StatusCode::SERVICE_UNAVAILABLE, "cannot serialize repository ref update").into_response();
+            }
+        }
+    } else {
+        None
+    };
+
     // Finding 4 (2026-07-29): a push can run well past `LEASE_TTL` on a
     // large repo or a saturated shared filesystem (exactly the environment
     // §4.9/§9 #1 name), and the TTL exists for crash recovery, not as a
@@ -249,6 +261,7 @@ pub async fn handler(
         },
     )
     .await;
+    drop(ref_lock);
 
     if let Some(task) = renew_task {
         task.abort();

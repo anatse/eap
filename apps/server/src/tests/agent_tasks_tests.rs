@@ -1009,3 +1009,38 @@ async fn the_task_diagnostics_projection_carries_the_human_recovery_with_its_sta
         assert!(handoff["truncated"]["original_bytes"].as_u64().unwrap() > big.len() as u64, "the size before the cut is reported: {handoff}");
         assert!(diff.starts_with("--- /dev/null"), "the cut keeps the head of the diff: {diff}");
     }
+
+/// REQ-ECI-001/005 (ECI-R1): the MCP create path cannot add an execution pin
+/// for an agent either. A human may still create a pinned task.
+#[tokio::test]
+async fn an_agent_cannot_create_a_task_with_an_execution_pin_over_mcp() {
+    let fixture = proposal_fixture(false).await;
+    let repo = fixture.repo_id.as_uuid();
+    let call = |token: String, args: serde_json::Value| {
+        let app = fixture.app.clone();
+        async move {
+            let session = mcp_initialize(&app).await;
+            mcp_call_tool(&app, &session, Some(&token), "create_task", args).await
+        }
+    };
+    let is_error = |reply: &serde_json::Value| reply["error"].is_object() || reply["result"]["isError"] == serde_json::json!(true);
+
+    let refused = call(fixture.agent_bearer.clone(), serde_json::json!({
+        "repo_id": repo, "title": "agent pinned task",
+        "skill_tags": ["coding", "product-process-profile:bench@7"]
+    })).await;
+    assert!(is_error(&refused), "an agent adding a pin over MCP must be refused: {refused}");
+    assert!(refused.to_string().contains("execution pin"), "{refused}");
+
+    let normal = call(fixture.agent_bearer.clone(), serde_json::json!({
+        "repo_id": repo, "title": "agent ordinary task", "skill_tags": ["coding", "docs"]
+    })).await;
+    assert!(!is_error(&normal), "ordinary tags still work over MCP: {normal}");
+
+    let human = format!("Bearer {}", auth::pat::create(&fixture.pool, &fixture.subject, "pin operator", None).await.unwrap().token);
+    let created = call(human, serde_json::json!({
+        "repo_id": repo, "title": "human pinned task",
+        "skill_tags": ["coding", "product-process-profile:bench@7"]
+    })).await;
+    assert!(!is_error(&created), "a person may create a pinned task over MCP: {created}");
+}

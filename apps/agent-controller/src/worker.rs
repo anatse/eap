@@ -7301,15 +7301,20 @@ mod tests {
             .join("../../evidence/fixtures")
             .join(format!("coding-restored-{unique}"));
         fs::create_dir_all(workspace.join("src")).unwrap();
-        fs::write(workspace.join("src/lib.rs"), "pub fn restored() -> bool { true }\n").unwrap();
+        fs::write(workspace.join("src/lib.rs"), "pub fn restored() -> bool { false }\n").unwrap();
         for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "restored"]] {
+            assert!(StdCommand::new("git").args(args).current_dir(&workspace).status().unwrap().success(), "git {args:?}");
+        }
+        let base = String::from_utf8(StdCommand::new("git").args(["rev-parse", "HEAD"]).current_dir(&workspace).output().unwrap().stdout).unwrap().trim().to_owned();
+        fs::write(workspace.join("src/lib.rs"), "pub fn restored() -> bool { true }\n").unwrap();
+        for args in [&["add", "-A"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "restored workspace"]] {
             assert!(StdCommand::new("git").args(args).current_dir(&workspace).status().unwrap().success(), "git {args:?}");
         }
         let best = json!({
             "checkpoint": {
                 "id": "restored", "run_id": "parent-run",
                 "manifest": {
-                    "repository": { "source_sha": "0".repeat(40) },
+                    "repository": { "source_sha": base },
                     "process_state": {
                         "schema": 2,
                         "process": { "id": "coding", "version": 1 },

@@ -4,15 +4,55 @@
 use crate::*;
 
 impl AgentGateway {
+    async fn ensure_workspace_target_continuous(&self, spec_change_id: Uuid, repo_id: RepoId) -> Result<(), McpError> {
+        let snapshot: Option<(String, Option<String>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT base_sha, target_ref, binding_generation_id FROM spec_change_snapshot WHERE spec_change_id = $1 AND repo_id = $2",
+        )
+        .bind(spec_change_id).bind(repo_id.as_uuid()).fetch_optional(&self.db_pool).await
+        .map_err(|error| McpError::internal_error(format!("failed to read workspace target snapshot: {error}"), None))?;
+        let Some((base_sha, Some(target_ref), generation_id)) = snapshot else { return Ok(()); };
+        if let Some(generation_id) = generation_id {
+            let continuity: Option<String> = sqlx::query_scalar("SELECT continuity FROM system_line_binding_generation WHERE id = $1")
+                .bind(generation_id).fetch_optional(&self.db_pool).await
+                .map_err(|error| McpError::internal_error(format!("failed to inspect workspace target generation: {error}"), None))?;
+            if continuity.as_deref() != Some("CONTINUOUS") {
+                return Err(McpError::invalid_request(format!("pinned target {target_ref:?} in repository {repo_id} has broken continuity; owner confirmation is required"), None));
+            }
+        }
+        let refs = self.git_backend.list_refs(repo_id).await
+            .map_err(|error| McpError::internal_error(format!("failed to inspect pinned target in repository {repo_id}: {error}"), None))?;
+        let target = refs.iter().find(|reference| reference.name == target_ref)
+            .ok_or_else(|| McpError::invalid_request(format!("pinned target {target_ref:?} is missing in repository {repo_id}"), None))?;
+        let baseline = common::Oid::new(base_sha)
+            .map_err(|_| McpError::internal_error(format!("workspace baseline for repository {repo_id} is not a valid oid"), None))?;
+        if target.target != baseline {
+            let merge_base = self.git_backend.merge_base(repo_id, baseline.clone(), target.target.clone(), None).await
+                .map_err(|error| McpError::invalid_request(format!("cannot prove continuity of pinned target {target_ref:?} in repository {repo_id}: {error}"), None))?;
+            if merge_base != baseline {
+                return Err(McpError::invalid_request(format!("pinned target {target_ref:?} in repository {repo_id} moved outside the snapshotted history; confirm a new target before writing"), None));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn create_or_resume_workspace_branch(&self, claims: &Claims, workspace_id: Uuid, repo_id: RepoId, branch_name: &str, baseline_sha: Option<&str>) -> Result<(), McpError> {
         self.authorize_tool(claims, repo_id, Action::Write, "create_workspace", None).await?;
         let Some(baseline_sha) = baseline_sha else { return Err(McpError::invalid_request(format!("repository {repo_id} has no immutable snapshot baseline"), None)); };
         let baseline = common::Oid::new(baseline_sha.to_string()).map_err(|_| McpError::invalid_request(format!("snapshot baseline for repository {repo_id} is not a valid oid"), None))?;
         let ref_name = format!("refs/heads/{branch_name}");
         let refs = self.git_backend.list_refs(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to inspect repository {repo_id} refs: {e}"), None))?;
+        let recorded_status: Option<String> = sqlx::query_scalar("SELECT status FROM agent_workspace_repository WHERE workspace_id = $1 AND repo_id = $2")
+            .bind(workspace_id).bind(repo_id.as_uuid()).fetch_optional(&self.db_pool).await
+            .map_err(|error| McpError::internal_error(format!("failed to inspect workspace branch ownership: {error}"), None))?;
         if let Some(existing) = refs.iter().find(|reference| reference.name == ref_name) {
-            if existing.target == baseline { self.mark_workspace_branch_created(workspace_id, repo_id, baseline_sha).await?; return Ok(()); }
+            if existing.target == baseline || recorded_status.as_deref() == Some("CREATED") {
+                if recorded_status.as_deref() != Some("CREATED") { self.mark_workspace_branch_created(workspace_id, repo_id, baseline_sha).await?; }
+                return Ok(());
+            }
             return Err(McpError::invalid_request(format!("branch {branch_name:?} already exists at a different commit in repository {repo_id}"), None));
+        }
+        if recorded_status.as_deref() == Some("CREATED") {
+            return Err(McpError::invalid_request(format!("recorded workspace branch {branch_name:?} is missing in repository {repo_id}; refusing to recreate it"), None));
         }
         let zero = common::Oid::new("0".repeat(40)).expect("zero oid is valid");
         match self.git_backend.update_ref(repo_id, &ref_name, zero, baseline.clone()).await {
@@ -89,9 +129,9 @@ impl AgentGateway {
             .get(params.agent_run_id)
             .await
             .map_err(Self::map_agent_run_error)?;
-        let (repository_change_id, branch_name, _baseline_sha, branch_status):
-            (Uuid, String, Option<String>, String) = sqlx::query_as(
-                "SELECT awr.repository_change_id, awr.branch_name, awr.baseline_sha, awr.status
+        let (repository_change_id, branch_name, _baseline_sha, branch_status, spec_change_id):
+            (Uuid, String, Option<String>, String, Uuid) = sqlx::query_as(
+                "SELECT awr.repository_change_id, awr.branch_name, awr.baseline_sha, awr.status, aw.spec_change_id
                  FROM agent_workspace_repository awr
                  JOIN agent_workspace aw ON aw.id = awr.workspace_id
                  WHERE awr.workspace_id = $1 AND awr.repo_id = $2 AND aw.created_by = $3",
@@ -119,6 +159,9 @@ impl AgentGateway {
                 None,
             ));
         }
+        let _ref_lock = metadata::ref_lock::acquire(&self.db_pool, repo_id.as_uuid()).await
+            .map_err(|error| McpError::internal_error(format!("failed to lock repository {repo_id} refs: {error}"), None))?;
+        self.ensure_workspace_target_continuous(spec_change_id, repo_id).await?;
         if run.repository_change_id != Some(repository_change_id) {
             return Err(McpError::invalid_request(
                 "agent run is not assigned to this workspace repository change",
@@ -317,28 +360,77 @@ impl AgentGateway {
     }
 
     pub(crate) async fn create_workspace_impl(&self, params: CreateWorkspaceParams, parts: http::request::Parts) -> Result<Json<CreateWorkspaceOutput>, McpError> {
-        let claims = self.authenticate(&parts).await?;
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         self.authorize_system_tool(&claims, params.system_id, Action::Write, "create_workspace").await?;
         validate_workspace_component(&params.workspace_key, "workspace_key")?;
         let branch_prefix = params.branch_prefix.unwrap_or_else(|| "agent/workspace".to_string());
         validate_workspace_branch_prefix(&branch_prefix)?;
-        if self.spec.get_change(params.system_id, &params.slug).await.map_err(|e| McpError::internal_error(format!("failed to read spec change: {e}"), None))?.is_none() {
-            return Err(McpError::invalid_request(format!("no spec change {:?} exists", params.slug), None));
+        let line_key = match params.line_key.as_deref() {
+            Some(line_key) => line_key.to_owned(),
+            None => sqlx::query_scalar::<_, Option<String>>(
+                "SELECT selected.line_key FROM spec_change c \
+                 LEFT JOIN system_line selected ON selected.id = c.active_target_line_id \
+                 WHERE c.system_id = $1 AND c.slug = $2 \
+                   AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy')",
+            )
+            .bind(params.system_id).bind(&params.slug).fetch_optional(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve workspace target line: {e}"), None))?
+            .flatten().unwrap_or_else(|| "legacy".to_string()),
+        };
+        if line_key != "legacy" && line_key != "main" && (!line_key.starts_with("refs/heads/") || line_key.len() == "refs/heads/".len()) {
+            return Err(McpError::invalid_request("line_key must be main, legacy, or a full refs/heads/... name", None));
         }
-        let (spec_change_id, historical_state, line_id, active_target): (Uuid, String, Uuid, Option<Uuid>) = sqlx::query_as("SELECT c.id, c.historical_target_state, c.line_id, c.active_target_line_id FROM spec_change c WHERE c.system_id = $1 AND c.slug = $2 AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy')")
-            .bind(params.system_id).bind(&params.slug).fetch_one(&self.db_pool).await
-            .map_err(|e| McpError::internal_error(format!("failed to resolve spec change identity: {e}"), None))?;
-        if (historical_state == "UNCERTAIN" && active_target != Some(line_id)) || active_target.is_some_and(|target| target != line_id) {
-            return Err(McpError::invalid_request("workspace creation is blocked until the change target is owner-confirmed for the legacy workflow", None));
+        let line_id: Uuid = sqlx::query_scalar("SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2")
+            .bind(params.system_id).bind(&line_key).fetch_optional(&self.db_pool).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve workspace line: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("no development line {line_key:?} exists"), None))?;
+        let change: Option<(Uuid, String, Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT c.id, c.historical_target_state, c.line_id, c.active_target_line_id \
+             FROM spec_change c WHERE c.system_id = $1 AND c.slug = $2 AND ( \
+                 c.line_id = $3 OR (c.active_target_line_id = $3 \
+                   AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') \
+                   AND NOT EXISTS (SELECT 1 FROM spec_change selected \
+                                   WHERE selected.system_id = $1 AND selected.slug = $2 \
+                                     AND selected.line_id = $3)))",
+        )
+        .bind(params.system_id).bind(&params.slug).bind(line_id).fetch_optional(&self.db_pool).await
+        .map_err(|e| McpError::internal_error(format!("failed to resolve workspace change identity: {e}"), None))?;
+        let (spec_change_id, historical_state, original_line_id, active_target) = change
+            .ok_or_else(|| McpError::invalid_request(format!("no spec change {:?} exists on line {line_key:?}", params.slug), None))?;
+        if (historical_state == "UNCERTAIN" && active_target != Some(line_id)) || active_target.is_some_and(|target| target != line_id && target != original_line_id) {
+            return Err(McpError::invalid_request("workspace creation is blocked until the change target is owner-confirmed for the selected line", None));
         }
-        let repository_changes = self.spec.list_repository_changes(params.system_id, &params.slug).await
+        let repository_changes = self.spec.list_repository_changes_for_line(params.system_id, &line_key, &params.slug).await
             .map_err(|e| McpError::internal_error(format!("failed to read workspace scope: {e}"), None))?;
         if repository_changes.is_empty() {
             return Err(McpError::invalid_request("this change has no implementation repositories in scope", None));
         }
-        let snapshots = self.spec.list_change_snapshots(params.system_id, &params.slug).await
+        for repository_change in &repository_changes {
+            self.authorize_tool(&claims, repository_change.repo_id, Action::Write, "create_workspace", None).await?;
+        }
+        let mut locked_repositories: Vec<Uuid> = repository_changes.iter().map(|change| change.repo_id.as_uuid()).collect();
+        locked_repositories.sort_unstable();
+        locked_repositories.dedup();
+        let mut _ref_locks = Vec::with_capacity(locked_repositories.len());
+        for repo_id in locked_repositories {
+            _ref_locks.push(metadata::ref_lock::acquire(&self.db_pool, repo_id).await
+                .map_err(|error| McpError::internal_error(format!("failed to lock repository {repo_id} refs: {error}"), None))?);
+        }
+        let mut snapshots = self.spec.list_change_snapshots_for_line(params.system_id, &line_key, &params.slug).await
             .map_err(|e| McpError::internal_error(format!("failed to read workspace snapshots: {e}"), None))?;
-        let baselines: HashMap<Uuid, String> = snapshots.into_iter().map(|snapshot| (snapshot.repo_id.as_uuid(), snapshot.base_sha)).collect();
+        if snapshots.is_empty() {
+            let snapshot_params = SpecChangeSnapshotParams { system_id: params.system_id, slug: params.slug.clone(), line_key: Some(line_key.clone()) };
+            let inputs = self.spec_change_snapshot_inputs(&snapshot_params, &parts, &claims, kind, Action::Write, "create_workspace").await?;
+            snapshots = self.spec.create_change_snapshot(params.system_id, &line_key, &params.slug, &inputs).await
+                .map_err(|error| McpError::invalid_request(format!("failed to pin workspace snapshot: {error}"), None))?;
+        }
+        let baselines: HashMap<Uuid, (String, Option<String>)> = snapshots.into_iter().map(|snapshot| (snapshot.repo_id.as_uuid(), (snapshot.base_sha, snapshot.target_ref))).collect();
+        if repository_changes.iter().any(|change| !baselines.contains_key(&change.repo_id.as_uuid())) {
+            return Err(McpError::invalid_request("workspace snapshot does not cover every repository in the change scope", None));
+        }
+        for repository_change in &repository_changes {
+            self.ensure_workspace_target_continuous(spec_change_id, repository_change.repo_id).await?;
+        }
         let workspace_id: Uuid = sqlx::query_scalar(
             "INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) \
              VALUES ($1, $2, $3, $4, $5, 'CREATING', $6) \
@@ -350,18 +442,21 @@ impl AgentGateway {
         if stored_prefix != branch_prefix {
             return Err(McpError::invalid_request(format!("workspace_key {:?} already belongs to a workspace with branch_prefix {:?}", params.workspace_key, stored_prefix), None));
         }
-        let branch_name = format!("{stored_prefix}/{}/{}", params.slug, params.workspace_key);
+        let branch_name = format!("{stored_prefix}/{}/{workspace_id}", params.slug);
         for repository_change in &repository_changes {
             sqlx::query(
                 "INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, baseline_sha, status) \
                  VALUES ($1, $2, $3, $4, $5, 'PENDING') \
                  ON CONFLICT (workspace_id, repo_id) DO UPDATE SET baseline_sha = COALESCE(agent_workspace_repository.baseline_sha, EXCLUDED.baseline_sha), updated_at = now()",
-            ).bind(workspace_id).bind(repository_change.id).bind(repository_change.repo_id.as_uuid()).bind(&branch_name).bind(baselines.get(&repository_change.repo_id.as_uuid()))
+            ).bind(workspace_id).bind(repository_change.id).bind(repository_change.repo_id.as_uuid()).bind(&branch_name).bind(baselines.get(&repository_change.repo_id.as_uuid()).map(|(sha, _)| sha))
                 .execute(&self.db_pool).await.map_err(|e| McpError::internal_error(format!("failed to record workspace repository: {e}"), None))?;
         }
         for repository_change in &repository_changes {
+            let branch_name: String = sqlx::query_scalar("SELECT branch_name FROM agent_workspace_repository WHERE workspace_id = $1 AND repo_id = $2")
+                .bind(workspace_id).bind(repository_change.repo_id.as_uuid()).fetch_one(&self.db_pool).await
+                .map_err(|error| McpError::internal_error(format!("failed to resolve workspace branch name: {error}"), None))?;
             let repo_id = repository_change.repo_id;
-            let baseline = baselines.get(&repo_id.as_uuid()).cloned();
+            let baseline = baselines.get(&repo_id.as_uuid()).map(|(sha, _)| sha.clone());
             if let Err(error) = self.create_or_resume_workspace_branch(&claims, workspace_id, repo_id, &branch_name, baseline.as_deref()).await {
                 self.record_workspace_branch_failure(workspace_id, repo_id, &error).await?;
             }

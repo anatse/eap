@@ -261,3 +261,46 @@ Coding-стадия worker MUST предоставлять bounded инстру�
 #### Scenario: Выдача scope с чужим или несуществующим подключением
 - **WHEN** человек выдаёт грант, scope которого ссылается на подключение чужой организации, отсутствующее подключение или отсутствующую версию
 - **THEN** выдача отвергается с причиной, и ни один вызов по этому гранту не становится возможен
+
+### Requirement: Human approval продолжает исполнение через существующий checkpoint recovery
+<!-- id: REQ-MAR-021 -->
+После регистрации человеческого approval для `human_gate`/`escalate` evaluation платформа MUST попытаться продолжить исполнение через существующий механизм checkpoint recovery (`agent-checkpoint-recovery` → `resume_checkpoint`), не создавая параллельный continuation protocol и не требуя второго подтверждения при достаточных условиях. Продолжение MUST быть идемпотентным: повторный approval или повторный вызов не создаёт второй recovery event, второй continuation Run или второй Job. Approval и recovery-запрос MUST фиксироваться согласованно, чтобы сбой после регистрации approval не терял разрешённое продолжение.
+
+Перед запросом continuation платформа MUST проверить: Run ждёт человека (`waiting_human`); approval относится к конкретному action и `facts_hash`; есть опубликованный, не истёкший checkpoint с `task_prompt`; execution configuration соответствует S3 (закреплённые profile/deployment и версии доступны и ready); остаток deployment-бюджета допускает продолжение; задача не завершена и не отменена; нет конкурирующего исполнения. Fencing, ownership и CAS существующего recovery MUST оставаться единственным арбитром гонки. Continuation Run MUST наследовать закреплённые `deployment_version` и advisor pins, а также attempts и budget, и MUST NOT повторять подтверждённые side effects.
+
+Если безопасное продолжение невозможно, approval MUST сохраняться, одобренная evaluation MUST NOT снова показываться как pending, новая attempt MUST NOT запускаться автоматически, а причина блокировки и допустимое Owner Action MUST быть видимы. Отозванные полномочия MUST NOT восстанавливаться; использованный бюджет MUST NOT обнуляться; приблизительная deployment quota MUST NOT выдаваться за строгую гарантию. Существующие checkpoint, fencing, authorization, acceptance и human-only merge gates MUST сохраняться.
+
+#### Scenario: Approval запускает существующий recovery один раз
+- **WHEN** человек одобряет evaluation у Run в `waiting_human`, есть подходящий опубликованный checkpoint, конфигурация и бюджет достаточны
+- **THEN** платформа запрашивает один `agent-checkpoint-recovery` для этого checkpoint
+- **AND** повторный approval не создаёт второй запрос, Run или Job
+
+#### Scenario: Нет пригодного checkpoint
+- **WHEN** approval зарегистрирован, но опубликованного совместимого checkpoint нет
+- **THEN** approval сохраняется, новая attempt не стартует, а причина и Owner Action видимы
+- **AND** evaluation не показывается снова как pending
+
+#### Scenario: Конфигурация изменилась
+- **WHEN** закреплённые profile/deployment или их версии больше не доступны либо не ready
+- **THEN** continuation блокируется с причиной, без подбора другой конфигурации
+
+#### Scenario: Бюджет или attempts исчерпаны
+- **WHEN** оставшийся deployment-бюджет не допускает продолжение или ограничение attempts не позволяет новую попытку
+- **THEN** continuation не запускается, approval сохраняется, использованный бюджет не обнуляется
+
+#### Scenario: Полномочия отозваны
+- **WHEN** полномочия исполнителя или человека отозваны после approval
+- **THEN** continuation отклоняется действующей authorization-проверкой, а не пином или approval
+
+#### Scenario: Два controller одновременно
+- **WHEN** два controller получают один recovery event
+- **THEN** существующий fence/CAS допускает ровно один continuation Run и Job
+
+#### Scenario: Потерян ответ после approval
+- **WHEN** ответ API потерян после фиксации approval
+- **THEN** повтор возвращает то же approval и не создаёт второй recovery event
+- **AND** подтверждённый side effect не повторяется
+
+#### Scenario: UI различает состояния
+- **WHEN** approval зарегистрирован, continuation запрошен, исполнение возобновлено или заблокировано
+- **THEN** UI показывает соответствующее состояние и конкретную причину блокировки

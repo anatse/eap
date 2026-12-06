@@ -83,13 +83,24 @@ impl CatalogHandle {
     }
 
     pub fn status(&self) -> CatalogStatus {
+        self.snapshot().1
+    }
+
+    /// REQ-ECI-002: the catalog and the status that describes that very
+    /// snapshot, read under one lock. A dispatch that read them separately
+    /// could pair one catalog with another snapshot's ETag/source and mistake
+    /// an unconfirmed snapshot for a confirmed one.
+    pub fn snapshot(&self) -> (Option<DispatchCatalog>, CatalogStatus) {
         let state = self.0.read().unwrap();
-        CatalogStatus {
-            source: state.source.unwrap_or(CatalogSource::Env),
-            etag: state.etag.clone(),
-            age: state.confirmed_at.map(|at| at.elapsed()),
-            error: state.error.clone(),
-        }
+        (
+            state.catalog.clone(),
+            CatalogStatus {
+                source: state.source.unwrap_or(CatalogSource::Env),
+                etag: state.etag.clone(),
+                age: state.confirmed_at.map(|at| at.elapsed()),
+                error: state.error.clone(),
+            },
+        )
     }
 
     /// Folds one poll's outcome into the state.
@@ -363,5 +374,25 @@ mod tests {
         assert_eq!(status.source, CatalogSource::LastGood);
         assert!(status.error.unwrap().contains("500"));
         assert_eq!(handle.current().unwrap().deployments.len(), 5);
+    }
+
+    /// REQ-ECI-002: a dispatch reads the catalog and the status of that very
+    /// snapshot together. The ETag/source never describe another snapshot.
+    #[test]
+    fn snapshot_returns_the_catalog_and_its_own_status_together() {
+        let handle = handle_with_env();
+        handle.apply(Ok(Fetched::Catalog { body: catalog_json(2), etag: Some("\"v1\"".into()) }));
+        let (catalog, status) = handle.snapshot();
+        assert_eq!(catalog.unwrap().deployments.len(), 2);
+        assert_eq!((status.source, status.etag.as_deref(), status.error), (CatalogSource::Platform, Some("\"v1\""), None));
+
+        handle.apply(Err(anyhow::anyhow!("down")));
+        let (catalog, status) = handle.snapshot();
+        assert_eq!(catalog.unwrap().deployments.len(), 2, "the last good catalog stays in use");
+        assert_eq!((status.source, status.error.as_deref()), (CatalogSource::LastGood, Some("down")));
+
+        handle.apply(Ok(Fetched::NotModified));
+        let (_, status) = handle.snapshot();
+        assert_eq!((status.source, status.error), (CatalogSource::Platform, None), "304 reconfirms the same snapshot");
     }
 }
