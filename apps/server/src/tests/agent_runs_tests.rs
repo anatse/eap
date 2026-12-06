@@ -1220,3 +1220,64 @@ use super::*;
         assert!(ev["approval_id"].is_string(), "the recorded approval must be surfaced: {ev}");
         assert_eq!(ev["approved_by"], "human", "{ev}");
     }
+
+/// REQ-MAR-021 (S2): a human approval continues a waiting run through the
+/// existing checkpoint recovery once. Repeated approval returns the recorded
+/// outcome and does not request a second recovery.
+#[tokio::test]
+async fn a_human_approval_requests_the_existing_checkpoint_recovery_once() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+    let pool = state.db_pool.clone();
+    let org_id = common::OrgId::generate();
+    state.organizations.create_organization(org_id, None, "S2 org", common::OrgSlug::new(format!("s2_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+    bind_and_invalidate(&state, org_id, "s2-human", metadata::Role::Developer, metadata::Effect::Allow).await;
+    bind_and_invalidate(&state, org_id, "s2-agent", metadata::Role::Developer, metadata::Effect::Allow).await;
+    let repo_id = create_repo_in_org(&state, org_id, &format!("s2-{}", Uuid::new_v4().simple())).await;
+
+    let deployment_id = Uuid::new_v4();
+    let profile_id = Uuid::new_v4();
+    for (id, kind, slug, body) in [
+        (deployment_id, "deployment", "s2-model", serde_json::json!({"enabled": true})),
+        (profile_id, "profile", "s2-profile", serde_json::json!({"ready": true})),
+    ] {
+        sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, $3, $4, 1, 'test')")
+            .bind(id).bind(org_id.as_uuid()).bind(kind).bind(slug).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 1, $2, 'test')")
+            .bind(id).bind(body).execute(&pool).await.unwrap();
+    }
+
+    let task_id = Uuid::new_v4();
+    state.agent_tasks.create(task_id, repo_id, "S2 task", "work", metadata::AgentTaskPriority::Normal, "s2-agent", None, None, &[]).await.unwrap();
+    let run_id = Uuid::new_v4();
+    state.agent_runs.create(metadata::NewAgentRun {
+        id: run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: Some(task_id), repository_change_id: None, parent_run_id: None,
+        subject: "s2-agent".into(), token_kind: "agent".into(), harness: "test".into(), provider: Some("s2-provider".into()), model_id: Some("m".into()),
+        profile_id: Some(profile_id.to_string()), profile_version: Some(1), deployment_id: Some("s2-model".into()),
+        deployment_catalog_entity_id: Some(deployment_id), deployment_version: Some(1),
+        model_secret_store: Some("platform".into()), model_secret_name: Some("s2-key".into()), model_secret_version: Some(1),
+    }).await.unwrap();
+    sqlx::query("UPDATE agent_run SET status = 'waiting_human' WHERE id = $1").bind(run_id).execute(&pool).await.unwrap();
+    let evaluation_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO agent_run_policy_evaluation (id, agent_run_id, action, verdict, policy_version, risk_class, facts, decision, reason, requested_paths, facts_hash) VALUES ($1, $2, 'propose_file_change', 'human_gate', 'v1', 'HIGH', '{}', '{}', 'needs approval', '{}', 'hash')")
+        .bind(evaluation_id).bind(run_id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO agent_checkpoint (id, run_id, task_id, schema_version, state, manifest, manifest_hash, expires_at) VALUES ($1, $2, $3, 1, 'PUBLISHED', '{\"task_prompt\":\"continue\"}', 'h', now() + interval '1 hour')")
+        .bind(Uuid::new_v4()).bind(run_id).bind(task_id).execute(&pool).await.unwrap();
+
+    let app = build_app(state);
+    let human = authenticated_as(&pool, "s2-human").await;
+    let path = format!("/repos/{}/agent-runs/{run_id}/policy-approvals", repo_id.as_uuid());
+    let (status, first) = post_json_as(&app, Some(&human), &path, serde_json::json!({"policy_evaluation_id": evaluation_id})).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["continuation"]["status"], "requested", "{first}");
+    let once: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE topic = 'agent-checkpoint-recovery' AND event_key LIKE $1")
+        .bind(format!("{run_id}:%")).fetch_one(&pool).await.unwrap();
+    assert_eq!(once, 1, "exactly one recovery intent");
+
+    let (status, again) = post_json_as(&app, Some(&human), &path, serde_json::json!({"policy_evaluation_id": evaluation_id})).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["continuation"]["status"], "requested", "{again}");
+    let twice: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE topic = 'agent-checkpoint-recovery' AND event_key LIKE $1")
+        .bind(format!("{run_id}:%")).fetch_one(&pool).await.unwrap();
+    assert_eq!(twice, 1, "a repeated approval does not request a second continuation");
+}
