@@ -87,9 +87,10 @@
       "serviceAccountsEnabled": false,
       "redirectUris": [
         "http://127.0.0.1:4180/oauth2/callback",
-        "http://127.0.0.1:5173/oauth2/callback"
+        "http://127.0.0.1:5173/oauth2/callback",
+        "https://127.0.0.1:4443/oauth2/callback"
       ],
-      "webOrigins": ["http://127.0.0.1:4180", "http://127.0.0.1:5173"],
+      "webOrigins": ["http://127.0.0.1:4180", "http://127.0.0.1:5173", "https://127.0.0.1:4443"],
       "defaultClientScopes": ["platform-api-audience", "basic"],
       "attributes": {
         "pkce.code.challenge.method": "S256"
