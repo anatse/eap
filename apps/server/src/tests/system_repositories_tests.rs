@@ -306,8 +306,11 @@
                 let (task_id, run_id) = (Uuid::new_v4(), Uuid::new_v4());
                 sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, repository_change_id) VALUES ($1, $2, 'resume profile', $3, $4)")
                     .bind(task_id).bind(repo_id.as_uuid()).bind("resume-profile-alice").bind(repository_change_id).execute(&pool).await.unwrap();
-                sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, subject, token_kind, harness, profile_id, profile_version) VALUES ($1, $2, $3, $4, $5, 'human', 'resume-profile-test', $6, $7)")
-                    .bind(run_id).bind(repo_id.as_uuid()).bind(task_id).bind(repository_change_id).bind("resume-profile-alice").bind(profile.map(|p| p.0)).bind(profile.map(|p| p.1)).execute(&pool).await.unwrap();
+                let advisor_id = Uuid::new_v4();
+                sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
+                    .bind(advisor_id).bind(org_id.as_uuid()).bind(format!("resume-advisor-{}", Uuid::new_v4().simple())).execute(&pool).await.unwrap();
+                sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, repository_change_id, subject, token_kind, harness, profile_id, profile_version, deployment_id, deployment_version, advisor_deployment_catalog_entity_id, advisor_deployment_version, context_mode, model_secret_store, model_secret_name, model_secret_version) VALUES ($1, $2, $3, $4, $5, 'human', 'resume-profile-test', $6, $7, 'resume-model', 2, $8, 3, 'compiled', 'platform', 'resume-key', 1)")
+                    .bind(run_id).bind(repo_id.as_uuid()).bind(task_id).bind(repository_change_id).bind("resume-profile-alice").bind(profile.map(|p| p.0)).bind(profile.map(|p| p.1)).bind(advisor_id).execute(&pool).await.unwrap();
                 let (status, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}/checkpoints"), serde_json::json!({ "task_id": task_id, "schema_version": 1, "manifest": { "next": "verify", "task_prompt": "resume this checkpoint", "repository": { "source_sha": source_sha } }, "artifacts": [{ "path": "bin.dat", "content_base64": base64::engine::general_purpose::STANDARD.encode([0, 255, 1]), "required": true }] })).await;
                 assert_eq!(status, StatusCode::CREATED, "{label}: {created}");
                 let checkpoint_id = created["id"].as_str().unwrap();
@@ -316,6 +319,10 @@
                 let child: Uuid = resumed["run_id"].as_str().unwrap().parse().unwrap();
                 let (child_profile, child_version): (Option<String>, Option<i32>) = sqlx::query_as("SELECT profile_id, profile_version FROM agent_run WHERE id = $1").bind(child).fetch_one(&pool).await.unwrap();
                 assert_eq!((child_profile.as_deref(), child_version), (profile.map(|p| p.0), profile.map(|p| p.1)), "the resumed run {label} carries what its parent pinned");
+                let (child_deployment, child_deployment_version, child_advisor, child_advisor_version, child_context): (Option<String>, Option<i32>, Option<Uuid>, Option<i32>, String) = sqlx::query_as(
+                    "SELECT deployment_id, deployment_version, advisor_deployment_catalog_entity_id, advisor_deployment_version, context_mode FROM agent_run WHERE id = $1",
+                ).bind(child).fetch_one(&pool).await.unwrap();
+                assert_eq!((child_deployment.as_deref(), child_deployment_version, child_advisor, child_advisor_version, child_context.as_str()), (Some("resume-model"), Some(2), Some(advisor_id), Some(3), "compiled"), "the resumed run {label} keeps the effective execution configuration");
                 assert_eq!((resumed["profile_id"].as_str(), resumed["profile_version"].as_i64()), (profile.map(|p| p.0), profile.map(|p| i64::from(p.1))), "and the answer says so, for the controller");
             }
         }

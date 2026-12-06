@@ -501,6 +501,16 @@ pub struct AgentRunPolicyApprovalResponse {
     pub approver_kind: String,
     pub reason: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// REQ-MAR-021: what the platform did with the approved continuation.
+    pub continuation: ApprovalContinuationResponse,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ApprovalContinuationResponse {
+    /// `requested`, `already_requested`, `not_applicable` or `blocked`.
+    pub status: String,
+    pub reason: Option<String>,
+    pub checkpoint_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1212,6 +1222,168 @@ pub async fn list_pending_agent_run_policy_evaluations(
     }
 }
 
+/// REQ-MAR-021: after a human approval, continue through the existing
+/// checkpoint recovery path when it is safe. The durable run event is the
+/// idempotency gate: a repeated approval returns the first outcome instead of
+/// requesting a second continuation.
+async fn approval_continuation(
+    state: &AppState,
+    run: &AgentRun,
+    approval_id: Uuid,
+) -> Result<ApprovalContinuationResponse, Error> {
+    let stored: Option<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT data FROM agent_run_event \
+         WHERE run_id = $1 AND event = 'approval_continuation' AND data->>'approval_id' = $2 \
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(run.id)
+    .bind(approval_id.to_string())
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to read approval continuation: {error}")))?;
+    if let Some((data,)) = stored {
+        return Ok(ApprovalContinuationResponse {
+            status: data.get("status").and_then(serde_json::Value::as_str).unwrap_or("blocked").to_owned(),
+            reason: data.get("reason").and_then(serde_json::Value::as_str).map(str::to_owned),
+            checkpoint_id: data.get("checkpoint_id").and_then(serde_json::Value::as_str).and_then(|id| Uuid::parse_str(id).ok()),
+        });
+    }
+
+    let blocked = |reason: String| ApprovalContinuationResponse {
+        status: "blocked".to_owned(),
+        reason: Some(reason),
+        checkpoint_id: None,
+    };
+    if run.status != AgentRunStatus::WaitingHuman {
+        return Ok(blocked(format!(
+            "Agent Run is {}; approval does not start a new attempt automatically",
+            run.status.as_str()
+        )));
+    }
+    let Some(deployment_id) = run.deployment_catalog_entity_id else {
+        return Ok(blocked("the execution configuration has no recorded deployment".to_owned()));
+    };
+    let Some(run_version) = run.deployment_version else {
+        return Ok(blocked("the execution configuration has no recorded deployment version".to_owned()));
+    };
+    let deployment = state
+        .model_catalog
+        .get(deployment_id)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read the pinned deployment: {error}")))?;
+    if deployment.version != run_version {
+        return Ok(blocked(format!(
+            "the pinned deployment version changed from {run_version} to {}",
+            deployment.version
+        )));
+    }
+    if deployment.body.get("enabled") != Some(&serde_json::Value::Bool(true)) {
+        return Ok(blocked("the pinned deployment is disabled".to_owned()));
+    }
+    if let (Some(profile_id), Some(profile_version)) = (run.profile_id.as_deref(), run.profile_version) {
+        let profile_id = Uuid::parse_str(profile_id)
+            .map_err(|_| Error::Other("the pinned profile identity is not a catalog UUID".to_owned()))?;
+        match state.model_catalog.get_version(profile_id, profile_version).await {
+            Ok(profile) if profile.body.get("ready") == Some(&serde_json::Value::Bool(true)) => {}
+            Ok(_) => return Ok(blocked(format!("the pinned profile version {profile_version} is not ready"))),
+            Err(_) => return Ok(blocked(format!("the pinned profile version {profile_version} is unavailable"))),
+        }
+    } else {
+        return Ok(blocked("the execution configuration has no recorded profile version".to_owned()));
+    }
+    if let Some(task_id) = run.agent_task_id {
+        let task_status: Option<String> = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1")
+            .bind(task_id)
+            .fetch_optional(&state.db_pool)
+            .await
+            .map_err(|error| Error::Other(format!("failed to read the task state: {error}")))?;
+        if !matches!(task_status.as_deref(), Some("open" | "in_progress")) {
+            return Ok(blocked("the task is no longer available for continuation".to_owned()));
+        }
+    } else {
+        return Ok(blocked("the run has no task to continue".to_owned()));
+    }
+    match crate::model_catalog::managed_deployment_budget_available(state, deployment_id).await {
+        Ok(Some(budget)) if !budget.available => {
+            return Ok(blocked("the deployment token budget does not allow continuation".to_owned()));
+        }
+        Ok(_) => {}
+        Err(error) => return Ok(blocked(format!("the deployment budget could not be checked: {error}"))),
+    }
+    let checkpoint_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM agent_checkpoint \
+         WHERE run_id = $1 AND state = 'PUBLISHED' AND expires_at > now() \
+           AND COALESCE(manifest->>'task_prompt', '') <> '' \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(run.id)
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to read the continuation checkpoint: {error}")))?;
+    let Some(checkpoint_id) = checkpoint_id else {
+        return Ok(blocked("no published checkpoint with a task prompt is available".to_owned()));
+    };
+    let competing: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM agent_run WHERE parent_run_id = $1 \
+         AND status IN ('created', 'running', 'waiting_human') LIMIT 1",
+    )
+    .bind(run.id)
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to check for a competing continuation: {error}")))?;
+    if competing.is_some() {
+        return Ok(ApprovalContinuationResponse {
+            status: "already_requested".to_owned(),
+            reason: None,
+            checkpoint_id: Some(checkpoint_id),
+        });
+    }
+    let event = crate::events::AgentCheckpointRecovery {
+        repo_id: run.repo_id.as_uuid().to_string(),
+        run_id: run.id.to_string(),
+        checkpoint_id: checkpoint_id.to_string(),
+    };
+    let payload = serde_json::to_value(event).map_err(|error| Error::Other(error.to_string()))?;
+    crate::outbox::record_event(
+        &state.db_pool,
+        run.repo_id.as_uuid(),
+        crate::events::AGENT_CHECKPOINT_RECOVERY_TOPIC,
+        &format!("{}:{}", run.id, checkpoint_id),
+        &payload,
+    )
+    .await
+    .map_err(|error| Error::Other(format!("failed to request checkpoint recovery: {error}")))?;
+    Ok(ApprovalContinuationResponse {
+        status: "requested".to_owned(),
+        reason: None,
+        checkpoint_id: Some(checkpoint_id),
+    })
+}
+
+async fn record_approval_continuation(
+    state: &AppState,
+    run_id: Uuid,
+    approval_id: Uuid,
+    continuation: &ApprovalContinuationResponse,
+) -> Result<(), Error> {
+    let data = serde_json::json!({
+        "approval_id": approval_id,
+        "status": continuation.status,
+        "reason": continuation.reason,
+        "checkpoint_id": continuation.checkpoint_id,
+    });
+    sqlx::query(
+        "INSERT INTO agent_run_event (run_id, seq, event, data) \
+         SELECT $1, COALESCE(MAX(seq), 0) + 1, 'approval_continuation', $2 FROM agent_run_event WHERE run_id = $1",
+    )
+    .bind(run_id)
+    .bind(&data)
+    .execute(&state.db_pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to record approval continuation: {error}")))?;
+    Ok(())
+}
+
 pub async fn approve_agent_run_policy(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1296,6 +1468,13 @@ pub async fn approve_agent_run_policy(
         Ok(approval) => approval,
         Err(error) => return error_response(Error::Other(format!("failed to read persisted policy approval: {error}"))),
     };
+    let continuation = match approval_continuation(&state, &run, evaluation_id).await {
+        Ok(continuation) => continuation,
+        Err(error) => return error_response(error),
+    };
+    if let Err(error) = record_approval_continuation(&state, run_id, evaluation_id, &continuation).await {
+        return error_response(error);
+    }
     Json(AgentRunPolicyApprovalResponse {
         approval_id: approval.0,
         repo_id: id,
@@ -1307,6 +1486,7 @@ pub async fn approve_agent_run_policy(
         approver_kind: approval.4,
         reason: approval.5,
         created_at: approval.6,
+        continuation,
     }).into_response()
 }
 
