@@ -419,6 +419,27 @@ async fn owner_confirms_an_uncertain_change_on_the_primary_line_without_a_snapsh
     let auth = authenticated_as(&pool, &owner).await;
     let app = build_app(state.clone());
 
+    let repository_change_id: Uuid = sqlx::query_scalar("SELECT id FROM repository_change WHERE spec_change_id = $1 AND repo_id = $2")
+        .bind(change_id).bind(repo_id.as_uuid()).fetch_one(&pool).await.unwrap();
+    let parent_id = Uuid::new_v4();
+    let child_id = Uuid::new_v4();
+    state.merge_requests.create(parent_id, repo_id, "release/2.4", repo_id, "stack/parent", "Parent", "", &owner, false, None).await.unwrap();
+    state.merge_requests.create(child_id, repo_id, "stack/parent", repo_id, "stack/child", "Child", "", &owner, false, Some(parent_id)).await.unwrap();
+    let workspace_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO agent_workspace (id, system_id, spec_change_id, workspace_key, branch_prefix, status, created_by) VALUES ($1, $2, $3, 'historical-stack', 'agent/workspace', 'READY', $4)")
+        .bind(workspace_id).bind(system_id.as_uuid()).bind(change_id).bind(&owner).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO agent_workspace_repository (workspace_id, repository_change_id, repo_id, branch_name, status, merge_request_id, mr_status) VALUES ($1, $2, $3, 'stack/child', 'CREATED', $4, 'OPENED')")
+        .bind(workspace_id).bind(repository_change_id).bind(repo_id.as_uuid()).bind(child_id).execute(&pool).await.unwrap();
+    let (wrong_line_status, _) = post_json_as(&app, Some(&auth), &format!("/systems/{system_id}/spec/changes/legacy-primary/target"),
+        serde_json::json!({"line_key": "main", "reason": "confirm primary line"})).await;
+    assert_eq!(wrong_line_status, StatusCode::CONFLICT, "a stack ending on a release line must not be accepted as master");
+    sqlx::query("UPDATE merge_request SET target_branch = 'master' WHERE id = $1").bind(parent_id).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE merge_request SET stacked_on_mr_id = $1 WHERE id = $2").bind(child_id).bind(parent_id).execute(&pool).await.unwrap();
+    let (cycle_status, _) = post_json_as(&app, Some(&auth), &format!("/systems/{system_id}/spec/changes/legacy-primary/target"),
+        serde_json::json!({"line_key": "main", "reason": "confirm primary line"})).await;
+    assert_eq!(cycle_status, StatusCode::CONFLICT, "a cyclic historical stack must fail closed");
+    sqlx::query("UPDATE merge_request SET stacked_on_mr_id = NULL WHERE id = $1").bind(parent_id).execute(&pool).await.unwrap();
+
     let (status, response) = post_json_as(
         &app,
         Some(&auth),

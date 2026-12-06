@@ -3988,19 +3988,40 @@ impl SpecStore {
     }
 
     pub async fn list_change_merge_request_targets(&self, system_id: Uuid, slug: &str) -> Result<Vec<(RepoId, String)>> {
-        let rows: Vec<(Uuid, String)> = sqlx::query_as(
-            "WITH target_change AS (SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2 AND line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy')) \
-             SELECT DISTINCT mr.target_repo_id, mr.target_branch FROM merge_request mr WHERE mr.id IN ( \
+        type HistoricalTarget = (Uuid, String, Option<Uuid>, bool, bool, bool);
+        let rows: Vec<HistoricalTarget> = sqlx::query_as(
+            "WITH RECURSIVE target_change AS (SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2 AND line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy')), \
+             linked AS (SELECT mr.* FROM merge_request mr WHERE mr.id IN ( \
                  SELECT wr.merge_request_id FROM agent_workspace_repository wr JOIN agent_workspace w ON w.id = wr.workspace_id JOIN target_change c ON c.id = w.spec_change_id WHERE wr.merge_request_id IS NOT NULL \
                  UNION SELECT t.merge_request_id FROM agent_task t JOIN repository_change rc ON rc.id = t.repository_change_id JOIN target_change c ON c.id = rc.spec_change_id WHERE t.merge_request_id IS NOT NULL \
-                 UNION SELECT p.merge_request_id FROM agent_provenance p JOIN repository_change rc ON rc.id = p.repository_change_id JOIN target_change c ON c.id = rc.spec_change_id WHERE p.merge_request_id IS NOT NULL) ORDER BY mr.target_repo_id, mr.target_branch",
+                 UNION SELECT p.merge_request_id FROM agent_provenance p JOIN repository_change rc ON rc.id = p.repository_change_id JOIN target_change c ON c.id = rc.spec_change_id WHERE p.merge_request_id IS NOT NULL)), \
+             chain AS ( \
+                 SELECT mr.target_repo_id AS root_repo, mr.target_branch, mr.stacked_on_mr_id, ARRAY[mr.id] AS visited, false AS cycle, \
+                        (mr.stacked_on_mr_id IS NOT NULL AND mr.source_repo_id <> mr.target_repo_id) AS crosses_repository \
+                 FROM linked mr \
+                 UNION ALL \
+                 SELECT chain.root_repo, parent.target_branch, parent.stacked_on_mr_id, chain.visited || parent.id, parent.id = ANY(chain.visited), \
+                        (parent.source_repo_id <> chain.root_repo OR parent.target_repo_id <> chain.root_repo) \
+                 FROM chain JOIN merge_request parent ON parent.id = chain.stacked_on_mr_id WHERE NOT chain.cycle) \
+             SELECT root_repo, target_branch, stacked_on_mr_id, cycle, crosses_repository, \
+                    (stacked_on_mr_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM merge_request parent WHERE parent.id = chain.stacked_on_mr_id)) \
+             FROM chain",
         )
         .bind(system_id)
         .bind(slug)
         .fetch_all(&self.db_pool)
         .await
         .map_err(|e| Error::Other(format!("failed to read historical merge-request targets: {e}")))?;
-        Ok(rows.into_iter().map(|(repo_id, target_branch)| (RepoId::new(repo_id), target_branch)).collect())
+        let mut targets = Vec::new();
+        for (repo_id, target_branch, parent, cycle, crosses_repository, missing_parent) in rows {
+            if cycle || crosses_repository || missing_parent {
+                return Err(Error::Conflict("historical stacked merge-request chain is cyclic, incomplete, or crosses repositories".into()));
+            }
+            if parent.is_none() {
+                targets.push((RepoId::new(repo_id), target_branch));
+            }
+        }
+        Ok(targets)
     }
 
     pub async fn list_change_snapshots_for_line(&self, system_id: Uuid, line_key: &str, slug: &str) -> Result<Vec<StoredChangeSnapshot>> {
