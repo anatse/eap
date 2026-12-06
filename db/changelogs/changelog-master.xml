@@ -275,5 +275,6 @@
     <include file="0252-system-development-context.sql" relativeToChangelogFile="true"/>
     <include file="0253-ai-review-queue.sql" relativeToChangelogFile="true"/>
     <include file="0254-system-development-context-primary-target.sql" relativeToChangelogFile="true"/>
-    <include file="0255-ai-review-retention.sql" relativeToChangelogFile="true"/>
+    <include file="0255-system-development-context-binding-decision.sql" relativeToChangelogFile="true"/>
+    <include file="0256-ai-review-retention.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
