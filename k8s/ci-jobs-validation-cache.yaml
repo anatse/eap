@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: validation-sccache-pv
+spec:
+  storageClassName: manual
+  capacity:
+    storage: 20Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  local:
+    path: /var/lib/platform-dev-stack/validation-sccache
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - fedora
+  claimRef:
+    namespace: ci-jobs
+    name: validation-sccache
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: validation-sccache
+  namespace: ci-jobs
+spec:
+  storageClassName: manual
+  volumeName: validation-sccache-pv
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
