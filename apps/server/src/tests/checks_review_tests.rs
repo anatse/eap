@@ -310,7 +310,7 @@ use super::*;
         let handle = |reference: &'static str, new: String| {
             let state = state.clone();
             let starter = &starter;
-            async move { crate::validation_autostart_trigger::handle(&state, starter, &push_event(repo_id, reference, &new)).await }
+            async move { crate::validation_autostart_trigger::handle(&state, starter, crate::events::REPOSITORY_UPDATED_TOPIC, &push_event(repo_id, reference, &new)).await }
         };
         let calls = || starter.calls.lock().unwrap().clone();
         let settings = metadata::PostgresValidationAutostartRepository::new(state.db_pool.clone());
@@ -373,7 +373,7 @@ use super::*;
             .set(repo_id, metadata::ValidationAutostart { enabled: true, image: Some("registry/rust:1".into()) }, "admin").await.unwrap();
         let oid = common::Oid::new(tip.clone()).unwrap();
 
-        let outcome = crate::validation_autostart_trigger::handle(&state, &RefusingStarter, &push_event(repo_id, "refs/heads/auto-branch", &tip)).await;
+        let outcome = crate::validation_autostart_trigger::handle(&state, &RefusingStarter, crate::events::REPOSITORY_UPDATED_TOPIC, &push_event(repo_id, "refs/heads/auto-branch", &tip)).await;
         assert!(matches!(outcome, crate::dlq::HandlerOutcome::Handled));
         let runs = state.check_runs.list_check_runs(repo_id, &oid).await.unwrap();
         let run = runs.iter().find(|run| run.context == "agent/validate").unwrap_or_else(|| panic!("a refused start left no Check Run: {runs:?}"));
@@ -382,12 +382,12 @@ use super::*;
         assert_eq!(run.details["reason"], serde_json::json!("image is not usable"));
     }
 
-    /// The same, through the real gateway: the push creates a durable execution of the pushed commit (and its queued Check Run) for the
-    /// author; a redelivery finds it; a second push cancels the execution of the older commit and starts one for the new tip.
+    /// Opening a draft creates a durable execution for its current tip. A push of that same SHA shares the reservation,
+    /// and a later push cancels the older execution and starts one for the new tip.
     #[tokio::test]
-    async fn a_second_push_cancels_the_validation_of_the_older_commit_and_starts_one_for_the_new_tip() {
+    async fn opening_a_draft_validates_its_tip_and_a_later_push_supersedes_it() {
         let tasks = "tasks:\n  - id: t\n    type: test\n    command: [\"true\"]\n";
-        let (state, repo_id, author, _agent, _mr_id) = autostart_fixture(serde_json::json!([{"path": ".platform/tasks.yaml", "content": tasks}])).await;
+        let (state, repo_id, author, _agent, mr_id) = autostart_fixture(serde_json::json!([{"path": ".platform/tasks.yaml", "content": tasks}])).await;
         let settings = metadata::PostgresValidationAutostartRepository::new(state.db_pool.clone());
         settings.set(repo_id, metadata::ValidationAutostart { enabled: true, image: Some("registry/rust:1".into()) }, "admin").await.unwrap();
         let gateway = crate::background_tasks::plain_agent_gateway(&state);
@@ -398,27 +398,33 @@ use super::*;
         };
 
         let first = tip("auto-branch").await;
-        assert!(matches!(crate::validation_autostart_trigger::handle(&state, &gateway, &push_event(repo_id, "refs/heads/auto-branch", &first)).await, crate::dlq::HandlerOutcome::Handled));
+        let opened: String = sqlx::query_scalar("SELECT payload::text FROM outbox WHERE topic = 'merge-request-opened' AND event_key = $1")
+            .bind(&mr_id).fetch_one(&state.db_pool).await.unwrap();
+        let outcome = crate::validation_autostart_trigger::handle(&state, &gateway, crate::events::MERGE_REQUEST_OPENED_TOPIC, opened.as_bytes()).await;
+        assert!(matches!(outcome, crate::dlq::HandlerOutcome::Handled), "opening a draft must start validation");
         let listed = executions.list_in_repo(repo_id, 10).await.unwrap();
         assert_eq!(listed.len(), 1, "{listed:?}");
         assert_eq!(listed[0].implementation_sha, first);
         let first_id = listed[0].id;
         let runs = state.check_runs.list_check_runs(repo_id, &common::Oid::new(first.clone()).unwrap()).await.unwrap();
-        assert!(runs.iter().any(|run| run.context == "agent/validate"), "no agent/validate Check Run for the pushed commit: {runs:?}");
+        assert!(runs.iter().any(|run| run.context == "agent/validate"), "no agent/validate Check Run for the initial MR tip: {runs:?}");
         let subject: String = sqlx::query_scalar("SELECT subject FROM validation_execution WHERE id = $1").bind(first_id).fetch_one(&state.db_pool).await.unwrap();
         assert_eq!(subject, author, "the run must carry the standing of the merge request's author");
 
-        // Redelivery: the same execution, no second one.
-        crate::validation_autostart_trigger::handle(&state, &gateway, &push_event(repo_id, "refs/heads/auto-branch", &first)).await;
-        assert_eq!(executions.list_in_repo(repo_id, 10).await.unwrap().len(), 1, "a redelivered push started a second validation");
+        // Redelivery and a push for the same SHA both reuse the initial reservation.
+        crate::validation_autostart_trigger::handle(&state, &gateway, crate::events::MERGE_REQUEST_OPENED_TOPIC, opened.as_bytes()).await;
+        crate::validation_autostart_trigger::handle(&state, &gateway, crate::events::REPOSITORY_UPDATED_TOPIC, &push_event(repo_id, "refs/heads/auto-branch", &first)).await;
+        assert_eq!(executions.list_in_repo(repo_id, 10).await.unwrap().len(), 1, "duplicate MR or push event started a second validation");
 
-        // A second push: one more commit on the branch.
+        // A new push: one more commit on the branch.
         let old_tip = common::Oid::new(first.clone()).unwrap();
         let tree = state.git_backend.write_tree_with_files(repo_id, old_tip.clone(), &[git::FileOp::Write { path: "b.txt".into(), mode: git::FileMode::Regular, content: b"b\n".to_vec() }]).await.unwrap();
         let new_commit = state.git_backend.create_commit(repo_id, tree, std::slice::from_ref(&old_tip), git::Signature { name: "A".into(), email: "a@example.com".into() }, "second").await.unwrap();
         state.git_backend.update_ref(repo_id, "refs/heads/auto-branch", old_tip, new_commit.clone()).await.unwrap();
         let second = new_commit.to_string();
-        crate::validation_autostart_trigger::handle(&state, &gateway, &push_event(repo_id, "refs/heads/auto-branch", &second)).await;
+        crate::validation_autostart_trigger::handle(&state, &gateway, crate::events::REPOSITORY_UPDATED_TOPIC, &push_event(repo_id, "refs/heads/auto-branch", &second)).await;
+        // A delayed push for the original tip must leave the latest execution active.
+        crate::validation_autostart_trigger::handle(&state, &gateway, crate::events::REPOSITORY_UPDATED_TOPIC, &push_event(repo_id, "refs/heads/auto-branch", &first)).await;
 
         let listed = executions.list_in_repo(repo_id, 10).await.unwrap();
         assert_eq!(listed.len(), 2, "{listed:?}");

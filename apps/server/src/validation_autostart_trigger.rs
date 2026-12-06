@@ -1,6 +1,5 @@
-//! Push trigger for automatic validation (durable-validation-runtime option B). A push to a branch that has an open merge request
-//! starts `agent/validate` for the new tip, and stops the validations of the branch's older commits, but only in a repository whose
-//! administrator turned the setting on (`validation_autostart`). Off by default, so a repository that never opted in sees nothing.
+//! Automatic validation for repositories that enable `validation_autostart`. Opening an MR starts `agent/validate` for the source
+//! tip. A push to the source branch of an open MR starts validation for the new tip and stops older runs of the branch.
 //!
 //! Decisions of the user (2026-11-13): the image is a field of the setting; every open merge request counts, a draft too (agent merge
 //! requests are drafts almost all their life); a new push cancels the older run of the branch and starts a new one; making
@@ -24,7 +23,7 @@
 //! itself is retried.
 
 use crate::dlq::{run_with_dlq, HandlerOutcome};
-use crate::events::{self, RepositoryUpdated};
+use crate::events::{self, MergeRequestOpened, RepositoryUpdated};
 use crate::state::AppState;
 use async_trait::async_trait;
 use common::RepoId;
@@ -70,14 +69,14 @@ pub fn spawn_consumer(brokers: &str, state: AppState, gateway: agentgw::AgentGat
         .set("enable.auto.commit", "false")
         .create()
         .unwrap_or_else(|e| panic!("failed to create the validation-autostart-trigger consumer: {e}"));
-    consumer.subscribe(&[events::REPOSITORY_UPDATED_TOPIC]).expect("failed to subscribe to the repository-updated topic");
+    consumer.subscribe(&[events::REPOSITORY_UPDATED_TOPIC, events::MERGE_REQUEST_OPENED_TOPIC]).expect("failed to subscribe to automatic validation topics");
 
     let brokers = brokers.to_string();
     tokio::spawn(async move {
-        run_with_dlq(consumer, &brokers, AUTOSTART_DLQ_TOPIC.to_string(), MAX_RETRIES, move |_topic, payload, _attempt| {
+        run_with_dlq(consumer, &brokers, AUTOSTART_DLQ_TOPIC.to_string(), MAX_RETRIES, move |topic, payload, _attempt| {
             let state = state.clone();
             let gateway = gateway.clone();
-            async move { handle(&state, &gateway, &payload).await }
+            async move { handle(&state, &gateway, &topic, &payload).await }
         })
         .await;
     })
@@ -87,24 +86,40 @@ fn is_deletion(oid: &str) -> bool {
     oid.chars().all(|c| c == '0')
 }
 
-/// The key a push to `branch` is started under. The same for a redelivered event.
+/// Both events for the same branch and SHA share a validation reservation.
 pub(crate) fn idempotency_key(branch: &str) -> String {
     format!("autostart:{branch}")
 }
 
-pub(crate) async fn handle(state: &AppState, starter: &dyn AutomaticStarter, payload: &[u8]) -> HandlerOutcome {
-    let event: RepositoryUpdated = match serde_json::from_slice(payload) {
-        Ok(event) => event,
-        Err(error) => return HandlerOutcome::Poison(format!("malformed RepositoryUpdated payload: {error}")),
+pub(crate) async fn handle(state: &AppState, starter: &dyn AutomaticStarter, topic: &str, payload: &[u8]) -> HandlerOutcome {
+    let (repo, branch, pushed_sha) = match topic {
+        events::REPOSITORY_UPDATED_TOPIC => {
+            let event: RepositoryUpdated = match serde_json::from_slice(payload) {
+                Ok(event) => event,
+                Err(error) => return HandlerOutcome::Poison(format!("malformed RepositoryUpdated payload: {error}")),
+            };
+            let Some(branch) = event.r#ref.strip_prefix("refs/heads/") else {
+                return HandlerOutcome::Handled;
+            };
+            if is_deletion(&event.new) {
+                return HandlerOutcome::Handled;
+            }
+            (event.repo, branch.to_owned(), Some(event.new))
+        }
+        events::MERGE_REQUEST_OPENED_TOPIC => {
+            let event: MergeRequestOpened = match serde_json::from_slice(payload) {
+                Ok(event) => event,
+                Err(error) => return HandlerOutcome::Poison(format!("malformed MergeRequestOpened payload: {error}")),
+            };
+            if event.source_repo_id != event.target_repo_id {
+                return HandlerOutcome::Handled;
+            }
+            (event.source_repo_id, event.source_branch, None)
+        }
+        _ => return HandlerOutcome::Poison(format!("unexpected automatic validation topic: {topic}")),
     };
-    let Some(branch) = event.r#ref.strip_prefix("refs/heads/") else {
-        return HandlerOutcome::Handled; // a tag or any other ref
-    };
-    if is_deletion(&event.new) {
-        return HandlerOutcome::Handled;
-    }
-    let Ok(repo_uuid) = Uuid::parse_str(&event.repo) else {
-        return HandlerOutcome::Poison(format!("RepositoryUpdated.repo is not a UUID: {}", event.repo));
+    let Ok(repo_uuid) = Uuid::parse_str(&repo) else {
+        return HandlerOutcome::Poison(format!("automatic validation repository is not a UUID: {repo}"));
     };
     let repo_id = RepoId::new(repo_uuid);
 
@@ -117,7 +132,7 @@ pub(crate) async fn handle(state: &AppState, starter: &dyn AutomaticStarter, pay
         return HandlerOutcome::Handled;
     };
 
-    let open = match state.merge_requests.find_open_by_source(repo_id, branch).await {
+    let open = match state.merge_requests.find_open_by_source(repo_id, &branch).await {
         Ok(open) => open,
         Err(error) => return HandlerOutcome::Retry(format!("failed to look up the open merge requests of {branch:?} in repo {repo_id}: {error}")),
     };
@@ -125,18 +140,28 @@ pub(crate) async fn handle(state: &AppState, starter: &dyn AutomaticStarter, pay
         return HandlerOutcome::Handled; // no open merge request of this repository: nobody to show a result to
     };
 
-    // The older commits of the branch are superseded: their runs would report on code that is not the branch any more.
-    crate::validation_executions::stop_validations_of_merge_request_except(state, &mr, Some(&event.new)).await;
+    let tip = match crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, &branch).await {
+        Ok(tip) => tip.to_string(),
+        Err(common::Error::InvalidInput(_)) => return HandlerOutcome::Handled, // source branch is gone
+        Err(error) => return HandlerOutcome::Retry(format!("failed to resolve the automatic validation tip of {branch:?}: {error}")),
+    };
+    if let Some(pushed_sha) = pushed_sha {
+        // An older push can arrive after the open event has already started validation for the new tip.
+        if pushed_sha != tip {
+            return HandlerOutcome::Handled;
+        }
+        crate::validation_executions::stop_validations_of_merge_request_except(state, &mr, Some(&tip)).await;
+    }
 
-    match starter.start(repo_id, &event.new, &image, &mr.author_subject, &idempotency_key(branch)).await {
+    match starter.start(repo_id, &tip, &image, &mr.author_subject, &idempotency_key(&branch)).await {
         Ok(started) => {
-            tracing::info!(%repo_id, branch, sha = %event.new, execution_id = %started.execution_id, created = started.created, "automatic validation started for a push");
+            tracing::info!(%repo_id, branch, sha = %tip, execution_id = %started.execution_id, created = started.created, "automatic validation started");
             HandlerOutcome::Handled
         }
         Err(failure) if failure.retryable => HandlerOutcome::Retry(format!("failed to start the automatic validation of {branch:?} in repo {repo_id}: {}", failure.message)),
         Err(failure) => {
-            tracing::warn!(%repo_id, branch, sha = %event.new, reason = %failure.message, "automatic validation was refused; the push is not validated");
-            record_refusal(state, repo_id, &event.new, &failure.message).await;
+            tracing::warn!(%repo_id, branch, sha = %tip, reason = %failure.message, "automatic validation was refused");
+            record_refusal(state, repo_id, &tip, &failure.message).await;
             HandlerOutcome::Handled
         }
     }
