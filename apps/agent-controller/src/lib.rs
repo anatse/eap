@@ -5379,7 +5379,7 @@ mod tests {
                 // stand-in answers the honest "no recovery work" list, not the catch-all map.
                 return json(StatusCode::OK, serde_json::json!([]));
             }
-            if path == "/repos/r/agent-runs/run-1" { return json(StatusCode::OK, serde_json::json!({"status": "created"})); }
+            if path == "/repos/r/agent-runs/run-1" { return json(StatusCode::OK, serde_json::json!({"status": "created", "deployment_catalog_entity_id": "dep", "deployment_version": 1})); }
             if path.ends_with("/registry-pull-credential") { return json(StatusCode::NO_CONTENT, serde_json::Value::Null); }
             if path == "/product-process-executions/cancelling-work" || path.ends_with("/product-process-executions/pausing") {
                 return json(StatusCode::OK, serde_json::json!([]));
