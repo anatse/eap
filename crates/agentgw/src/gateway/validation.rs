@@ -107,13 +107,15 @@ impl AgentGateway {
         }
 
         let job_name = metadata::validation_job_name(execution_id);
-        let sccache_pvc = std::env::var("APP_VALIDATION_SCCACHE_PVC").ok().filter(|value| !value.trim().is_empty());
-        let sccache_cache_size = std::env::var("APP_VALIDATION_SCCACHE_CACHE_SIZE").ok().filter(|value| !value.trim().is_empty());
+        let parameter = metadata::definition(metadata::VALIDATION_BUILD_PROFILES)
+            .ok_or_else(|| McpError::internal_error("validation build profiles parameter is not registered", None))?;
+        let profiles_value = metadata::DynSystemParams::new(self.db_pool.clone()).value_of(parameter).await;
+        let profiles = validation_build_profiles::parse(profiles_value.as_str().unwrap_or(""))
+            .map_err(|error| McpError::internal_error(error, None))?;
         let job = build_validation_job(ValidationJobSpec {
             job_name: &job_name,
             repo_id: repo_id.as_uuid(),
-            sccache_pvc: sccache_pvc.as_deref(),
-            sccache_cache_size: sccache_cache_size.as_deref(),
+            build_profile: profiles.get(image),
             clone_url,
             pat_token,
             sha,

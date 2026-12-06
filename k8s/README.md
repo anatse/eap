@@ -26,7 +26,7 @@ it's still current.
 
 ## Files
 
-- `ci-jobs-validation-cache.yaml` — optional local persistent volume claim for Rust `sccache`; setup and runtime configuration are documented in [ci-jobs-validation-cache.md](ci-jobs-validation-cache.md).
+- `ci-jobs-validation-cache.yaml` — optional local persistent volume claim for validation build caches; setup and dynamic build-profile configuration are documented in [ci-jobs-validation-cache.md](ci-jobs-validation-cache.md).
 
 - `kata-runtimeclass.yaml` — the `RuntimeClass` object a Pod opts into
   via `spec.runtimeClassName`. Advertises that a node carrying the Kata

@@ -951,8 +951,7 @@ fn validation_checkout_script(authenticated_clone_url: &str, sha: &str) -> Strin
 struct ValidationJobSpec<'a> {
     job_name: &'a str,
     repo_id: Uuid,
-    sccache_pvc: Option<&'a str>,
-    sccache_cache_size: Option<&'a str>,
+    build_profile: Option<&'a validation_build_profiles::ValidationBuildProfile>,
     clone_url: &'a str,
     pat_token: &'a str,
     sha: &'a str,
@@ -965,47 +964,28 @@ struct ValidationJobSpec<'a> {
 
 /// The runner and its live tests serialize this same production Job artifact.
 fn build_validation_job(spec: ValidationJobSpec<'_>) -> Result<Job, McpError> {
-    let ValidationJobSpec { job_name, repo_id, sccache_pvc, sccache_cache_size, clone_url, pat_token, sha, image, commands, sandbox_profile, kata_runtime_class, services } = spec;
-        let sccache_pvc = sccache_pvc.filter(|_| image.contains("rust-validation"));
-        let authenticated_clone_url = inject_credential(clone_url, pat_token);
-        // The generated script performs a bounded fetch of the one resolved
-        // immutable SHA and checks out FETCH_HEAD. It never walks the default
-        // branch or advertises/fetches every ref, which keeps repositories
-        // with many branches from turning validation bootstrap into a full
-        // clone. `/tmp/workspace`, not `/workspace` -- found live: an
-        // arbitrary caller-supplied `image` almost never has `/` itself
-        // writable by a non-root UID (mode 0755, root-owned, on
-        // virtually every base image), but `/tmp` is conventionally
-        // world-writable (mode 1777) everywhere.
-        let checkout_script = validation_checkout_script(&authenticated_clone_url, sha);
-        let command_script = validation_commands_script(commands);
+    let ValidationJobSpec { job_name, repo_id, build_profile, clone_url, pat_token, sha, image, commands, sandbox_profile, kata_runtime_class, services } = spec;
+    let authenticated_clone_url = inject_credential(clone_url, pat_token);
+    // The generated script performs a bounded fetch of the one resolved
+    // immutable SHA and checks out FETCH_HEAD. It never walks the default
+    // branch or advertises/fetches every ref, which keeps repositories
+    // with many branches from turning validation bootstrap into a full
+    // clone. `/tmp/workspace`, not `/workspace` -- found live: an
+    // arbitrary caller-supplied `image` almost never has `/` itself
+    // writable by a non-root UID (mode 0755, root-owned, on
+    // virtually every base image), but `/tmp` is conventionally
+    // world-writable (mode 1777) everywhere.
+    let checkout_script = validation_checkout_script(&authenticated_clone_url, sha);
+    let command_script = validation_commands_script(commands);
 
-        // The validation image is intentionally a preloaded, offline toolchain.
-        // Do not overwrite its rustup PATH with the generic cargo path: the
-        // image keeps Rust 1.98.1 under /opt/rustup. The image also carries
-        // the pinned glibc ONNX Runtime archive used by ort-sys; these two
-        // variables make cargo test/build use that archive without a hidden
-        // network download or the image's musl-oriented static-link flags.
-        let mut validation_env = vec![
-            serde_json::json!({ "name": "PATH", "value": "/opt/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/opt/rustup/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }),
-        ];
-        if image.contains("rust-validation") {
-            validation_env.push(serde_json::json!({ "name": "CARGO_BUILD_TARGET", "value": "x86_64-unknown-linux-gnu" }));
-            validation_env.push(serde_json::json!({ "name": "RUSTFLAGS", "value": "" }));
-            validation_env.push(serde_json::json!({ "name": "ORT_LIB_PATH", "value": "/opt/onnxruntime" }));
-            validation_env.push(serde_json::json!({ "name": "ORT_SKIP_DOWNLOAD", "value": "1" }));
-            // The workspace contains memory-heavy native crates. Keep cargo
-            // from discovering all host CPUs and starting enough rustc
-            // processes to hit the container limit during the final crates.
-            validation_env.push(serde_json::json!({ "name": "CARGO_BUILD_JOBS", "value": "4" }));
-            if sccache_pvc.is_some() {
-                validation_env.push(serde_json::json!({ "name": "RUSTC_WRAPPER", "value": "sccache" }));
-                validation_env.push(serde_json::json!({ "name": "SCCACHE_DIR", "value": "/var/cache/sccache" }));
-                if let Some(size) = sccache_cache_size.filter(|size| !size.trim().is_empty()) {
-                    validation_env.push(serde_json::json!({ "name": "SCCACHE_CACHE_SIZE", "value": size }));
-                }
-            }
+    let mut validation_env = Vec::new();
+    if let Some(profile) = build_profile {
+        let mut environment = profile.environment.clone();
+        if let Some(cache) = &profile.cache {
+            environment.extend(cache.environment.clone());
         }
+        validation_env.extend(environment.into_iter().map(|(name, value)| serde_json::json!({ "name": name, "value": value })));
+    }
         let mut container_spec = serde_json::json!({
             "name": "validate",
             "image": image,
@@ -1051,21 +1031,25 @@ fn build_validation_job(spec: ValidationJobSpec<'_>) -> Result<Job, McpError> {
             "volumes": [{ "name": "workspace", "emptyDir": {} }],
         });
         let mut validation_mounts = vec![serde_json::json!({ "name": "workspace", "mountPath": "/tmp/workspace" })];
-        if let Some(claim_name) = sccache_pvc {
+        if let Some(cache) = build_profile.and_then(|profile| profile.cache.as_ref()) {
             let repository_cache = repo_id.to_string();
             pod_spec["initContainers"].as_array_mut().unwrap().insert(0, serde_json::json!({
-                "name": "sccache-directory",
+                "name": "validation-build-cache-setup",
                 "image": image,
-                "command": ["sh", "-c", "mkdir -p \"/var/cache/$CACHE_REPO_ID\""],
+                "command": ["sh", "-c", "mkdir -p \"/tmp/build-cache-root/$CACHE_REPO_ID\""],
                 "env": [{ "name": "CACHE_REPO_ID", "value": repository_cache }],
                 "securityContext": { "allowPrivilegeEscalation": false, "runAsNonRoot": true, "runAsUser": 1000, "capabilities": { "drop": ["ALL"] } },
-                "volumeMounts": [{ "name": "validation-sccache", "mountPath": "/var/cache" }],
+                "volumeMounts": [{ "name": "validation-build-cache", "mountPath": "/tmp/build-cache-root" }],
             }));
             pod_spec["volumes"].as_array_mut().unwrap().push(serde_json::json!({
-                "name": "validation-sccache",
-                "persistentVolumeClaim": { "claimName": claim_name },
+                "name": "validation-build-cache",
+                "persistentVolumeClaim": { "claimName": cache.claim_name },
             }));
-            validation_mounts.push(serde_json::json!({ "name": "validation-sccache", "mountPath": "/var/cache/sccache", "subPath": repository_cache }));
+            validation_mounts.push(serde_json::json!({
+                "name": "validation-build-cache",
+                "mountPath": cache.mount_path,
+                "subPath": repository_cache,
+            }));
         }
         pod_spec["containers"][0]["volumeMounts"] = serde_json::Value::Array(validation_mounts);
         validation_services::configure_postgres_runtime(&mut pod_spec, services)
