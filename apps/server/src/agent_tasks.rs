@@ -383,6 +383,18 @@ const MAX_SKILL_TAGS: usize = 20;
 const MAX_SKILL_TAG_LEN: usize = 64;
 
 #[allow(clippy::result_large_err)]
+/// REQ-ECI-001/005: the execution-pin tags as a set, so an agent's ordinary
+/// tag edit is allowed while adding, replacing or removing a pin is not.
+fn execution_pin_tags(tags: &[String]) -> std::collections::BTreeSet<&str> {
+    tags.iter()
+        .map(String::as_str)
+        .filter(|tag| {
+            tag.starts_with("product-process-profile:")
+                || tag.starts_with("product-process-deployment:")
+        })
+        .collect()
+}
+
 fn validate_skill_tags(tags: &[String]) -> Result<(), Response> {
     if tags.len() > MAX_SKILL_TAGS {
         return Err((StatusCode::BAD_REQUEST, format!("skill_tags must not exceed {MAX_SKILL_TAGS} entries, got {}", tags.len())).into_response());
@@ -623,8 +635,19 @@ pub async fn patch_task(State(state): State<AppState>, headers: HeaderMap, Path(
     if let Err(response) = authorize(&state, &headers, repo_id, Action::Write).await {
         return response;
     }
-    if let Err(e) = get_owned(&state, repo_id, task_id).await {
-        return error_response(e);
+    let existing = match get_owned(&state, repo_id, task_id).await {
+        Ok(task) => task,
+        Err(e) => return error_response(e),
+    };
+    // REQ-ECI-001/005 / ECI-R1: an agent may edit ordinary tags, but not add,
+    // replace or remove an owner-approved execution pin. Only a person, seed or
+    // adoption may change the pin; this is the existing write authorization,
+    // not a second system.
+    if let Some(tags) = &req.skill_tags
+        && crate::agent_runs::token_kind(&state, &headers).await == "agent"
+        && execution_pin_tags(&existing.skill_tags) != execution_pin_tags(tags)
+    {
+        return (StatusCode::FORBIDDEN, "an agent may not add, replace or remove an execution pin; only a person, seed or adoption may change it").into_response();
     }
     let priority = match req.priority.as_deref().map(parse_priority) {
         Some(Ok(p)) => Some(p),
