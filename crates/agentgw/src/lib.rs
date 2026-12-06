@@ -951,6 +951,7 @@ struct ValidationJobSpec<'a> {
     job_name: &'a str,
     repo_id: Uuid,
     sccache_pvc: Option<&'a str>,
+    sccache_cache_size: Option<&'a str>,
     clone_url: &'a str,
     pat_token: &'a str,
     sha: &'a str,
@@ -963,7 +964,8 @@ struct ValidationJobSpec<'a> {
 
 /// The runner and its live tests serialize this same production Job artifact.
 fn build_validation_job(spec: ValidationJobSpec<'_>) -> Result<Job, McpError> {
-    let ValidationJobSpec { job_name, repo_id, sccache_pvc, clone_url, pat_token, sha, image, commands, sandbox_profile, kata_runtime_class, services } = spec;
+    let ValidationJobSpec { job_name, repo_id, sccache_pvc, sccache_cache_size, clone_url, pat_token, sha, image, commands, sandbox_profile, kata_runtime_class, services } = spec;
+        let sccache_pvc = sccache_pvc.filter(|_| image.contains("rust-validation"));
         let authenticated_clone_url = inject_credential(clone_url, pat_token);
         // The generated script performs a bounded fetch of the one resolved
         // immutable SHA and checks out FETCH_HEAD. It never walks the default
@@ -998,6 +1000,9 @@ fn build_validation_job(spec: ValidationJobSpec<'_>) -> Result<Job, McpError> {
             if sccache_pvc.is_some() {
                 validation_env.push(serde_json::json!({ "name": "RUSTC_WRAPPER", "value": "sccache" }));
                 validation_env.push(serde_json::json!({ "name": "SCCACHE_DIR", "value": "/var/cache/sccache" }));
+                if let Some(size) = sccache_cache_size.filter(|size| !size.trim().is_empty()) {
+                    validation_env.push(serde_json::json!({ "name": "SCCACHE_CACHE_SIZE", "value": size }));
+                }
             }
         }
         let mut container_spec = serde_json::json!({

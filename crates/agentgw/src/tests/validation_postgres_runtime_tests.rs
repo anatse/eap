@@ -1,9 +1,12 @@
     use super::*;
 
-    fn job(services: &[validation_services::ResolvedValidationService]) -> serde_json::Value {
+    fn job(services: &[validation_services::ResolvedValidationService], sccache_pvc: Option<&str>, sccache_cache_size: Option<&str>) -> serde_json::Value {
         let commands = vec![ValidationCommand { id: "probe".into(), task_type: "test".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None, services: vec!["postgres-vector".into()] }];
         serde_json::to_value(build_validation_job(ValidationJobSpec {
             job_name: "validation-postgres-probe",
+            repo_id: Uuid::from_u128(1),
+            sccache_pvc,
+            sccache_cache_size,
             clone_url: "https://example.invalid/repository.git",
             pat_token: "probe-not-secret",
             sha: &"a".repeat(40),
@@ -21,7 +24,7 @@
 
     #[test]
     fn postgres_is_a_native_sidecar_with_an_isolated_data_volume() {
-        let job = job(&services());
+        let job = job(&services(), None, None);
         let pod = &job["spec"]["template"]["spec"];
         assert_eq!(pod["initContainers"][0]["name"], "postgres-vector");
         assert_eq!(pod["initContainers"][0]["restartPolicy"], "Always");
@@ -34,7 +37,7 @@
 
     #[test]
     fn preflight_precedes_checkout_and_compile_and_injects_the_loopback_url() {
-        let job = job(&services());
+        let job = job(&services(), None, None);
         let pod = &job["spec"]["template"]["spec"];
         assert_eq!(pod["initContainers"][1]["name"], "service-preflight");
         assert_eq!(pod["initContainers"][2]["name"], "checkout");
@@ -44,6 +47,20 @@
         assert!(script.contains("SERVICE_PREFLIGHT status=failed"));
         assert!(pod["containers"][0]["env"].as_array().unwrap().iter().any(|env| env["name"] == "TEST_PG_MAINTENANCE_URL" && env["value"] == "postgres://validation@127.0.0.1:5432/postgres"));
         assert!(job["spec"]["activeDeadlineSeconds"].as_u64().is_some_and(|seconds| seconds > 0));
+    }
+
+    #[test]
+    fn persistent_sccache_is_enabled_for_the_validation_image_and_scoped_to_the_repo() {
+        let job = job(&[], Some("validation-sccache"), Some("6G"));
+        let pod = &job["spec"]["template"]["spec"];
+        assert_eq!(pod["initContainers"][0]["name"], "sccache-directory");
+        let container = &pod["containers"][0];
+        let env = container["env"].as_array().unwrap();
+        assert!(env.iter().any(|item| item["name"] == "RUSTC_WRAPPER" && item["value"] == "sccache"));
+        assert!(env.iter().any(|item| item["name"] == "SCCACHE_CACHE_SIZE" && item["value"] == "6G"));
+        assert!(env.iter().any(|item| item["name"] == "SCCACHE_DIR" && item["value"] == "/var/cache/sccache"));
+        assert_eq!(container["volumeMounts"][1]["subPath"], Uuid::from_u128(1).to_string());
+        assert!(pod["volumes"].as_array().unwrap().iter().any(|volume| volume["name"] == "validation-sccache" && volume["persistentVolumeClaim"]["claimName"] == "validation-sccache"));
     }
 
     /// Emits live probe manifests from the production builder. Host provisioning
@@ -65,6 +82,9 @@
             let name = format!("validation-pg-{case}-{}", Uuid::new_v4().simple());
             let mut job = serde_json::to_value(build_validation_job(ValidationJobSpec {
                 job_name: &name,
+                repo_id: Uuid::new_v4(),
+                sccache_pvc: None,
+                sccache_cache_size: None,
                 clone_url: "https://example.invalid/repository.git",
                 pat_token: "probe-not-secret",
                 sha: &"a".repeat(40),
@@ -90,7 +110,7 @@
 
     #[test]
     fn a_legacy_job_has_no_database_sidecar_or_injected_database_url() {
-        let job = job(&[]);
+        let job = job(&[], None, None);
         let pod = &job["spec"]["template"]["spec"];
         assert_eq!(pod["initContainers"].as_array().unwrap().len(), 1);
         assert_eq!(pod["initContainers"][0]["name"], "checkout");

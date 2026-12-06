@@ -108,10 +108,12 @@ impl AgentGateway {
 
         let job_name = metadata::validation_job_name(execution_id);
         let sccache_pvc = std::env::var("APP_VALIDATION_SCCACHE_PVC").ok().filter(|value| !value.trim().is_empty());
+        let sccache_cache_size = std::env::var("APP_VALIDATION_SCCACHE_CACHE_SIZE").ok().filter(|value| !value.trim().is_empty());
         let job = build_validation_job(ValidationJobSpec {
             job_name: &job_name,
             repo_id: repo_id.as_uuid(),
             sccache_pvc: sccache_pvc.as_deref(),
+            sccache_cache_size: sccache_cache_size.as_deref(),
             clone_url,
             pat_token,
             sha,
