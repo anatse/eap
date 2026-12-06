@@ -289,7 +289,7 @@ COMPONENTS=""
 for arg in "$@"; do
     case "$arg" in
         status | up) MODE=$arg ;;
-        server | agents | gateway) COMPONENTS="$COMPONENTS $arg" ;;
+        server | agents | gateway | iam-proxy) COMPONENTS="$COMPONENTS $arg" ;;
         --force) FORCE=1 ;;
         --dry-run) DRY_RUN=1 ;;
         --no-pull) PULL=0 ;;
