@@ -17,6 +17,14 @@ injectRequestHeaders:
   values:
   - claim: access_token
     prefix: 'Bearer '
+# nginx auth_request mode (design.md §2): the web layer reads the access
+# token for its Authorization header from this response header on
+# /oauth2/auth. (The legacy --set-xauthrequest flag does not exist in
+# alpha mode; this is its alpha equivalent -- measured in evidence/2.1.)
+injectResponseHeaders:
+- name: X-Auth-Request-Access-Token
+  values:
+  - claim: access_token
 metricsServer:
   BindAddress: ""
   SecureBindAddress: ""

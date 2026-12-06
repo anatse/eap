@@ -18,4 +18,5 @@ exec podman run -d --name iam-proxy --network host \
     -v ./iam-proxy/oauth2-proxy.cfg:/oauth2-proxy.cfg:ro,Z \
     -v ./iam-proxy/alpha-config.yaml:/alpha-config.yaml:ro,Z \
     quay.io/oauth2-proxy/oauth2-proxy:v7.9.0 \
-    --config /oauth2-proxy.cfg --alpha-config /alpha-config.yaml
+    --config /oauth2-proxy.cfg --alpha-config /alpha-config.yaml \
+
