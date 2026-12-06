@@ -35,10 +35,6 @@ providers:
     audienceClaims:
     - aud
     emailClaim: email
-  oidcConfig:
-    audienceClaims:
-    - aud
-    emailClaim: email
     # oauth2-proxy's own audience check runs against the token it VERIFIES;
     # the injected BEARER (the access token) carries aud=platform-api thanks
     # to the realm's platform-api-audience scope, and this setting names it.
