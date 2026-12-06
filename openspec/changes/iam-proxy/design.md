@@ -201,16 +201,21 @@ CSRF защищает два разных места, и mechanisms разные
 - Старый режим (токен в `sessionStorage`, прямой вызов `:8080` из браузера) выводится после перевода браузерных клиентов на прокси: клиент `platform-web` удаляется из realm, `web/src/auth.ts` — из кода. Пока оба режима существуют, уязвимость sessionStorage остаётся — поэтому миграция должна закончиться удалением старого режима, а не сосуществованием.
 - Старый режим (токен в `sessionStorage`, прямой вызов `:8080`) выводится после перевода браузерных клиентов на прокси.
 
-## 9. Dev / dogfood
+## 9. Развёртывание — k8s dev-stack (решение Owner Review 2026-12-06)
 
-Dogfood-режим запускается так, чтобы браузер всегда шел через iam-proxy на 5173:
-- веб-слой (nginx образа `web` с сертификатом mkcert) слушает `5173` — TLS, SPA и маршрутизация
-  (`/oauth2/*` → oauth2-proxy на `127.0.0.1:4180` через `auth_request`; `/api/*` → бэкенд `:8080` со
-  срезанием префикса и Bearer из `X-Auth-Request-Access-Token`; остальное — SPA/Vite);
-- oauth2-proxy — auth-only сервис на `127.0.0.1:4180`, наружу не выставлен;
-- бэкенд на `:8080` — машинный трафик (MCP, PAT, workers) и upstream для `/api/*`;
-- Vite dev server — upstream веб-слоя для SPA в dogfood (HMR WebSocket через nginx);
-- Keycloak `:8081`.
+Вся инфраструктура iam-proxy живёт в **k8s dev-stack** рядом с Keycloak и стартует автоматически:
+pod'ы oauth2-proxy (auth-only) и веб-слоя nginx (TLS, маршрутизация) описываются манифестом
+`k8s/dev-stack/iam-proxy.yaml`, поднимаются скриптом `scripts/run-iam-proxy-k8s.sh` и включаются в
+`scripts/redeploy.sh` как компонент `iam-proxy`. На человеке — только перезапуск сервера (`server`)
+и web (Vite). Dogfood и demo используют одну и ту же k8s-форму.
+
+- Веб-слой слушает `:5173` (hostPort/NodePort dev-stack), oauth2-proxy — кластерный сервис `:4180`,
+  наружу не выставлен.
+- Изоляция issuer'а: браузер и бэкенд видят Keycloak как `127.0.0.1:8081` — оттуда же должен
+  резолвить его и oauth2-proxy в pod'е (hostNetwork/hostPort dev-stack), чтобы строка `iss`
+  совпала у всех троих; способ закрепляется прогоном в задаче 3.2.
+- Dogfood: Vite остаётся процессом пользователя, но на отдельном порту (например, `5174`), веб-слой
+  nginx проксирует на него SPA и HMR WebSocket (`proxy_http_version 1.1`, `Upgrade`).
 
 ## 10. Приемка (DoD) — для Owner Review
 

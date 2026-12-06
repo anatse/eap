@@ -47,12 +47,19 @@
   (Sonnet; зависит от 2.1; REQ-AUTH-001; доказательство: Playwright на стенде — после входа в
   `sessionStorage`/`localStorage` нет токенов, список репозиториев загружен; красный при возврате
   заголовка в `apiFetch`; ловушка: `getAccessToken()` остался в непросмотренном вызове и шлёт `null`).
-- [ ] 3.2 Демо-стенд: `docker-compose.demo.yml` — порт `5173` слушает веб-слой (nginx с mkcert-сертификатом):
-  `/oauth2/*` → oauth2-proxy (auth-only, `127.0.0.1:4180`), `/api/*` → бэкенд `:8080` с префикс-срезом и
-  Bearer из `X-Auth-Request-Access-Token`, остальное — SPA; машинные клиенты идут на `:8080` напрямую
-  (Sonnet; зависит от 2.1, 3.1; REQ-AUTH-002; доказательство: `docker compose up`, `curl
-  https://127.0.0.1:5173/` без сессии — перенаправление на вход; ловушка: `web` остался на `5173` в
-  host-сети и отдаёт приложение мимо прокси).
+- [ ] 3.2 Демо-стенд в k8s: манифест `k8s/dev-stack/iam-proxy.yaml` (oauth2-proxy auth-only + веб-слой
+  nginx на `:5173`) и `scripts/run-iam-proxy-k8s.sh`; компонент `iam-proxy` в `scripts/redeploy.sh`
+  (стартует автоматически; на человеке — только `server` и `web`). Сертификат mkcert для `:5173`
+  генерируется скриптом при отсутствии. Изоляция issuer'а Keycloak между pod'ом и браузером
+  закрепляется прогоном (Sonnet; зависит от 2.1, 3.1; REQ-AUTH-002; доказательство: `redeploy.sh up
+  iam-proxy` затем `curl https://127.0.0.1:5173/` без сессии — перенаправление на вход; вход через
+  браузер; ловушка: pod видит `127.0.0.1:8081` как себя, строка `iss` не сходится с браузером и
+  бэкендом — каждый вход падает на callback).
+- [ ] 3.3 Dogfood: Vite остаётся процессом пользователя (порт, например, `5174`), веб-слой nginx в k8s
+  проксирует SPA и HMR WebSocket (`proxy_http_version 1.1`, `Upgrade`), `/api/*` → бэкенд; redeploy
+  поднимает iam-proxy автоматически (Sonnet; зависит от 3.2; REQ-AUTH-002; доказательство:
+  `scripts/redeploy.sh up`, вход в `https://127.0.0.1:5173`, правка файла видна на странице; ловушка:
+  прокси поднялся, но HMR молча не работает и правки не видны).
 - [ ] 3.3 Dogfood: iam-proxy на `5173`, Vite dev за ним (включая WebSocket HMR), обновить
   `scripts/redeploy.sh` и `run-platform.sh`, чтобы `redeploy up` поднимал прокси вместе с сервером
   (Opus → Sonnet; зависит от 3.2; REQ-AUTH-002; доказательство: `scripts/redeploy.sh up` затем вход в
