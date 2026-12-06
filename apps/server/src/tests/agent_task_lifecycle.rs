@@ -437,6 +437,18 @@
                 model_secret_store: None, model_secret_name: None, model_secret_version: None,
             }).await.unwrap();
             let agent = run_grant_as(&pool, "pin-agent", run_id).await;
+            let create_path = format!("/repos/{repo_id}/tasks");
+            let (status, refused_create) = post_json_as(&app, Some(&agent), &create_path, serde_json::json!({
+                "title": "agent pinned task",
+                "skill_tags": ["coding", "product-process-profile:bench@7"]
+            })).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "an agent adding a pin on create must be refused: {refused_create}");
+            let (status, normal) = post_json_as(&app, Some(&agent), &create_path, serde_json::json!({
+                "title": "agent ordinary task",
+                "skill_tags": ["coding", "docs"]
+            })).await;
+            assert_eq!(status, StatusCode::CREATED, "ordinary tags still work on create: {normal}");
+
             let path = format!("/repos/{repo_id}/tasks/{task_id}");
 
             let (status, refused) = patch_json_as(&app, Some(&agent), &path, serde_json::json!({
