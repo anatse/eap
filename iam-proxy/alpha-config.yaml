@@ -1,0 +1,67 @@
+# iam-proxy -- alpha configuration (provider, upstreams, header injection).
+# Pairs with oauth2-proxy.cfg (cookie/session policy there). Run with:
+#   oauth2-proxy --config oauth2-proxy.cfg --alpha-config alpha-config.yaml
+# Pinned image: quay.io/oauth2-proxy/oauth2-proxy:v7.9.0 (alpha structure
+# is version-sensitive by the tool's own warning).
+#
+# Measured on the stand (see evidence/1.1): injectRequestHeaders with
+# claim: access_token is what puts the Keycloak ACCESS TOKEN into the
+# Authorization header for the backend; the legacy
+# pass_authorization_header passes the ID token instead, and the backend
+# rejects it (aud=platform-bff != platform-api) -- measured 401.
+injectRequestHeaders:
+- name: X-Forwarded-Preferred-Username
+  values:
+  - claim: preferred_username
+- name: Authorization
+  values:
+  - claim: access_token
+    prefix: 'Bearer '
+metricsServer:
+  BindAddress: ""
+  SecureBindAddress: ""
+  TLS: null
+providers:
+- backendLogoutURL: "http://127.0.0.1:8081/realms/platform/protocol/openid-connect/logout?id_token_hint={id_token}"
+  clientID: platform-bff
+  clientSecret: platform-bff-secret
+  code_challenge_method: S256
+  id: keycloak-oidc=platform-bff
+  loginURLParameters:
+  - default:
+    - force
+    name: approval_prompt
+  oidcConfig:
+    audienceClaims:
+    - aud
+    emailClaim: email
+  oidcConfig:
+    audienceClaims:
+    - aud
+    emailClaim: email
+    # oauth2-proxy's own audience check runs against the token it VERIFIES;
+    # the injected BEARER (the access token) carries aud=platform-api thanks
+    # to the realm's platform-api-audience scope, and this setting names it.
+    # Measured on the stand: removing it does NOT fail the login (the ID
+    # token always passes aud=client_id), so it is defense-in-depth per the
+    # oauth2-proxy docs, not the thing the backend check depends on -- that
+    # is the realm scope itself (the honest red mutation, evidence/1.1).
+    extraAudiences:
+    - platform-api
+    issuerURL: http://127.0.0.1:8081/realms/platform
+    userIDClaim: email
+  provider: keycloak-oidc
+  scope: openid
+server:
+  BindAddress: 127.0.0.1:4180
+  SecureBindAddress: ""
+  TLS: null
+upstreamConfig:
+  upstreams:
+  - flushInterval: 1s
+    id: backend
+    passHostHeader: true
+    path: /
+    proxyWebSockets: true
+    timeout: 30s
+    uri: https://127.0.0.1:8080
