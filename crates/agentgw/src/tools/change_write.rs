@@ -506,6 +506,7 @@ impl AgentGateway {
             None => match runner {
                 jenkins_runner::Runner::Local => {
                     self.run_validation_job(
+                        repo_id,
                         execution_id,
                         lease_token,
                         &clone_url,

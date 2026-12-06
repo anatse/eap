@@ -949,6 +949,8 @@ fn validation_checkout_script(authenticated_clone_url: &str, sha: &str) -> Strin
 
 struct ValidationJobSpec<'a> {
     job_name: &'a str,
+    repo_id: Uuid,
+    sccache_pvc: Option<&'a str>,
     clone_url: &'a str,
     pat_token: &'a str,
     sha: &'a str,
@@ -961,7 +963,7 @@ struct ValidationJobSpec<'a> {
 
 /// The runner and its live tests serialize this same production Job artifact.
 fn build_validation_job(spec: ValidationJobSpec<'_>) -> Result<Job, McpError> {
-    let ValidationJobSpec { job_name, clone_url, pat_token, sha, image, commands, sandbox_profile, kata_runtime_class, services } = spec;
+    let ValidationJobSpec { job_name, repo_id, sccache_pvc, clone_url, pat_token, sha, image, commands, sandbox_profile, kata_runtime_class, services } = spec;
         let authenticated_clone_url = inject_credential(clone_url, pat_token);
         // The generated script performs a bounded fetch of the one resolved
         // immutable SHA and checks out FETCH_HEAD. It never walks the default
@@ -993,6 +995,10 @@ fn build_validation_job(spec: ValidationJobSpec<'_>) -> Result<Job, McpError> {
             // from discovering all host CPUs and starting enough rustc
             // processes to hit the container limit during the final crates.
             validation_env.push(serde_json::json!({ "name": "CARGO_BUILD_JOBS", "value": "4" }));
+            if sccache_pvc.is_some() {
+                validation_env.push(serde_json::json!({ "name": "RUSTC_WRAPPER", "value": "sccache" }));
+                validation_env.push(serde_json::json!({ "name": "SCCACHE_DIR", "value": "/var/cache/sccache" }));
+            }
         }
         let mut container_spec = serde_json::json!({
             "name": "validate",
@@ -1038,7 +1044,24 @@ fn build_validation_job(spec: ValidationJobSpec<'_>) -> Result<Job, McpError> {
             "containers": [container_spec.take()],
             "volumes": [{ "name": "workspace", "emptyDir": {} }],
         });
-        pod_spec["containers"][0]["volumeMounts"] = serde_json::json!([{ "name": "workspace", "mountPath": "/tmp/workspace" }]);
+        let mut validation_mounts = vec![serde_json::json!({ "name": "workspace", "mountPath": "/tmp/workspace" })];
+        if let Some(claim_name) = sccache_pvc {
+            let repository_cache = repo_id.to_string();
+            pod_spec["initContainers"].as_array_mut().unwrap().insert(0, serde_json::json!({
+                "name": "sccache-directory",
+                "image": image,
+                "command": ["sh", "-c", "mkdir -p \"/var/cache/$CACHE_REPO_ID\""],
+                "env": [{ "name": "CACHE_REPO_ID", "value": repository_cache }],
+                "securityContext": { "allowPrivilegeEscalation": false, "runAsNonRoot": true, "runAsUser": 1000, "capabilities": { "drop": ["ALL"] } },
+                "volumeMounts": [{ "name": "validation-sccache", "mountPath": "/var/cache" }],
+            }));
+            pod_spec["volumes"].as_array_mut().unwrap().push(serde_json::json!({
+                "name": "validation-sccache",
+                "persistentVolumeClaim": { "claimName": claim_name },
+            }));
+            validation_mounts.push(serde_json::json!({ "name": "validation-sccache", "mountPath": "/var/cache/sccache", "subPath": repository_cache }));
+        }
+        pod_spec["containers"][0]["volumeMounts"] = serde_json::Value::Array(validation_mounts);
         validation_services::configure_postgres_runtime(&mut pod_spec, services)
             .map_err(|error| McpError::invalid_request(error, None))?;
         let runtime_class = AgentGateway::runtime_class_for_sandbox_profile(sandbox_profile, kata_runtime_class)

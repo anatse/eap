@@ -66,6 +66,7 @@ impl AgentGateway {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_validation_job(
         &self,
+        repo_id: RepoId,
         execution_id: Uuid,
         lease_token: Uuid,
         clone_url: &str,
@@ -106,8 +107,11 @@ impl AgentGateway {
         }
 
         let job_name = metadata::validation_job_name(execution_id);
+        let sccache_pvc = std::env::var("APP_VALIDATION_SCCACHE_PVC").ok().filter(|value| !value.trim().is_empty());
         let job = build_validation_job(ValidationJobSpec {
             job_name: &job_name,
+            repo_id: repo_id.as_uuid(),
+            sccache_pvc: sccache_pvc.as_deref(),
             clone_url,
             pat_token,
             sha,
