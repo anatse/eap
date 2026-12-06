@@ -4,101 +4,146 @@
 [owner design review](../../changes/performance-resource-efficiency-audit/evidence/owner-design-review-next-stage.md).
 Проверено на `master` = `4c8782a2b`.
 
+Статус: Owner Design Review проведён; D1–D3 приняты с уточнениями
+(2026-12-06). Реализация — после merge постановки и adoption.
+
 ## 1. Что уже есть (не дублировать)
 
 | Механизм | Где | Что даёт |
 |---|---|---|
 | Пин профиля | `product-process-profile:<id>@<version>`; `apps/agent-controller/src/lib.rs:1770,1785` | `catalog.for_profile(id, version)`; отсутствие профиля — `NoEligibleProfile`, без fallback |
-| Каталог и ETag | `apps/agent-controller/src/catalog_sync.rs` | `CatalogSource::{Env,Platform,LastGood}`, статус и возраст; плохой ответ не заменяет хороший |
+| Каталог и ETag | `apps/agent-controller/src/catalog_sync.rs` | `CatalogSource::{Env,Platform,LastGood}`, ETag, статус и возраст; плохой ответ не заменяет хороший |
 | Durable intent | `apps/server/src/managed_job_intents.rs` | profile id/version, deployment id, `selection_explanation`, operation key, attempt fence |
 | Run как durable запись | `create_agent_run`, `apps/agent-controller/src/lib.rs:2964` | `deployment_id` + `deployment_version` уже пишутся при создании Run |
-| Retry/recovery | `persisted_profile_selection`, `apps/agent-controller/src/lib.rs:3197`; `reconcile_managed_intents` `:3461`; `reconcile_managed_retries` `:3959` | продолжение по durable profile id/version |
+| Retry/recovery | `persisted_profile_selection`, `:3197`; `reconcile_managed_intents` `:3461`; `reconcile_managed_retries` `:3959` | продолжение по durable profile id/version |
 | Token quota | `crates/model-core/src/admission.rs`, `budget.rs`; REQ-AOBS-004/005 | deployment-level окно и резерв; приблизительность честно показывается |
 | Диагностика старта | `StartDiagnosticCode`, `record_dispatch_evaluation` | причина и стадия отказа в task/Run истории |
 
-## 2. Решение D1 — что именно закрепляется
+## 2. D1 — Deployment sibling pin (ACCEPTED with constraints)
 
 Пин — это два необязательных sibling-тега в `skill_tags` задачи:
 
 - `product-process-profile:<profile_id>@<version>` — уже существует;
-- `product-process-deployment:<deployment_id>@<version>` — новый.
+- `product-process-deployment:<deployment_id>@<version>` — принимается как
+  расширение существующего механизма, не новый runtime resolver.
 
-Оба тега разбираются в одном месте. Допускается ноль или один тег каждого
-вида; пустой id, нулевая версия, неверный формат или дубль блокируют dispatch
-как `BindingInvalid`. Пин deployment без пина профиля не даёт осмысленной
-пары и блокируется.
+Тег выражает **утверждённое требование к исполнению**, но не является
+самостоятельным источником authorization. Поэтому проверка пина включает:
 
-Версия профиля фиксирует модель, advisor, лимиты, `max_attempts` и image
-digest. Версия deployment фиксирует endpoint, provider и token quota. Runtime
-assignment — это связь профиля с deployment; отдельного значения runtime в
-пине нет. Pinned-задача принимает только assignment, который указывает ровно
-на закреплённые `deployment_id`+`version`; изменившийся assignment — это
-несовпадение, а не повод выбрать другой deployment. Так пин покрывает AC-01
-без новой таблицы и без второго резолвера.
+- валидацию ID и версии (непустой id, версия > 0, один тег каждого вида);
+- проверку scope и полномочий: кто и в каком репозитории вправе утвердить
+  deployment;
+- совместимость с профилем: deployment должен быть тем, который профиль
+  допускает; конфликтующая или неоднозначная пара отклоняется;
+- запрет несанкционированного изменения pin (агент не снимает и не заменяет
+  ограничение владельца);
+- сохранение effective configuration в существующих durable intent/Run
+  contracts, а не в параллельной таблице.
 
-Задача с одним профилем (без тега deployment) остаётся частично закреплённой:
-профиль и его версия не подменяются, deployment берётся из assignment и
-фиксируется в Run при первом dispatch; последующие попытки обязаны
-использовать именно эту запись. Полностью закреплённая конфигурация — оба
-тега.
+Fallback на другую версию явно закреплённого компонента запрещён. Ручное
+редактирование служебных тегов не должно оставаться обязательным
+пользовательским сценарием: долгосрочно pin ставит seed/adoption или
+уполномоченный оператор (D3).
 
-## 3. Решение D2 — каталог
+## 3. D2 — Auto / Partial / Full (ACCEPTED with explicit semantics)
 
-Pinned-задача (любой из тегов) исполняется только при
+Различаются три режима:
+
+1. **Auto Resolution** — ни профиль, ни deployment не закреплены; оба
+   выбираются существующей policy.
+2. **Partial Pin** — закреплён профиль; deployment разрешается существующим
+   resolver. Закреплённый профиль обязателен и не подменяется.
+3. **Full Pin** — закреплены и профиль, и deployment; оба обязательны.
+   Диагностические benchmark-runs используют Full Pin.
+
+Незакреплённые компоненты могут выбираться автоматически **только при
+первоначальном разрешении**. После создания durable execution intent
+фактически разрешённая конфигурация сохраняется независимо от исходного
+режима, и её незаметная замена запрещена между dispatch, worker startup,
+retry, recovery и continuation.
+
+Partial Pin не ослабляет обязательные бюджетные, security и engineering
+constraints: версия профиля по-прежнему фиксирует лимиты, advisor,
+`max_attempts` и образ, а deployment проходит действующий admission.
+S3 не расширяется другими комбинациями пина без необходимости.
+
+## 4. D3 — Источник deployment pin (ACCEPTED)
+
+Утверждённый deployment pin ставит seed/adoption либо уполномоченный
+оператор. Controller **не выставляет и не изменяет pin от имени владельца**.
+Controller выполняет:
+
+- разрешение конфигурации;
+- preflight;
+- проверку соответствия;
+- сохранение фактически выбранной конфигурации;
+- диагностику блокировки.
+
+Сохранение результата автоматического resolution не является изменением
+исходного execution intent задачи. Агент не может самостоятельно снять или
+заменить ограничение владельца либо расширить собственные полномочия.
+
+## 5. D4 — Catalog freshness guard (fail-closed)
+
+Pinned-задача (Partial или Full) исполняется только при
 `CatalogStatus.source == Platform`. `Env` и `LastGood` блокируют dispatch:
 bootstrap мог не знать о согласованных сущностях, а last-good — устареть.
-Причина называется в диагностике. Unpinned-задача по-прежнему может
-использовать любой снапшот, который держит controller: поведение обычных
-задач не меняется.
+Проверки источника недостаточно; preflight обязан подтвердить **фактическое
+соответствие** утверждённой конфигурации:
 
-Это использует существующий `catalog_sync.rs`; второй sync/refresh не
-вводится. Рестарт controller не является способом «починить» устаревший
-снапшот.
+- актуальность каталога и ETag (не только `source`);
+- точное совпадение `profile_id/version` и `deployment_id/version`;
+- deployment не отключён и доступен;
+- полномочия не отозваны;
+- несколько controller не расходятся: каждый сверяет durable запись с
+  каталогом, который он авторитетно подтвердил;
+- гонка между preflight и dispatch: selection фиксируется в intent, Run
+  пишет фактические id/version; reconciliation сверяет запись, а не
+  пересчитывает её;
+- изменение конфигурации между dispatch и первым model call: worker получает
+  уже зафиксированную конфигурацию, а gateway admission проверяет текущую
+  доступность deployment; отключённый deployment блокирует вызов.
 
-## 4. Решение D3 — где preflight
+Если авторитетно подтвердить закреплённую конфигурацию нельзя — fail-closed.
+Рестарт controller не является штатным способом применить изменение
+каталога; второй механизм синхронизации не создаётся.
 
-Preflight — чистая проверка выбранной конфигурации против пина,
-выполняемая в трёх точках, до создания Job:
+## 6. D5 — Preflight
+
+Preflight — чистая проверка выбранной конфигурации против пина и durable
+записи, выполняемая в трёх точках, до создания Job:
 
 1. `dispatch_managed_plan` — после `dispatch`-selection и до
    `reserve_managed_intent`/lease/`prepare_managed_run`;
 2. `reconcile_managed_intents` — до `build_job_spec` для уже durable intent;
 3. `reconcile_managed_retries` — до `build_job_spec`/`prepare_managed_retry_run`.
 
-В каждой точке сравниваются `profile.id`, `profile.version`, `deployment.id`,
+Сравниваются `profile.id`, `profile.version`, `deployment.id`,
 `deployment.version` с закреплёнными (из тегов для первого dispatch; из
 durable intent/Run для продолжений). Несовпадение или недоступность дают
 `state=blocked|pending` с причиной и expected/actual; Job не создаётся,
 платный model call не происходит. Fallback на другой профиль/deployment
 запрещён.
 
-Между preflight и созданием Job controller использует один и тот же снапшот
-каталога; selection фиксируется в intent, а Run пишет фактические
-`deployment_id/version`. Поэтому смена каталога после preflight не может
-незаметно подменить конфигурацию: следующая reconciliation увидит
-расхождение и заблокирует продолжение.
+## 7. D6 — Контракт будущего continuation (основа S2)
 
-## 5. Решение D4 — retry, resume, recovery
+S3 сохраняет закреплённую effective configuration при retry, checkpoint
+resume и recovery согласно действующим lifecycle contracts. При каждом
+продолжении заново проверяются:
 
-`persisted_profile_selection` сейчас находит профиль по id/version, а
-deployment — по текущему runtime assignment
-(`apps/agent-controller/src/lib.rs:3197`). Это и есть точка молчаливой
-подмены. Вместо неё:
+- актуальные полномочия;
+- доступность deployment;
+- действующие security policies;
+- остаток бюджета;
+- ограничения `attempts`;
+- совместимость checkpoint.
 
-- для intent, у которого уже есть Run, ожидаемые `deployment_id/version`
-  берутся из Run/`selection_explanation` и передаются в
-  `persisted_profile_selection` как обязательные;
-- для retry — из родительского Run; `ManagedJobRetry`/ответ intent получает
-  недостающие поля версии deployment из существующей durable записи;
-- assignment, указывающий на другой deployment или версию, блокирует
-  продолжение с причиной, а не пересоздаёт конфигурацию.
+Использованный бюджет не обнуляется; отозванные полномочия не
+восстанавливаются; приблизительная deployment quota не превращается в
+заявленную строгую гарантию совокупного расхода. Интеграция
+approval → continuation в S3 не реализуется (S2 DEFER).
 
-`attempt`/`max_attempts`, used budget, operation key и checkpoint/fencing не
-пересчитываются и не сбрасываются: это существующие механизмы, пин только
-запрещает менять конфигурацию. Повтор подтверждённого side effect не
-разрешается; unknown остаётся unknown.
-
-## 6. Решение D5 — границы полномочий и бюджета
+## 8. D7 — Границы полномочий и бюджета
 
 Пин не является полномочием. Отозванный grant, истёкший PAT, снятая
 permission, риск-политика и admission проверяются как раньше и сильнее
@@ -110,44 +155,36 @@ deployment-level и приблизительными (REQ-AOBS-005); preflight �
 недоступность/disabled, но не выдаёт остаток за гарантию. `max_attempts` и
 лимиты берутся из закреплённой версии профиля и не повышаются.
 
-## 7. Диагностика для владельца
+## 9. D8 — Диагностика для владельца
 
 Используются существующие `StartDiagnosticCode` и `record_dispatch_evaluation`:
 причина (`catalog_not_confirmed`, `binding_invalid`, `selection_mismatch`,
-`pinned_deployment_unavailable`, `pinned_profile_unavailable`) и
-expected/actual конфигурация. Новый экран не вводится; owner видит причину в
-task/Run истории, как требует REQ-MAR-001. Секреты и ключи не попадают в
-диагностику.
+`pinned_deployment_unavailable`, `pinned_profile_unavailable`,
+`pin_unauthorized`) и expected/actual конфигурация. Новый экран не вводится;
+owner видит причину в task/Run истории, как требует REQ-MAR-001. Секреты и
+ключи не попадают в диагностику.
 
-## 8. Открытые решения владельца
+## 10. Открытые решения
 
-1. **Формат deployment-пина.** Предлагается sibling-тег
-   `product-process-deployment:<id>@<version>`. Альтернатива — расширять
-   существующий тег профиля; она ломает обратную совместимость чтения старых
-   тегов. Рекомендация — sibling-тег.
-2. **Полнота пина для benchmark-задач.** Предлагается требовать оба тега для
-   «согласованной» конфигурации; профиль без deployment-тега считается
-   частичным пином. Подтвердить, что частичный пин допустим для обычных
-   process-задач.
-3. **Кто выставляет deployment-тег.** Предлагается, чтобы его ставил тот же
-   путь, который создаёт benchmark/process-задачу (seed/оператор), а не
-   controller: controller не должен угадывать согласованную конфигурацию.
-   Подтвердить для process-as-spine задач.
+Архитектурных развилок не осталось: D1–D3 приняты, порядок и границы
+зафиксированы. Единственный follow-up вне S3 — убрать обязательное ручное
+редактирование служебных тегов из пользовательского сценария (seed/adoption
+или операторский интерфейс); это не меняет контракт S3.
 
-## 9. Соответствие AC
+## 11. Соответствие AC
 
 | AC | Где закрывается |
 |---|---|
-| AC-01 закреплённая конфигурация используется | D1, D3 |
-| AC-02 stale snapshot блокирует | D2 |
-| AC-03 недоступная конфигурация блокирует до model call | D2, D3 |
-| AC-04 no-quota deployment не заменяет закреплённый | D1 (deployment+version), D3 |
-| AC-05 advisor ON не заменяет согласованный OFF | D1 (версия профиля) |
-| AC-06 attempts не увеличиваются | D5 |
-| AC-07 смена каталога между preflight и dispatch не обходит | D3 (снапшот + durable Run) |
-| AC-08 автоматический resolution сохраняется | D2 (unpinned) |
-| AC-09 owner видит причину и expected/actual | D7 |
-| AC-10 retry/recovery не ослабляют | D4 |
-| AC-11 отозванные полномочия/security сильнее пина | D5 |
-| AC-12 приблизительный расход не выдаётся за гарантию | D5 |
-| AC-13 red→green/acceptance/checkpoint/fencing/merge contracts сохранены | D4, задачи 3–4 |
+| AC-01 закреплённая конфигурация используется | D1, D2, D5 |
+| AC-02 stale snapshot блокирует | D4 |
+| AC-03 недоступная конфигурация блокирует до model call | D4, D5 |
+| AC-04 no-quota deployment не заменяет закреплённый | D1 (deployment+version), D5 |
+| AC-05 advisor ON не заменяет согласованный OFF | D1/D2 (версия профиля) |
+| AC-06 attempts не увеличиваются | D7 |
+| AC-07 смена каталога между preflight и dispatch не обходит | D4, D5 |
+| AC-08 автоматический resolution сохраняется | D2, D5 (Auto Resolution) |
+| AC-09 owner видит причину и expected/actual | D8 |
+| AC-10 retry/recovery не ослабляют | D6 |
+| AC-11 отозванные полномочия/security сильнее пина | D7 |
+| AC-12 приблизительный расход не выдаётся за гарантию | D7 |
+| AC-13 red→green/acceptance/checkpoint/fencing/merge contracts сохранены | D6, задачи 1.5–1.6 |

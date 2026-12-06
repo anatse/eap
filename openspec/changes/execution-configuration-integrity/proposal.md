@@ -26,32 +26,47 @@ v73, `deepseek-v4-flash` с `token_limit: null` и advisor ON. Причины л
 
 ## What changes
 
-Новая capability `execution-configuration-integrity`:
+Новая capability `execution-configuration-integrity`. Owner Design Review
+принял D1–D3:
 
-- Задача MAY закрепить исполняемую конфигурацию: профиль и его версию,
-  deployment и его версию. Пин профиля уже существует; добавляется
-  необязательный sibling-тег deployment. Версия профиля фиксирует модель,
-  advisor, лимиты, `max_attempts` и image digest; версия deployment фиксирует
-  endpoint, provider и token quota. Отдельной параллельной системы выбора
-  runtime не вводится.
-- Dispatch MUST проверять эффективную конфигурацию до создания Job/первого
-  model call: pinned-задача исполняется только из подтверждённого платформой
-  каталога и только с закреплёнными profile+version и deployment+version.
-  Несовпадение, отсутствие, disabled/stale сущность или неподходящий runtime
-  assignment блокируют dispatch с причиной и expected/actual, без fallback.
-- Закрепление сохраняется на retry, checkpoint resume, recovery и
-  последующее continuation: конфигурация берётся из durable записи, а не
-  выбирается заново; used budget не сбрасывается, число attempts не
-  увеличивается, подтверждённые side effects не повторяются.
-- Отзыв прав и security-проверки всегда сильнее пина: пин не восстанавливает
-  отозванный grant и не ослабляет admission/риск-политику.
-- Незакреплённые задачи продолжают автоматический runtime resolution без
-  изменения поведения.
+- **D1.** Sibling-тег `product-process-deployment:<id>@<version>` расширяет
+  существующий пин профиля; это утверждённое требование к исполнению, но не
+  самостоятельный источник authorization. Проверяются ID/version, scope и
+  полномочия, совместимость с профилем; конфликтующие и неоднозначные pins
+  отклоняются, несанкционированное изменение pin запрещено, fallback на
+  другую версию закреплённого компонента запрещён.
+- **D2.** Три режима: Auto Resolution (оба компонента выбираются policy),
+  Partial Pin (закреплён профиль, deployment разрешается существующим
+  resolver) и Full Pin (закреплены оба; benchmark-runs используют Full Pin).
+  После создания durable intent фактически разрешённая конфигурация
+  сохраняется в любом режиме и не подменяется между dispatch, worker
+  startup, retry, recovery и continuation. Partial Pin не ослабляет
+  бюджетные, security и engineering constraints.
+- **D3.** Deployment pin ставит seed/adoption или уполномоченный оператор;
+  controller не выставляет и не изменяет pin, а разрешает конфигурацию,
+  выполняет preflight, проверяет соответствие, сохраняет фактический выбор и
+  диагностирует блокировку. Агент не может снять ограничение владельца или
+  расширить свои полномочия.
+
+Dispatch pinned-задачи MUST исполняться только из авторитетно
+подтверждённого каталога и только с закреплёнными компонентами; проверяются
+актуальность/ETag, точное совпадение ID/version, доступность deployment,
+отзыв полномочий, рассинхронизация нескольких controller, гонка
+preflight→dispatch и изменение конфигурации до первого model call. При
+невозможности подтвердить конфигурацию — fail-closed, без fallback. Второй
+механизм синхронизации каталога и рестарт controller как штатное средство не
+вводятся.
+
+Закрепление сохраняется на retry, checkpoint resume, recovery и основу
+будущего continuation (S2): конфигурация берётся из durable записи, заново
+проверяются полномочия, доступность deployment, security policies, остаток
+бюджета, attempts и совместимость checkpoint; used budget не сбрасывается,
+отозванные полномочия не восстанавливаются.
 
 **Не входит:** новый резолвер runtime; новая система бюджета; Agent Autonomy
 Policy; Human Approval Continuation (S2); гарантия точного денежного бюджета
 (квота остаётся приблизительной, REQ-AOBS-005); повышение `max_attempts` или
-ослабление лимитов ради продолжения.
+ослабление лимитов; дополнительные комбинации pin сверх D2.
 
 ## Impact
 
@@ -62,7 +77,7 @@ Policy; Human Approval Continuation (S2); гарантия точного ден
   (resume/recovery).
 - Код: `apps/agent-controller/src/lib.rs` (pin parsing, catalog restriction,
   preflight, retry/recovery selection), `apps/agent-controller/src/catalog_sync.rs`
-  (использовать существующий `CatalogStatus`, без второго механизма),
+  (существующий `CatalogStatus`, без второго механизма),
   `apps/server/src/managed_job_intents.rs` (durable deployment идентичность в
   ответах intent/retry), `apps/server/src/agent_runs.rs` (запись/чтение
   deployment version, если её не хватает retry-пути), тесты controller/server.
@@ -71,4 +86,5 @@ Policy; Human Approval Continuation (S2); гарантия точного ден
   `selection_explanation`; новых таблиц не требуется. Если версия deployment
   не сохраняется намерением, она добавляется в существующую durable запись,
   а не в параллельную.
-- Статус: постановка на review. Реализация — после merge и adoption.
+- Статус: D1–D3 приняты; постановка на merge владельцем. Реализация — после
+  merge и adoption, отдельным MR.
