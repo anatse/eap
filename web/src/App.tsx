@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertCircle } from "lucide-react";
 import { Route, Routes } from "react-router";
-import { handleCallback, isAuthenticated, isCallback, login, logout } from "./auth";
+import { login, logout } from "./auth";
+import { getCurrentUser } from "./api";
 import { AppShell } from "@/components/AppShell";
 import { UserDirectoryProvider } from "@/components/UserDirectoryProvider";
 import { RepoListPage } from "@/pages/RepoListPage";
@@ -45,40 +46,36 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
 function App() {
-  const [authed, setAuthed] = useState(isAuthenticated());
+  // Auth state comes from the backend: `GET /me` (server-verified identity,
+  // REQ-AUTH-001). 401 -> the sign-in card; success -> the shell. There is
+  // no OAuth callback handling here -- the iam-proxy web layer owns the
+  // flow, and the session cookie rides along automatically.
+  const [authState, setAuthState] = useState<"checking" | "signedOut" | "signedIn">("checking");
   const [error, setError] = useState<string | null>(null);
 
-  // UI-1b's own DoD: "an authenticated call to a real backend route
-  // proves the token round-trips." Runs once, on the redirect back from
-  // Keycloak (`?code=&state=` present in the URL).
-  //
-  // `ranCallback` guards against a real bug found by hand, not a
-  // theoretical one: React StrictMode (dev mode only) intentionally
-  // double-invokes effects to surface impurity, and `handleCallback` is
-  // genuinely not safe to run twice concurrently -- both invocations
-  // start synchronously before either's first `await`, so the second
-  // one reads `sessionStorage` keys the first has already cleared and
-  // throws "invalid OAuth callback," even though the first invocation
-  // goes on to succeed. The visible symptom was a real, reproducible
-  // one: the authenticated view rendering correctly *alongside* a stale
-  // error message that never cleared. A `useRef` (not `useState`, which
-  // wouldn't be settled synchronously in time to block the second
-  // invocation) makes the guard itself synchronous.
-  const ranCallback = useRef(false);
-  useEffect(() => {
-    if (!isCallback() || ranCallback.current) return;
-    ranCallback.current = true;
-    handleCallback()
-      .then(() => setAuthed(true))
-      .catch((e: unknown) => setError(String(e)));
-  }, []);
+  const checkAuth = () => {
+    setAuthState("checking");
+    getCurrentUser()
+      .then(() => setAuthState("signedIn"))
+      .catch(() => setAuthState("signedOut"));
+  };
+  useEffect(checkAuth, []);
 
   function handleSignOut() {
-    logout();
-    setAuthed(false);
+    // /oauth2/sign_out clears the proxy session AND the Keycloak SSO;
+    // the page reload lands back on the sign-in card via the check above.
+    void logout();
   }
 
-  if (!authed) {
+  if (authState === "checking") {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-background">
+        <span className="font-mono text-sm text-muted-foreground">Loading…</span>
+      </main>
+    );
+  }
+
+  if (authState === "signedOut") {
     return (
       <main className="flex min-h-screen flex-col items-center justify-center gap-6 bg-background p-4">
         <div className="flex items-center gap-3">
@@ -95,14 +92,16 @@ function App() {
               className="w-full"
               onClick={() => {
                 // Real Docker Hub feedback: `void login()` here used to
-                // discard a real rejection (e.g. no secure context for
-                // `crypto.subtle`) as an unhandled promise rejection --
-                // visible only in devtools, never to the person looking
-                // at the button. Routed through the same sign-in-error
-                // `Alert` below that `handleCallback`'s own failures
-                // already use.
+                // discard a real rejection as an unhandled promise
+                // rejection -- visible only in devtools, never to the
+                // person looking at the button. Routed through the same
+                // sign-in-error `Alert` below.
                 setError(null);
-                login().catch((e: unknown) => setError(String(e)));
+                try {
+                  login();
+                } catch (e) {
+                  setError(String(e));
+                }
               }}
             >
               Sign in
