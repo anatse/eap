@@ -12,6 +12,7 @@
 use crate::authn;
 use crate::branch_protection::{self, RefUpdateDecision};
 use crate::browse::resolve_ref;
+use crate::refs;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
@@ -165,6 +166,13 @@ pub async fn create_branch(State(state): State<AppState>, headers: HeaderMap, Pa
         }
     }
 
+    let _ref_lock = match metadata::ref_lock::acquire(&state.db_pool, repo_id.as_uuid()).await {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::error!(error = %error, repo_id = %repo_id, "failed to lock repository refs");
+            return (StatusCode::SERVICE_UNAVAILABLE, "cannot serialize repository ref update").into_response();
+        }
+    };
     let zero = common::Oid::new(ZERO_OID).expect("ZERO_OID is a constant, always valid hex");
     if let Err(e) = state.git_backend.update_ref(repo_id, &refname, zero, target.clone()).await {
         return match e {
@@ -174,6 +182,9 @@ pub async fn create_branch(State(state): State<AppState>, headers: HeaderMap, Pa
                 (StatusCode::INTERNAL_SERVER_ERROR, "failed to create branch").into_response()
             }
         };
+    }
+    if let Err(error) = refs::mirror_transaction(&state.db_pool, repo_id.as_uuid(), &[(ZERO_OID.into(), target.to_string(), refname.clone())]).await {
+        tracing::error!(error = %error, repo_id = %repo_id, branch = %refname, "branch created but ref continuity mirror failed");
     }
 
     tracing::info!(actor = %claims.subject, repo_id = %repo_id, branch = %req.name, "branch created");
@@ -244,11 +255,19 @@ pub(crate) async fn delete_branch_ref(
         }
     }
 
+    let _ref_lock = metadata::ref_lock::acquire(&state.db_pool, repo_id.as_uuid()).await.map_err(|error| {
+        tracing::error!(error = %error, repo_id = %repo_id, "failed to lock repository refs");
+        (StatusCode::SERVICE_UNAVAILABLE, "cannot serialize repository ref update".to_string())
+    })?;
     let zero = common::Oid::new(ZERO_OID).expect("ZERO_OID is a constant, always valid hex");
+    let deleted_oid = current_target.to_string();
     state.git_backend.update_ref(repo_id, &refname, current_target, zero).await.map_err(|e| {
         tracing::error!(error = %e, repo_id = %repo_id, branch = %name, "update_ref failed for delete_branch");
         (StatusCode::INTERNAL_SERVER_ERROR, "failed to delete branch".to_string())
     })?;
+    if let Err(error) = refs::mirror_transaction(&state.db_pool, repo_id.as_uuid(), &[(deleted_oid, ZERO_OID.into(), refname.clone())]).await {
+        tracing::error!(error = %error, repo_id = %repo_id, branch = %refname, "branch deleted but ref continuity mirror failed");
+    }
     tracing::info!(actor = %subject, repo_id = %repo_id, branch = %name, "branch deleted");
     Ok(())
 }

@@ -744,6 +744,11 @@ export interface AgentRunPolicyEvaluation {
   requested_paths: string[];
   facts_hash: string;
   created_at: string;
+  /// Set when a human already approved this evaluation; the evaluation's
+  /// `verdict` stays `human_gate`/`escalate` regardless.
+  approval_id?: string | null;
+  approved_by?: string | null;
+  approved_at?: string | null;
 }
 
 /// One `agent_run_policy_evaluation` row still awaiting a human decision,
@@ -3120,10 +3125,11 @@ export interface ProposeArchitectureEditResult {
 /// mutating call in this file already uses.
 export async function proposeArchitectureEdit(
   repoId: string,
-  args: { sourceSha: string; content: string; branch: string; title: string; description?: string },
+  args: { sourceSha: string; targetRef?: string | null; content: string; branch: string; title: string; description?: string },
 ): Promise<ProposeArchitectureEditResult> {
   const res = await apiMutate(`/repos/${repoId}/architecture/edits`, "POST", {
     source_sha: args.sourceSha,
+    target_ref: args.targetRef ?? null,
     content: args.content,
     branch: args.branch,
     title: args.title,
@@ -3139,10 +3145,11 @@ export async function proposeArchitectureEdit(
 /// `path` that isn't one of this repo's own declared sources).
 export async function proposeSourceEdit(
   repoId: string,
-  args: { sourceSha: string; path: string; content: string; branch: string; title: string; description?: string },
+  args: { sourceSha: string; targetRef?: string | null; path: string; content: string; branch: string; title: string; description?: string },
 ): Promise<ProposeArchitectureEditResult> {
   const res = await apiMutate(`/repos/${repoId}/architecture/sources/edit`, "POST", {
     source_sha: args.sourceSha,
+    target_ref: args.targetRef ?? null,
     path: args.path,
     content: args.content,
     branch: args.branch,
@@ -3919,8 +3926,8 @@ export async function adoptSpecChange(systemId: string, slug: string, repoId: st
 
 /// D-02: the owner names the line further work on an uncertain change continues
 /// on. The server records the decision without rewriting the historical snapshot.
-export async function confirmSpecChangeTarget(systemId: string, slug: string, lineKey: string, reason: string): Promise<void> {
-  const res = await apiMutate(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}/target`, "POST", { line_key: lineKey, reason });
+export async function confirmSpecChangeTarget(systemId: string, slug: string, lineKey: string, reason: string, decision: "restore" | "new_generation" = "new_generation"): Promise<void> {
+  const res = await apiMutate(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}/target`, "POST", { line_key: lineKey, reason, decision });
   await expectOk(res, "POST spec change target");
 }
 

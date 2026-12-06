@@ -136,7 +136,20 @@ pub async fn reference_transaction(
         return (StatusCode::OK, "mirrored 0 ref(s)").into_response();
     }
 
-    match refs::mirror_transaction(&state.db_pool, repo_id, &updates).await {
+    let mut fast_forward_refs = Vec::new();
+    for (old, new, ref_name) in &updates {
+        if !ref_name.starts_with("refs/heads/") || old.chars().all(|ch| ch == '0') || new.chars().all(|ch| ch == '0') {
+            continue;
+        }
+        let (Ok(old), Ok(new)) = (common::Oid::new(old.clone()), common::Oid::new(new.clone())) else {
+            continue;
+        };
+        if state.git_backend.merge_base(RepoId::new(repo_id), old.clone(), new, None).await.is_ok_and(|base| base == old) {
+            fast_forward_refs.push(ref_name.clone());
+        }
+    }
+
+    match refs::mirror_transaction_with_fast_forwards(&state.db_pool, repo_id, &updates, &fast_forward_refs).await {
         Ok(()) => {
             tracing::info!(repo_id = %repo_id, count = updates.len(), "REF read-model mirrored");
             (StatusCode::OK, format!("mirrored {} ref(s)", updates.len())).into_response()

@@ -383,23 +383,35 @@ const MAX_SKILL_TAGS: usize = 20;
 const MAX_SKILL_TAG_LEN: usize = 64;
 
 #[allow(clippy::result_large_err)]
-fn validate_skill_tags(tags: &[String]) -> Result<(), Response> {
+/// REQ-ECI-001/005: the execution-pin tags as a set, so an agent's ordinary
+/// tag edit is allowed while adding, replacing or removing a pin is not.
+fn execution_pin_tags(tags: &[String]) -> std::collections::BTreeSet<&str> {
+    tags.iter()
+        .map(String::as_str)
+        .filter(|tag| {
+            tag.starts_with("product-process-profile:")
+                || tag.starts_with("product-process-deployment:")
+        })
+        .collect()
+}
+
+fn validate_skill_tags(tags: &[String]) -> Result<(), Box<Response>> {
     if tags.len() > MAX_SKILL_TAGS {
-        return Err((StatusCode::BAD_REQUEST, format!("skill_tags must not exceed {MAX_SKILL_TAGS} entries, got {}", tags.len())).into_response());
+        return Err(Box::new((StatusCode::BAD_REQUEST, format!("skill_tags must not exceed {MAX_SKILL_TAGS} entries, got {}", tags.len())).into_response()));
     }
     let mut seen = std::collections::HashSet::with_capacity(tags.len());
     for tag in tags {
         if tag.trim().is_empty() {
-            return Err((StatusCode::BAD_REQUEST, "skill_tags must not contain an empty (or whitespace-only) entry").into_response());
+            return Err(Box::new((StatusCode::BAD_REQUEST, "skill_tags must not contain an empty (or whitespace-only) entry").into_response()));
         }
         if tag.chars().count() > MAX_SKILL_TAG_LEN {
-            return Err((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} exceeds {MAX_SKILL_TAG_LEN} characters")).into_response());
+            return Err(Box::new((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} exceeds {MAX_SKILL_TAG_LEN} characters")).into_response()));
         }
         if tag.contains('\n') || tag.contains('\r') {
-            return Err((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} must not contain a newline")).into_response());
+            return Err(Box::new((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} must not contain a newline")).into_response()));
         }
         if !seen.insert(tag.as_str()) {
-            return Err((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} is duplicated")).into_response());
+            return Err(Box::new((StatusCode::BAD_REQUEST, format!("skill tag {tag:?} is duplicated")).into_response()));
         }
     }
     Ok(())
@@ -459,7 +471,14 @@ pub async fn create_task(State(state): State<AppState>, headers: HeaderMap, Path
         Err(response) => return response,
     };
     if let Err(response) = validate_skill_tags(&req.skill_tags) {
-        return response;
+        return *response;
+    }
+    // REQ-ECI-001/005 / ECI-R1: a pin is an owner-approved execution
+    // requirement, not something an agent may add when creating its own task.
+    if crate::agent_runs::token_kind(&state, &headers).await == "agent"
+        && metadata::carries_execution_pin(&req.skill_tags)
+    {
+        return (StatusCode::FORBIDDEN, "an agent may not create a task with an execution pin; only a person, seed or adoption may set it").into_response();
     }
     if let Some(mr_id) = req.merge_request_id {
         // Same scoping check `merge_requests.rs::get_owned` uses -- a task
@@ -623,8 +642,19 @@ pub async fn patch_task(State(state): State<AppState>, headers: HeaderMap, Path(
     if let Err(response) = authorize(&state, &headers, repo_id, Action::Write).await {
         return response;
     }
-    if let Err(e) = get_owned(&state, repo_id, task_id).await {
-        return error_response(e);
+    let existing = match get_owned(&state, repo_id, task_id).await {
+        Ok(task) => task,
+        Err(e) => return error_response(e),
+    };
+    // REQ-ECI-001/005 / ECI-R1: an agent may edit ordinary tags, but not add,
+    // replace or remove an owner-approved execution pin. Only a person, seed or
+    // adoption may change the pin; this is the existing write authorization,
+    // not a second system.
+    if let Some(tags) = &req.skill_tags
+        && crate::agent_runs::token_kind(&state, &headers).await == "agent"
+        && execution_pin_tags(&existing.skill_tags) != execution_pin_tags(tags)
+    {
+        return (StatusCode::FORBIDDEN, "an agent may not add, replace or remove an execution pin; only a person, seed or adoption may change it").into_response();
     }
     let priority = match req.priority.as_deref().map(parse_priority) {
         Some(Ok(p)) => Some(p),
@@ -634,7 +664,7 @@ pub async fn patch_task(State(state): State<AppState>, headers: HeaderMap, Path(
     if let Some(tags) = &req.skill_tags
         && let Err(response) = validate_skill_tags(tags)
     {
-        return response;
+        return *response;
     }
     // The start time first: when it is refused (a run is under way, the date is too far) nothing else of the request is applied.
     if let Some(start) = req.start_not_before

@@ -405,3 +405,67 @@
             let (status, body) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks?kind=bogus")).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         }
+
+        /// REQ-ECI-001/005 (ECI-R1): an agent may edit ordinary skill tags but
+        /// may not add, replace or remove the owner-approved execution pin
+        /// through the task PATCH path. A person may change it.
+        #[tokio::test]
+        async fn an_agent_cannot_change_an_execution_pin_but_can_change_ordinary_tags() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("pin-task-repo")).await;
+            let app = build_app(state.clone());
+            let (_, created) = post_json_as(
+                &app,
+                Some(&alice),
+                &format!("/repos/{repo_id}/tasks"),
+                serde_json::json!({
+                    "title": "pinned task",
+                    "skill_tags": ["coding", "product-process-profile:bench@7", "product-process-deployment:d1@1"]
+                }),
+            ).await;
+            let task_id = created["id"].as_str().unwrap();
+            let run_id = Uuid::new_v4();
+            state.agent_runs.create(metadata::NewAgentRun {
+                id: run_id, repo_id, system_id: None, spec_change_id: None,
+                agent_task_id: Some(Uuid::parse_str(task_id).unwrap()), repository_change_id: None, parent_run_id: None,
+                subject: "pin-agent".into(), token_kind: "agent".into(), harness: "test".into(),
+                provider: None, model_id: None, profile_id: None, profile_version: None,
+                deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
+                model_secret_store: None, model_secret_name: None, model_secret_version: None,
+            }).await.unwrap();
+            let agent = run_grant_as(&pool, "pin-agent", run_id).await;
+            let create_path = format!("/repos/{repo_id}/tasks");
+            let (status, refused_create) = post_json_as(&app, Some(&agent), &create_path, serde_json::json!({
+                "title": "agent pinned task",
+                "skill_tags": ["coding", "product-process-profile:bench@7"]
+            })).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "an agent adding a pin on create must be refused: {refused_create}");
+            let (status, normal) = post_json_as(&app, Some(&agent), &create_path, serde_json::json!({
+                "title": "agent ordinary task",
+                "skill_tags": ["coding", "docs"]
+            })).await;
+            assert_eq!(status, StatusCode::CREATED, "ordinary tags still work on create: {normal}");
+
+            let path = format!("/repos/{repo_id}/tasks/{task_id}");
+
+            let (status, refused) = patch_json_as(&app, Some(&agent), &path, serde_json::json!({
+                "skill_tags": ["coding", "docs"]
+            })).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "an agent removing the pin must be refused: {refused}");
+            let (_, unchanged) = get_json_as(&app, Some(&alice), &path).await;
+            assert!(unchanged["skill_tags"].as_array().unwrap().iter().any(|tag| tag == "product-process-profile:bench@7"));
+
+            let (status, updated) = patch_json_as(&app, Some(&agent), &path, serde_json::json!({
+                "skill_tags": ["coding", "docs", "product-process-profile:bench@7", "product-process-deployment:d1@1"]
+            })).await;
+            assert_eq!(status, StatusCode::OK, "ordinary tags may still change: {updated}");
+            assert!(updated["skill_tags"].as_array().unwrap().iter().any(|tag| tag == "docs"));
+
+            let (status, human) = patch_json_as(&app, Some(&alice), &path, serde_json::json!({
+                "skill_tags": ["coding"]
+            })).await;
+            assert_eq!(status, StatusCode::OK, "a person may change the pin: {human}");
+        }

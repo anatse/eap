@@ -54,6 +54,7 @@ export function AdoptionPreview({
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
   const [targetReason, setTargetReason] = useState("");
+  const [targetDecision, setTargetDecision] = useState<"restore" | "new_generation">("new_generation");
 
   useEffect(() => {
     let cancelled = false;
@@ -107,7 +108,7 @@ export function AdoptionPreview({
     setApplied(false);
     setError(null);
     try {
-      await confirmSpecChangeTarget(systemId, change.slug, "main", targetReason.trim());
+      await confirmSpecChangeTarget(systemId, change.slug, "main", targetReason.trim(), targetDecision);
       setTargetReason("");
       setRevision((v) => v + 1);
     } catch (e) {
@@ -142,6 +143,10 @@ export function AdoptionPreview({
             <div data-testid="adoption-confirm-target" className="flex flex-col gap-1.5 rounded-md border px-2.5 py-2">
               <span className="font-medium">{t("repo_spec_page.adoption_preview.confirm_target_title")}</span>
               <span className="text-muted-foreground">{t("repo_spec_page.adoption_preview.confirm_target_hint")}</span>
+              <select value={targetDecision} onChange={(event) => setTargetDecision(event.target.value as "restore" | "new_generation")} className="w-fit rounded border bg-background px-2 py-1 text-xs" aria-label={t("repo_spec_page.adoption_preview.confirm_target_decision")}>
+                <option value="new_generation">{t("repo_spec_page.adoption_preview.new_generation")}</option>
+                <option value="restore">{t("repo_spec_page.adoption_preview.restore_generation")}</option>
+              </select>
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   value={targetReason}
@@ -157,7 +162,7 @@ export function AdoptionPreview({
                   disabled={busy || targetReason.trim() === ""}
                   onClick={() => void confirmPrimaryLine()}
                 >
-                  {t("repo_spec_page.adoption_preview.confirm_primary")}
+                  {targetDecision === "restore" ? t("repo_spec_page.adoption_preview.restore_primary") : t("repo_spec_page.adoption_preview.confirm_primary")}
                 </Button>
               </div>
             </div>

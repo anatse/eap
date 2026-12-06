@@ -1776,12 +1776,74 @@ impl From<&MergeFailure> for MergeFailureResponse {
 /// that skipped the gate, the conflict check or the ref CAS would not be a
 /// drifting copy, it would be a hole -- and the set path is precisely the
 /// one an agent can reach.
+async fn ensure_spec_change_merge_target(
+    state: &AppState,
+    repo_id: RepoId,
+    mr: &MergeRequest,
+) -> Result<(), Error> {
+    type Target = (Option<String>, Option<String>, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>, bool);
+    let target: Option<Target> = sqlx::query_as(
+        "SELECT snapshot.target_ref, snapshot.base_sha, snapshot.binding_generation_id, current_binding.id, current_binding.continuity, line.line_key, (source_line.line_key = 'legacy' AND change.historical_target_state = 'CONFIRMED' AND change.active_target_line_id IS NULL) \
+         FROM agent_provenance provenance \
+         JOIN repository_change change_row ON change_row.id = provenance.repository_change_id \
+         JOIN spec_change change ON change.id = change_row.spec_change_id \
+         JOIN system_line source_line ON source_line.id = change.line_id \
+         LEFT JOIN spec_change_snapshot snapshot ON snapshot.spec_change_id = change_row.spec_change_id AND snapshot.repo_id = change_row.repo_id \
+         LEFT JOIN system_line_binding_generation pinned ON pinned.id = snapshot.binding_generation_id \
+         LEFT JOIN system_line line ON line.id = pinned.line_id \
+         LEFT JOIN system_line_binding_generation current_binding ON current_binding.line_id = pinned.line_id AND current_binding.repo_id = pinned.repo_id AND current_binding.is_current \
+         WHERE provenance.merge_request_id = $1 AND change_row.repo_id = $2 AND change_row.kind = 'spec' \
+         ORDER BY provenance.created_at DESC LIMIT 1",
+    )
+    .bind(mr.id)
+    .bind(repo_id.as_uuid())
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to resolve the merge request's OpenSpec target: {error}")))?;
+    let Some((target_ref, base_sha, generation_id, current_generation, continuity, line_key, legacy_compatible)) = target else {
+        return Ok(());
+    };
+    if target_ref.is_none() && base_sha.is_none() && legacy_compatible {
+        let default_ref = state.git_backend.resolve_head(repo_id).await?
+            .ok_or_else(|| Error::Conflict("repository has no default branch".into()))?;
+        if mr.target_branch == default_ref.trim_start_matches("refs/heads/") {
+            return Ok(());
+        }
+    }
+    let (Some(target_ref), Some(base_sha), Some(generation_id), Some(current_generation), Some(continuity), Some(line_key)) =
+        (target_ref, base_sha, generation_id, current_generation, continuity, line_key)
+    else {
+        return Err(Error::Conflict("spec-linked merge request has no current immutable target snapshot".into()));
+    };
+    if generation_id != current_generation || continuity != "CONTINUOUS" {
+        return Err(Error::Conflict(format!("spec-linked merge request target {target_ref:?} has broken or changed binding continuity")));
+    }
+    let expected_ref = format!("refs/heads/{}", mr.target_branch);
+    if target_ref != expected_ref {
+        return Err(Error::Conflict(format!("merge request targets {expected_ref:?}, but its change is pinned to {target_ref:?}")));
+    }
+    let default_ref = state.git_backend.resolve_head(repo_id).await?
+        .ok_or_else(|| Error::Conflict("repository has no default branch".into()))?;
+    let default_ref = format!("refs/heads/{}", default_ref.trim_start_matches("refs/heads/"));
+    if !matches!(line_key.as_str(), "main" | "legacy") || target_ref != default_ref {
+        return Err(Error::Conflict("release merge requires line-aware execution and evidence, which are not yet available".into()));
+    }
+    let target_tip = resolve_branch_tip(state.git_backend.as_ref(), repo_id, &mr.target_branch).await?;
+    let base = Oid::new(base_sha)?;
+    if state.git_backend.merge_base(repo_id, base.clone(), target_tip, None).await? != base {
+        return Err(Error::Conflict(format!("merge request target {target_ref:?} moved outside its immutable snapshot history")));
+    }
+    Ok(())
+}
+
 pub(crate) async fn merge_one(
     state: &AppState,
     claims: &auth::Claims,
     target_repo_id: RepoId,
     mr: &MergeRequest,
 ) -> Result<MergeRequest, MergeFailure> {
+    let _ref_lock = metadata::ref_lock::acquire(&state.db_pool, target_repo_id.as_uuid()).await
+        .map_err(|error| Error::Other(format!("failed to lock repository refs before merge: {error}")))?;
     let mr_id = mr.id;
     // Fail fast, with a message naming *why*, before doing any git work --
     // the final `merge_into` call re-checks this same precondition
@@ -1790,6 +1852,7 @@ pub(crate) async fn merge_one(
     if mr.status != MergeRequestStatus::Open {
         return Err(Error::Conflict(format!("merge request {mr_id} is not open")).into());
     }
+    ensure_spec_change_merge_target(state, target_repo_id, mr).await?;
     if mr.is_draft {
         return Err(Error::Conflict(format!("merge request {mr_id} is still a draft")).into());
     }
@@ -1933,8 +1996,13 @@ pub(crate) async fn merge_one(
     if let Err(e) = outbox::record_push(&state.db_pool, target_repo_id.as_uuid(), &updates).await {
         tracing::error!(error = %e, mr_id = %mr_id, repo_id = %target_repo_id, "merge landed but failed to record the outbox row");
     }
-    if let Err(e) =
-        refs::mirror_transaction(&state.db_pool, target_repo_id.as_uuid(), &updates).await
+    if let Err(e) = refs::mirror_transaction_with_fast_forwards(
+        &state.db_pool,
+        target_repo_id.as_uuid(),
+        &updates,
+        std::slice::from_ref(&target_ref_name),
+    )
+    .await
     {
         tracing::error!(error = %e, mr_id = %mr_id, repo_id = %target_repo_id, "merge landed but failed to mirror the REF read-model");
     }

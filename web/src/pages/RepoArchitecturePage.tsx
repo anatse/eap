@@ -132,6 +132,7 @@ export function RepoArchitecturePage() {
         <EditArchitectureDialog
           repoId={repoId}
           sourceSha={arch.source_sha}
+          targetRef={lineRef}
           path={editingPath}
           open={editingPath !== null}
           onOpenChange={(open) => setEditingPath(open ? editingPath : null)}
@@ -156,7 +157,7 @@ export function RepoArchitecturePage() {
 /// only that route validates `path` against this repo's own declared
 /// sources; `architecture.yaml` keeps using the original route (it isn't
 /// itself a declared `environment_source`).
-function EditArchitectureDialog({ repoId, sourceSha, path, open, onOpenChange }: { repoId: string; sourceSha: string; path: string; open: boolean; onOpenChange: (open: boolean) => void }) {
+function EditArchitectureDialog({ repoId, sourceSha, targetRef, path, open, onOpenChange }: { repoId: string; sourceSha: string; targetRef: string | null; path: string; open: boolean; onOpenChange: (open: boolean) => void }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const [content, setContent] = useState<string | null>(null);
@@ -175,7 +176,7 @@ function EditArchitectureDialog({ repoId, sourceSha, path, open, onOpenChange }:
     setDescription("");
     void (async () => {
       try {
-        const blob = await getBlob(repoId, path);
+        const blob = await getBlob(repoId, path, targetRef ?? undefined);
         if (isNotFound(blob)) {
           setError(blob.reason);
           return;
@@ -198,8 +199,8 @@ function EditArchitectureDialog({ repoId, sourceSha, path, open, onOpenChange }:
     try {
       const result =
         path === "architecture.yaml"
-          ? await proposeArchitectureEdit(repoId, { sourceSha, content, branch, title, description })
-          : await proposeSourceEdit(repoId, { sourceSha, path, content, branch, title, description });
+          ? await proposeArchitectureEdit(repoId, { sourceSha, targetRef, content, branch, title, description })
+          : await proposeSourceEdit(repoId, { sourceSha, targetRef, path, content, branch, title, description });
       onOpenChange(false);
       navigate(`/repos/${repoId}/merge-requests/${result.mr_id}`);
     } catch (e) {

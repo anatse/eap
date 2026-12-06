@@ -258,7 +258,7 @@ pub fn backend_build_info() -> BackendBuildInfo {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or("unknown")
             .to_string(),
-        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0252"),
+        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0255"),
     }
 }
 
@@ -4262,7 +4262,7 @@ impl AgentGateway {
         self.get_workspace_status_impl(params, parts).await
     }
 
-    #[tool(name = "create_workspace", description = "Create or resume a durable coordinated workspace with one baseline branch per repository in a System change")]
+    #[tool(name = "create_workspace", description = "Create or resume a durable coordinated workspace pinned to a System change line, with one UUID-owned baseline branch per repository")]
     async fn create_workspace(
         &self,
         Parameters(params): Parameters<CreateWorkspaceParams>,

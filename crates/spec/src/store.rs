@@ -373,6 +373,13 @@ pub struct FutureTargetDecisionInput {
     pub observed_sha: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingRestoreDecisionInput {
+    pub target: FutureTargetDecisionInput,
+    pub generation_id: Uuid,
+    pub expected_observed_sha: String,
+}
+
 /// One `openspec/changes/<slug>/` (or its archived counterpart), ready for
 /// [`SpecStore::replace_changes`] — the store-facing input shape,
 /// mirroring [`SpecStore::replace_specs`]'s own `&[Capability]` parameter:
@@ -3891,10 +3898,10 @@ impl SpecStore {
             return Err(Error::InvalidInput(format!("confirmed targets must exactly match the existing snapshot and change scope: expected {expected:?}, got {provided:?}")));
         }
         for target in targets {
-            let current: Option<(String, Option<String>)> = sqlx::query_as("SELECT ref_name, observed_sha FROM system_line_binding_generation WHERE line_id = $1 AND repo_id = $2 AND is_current FOR UPDATE")
+            let current: Option<(String, Option<String>, String)> = sqlx::query_as("SELECT ref_name, observed_sha, continuity FROM system_line_binding_generation WHERE line_id = $1 AND repo_id = $2 AND is_current FOR UPDATE")
                 .bind(line_id).bind(target.repo_id.as_uuid()).fetch_optional(&mut *tx).await
                 .map_err(|e| Error::Other(format!("failed to inspect the current target generation: {e}")))?;
-            if !matches!(current.as_ref(), Some((ref_name, Some(sha))) if ref_name == &target.target_ref && sha == &target.observed_sha) {
+            if !matches!(current.as_ref(), Some((ref_name, Some(sha), continuity)) if ref_name == &target.target_ref && sha == &target.observed_sha && continuity == "CONTINUOUS") {
                 sqlx::query("UPDATE system_line_binding_generation SET is_current = false WHERE line_id = $1 AND repo_id = $2 AND is_current")
                     .bind(line_id).bind(target.repo_id.as_uuid()).execute(&mut *tx).await
                     .map_err(|e| Error::Other(format!("failed to close previous target generation: {e}")))?;
@@ -3904,7 +3911,7 @@ impl SpecStore {
                     .execute(&mut *tx).await
                     .map_err(|e| Error::Other(format!("failed to record confirmed target generation: {e}")))?;
             }
-            sqlx::query("INSERT INTO spec_change_target_decision (spec_change_id, line_id, repo_id, actor, reason, observed_sha) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (spec_change_id, line_id, repo_id, actor, reason, observed_sha) DO NOTHING")
+            sqlx::query("INSERT INTO spec_change_target_decision (spec_change_id, line_id, repo_id, actor, reason, observed_sha, decision_kind) VALUES ($1, $2, $3, $4, $5, $6, 'NEW_GENERATION') ON CONFLICT (spec_change_id, line_id, repo_id, actor, reason, observed_sha, decision_kind) DO NOTHING")
                 .bind(spec_change_id).bind(line_id).bind(target.repo_id.as_uuid()).bind(actor).bind(reason).bind(&target.observed_sha)
                 .execute(&mut *tx).await
                 .map_err(|e| Error::Other(format!("failed to record future target decision: {e}")))?;
@@ -3913,6 +3920,65 @@ impl SpecStore {
             .bind(spec_change_id).bind(line_id).execute(&mut *tx).await
             .map_err(|e| Error::Other(format!("failed to enable the confirmed target: {e}")))?;
         tx.commit().await.map_err(|e| Error::Other(format!("failed to commit future target confirmation: {e}")))
+    }
+
+    pub async fn restore_binding_generation(
+        &self,
+        system_id: Uuid,
+        slug: &str,
+        line_key: &str,
+        actor: &str,
+        reason: &str,
+        targets: &[BindingRestoreDecisionInput],
+    ) -> Result<()> {
+        if actor.trim().is_empty() || reason.trim().is_empty() || targets.is_empty() {
+            return Err(Error::InvalidInput("target restoration requires an actor, reason, and repository targets".into()));
+        }
+        let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start target restoration: {e}")))?;
+        let line_id: Uuid = sqlx::query_scalar("INSERT INTO system_line(system_id, line_key) VALUES ($1, $2) ON CONFLICT (system_id, line_key) DO UPDATE SET line_key = EXCLUDED.line_key RETURNING id")
+            .bind(system_id).bind(line_key).fetch_one(&mut *tx).await
+            .map_err(|e| Error::InvalidInput(format!("invalid system line {line_key:?}: {e}")))?;
+        let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2 AND line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') FOR UPDATE")
+            .bind(system_id).bind(slug).fetch_optional(&mut *tx).await
+            .map_err(|e| Error::Other(format!("failed to resolve legacy spec change: {e}")))?
+            .ok_or_else(|| Error::NotFound(format!("spec change {slug:?}")))?;
+        let expected: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT repo_id FROM (SELECT repo_id FROM spec_change_snapshot WHERE spec_change_id = $1 UNION SELECT repo_id FROM repository_change WHERE spec_change_id = $1) AS target_repos ORDER BY repo_id",
+        ).bind(spec_change_id).fetch_all(&mut *tx).await
+            .map_err(|e| Error::Other(format!("failed to resolve change target scope: {e}")))?;
+        let mut provided: Vec<Uuid> = targets.iter().map(|target| target.target.repo_id.as_uuid()).collect();
+        provided.sort_unstable();
+        provided.dedup();
+        if expected.is_empty() || expected != provided || provided.len() != targets.len() {
+            return Err(Error::InvalidInput("restored targets must exactly match the change scope without duplicates".into()));
+        }
+        for restore in targets {
+            let target = &restore.target;
+            if !target.target_ref.starts_with("refs/heads/") || target.target_ref.len() == "refs/heads/".len() || target.observed_sha.trim().is_empty() {
+                return Err(Error::InvalidInput(format!("invalid restored target for repository {}", target.repo_id)));
+            }
+            if line_key.starts_with("refs/heads/") && target.target_ref != line_key {
+                return Err(Error::InvalidInput(format!("target {} does not match line {line_key}", target.target_ref)));
+            }
+            let current: Option<(Uuid, String, Option<String>, String)> = sqlx::query_as(
+                "SELECT id, ref_name, observed_sha, continuity FROM system_line_binding_generation WHERE line_id = $1 AND repo_id = $2 AND is_current FOR UPDATE",
+            ).bind(line_id).bind(target.repo_id.as_uuid()).fetch_optional(&mut *tx).await
+                .map_err(|e| Error::Other(format!("failed to inspect the current target generation: {e}")))?;
+            if !matches!(current.as_ref(), Some((id, ref_name, Some(sha), state)) if *id == restore.generation_id && ref_name == &target.target_ref && sha == &restore.expected_observed_sha && matches!(state.as_str(), "BROKEN" | "CONTINUOUS")) {
+                return Err(Error::Conflict(format!("the target generation for repository {} changed since restoration was checked", target.repo_id)));
+            }
+            sqlx::query("UPDATE system_line_binding_generation SET observed_sha = $2, continuity = 'CONTINUOUS' WHERE id = $1")
+                .bind(restore.generation_id).bind(&target.observed_sha).execute(&mut *tx).await
+                .map_err(|e| Error::Other(format!("failed to restore target generation: {e}")))?;
+            sqlx::query("INSERT INTO spec_change_target_decision (spec_change_id, line_id, repo_id, actor, reason, observed_sha, decision_kind) VALUES ($1, $2, $3, $4, $5, $6, 'RESTORE') ON CONFLICT (spec_change_id, line_id, repo_id, actor, reason, observed_sha, decision_kind) DO NOTHING")
+                .bind(spec_change_id).bind(line_id).bind(target.repo_id.as_uuid()).bind(actor).bind(reason).bind(&target.observed_sha)
+                .execute(&mut *tx).await
+                .map_err(|e| Error::Other(format!("failed to record target restoration decision: {e}")))?;
+        }
+        sqlx::query("UPDATE spec_change SET active_target_line_id = $2 WHERE id = $1")
+            .bind(spec_change_id).bind(line_id).execute(&mut *tx).await
+            .map_err(|e| Error::Other(format!("failed to enable restored target: {e}")))?;
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit target restoration: {e}")))
     }
 
     /// Reads the immutable baseline for one change. This read is intentionally
@@ -4493,6 +4559,32 @@ mod tests {
         let count_after_repeat: i64 = sqlx::query_scalar("SELECT count(*) FROM system_line_binding_generation WHERE repo_id = $1")
             .bind(repo_id.as_uuid()).fetch_one(&store.db_pool).await.unwrap();
         assert_eq!(count_after_repeat, count_before_repeat, "repeating owner confirmation must not create another generation");
+        let (release_generation, previous_sha): (Uuid, String) = sqlx::query_as("SELECT id, observed_sha FROM system_line_binding_generation WHERE line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'refs/heads/release/2.4') AND repo_id = $2 AND is_current")
+            .bind(system_id).bind(repo_id.as_uuid()).fetch_one(&store.db_pool).await.unwrap();
+        sqlx::query("UPDATE system_line_binding_generation SET continuity = 'BROKEN' WHERE line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'refs/heads/release/2.4') AND repo_id = $2 AND is_current")
+            .bind(system_id).bind(repo_id.as_uuid()).execute(&store.db_pool).await.unwrap();
+        store.restore_binding_generation(system_id, "snapshot-line", "refs/heads/release/2.4", "owner", "continue release line", &[BindingRestoreDecisionInput {
+            target: FutureTargetDecisionInput { repo_id, target_ref: "refs/heads/release/2.4".into(), observed_sha: "c".repeat(40) },
+            generation_id: release_generation,
+            expected_observed_sha: previous_sha,
+        }]).await.unwrap();
+        let (restored_generation, continuity): (Uuid, String) = sqlx::query_as("SELECT id, continuity FROM system_line_binding_generation WHERE line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'refs/heads/release/2.4') AND repo_id = $2 AND is_current")
+            .bind(system_id).bind(repo_id.as_uuid()).fetch_one(&store.db_pool).await.unwrap();
+        assert_eq!(restored_generation, release_generation, "restoring keeps the generation identity");
+        assert_eq!(continuity, "CONTINUOUS");
+        sqlx::query("UPDATE system_line_binding_generation SET continuity = 'BROKEN' WHERE id = $1")
+            .bind(release_generation).execute(&store.db_pool).await.unwrap();
+        store.confirm_future_target(system_id, "snapshot-line", "refs/heads/release/2.4", "owner", "reconfirm recreated release line", &[FutureTargetDecisionInput {
+            repo_id, target_ref: "refs/heads/release/2.4".into(), observed_sha: "c".repeat(40),
+        }]).await.unwrap();
+        let (current_generation, continuity): (Uuid, String) = sqlx::query_as("SELECT id, continuity FROM system_line_binding_generation WHERE line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'refs/heads/release/2.4') AND repo_id = $2 AND is_current")
+            .bind(system_id).bind(repo_id.as_uuid()).fetch_one(&store.db_pool).await.unwrap();
+        assert_ne!(Some(current_generation), first[0].binding_generation_id, "owner confirmation opens a new generation instead of reviving the snapshot's generation");
+        assert_eq!(continuity, "CONTINUOUS");
+        let decisions: Vec<String> = sqlx::query_scalar("SELECT DISTINCT decision_kind FROM spec_change_target_decision WHERE spec_change_id = (SELECT id FROM spec_change WHERE system_id = $1 AND slug = 'snapshot-line' AND line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy')) ORDER BY decision_kind")
+            .bind(system_id).fetch_all(&store.db_pool).await.unwrap();
+        assert_eq!(decisions, vec!["NEW_GENERATION", "RESTORE"]);
+        assert_eq!(store.list_change_snapshots(system_id, "snapshot-line").await.unwrap()[0], first[0], "new generation must not rebind the immutable snapshot");
         assert!(store.create_change_snapshot(system_id, "legacy", "snapshot-line", &[ChangeSnapshotInput {
             repo_id, base_sha: "c".repeat(40), target_ref: "refs/heads/release/2.4".into(),
         }]).await.is_err(), "future target confirmation must not rewrite the original snapshot");
