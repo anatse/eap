@@ -16,6 +16,7 @@ use sqlx::PgPool;
 pub const VALIDATION_OPERATOR_MAX_ACTIVE: &str = "validation.concurrent.operator_max_active";
 /// How many automatic (`agent/validate`) validation executions one principal may run at once.
 pub const VALIDATION_AUTOMATIC_MAX_ACTIVE: &str = "validation.concurrent.automatic_max_active";
+pub const VALIDATION_BUILD_PROFILES: &str = "validation.build_profiles";
 pub const AI_REVIEW_QUEUE_POLL_INTERVAL_SECONDS: &str = "ai_review.queue.poll_interval_seconds";
 pub const AI_REVIEW_QUEUE_STALE_RUN_SECONDS: &str = "ai_review.queue.stale_run_seconds";
 pub const AI_REVIEW_QUEUE_RETRY_LIMIT: &str = "ai_review.queue.retry_limit";
@@ -137,6 +138,15 @@ pub const DYNAMIC_PARAMETERS: &[DynSystemParamDefinition] = &[
         default: DynParamDefault::Integer(3),
         minimum: Some(1),
         maximum: Some(8),
+    },
+    DynSystemParamDefinition {
+        key: VALIDATION_BUILD_PROFILES,
+        display_name: "Профили сборки validation Jobs",
+        description: "JSON-объект, сопоставляющий точный image ref с переменными окружения и необязательным cache volume. Настройки применяются к следующему Job без перезапуска сервера; по умолчанию cache volume не подключён.",
+        kind: DynParamKind::Text,
+        default: DynParamDefault::Text(r#"{\"localhost/enterprise-git-platform/rust-validation:1.98.1-cargo-cache\":{\"environment\":{\"PATH\":\"/opt/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/opt/rustup/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\",\"CARGO_BUILD_TARGET\":\"x86_64-unknown-linux-gnu\",\"RUSTFLAGS\":\"\",\"ORT_LIB_PATH\":\"/opt/onnxruntime\",\"ORT_SKIP_DOWNLOAD\":\"1\",\"CARGO_BUILD_JOBS\":\"4\"}}}"#),
+        minimum: None,
+        maximum: None,
     },
     DynSystemParamDefinition {
         key: AI_REVIEW_QUEUE_POLL_INTERVAL_SECONDS,
