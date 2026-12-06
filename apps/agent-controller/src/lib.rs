@@ -2030,18 +2030,27 @@ mod product_process_profile_tests {
             organization_id: None, deployment_id: deployment_id.into(), deployment_version: 1,
             priority: 1, max_concurrency: 1, allowed_networks: Vec::new(),
         };
-        let catalog = agent_controller_core::DispatchCatalog {
+        let mut catalog = agent_controller_core::DispatchCatalog {
             profiles: vec![profile("bench"), profile("other")],
             deployments: vec![deployment("d1"), deployment("d2")],
             runtimes: vec![runtime("d1"), runtime("d2")],
             ..Default::default()
         };
+        // AC-05: an older profile version with advisor ON must not replace the
+        // pinned v7 with advisor OFF.
+        let mut advisor_on = profile("bench");
+        advisor_on.version = 6;
+        advisor_on.advisor_consultations_per_attempt = 1;
+        advisor_on.advisor_deployment = Some("strong-advisor".into());
+        catalog.profiles.push(advisor_on);
 
         let full = catalog_for_task(&catalog, &[
             "product-process-profile:bench@7".into(),
             "product-process-deployment:d2@1".into(),
         ]).unwrap();
         assert_eq!(full.profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["bench"]);
+        assert_eq!(full.profiles[0].version, 7);
+        assert_eq!(full.profiles[0].advisor_consultations_per_attempt, 0, "the pinned profile keeps advisor OFF");
         assert_eq!(full.deployments.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec!["d2"]);
         assert_eq!(full.runtimes.iter().map(|r| r.deployment_id.as_str()).collect::<Vec<_>>(), vec!["d2"]);
 
@@ -2050,7 +2059,7 @@ mod product_process_profile_tests {
         assert_eq!(partial.runtimes.len(), 2);
 
         let auto = catalog_for_task(&catalog, &["coding".into()]).unwrap();
-        assert_eq!(auto.profiles.len(), 2, "Auto Resolution keeps the whole catalog");
+        assert_eq!(auto.profiles.len(), 3, "Auto Resolution keeps the whole catalog");
     }
 
     /// REQ-ECI-001: a malformed, zero-version, duplicate or orphan deployment
