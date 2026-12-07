@@ -71,13 +71,12 @@ P1, V0.
 Каталоги `openspec/changes/` на 2026-11-12, кроме `archive/` и самого `proof-driven-delivery`.
 Соответствие таблиц каталогу проверяется при каждой правке этого файла.
 
-**Продолжить (7)** — служат метрике или входят в план; состояние задач смотреть на платформе
+**Продолжить (6)** — служат метрике или входят в план; состояние задач смотреть на платформе
 (`list_change_tasks`), а не по флажкам `tasks.md`.
 
 | Change | Роль в курсе |
 |---|---|
 | `context-ab-eval` | Стенд и оценщик метрики; основа P0 |
-| `iam-proxy` | Браузер без access token: вход через IAM-шлюз (BFF, REQ-AUTH-001…004); вне лимита «достроить», ключевые решения — в `openspec/changes/iam-proxy/design.md` |
 | `managed-agent-operability` | 6.10 — определение стоимости принятого результата; 2.2 — основа P4; 3.2 и 8.1 заморожены внутри change'а |
 | `managed-retry-handoff` | Сужен (PDD-D16): остаются 1.x, 2.1, 2.2, 3.1, 4.1, 5.x; REQ-ACI-039 уходит в P1 |
 | `write-test-stubs` | Построено; живой прогон переносится в P0, затем архив |
@@ -111,6 +110,8 @@ P1, V0.
 | `public-dialogs` | Диалоги войдут в путь метрики |
 | `task-webhooks` | Заказчику понадобятся исходящие события |
 | `build-log-console` | Журнал сборки станет блокером метрики |
+
+Change `iam-proxy` заархивирован 2026-12-07 ([`archive/2026-12-07-iam-proxy`](changes/archive/2026-12-07-iam-proxy/proposal.md)); дельта REQ-AUTH-001…004 слита в `specs/browser-session-bff` (capability `browser-session-bff`): браузер не получает access token — OIDC-поток и хранение токенов на стороне IAM-шлюза (oauth2-proxy, реализация заменяема — контракт BFF), идентичность — из `GET /me`, машинные клиенты (MCP, PAT, git) ходят на `:8080` напрямую. Прочее: клиент Keycloak `platform-bff`, клиент `platform-web` остаётся e2e-only; состав-бандл docker-compose.demo.yml шлюз пока не содержит (follow-up).
 
 Change `explore-answer-quality` заархивирован 2026-12-05 ([`archive/2026-12-05-explore-answer-quality`](changes/archive/2026-12-05-explore-answer-quality/proposal.md)); дельта REQ-EAQ-001…005 слита в `specs/explore-answer-quality`. Explore читает найденное требование через `get_requirement` и засчитывает его источником; ответ с выдуманным ключом получает ровно один повторный ход; карточки инструментов несут подсказки «когда вызывать / когда нет», а порядок идёт от общего к узкому. Доказательство входа модели — `the_explore_input_is_the_platform_cards_with_hints_in_the_offered_order` плюс `worker::explore::tests` (91) и `tool_skills::tests` (7).
 
