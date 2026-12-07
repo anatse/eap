@@ -31,7 +31,7 @@ use git::GitBackend;
 use metadata::{AgentTaskRepository, MergeRequestRepository};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 /// What adoption is read and applied against. Borrowed, so the server and the gateway pass
