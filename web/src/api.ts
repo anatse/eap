@@ -884,9 +884,13 @@ export interface SshKeyInfo {
 /// showing dead error states: redirect to the proxy's sign-in, returning
 /// to the current page. If the Keycloak SSO session is alive this is
 /// seamless; if not, it lands on the login form. The cooldown guard keeps
-/// a broken session from looping login -> 401 -> login.
+/// a broken session from looping login -> 401 -> login. Network-level
+/// failures are recovered the same way: a dead session can also surface as
+/// a 302 that fetch follows cross-origin and dies on CORS (user-reported
+/// "network error" after token expiry, 2026-12-07) -- an opaque failure
+/// with no status to inspect.
 let lastAuthRedirect = 0;
-function redirectToLogin(): void {
+function recoverAuth(): void {
   if (Date.now() - lastAuthRedirect < 10_000) return;
   lastAuthRedirect = Date.now();
   const here = window.location.pathname + window.location.search;
@@ -894,20 +898,37 @@ function redirectToLogin(): void {
 }
 
 async function apiFetch(path: string): Promise<Response> {
-  const res = await fetch(`${config.apiBaseUrl}/api${path}`);
-  if (res.status === 401) redirectToLogin();
+  let res: Response;
+  try {
+    res = await fetch(`${config.apiBaseUrl}/api${path}`, {
+      headers: { "X-Requested-With": "fetch" },
+    });
+  } catch {
+    recoverAuth();
+    throw new Error(`${path}: network error -- redirecting to sign-in`);
+  }
+  if (res.status === 401) recoverAuth();
   return res;
 }
 
 /// Mutating calls (`POST`/`PUT`/`PATCH`/`DELETE`) -- no Authorization header
 /// here either; the proxy injects it from the server-side session.
 async function apiMutate(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown): Promise<Response> {
-  const res = await fetch(`${config.apiBaseUrl}/api${path}`, {
-    method,
-    headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  if (res.status === 401) redirectToLogin();
+  let res: Response;
+  try {
+    res = await fetch(`${config.apiBaseUrl}/api${path}`, {
+      method,
+      headers: {
+        "X-Requested-With": "fetch",
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    recoverAuth();
+    throw new Error(`${path}: network error -- redirecting to sign-in`);
+  }
+  if (res.status === 401) recoverAuth();
   return res;
 }
 
@@ -4174,6 +4195,7 @@ export async function streamConversationEvents(
       const res = await fetch(`${config.apiBaseUrl}/api/repos/${repoId}/conversations/${sessionId}/stream`, {
         signal,
         headers: {
+          "X-Requested-With": "fetch",
           Accept: "text/event-stream",
           ...(cursor > 0 ? { "Last-Event-ID": String(cursor) } : {}),
         },
