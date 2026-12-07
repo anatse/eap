@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { API_BASE, seedRepoInOrg } from "./fixtures";
+import { API_BASE, seedRepoInOrg, getUserAccessToken } from "./fixtures";
 
 async function routeViteModulesThroughNode(page: import("@playwright/test").Page) {
   await page.route("https://127.0.0.1:5173/src/**", async (route) => {
@@ -61,7 +61,7 @@ test("importing a repository through the real UI pulls real content and can be d
   await page.getByRole("button", { name: "Create" }).click();
   expect((await orgCreateResponse).ok()).toBeTruthy();
 
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((o) => o.name === orgName);
@@ -145,7 +145,7 @@ test("creating a mirror with an org credential exposes its direction and sync hi
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page.getByText(orgName)).toBeVisible();
 
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((candidate) => candidate.name === orgName);

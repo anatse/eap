@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE, seedBrowseFixture } from "./fixtures";
+import { API_BASE, seedBrowseFixture, getUserAccessToken } from "./fixtures";
 
 // UI-1c DoD: "a real Playwright test drives a real browser against the
 // real dev server + real backend, login through repo-content-visible."
@@ -37,7 +37,7 @@ test("login, browse a real repo's tree, view a highlighted blob, and handle a bi
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page.getByText(orgName)).toBeVisible();
 
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((o) => o.name === orgName);

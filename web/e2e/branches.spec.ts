@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE, pushOverHttp, seedRepoInOrg } from "./fixtures";
+import { API_BASE, pushOverHttp, seedRepoInOrg, getUserAccessToken } from "./fixtures";
 
 // UI-14/UI-15 DoD: a real default-branch indicator in RefSwitcher, and a
 // full branch-management page (list with real ahead/behind, create,
@@ -31,7 +31,7 @@ test("branch management: create, see it in RefSwitcher's default badge, set defa
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page.getByText(orgName)).toBeVisible();
 
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((o) => o.name === orgName);

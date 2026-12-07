@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE, pushOverHttp, seedRepoInOrg } from "./fixtures";
+import { API_BASE, pushOverHttp, seedRepoInOrg, getUserAccessToken } from "./fixtures";
 
 // A real, direct user request (not a plan row): the repo list showed no
 // way to tell which repos had recent activity, and no way to tell which
@@ -35,13 +35,13 @@ test("the repo list shows each repo's real organization and sorts by real last-u
   await expect(page).toHaveURL(/\/orgs$/);
   for (const [name, slug] of [[orgAName, orgASlug], [orgBName, orgBSlug]]) {
     await page.getByRole("button", { name: "New organization" }).click();
-    await page.getByPlaceholder("Name").fill(name);
-    await page.getByPlaceholder("Slug").fill(slug);
-    await page.getByRole("button", { name: "Create" }).click();
+    await page.getByRole("dialog").getByRole("textbox", { name: "Name", exact: true }).fill(name);
+    await page.getByRole("dialog").getByRole("textbox", { name: "Slug" }).fill(slug);
+    await page.getByRole("dialog").getByRole("button", { name: "Create" }).click();
     await expect(page.getByText(name)).toBeVisible();
   }
 
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string; path: string }[];
   const orgA = orgs.find((o) => o.name === orgAName);

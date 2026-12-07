@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE, seedBrowseFixture } from "./fixtures";
+import { API_BASE, seedBrowseFixture, getUserAccessToken } from "./fixtures";
 
 // UI-18 DoD: "Per-repo Access tab: who can reach this repo and why" —
 // the *resolved* view (`GET /repos/{id}/permissions`), not a raw binding
@@ -27,7 +27,7 @@ test("the Access tab shows both a repo-scoped grant and an inherited org-level o
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page.getByText(orgName)).toBeVisible();
 
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((o) => o.name === orgName);

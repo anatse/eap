@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE, seedAgentActivityFixture } from "./fixtures";
+import { API_BASE, seedAgentActivityFixture, getUserAccessToken } from "./fixtures";
 
 // Phase 7, 7E: found live, 2026-08-16 -- the whole Agent Gateway (7A-7F)
 // had no web UI surface at all, only the raw MCP protocol. This proves
@@ -30,7 +30,7 @@ test("a real MCP-recorded agent action is visible on the Agent Activity page", a
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page.getByText(orgName)).toBeVisible();
 
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((o) => o.name === orgName);

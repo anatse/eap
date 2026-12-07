@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE, seedAgentActivityFixture } from "./fixtures";
+import { API_BASE, seedAgentActivityFixture, getUserAccessToken } from "./fixtures";
 
 // model-deployment-token-budget task 4.2: a run that reported no usage shows the
 // usage as not reported, never as a number or as zero, and labels the totals as an
@@ -23,7 +23,7 @@ test("a run without reported usage shows it as not reported and labels it as ext
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page.getByText(orgName)).toBeVisible();
 
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((o) => o.name === orgName);

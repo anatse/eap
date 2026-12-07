@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE, seedTaskReferenceFixture } from "./fixtures";
+import { API_BASE, seedTaskReferenceFixture, getUserAccessToken } from "./fixtures";
 
 // UI-8b DoD: a matched task reference (UI-8a's own `url_template`
 // resolution) renders as a real, clickable link wherever a commit
@@ -33,7 +33,7 @@ test("a matched task reference renders as a real link on the commit history page
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page.getByText(orgName)).toBeVisible();
 
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((o) => o.name === orgName);

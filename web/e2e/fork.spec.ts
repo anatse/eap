@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE, seedBrowseFixture } from "./fixtures";
+import { API_BASE, seedBrowseFixture, getUserAccessToken } from "./fixtures";
 
 // P1-8's fork action (`POST /repos/{id}/fork`), driven through the UI's
 // own Fork button for the first time -- same "real browser, real login,
@@ -33,7 +33,7 @@ test("fork a real repo from its browse page and land on the real fork", async ({
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page.getByText(orgName)).toBeVisible();
 
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((o) => o.name === orgName);

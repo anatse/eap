@@ -12,6 +12,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import zlib from "node:zlib";
+import crypto from "node:crypto";
 import { Document, Packer, Paragraph, TextRun } from "docx";
 import ExcelJS from "exceljs";
 
@@ -140,6 +141,71 @@ process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 // own doc: "a separate dev-infra container, out of this app's own TLS
 // scope") -- only the app + API moved to HTTPS.
 export const API_BASE = "https://127.0.0.1:8080";
+
+/// e2e-only Keycloak login, Node-side (task 3.4): the browser no longer
+/// holds tokens (REQ-AUTH-001 -- the access token lives in the iam-proxy
+/// server-side session), so specs mint a real `demo` user token directly
+/// from Keycloak through the `platform-web` client (Authorization Code +
+/// PKCE, exactly the old browser flow minus the browser). `platform-web`
+/// therefore stays in the realm as an e2e-only client; the production
+/// browser path is `platform-bff` via the proxy. Node fetches with the
+/// result keep going to `API_BASE` (the backend) with `Authorization:
+/// Bearer` -- machine traffic, never the proxy.
+const KC_ISSUER = "http://127.0.0.1:8081/realms/platform";
+const KC_BASE = "http://127.0.0.1:8081";
+
+export async function getUserAccessToken(): Promise<string> {
+  const verifier = randomUrlSafe(64);
+  const challenge = (await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+  const codeChallenge = Buffer.from(challenge).toString("base64url");
+  const authUrl =
+    `${KC_ISSUER}/protocol/openid-connect/auth?` +
+    new URLSearchParams({
+      client_id: "platform-web",
+      response_type: "code",
+      // registered redirect; never actually fetched -- only `code` is read
+      // from the redirect Location before anything is followed
+      redirect_uri: "http://127.0.0.1:5173/",
+      scope: "openid",
+      code_challenge: codeChallenge,
+      code_challenge_method: "S256",
+      state: randomUrlSafe(16),
+    });
+  const authRes = await fetch(authUrl);
+  const loginPage = await authRes.text();
+  // the form's session_code is bound to the cookies this response set
+  const kcCookies = authRes.headers
+    .getSetCookie()
+    .map((c) => c.split(";")[0])
+    .join("; ");
+  const action = loginPage.match(/action="([^"]+)"/)?.[1]?.replace(/&amp;/g, "&");
+  if (!action) throw new Error("e2e login: no login form action found");
+  const loginRes = await fetch(action, {
+    method: "POST",
+    redirect: "manual",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: kcCookies },
+    body: new URLSearchParams({ username: "demo", password: "Demo-Password-1!", credentialId: "" }),
+  });
+  const code = loginRes.headers.get("location")?.match(/[?&]code=([^&]+)/)?.[1];
+  if (!code) throw new Error(`e2e login: no authorization code (HTTP ${loginRes.status})`);
+  const tokenRes = await fetch(`${KC_ISSUER}/protocol/openid-connect/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: "http://127.0.0.1:5173/",
+      client_id: "platform-web",
+      code_verifier: verifier,
+    }),
+  });
+  if (!tokenRes.ok) throw new Error(`e2e login: token exchange failed: HTTP ${tokenRes.status}`);
+  return ((await tokenRes.json()) as { access_token: string }).access_token;
+}
+
+function randomUrlSafe(byteLength: number): string {
+  return Buffer.from(crypto.getRandomValues(new Uint8Array(byteLength))).toString("base64url");
+}
 
 // NF-12 follow-up: every fixture below used to authenticate as the
 // `platform-server` Keycloak service account via a minted
