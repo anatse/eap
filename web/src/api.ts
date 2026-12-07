@@ -1,10 +1,9 @@
-// UI-1c: a thin fetch wrapper over the real REST routes UI-1a added
-// (`GET /repos`, `GET /repos/{id}/tree`, `GET /repos/{id}/blob`) --
-// every call attaches the real Bearer token from `auth.ts`, the same
-// header shape `App.tsx`'s own original `GET /repos` call already
-// proved round-trips against the real backend.
+// API wrapper over the real REST routes. Same-origin `/api/*`: the iam-proxy
+// web layer injects `Authorization: Bearer <session token>` server-side
+// (REQ-AUTH-001) -- the SPA never attaches credentials itself, and any
+// Authorization header a caller tried to set would be dropped by the proxy
+// anyway (measured, evidence/2.1).
 
-import { getAccessToken } from "./auth";
 import { config } from "./config";
 
 export interface RepoSummary {
@@ -880,23 +879,36 @@ export interface SshKeyInfo {
   revoked_at?: string;
 }
 
-async function apiFetch(path: string): Promise<Response> {
-  return fetch(`${config.apiBaseUrl}${path}`, {
-    headers: { Authorization: `Bearer ${getAccessToken() ?? ""}` },
-  });
+/// Any API 401 means the server-side session is dead (the proxy injects
+/// credentials itself; the SPA has nothing to renew) -- recover instead of
+/// showing dead error states: redirect to the proxy's sign-in, returning
+/// to the current page. If the Keycloak SSO session is alive this is
+/// seamless; if not, it lands on the login form. The cooldown guard keeps
+/// a broken session from looping login -> 401 -> login.
+let lastAuthRedirect = 0;
+function redirectToLogin(): void {
+  if (Date.now() - lastAuthRedirect < 10_000) return;
+  lastAuthRedirect = Date.now();
+  const here = window.location.pathname + window.location.search;
+  window.location.assign(`${config.authBaseUrl}/oauth2/start?rd=${encodeURIComponent(here || "/")}`);
 }
 
-/// UI-3b's own first mutating calls (`POST`/`PATCH`/`DELETE`) -- every
-/// prior slice only ever needed `apiFetch`'s plain `GET`.
+async function apiFetch(path: string): Promise<Response> {
+  const res = await fetch(`${config.apiBaseUrl}/api${path}`);
+  if (res.status === 401) redirectToLogin();
+  return res;
+}
+
+/// Mutating calls (`POST`/`PUT`/`PATCH`/`DELETE`) -- no Authorization header
+/// here either; the proxy injects it from the server-side session.
 async function apiMutate(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown): Promise<Response> {
-  return fetch(`${config.apiBaseUrl}${path}`, {
+  const res = await fetch(`${config.apiBaseUrl}/api${path}`, {
     method,
-    headers: {
-      Authorization: `Bearer ${getAccessToken() ?? ""}`,
-      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-    },
+    headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+  if (res.status === 401) redirectToLogin();
+  return res;
 }
 
 async function expectOk(res: Response, what: string): Promise<Response> {
@@ -4159,10 +4171,9 @@ export async function streamConversationEvents(
   let delayMs = 1000;
   while (!signal.aborted) {
     try {
-      const res = await fetch(`${config.apiBaseUrl}/repos/${repoId}/conversations/${sessionId}/stream`, {
+      const res = await fetch(`${config.apiBaseUrl}/api/repos/${repoId}/conversations/${sessionId}/stream`, {
         signal,
         headers: {
-          Authorization: `Bearer ${getAccessToken() ?? ""}`,
           Accept: "text/event-stream",
           ...(cursor > 0 ? { "Last-Event-ID": String(cursor) } : {}),
         },
