@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { getOrgAncestors, installOrgAiReviewProfilePresets, listCatalog, listOrgAiReviewProcesses, listRepoAiReviewProcesses, saveOrgAiReviewProcess, saveRepoAiReviewProcess, type AiReviewProcess, type AiReviewProcessStage, type CatalogEntity } from "@/api";
+import { getAiReviewDryRun, getOrgAncestors, installOrgAiReviewProfilePresets, listCatalog, listOrgAiReviewProcesses, listRepoAiReviewProcesses, saveOrgAiReviewProcess, saveRepoAiReviewProcess, startAiReviewDryRun, type AiReviewDryRun, type AiReviewProcess, type AiReviewProcessStage, type CatalogEntity } from "@/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -19,6 +19,12 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
   const [busy, setBusy] = useState(false);
   const [presetBusy, setPresetBusy] = useState(false);
   const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
+  const [dryRunRepoId, setDryRunRepoId] = useState(repoId ?? "");
+  const [dryRunMrId, setDryRunMrId] = useState("");
+  const [dryRunProcessId, setDryRunProcessId] = useState<string | null>(null);
+  const [dryRunStatus, setDryRunStatus] = useState<string | null>(null);
+  const [dryRunResult, setDryRunResult] = useState<AiReviewDryRun | null>(null);
+  const [dryRunBusy, setDryRunBusy] = useState(false);
 
   useEffect(() => {
     void Promise.all([
@@ -40,6 +46,10 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
       setSupervisorIds(new Set(activeSupervisors.map((profile) => profile.id)));
     }).catch((error: unknown) => setMessage({ error: true, text: String(error) }));
   }, [orgId, repoId]);
+
+  useEffect(() => {
+    if (repoId) setDryRunRepoId(repoId);
+  }, [repoId]);
 
   const profileById = useMemo(() => new Map(profiles.map((profile) => [profile.id, profile])), [profiles]);
 
@@ -64,6 +74,35 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
       setMessage({ error: true, text: String(error) });
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function runDryRun(process: AiReviewProcess) {
+    const targetRepoId = dryRunRepoId.trim();
+    const mrId = dryRunMrId.trim();
+    if (!targetRepoId || !mrId) {
+      setMessage({ error: true, text: t("org_ai_review.dry_run_missing_ids") });
+      return;
+    }
+    setDryRunBusy(true);
+    setDryRunProcessId(process.id);
+    setDryRunResult(null);
+    setDryRunStatus("queued");
+    setMessage(null);
+    try {
+      const created = await startAiReviewDryRun(targetRepoId, process, mrId);
+      setDryRunStatus(created.status);
+      for (let attempt = 0; attempt < 150; attempt += 1) {
+        const result = await getAiReviewDryRun(targetRepoId, created.id);
+        setDryRunResult(result);
+        setDryRunStatus(result.status);
+        if (["completed", "failed", "cancelled"].includes(result.status)) break;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+    } catch (error) {
+      setMessage({ error: true, text: String(error) });
+    } finally {
+      setDryRunBusy(false);
     }
   }
 
@@ -112,6 +151,27 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
             <span className="text-xs text-muted-foreground">{t("org_ai_review.stage_count", { count: process.stages.length })}</span>
             <Button className="ml-auto" size="sm" variant="outline" onClick={() => edit(process)}>{t("org_ai_review.edit")}</Button>
           </div>
+          <div className="mt-3 flex flex-wrap items-end gap-2 rounded border bg-muted/20 p-3">
+            {!repoId && <label className="flex min-w-48 flex-1 flex-col gap-1 text-xs">{t("org_ai_review.dry_run_repo_id")}<Input value={dryRunRepoId} onChange={(event) => setDryRunRepoId(event.target.value)} /></label>}
+            <label className="flex min-w-48 flex-1 flex-col gap-1 text-xs">{t("org_ai_review.dry_run_mr_id")}<Input value={dryRunMrId} onChange={(event) => setDryRunMrId(event.target.value)} /></label>
+            <Button size="sm" variant="outline" disabled={dryRunBusy || !dryRunMrId.trim() || (!repoId && !dryRunRepoId.trim())} onClick={() => void runDryRun(process)}>
+              {dryRunBusy && dryRunProcessId === process.id ? t("org_ai_review.dry_run_running") : t("org_ai_review.dry_run")}
+            </Button>
+          </div>
+          {dryRunProcessId === process.id && dryRunStatus && (
+            <div className="mt-2 rounded border p-3 text-xs" aria-live="polite" data-testid="ai-review-dry-run-result">
+              <p className="font-medium">{t("org_ai_review.dry_run_status", { status: dryRunStatus })}</p>
+              {dryRunResult?.stages.map((stage) => (
+                <div key={stage.agent_task_id} className="mt-2 border-t pt-2">
+                  <p>{t("org_ai_review.stage", { number: stage.stage + 1 })} · {stage.kind} · {stage.task_status}</p>
+                  {stage.reported_cost_micros !== null && <p className="text-muted-foreground">{t("org_ai_review.dry_run_cost", { cost: stage.reported_cost_micros })}</p>}
+                  {stage.result && <pre className="mt-1 whitespace-pre-wrap break-words">{stage.result}</pre>}
+                </div>
+              ))}
+              {dryRunResult?.findings && <pre className="mt-2 whitespace-pre-wrap break-words">{JSON.stringify(dryRunResult.findings, null, 2)}</pre>}
+              {dryRunResult?.error && <p role="alert" className="mt-2 text-destructive">{dryRunResult.error}</p>}
+            </div>
+          )}
           <ol className="mt-3 flex flex-col gap-2" aria-label={t("org_ai_review.process_graph")}>
             {process.stages.map((stage, index) => (
               <li key={`${process.id}-${index}`} className="rounded border bg-muted/30 p-2 text-xs">
