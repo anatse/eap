@@ -2741,11 +2741,4 @@ mod tests {
     }
 }
 
-/// REQ-ECI-001/005: whether a task carries an execution-pin tag. Pins are set
-/// by a person, seed or adoption; an agent token may not add, replace or
-/// remove one through the task REST/MCP write paths.
-pub fn carries_execution_pin(tags: &[String]) -> bool {
-    tags.iter().any(|tag| {
-        tag.starts_with("product-process-profile:") || tag.starts_with("product-process-deployment:")
-    })
-}
+
