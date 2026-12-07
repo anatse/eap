@@ -134,3 +134,24 @@ enforcement) L2–L5 adopt'ятся обычным путём.
   зависит от L2, L3, L4.
 
 L1 и L2 могут идти параллельно после принятия контракта и adoption.
+
+## 9. Coordination и active claims
+
+Проверено перед подготовкой change; ни один активный claim не затронут.
+
+| Change | Состояние на 2026-12-07 | Решение |
+|---|---|---|
+| `execution-configuration-integrity` | 7/7 задач done, repo change IN_PROGRESS | не редактировать; переиспользовать REQ-ECI-001…007 |
+| `change-adoption-approval` | 2 done, 1.3 open | не редактировать; ссылаться на контракт |
+| `spec-change-adoption` | PLANNED | не редактировать |
+| `external-proposal-adoption` | PLANNED | не редактировать |
+| `managed-agent-operability` | 6.10 in_progress, 6.14/8.1 blocked | не редактировать; расширять объяснимость после |
+| `system-development-context` | 2.2/2.3 in_progress, остальные blocked | не редактировать; SDC binding переиспользуется |
+| `agent-autonomy-policy` | 5/5 done | release policy остаётся отдельной от autonomy |
+| `intent-traceability` | PLANNED | ссылаться на REQ-INT-001…006 |
+| `process-as-spine` | 1.1 open, остальные blocked | не редактировать; release — стадия процесса |
+
+Этот change — единственный координационный контракт для перечисленных
+пробелов. Он не редактирует in-flight changes и не создаёт конкурирующих
+capability. L1 bootstrap идёт через штатный operations change; L2–L5 — через
+adoption после merge контракта.
