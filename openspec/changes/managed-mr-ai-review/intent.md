@@ -1,18 +1,8 @@
-# Автоматическое ревью MR управляемыми агентами — v1
-
-Настраиваемое на уровне репозитория автоматическое ревью открытых merge request'ов управляемыми агентами. Правило выключено по умолчанию; единственный триггер v1 — case-insensitive фраза `AI Review` в заголовке MR. Labels и отдельная labels-инфраструктура не входят в v1. Автоматических approve и merge нет.
-
-Открытие/reopen недрафтового MR с маркером, добавление маркера к открытому MR или новый head SHA при сохранённом маркере ставят ревью в durable очередь. Удаление маркера, закрытие MR, смена SHA или отмена блокируют публикацию старого результата. Повторное добавление маркера запускает новое durable generation; повторная доставка события не создаёт дубль. PostgreSQL хранит поколения, состояния запусков, fingerprints задач и IDs сводок. Перед публикацией состояние MR читается повторно.
-
-Правило конфигурирует до пяти managed reviewer-агентов (модель, skills, фокус), последовательный/параллельный запуск и модель-синтезатор; один запуск ограничен десятью минутами. Все агенты работают read-only. Общий конечный token budget проверяется до первого model call; при превышении или невозможности подтвердить лимит частичный результат не публикуется.
-
-Finding содержит category, severity, обоснование, provenance и anchor. Line anchor должен быть в текущем diff; замечание об отсутствующем тесте/проверке может иметь file-level anchor. Confidence — телеметрия, agreement count — эвристика.
-
-По умолчанию публикуется одна сводка без inline-комментариев, только для major/critical findings. Follow-up задачи выключены; при отдельном включении и разрешении порог — critical. Fingerprint `(repo, MR, file, category, normalized title)` не включает SHA/generation и предотвращает дубли. Старая сводка хранится с MR/SHA/generation и при новом результате помечается устаревшей идемпотентным reply.
+Continue the OpenSpec proposal for managed-mr-ai-review task 4.7. The user selected option B: model process stages as a directed acyclic graph with explicit stage identities and transitions, reject cycles, and preserve REQ-CR-026/027 without inventing new requirements. The proposal must define or ask about fork, join, entry/exit, stage ordering, immutable version history, editor and worker effects before implementation. Account for already merged MR f6ace4a4-c6ab-42d5-a3e3-65723366f766 and avoid rewriting delivered code.
 
 ## Трассировка
-session: cde1e67a-f109-4be4-8a91-e742ac7d6858
-intent_version: daab320cc38ee60d752f2af2a9c87d5a175b2fe879a7cd57e97dc969297897c7
-spec_version: d0706d78d92c637ffe4792525d817a072dedde9d21f54c8419689f117af6fc16
+session: a8fd4993-c6d8-4098-b84b-cfe2471d9a9a
+intent_version: 6c2c97592714c64baaae85df2505ecd09ca71491ba706962db11105e6c00f151
+spec_version: 1812d968f18fa234e474cc59e43e08330003927eec6e7d35b268e338edc8d164
 authored: agent-authored
-agent_run: 02c2f3a6-da31-4153-bb99-24dced113d8c
+agent_run: 4b0bfc7b-14a4-423c-80aa-2017d088888b
