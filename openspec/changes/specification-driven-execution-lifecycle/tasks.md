@@ -1,0 +1,33 @@
+# План реализации Specification-Driven Execution Lifecycle
+
+Основание: [design.md](design.md), [proposal.md](proposal.md), Owner Design
+Review 2026-12-07 (D-01…D-08). Код не меняется до merge постановки и adoption
+задач. L1 bootstrap выполняется traceable infrastructure task штатного
+operations change; ручная T1-задача не создаётся. Модель: Sonnet. Платные
+benchmark-прогоны не запускаются до L5.
+
+## 1. L1 — Safe Adoption & Release
+
+- [ ] 1.1 Ввести durable hold/release и атомарную materialization: adoption записывает execution intent, hold и adopted tasks одной транзакцией либо через доказанно race-free контракт; controller не видит частично подготовленную задачу. Bootstrap выполняется infrastructure task штатного operations change. (Sonnet; без зависимости; REQ-SDEL-004, REQ-SDEL-005; доказательство: integration-тест на disposable PostgreSQL — adoption с неполной конфигурацией создаёт held task, ни один sweep/claim не создаёт Run; повторная adoption не дублирует и не снимает hold; ловушка: hold пишется отдельным запросом после задач или проверяется только в одном dispatch path.)
+- [ ] 1.2 Проверять release на авторитетной границе claim/run creation и в sweep, включая pending intents, конкурентные controller, повторную adoption и crash recovery; released task ожидает DAG/runtime/slot/schedule/budget/config/authority. (Sonnet; зависит от 1.1; REQ-SDEL-005, REQ-SDEL-006; доказательство: два controller и pending intent не создают дублирующий Run; held task не запускается ни при одном dispatch path; released task становится eligible после завершения DAG без нового release; ловушка: проверка только в sweep или release трактуется как гарантия немедленного запуска.)
+- [ ] 1.3 Migration acceptance: реальные исторические cancelled/blocked задачи, задачи без trace, с неопределённым SDC target, отозванными полномочиями и невалидными пинами не разблокируются при migration/redeploy; исторические approvals/MR/evidence/runs не переписываются. (Sonnet; зависит от 1.1, 1.2; REQ-SDEL-009; доказательство: integration-тест на исторических состояниях и pending intents — новые Run не появляются; ловушка: массовый backfill «released» или миграция, меняющая статус задачи.)
+
+## 2. L2 — Implementation Correction
+
+- [ ] 2.1 Ввести `change_class` и валидацию: functional требует нормативную delta; technical/operational — delta при изменении нормативных требований или архитектурных контрактов; classification не обходит спецификацию новой функциональности. (Sonnet; без зависимости; REQ-SDEL-001; доказательство: red→green proposal-validation тест — functional без delta отклоняется, change_class не подменяет repository_change.kind; ловушка: classification выводится из repository_change.kind или functional пропускается без delta.)
+- [ ] 2.2 Реализовать implementation correction: прямые requirement refs, observed/expected, reproduction, scope, verification criteria, evidence; design.md не обязателен без архитектурного решения; фиктивная MODIFIED delta отклоняется; trace и исторические ссылки сохраняются при adoption и archive. (Sonnet; зависит от 2.1; REQ-SDEL-002, REQ-SDEL-003; доказательство: red→green тест — correction без delta принимается с refs/evidence, functional без delta отклоняется, archive сохраняет trace; ловушка: metadata живёт только в PostgreSQL или фиктивная delta проходит валидацию.)
+
+## 3. L3 — Typed Execution Configuration
+
+- [ ] 3.1 Ввести requested intent, resolved effective configuration и immutable Run configuration; change-level конфигурация наследует repository defaults, task-level только сужает; отдельные advisor/deadline/budget поля не вводятся; Full Pin задаёт stable id/version, no silent fallback. (Sonnet; зависит от 1.2; REQ-SDEL-007; доказательство: unit/integration-тест — change-level Full Pin доходит до Run без пересчёта, ослабляющий task override отклоняется, история Run не меняется; ловушка: второй resolver рядом с S3 или пересчёт конфигурации после claim.)
+- [ ] 3.2 Legacy compatibility и authorization: без пинов — Auto, profile only — Partial, profile+deployment — Full, некорректная комбинация fail closed; legacy Partial не читается как Full; конфликт typed и legacy блокируется; агент не меняет конфигурацию. (Sonnet; зависит от 3.1; REQ-SDEL-008, REQ-SDEL-007; доказательство: red→green тест на реальном парсере — Partial не становится Full, конфликт блокирует dispatch, unauthorized change отклоняется; ловушка: конфликт молча разрешается в пользу одного источника.)
+- [ ] 3.3 Ввести execution start policy и auto-release, независимые от Strict/Standard Autonomy; Strict auto-release сохраняет human gates в Run, Standard не обходит hold; определить повторный release, изменение конфигурации до claim и hold/revoke после intent; hold не отменяет выполняющийся Run. (Sonnet; зависит от 1.2, 3.1; REQ-SDEL-006, REQ-SDEL-005; доказательство: integration-тест — Strict auto-release проходит, Standard с hold не запускается, повторный release не создаёт второй Run; ловушка: auto-release привязан к autonomy mode или hold отменяет активный Run.)
+
+## 4. L4 — Unified Eligibility & UI
+
+- [ ] 4.1 Единая eligibility projection для REST, MCP, controller и UI: release, intent, разрешённый/закреплённый profile/deployment, все блокеры, временные ограничения, Owner Action; различать requested/resolved/actual Run configuration; enforcement не подменяется UI. (Sonnet; зависит от 1.2, 2.2, 3.1; REQ-SDEL-010; доказательство: contract-тест — один ответ объясняет held+зависимость и совпадает с фактическим dispatch-блокером; ловушка: второй resolver или объяснение только в UI.)
+- [ ] 4.2 UI-сценарий: тип change и correction-поля, adopted tasks со состояниями held/released/eligible, конфигурацией, блокерами и действием владельца; release change и отдельных задач. (Sonnet; зависит от 4.1; REQ-SDEL-010; доказательство: browser/focused component-тест — held task показывает причину и Owner Action, после release состояние и блокеры обновляются; ловушка: UI показывает только controller error или позволяет агенту снять hold.)
+
+## 5. L5 — SDD Live Acceptance
+
+- [ ] 5.1 Провести T1 для REQ-AUTH-001 полным штатным путём: implementation correction → accepted change → adoption → execution configuration → release → dispatch → verified Draft MR; один run, budget соблюдён, без ручной задачи и фиктивной delta. (Sonnet; зависит от 2.2, 3.3, 4.2; REQ-SDEL-001, REQ-SDEL-002, REQ-SDEL-003, REQ-SDEL-004, REQ-SDEL-005, REQ-SDEL-006, REQ-SDEL-007, REQ-SDEL-008, REQ-SDEL-009, REQ-SDEL-010; доказательство: evidence с baseline SHA, независимым RED oracle, exact adopted task, resolved configuration, release, одним Run, usage и проверенным Draft MR; ловушка: ручная задача, фиктивная delta, Partial вместо Full или второй Run.)
