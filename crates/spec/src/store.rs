@@ -3430,6 +3430,11 @@ impl SpecStore {
             }
         }
 
+        sqlx::query("UPDATE proposal_adoption_work SET state = 'pending', due_at = now(), lease_until = NULL, attempts = 0, last_error = NULL, updated_at = now() WHERE spec_change_id IN (SELECT id FROM spec_change WHERE repo_id = $1) AND state = 'blocked'")
+            .bind(repo_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to wake blocked proposal adoption work after spec import: {e}")))?;
         tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the change import: {e}")))?;
         Ok(())
     }
@@ -3919,6 +3924,11 @@ impl SpecStore {
         sqlx::query("UPDATE spec_change SET active_target_line_id = $2 WHERE id = $1")
             .bind(spec_change_id).bind(line_id).execute(&mut *tx).await
             .map_err(|e| Error::Other(format!("failed to enable the confirmed target: {e}")))?;
+        sqlx::query("UPDATE proposal_adoption_work SET state = 'pending', due_at = now(), lease_until = NULL, attempts = 0, last_error = NULL, updated_at = now() WHERE spec_change_id = $1 AND state = 'blocked'")
+            .bind(spec_change_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to wake blocked proposal adoption work after target confirmation: {e}")))?;
         tx.commit().await.map_err(|e| Error::Other(format!("failed to commit future target confirmation: {e}")))
     }
 
@@ -3978,6 +3988,11 @@ impl SpecStore {
         sqlx::query("UPDATE spec_change SET active_target_line_id = $2 WHERE id = $1")
             .bind(spec_change_id).bind(line_id).execute(&mut *tx).await
             .map_err(|e| Error::Other(format!("failed to enable restored target: {e}")))?;
+        sqlx::query("UPDATE proposal_adoption_work SET state = 'pending', due_at = now(), lease_until = NULL, attempts = 0, last_error = NULL, updated_at = now() WHERE spec_change_id = $1 AND state = 'blocked'")
+            .bind(spec_change_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to wake blocked proposal adoption work after target restoration: {e}")))?;
         tx.commit().await.map_err(|e| Error::Other(format!("failed to commit target restoration: {e}")))
     }
 

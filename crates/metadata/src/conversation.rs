@@ -1309,6 +1309,13 @@ impl ConversationRepository for PostgresConversationRepository {
             .await
             .map(approval)
             .map_err(|e| Error::Other(format!("failed to persist version approval: {e}")))?;
+            if approved_kind == "human" {
+                sqlx::query("UPDATE proposal_adoption_work SET state = 'pending', due_at = now(), lease_until = NULL, attempts = 0, last_error = NULL, updated_at = now() WHERE session_id = $1 AND state = 'blocked'")
+                    .bind(session_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Other(format!("failed to wake blocked proposal adoption work after approval: {e}")))?;
+            }
             tx.commit()
                 .await
                 .map_err(|e| Error::Other(format!("failed to commit version approval: {e}")))?;
@@ -1366,11 +1373,12 @@ impl ConversationRepository for PostgresConversationRepository {
         intent_sha: &str,
         spec_sha: &str,
     ) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(format!("failed to start proposed-version transaction: {e}")))?;
         let updated = sqlx::query("UPDATE conversation_session SET intent_sha = $2, spec_sha = $3, updated_at = now() WHERE id = $1")
             .bind(session_id)
             .bind(intent_sha)
             .bind(spec_sha)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| Error::Other(format!("failed to record the proposed conversation version: {e}")))?;
         if updated.rows_affected() == 0 {
@@ -1378,6 +1386,12 @@ impl ConversationRepository for PostgresConversationRepository {
                 "conversation session {session_id} not found"
             )));
         }
+        sqlx::query("UPDATE proposal_adoption_work SET state = 'pending', due_at = now(), lease_until = NULL, attempts = 0, last_error = NULL, updated_at = now() WHERE session_id = $1 AND state = 'blocked'")
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to wake blocked proposal adoption work after version change: {e}")))?;
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit proposed-version change: {e}")))?;
         Ok(())
     }
 

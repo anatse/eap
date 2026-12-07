@@ -278,5 +278,6 @@
     <include file="0255-system-development-context-binding-decision.sql" relativeToChangelogFile="true"/>
     <include file="0256-agent-autonomy-policy.sql" relativeToChangelogFile="true"/>
     <include file="0256-ai-review-retention.sql" relativeToChangelogFile="true"/>
+    <include file="0257-proposal-adoption-work-queue.sql" relativeToChangelogFile="true"/>
     <include file="0257-sdel-execution-release.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

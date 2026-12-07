@@ -265,6 +265,9 @@ pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> 
 /// Scans durable merged-MR state on startup and periodically. The merge
 /// outbox event is only a wake-up optimization; it is not the source of
 /// truth and may have been lost while the process was down.
+const WORK_BATCH: i64 = 32;
+const WORK_LEASE: Duration = Duration::from_secs(300);
+
 pub(crate) fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
@@ -279,24 +282,140 @@ pub(crate) fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
 }
 
 pub(crate) async fn reconcile_all_merged_proposals(state: &AppState) -> Result<(), Error> {
-    let merge_requests: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT mr.id FROM merge_request mr \
-         JOIN conversation_event ce ON ce.payload->>'merge_request_id' = mr.id::text \
-         WHERE mr.status = 'merged' AND ce.kind = 'provenance' \
-           AND ce.payload->>'action' = 'proposal_created' \
-         ORDER BY mr.id",
+    let now = chrono::Utc::now();
+    let lease_until = now + chrono::Duration::from_std(WORK_LEASE).unwrap_or_else(|_| chrono::Duration::minutes(5));
+    let work: Vec<(Uuid, i32)> = sqlx::query_as(
+        "WITH due AS (\
+             SELECT merge_request_id FROM proposal_adoption_work \
+             WHERE (state = 'pending' AND due_at <= $1) \
+                OR (state = 'processing' AND lease_until <= $1) \
+             ORDER BY due_at, merge_request_id \
+             FOR UPDATE SKIP LOCKED LIMIT $3\
+         ) UPDATE proposal_adoption_work work \
+           SET state = 'processing', lease_until = $2, attempts = work.attempts + 1, updated_at = $1 \
+           FROM due WHERE work.merge_request_id = due.merge_request_id \
+           RETURNING work.merge_request_id, work.attempts",
     )
+    .bind(now)
+    .bind(lease_until)
+    .bind(WORK_BATCH)
     .fetch_all(&state.db_pool)
     .await
-    .map_err(|error| {
-        Error::Other(format!(
-            "failed to list merged conversation proposals: {error}"
-        ))
-    })?;
-    for mr_id in merge_requests {
-        if let Err(error) = reconcile_merged_proposal(state, mr_id).await {
-            tracing::warn!(%error, mr_id = %mr_id, "merged proposal has not yet reached the managed dispatcher; reconciliation will retry");
+    .map_err(|error| Error::Other(format!("failed to claim proposal adoption work: {error}")))?;
+
+    for (mr_id, attempts) in work {
+        process_claimed_work(state, mr_id, attempts).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn process_queued_proposal(state: &AppState, mr_id: Uuid) -> Result<(), Error> {
+    let claimed: Option<i32> = sqlx::query_scalar(
+        "UPDATE proposal_adoption_work SET state = 'processing', lease_until = now() + interval '5 minutes', attempts = attempts + 1, updated_at = now() \
+         WHERE merge_request_id = $1 AND state = 'pending' AND due_at <= now() RETURNING attempts",
+    )
+    .bind(mr_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to claim proposal adoption work for {mr_id}: {error}")))?;
+    if let Some(attempts) = claimed {
+        process_claimed_work(state, mr_id, attempts).await?;
+    }
+    Ok(())
+}
+
+async fn process_claimed_work(state: &AppState, mr_id: Uuid, attempts: i32) -> Result<(), Error> {
+    match reconcile_merged_proposal(state, mr_id).await {
+        Ok(()) => {
+            sqlx::query(
+                "UPDATE proposal_adoption_work SET state = 'completed', lease_until = NULL, last_error = NULL, updated_at = now() WHERE merge_request_id = $1 AND state = 'processing'",
+            )
+            .bind(mr_id)
+            .execute(&state.db_pool)
+            .await
+            .map_err(|error| Error::Other(format!("failed to complete proposal adoption work for {mr_id}: {error}")))?;
+        }
+        Err(error) if is_waiting_for_state_change(&error) => {
+            sqlx::query(
+                "UPDATE proposal_adoption_work SET state = 'blocked', lease_until = NULL, last_error = $2, updated_at = now() WHERE merge_request_id = $1 AND state = 'processing'",
+            )
+            .bind(mr_id)
+            .bind(error.to_string())
+            .execute(&state.db_pool)
+            .await
+            .map_err(|store_error| Error::Other(format!("failed to hold proposal adoption work for {mr_id}: {store_error}")))?;
+            tracing::warn!(%error, mr_id = %mr_id, "proposal adoption is waiting for its source state to change");
+        }
+        Err(error) => {
+            let retry_at = chrono::Utc::now() + chrono::Duration::from_std(retry_delay(attempts)).unwrap_or_else(|_| chrono::Duration::minutes(15));
+            sqlx::query(
+                "UPDATE proposal_adoption_work SET state = 'pending', due_at = $2, lease_until = NULL, last_error = $3, updated_at = now() WHERE merge_request_id = $1 AND state = 'processing'",
+            )
+            .bind(mr_id)
+            .bind(retry_at)
+            .bind(error.to_string())
+            .execute(&state.db_pool)
+            .await
+            .map_err(|store_error| Error::Other(format!("failed to schedule proposal adoption retry for {mr_id}: {store_error}")))?;
+            tracing::warn!(%error, mr_id = %mr_id, %retry_at, "proposal adoption retry scheduled");
         }
     }
     Ok(())
+}
+
+fn is_waiting_for_state_change(error: &Error) -> bool {
+    match error {
+        Error::Conflict(_) | Error::InvalidInput(_) | Error::NotFound(_) | Error::Unprocessable(_) | Error::Forbidden(_) | Error::NotImplemented(_) => true,
+        Error::Io(_) | Error::Unavailable(_) => false,
+        Error::Other(message) => !is_transient_error_text(message),
+    }
+}
+
+fn is_transient_error_text(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "pool timed out",
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection closed",
+        "connection refused",
+        "could not resolve host",
+        "network is unreachable",
+        "deadlock detected",
+        "serialization failure",
+        "could not serialize",
+        "i/o error",
+        "broken pipe",
+        "temporarily unavailable",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+fn retry_delay(attempts: i32) -> Duration {
+    let exponent = attempts.saturating_sub(1).clamp(0, 6) as u32;
+    Duration::from_secs(15_u64.saturating_mul(1_u64 << exponent).min(900))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_transient_error_text, retry_delay};
+    use std::time::Duration;
+
+    #[test]
+    fn retry_delay_doubles_and_caps() {
+        assert_eq!(retry_delay(1), Duration::from_secs(15));
+        assert_eq!(retry_delay(2), Duration::from_secs(30));
+        assert_eq!(retry_delay(7), Duration::from_secs(900));
+        assert_eq!(retry_delay(100), Duration::from_secs(900));
+    }
+
+    #[test]
+    fn only_transient_backend_failures_are_retried() {
+        assert!(is_transient_error_text("pool timed out while waiting for an open connection"));
+        assert!(is_transient_error_text("error returned from database: deadlock detected"));
+        assert!(!is_transient_error_text("change target is uncertain; owner confirmation is required"));
+        assert!(!is_transient_error_text("proposal commit is not contained in the merge"));
+    }
 }

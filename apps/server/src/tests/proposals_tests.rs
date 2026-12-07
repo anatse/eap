@@ -1653,6 +1653,13 @@ use super::*;
             // however often it runs.
             crate::proposal_adoption::reconcile_all_merged_proposals(&state).await.unwrap();
             crate::proposal_adoption::reconcile_all_merged_proposals(&state).await.unwrap();
+            let held: (String, i32) = sqlx::query_as("SELECT state, attempts FROM proposal_adoption_work WHERE merge_request_id = $1")
+                .bind(mr_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(held.0, "blocked", "a permanently mismatched approval is held instead of retried");
+            crate::proposal_adoption::reconcile_all_merged_proposals(&state).await.unwrap();
+            let held_again: (String, i32) = sqlx::query_as("SELECT state, attempts FROM proposal_adoption_work WHERE merge_request_id = $1")
+                .bind(mr_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(held_again, held, "an unchanged blocked proposal is not claimed again");
             let plans: i64 = sqlx::query_scalar("SELECT count(*) FROM spec_execution_plan WHERE spec_change_id = $1").bind(spec_change_id).fetch_one(&pool).await.unwrap();
             let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_task WHERE spec_change_task_id IN (SELECT id FROM spec_change_task WHERE spec_change_id = $1)").bind(spec_change_id).fetch_one(&pool).await.unwrap();
             assert_eq!((plans, tasks), (0, 0), "nothing is planned or adopted from a proposal that is not merged");
@@ -1704,6 +1711,13 @@ use super::*;
         assert_eq!(plan_count, 1, "reconciliation must create one immutable execution plan");
         assert_eq!(task_count, 1, "reconciliation must adopt the checklist item once");
         assert_eq!(dispatch_count, 1, "reconciliation must publish one claimable-task dispatch event");
+        let completed: (String, i32) = sqlx::query_as("SELECT state, attempts FROM proposal_adoption_work WHERE merge_request_id = $1")
+            .bind(mr_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(completed.0, "completed", "successful adoption has a durable terminal state");
+        crate::proposal_adoption::reconcile_all_merged_proposals(&state).await.unwrap();
+        let completed_again: (String, i32) = sqlx::query_as("SELECT state, attempts FROM proposal_adoption_work WHERE merge_request_id = $1")
+            .bind(mr_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(completed_again, completed, "a later sweep does not reprocess a completed proposal");
     }
 
     /// The proposal repository's System, its owning org, and its path — what a
