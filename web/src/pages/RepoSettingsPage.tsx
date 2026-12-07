@@ -3,18 +3,23 @@ import { AlertTriangle, Plus, Settings as SettingsIcon, Shield, Trash2, X } from
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useParams } from "react-router";
 import {
+  clearAgentAutonomyPolicy,
   clearAgentRunActionBudget,
   clearAgentRunPathPolicy,
   deleteRepo,
+  getAgentAutonomyPolicy,
   getAgentRunActionBudget,
   getAgentRunPathPolicy,
   getAiReviewRule,
   getRepo,
   getValidationAutostart,
   saveAiReviewRule,
+  setAgentAutonomyPolicy,
   setAgentRunActionBudget,
   setAgentRunPathPolicy,
   setValidationAutostart,
+  type AgentAutonomyMode,
+  type AgentAutonomyPolicy,
   type AgentRunActionBudget,
   type AiReviewRuleInput,
   type AgentRunPathPolicy,
@@ -221,6 +226,108 @@ function AiReviewRuleSection({ repoId }: { repoId: string }) {
   );
 }
 
+
+/// S4 `agent-autonomy-policy`: one selector on the existing repository
+/// settings page. Strict Control is the default; Standard Engineering
+/// Autonomy lets a managed agent prepare a reviewed Draft MR in approved
+/// scope. The mode never changes grant, paths, branch protection or merges.
+function AutonomyPolicySection({ repoId }: { repoId: string }) {
+  const { t } = useTranslation();
+  const [policy, setPolicy] = useState<AgentAutonomyPolicy | null>(null);
+  const [draft, setDraft] = useState<AgentAutonomyMode>("strict_control");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPolicy(null);
+    setError(null);
+    void getAgentAutonomyPolicy(repoId)
+      .then((next) => {
+        setPolicy(next);
+        setDraft(next.mode);
+      })
+      .catch((e) => setError(String(e)));
+  }, [repoId]);
+
+  async function save() {
+    setSaving(true);
+    setError(null);
+    try {
+      const next = await setAgentAutonomyPolicy(repoId, draft);
+      setPolicy(next);
+      setDraft(next.mode);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function reset() {
+    setSaving(true);
+    setError(null);
+    try {
+      const next = await clearAgentAutonomyPolicy(repoId);
+      setPolicy(next);
+      setDraft(next.mode);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Card className="p-4" data-testid="autonomy-policy">
+      <div className="flex items-center gap-2">
+        <Shield className="size-4 text-muted-foreground" />
+        <h2 className="font-medium">{t("repo_settings_page.autonomy_title")}</h2>
+      </div>
+      {error && <p className="mt-2 text-sm text-destructive">{error}</p>}
+      {!policy ? (
+        <Skeleton className="mt-3 h-20 w-full" />
+      ) : (
+        <>
+          <p className="mt-1 text-sm text-muted-foreground">{t("repo_settings_page.autonomy_description")}</p>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <select
+              value={draft}
+              onChange={(e) => setDraft(e.target.value as AgentAutonomyMode)}
+              className="h-8 rounded-md border bg-background px-2 text-sm"
+              aria-label={t("repo_settings_page.autonomy_mode")}
+            >
+              <option value="strict_control">{t("repo_settings_page.autonomy_strict")}</option>
+              <option value="standard_engineering_autonomy">{t("repo_settings_page.autonomy_standard")}</option>
+            </select>
+            <Badge variant="outline">
+              {t("repo_settings_page.autonomy_source", { source: policy.source })}
+            </Badge>
+            {policy.mandatory && <Badge variant="outline">{t("repo_settings_page.autonomy_ceiling")}</Badge>}
+            <Button size="sm" disabled={saving || draft === policy.mode} onClick={() => void save()}>
+              {saving ? t("repo_settings_page.autonomy_saving") : t("repo_settings_page.autonomy_save")}
+            </Button>
+            {policy.source === "repository" && (
+              <Button variant="outline" size="sm" disabled={saving} onClick={() => void reset()}>
+                {t("repo_settings_page.autonomy_reset")}
+              </Button>
+            )}
+          </div>
+          <div className="mt-3 grid gap-2 text-sm md:grid-cols-2">
+            <div>
+              <p className="font-medium">{t("repo_settings_page.autonomy_allowed_title")}</p>
+              <p className="text-muted-foreground">{t("repo_settings_page.autonomy_allowed")}</p>
+            </div>
+            <div>
+              <p className="font-medium">{t("repo_settings_page.autonomy_human_title")}</p>
+              <p className="text-muted-foreground">{t("repo_settings_page.autonomy_human")}</p>
+            </div>
+          </div>
+        </>
+      )}
+    </Card>
+  );
+}
+
 export function RepoSettingsPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -314,6 +421,7 @@ export function RepoSettingsPage() {
       <ValidationAutostartSection repoId={repoId} />
       <AgentRunActionBudgetSection repoId={repoId} />
       <AgentRunPathPolicySection repoId={repoId} />
+      <AutonomyPolicySection repoId={repoId} />
       {orgId && <Card className="mb-4 p-4"><OrgAiReviewProcessesPanel orgId={orgId} repoId={repoId} /></Card>}
       <AiReviewRuleSection repoId={repoId} />
 
