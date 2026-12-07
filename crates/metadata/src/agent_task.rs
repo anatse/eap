@@ -1573,6 +1573,7 @@ mod tests {
         let tasks = PostgresAgentTaskRepository::new(pool.clone());
 
         let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "dag-change", "adopter", &all_task_ids(&pool, spec_change_id).await).await.unwrap();
+        tasks.release_execution_for_change(repository_change_id, implementation_repo, "test", "claim in this test").await.unwrap();
         let by_number = |number: &str| { let pool = pool.clone(); let number = number.to_string(); async move { sqlx::query_as::<_, (Uuid, String, Option<String>)>("SELECT t.id, t.status, t.blocked_reason FROM agent_task t JOIN spec_change_task sct ON sct.id = t.spec_change_task_id WHERE t.repository_change_id = $1 AND sct.number = $2").bind(repository_change_id).bind(number).fetch_one(&pool).await.unwrap() } };
         let edges = || { let pool = pool.clone(); async move { sqlx::query_as::<_, (String, String)>("SELECT blocked.title, blocker.title FROM agent_task_dependency d JOIN agent_task blocked ON blocked.id = d.blocked_task_id JOIN agent_task blocker ON blocker.id = d.blocking_task_id WHERE blocked.repository_change_id = $1 ORDER BY 1, 2").bind(repository_change_id).fetch_all(&pool).await.unwrap().into_iter().map(|(a, b)| (a[24..27].to_string(), b[24..27].to_string())).collect::<Vec<_>>() } };
         assert_eq!(adopted.len(), 4, "four tasks");
@@ -1788,6 +1789,7 @@ mod tests {
         sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(repository_change_id).bind(spec_change_id).bind(implementation_repo.as_uuid()).execute(&pool).await.unwrap();
         let tasks = PostgresAgentTaskRepository::new(pool.clone());
         let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "evb-change", "adopter", &ids).await.unwrap();
+        tasks.release_execution_for_change(repository_change_id, implementation_repo, "test", "claim in this test").await.unwrap();
         let by_line = |line: Uuid| adopted.iter().find(|task| task.spec_change_task_id == Some(line)).unwrap().id;
         let (first, second, third) = (by_line(ids[0]), by_line(ids[1]), by_line(ids[2]));
         let state = |id: Uuid| { let tasks = &tasks; async move { let task = tasks.get(id).await.unwrap(); (task.status, task.blocked_reason, task.evidence_binding) } };
@@ -1959,6 +1961,7 @@ mod tests {
         let repeated = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "adopt-change", "agent-a", &all_task_ids(&pool, spec_change_id).await).await.unwrap();
         let repeated_ids: Vec<Uuid> = repeated.iter().map(|task| task.id).collect();
         assert_eq!(repeated_ids, first_ids, "re-adoption must not duplicate queue rows");
+        tasks.release_execution_for_change(repository_change_id, implementation_repo, "test", "claim in this test").await.unwrap();
 
         let claimed = tasks.claim(first_ids[0], "agent-a").await.unwrap();
         assert_eq!(claimed.spec_change_task_id, adopted[0].spec_change_task_id);
