@@ -11,6 +11,16 @@ pub(super) fn routes() -> Router<AppState> {
         // (`agent_run_path_policy.rs`), mirroring `branch_protection`'s own
         // read/write/clear shape above.
         .route(
+            "/repos/{id}/agent-autonomy-policy",
+            get(agent_autonomy_policy::get_repo)
+                .put(agent_autonomy_policy::set_repo)
+                .delete(agent_autonomy_policy::clear_repo),
+        )
+        .route(
+            "/orgs/{id}/agent-autonomy-policy",
+            put(agent_autonomy_policy::set_org).delete(agent_autonomy_policy::clear_org),
+        )
+        .route(
             "/repos/{id}/agent-run-path-policy",
             get(agent_run_path_policy::get_effective_policy)
                 .put(agent_run_path_policy::set_repo_policy)

@@ -81,6 +81,7 @@ mod agent_run_feedback;
 mod product_process_human_gate;
 mod commit_ancestry;
 mod product_process_evidence;
+mod agent_autonomy_policy;
 mod agent_run_path_policy;
 mod agent_run_action_budget;
 mod validation_autostart;
