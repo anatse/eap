@@ -535,7 +535,7 @@ struct Row {
     blocked_reason: Option<String>,
     start_not_before: Option<DateTime<Utc>>,
     evidence_binding: Option<serde_json::Value>,
-    execution_release: String,
+    execution_release: Option<String>,
     execution_release_at: Option<DateTime<Utc>>,
     execution_release_by: Option<String>,
     execution_release_reason: Option<String>,
@@ -564,7 +564,7 @@ fn row_to_task(row: Row) -> Result<AgentTask> {
         blocked_reason: row.blocked_reason.as_deref().map(AgentTaskBlockedReason::parse).transpose()?,
         start_not_before: row.start_not_before,
         evidence_binding: row.evidence_binding,
-        execution_release: row.execution_release,
+        execution_release: row.execution_release.unwrap_or_else(|| "released".to_owned()),
         execution_release_at: row.execution_release_at,
         execution_release_by: row.execution_release_by,
         execution_release_reason: row.execution_release_reason,
@@ -709,7 +709,7 @@ pub fn validate_start_not_before(at: DateTime<Utc>, now: DateTime<Utc>) -> Resul
 
 async fn claim_conflict_reason(pool: &PgPool, id: Uuid, actor: &str, action: &str) -> Error {
     let row: sqlx::Result<Option<(String, Option<String>, String, String)>> = sqlx::query_as(
-        "SELECT task.status, task.claimed_by, task.execution_release, \
+        "SELECT task.status, task.claimed_by, COALESCE(task.execution_release, 'released'), \
                 COALESCE((SELECT rc.execution_release FROM repository_change rc WHERE rc.id = task.repository_change_id), 'released') \
            FROM agent_task task WHERE task.id = $1",
     )
@@ -879,7 +879,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         sqlx::query(
             "UPDATE repository_change rc SET execution_release = 'held', execution_release_at = now(), \
                     execution_release_by = $2, execution_release_reason = 'adoption default hold' \
-              WHERE rc.id = $1 AND rc.execution_release = 'released' \
+              WHERE rc.id = $1 AND (rc.execution_release IS NULL OR rc.execution_release = 'released') \
                 AND NOT EXISTS (SELECT 1 FROM agent_task at WHERE at.repository_change_id = rc.id)",
         )
         .bind(repository_change_id)
@@ -1122,8 +1122,8 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         let unblocked = unblocked_predicate();
         let query = format!("UPDATE agent_task SET status = 'in_progress', claimed_by = $2, claimed_at = now(), updated_at = now() \
              WHERE id = $1 AND status = 'open' AND {unblocked} \
-               AND execution_release = 'released' \
-               AND (repository_change_id IS NULL OR EXISTS (SELECT 1 FROM repository_change rc WHERE rc.id = agent_task.repository_change_id AND rc.execution_release = 'released')) \
+               AND (execution_release IS NULL OR execution_release = 'released') \
+               AND (repository_change_id IS NULL OR EXISTS (SELECT 1 FROM repository_change rc WHERE rc.id = agent_task.repository_change_id AND (rc.execution_release IS NULL OR rc.execution_release = 'released'))) \
                AND (task_kind <> 'review_follow_up' OR author_subject = $2) \
                AND (start_not_before IS NULL OR start_not_before <= now()) \
              RETURNING {TASK_COLUMNS}");
@@ -1185,7 +1185,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
             return Err(Error::NotFound(format!("repository change {repository_change_id}")));
         }
         let released: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM agent_task WHERE repository_change_id = $1 AND execution_release = 'released'",
+            "SELECT count(*) FROM agent_task WHERE repository_change_id = $1 AND (execution_release IS NULL OR execution_release = 'released')",
         )
         .bind(repository_change_id)
         .fetch_one(&mut *tx)
@@ -1706,6 +1706,66 @@ mod tests {
         let manual = tasks.create(Uuid::new_v4(), implementation_repo, "manual", "", AgentTaskPriority::Normal, "owner", None, None, &[]).await.unwrap();
         assert_eq!(manual.execution_release, "released");
         assert_eq!(tasks.claim(manual.id, "worker").await.unwrap().status, AgentTaskStatus::InProgress);
+    }
+
+    /// SDEL L1 (REQ-SDEL-005): release is idempotent; a released dependent waits for its DAG blocker and becomes claimable
+    /// after the blocker is done without a second release.
+    #[tokio::test]
+    async fn release_is_idempotent_and_a_released_dependent_becomes_eligible_after_its_blocker() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let implementation_repo = make_repo(&pool).await;
+        let spec_repo = make_repo(&pool).await;
+        let (system_id, spec_change_id, repository_change_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')").bind(system_id).bind(format!("sdel-dag-{system_id}")).bind(format!("sdel_dag_{}", &system_id.simple().to_string()[..16])).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'sha')").bind(spec_repo.as_uuid()).bind(system_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'sdel-dag', 'sha')").bind(spec_change_id).bind(system_id).bind(spec_repo.as_uuid()).execute(&pool).await.unwrap();
+        let mut ids = Vec::new();
+        for (position, (number, text)) in [("1.1", "First (Sonnet; REQ-X-001)"), ("1.2", "Second (Sonnet; зависит от 1.1; REQ-X-001)")].into_iter().enumerate() {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Plan', $3, $4, false, $5)").bind(id).bind(spec_change_id).bind(number).bind(text).bind(position as i32).execute(&pool).await.unwrap();
+            ids.push(id);
+        }
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(repository_change_id).bind(spec_change_id).bind(implementation_repo.as_uuid()).execute(&pool).await.unwrap();
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "sdel-dag", "adopter", &ids).await.unwrap();
+        let first = adopted.iter().find(|task| task.spec_change_task_id == Some(ids[0])).unwrap().id;
+        let second = adopted.iter().find(|task| task.spec_change_task_id == Some(ids[1])).unwrap().id;
+        assert_eq!(tasks.get(second).await.unwrap().blocked_reason, Some(AgentTaskBlockedReason::Dependencies));
+
+        tasks.release_execution_for_change(repository_change_id, implementation_repo, "owner", "ready").await.unwrap();
+        let again = tasks.release_execution_for_change(repository_change_id, implementation_repo, "owner", "again").await.unwrap();
+        assert_eq!(again, 2, "the second release is idempotent and moves nothing");
+        assert!(tasks.claim(second, "worker").await.is_err(), "the dependency still blocks the released task");
+
+        tasks.claim(first, "worker").await.unwrap();
+        tasks.complete(first, "worker").await.unwrap();
+        tasks.unblock_dependents(first).await.unwrap();
+        assert_eq!(tasks.claim(second, "worker").await.unwrap().status, AgentTaskStatus::InProgress, "no second release is needed");
+    }
+
+    /// SDEL L1 (REQ-SDEL-009): the migration default `released` preserves the limits that already existed; it does not make a
+    /// cancelled or blocked task claimable and does not invent a dispatch permission for a held change.
+    #[tokio::test]
+    async fn migration_default_release_preserves_existing_dispatch_limits() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let legacy = tasks.create(Uuid::new_v4(), repo_id, "legacy open", "", AgentTaskPriority::Normal, "owner", None, None, &[]).await.unwrap();
+        assert_eq!(legacy.execution_release, "released");
+        assert_eq!(tasks.claim(legacy.id, "worker").await.unwrap().status, AgentTaskStatus::InProgress);
+
+        let blocked = tasks.create(Uuid::new_v4(), repo_id, "blocked", "", AgentTaskPriority::Normal, "owner", None, None, &[]).await.unwrap();
+        sqlx::query("UPDATE agent_task SET status = 'blocked', blocked_reason = 'clarification' WHERE id = $1").bind(blocked.id).execute(&pool).await.unwrap();
+        assert!(tasks.claim(blocked.id, "worker").await.is_err(), "the default release does not unblock a blocked task");
+
+        let cancelled = tasks.create(Uuid::new_v4(), repo_id, "cancelled", "", AgentTaskPriority::Normal, "owner", None, None, &[]).await.unwrap();
+        sqlx::query("UPDATE agent_task SET status = 'cancelled' WHERE id = $1").bind(cancelled.id).execute(&pool).await.unwrap();
+        assert!(tasks.claim(cancelled.id, "worker").await.is_err(), "the default release does not unblock a cancelled task");
+
+        let held_change = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository_change (id, repo_id, kind, status, execution_release) VALUES ($1, $2, 'operations', 'IN_PROGRESS', 'held')").bind(held_change).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let held = tasks.create(Uuid::new_v4(), repo_id, "held", "", AgentTaskPriority::Normal, "owner", None, Some(held_change), &[]).await.unwrap();
+        assert!(tasks.claim(held.id, "worker").await.is_err(), "a task in a held change is not made claimable by the task default");
     }
 
     /// REQ-SEC-001: a blocking evidence binding blocks an `open` task and lifts again on a repeated adoption; a task blocked by

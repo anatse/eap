@@ -506,6 +506,80 @@
             assert_eq!(status, StatusCode::OK, "a released task is claimable: {claimed}");
         }
 
+        /// SDEL L1 (REQ-SDEL-005): two concurrent claimants cannot both win; the CAS leaves exactly one in_progress task,
+        /// so a duplicate Run cannot be justified by a duplicate claim.
+        #[tokio::test]
+        async fn concurrent_claims_on_a_released_task_leave_exactly_one_winner() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let bob = authenticated_as(&pool, "bob").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("sdel-claim-race-repo")).await;
+            let app = build_app(state.clone());
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({
+                "title": "claim race", "skill_tags": ["coding"]
+            })).await;
+            let task_id = created["id"].as_str().unwrap();
+            let path = format!("/repos/{repo_id}/tasks/{task_id}/claim");
+            let (first, second) = tokio::join!(
+                post_json_as(&app, Some(&alice), &path, serde_json::json!({})),
+                post_json_as(&app, Some(&bob), &path, serde_json::json!({})),
+            );
+            let mut statuses = vec![first.0, second.0];
+            statuses.sort();
+            assert_eq!(statuses, vec![StatusCode::OK, StatusCode::CONFLICT], "exactly one concurrent claim wins");
+        }
+
+        /// SDEL L1 (REQ-SDEL-005/006): a hold after a successful Run does not cancel it, blocks a new Run, and release is a
+        /// person's action (an agent token is refused).
+        #[tokio::test]
+        async fn a_hold_does_not_cancel_an_existing_run_and_release_needs_a_person() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("sdel-active-run-repo")).await;
+            let app = build_app(state.clone());
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({
+                "title": "active run task", "skill_tags": ["coding"]
+            })).await;
+            let task_id = created["id"].as_str().unwrap();
+            let task_path = format!("/repos/{repo_id}/tasks/{task_id}");
+
+            let (status, run) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs"), serde_json::json!({
+                "harness": "opencode",
+                "agent_task_id": task_id,
+            })).await;
+            assert_eq!(status, StatusCode::CREATED, "{run}");
+            let run_id = run["id"].as_str().unwrap();
+
+            let (status, held) = post_json_as(&app, Some(&alice), &format!("{task_path}/execution-hold"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{held}");
+            let (status, still) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs/{run_id}")).await;
+            assert_eq!(status, StatusCode::OK, "{still}");
+            assert_eq!(still["status"], "created", "an existing Run is not cancelled by a future-task hold");
+
+            let (status, refused) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs"), serde_json::json!({
+                "harness": "opencode",
+                "agent_task_id": task_id,
+            })).await;
+            assert_eq!(status, StatusCode::CONFLICT, "a held task starts no new Run: {refused}");
+
+            let run_id_for_grant = Uuid::new_v4();
+            state.agent_runs.create(metadata::NewAgentRun {
+                id: run_id_for_grant, repo_id, system_id: None, spec_change_id: None,
+                agent_task_id: Some(Uuid::parse_str(task_id).unwrap()), repository_change_id: None, parent_run_id: None,
+                subject: "sdel-agent".into(), token_kind: "agent".into(), harness: "test".into(),
+                provider: None, model_id: None, profile_id: None, profile_version: None,
+                deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
+                model_secret_store: None, model_secret_name: None, model_secret_version: None,
+            }).await.unwrap();
+            let agent = run_grant_as(&pool, "sdel-agent", run_id_for_grant).await;
+            let (status, refused) = post_json_as(&app, Some(&agent), &format!("{task_path}/execution-release"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "only a person may release execution: {refused}");
+        }
+
         /// REQ-ECI-001: a deployment pin names the deployment by its real UUID.
         /// That makes a valid Full Pin tag 65 characters, so the form guard
         /// must accept it (create and the human PATCH path) and still refuse a

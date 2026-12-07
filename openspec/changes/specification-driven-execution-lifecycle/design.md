@@ -125,8 +125,10 @@ Pin само по себе не делает её неполной.
 - Если одновременно есть typed configuration и legacy pins, авторитетна
   typed configuration; конфликт блокирует dispatch.
 - Additive migration: `change_class` default `functional` для исторических
-  changes; refs/execution/release nullable; legacy задачи без release не
-  разблокируются автоматически.
+  changes; refs/execution/release nullable. Исторические execution-release
+  остаются `NULL` («старше hold»), а не `released`; default `released` — только
+  для новых строк. `NULL` не даёт нового разрешения и не разблокирует
+  cancelled/blocked/без trace/невалидные пины.
 - Migration/redeploy не запускает cancelled/blocked, задачи без trace, с
   неопределённым SDC target, отозванными полномочиями или невалидными пинами.
 - Исторические Run configuration, approvals, MR, evidence и runs неизменны.

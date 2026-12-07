@@ -207,8 +207,8 @@ fn lease_sql(job_created_rule: &str, pick: &str) -> String {
                    COALESCE(intent.start_not_before, intent.created_at) AS queued_since, intent.created_at
               FROM managed_job_intent intent
               JOIN agent_task task ON task.id = intent.task_id
-             WHERE task.execution_release = 'released'
-               AND (task.repository_change_id IS NULL OR EXISTS (SELECT 1 FROM repository_change rc WHERE rc.id = task.repository_change_id AND rc.execution_release = 'released'))
+             WHERE (task.execution_release IS NULL OR task.execution_release = 'released')
+               AND (task.repository_change_id IS NULL OR EXISTS (SELECT 1 FROM repository_change rc WHERE rc.id = task.repository_change_id AND (rc.execution_release IS NULL OR rc.execution_release = 'released')))
                AND (intent.lease_expires_at IS NULL OR intent.lease_expires_at <= now())
                AND NOT EXISTS (SELECT 1 FROM managed_task_recovery recovery
                                 WHERE recovery.task_id = task.id AND recovery.status <> 'confirmed')
@@ -776,8 +776,8 @@ async fn undispatched_tasks(pool: &sqlx::PgPool, grace_seconds: i64, repo_ids: &
                 (task.spec_change_task_id IS NOT NULL OR task.merge_request_id IS NOT NULL) AS coding_ready
            FROM agent_task task
           WHERE task.status = 'open'
-            AND task.execution_release = 'released'
-            AND (task.repository_change_id IS NULL OR EXISTS (SELECT 1 FROM repository_change rc WHERE rc.id = task.repository_change_id AND rc.execution_release = 'released'))
+            AND (task.execution_release IS NULL OR task.execution_release = 'released')
+            AND (task.repository_change_id IS NULL OR EXISTS (SELECT 1 FROM repository_change rc WHERE rc.id = task.repository_change_id AND (rc.execution_release IS NULL OR rc.execution_release = 'released')))
             AND task.repo_id = ANY($2)
             AND task.updated_at < now() - make_interval(secs => $1)
             AND EXISTS (SELECT 1 FROM unnest(task.skill_tags) AS tag
@@ -801,8 +801,8 @@ async fn undispatched_repos(pool: &sqlx::PgPool, grace_seconds: i64) -> Result<V
     sqlx::query_scalar(
         "SELECT DISTINCT task.repo_id FROM agent_task task
           WHERE task.status = 'open'
-            AND task.execution_release = 'released'
-            AND (task.repository_change_id IS NULL OR EXISTS (SELECT 1 FROM repository_change rc WHERE rc.id = task.repository_change_id AND rc.execution_release = 'released'))
+            AND (task.execution_release IS NULL OR task.execution_release = 'released')
+            AND (task.repository_change_id IS NULL OR EXISTS (SELECT 1 FROM repository_change rc WHERE rc.id = task.repository_change_id AND (rc.execution_release IS NULL OR rc.execution_release = 'released')))
             AND task.updated_at < now() - make_interval(secs => $1)
             AND EXISTS (SELECT 1 FROM unnest(task.skill_tags) AS tag
                          WHERE lower(btrim(tag)) IN ('coding', 'explore', 'propose')

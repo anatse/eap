@@ -283,13 +283,13 @@ async fn attach_change_release(pool: &sqlx::PgPool, mut responses: Vec<AgentTask
     if ids.is_empty() {
         return Ok(responses);
     }
-    let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, execution_release FROM repository_change WHERE id = ANY($1)")
+    let rows: Vec<(Uuid, Option<String>)> = sqlx::query_as("SELECT id, execution_release FROM repository_change WHERE id = ANY($1)")
         .bind(&ids)
         .fetch_all(pool)
         .await?;
     for response in &mut responses {
         if let Some(id) = response.repository_change_id
-            && rows.iter().any(|(change_id, release)| *change_id == id && release == "held")
+            && rows.iter().any(|(change_id, release)| *change_id == id && release.as_deref() == Some("held"))
         {
             response.change_execution_release = "held";
         }

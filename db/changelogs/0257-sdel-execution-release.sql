@@ -1,23 +1,27 @@
 --liquibase formatted sql
 
 -- SDEL L1 (REQ-SDEL-004/005/009): durable execution release, separate from
--- task lifecycle. Existing rows default to released so migration cannot
--- unblock or re-block historical work; adoption writes held explicitly.
+-- task lifecycle. Existing rows keep NULL: NULL means "this row predates the
+-- hold concept", not "released". It adds no dispatch permission, while every
+-- pre-existing gate (status, trace, SDC, pins, authority) stays authoritative.
+-- Only new rows get the `released` default; adoption writes `held` explicitly.
 
 --changeset ai-author:0257-sdel-execution-release
 ALTER TABLE repository_change
-    ADD COLUMN execution_release TEXT NOT NULL DEFAULT 'released'
+    ADD COLUMN execution_release TEXT
         CHECK (execution_release IN ('held', 'released')),
     ADD COLUMN execution_release_at TIMESTAMPTZ,
     ADD COLUMN execution_release_by TEXT,
     ADD COLUMN execution_release_reason TEXT;
+ALTER TABLE repository_change ALTER COLUMN execution_release SET DEFAULT 'released';
 
 ALTER TABLE agent_task
-    ADD COLUMN execution_release TEXT NOT NULL DEFAULT 'released'
+    ADD COLUMN execution_release TEXT
         CHECK (execution_release IN ('held', 'released')),
     ADD COLUMN execution_release_at TIMESTAMPTZ,
     ADD COLUMN execution_release_by TEXT,
     ADD COLUMN execution_release_reason TEXT;
+ALTER TABLE agent_task ALTER COLUMN execution_release SET DEFAULT 'released';
 
 CREATE INDEX agent_task_execution_held_idx
     ON agent_task (repo_id) WHERE execution_release = 'held';

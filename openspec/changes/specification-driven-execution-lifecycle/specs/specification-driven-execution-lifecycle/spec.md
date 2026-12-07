@@ -226,7 +226,9 @@ legacy pin MUST NOT разрешать ослабить inherited Full Pin.
 <!-- id: REQ-SDEL-009 -->
 
 Миграция и redeploy MUST NOT объявлять исторические задачи released без
-проверки их состояния и происхождения. Они MUST NOT разблокировать cancelled
+проверки их состояния и происхождения; историческая строка без нового hold
+MUST оставаться в состоянии «hold не применялся» (`NULL`), а не получать
+`released` безусловным backfill. Они MUST NOT разблокировать cancelled
 tasks, blocked tasks, задачи без обязательного trace, задачи с неопределённым
 SDC target, отозванными полномочиями или невалидными execution pins. Migration
 MUST NOT переписывать исторические approvals, MR, evidence и runs.
