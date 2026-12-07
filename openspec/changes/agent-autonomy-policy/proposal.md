@@ -57,3 +57,10 @@ production implementation на этом этапе.
 - Пересечения: System Development Context (не дублировать идентичность линии
   разработки), `managed-agent-operability` (HAR UX), `repo-scoped-agent-path-policy`.
 - Статус: **предложение на рассмотрение**. Реализация — после Owner Design Review.
+
+## Owner Decision (2026-12-07)
+
+S4 GO. Минимальный контракт — `specs/agent-autonomy-policy/spec.md`
+(REQ-AAU-001…004) и `tasks.md`: два режима, Strict по умолчанию, Standard
+готовит проверенный Draft MR, обязательные границы и merge/review сохраняются.
+Реализация — после merge и adoption.
