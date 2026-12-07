@@ -1634,6 +1634,8 @@
     "active": "активно",
     "archived": "архивировано",
     "change_origin": { "inherited": "Унаследовано", "line": "Линия" },
+    "start_change": "Начать изменение",
+    "starting_change": "Создаём…",
     "change_counts": "{{deltas}} изменений требований · {{tasks}} задач",
     "tasks_completed": "выполнено",
     "tasks_in_progress_short": "{{done}}/{{total}} задач · в работе",

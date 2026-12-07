@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, History } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Link, useSearchParams } from "react-router";
-import { type AgentActivityEntry, type SpecChangeInfo, type SpecChangeSummaryInfo, type SpecChangeTasks, getSpecChangeTasks } from "@/api";
+import { Link, useNavigate, useSearchParams } from "react-router";
+import { type AgentActivityEntry, type SpecChangeInfo, type SpecChangeSummaryInfo, type SpecChangeTasks, createConversationSession, getSpecChangeTasks } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
@@ -30,6 +30,7 @@ export function NoSearchMatches({ query }: { query: string }) {
 /// `filter` is the page's one filter (the navigator's bar): the list shows the
 /// same changes the tree does -- code or title, active/archived, task progress.
 export function SpecChangeHistory({
+  sourceSha,
   systemId,
   emptyReason = "not_in_system",
   changes,
@@ -40,6 +41,7 @@ export function SpecChangeHistory({
   detailErrors,
   loadDetail,
 }: {
+  sourceSha: string;
   systemId: string | null;
   /// Why there is no `systemId` to read history for. `"system_without_spec"`
   /// is the fallback from `REQ-AGENT-SDD-021`: the repository does belong to
@@ -91,6 +93,7 @@ export function SpecChangeHistory({
               key={change.slug}
               systemId={systemId}
               change={change}
+              sourceSha={sourceSha}
               agentActivity={agentActivity}
               query={query}
               detail={details.get(change.slug) ?? null}
@@ -107,6 +110,7 @@ export function SpecChangeHistory({
 function SpecChangeRow({
   systemId,
   change,
+  sourceSha,
   agentActivity,
   query = "",
   detail,
@@ -115,6 +119,7 @@ function SpecChangeRow({
 }: {
   systemId: string;
   change: SpecChangeSummaryInfo;
+  sourceSha: string;
   agentActivity: AgentActivityEntry[];
   query?: string;
   detail: SpecChangeInfo | null;
@@ -122,10 +127,37 @@ function SpecChangeRow({
   loadDetail: (slug: string) => void;
 }) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const lineRef = searchParams.get("ref");
   const [expanded, setExpanded] = useState(false);
   const [adoptedTasks, setAdoptedTasks] = useState<SpecChangeTasks | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
+
+  async function startFromInherited() {
+    if (!lineRef || change.catalog_origin !== "inherited") return;
+    setStarting(true);
+    setStartError(null);
+    try {
+      const session = await createConversationSession(change.source_repo_id, {
+        title: `Изменение из ${change.slug}`,
+        mode: "intent",
+        client_key: `inherited:${change.slug}:${lineRef}:${sourceSha}`,
+        spec_sha: sourceSha,
+        inherited_source: {
+          target_ref: lineRef,
+          source_ref: lineRef,
+          source_sha: sourceSha,
+          source_path: `openspec/changes/${change.slug}/`,
+        },
+      });
+      navigate(`/repos/${change.source_repo_id}/conversations/${session.id}`);
+    } catch (error) {
+      setStartError(String(error));
+      setStarting(false);
+    }
+  }
 
   // User-reported: "restore the history from a spec task" -- the real
   // adopted queue (agent_task rows, with their own runs/commits/MRs),
@@ -175,7 +207,9 @@ function SpecChangeRow({
         <Link to={{ search: searchWithItem(searchParams, { kind: "change", slug: change.slug }) }} className="shrink-0 text-xs text-primary hover:underline">
           {t("repo_spec_page.open_in_navigator")}
         </Link>
+        {change.catalog_origin === "inherited" && lineRef && <button type="button" disabled={starting} onClick={() => void startFromInherited()} className="shrink-0 text-xs text-primary hover:underline disabled:opacity-50">{starting ? t("repo_spec_page.starting_change") : t("repo_spec_page.start_change")}</button>}
       </div>
+      {startError && <Alert variant="destructive" className="mt-3"><AlertDescription>{startError}</AlertDescription></Alert>}
 
       {expanded && (
         <div className="mt-3 flex flex-col gap-3 border-t pt-3">

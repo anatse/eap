@@ -633,6 +633,23 @@ async fn validate_links(
                 "agent_task_id belongs to another repository".to_string(),
             ));
         }
+        if task.execution_release == "held" {
+            return Err(Error::Conflict(
+                "Agent Runs cannot start while the task is held for execution release".to_string(),
+            ));
+        }
+        let change_held: Option<bool> = sqlx::query_scalar(
+            "SELECT execution_release = 'held' FROM repository_change WHERE id = $1",
+        )
+        .bind(task.repository_change_id)
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+        if change_held == Some(true) {
+            return Err(Error::Conflict(
+                "Agent Runs cannot start while the repository change is held for execution release".to_string(),
+            ));
+        }
         let execution_status: Option<String> = sqlx::query_scalar(
             "SELECT execution.status
                FROM agent_task task
