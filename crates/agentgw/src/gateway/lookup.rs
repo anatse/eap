@@ -165,7 +165,8 @@ impl AgentGateway {
     /// against).
     pub(crate) fn validate_skill_tags(tags: &[String]) -> Result<(), McpError> {
         const MAX_SKILL_TAGS: usize = 20;
-        const MAX_SKILL_TAG_LEN: usize = 64;
+        // A Full Pin's `product-process-deployment:<uuid>@<version>` is 65 characters.
+        const MAX_SKILL_TAG_LEN: usize = 80;
         if tags.len() > MAX_SKILL_TAGS {
             return Err(McpError::invalid_request(format!("skill_tags must not exceed {MAX_SKILL_TAGS} entries, got {}", tags.len()), None));
         }
@@ -234,5 +235,22 @@ impl AgentGateway {
                 .map_err(|e| McpError::internal_error(format!("failed to import the source branch: {e}"), None))?
         };
         Ok((target_tip, source_tip))
+    }
+}
+
+#[cfg(test)]
+mod skill_tag_length_tests {
+    use super::*;
+
+    /// ECI: a deployment pin names the deployment by its real UUID, so a valid
+    /// Full Pin is 65 characters. The MCP form guard accepts it and keeps the
+    /// cap at 80.
+    #[test]
+    fn a_uuid_deployment_pin_fits_and_the_cap_still_refuses_an_over_long_tag() {
+        let pin = "product-process-deployment:35d1dfe1-facc-47f8-9bf3-1e8db708fbbd@2".to_string();
+        assert_eq!(pin.chars().count(), 65);
+        AgentGateway::validate_skill_tags(std::slice::from_ref(&pin)).unwrap();
+        assert!(AgentGateway::validate_skill_tags(&["x".repeat(80)]).is_ok());
+        assert!(AgentGateway::validate_skill_tags(&["x".repeat(81)]).is_err());
     }
 }

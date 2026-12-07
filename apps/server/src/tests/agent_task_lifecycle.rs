@@ -469,3 +469,53 @@
             })).await;
             assert_eq!(status, StatusCode::OK, "a person may change the pin: {human}");
         }
+
+        /// REQ-ECI-001: a deployment pin names the deployment by its real UUID.
+        /// That makes a valid Full Pin tag 65 characters, so the form guard
+        /// must accept it (create and the human PATCH path) and still refuse a
+        /// tag over the cap.
+        #[tokio::test]
+        async fn a_full_pin_with_a_uuid_deployment_is_accepted_and_stored_unchanged() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("uuid-pin-repo")).await;
+            let app = build_app(state.clone());
+            let create_path = format!("/repos/{repo_id}/tasks");
+
+            let deployment_id = "35d1dfe1-facc-47f8-9bf3-1e8db708fbbd";
+            let pin = format!("product-process-deployment:{deployment_id}@2");
+            assert_eq!(pin.chars().count(), 65, "a real Full Pin is longer than the old 64-character cap");
+            let full = serde_json::json!(["coding", "product-process-profile:bench-calib-coding@1", pin]);
+            let (status, created) = post_json_as(&app, Some(&alice), &create_path, serde_json::json!({
+                "title": "uuid-pinned task",
+                "skill_tags": full,
+            })).await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            assert_eq!(created["skill_tags"], full, "the approved pin is stored exactly as written");
+
+            let (_, ordinary) = post_json_as(&app, Some(&alice), &create_path, serde_json::json!({
+                "title": "ordinary task",
+                "skill_tags": ["coding"],
+            })).await;
+            let patch_path = format!("{create_path}/{}", ordinary["id"].as_str().unwrap());
+            let (status, patched) = patch_json_as(&app, Some(&alice), &patch_path, serde_json::json!({
+                "skill_tags": ["coding", "product-process-profile:bench-calib-coding@1", pin],
+            })).await;
+            assert_eq!(status, StatusCode::OK, "a person may set the full pin on update: {patched}");
+            assert_eq!(patched["skill_tags"], full);
+
+            let multi_digit = format!("product-process-deployment:{deployment_id}@17");
+            let (status, created) = post_json_as(&app, Some(&alice), &create_path, serde_json::json!({
+                "title": "multi-digit pin",
+                "skill_tags": ["product-process-profile:bench-calib-coding@1", multi_digit],
+            })).await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            assert_eq!(created["skill_tags"][1], multi_digit);
+
+            let (status, refused) = patch_json_as(&app, Some(&alice), &patch_path, serde_json::json!({
+                "skill_tags": ["x".repeat(81)],
+            })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "the length cap still refuses an over-long tag: {refused}");
+        }

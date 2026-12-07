@@ -2157,6 +2157,41 @@ mod product_process_profile_tests {
         assert!(unlinked.contains("no runtime assignment"), "{unlinked}");
     }
 
+    /// REQ-ECI-001: a Full Pin written with a real deployment UUID is parsed
+    /// as-is and resolves exactly that deployment; an unknown one is refused.
+    #[test]
+    fn a_uuid_deployment_pin_resolves_exactly_its_deployment_and_refuses_an_unknown_one() {
+        let deployment_id = "35d1dfe1-facc-47f8-9bf3-1e8db708fbbd";
+        let profile_id = "bench-calib-coding";
+        let deployment_pin = format!("product-process-deployment:{deployment_id}@2");
+        assert_eq!(deployment_pin.chars().count(), 65);
+        let parsed = execution_pin(&[format!("product-process-profile:{profile_id}@1"), deployment_pin]).unwrap().expect("the full pin parses");
+        assert_eq!(parsed.deployment, Some((deployment_id.to_string(), 2)));
+
+        let mut catalog = pinned_catalog();
+        catalog.profiles[0].id = profile_id.into();
+        catalog.profiles[0].version = 1;
+        for runtime in &mut catalog.runtimes {
+            if runtime.deployment_id == "d1" {
+                runtime.profile_id = profile_id.into();
+                runtime.profile_version = 1;
+                runtime.deployment_id = deployment_id.into();
+                runtime.deployment_version = 2;
+            }
+        }
+        for deployment in &mut catalog.deployments {
+            if deployment.id == "d1" {
+                deployment.id = deployment_id.into();
+                deployment.version = 2;
+            }
+        }
+        assert!(pin_catalog_violation(&catalog, Some(&parsed)).is_none(), "the pinned deployment is available");
+
+        let mut unknown = parsed.clone();
+        unknown.deployment = Some(("00000000-0000-0000-0000-000000000000".into(), 2));
+        assert!(pin_catalog_violation(&catalog, Some(&unknown)).is_some(), "an unknown deployment pin is still refused");
+    }
+
     /// REQ-ECI-003: a selection that differs from the pin is refused before it
     /// is persisted or turned into a Job.
     #[test]
