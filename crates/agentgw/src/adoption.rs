@@ -769,6 +769,7 @@ async fn merge_artifacts_divergent(source: &AdoptionSourceCtx<'_>, source_repo_i
 /// any non-cancelled task stays visible in both directions.
 #[derive(sqlx::FromRow)]
 struct ChecklistRow {
+    id: Uuid,
     section: Option<String>,
     number: Option<String>,
     text: String,
