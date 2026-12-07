@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE, reportFailingCheckRun, resolveCheckRun, seedHistoryFixture } from "./fixtures";
+import { API_BASE, reportFailingCheckRun, resolveCheckRun, seedHistoryFixture, getUserAccessToken } from "./fixtures";
 
 // UI-2c DoD: a formal, committed Playwright spec covering commit-history
 // pagination, ref switching, and blame -- extending UI-1c's own
@@ -32,7 +32,7 @@ test("ref switcher, paginated commit history, and per-line blame all reflect rea
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page.getByText(orgName)).toBeVisible();
 
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((o) => o.name === orgName);

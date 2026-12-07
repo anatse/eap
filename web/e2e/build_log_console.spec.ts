@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE, seedBrowseFixture } from "./fixtures";
+import { API_BASE, seedBrowseFixture, getUserAccessToken } from "./fixtures";
 
 test("a truncated build log shows its omitted record count and a complete log does not", async ({ page }) => {
   // Keycloak has the main Vite origin registered; authenticate there, then
@@ -17,14 +17,11 @@ test("a truncated build log shows its omitted record count and a complete log do
   const orgName = `Acme Build Log ${suffix}`;
   await page.getByRole("link", { name: "Organizations" }).click();
   await page.getByRole("button", { name: "New organization" }).click();
-  await page.getByRole("textbox", { name: "Name", exact: true }).fill(orgName);
+  await page.getByRole("dialog").getByRole("textbox", { name: "Name", exact: true }).fill(orgName);
   await page.getByRole("textbox", { name: "Slug", exact: true }).fill(`acme_build_log_${suffix}`);
-  await page.getByRole("button", { name: "Create" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Create" }).click();
 
-  const { accessToken, accessTokenExpiresAt } = await page.evaluate(() => ({
-    accessToken: sessionStorage.getItem("access_token"),
-    accessTokenExpiresAt: sessionStorage.getItem("access_token_expires_at"),
-  }));
+  const accessToken = await getUserAccessToken();
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((item) => item.name === orgName);
@@ -75,13 +72,8 @@ test("a truncated build log shows its omitted record count and a complete log do
     truncated: false,
   });
 
-  await page.goto("https://127.0.0.1:5174/");
-  await page.evaluate(({ token, expiresAt }) => {
-    sessionStorage.setItem("access_token", token);
-    if (expiresAt) sessionStorage.setItem("access_token_expires_at", expiresAt);
-  }, { token: accessToken!, expiresAt: accessTokenExpiresAt });
   await page.reload();
-  await page.goto(`https://127.0.0.1:5174/repos/${fixture.repoId}/commits/${sha}`);
+  await page.goto(`https://127.0.0.1:5173/repos/${fixture.repoId}/commits/${sha}`);
   await expect(page.getByRole("button", { name: "View build log" })).toHaveCount(2);
   await expect(page.getByText(/1501.*omitted|отброш.*1501/i)).toBeVisible();
   const truncatedLog = page.locator("li").filter({ hasText: "build-task/truncated" });

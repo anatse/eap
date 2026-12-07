@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { API_BASE, generateSshKeypair, seedBrowseFixture } from "./fixtures";
+import { API_BASE, generateSshKeypair, seedBrowseFixture, getUserAccessToken } from "./fixtures";
 
 // UI-7 DoD: SSH clone URLs surfaced in the UI, and SSH public-key
 // self-service management -- both driven from the real UI against the
@@ -49,7 +49,7 @@ test("SSH clone URL, key registration, real SSH clone, and immediate revocation"
     await page.getByRole("button", { name: "Create" }).click();
     await expect(page.getByText(orgName)).toBeVisible();
 
-    const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+    const accessToken = await getUserAccessToken();
     const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
     const orgs = (await orgsRes.json()) as { id: string; name: string }[];
     const org = orgs.find((o) => o.name === orgName);

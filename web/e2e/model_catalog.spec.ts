@@ -305,7 +305,7 @@ test("provider slug is validated before a key is stored and the provider list us
   await page.getByPlaceholder("Slug").fill(orgSlug);
   await page.getByRole("button", { name: "Create" }).click();
 
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
   const response = await fetch(API_BASE + "/orgs", { headers: { Authorization: "Bearer " + accessToken } });
   const orgs = (await response.json()) as { id: string; name: string }[];
   const org = orgs.find((entry) => entry.name === orgName);

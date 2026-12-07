@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE, seedRepoInOrg } from "./fixtures";
+import { API_BASE, seedRepoInOrg, getUserAccessToken } from "./fixtures";
 
 test("intent workbench persists a draft in the real task queue and reopens it", async ({ page }) => {
   const suffix = Date.now();
@@ -20,21 +20,16 @@ test("intent workbench persists a draft in the real task queue and reopens it", 
   await page.fill("#password", "Demo-Password-1!");
   await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
   await expect(page.getByRole("heading", { name: "Repositories" })).toBeVisible();
-  const browserToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
-  if (!browserToken) throw new Error("expected the real login flow to store an access token");
-  await page.context().addInitScript((token) => {
-    sessionStorage.setItem("access_token", token);
-    sessionStorage.setItem("access_token_expires_at", String(Date.now() + 3_600_000));
-  }, browserToken);
+  const browserToken = await getUserAccessToken();
 
   await page.getByRole("link", { name: "Organizations" }).click();
   await page.getByRole("button", { name: "New organization" }).click();
-  await page.getByPlaceholder("Name").fill(orgName);
-  await page.getByPlaceholder("Slug").fill(orgSlug);
-  await page.getByRole("button", { name: "Create" }).click();
+  await page.getByRole("dialog").getByRole("textbox", { name: "Name" }).fill(orgName);
+  await page.getByRole("dialog").getByRole("textbox", { name: "Slug" }).fill(orgSlug);
+  await page.getByRole("dialog").getByRole("button", { name: "Create" }).click();
   await expect(page.getByText(orgName)).toBeVisible();
 
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((candidate) => candidate.name === orgName);

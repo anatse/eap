@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE, seedRepoInOrg, seedSearchableCommit } from "./fixtures";
+import { API_BASE, seedRepoInOrg, seedSearchableCommit, getUserAccessToken } from "./fixtures";
 
 // UI-6 DoD: code search results, mirror sync status, node/health
 // dashboards -- all driven from the real UI against the real backend.
@@ -18,7 +18,7 @@ test("code search, cluster nodes, and mirror sync status all reflect real backen
   await Promise.all([page.waitForURL(/127\.0\.0\.1:5173/), page.click("#kc-login")]);
   await expect(page.getByRole("heading", { name: "Repositories" })).toBeVisible();
 
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
 
   // NF-12 follow-up: strict mode refuses an org-less `POST /repos`
   // outright, so every repo this spec touches now needs a real org

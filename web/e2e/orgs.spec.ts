@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { API_BASE, seedRepoInOrg } from "./fixtures";
+import { API_BASE, seedRepoInOrg, getUserAccessToken } from "./fixtures";
 
 // UI-3c DoD: a formal, committed Playwright spec covering the org tree,
 // role bindings, and branch protection rules, all driven from the real
@@ -35,7 +35,7 @@ test("org tree, role bindings, and branch protection rules all reflect real repo
   // Seed a real repo inside the org, authenticated as this same signed-in
   // user (their own token, not a service-account shortcut) -- no
   // repo-creation UI exists yet, a named scope limit, not a workaround.
-  const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+  const accessToken = await getUserAccessToken();
   const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
   const orgs = (await orgsRes.json()) as { id: string; name: string }[];
   const org = orgs.find((o) => o.name === orgName);

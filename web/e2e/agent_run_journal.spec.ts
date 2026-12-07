@@ -67,6 +67,10 @@ async function mockApi(page: Page, journalRequests: string[], diagnostics?: { ma
       await route.fulfill({ json: { run: { enabled: false, incomplete: false, first_missing_seq: null }, entries: [], next_after_seq: null } });
     } else if (url.pathname === "/users") {
       await route.fulfill({ json: { items: [], has_more: false } });
+    } else if (url.pathname === "/me") {
+      // REQ-AUTH-001: the SPA's auth gate is now GET /me through the proxy
+      // session -- this spec is a pure UI mock and answers it itself.
+      await route.fulfill({ json: { subject: "demo", username: "demo", display_name: "Demo User", realm_roles: [] } });
     } else {
       await route.fulfill({ json: [] });
     }

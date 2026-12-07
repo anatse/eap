@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { createHmac } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { API_BASE, pushOverHttp, seedWebhookFixture } from "./fixtures";
+import { API_BASE, pushOverHttp, seedWebhookFixture, getUserAccessToken } from "./fixtures";
 
 // UI-12 DoD: webhook list/create/delete + delivery log, driven end to
 // end against the real backend -- a real local HTTP receiver (verifying
@@ -74,7 +74,7 @@ test("register a webhook through the UI, see a real delivery in its log, then de
     await page.getByRole("button", { name: "Create" }).click();
     await expect(page.getByText(orgName)).toBeVisible();
 
-    const accessToken = await page.evaluate(() => sessionStorage.getItem("access_token"));
+    const accessToken = await getUserAccessToken();
     const orgsRes = await fetch(`${API_BASE}/orgs`, { headers: { Authorization: `Bearer ${accessToken}` } });
     const orgs = (await orgsRes.json()) as { id: string; name: string }[];
     const org = orgs.find((o) => o.name === orgName);
