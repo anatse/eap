@@ -494,7 +494,8 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
     }
 
     async fn merge_into(&self, id: Uuid, merge_commit_oid: Oid) -> Result<MergeRequest> {
-        let query = "UPDATE merge_request SET status = 'merged', merge_commit_oid = $2, merged_at = now(), updated_at = now() \
+        let query = "WITH merged AS (\
+             UPDATE merge_request SET status = 'merged', merge_commit_oid = $2, merged_at = now(), updated_at = now() \
              WHERE id = $1 AND status = 'open' AND is_draft = false \
                AND NOT EXISTS ( \
                    SELECT 1 FROM commit_comment c \
@@ -510,7 +511,32 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
                ) \
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags";
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags\
+         ), queued AS (\
+             INSERT INTO proposal_adoption_work (merge_request_id, repo_id, session_id, spec_change_id) \
+             SELECT merged.id, cs.repo_id, cs.id, sc.id \
+             FROM merged \
+             JOIN LATERAL (\
+                 SELECT ce.session_id, ce.payload FROM conversation_event ce \
+                 WHERE ce.payload->>'merge_request_id' = merged.id::text \
+                   AND ce.kind = 'provenance' \
+                   AND ce.payload->>'action' IN ('proposal_created', 'proposal_updated') \
+                 ORDER BY ce.sequence DESC LIMIT 1\
+             ) proposal ON true \
+             JOIN conversation_session cs ON cs.id = proposal.session_id \
+                 AND proposal.payload->>'session_id' = cs.id::text \
+             JOIN spec_change sc ON sc.repo_id = cs.repo_id \
+                 AND sc.slug = COALESCE(proposal.payload->>'change_slug', substring(proposal.payload->>'branch' from '^agent/proposal/[^/]+/([^/]+)')) \
+             WHERE merged.source_repo_id = cs.repo_id AND merged.target_repo_id = cs.repo_id \
+               AND merged.source_branch = proposal.payload->>'branch' \
+               AND EXISTS (SELECT 1 FROM conversation_event created WHERE created.session_id = cs.id \
+                   AND created.kind = 'provenance' AND created.payload->>'merge_request_id' = merged.id::text \
+                   AND created.payload->>'action' = 'proposal_created') \
+             ON CONFLICT (merge_request_id) DO NOTHING RETURNING merge_request_id\
+         ) SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
+                    title, description, author_subject, status, is_draft, merge_commit_oid, \
+                    created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags \
+           FROM merged";
         let row: Option<Row> =
             sqlx::query_as(query).bind(id).bind(merge_commit_oid.as_str()).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {

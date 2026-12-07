@@ -2018,10 +2018,8 @@ pub(crate) async fn merge_one(
             reconcile_agent_runs_waiting_on(state, mr_id).await;
             crate::validation_executions::stop_validations_of_merge_request(state, &merged).await;
             publish_mr_updated(state, &merged).await;
-            if let Err(error) =
-                crate::proposal_adoption::reconcile_merged_proposal(state, mr_id).await
-            {
-                tracing::warn!(%error, mr_id = %mr_id, "merge succeeded but approved proposal adoption is pending reconciliation");
+            if let Err(error) = crate::proposal_adoption::process_queued_proposal(state, mr_id).await {
+                tracing::error!(%error, mr_id = %mr_id, "failed to process queued proposal adoption after merge");
             }
             // Stacking: telescope every open child stacked on this MR
             // onto its own real target. Log-and-continue on failure, same
