@@ -365,10 +365,32 @@ async fn process_claimed_work(state: &AppState, mr_id: Uuid, attempts: i32) -> R
 
 fn is_waiting_for_state_change(error: &Error) -> bool {
     match error {
-        Error::Conflict(_) | Error::InvalidInput(_) | Error::NotFound(_) | Error::Unprocessable(_) | Error::Forbidden(_) => true,
-        Error::Other(message) => message.contains("change target is uncertain"),
-        Error::Io(_) | Error::Unavailable(_) | Error::NotImplemented(_) => false,
+        Error::Conflict(_) | Error::InvalidInput(_) | Error::NotFound(_) | Error::Unprocessable(_) | Error::Forbidden(_) | Error::NotImplemented(_) => true,
+        Error::Io(_) | Error::Unavailable(_) => false,
+        Error::Other(message) => !is_transient_error_text(message),
     }
+}
+
+fn is_transient_error_text(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "pool timed out",
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection closed",
+        "connection refused",
+        "could not resolve host",
+        "network is unreachable",
+        "deadlock detected",
+        "serialization failure",
+        "could not serialize",
+        "i/o error",
+        "broken pipe",
+        "temporarily unavailable",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 fn retry_delay(attempts: i32) -> Duration {
@@ -378,7 +400,7 @@ fn retry_delay(attempts: i32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::retry_delay;
+    use super::{is_transient_error_text, retry_delay};
     use std::time::Duration;
 
     #[test]
@@ -387,5 +409,13 @@ mod tests {
         assert_eq!(retry_delay(2), Duration::from_secs(30));
         assert_eq!(retry_delay(7), Duration::from_secs(900));
         assert_eq!(retry_delay(100), Duration::from_secs(900));
+    }
+
+    #[test]
+    fn only_transient_backend_failures_are_retried() {
+        assert!(is_transient_error_text("pool timed out while waiting for an open connection"));
+        assert!(is_transient_error_text("error returned from database: deadlock detected"));
+        assert!(!is_transient_error_text("change target is uncertain; owner confirmation is required"));
+        assert!(!is_transient_error_text("proposal commit is not contained in the merge"));
     }
 }
