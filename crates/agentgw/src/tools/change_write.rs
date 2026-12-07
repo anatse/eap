@@ -955,6 +955,18 @@ impl AgentGateway {
         ).map_err(|error| McpError::internal_error(format!("invalid persisted validation services: {error}"), None))?;
         let sha = common::Oid::new(lease.implementation_sha.clone())
             .map_err(|error| McpError::internal_error(format!("invalid persisted validation SHA: {error}"), None))?;
+        if let Err(error) = self.check_runs.upsert_check_run(
+            lease.repo_id,
+            &sha,
+            &check_context,
+            CheckStatus::InProgress,
+            None,
+            serde_json::json!({"execution_id": lease.id, "stage": "dispatching", "implementation_sha": sha.to_string()}),
+            Some(&validation_target_url(lease.repo_id, lease.id)),
+            &[],
+        ).await {
+            tracing::error!(%error, execution_id = %lease.id, "failed to persist validation Check Run progress");
+        }
         let job_pat = auth::pat::create_agent_scoped(
             &self.db_pool,
             &lease.subject,
