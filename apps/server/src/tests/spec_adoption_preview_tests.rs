@@ -787,6 +787,78 @@ async fn the_preview_and_the_apply_refuse_a_source_that_disagrees_with_the_pinne
     assert_eq!(change.adopted_task_count().await, 0, "nothing was adopted from the drifted source");
 }
 
+/// The preview reports the checkbox adoption will materialize: the imported snapshot's
+/// stored `done`, not the live agent-task progress (empty before adoption, so the detail
+/// projection reads `false` for every line of a never-adopted change). A stored checkbox
+/// that disagrees with the pinned file is drift on both surfaces; a штатный re-import
+/// clears it.
+#[tokio::test]
+async fn the_preview_reports_the_source_checkbox_and_refuses_a_done_drift() {
+    let tasks_md = "## 1. Plan\n\n- [x] 1.1 Write the gateway (GPT-6; REQ-X-001)\n- [ ] 1.2 Write the worker (GPT-6; REQ-X-001)\n";
+    let change = fenced_change_from(tasks_md.to_owned(), vec![]).await;
+
+    // The store is exactly the pinned source (the importer synced it): no drift, and the
+    // preview must say 1.1 materializes done even though nothing is adopted yet.
+    let (status, preview) = change.preview().await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let blockers: Vec<&str> = preview["blockers"].as_array().unwrap().iter().filter_map(|b| b["code"].as_str()).collect();
+    assert!(blockers.is_empty(), "a synced store is not drift: {preview}");
+    let planned_done = |number: &str| preview["plan"]["added"].as_array().unwrap().iter()
+        .find(|line| line["number"].as_str() == Some(number))
+        .map(|line| line["done"].as_bool().unwrap())
+        .unwrap_or_else(|| panic!("line {number} missing from the plan: {preview}"));
+    assert!(planned_done("1.1"), "the pinned [x] line materializes done, whatever the live progress says: {preview}");
+    assert!(!planned_done("1.2"), "the pinned [ ] line materializes open: {preview}");
+
+    // A store whose checkbox disagrees with the pinned file is drift: preview names it,
+    // the apply refuses without materializing anything.
+    let drifted = tasks_md.replace("- [x] 1.1", "- [ ] 1.1");
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("A change adopted over preview".to_string()),
+        proposal: Some("Adopted from the pinned commit".to_string()),
+        created_from_sha: change.approved_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(&drifted).unwrap(),
+    }]).await.unwrap();
+    let (_, preview) = change.preview().await;
+    let blockers: Vec<&str> = preview["blockers"].as_array().unwrap().iter().filter_map(|b| b["code"].as_str()).collect();
+    assert!(blockers.contains(&"source_out_of_sync"), "a done drift must be named before any apply: {preview}");
+    let (apply_status, body) = change.adopt(serde_json::json!({ "pinned_commit": change.merge_commit })).await;
+    assert_eq!(apply_status, StatusCode::CONFLICT, "a drifted checkbox must not adopt: {body}");
+    assert_eq!(change.adopted_task_count().await, 0, "nothing was adopted from the drifted source");
+
+    // The штатный re-import of the accepted snapshot clears the drift: the preview is
+    // adoptable again and reports the true checkbox.
+    change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
+        slug: change.slug.clone(),
+        title: Some("A change adopted over preview".to_string()),
+        proposal: Some("Adopted from the pinned commit".to_string()),
+        created_from_sha: change.approved_commit.clone(),
+        archived_at: None,
+        repository_ids: vec![change.repo.as_uuid()],
+        deltas: vec![],
+        tasks: spec::parse_tasks(tasks_md).unwrap(),
+    }]).await.unwrap();
+    let (_, preview) = change.preview().await;
+    let blockers: Vec<&str> = preview["blockers"].as_array().unwrap().iter().filter_map(|b| b["code"].as_str()).collect();
+    assert!(blockers.is_empty(), "the re-import reconciled the store: {preview}");
+    assert!(planned_done("1.1"), "{preview}");
+    let (apply_status, body) = change.adopt(serde_json::json!({ "pinned_commit": change.merge_commit })).await;
+    assert_eq!(apply_status, StatusCode::OK, "the reconciled source adopts: {body}");
+    let statuses: Vec<(Option<String>, String)> = sqlx::query_as(
+        "SELECT sct.number, t.status FROM agent_task t JOIN spec_change_task sct ON sct.id = t.spec_change_task_id \
+         WHERE sct.spec_change_id = $1 AND sct.number IS NOT NULL ORDER BY sct.number",
+    )
+    .bind(change.spec_change_id)
+    .fetch_all(&change.pool)
+    .await
+    .unwrap();
+    assert_eq!(statuses, vec![(Some("1.1".into()), "done".into()), (Some("1.2".into()), "open".into())], "adoption materialized the checked line as done: {statuses:?}");
+}
+
 async fn state_spec_replace_with_drift(change: &FencedChange) {
     change.state.spec.replace_changes(change.repo, change.system_id.as_uuid(), &[spec::ParsedChangeInput {
         slug: change.slug.clone(),
