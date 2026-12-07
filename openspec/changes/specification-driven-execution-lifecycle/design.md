@@ -49,6 +49,16 @@
 Связь: **Requirement → Change (`change_class` + refs/delta) →
 repository_change → adopted task → release → execution intent → Run → MR**.
 
+**Допустимое сужение.** Auto → Partial/Full при наличии полномочий; Partial → Full только с тем же закреплённым
+`profile_id@version`; Full → тот же Full (идемпотентно). Замена закреплённых identity/version и переход к менее
+ограниченной конфигурации запрещены. Различаются отсутствие task override, наследуемое значение и явно заданный Auto;
+отсутствие legacy pin не разрешает ослабить inherited Full Pin. Обязательные policies и authorization имеют приоритет.
+
+**Машиночитаемое представление correction.** Versioned OpenSpec artifact `change.yaml` рядом с `proposal.md`:
+`change_class`, `requirements: [{id, relation: implements|corrects|touches}]`; observed/expected/reproduction/scope/
+verification остаются в `proposal.md` и `evidence/`. PostgreSQL проецирует `change_class` и direct refs; это не
+альтернативная редактируемая спецификация. Успешная proposal validation не является Owner Acceptance.
+
 ## 3. Lifecycle
 
 ```
@@ -63,6 +73,17 @@ draft → proposed → accepted(merge) → adopted (атомарно: tasks + in
 - Release change не требует повторного release задач после зависимостей.
 - Повторная adoption не дублирует задачи и не снимает ранее установленный hold.
 - Hold будущих задач не отменяет уже выполняющийся Run.
+
+**Effective release.** Durable state хранится раздельно: `repository_change.execution_release` (change hold) и
+`agent_task.execution_release` (task-specific hold). Effective release = released только когда released оба. Поэтому change
+hold имеет приоритет; task release не обходит change hold; release change не снимает task-specific hold; повторная adoption
+сохраняет существующие ограничения. Release идемпотентен. Hold до claim блокирует запуск; при pending intent он не даёт
+lease и блокирует authoritative claim/run boundary, не удаляя историю intent. Hold после успешного claim не отменяет уже
+начатый Run. Изменение конфигурации до claim исключает устаревший intent через существующие generation/fencing mechanisms.
+
+**Auto-release.** Auto-release — свойство execution start policy, не Strict/Standard Autonomy. Strict может auto-release,
+сохраняя human gates в Run; Standard не обходит явный hold. Auto execution intent — полная конфигурация; отсутствие Full
+Pin само по себе не делает её неполной.
 
 ## 4. Authorization boundaries
 
@@ -104,8 +125,10 @@ draft → proposed → accepted(merge) → adopted (атомарно: tasks + in
 - Если одновременно есть typed configuration и legacy pins, авторитетна
   typed configuration; конфликт блокирует dispatch.
 - Additive migration: `change_class` default `functional` для исторических
-  changes; refs/execution/release nullable; legacy задачи без release не
-  разблокируются автоматически.
+  changes; refs/execution/release nullable. Исторические execution-release
+  остаются `NULL` («старше hold»), а не `released`; default `released` — только
+  для новых строк. `NULL` не даёт нового разрешения и не разблокирует
+  cancelled/blocked/без trace/невалидные пины.
 - Migration/redeploy не запускает cancelled/blocked, задачи без trace, с
   неопределённым SDC target, отозванными полномочиями или невалидными пинами.
 - Исторические Run configuration, approvals, MR, evidence и runs неизменны.
@@ -115,25 +138,45 @@ draft → proposed → accepted(merge) → adopted (атомарно: tasks + in
 До L1 adoption не может безопасно материализовать собственную реализацию.
 L1 выполняется как traceable infrastructure task штатного operations change
 репозитория. Это не ручная T1-задача и не обход trace: операция имеет
-`repository_change_id`, Agent Run, MR и evidence. После L1 (hold/release
-enforcement) L2–L5 adopt'ятся обычным путём.
+`repository_change_id`, Agent Run, MR и evidence. Bootstrap task MUST ссылаться
+на REQ-SDEL-004/005/009 и tasks 1.1–1.3; отдельной bootstrap subsystem нет.
+
+После engineering acceptance evidence фиксируется в tasks.md отметкой `[x]`
+для 1.1–1.3 с ссылкой на коммит, тесты и acceptance. Последующий adoption
+материализует эти строки как `done` штатным механизмом (`spec_change_task.done`)
+и не открывает их повторно; отмечать done без подтверждённого evidence
+запрещено. После L1 L2–L5 adopt'ятся обычным путём.
+
+**Mixed-version rollout.** Старый controller не обходит release gate: server
+фильтрует held tasks из `undispatched`/due intents/retries и отклоняет run
+creation и claim на authoritative boundary. Pending intents предыдущей версии
+архитектуры не получают lease, пока change/task held. Новый adoption lifecycle
+не активируется, пока server и controller не подтвердят совместимость на
+redeploy; это проверяется до первого adoption.
 
 ## 8. DAG реализации
 
 - **L1** Safe Adoption & Release: atomic materialization, release enforcement
   на sweep и claim/run, pending intents, concurrent controllers, re-adoption,
   recovery, migration acceptance.
+- **L1** Safe Adoption & Release: durable hold/release, atomic materialization,
+  change-level и task-level hold, enforcement на sweep и claim/run, pending
+  intent invalidation/fencing, идемпотентность, concurrent safety, migration и
+  mixed-version rollout. L1 не зависит от typed configuration L3 и использует
+  существующий ECI contract.
 - **L2** Implementation Correction: classification, validation, refs, trace,
-  archive; независим от L1.
+  archive; после L1.3 и deployment acceptance; может идти параллельно с L3.
 - **L3** Typed Execution Configuration: intent/resolved/run, change-level,
-  inheritance, authorization, legacy conflict, auto-release policy; зависит
-  от L1.
-- **L4** Unified Eligibility & UI: projection и пользовательский сценарий;
-  зависит от L1, L2, L3.
+  inheritance, authorization, legacy conflict, auto-release policy; после L1.3
+  и deployment acceptance; 3.3 после 3.2.
+- **L4** Unified Eligibility & UI: projection, D-08 managed task integrity и
+  пользовательский сценарий; после 1.3, 2.2 и завершения L3.
 - **L5** SDD Live Acceptance: T1 для REQ-AUTH-001 через полный lifecycle;
-  зависит от L2, L3, L4.
+  только после завершения всех L1–L4 и отдельного Owner GO.
 
-L1 и L2 могут идти параллельно после принятия контракта и adoption.
+L1.1–1.3 и engineering acceptance/redeploy идут первыми; L2 и L3 могут идти
+параллельно при отсутствии conflicting claims. T1 не начинается до migration
+и legacy/authorization acceptance.
 
 ## 9. Coordination и active claims
 

@@ -40,6 +40,8 @@ behavior, expected behavior, reproduction evidence, scope и verification
 criteria. `design.md` MUST NOT требоваться, если архитектурное решение
 отсутствует. Нормативный текст требования MUST NOT переписываться, а фиктивная
 `MODIFIED` delta, повторяющая неизменённый текст, MUST быть отклонена.
+Успешная proposal validation MUST NOT означать автоматическое Owner Acceptance:
+принятие остаётся существующим human review/merge gate.
 
 #### Scenario: Исправление без delta
 <!-- acceptance: required -->
@@ -78,11 +80,26 @@ dispatch-eligible задачу. Adoption MUST поддерживать hold вс
 отдельных задач. Повторная adoption MUST NOT создавать дубликаты и MUST NOT
 снимать ранее установленный hold.
 
+Effective release MUST вычисляться из двух durable состояний: change hold и
+task-specific hold. Change hold MUST иметь приоритет. Task release MUST NOT
+обходить change hold; release всего change MUST NOT снимать task-specific hold;
+повторная adoption MUST сохранять существующие ограничения.
+
 #### Scenario: Задача материализована под hold
 <!-- acceptance: required -->
 - **WHEN** change принят с неполной execution configuration
 - **THEN** adopted task создаётся held и не dispatch-eligible
 - **AND** повторная adoption не создаёт вторую задачу и не снимает hold
+
+#### Scenario: Change hold против task release
+<!-- acceptance: required -->
+- **WHEN** задача release, но change остаётся held
+- **THEN** задача не запускается
+
+#### Scenario: Task hold переживает release change
+<!-- acceptance: required -->
+- **WHEN** задача имеет task-specific hold, а затем release выполняется для всего change
+- **THEN** задача остаётся held до отдельного task release
 
 ### Requirement: Release и eligibility независимы, enforcement обязателен
 <!-- id: REQ-SDEL-005 -->
@@ -121,6 +138,13 @@ intent MUST считаться полноценной конфигурацией
 release, изменение конфигурации до claim и hold/revoke после создания intent;
 hold будущих задач MUST NOT отменять уже выполняющийся Run.
 
+Повторный release MUST быть идемпотентен. Hold до claim MUST блокировать запуск.
+Hold при уже созданном pending intent MUST либо инвалидировать intent, либо
+блокировать его на authoritative claim/run boundary. Изменение execution
+configuration до claim MUST исключать использование устаревшего intent через
+существующие generation/fencing mechanisms. Hold после успешного claim MUST NOT
+автоматически отменять уже начатый Run.
+
 #### Scenario: Strict совместим с auto-release
 <!-- acceptance: required -->
 - **WHEN** Strict Control и execution start policy разрешают auto-release
@@ -130,6 +154,16 @@ hold будущих задач MUST NOT отменять уже выполняю
 <!-- acceptance: required -->
 - **WHEN** задача имеет явный hold при Standard Engineering Autonomy
 - **THEN** задача не запускается до release
+
+#### Scenario: Hold после pending intent
+<!-- acceptance: required -->
+- **WHEN** pending intent уже создан, затем задача или change переводится в held
+- **THEN** intent не получает lease и не создаёт Run
+
+#### Scenario: Hold после claim
+<!-- acceptance: required -->
+- **WHEN** успешный claim уже произошёл, затем устанавливается hold
+- **THEN** уже начатый Run продолжается, а новый Run не создаётся
 
 ### Requirement: Execution configuration типизирована
 <!-- id: REQ-SDEL-007 -->
@@ -146,14 +180,26 @@ MUST однозначно задавать stable identities и versions; silent
 остаются компетенциями и legacy-совместимостью. Исторические Run configuration
 MUST NOT изменяться.
 
+Допустимое сужение MUST быть только: Auto → Partial/Full при наличии
+полномочий; Partial → Full с сохранением закреплённого `profile_id@version`;
+Full → тот же Full. Замена закреплённых identity/version и переход к менее
+ограниченной конфигурации MUST быть запрещены. Платформа MUST различать
+отсутствие task override, наследуемое значение и явно заданный Auto; отсутствие
+legacy pin MUST NOT разрешать ослабить inherited Full Pin.
+
 #### Scenario: Change-level конфигурация
 <!-- acceptance: required -->
 - **WHEN** change задаёт Full Pin, а задача не задаёт override
 - **THEN** resolved configuration и Run используют закреплённые identity/version
 
-#### Scenario: Ослабляющий override
+#### Scenario: Partial → Full
 <!-- acceptance: required -->
-- **WHEN** task-level override пытается ослабить обязательное ограничение change
+- **WHEN** task-level override расширяет Partial до Full с тем же profile identity/version
+- **THEN** конфигурация принимается
+
+#### Scenario: Full → Auto запрещён
+<!-- acceptance: required -->
+- **WHEN** task-level override пытается заменить Full на Auto или другой deployment
 - **THEN** изменение отклоняется
 
 ### Requirement: Legacy pins интерпретируются однозначно
@@ -180,18 +226,36 @@ MUST NOT изменяться.
 <!-- id: REQ-SDEL-009 -->
 
 Миграция и redeploy MUST NOT объявлять исторические задачи released без
-проверки их состояния и происхождения. Они MUST NOT разблокировать cancelled
+проверки их состояния и происхождения; историческая строка без нового hold
+MUST оставаться в состоянии «hold не применялся» (`NULL`), а не получать
+`released` безусловным backfill. Они MUST NOT разблокировать cancelled
 tasks, blocked tasks, задачи без обязательного trace, задачи с неопределённым
 SDC target, отозванными полномочиями или невалидными execution pins. Migration
 MUST NOT переписывать исторические approvals, MR, evidence и runs.
 Acceptance MUST включать реальные исторические состояния, pending intents и
 конкурентный dispatch.
 
+Mixed-version rollout MUST NOT позволять старому controller обходить release
+gate нового server: сервер MUST фильтровать held tasks/intents и отклонять Run
+creation и claim на authoritative boundary. Pending intents предыдущей версии
+MUST NOT обходить новые ограничения. Новый adoption lifecycle MUST NOT
+активироваться до подтверждённой совместимости развёрнутых компонентов.
+
 #### Scenario: Redeploy не запускает blocked
 <!-- acceptance: required -->
 - **WHEN** после миграции существует blocked или cancelled задача
 - **THEN** она остаётся неисполнимой
 - **AND** новый Run не создаётся
+
+#### Scenario: Старый controller и новый hold
+<!-- acceptance: required -->
+- **WHEN** controller старой версии пытается создать Run для held task
+- **THEN** server отклоняет Run creation, и новый Run не появляется
+
+#### Scenario: Pending intent предыдущей версии
+<!-- acceptance: required -->
+- **WHEN** pending intent создан до включения нового release contract
+- **THEN** он не получает lease, пока его change/task held
 
 ### Requirement: Eligibility объясняется единообразно
 <!-- id: REQ-SDEL-010 -->

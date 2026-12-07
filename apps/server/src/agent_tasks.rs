@@ -204,6 +204,13 @@ pub struct AgentTaskResponse {
     /// zero value -- for a task that does not wait. Populated by [`attach_model_limit_wait`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_limit_wait: Option<ModelLimitWaitResponse>,
+    /// SDEL L1 (REQ-SDEL-004/005): task-specific hold. Historic/manual tasks are `released`.
+    pub execution_release: &'static str,
+    /// SDEL L1: the containing repository change's hold. Effective release requires both this and the task field released.
+    pub change_execution_release: &'static str,
+    pub execution_release_at: Option<DateTime<Utc>>,
+    pub execution_release_by: Option<String>,
+    pub execution_release_reason: Option<String>,
     /// REQ-STS-001: the task may start no earlier than this. Absent when it has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_not_before: Option<DateTime<Utc>>,
@@ -271,6 +278,25 @@ async fn attach_model_limit_wait(pool: &sqlx::PgPool, mut responses: Vec<AgentTa
     responses
 }
 
+async fn attach_change_release(pool: &sqlx::PgPool, mut responses: Vec<AgentTaskResponse>) -> Result<Vec<AgentTaskResponse>, sqlx::Error> {
+    let ids: Vec<Uuid> = responses.iter().filter_map(|response| response.repository_change_id).collect();
+    if ids.is_empty() {
+        return Ok(responses);
+    }
+    let rows: Vec<(Uuid, Option<String>)> = sqlx::query_as("SELECT id, execution_release FROM repository_change WHERE id = ANY($1)")
+        .bind(&ids)
+        .fetch_all(pool)
+        .await?;
+    for response in &mut responses {
+        if let Some(id) = response.repository_change_id
+            && rows.iter().any(|(change_id, release)| *change_id == id && release.as_deref() == Some("held"))
+        {
+            response.change_execution_release = "held";
+        }
+    }
+    Ok(responses)
+}
+
 async fn attach_process_skillsets(pool: &sqlx::PgPool, mut responses: Vec<AgentTaskResponse>) -> Result<Vec<AgentTaskResponse>, sqlx::Error> {
     let ids: Vec<Uuid> = responses.iter().map(|response| response.id).collect();
     if ids.is_empty() {
@@ -324,6 +350,11 @@ impl From<AgentTask> for AgentTaskResponse {
             openspec: None,
             resolved_skillsets: None,
             model_limit_wait: None,
+            execution_release: if t.execution_release == "held" { "held" } else { "released" },
+            change_execution_release: "released",
+            execution_release_at: t.execution_release_at,
+            execution_release_by: t.execution_release_by,
+            execution_release_reason: t.execution_release_reason,
             start_not_before: t.start_not_before,
             dispatch_wait: None,
             evidence_binding: t.evidence_binding,
@@ -612,6 +643,10 @@ pub async fn get_task(State(state): State<AppState>, headers: HeaderMap, Path((i
                 Ok(responses) => responses,
                 Err(error) => return error_response(Error::Other(format!("failed to load pinned product-process skillsets: {error}"))),
             };
+            let responses = match attach_change_release(&state.db_pool, responses).await {
+                Ok(responses) => responses,
+                Err(error) => return error_response(Error::Other(format!("failed to load execution release: {error}"))),
+            };
             let mut responses = attach_dispatch_wait(&state.db_pool, attach_model_limit_wait(&state.db_pool, responses).await).await;
             Json(responses.remove(0)).into_response()
         }
@@ -698,9 +733,13 @@ pub async fn claim_task(State(state): State<AppState>, headers: HeaderMap, Path(
     match state.agent_tasks.claim(task_id, &claims.subject).await {
         Ok(task) => {
             publish_task_status_changed(&state, &task, existing.status.as_str()).await;
-            let mut responses = match attach_process_skillsets(&state.db_pool, vec![AgentTaskResponse::from(task)]).await {
+            let responses = match attach_process_skillsets(&state.db_pool, vec![AgentTaskResponse::from(task)]).await {
                 Ok(responses) => responses,
                 Err(error) => return error_response(Error::Other(format!("failed to load pinned product-process skillsets: {error}"))),
+            };
+            let mut responses = match attach_change_release(&state.db_pool, responses).await {
+                Ok(responses) => responses,
+                Err(error) => return error_response(Error::Other(format!("failed to load execution release: {error}"))),
             };
             Json(responses.remove(0)).into_response()
         }
@@ -725,6 +764,102 @@ pub async fn release_task(State(state): State<AppState>, headers: HeaderMap, Pat
             publish_task_status_changed(&state, &task, existing.status.as_str()).await;
             Json(AgentTaskResponse::from(task)).into_response()
         }
+        Err(e) => error_response(e),
+    }
+}
+
+/// SDEL L1 (REQ-SDEL-005): one task's durable execution release. Deliberately separate from `release_task`, which frees a
+/// claim: releasing execution never changes the task's claim and never creates or cancels a Run.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn release_task_execution(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, task_id)): Path<(Uuid, Uuid)>,
+    request: Option<Json<ExecutionReleaseRequest>>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if crate::agent_runs::token_kind(&state, &headers).await == "agent" {
+        return (StatusCode::FORBIDDEN, "only a person may release execution").into_response();
+    }
+    let existing = match get_owned(&state, repo_id, task_id).await {
+        Ok(task) => task,
+        Err(e) => return error_response(e),
+    };
+    let reason = request.and_then(|Json(r)| r.reason).unwrap_or_else(|| "owner execution release".to_owned());
+    match state.agent_tasks.release_execution(task_id, &claims.subject, &reason).await {
+        Ok(task) => {
+            publish_task_status_changed(&state, &task, existing.status.as_str()).await;
+            Json(AgentTaskResponse::from(task)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// SDEL L1 (REQ-SDEL-004): a task-specific execution hold that a change-level release must not clear.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn hold_task_execution(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, task_id)): Path<(Uuid, Uuid)>,
+    request: Option<Json<ExecutionReleaseRequest>>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if crate::agent_runs::token_kind(&state, &headers).await == "agent" {
+        return (StatusCode::FORBIDDEN, "only a person may hold execution").into_response();
+    }
+    let existing = match get_owned(&state, repo_id, task_id).await {
+        Ok(task) => task,
+        Err(e) => return error_response(e),
+    };
+    let reason = request.and_then(|Json(r)| r.reason).unwrap_or_else(|| "owner execution hold".to_owned());
+    match state.agent_tasks.hold_execution(task_id, &claims.subject, &reason).await {
+        Ok(task) => {
+            publish_task_status_changed(&state, &task, existing.status.as_str()).await;
+            Json(AgentTaskResponse::from(task)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// SDEL L1 (REQ-SDEL-005): release every held task of one repository change.
+#[derive(Debug, Default, Deserialize)]
+pub struct ExecutionReleaseRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn release_change_execution(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, change_id)): Path<(Uuid, Uuid)>,
+    request: Option<Json<ExecutionReleaseRequest>>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if crate::agent_runs::token_kind(&state, &headers).await == "agent" {
+        return (StatusCode::FORBIDDEN, "only a person may release execution").into_response();
+    }
+    let reason = request.and_then(|Json(r)| r.reason).unwrap_or_else(|| "owner execution release".to_owned());
+    match state.agent_tasks.release_execution_for_change(change_id, repo_id, &claims.subject, &reason).await {
+        Ok(released_tasks) => Json(serde_json::json!({
+            "repository_change_id": change_id,
+            "released_tasks": released_tasks,
+        })).into_response(),
         Err(e) => error_response(e),
     }
 }
