@@ -1942,6 +1942,15 @@ fn progress_event_data(
             "command": command,
             "exit_code": masked.get("exit_code").and_then(serde_json::Value::as_i64).unwrap_or(-1),
         })),
+        // REQ-MAR-021: the durable approval continuation projection. The UI
+        // reads these states from the run events endpoint, not from the
+        // approval POST response, so they survive a page refresh.
+        "approval_continuation" => Some(serde_json::json!({
+            "status": masked.get("status").and_then(serde_json::Value::as_str).unwrap_or("blocked"),
+            "reason": masked.get("reason").and_then(serde_json::Value::as_str),
+            "checkpoint_id": masked.get("checkpoint_id").and_then(serde_json::Value::as_str),
+            "continuation_run_id": masked.get("continuation_run_id").and_then(serde_json::Value::as_str),
+        })),
         _ => None,
     }
 }

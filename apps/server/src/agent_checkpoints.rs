@@ -680,6 +680,22 @@ pub async fn resume_checkpoint(
     .execute(&mut *tx)
     .await
     { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string())); }
+    // REQ-MAR-021: once the continuation Run exists, the parent's durable
+    // projection says so. Only an approval-triggered recovery has the prior
+    // approval_continuation event; a lost-Job recovery stays unchanged.
+    if let Err(error) = sqlx::query(
+        "INSERT INTO agent_run_event (run_id, seq, event, data) \
+         SELECT $1, COALESCE(MAX(seq), 0) + 1, 'approval_continuation', \
+                jsonb_build_object('status', 'started', 'continuation_run_id', $2::text, 'checkpoint_id', $3::text) \
+           FROM agent_run_event WHERE run_id = $1 \
+            AND EXISTS (SELECT 1 FROM agent_run_event WHERE run_id = $1 AND event = 'approval_continuation')",
+    )
+    .bind(old_run_id)
+    .bind(new_run_id)
+    .bind(checkpoint_id)
+    .execute(&mut *tx)
+    .await
+    { let _ = tx.rollback().await; let _ = auth::pat::revoke(&state.db_pool, grant.id, &claims.subject).await; return error_response(Error::Other(error.to_string())); }
     // The continuation is the same operation under the same immutable risk
     // boundary. Without the parent's persisted baseline the worker's first
     // policy-checked tool call fails closed with "no persisted risk policy

@@ -326,6 +326,7 @@ export function AgentActivityPage() {
               {selectedRun && (
                 <RunDetail
                   run={selectedRun}
+                  runs={runs ?? []}
                   entries={entries}
                   t={t}
                   repoId={repoId}
@@ -398,6 +399,7 @@ function RunListItem({
   onSelect,
 }: {
   run: AgentRunInfo;
+  runs: AgentRunInfo[];
   entries: AgentActivityEntry[];
   selected: boolean;
   currentUser: CurrentUser | null;
@@ -479,6 +481,7 @@ function actorForRun(run: AgentRunInfo, currentUser: CurrentUser | null, usersBy
 
 function RunDetail({
   run,
+  runs,
   entries,
   t,
   repoId,
@@ -551,6 +554,26 @@ function RunDetail({
   // still needs the human, so a recorded approval must not look pending.
   const blockingPolicy = gatedEvaluations.find((evaluation) => isGatedVerdict(evaluation.verdict) && !evaluation.approval_id);
   const approvedPolicy = gatedEvaluations.find((evaluation) => isGatedVerdict(evaluation.verdict) && evaluation.approval_id);
+  // REQ-MAR-021: the continuation state comes from the durable run-events
+  // projection (and the continuation Run in the loaded list), never from the
+  // approval POST response, so it survives a refresh.
+  const continuationEvent = [...runEvents].reverse().find((event) => event.event === "approval_continuation");
+  const continuationStatus = continuationEvent?.data.status as string | undefined;
+  const continuationReason = continuationEvent?.data.reason as string | undefined;
+  const continuationRun = runs
+    .filter((candidate) => candidate.parent_run_id === run.id)
+    .sort((left, right) => right.created_at.localeCompare(left.created_at))[0];
+  const continuationState: "approved" | "requested" | "started" | "blocked" | "failed" | undefined = continuationRun
+    ? (["failed", "cancelled", "timed_out"].includes(continuationRun.status) ? "failed" : "started")
+    : continuationStatus === "blocked"
+      ? "blocked"
+      : continuationStatus === "started"
+        ? "started"
+        : continuationStatus === "requested" || continuationStatus === "already_requested"
+          ? "requested"
+          : approvedPolicy
+            ? "approved"
+            : undefined;
 
   async function approveBlockingPolicy() {
     if (!blockingPolicy) return;
@@ -626,6 +649,22 @@ function RunDetail({
               </Button>
             )}
           </div>
+          {continuationState && (
+            <div className="mt-2 rounded-md border border-amber-500/30 bg-background/60 p-2 text-sm" data-testid="approval-continuation">
+              <p className="font-medium">{t(`agent_activity_page.continuation_${continuationState}`)}</p>
+              {(continuationState === "blocked" || continuationState === "failed") && continuationReason && (
+                <p className="mt-1 break-words text-muted-foreground">{continuationReason}</p>
+              )}
+              {(continuationState === "blocked" || continuationState === "failed") && (
+                <p className="mt-1 text-xs text-muted-foreground">{t("agent_activity_page.continuation_owner_action")}</p>
+              )}
+              {continuationRun && (
+                <button type="button" className="mt-1 text-xs font-medium underline hover:text-foreground" onClick={() => onSelectRun(continuationRun.id)}>
+                  {t("agent_activity_page.continuation_open_run")}
+                </button>
+              )}
+            </div>
+          )}
           {approvalError && <p className="mt-2 text-sm text-destructive">{approvalError}</p>}
         </div>
       )}

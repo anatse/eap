@@ -1282,6 +1282,9 @@ async fn a_human_approval_requests_the_existing_checkpoint_recovery_once() {
     let once: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE topic = 'agent-checkpoint-recovery' AND event_key LIKE $1")
         .bind(format!("{run_id}:%")).fetch_one(&pool).await.unwrap();
     assert_eq!(once, 1, "two concurrent approvals request exactly one recovery intent");
+    let (status, events) = get_json_as(&app, Some(&human), &format!("/repos/{}/agent-runs/{run_id}/events", repo_id.as_uuid())).await;
+    assert_eq!(status, StatusCode::OK, "{events}");
+    assert!(events.as_array().unwrap().iter().any(|event| event["event"] == "approval_continuation" && event["data"]["status"] == "requested"), "the durable projection carries the continuation state: {events}");
 
     let (status, again) = post_json_as(&app, Some(&human), &path, request).await;
     assert_eq!(status, StatusCode::OK, "{again}");
