@@ -1,0 +1,219 @@
+## Purpose
+
+Связать существующие Proposal, Specification, Acceptance, Adoption, Execution,
+Verification и MR в один lifecycle, в котором дефект реализации исправляется без
+изменения нормативного требования, adopted-задачи не запускаются до
+утверждённой конфигурации и release, а eligibility объясняется единообразно.
+Контракт переиспользует S3 execution integrity, adoption, autonomy и
+observability; он не вводит второй task lifecycle или execution resolver.
+
+## ADDED Requirements
+
+### Requirement: Change имеет независимую классификацию
+<!-- id: REQ-SDEL-001 -->
+
+`spec_change` MUST хранить `change_class` со значениями `functional`,
+`implementation_correction`, `technical_improvement`, `operational`. Эта
+характеристика MUST быть отдельной от `repository_change.kind` и MUST NOT
+заменять её. Functional change MUST требовать нормативную delta.
+Technical improvement и operational change MUST требовать delta, если меняют
+нормативные требования или архитектурные контракты. Классификация MUST NOT
+позволять обойти обязательную спецификацию новой функциональности.
+
+#### Scenario: Функциональное изменение без delta
+<!-- acceptance: required -->
+- **WHEN** изменение классифицировано как `functional` и не содержит нормативной delta
+- **THEN** proposal отклоняется
+
+#### Scenario: Классификация не подменяет repository change
+<!-- acceptance: required -->
+- **WHEN** change имеет `change_class=implementation_correction` и связанный `repository_change.kind=operations`
+- **THEN** обе характеристики сохраняются независимо
+
+### Requirement: Implementation correction не требует изменения требования
+<!-- id: REQ-SDEL-002 -->
+
+Implementation correction MAY не содержать нормативную delta, если она прямо
+ссылается на существующие stable Requirement IDs и подтверждает расхождение
+observed и expected behavior. Такая correction MUST содержать observed
+behavior, expected behavior, reproduction evidence, scope и verification
+criteria. `design.md` MUST NOT требоваться, если архитектурное решение
+отсутствует. Нормативный текст требования MUST NOT переписываться, а фиктивная
+`MODIFIED` delta, повторяющая неизменённый текст, MUST быть отклонена.
+
+#### Scenario: Исправление без delta
+<!-- acceptance: required -->
+- **WHEN** implementation correction ссылается на REQ-AUTH-001 и содержит observed/expected/reproduction/scope/verification
+- **THEN** proposal принимается без нормативной delta
+
+#### Scenario: Фиктивная delta
+<!-- acceptance: required -->
+- **WHEN** correction добавляет `MODIFIED` delta, текст которой совпадает с действующим требованием
+- **THEN** proposal отклоняется
+
+### Requirement: Источник истины и trace сохраняются
+<!-- id: REQ-SDEL-003 -->
+
+Correction metadata MUST храниться прежде всего в версионируемых OpenSpec
+artifacts (`proposal.md`, `design.md`, `tasks.md`, `evidence/`). PostgreSQL
+MUST хранить структурированную проекцию принятого источника, а не
+альтернативную редактируемую спецификацию. Платформа MUST сохранять source SHA,
+stable requirement identity, SDC binding и repository scope. Прямые requirement
+references MUST сохраняться при adoption и archive. Последующее изменение или
+удаление требования MUST NOT терять исторические ссылки.
+
+#### Scenario: Trace после archive
+<!-- acceptance: required -->
+- **WHEN** implementation correction принята и заархивирована
+- **THEN** requirement reference, source SHA и evidence доступны в trace
+- **AND** нормативный текст требования не изменён
+
+### Requirement: Adoption атомарно фиксирует intent и hold
+<!-- id: REQ-SDEL-004 -->
+
+Adoption MUST атомарно фиксировать execution intent и durable hold/release
+вместе с материализацией adopted tasks либо MUST использовать доказанно
+race-free контракт. Controller MUST NOT видеть частично подготовленную
+dispatch-eligible задачу. Adoption MUST поддерживать hold всего change и
+отдельных задач. Повторная adoption MUST NOT создавать дубликаты и MUST NOT
+снимать ранее установленный hold.
+
+#### Scenario: Задача материализована под hold
+<!-- acceptance: required -->
+- **WHEN** change принят с неполной execution configuration
+- **THEN** adopted task создаётся held и не dispatch-eligible
+- **AND** повторная adoption не создаёт вторую задачу и не снимает hold
+
+### Requirement: Release и eligibility независимы, enforcement обязателен
+<!-- id: REQ-SDEL-005 -->
+
+Release (durable `held|released`) MUST быть независим от task lifecycle,
+execution intent и динамически вычисляемой eligibility. Released task MAY
+ожидать DAG dependencies, runtime availability, execution slot, scheduled
+start, budget, configuration resolution и актуальные полномочия. Проверка
+release MUST выполняться не только в dispatch sweep, но и на авторитетной
+границе claim/run creation, с учётом pending intents, конкурентных
+controller, повторной adoption и crash recovery. Release всего change MUST NOT
+требовать повторного человеческого release после выполнения каждой
+зависимости.
+
+#### Scenario: Held task не запускается
+<!-- acceptance: required -->
+- **WHEN** adopted task имеет durable hold
+- **THEN** ни один dispatch path не создаёт Run и не делает model call
+
+#### Scenario: Released task ждёт DAG
+<!-- acceptance: required -->
+- **WHEN** задача released, но её зависимость не завершена
+- **THEN** eligibility показывает ожидание зависимости
+- **AND** после завершения зависимости задача становится eligible без нового release
+
+### Requirement: Auto-release определяется execution start policy
+<!-- id: REQ-SDEL-006 -->
+
+Auto-release MUST определяться утверждённой execution start policy и MUST NOT
+связываться со Strict/Standard Autonomy. Strict Control MAY автоматически
+запускать принятые задачи, сохраняя предусмотренные human gates во время
+исполнения. Standard Autonomy MUST NOT отменять явный hold. Auto execution
+intent MUST считаться полноценной конфигурацией; отсутствие Full Pin само по
+себе MUST NOT означать неполную конфигурацию. Агент MUST NOT снимать
+обязательный hold или расширять разрешения. Контракт MUST определять повторный
+release, изменение конфигурации до claim и hold/revoke после создания intent;
+hold будущих задач MUST NOT отменять уже выполняющийся Run.
+
+#### Scenario: Strict совместим с auto-release
+<!-- acceptance: required -->
+- **WHEN** Strict Control и execution start policy разрешают auto-release
+- **THEN** задача запускается автоматически, а human gates во время Run сохраняются
+
+#### Scenario: Standard не обходит hold
+<!-- acceptance: required -->
+- **WHEN** задача имеет явный hold при Standard Engineering Autonomy
+- **THEN** задача не запускается до release
+
+### Requirement: Execution configuration типизирована
+<!-- id: REQ-SDEL-007 -->
+
+Платформа MUST различать requested execution intent, resolved effective
+configuration и immutable Run execution configuration. Она MUST переиспользовать
+существующие S3 contracts и enforcement. Change-level execution configuration
+MUST наследовать repository defaults; task-level настройки MAY только сужать
+конфигурацию. Отдельные независимо редактируемые advisor/deadline/budget поля
+MUST NOT вводиться. Дополнительные overrides MUST соответствовать существующему
+authorization contract и MUST NOT ослаблять обязательные ограничения. Full Pin
+MUST однозначно задавать stable identities и versions; silent fallback MUST
+отсутствовать. Новые execution pins MUST быть typed fields; `skill_tags`
+остаются компетенциями и legacy-совместимостью. Исторические Run configuration
+MUST NOT изменяться.
+
+#### Scenario: Change-level конфигурация
+<!-- acceptance: required -->
+- **WHEN** change задаёт Full Pin, а задача не задаёт override
+- **THEN** resolved configuration и Run используют закреплённые identity/version
+
+#### Scenario: Ослабляющий override
+<!-- acceptance: required -->
+- **WHEN** task-level override пытается ослабить обязательное ограничение change
+- **THEN** изменение отклоняется
+
+### Requirement: Legacy pins интерпретируются однозначно
+<!-- id: REQ-SDEL-008 -->
+
+Без пинов конфигурация MUST интерпретироваться как Auto; только profile —
+как Partial; profile и deployment — как Full. Некорректная комбинация MUST
+блокироваться. Legacy Partial MUST NOT интерпретироваться как Full. Если
+одновременно присутствуют typed configuration и legacy pins, MUST
+существовать единственная авторитетная семантика; конфликтующие значения MUST
+блокировать dispatch и MUST NOT игнорироваться молча.
+
+#### Scenario: Legacy Partial
+<!-- acceptance: required -->
+- **WHEN** задача содержит только legacy profile pin
+- **THEN** конфигурация читается как Partial, а deployment разрешается штатно
+
+#### Scenario: Конфликт typed и legacy
+<!-- acceptance: required -->
+- **WHEN** typed Full Pin и legacy pins задают разные deployment
+- **THEN** dispatch блокируется с названной причиной конфликта
+
+### Requirement: Migration не разблокирует исторические задачи
+<!-- id: REQ-SDEL-009 -->
+
+Миграция и redeploy MUST NOT объявлять исторические задачи released без
+проверки их состояния и происхождения. Они MUST NOT разблокировать cancelled
+tasks, blocked tasks, задачи без обязательного trace, задачи с неопределённым
+SDC target, отозванными полномочиями или невалидными execution pins. Migration
+MUST NOT переписывать исторические approvals, MR, evidence и runs.
+Acceptance MUST включать реальные исторические состояния, pending intents и
+конкурентный dispatch.
+
+#### Scenario: Redeploy не запускает blocked
+<!-- acceptance: required -->
+- **WHEN** после миграции существует blocked или cancelled задача
+- **THEN** она остаётся неисполнимой
+- **AND** новый Run не создаётся
+
+### Requirement: Eligibility объясняется единообразно
+<!-- id: REQ-SDEL-010 -->
+
+Платформа MUST предоставлять единое авторитетное объяснение для REST, MCP, UI и
+controller: разрешён ли release, какой execution intent задан, какой
+profile/deployment разрешён или закреплён, какие условия препятствуют
+dispatch, какие ограничения временные и требуется ли Owner Action. Объяснение
+MUST различать requested, resolved и фактическую Run configuration и MAY
+показывать несколько одновременно действующих блокеров. Enforcement MUST NOT
+подменяться UI-проверкой. Managed write execution MUST требовать repository
+change trace: REST/MCP MUST отклонять или объяснять задачу, которая не сможет
+dispatch-иться, вместо принятия и бесконечного структурного retry controller'а.
+Фиктивный repository change MUST NOT создаваться.
+
+#### Scenario: Несколько блокеров
+<!-- acceptance: required -->
+- **WHEN** задача held и ждёт зависимость
+- **THEN** eligibility показывает оба блокера и необходимое действие владельца
+
+#### Scenario: Задача без trace
+<!-- acceptance: required -->
+- **WHEN** REST/MCP получает managed write task без repository change trace
+- **THEN** операция отклоняется или возвращает названную причину неисполнимости
+- **AND** controller не получает структурно невалидный intent
