@@ -399,7 +399,6 @@ function RunListItem({
   onSelect,
 }: {
   run: AgentRunInfo;
-  runs: AgentRunInfo[];
   entries: AgentActivityEntry[];
   selected: boolean;
   currentUser: CurrentUser | null;
@@ -490,6 +489,7 @@ function RunDetail({
   onSelectRun,
 }: {
   run: AgentRunInfo;
+  runs: AgentRunInfo[];
   entries: AgentActivityEntry[];
   t: (key: string, options?: Record<string, unknown>) => string;
   repoId: string;
