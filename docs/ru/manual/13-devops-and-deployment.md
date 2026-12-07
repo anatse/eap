@@ -362,21 +362,38 @@ controller/worker; dev-stack также имеет Kubernetes-профиль. В
 
 | Переменная | Fallback | Назначение |
 |---|---|---|
-| `VITE_API_BASE_URL` | `http://127.0.0.1:8080` по HTTP; `/api` по HTTPS | Base URL REST/MCP gateway. При HTTPS `/api` проксируется Vite на backend, чтобы браузеру не требовалось отдельно доверять self-signed сертификату backend. |
-| `VITE_KEYCLOAK_ISSUER` | `http://127.0.0.1:8081/realms/platform` | Issuer realm; host должен совпадать с настройкой Keycloak и claim `iss` у JWT. |
-| `VITE_KEYCLOAK_CLIENT_ID` | `platform-web` | OIDC client id. |
+| `VITE_API_BASE_URL` | *(пусто — same origin)* | Префикс REST-вызовов. SPA вызывает same-origin `/api/*` — IAM-шлюз подставляет `Authorization` сам; пустое значение — норма, когда SPA раздаётся веб-слоем шлюза. Переопределяется только когда SPA обслуживается отдельно (например, Vite dev на своём порту). |
+| `VITE_AUTH_BASE_URL` | *(пусто — same origin)* | Origin IAM-шлюза для входа/выхода (`/oauth2/start`, `/oauth2/sign_out`). |
 | `VITE_SSH_CLONE_HOST` | `127.0.0.1:2233` | Host:port, показываемый для SSH clone URL. |
-| `VITE_DEV_HTTPS` | `false` | Включает HTTPS на Vite dev-сервере с локальным self-signed сертификатом. Для согласованного локального запуска backend задайте `APP_TLS_ENABLED=true`. |
-| `VITE_API_PROXY_TARGET` | HTTP/HTTPS backend на `127.0.0.1:8080` в зависимости от протокола страницы | Переопределяет цель same-origin `/api` proxy. |
+| `VITE_DEV_HTTPS` | `false` | HTTPS на Vite dev-сервере. В dogfood теперь не нужен: порт браузера слушает веб-слой шлюза с mkcert-сертификатом, Vite остаётся его upstream на отдельном порту (например, `5174`). |
+| `VITE_API_PROXY_TARGET` | HTTP/HTTPS backend на `127.0.0.1:8080` | Цель same-origin `/api` proxy Vite — только для отладки SPA без шлюза (без аутентификации). |
 
-Origin страницы должен совпадать с redirect URI/web origin клиента Keycloak;
-если host отличается (`localhost` вместо `127.0.0.1`, или наоборот), настройте
-Keycloak client и frontend согласованно.
+Бывшие `VITE_KEYCLOAK_ISSUER`/`VITE_KEYCLOAK_CLIENT_ID` удалены: браузер больше не участвует в
+OIDC (REQ-AUTH-001). Origin страницы должен совпадать с redirect URI клиента `platform-bff`
+Keycloak; если host отличается (`localhost` вместо `127.0.0.1`, или наоборот), настройте Keycloak
+client и фронтенд согласованно.
 
-Опубликованный web-контейнер использует runtime-переменные
-`API_BASE_URL`, `KEYCLOAK_ISSUER`, `KEYCLOAK_CLIENT_ID` и `SSH_CLONE_HOST`:
-entrypoint генерирует `/config.json` при запуске контейнера. Это отличается
+Опубликованный web-контейнер использует runtime-переменные `API_BASE_URL`, `AUTH_BASE_URL` и
+`SSH_CLONE_HOST`: entrypoint генерирует `/config.json` при запуске контейнера. Это отличается
 от `VITE_*`, которые Vite подставляет при сборке.
+
+### IAM-шлюз (iam-proxy)
+
+Компонент `iam-proxy/` + манифест `k8s/dev-stack/iam-proxy.yaml`, поднимается
+`scripts/run-iam-proxy-k8s.sh up` и компонентом `iam-proxy` в `scripts/redeploy.sh`:
+
+| Элемент | Значение |
+|---|---|
+| Веб-слой (nginx, TLS mkcert) | слушает `127.0.0.1:5173` — единственный слушатель порта браузера (REQ-AUTH-002) |
+| oauth2-proxy (auth-only) | `127.0.0.1:4180`, наружу не выставлен; cookie-сессия `HttpOnly`/`Secure`/`SameSite=Lax`, `cookie_refresh=1m` (обязательно меньше срока жизни access token Keycloak — 300 с по умолчанию) |
+| Клиент Keycloak | `platform-bff` — конфиденциальный, PKCE S256, redirect `https://127.0.0.1:5173/oauth2/callback`; `platform-web` остался только как e2e-клиент набора `web/e2e` |
+| Переменные скрипта | `IAM_PROXY_PUBLIC_PORT`, `IAM_PROXY_SPA_UPSTREAM` (по умолчанию Vite dev `127.0.0.1:5174`), `IAM_PROXY_TLS_DIR` |
+
+Машинные клиенты (MCP, PAT, git-over-HTTPS, workers) идут на бэкенд `:8080` напрямую и **не**
+через шлюз: MCP-клиенты — `https://127.0.0.1:8080/mcp` с PAT Bearer (старый путь через порт
+браузера перестаёт работать: шлюз strip'ает входящий `Authorization`). Реализация шлюза
+заменяема (любой BFF-шлюз с тем же контрактом); перенос конфигурации на другую реализацию —
+перевод `iam-proxy/` на её формат, контракт REQ-AUTH-001…004 не меняется.
 
 ### Managed-agent controller и worker
 
@@ -1165,8 +1182,8 @@ Compose v2 (не `podman-compose`/legacy `docker-compose` v1 — использ�
 модели вообще; включение semantic search требует смонтировать офлайн-бандл
 (`APP_EMBEDDING_MODEL_HOST_DIR`) и явно выставить
 `APP_INTELLIGENCE_ENABLED=true`. Полная инструкция, включая таблицу
-конфигурации веб-образа (`API_BASE_URL`/`KEYCLOAK_ISSUER`/
-`KEYCLOAK_CLIENT_ID`/`SSH_CLONE_HOST`, читаются при **старте контейнера**,
+конфигурации веб-образа (`API_BASE_URL`/`AUTH_BASE_URL`/
+`SSH_CLONE_HOST`, читаются при **старте контейнера**,
 не запечены в сборку) и объяснение `network_mode: host` — `DEMO.md`.
 
 **Чего в demo-бандле нет.** `validate_proposed_change` (раздел 11.6) без
