@@ -59,6 +59,7 @@ export function SpecProjection({ repoId, repoName, spec }: { repoId: string; rep
           <Overview
             repoId={repoId}
             spec={spec}
+            sourceSha={spec.source_sha}
             filter={filter}
             changes={changes}
             changesError={changesError}
@@ -156,6 +157,7 @@ function useChangeExecution(repositoryChanges: { id: string; repo_id: string }[]
 function Overview({
   repoId,
   spec,
+  sourceSha,
   filter,
   changes,
   changesError,
@@ -166,6 +168,7 @@ function Overview({
 }: {
   repoId: string;
   spec: SpecInfo;
+  sourceSha: string;
   filter: SpecFilter;
   changes: ReturnType<typeof useSpecChanges>["changes"];
   changesError: string | null;
@@ -196,6 +199,7 @@ function Overview({
 
       <SpecChangeHistory
         systemId={spec.system_id}
+        sourceSha={sourceSha}
         emptyReason={spec.resolution === "own_system_has_no_spec" ? "system_without_spec" : "not_in_system"}
         changes={changes}
         agentActivity={agentActivity}

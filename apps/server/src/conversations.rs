@@ -30,6 +30,17 @@ pub struct CreateSessionRequest {
     pub mode: Option<String>,
     pub intent_sha: Option<String>,
     pub spec_sha: Option<String>,
+    /// Pinned Git source when a person starts from an inherited catalog entry.
+    pub inherited_source: Option<InheritedSourceRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InheritedSourceRequest {
+    pub target_ref: String,
+    pub source_ref: String,
+    pub source_sha: String,
+    pub source_path: String,
+    pub source_change_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -199,9 +210,106 @@ pub async fn create_session(
         .transpose()
         .map_err(error_response)?
         .unwrap_or(metadata::ConversationMode::Explore);
+    let inherited_source = if let Some(source) = request.inherited_source {
+        if mode != metadata::ConversationMode::Intent
+            || !source.target_ref.starts_with("refs/heads/")
+            || !source.source_ref.starts_with("refs/heads/")
+            || !source.source_path.starts_with("openspec/changes/")
+            || source.source_path.contains("..")
+            || !source.source_path.ends_with('/')
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "inherited_source requires an intent session and an OpenSpec change directory",
+            )
+                .into_response());
+        }
+        let source_sha = crate::browse::resolve_ref(
+            state.git_backend.as_ref(),
+            RepoId::new(repo_id),
+            &source.source_ref,
+        )
+        .await?;
+        if source_sha.to_string() != source.source_sha {
+            return Err((
+                StatusCode::CONFLICT,
+                "inherited source ref moved; reload the selected line",
+            )
+                .into_response());
+        }
+        let target_sha = crate::browse::resolve_ref(
+            state.git_backend.as_ref(),
+            RepoId::new(repo_id),
+            &source.target_ref,
+        )
+        .await?;
+        let proposal_path = format!("{}proposal.md", source.source_path);
+        if state
+            .git_backend
+            .read_blob_at_path(RepoId::new(repo_id), source_sha.clone(), &proposal_path)
+            .await
+            .map_err(error_response)?
+            .is_none()
+        {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "inherited change proposal was not found at the pinned source",
+            )
+                .into_response());
+        }
+        let slug = source
+            .source_path
+            .strip_prefix("openspec/changes/")
+            .and_then(|path| path.strip_suffix('/'))
+            .filter(|slug| !slug.is_empty() && !slug.contains('/'))
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "source_path must name one OpenSpec change directory",
+                )
+                    .into_response()
+            })?;
+        let selected_changes =
+            crate::spec_api::parse_line_changes(&state, RepoId::new(repo_id), &source_sha)
+                .await
+                .map_err(|response| *response)?;
+        let default_branch = state
+            .git_backend
+            .resolve_head(RepoId::new(repo_id))
+            .await
+            .map_err(error_response)?
+            .ok_or_else(|| {
+                (StatusCode::CONFLICT, "repository has no default branch").into_response()
+            })?;
+        let default_sha = crate::browse::resolve_ref(
+            state.git_backend.as_ref(),
+            RepoId::new(repo_id),
+            &format!(
+                "refs/heads/{}",
+                default_branch.trim_start_matches("refs/heads/")
+            ),
+        )
+        .await?;
+        let default_changes =
+            crate::spec_api::parse_line_changes(&state, RepoId::new(repo_id), &default_sha)
+                .await
+                .map_err(|response| *response)?;
+        let source_change = selected_changes.iter().find(|change| change.slug == slug);
+        let inherited_change = default_changes.iter().find(|change| change.slug == slug);
+        if source_change.is_none() || source_change != inherited_change {
+            return Err((
+                StatusCode::CONFLICT,
+                "selected change is not identical to a change in the default catalog",
+            )
+                .into_response());
+        }
+        Some((source, target_sha))
+    } else {
+        None
+    };
     let input = NewConversationSession {
         repo_id: RepoId::new(repo_id),
-        subject: claims.subject,
+        subject: claims.subject.clone(),
         title: request.title,
         mode,
         intent_sha: request.intent_sha,
@@ -217,6 +325,43 @@ pub async fn create_session(
         None => state.conversations.create_session(input).await,
     }
     .map_err(error_response)?;
+    if let Some((source, target_sha)) = inherited_source {
+        let source_context = format!(
+            "Продолжай из унаследованного OpenSpec-каталога `{}` по `{}` @ `{}`. Создай новый change для `{}`; считай исходные документы входом, но не переноси задачи, approvals, evidence, workspace или статусы.",
+            source.source_path, source.source_ref, source.source_sha, source.target_ref,
+        );
+        state
+            .conversations
+            .append_event(NewConversationEvent {
+                session_id: session.id,
+                client_event_id: "inherited-source:v1".to_string(),
+                kind: "provenance".to_string(),
+                actor_subject: claims.subject.clone(),
+                payload: serde_json::json!({
+                    "action": "inherited_source_pinned",
+                    "target_ref": source.target_ref,
+                    "target_sha_at_start": target_sha.to_string(),
+                    "source_repo_id": repo_id,
+                    "source_ref": source.source_ref,
+                    "source_sha": source.source_sha,
+                    "source_path": source.source_path,
+                    "source_change_id": source.source_change_id,
+                }),
+            })
+            .await
+            .map_err(error_response)?;
+        state
+            .conversations
+            .append_event(NewConversationEvent {
+                session_id: session.id,
+                client_event_id: "inherited-source-context:v1".to_string(),
+                kind: "message".to_string(),
+                actor_subject: claims.subject,
+                payload: serde_json::json!({ "text": source_context }),
+            })
+            .await
+            .map_err(error_response)?;
+    }
     Ok(Json(session.into()))
 }
 
@@ -616,20 +761,33 @@ fn proposal_files(
         session.intent_sha.as_deref().unwrap_or("unversioned"),
         session.spec_sha.as_deref().unwrap_or("unversioned")
     );
+    let inherited = events.iter().find(|event| {
+        event.kind == "provenance"
+            && event.payload.get("action").and_then(Value::as_str)
+                == Some("inherited_source_pinned")
+    });
+    let origin = inherited.map(|event| format!(
+        "\n## Унаследованный источник\n- Цель: `{}`\n- Источник: `{}` @ `{}`\n- Путь: `{}`\n- Исходный change ID: `{}`\n",
+        event.payload.get("target_ref").and_then(Value::as_str).unwrap_or(""),
+        event.payload.get("source_ref").and_then(Value::as_str).unwrap_or(""),
+        event.payload.get("source_sha").and_then(Value::as_str).unwrap_or(""),
+        event.payload.get("source_path").and_then(Value::as_str).unwrap_or(""),
+        event.payload.get("source_change_id").and_then(Value::as_str).unwrap_or("неизвестен"),
+    )).unwrap_or_default();
     let intent = format!(
-        "{PROPOSAL_MARKER}\n# {title}\n\n## Исходное намерение\n{messages}\n\n## Цели\n- GOAL-001: провести согласованный change через проверяемый draft MR\n\n## Критерии успеха\n- Все пять артефактов созданы одним коммитом и связаны с этой сессией.\n\n## Трассировка\n{trace}"
+        "{PROPOSAL_MARKER}\n# {title}\n\n## Исходное намерение\n{messages}\n\n## Цели\n- GOAL-001: провести согласованный change через проверяемый draft MR\n\n## Критерии успеха\n- Все пять артефактов созданы одним коммитом и связаны с этой сессией.\n\n## Трассировка\n{trace}{origin}"
     );
     let proposal = format!(
-        "{PROPOSAL_MARKER}\n# {title}\n\n## Why\nПостановка сформирована из согласованной conversation session.\n\n## What changes\nРеализуется change `{slug}` с явной трассировкой к GOAL-001.\n\n## Trace\n{trace}"
+        "{PROPOSAL_MARKER}\n# {title}\n\n## Why\nПостановка сформирована из согласованной conversation session.\n\n## What changes\nРеализуется change `{slug}` с явной трассировкой к GOAL-001.\n\n## Trace\n{trace}{origin}"
     );
     let design = format!(
-        "{PROPOSAL_MARKER}\n# Design: {title}\n\n## Решение\nИзменение выполняется как вертикальный срез; execution начинается только после отдельного human approval.\n\n## Trace\n{trace}"
+        "{PROPOSAL_MARKER}\n# Design: {title}\n\n## Решение\nИзменение выполняется как вертикальный срез; execution начинается только после отдельного human approval.\n\n## Trace\n{trace}{origin}"
     );
     let tasks = format!(
-        "{PROPOSAL_MARKER}\n# Tasks: {title}\n\n- [ ] Реализовать вертикальный срез GOAL-001\n- [ ] Запустить repository-native validation\n- [ ] Предъявить evidence и запросить acceptance\n\n## Trace\n{trace}"
+        "{PROPOSAL_MARKER}\n# Tasks: {title}\n\n- [ ] Реализовать вертикальный срез GOAL-001\n- [ ] Запустить repository-native validation\n- [ ] Предъявить evidence и запросить acceptance\n\n## Trace\n{trace}{origin}"
     );
     let spec = format!(
-        "{PROPOSAL_MARKER}\n# {title}\n\n## Purpose\nПроверяемый результат для GOAL-001.\n\n## Requirements\n\n### Requirement: Change сохраняет трассировку session\n<!-- id: REQ-MVP-001 -->\nСистема MUST сохранять ссылку на исходную сессию и точную версию постановки.\n\n#### Scenario: Draft создан\n- **WHEN** человек одобрил точную версию session\n- **THEN** draft MR содержит intent, proposal, design, tasks и этот spec\n\n## Trace\n{trace}"
+        "{PROPOSAL_MARKER}\n# {title}\n\n## Purpose\nПроверяемый результат для GOAL-001.\n\n## Requirements\n\n### Requirement: Change сохраняет трассировку session\n<!-- id: REQ-MVP-001 -->\nСистема MUST сохранять ссылку на исходную сессию и точную версию постановки.\n\n#### Scenario: Draft создан\n- **WHEN** человек одобрил точную версию session\n- **THEN** draft MR содержит intent, proposal, design, tasks и этот spec\n\n## Trace\n{trace}{origin}"
     );
     vec![
         (
@@ -989,14 +1147,27 @@ pub async fn create_proposal(
         )
             .into_response());
     }
-    let default_branch = state
-        .git_backend
-        .resolve_head(RepoId::new(repo_id))
-        .await
-        .map_err(error_response)?
-        .ok_or_else(|| {
-            (StatusCode::CONFLICT, "repository has no default branch").into_response()
-        })?;
+    let inherited_source = events.iter().find(|event| {
+        event.kind == "provenance"
+            && event.payload.get("action").and_then(Value::as_str)
+                == Some("inherited_source_pinned")
+    });
+    let default_branch = match inherited_source
+        .and_then(|event| event.payload.get("target_ref").and_then(Value::as_str))
+    {
+        Some(target_ref) => target_ref
+            .strip_prefix("refs/heads/")
+            .unwrap_or(target_ref)
+            .to_string(),
+        None => state
+            .git_backend
+            .resolve_head(RepoId::new(repo_id))
+            .await
+            .map_err(error_response)?
+            .ok_or_else(|| {
+                (StatusCode::CONFLICT, "repository has no default branch").into_response()
+            })?,
+    };
     let base = crate::browse::resolve_ref(
         state.git_backend.as_ref(),
         RepoId::new(repo_id),
@@ -1509,7 +1680,7 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn proposal_is_a_traceable_five_file_openspec_slice() {
+    fn proposal_preserves_pinned_inherited_source() {
         let session = ConversationSession {
             id: Uuid::new_v4(),
             repo_id: RepoId::generate(),
@@ -1534,7 +1705,29 @@ mod tests {
             payload: json!({"text": "Add a health check"}),
             created_at: Utc::now(),
         };
-        let files = proposal_files(&session, &[event], "health-check", "Health check");
+        let inherited = ConversationEvent {
+            id: Uuid::new_v4(),
+            session_id: session.id,
+            sequence: 2,
+            client_event_id: "inherited-source:v1".into(),
+            kind: "provenance".into(),
+            actor_subject: "alice".into(),
+            payload: json!({
+                "action": "inherited_source_pinned",
+                "target_ref": "refs/heads/release/2.4",
+                "source_ref": "refs/heads/release/2.4",
+                "source_sha": "abc123",
+                "source_path": "openspec/changes/legacy-change/",
+                "source_change_id": "change-uuid",
+            }),
+            created_at: Utc::now(),
+        };
+        let files = proposal_files(
+            &session,
+            &[event, inherited],
+            "health-check",
+            "Health check",
+        );
         assert_eq!(files.len(), 6, "five documents and the scope file");
         let documents: Vec<_> = files
             .iter()
@@ -1548,6 +1741,12 @@ mod tests {
         );
         assert!(documents.iter().all(|(_, content)| {
             String::from_utf8_lossy(content).contains(&session.id.to_string())
+        }));
+        assert!(documents.iter().all(|(_, content)| {
+            let text = String::from_utf8_lossy(content);
+            text.contains("refs/heads/release/2.4")
+                && text.contains("abc123")
+                && text.contains("legacy-change")
         }));
         assert!(
             files

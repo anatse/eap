@@ -132,7 +132,7 @@ mod dev_verification;
 mod secrets_audit;
 mod server_tls;
 mod ssh_keys;
-mod spec_api;
+pub(crate) mod spec_api;
 mod spec_trace;
 mod proposal_adoption;
 mod spec_import;
