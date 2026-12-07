@@ -269,21 +269,43 @@ impl AgentGateway {
             )
             .await
             .map_err(read_error)?;
-        if diff.truncated {
-            return Ok(Err(
-                "the pinned merge request diff exceeds the Context Pack budget".into(),
-            ));
-        }
         let source_repo = RepoId::new(input.source_repo_id);
         let mut files = Vec::new();
-        for file in &diff.files {
+        let mut selected_diff_files = Vec::new();
+        let mut omitted_paths = Vec::new();
+        let mut omitted_count = 0usize;
+        let mut truncated_count = 0usize;
+        let mut remaining_bytes = MAX_REVIEW_DIFF_BYTES;
+        let mut ordered_files: Vec<_> = diff.files.iter().collect();
+        ordered_files.sort_by(|left, right| {
+            review_file_priority(&left.path)
+                .cmp(&review_file_priority(&right.path))
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        for file in ordered_files {
             let old_path = match &file.kind {
                 git::ChangeKind::Renamed { from, .. } | git::ChangeKind::Copied { from, .. } => {
                     from
                 }
                 _ => &file.path,
             };
-            let code = if file.is_binary {
+            if !review_path_is_included(&file.path)
+                || !review_path_is_included(old_path)
+                || file.is_binary
+            {
+                omitted_count += 1;
+                if omitted_paths.len() < 20 {
+                    omitted_paths.push(file.path.clone());
+                }
+                continue;
+            }
+            if file.truncated {
+                truncated_count += 1;
+                if omitted_paths.len() < 20 {
+                    omitted_paths.push(file.path.clone());
+                }
+            }
+            let code = if file.truncated {
                 Value::Null
             } else if file.new_oid.is_some() {
                 self.review_file(source_repo, &head, &file.path).await?
@@ -309,12 +331,36 @@ impl AgentGateway {
                 }
                 json!({ "old_start": hunk.old_start, "new_start": hunk.new_start, "diff": lines })
             }).collect();
-            files.push(json!({
-                "path": file.path, "old_path": old_path, "binary": file.is_binary, "hunks": hunks,
-                "code": code, "old_oid": file.old_oid.as_ref().map(ToString::to_string),
+            let file_value = json!({
+                "path": file.path, "old_path": old_path, "binary": false, "hunks": hunks,
+                "diff_truncated": file.truncated, "code": code,
+                "old_oid": file.old_oid.as_ref().map(ToString::to_string),
                 "new_oid": file.new_oid.as_ref().map(ToString::to_string),
-            }));
+            });
+            let file_bytes = serde_json::to_vec(&file_value).map_err(read_error)?.len();
+            if file_bytes > remaining_bytes {
+                omitted_count += 1;
+                if omitted_paths.len() < 20 {
+                    omitted_paths.push(file.path.clone());
+                }
+                continue;
+            }
+            remaining_bytes -= file_bytes;
+            selected_diff_files.push(file.clone());
+            files.push(file_value);
         }
+        let diff_complete = !diff.truncated && omitted_count == 0 && truncated_count == 0;
+        let review_diff = git::TreeDiff {
+            files: selected_diff_files,
+            truncated: !diff_complete,
+        };
+        let diff_coverage = json!({
+            "complete": diff_complete,
+            "included_files": files.len(),
+            "omitted_files": omitted_count,
+            "truncated_files": truncated_count,
+            "omitted_path_samples": omitted_paths,
+        });
         let provenance: Option<ReviewChange> = sqlx::query_as(
             "SELECT rc.id AS repository_change_id, sc.id AS spec_change_id, sc.system_id,
                     task.id AS task_id, task.title AS task_title, task.description AS task_description
@@ -399,7 +445,7 @@ impl AgentGateway {
             requirements = self
                 .review_requirements(
                     repo_id,
-                    &diff,
+                    &review_diff,
                     &input.description,
                     provenance.as_ref(),
                     claims,
@@ -423,7 +469,7 @@ impl AgentGateway {
             "identity": format!("review:{}", input.id),
             "source": { "repository_id": repo_id.as_uuid(), "source_sha": input.head_sha, "source_repository_id": source_repo.as_uuid(), "base_sha": input.base_sha },
             "merge_request": { "id": input.mr_id, "title": input.title, "description": input.description },
-            "files": files, "change": change, "provenance": provenance, "architecture": architecture,
+            "files": files, "diff_coverage": diff_coverage, "change": change, "provenance": provenance, "architecture": architecture,
             "business_goals": goals, "active_requirements": requirements,
             "repository_checks": { "tasks": checks, "runs": check_runs },
         })))
@@ -506,6 +552,63 @@ impl AgentGateway {
                 "repository_id": stored.source_repo_id.as_uuid(), "source_sha": stored.source_sha, "capabilities": capabilities,
             })
         })
+    }
+}
+
+const MAX_REVIEW_DIFF_BYTES: usize = 96 * 1024;
+
+fn review_path_is_included(path: &str) -> bool {
+    const EXCLUDED_DIRECTORIES: &[&str] = &[
+        "vendor", "third_party", "node_modules", "target", "dist", "build", "generated", "gen",
+    ];
+    const GENERATED_SUFFIXES: &[&str] = &[
+        ".generated.rs", ".generated.ts", ".generated.tsx", ".pb.go", ".min.js", ".min.css", ".map",
+    ];
+    let mut segments = path.split('/');
+    let filename = segments.next_back().unwrap_or(path);
+    !segments.any(|segment| EXCLUDED_DIRECTORIES.contains(&segment))
+        && !matches!(filename, "Cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml")
+        && !GENERATED_SUFFIXES.iter().any(|suffix| filename.ends_with(suffix))
+}
+
+fn review_file_priority(path: &str) -> u8 {
+    if path.split('/').any(|segment| matches!(segment, "tests" | "test" | "__tests__")) {
+        1
+    } else if path.ends_with(".md") || path.ends_with(".rst") {
+        2
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod review_diff_policy_tests {
+    use super::{review_file_priority, review_path_is_included};
+
+    #[test]
+    fn vendored_generated_binary_like_and_lock_paths_are_excluded() {
+        for path in [
+            "vendor/lib/src.rs",
+            "crates/app/third_party/lib.rs",
+            "web/node_modules/pkg/index.ts",
+            "target/generated.rs",
+            "src/client.generated.ts",
+            "src/types.pb.go",
+            "web/app.min.js",
+            "web/app.js.map",
+            "Cargo.lock",
+        ] {
+            assert!(!review_path_is_included(path), "{path} must be omitted");
+        }
+        assert!(review_path_is_included("crates/server/src/lib.rs"));
+        assert!(review_path_is_included("openspec/changes/example/specs/code-review/spec.md"));
+    }
+
+    #[test]
+    fn source_files_precede_tests_and_documentation_within_the_diff_budget() {
+        assert!(review_file_priority("src/review.rs") < review_file_priority("tests/review.rs"));
+        assert!(review_file_priority("tests/review.rs") < review_file_priority("README.md"));
+        assert_eq!(review_file_priority("src/review.rs"), review_file_priority("src/review.ts"));
     }
 }
 
