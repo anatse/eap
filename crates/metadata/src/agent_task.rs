@@ -176,6 +176,12 @@ pub struct AgentTask {
     /// each check, or why a binding could not be resolved (`spec::EvidenceBinding` as JSON). `None` when adoption bound
     /// nothing.
     pub evidence_binding: Option<serde_json::Value>,
+    /// SDEL (REQ-SDEL-004/005): a task is `held` until an authorized release. Historic and manually created tasks default
+    /// to `released`, so migration does not change their dispatch semantics.
+    pub execution_release: String,
+    pub execution_release_at: Option<DateTime<Utc>>,
+    pub execution_release_by: Option<String>,
+    pub execution_release_reason: Option<String>,
 }
 
 /// One adopted task's evidence binding as adoption resolved it (see [`AgentTaskRepository::apply_evidence_bindings`]).
@@ -306,6 +312,18 @@ pub trait AgentTaskRepository: Send + Sync {
     /// workflow must return the correction to the profile that authored
     /// the MR, rather than merely displaying that subject on the task.
     async fn claim(&self, id: Uuid, claimant: &str) -> Result<AgentTask>;
+
+    /// SDEL L1 (REQ-SDEL-005): durable release of one task's execution, separate from its claim. Only an authorized
+    /// human reaches this method; it never creates or cancels a Run.
+    async fn release_execution(&self, id: Uuid, actor: &str, reason: &str) -> Result<AgentTask>;
+
+    /// SDEL L1 (REQ-SDEL-004/005): a task-specific hold. It survives a change-level release and only an explicit task
+    /// release clears it.
+    async fn hold_execution(&self, id: Uuid, actor: &str, reason: &str) -> Result<AgentTask>;
+
+    /// SDEL L1 (REQ-SDEL-005): release every held task of one repository change and remember the change-level state, so
+    /// a later adoption starts released instead of re-holding. Returns the number of tasks moved.
+    async fn release_execution_for_change(&self, repository_change_id: Uuid, repo_id: RepoId, actor: &str, reason: &str) -> Result<u64>;
 
     /// `in_progress -> blocked`, clearing the active claim. This is used when
     /// an execution cannot safely continue until a human clarifies the
@@ -517,6 +535,10 @@ struct Row {
     blocked_reason: Option<String>,
     start_not_before: Option<DateTime<Utc>>,
     evidence_binding: Option<serde_json::Value>,
+    execution_release: String,
+    execution_release_at: Option<DateTime<Utc>>,
+    execution_release_by: Option<String>,
+    execution_release_reason: Option<String>,
 }
 
 fn row_to_task(row: Row) -> Result<AgentTask> {
@@ -542,11 +564,15 @@ fn row_to_task(row: Row) -> Result<AgentTask> {
         blocked_reason: row.blocked_reason.as_deref().map(AgentTaskBlockedReason::parse).transpose()?,
         start_not_before: row.start_not_before,
         evidence_binding: row.evidence_binding,
+        execution_release: row.execution_release,
+        execution_release_at: row.execution_release_at,
+        execution_release_by: row.execution_release_by,
+        execution_release_reason: row.execution_release_reason,
     })
 }
 
 const TASK_COLUMNS: &str =
-    "id, revision, attempt_generation, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at, spec_change_task_id, repository_change_id, merge_request_id, skill_tags, blocked_reason, start_not_before, evidence_binding";
+    "id, revision, attempt_generation, repo_id, title, description, status, priority, claimed_by, claimed_at, completed_at, author_subject, created_at, updated_at, spec_change_task_id, repository_change_id, merge_request_id, skill_tags, blocked_reason, start_not_before, evidence_binding, execution_release, execution_release_at, execution_release_by, execution_release_reason";
 
 /// Qualifies every column with a table alias, so `TASK_COLUMNS` can be
 /// reused in the joined reads without `id`/`status`/`created_at` turning
@@ -682,10 +708,19 @@ pub fn validate_start_not_before(at: DateTime<Utc>, now: DateTime<Utc>) -> Resul
 }
 
 async fn claim_conflict_reason(pool: &PgPool, id: Uuid, actor: &str, action: &str) -> Error {
-    let row: sqlx::Result<Option<(String, Option<String>)>> =
-        sqlx::query_as("SELECT status, claimed_by FROM agent_task WHERE id = $1").bind(id).fetch_optional(pool).await;
+    let row: sqlx::Result<Option<(String, Option<String>, String, String)>> = sqlx::query_as(
+        "SELECT task.status, task.claimed_by, task.execution_release, \
+                COALESCE((SELECT rc.execution_release FROM repository_change rc WHERE rc.id = task.repository_change_id), 'released') \
+           FROM agent_task task WHERE task.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await;
     match row {
-        Ok(Some((status, claimed_by))) if status == "in_progress" && claimed_by.as_deref() != Some(actor) => {
+        Ok(Some((_, _, release, change_release))) if release == "held" || change_release == "held" => {
+            Error::Conflict(format!("agent task {id} is held until an authorized execution release"))
+        }
+        Ok(Some((status, claimed_by, _, _))) if status == "in_progress" && claimed_by.as_deref() != Some(actor) => {
             Error::Conflict(format!("agent task {id} is claimed by someone else"))
         }
         // `agent-task-orchestration` task 1.1: a task refused because of
@@ -696,11 +731,11 @@ async fn claim_conflict_reason(pool: &PgPool, id: Uuid, actor: &str, action: &st
         // they get the same answer rather than one useful message and
         // one "wrong state" that names no state worth acting on.
         // scheduled-task-start (REQ-STS-001): a task whose start time is ahead says when it may start.
-        Ok(Some((status, _))) if status == "open" && task_start_in_the_future(pool, id).await.is_some() => {
+        Ok(Some((status, _, _, _))) if status == "open" && task_start_in_the_future(pool, id).await.is_some() => {
             let at = task_start_in_the_future(pool, id).await.map_or_else(String::new, |at| at.format("%Y-%m-%d %H:%M").to_string());
             Error::Conflict(format!("agent task {id} may not start before {at} UTC"))
         }
-        Ok(Some((status, _))) if status == "open" || status == "blocked" => {
+        Ok(Some((status, _, _, _))) if status == "open" || status == "blocked" => {
             let blockers = unfinished_blocker_count(pool, id).await;
             if blockers > 0 {
                 Error::Conflict(format!("agent task {id} cannot {action}: {blockers} blocking task(s) are not done yet"))
@@ -708,7 +743,7 @@ async fn claim_conflict_reason(pool: &PgPool, id: Uuid, actor: &str, action: &st
                 Error::Conflict(format!("agent task {id} cannot {action} from its current state ({status})"))
             }
         }
-        Ok(Some((status, _))) => Error::Conflict(format!("agent task {id} cannot {action} from its current state ({status})")),
+        Ok(Some((status, _, _, _))) => Error::Conflict(format!("agent task {id} cannot {action} from its current state ({status})")),
         Ok(None) => Error::NotFound(format!("agent task {id}")),
         Err(e) => Error::Other(e.to_string()),
     }
@@ -839,13 +874,28 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         .await
         .map_err(|e| Error::Other(format!("failed to retire cancelled tasks before adoption: {e}")))?;
 
-        let insert = "INSERT INTO agent_task (id, repo_id, title, description, priority, status, completed_at, author_subject, spec_change_task_id, repository_change_id, graph_version) \
+        // SDEL L1 (REQ-SDEL-004): the first adoption of a change holds its execution; a later adoption keeps whatever
+        // release state the change already has. Existing changes default to released, so this never re-holds history.
+        sqlx::query(
+            "UPDATE repository_change rc SET execution_release = 'held', execution_release_at = now(), \
+                    execution_release_by = $2, execution_release_reason = 'adoption default hold' \
+              WHERE rc.id = $1 AND rc.execution_release = 'released' \
+                AND NOT EXISTS (SELECT 1 FROM agent_task at WHERE at.repository_change_id = rc.id)",
+        )
+        .bind(repository_change_id)
+        .bind(author_subject)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to hold the repository change before adoption: {e}")))?;
+
+        let insert = "INSERT INTO agent_task (id, repo_id, title, description, priority, status, completed_at, author_subject, spec_change_task_id, repository_change_id, graph_version, execution_release, execution_release_at, execution_release_by, execution_release_reason) \
              SELECT gen_random_uuid(), $3, \
                     'Implement OpenSpec task ' || COALESCE(sct.number, 'item') || \
                     CASE WHEN sct.text = '' THEN '' ELSE ': ' || left(regexp_replace(sct.text, '\\s+', ' ', 'g'), 180) END, \
                     'Adopted from OpenSpec change ' || $4 || ': ' || sct.text, \
                     'normal', CASE WHEN sct.done THEN 'done' ELSE 'open' END, CASE WHEN sct.done THEN now() ELSE NULL END, $5, sct.id, $2, \
-                    (SELECT COALESCE(MAX(v.version), 1) FROM work_graph_version v WHERE v.spec_change_id = $1) \
+                    (SELECT COALESCE(MAX(v.version), 1) FROM work_graph_version v WHERE v.spec_change_id = $1), \
+                    'released', NULL, NULL, NULL \
              FROM spec_change_task sct \
              WHERE sct.spec_change_id = $1 AND sct.id = ANY($6) \
              ON CONFLICT (spec_change_task_id, repository_change_id) \
@@ -1072,6 +1122,8 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         let unblocked = unblocked_predicate();
         let query = format!("UPDATE agent_task SET status = 'in_progress', claimed_by = $2, claimed_at = now(), updated_at = now() \
              WHERE id = $1 AND status = 'open' AND {unblocked} \
+               AND execution_release = 'released' \
+               AND (repository_change_id IS NULL OR EXISTS (SELECT 1 FROM repository_change rc WHERE rc.id = agent_task.repository_change_id AND rc.execution_release = 'released')) \
                AND (task_kind <> 'review_follow_up' OR author_subject = $2) \
                AND (start_not_before IS NULL OR start_not_before <= now()) \
              RETURNING {TASK_COLUMNS}");
@@ -1080,6 +1132,67 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
             Some(row) => row_to_task(row),
             None => Err(claim_conflict_reason(&self.pool, id, claimant, "be claimed").await),
         }
+    }
+
+    async fn release_execution(&self, id: Uuid, actor: &str, reason: &str) -> Result<AgentTask> {
+        let query = format!(
+            "UPDATE agent_task SET execution_release = 'released', execution_release_at = now(), \
+                    execution_release_by = $2, execution_release_reason = $3, updated_at = now() \
+              WHERE id = $1 RETURNING {TASK_COLUMNS}"
+        );
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .bind(id)
+            .bind(actor)
+            .bind(reason)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        row.map(row_to_task).transpose()?.ok_or_else(|| Error::NotFound(format!("agent task {id}")))
+    }
+
+    async fn hold_execution(&self, id: Uuid, actor: &str, reason: &str) -> Result<AgentTask> {
+        let query = format!(
+            "UPDATE agent_task SET execution_release = 'held', execution_release_at = now(), \
+                    execution_release_by = $2, execution_release_reason = $3, updated_at = now() \
+              WHERE id = $1 RETURNING {TASK_COLUMNS}"
+        );
+        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .bind(id)
+            .bind(actor)
+            .bind(reason)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        row.map(row_to_task).transpose()?.ok_or_else(|| Error::NotFound(format!("agent task {id}")))
+    }
+
+    async fn release_execution_for_change(&self, repository_change_id: Uuid, repo_id: RepoId, actor: &str, reason: &str) -> Result<u64> {
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
+        let changed = sqlx::query(
+            "UPDATE repository_change SET execution_release = 'released', execution_release_at = now(), \
+                    execution_release_by = $2, execution_release_reason = $3 \
+              WHERE id = $1 AND repo_id = $4",
+        )
+        .bind(repository_change_id)
+        .bind(actor)
+        .bind(reason)
+        .bind(repo_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?
+        .rows_affected();
+        if changed == 0 {
+            return Err(Error::NotFound(format!("repository change {repository_change_id}")));
+        }
+        let released: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM agent_task WHERE repository_change_id = $1 AND execution_release = 'released'",
+        )
+        .bind(repository_change_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        Ok(u64::try_from(released).unwrap_or(u64::MAX))
     }
 
     async fn block(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
@@ -1549,6 +1662,50 @@ mod tests {
         assert_eq!(numbers(&none), vec!["1.1", "1.2"], "naming no line adds no line");
         let later = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "subset-change", "adopter", &ids[2..]).await.unwrap();
         assert_eq!(numbers(&later), vec!["1.1", "1.2", "2.1"], "a later call adds the line it names");
+    }
+
+    /// SDEL L1 (REQ-SDEL-004/005): first adoption holds the change, not the task; change release releases ordinary tasks but
+    /// not a task-specific hold; repeat adoption keeps both the tasks and the hold; a manual task stays released.
+    #[tokio::test]
+    async fn adoption_holds_the_change_and_a_task_specific_hold_survives_change_release() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let implementation_repo = make_repo(&pool).await;
+        let spec_repo = make_repo(&pool).await;
+        let (system_id, spec_change_id, repository_change_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')").bind(system_id).bind(format!("sdel-{system_id}")).bind(format!("sdel_{}", &system_id.simple().to_string()[..16])).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'sha')").bind(spec_repo.as_uuid()).bind(system_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'sdel-change', 'sha')").bind(spec_change_id).bind(system_id).bind(spec_repo.as_uuid()).execute(&pool).await.unwrap();
+        let mut ids = Vec::new();
+        for (position, number) in ["1.1", "1.2"].into_iter().enumerate() {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Plan', $3, 'Do it', false, $4)").bind(id).bind(spec_change_id).bind(number).bind(position as i32).execute(&pool).await.unwrap();
+            ids.push(id);
+        }
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(repository_change_id).bind(spec_change_id).bind(implementation_repo.as_uuid()).execute(&pool).await.unwrap();
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "sdel-change", "adopter", &ids).await.unwrap();
+        let task_ids: Vec<Uuid> = adopted.iter().map(|task| task.id).collect();
+        assert!(adopted.iter().all(|task| task.execution_release == "released"), "the change holds, not the task");
+        let (change_release,): (String,) = sqlx::query_as("SELECT execution_release FROM repository_change WHERE id = $1").bind(repository_change_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(change_release, "held");
+        assert!(tasks.claim(task_ids[0], "worker").await.is_err(), "the change hold blocks the claim");
+        assert_eq!(tasks.release_execution_for_change(repository_change_id, implementation_repo, "owner", "ready").await.unwrap(), 2);
+        assert_eq!(tasks.claim(task_ids[0], "worker").await.unwrap().status, AgentTaskStatus::InProgress);
+
+        assert_eq!(tasks.hold_execution(task_ids[1], "owner", "hold me").await.unwrap().execution_release, "held");
+        assert_eq!(tasks.release_execution_for_change(repository_change_id, implementation_repo, "owner", "again").await.unwrap(), 1);
+        assert_eq!(tasks.get(task_ids[1]).await.unwrap().execution_release, "held", "change release does not clear a task-specific hold");
+        assert!(tasks.claim(task_ids[1], "worker").await.is_err());
+        assert_eq!(tasks.release_execution(task_ids[1], "owner", "task ready").await.unwrap().execution_release, "released");
+        assert_eq!(tasks.claim(task_ids[1], "worker").await.unwrap().status, AgentTaskStatus::InProgress);
+
+        let repeated = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "sdel-change", "adopter", &ids).await.unwrap();
+        assert_eq!(repeated.len(), 2, "re-adoption adds no duplicate");
+        assert_eq!(tasks.get(task_ids[1]).await.unwrap().execution_release, "released", "re-adoption does not invent a hold");
+
+        let manual = tasks.create(Uuid::new_v4(), implementation_repo, "manual", "", AgentTaskPriority::Normal, "owner", None, None, &[]).await.unwrap();
+        assert_eq!(manual.execution_release, "released");
+        assert_eq!(tasks.claim(manual.id, "worker").await.unwrap().status, AgentTaskStatus::InProgress);
     }
 
     /// REQ-SEC-001: a blocking evidence binding blocks an `open` task and lifts again on a repeated adoption; a task blocked by

@@ -327,6 +327,16 @@ pub struct ClaimedTask {
     pub skill_tags: Vec<String>,
     #[serde(default)]
     pub resolved_skillsets: Option<serde_json::Value>,
+    /// SDEL L1: task-specific hold. An older platform omits the field; that default keeps its behavior.
+    #[serde(default = "execution_release_released")]
+    pub execution_release: String,
+    /// SDEL L1: the containing change's hold. Effective release requires both fields released.
+    #[serde(default = "execution_release_released")]
+    pub change_execution_release: String,
+}
+
+fn execution_release_released() -> String {
+    "released".to_owned()
 }
 
 #[derive(Clone, Debug)]
@@ -3466,6 +3476,9 @@ impl PlatformTaskClient {
             }
             return Err(anyhow::Error::new(ClaimConflict));
         }
+        if task.execution_release == "held" || task.change_execution_release == "held" {
+            return Err(anyhow::Error::new(StartFailure(StartDiagnosticCode::ReleaseHeld)));
+        }
         let repository_change_id = task.repository_change_id.as_deref().ok_or_else(|| {
             anyhow::anyhow!("managed task has no repository change trace")
         })?;
@@ -3502,6 +3515,9 @@ impl PlatformTaskClient {
         let task = self.task_details(&retry.repo_id, &retry.task_id).await?;
         if task.status != "in_progress" || task.claimed_by.is_none() {
             anyhow::bail!("managed retry requires the original task claim to remain in progress");
+        }
+        if task.execution_release == "held" || task.change_execution_release == "held" {
+            return Err(anyhow::Error::new(StartFailure(StartDiagnosticCode::ReleaseHeld)));
         }
         let repository_change_id = task.repository_change_id.as_deref().ok_or_else(|| {
             anyhow::anyhow!("managed retry task has no repository change trace")
@@ -5364,6 +5380,7 @@ mod tests {
     }
 
     const TASK_OPEN: &str = r#"{"id":"t","status":"open","claimed_by":null,"repository_change_id":"c","description":"d"}"#;
+    const TASK_HELD: &str = r#"{"id":"t","status":"open","claimed_by":null,"repository_change_id":"c","description":"d","execution_release":"released","change_execution_release":"held"}"#;
 
     #[tokio::test]
     async fn missing_catalog_persists_a_pre_run_diagnostic() {
@@ -5500,6 +5517,18 @@ mod tests {
         let error = client.prepare_managed_run("r", "t", "p", 1, &test_deployment()).await.unwrap_err();
         assert!(error.downcast_ref::<ClaimConflict>().is_some(), "{error}");
         assert!(!seen.lock().unwrap().iter().any(|r| r == "POST /repos/r/agent-runs"), "no run for a task somebody else holds: {:?}", seen.lock().unwrap());
+    }
+
+    /// SDEL L1: a change-level hold reaches the controller as an effective hold; it creates no Run, claims nothing and
+    /// reports `ReleaseHeld`. An older platform omitting the field keeps the old behavior.
+    #[tokio::test]
+    async fn a_held_task_gets_no_run_and_is_reported_as_release_held() {
+        let (base, seen) = recording_platform(vec![("GET /repos/r/tasks/t", "200 OK", TASK_HELD), ("GET /me", "200 OK", r#"{"subject":"controller"}"#), ("POST /repos/r/agent-runs", "201 Created", RUN)]).await;
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        let error = client.prepare_managed_run("r", "t", "p", 1, &test_deployment()).await.unwrap_err();
+        assert_eq!(start_failure_code(&error, StartDiagnosticCode::RunPreparationFailed), StartDiagnosticCode::ReleaseHeld, "{error}");
+        assert!(!seen.lock().unwrap().iter().any(|r| r == "POST /repos/r/agent-runs"));
+        assert!(!seen.lock().unwrap().iter().any(|r| r == "POST /repos/r/tasks/t/claim"));
     }
 
     #[tokio::test]

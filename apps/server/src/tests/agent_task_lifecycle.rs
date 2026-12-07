@@ -470,6 +470,42 @@
             assert_eq!(status, StatusCode::OK, "a person may change the pin: {human}");
         }
 
+        /// SDEL L1 (REQ-SDEL-004/005): a held task cannot be claimed or start a Run; only a person may hold/release; release
+        /// makes it claimable again. The Run-creation guard is the boundary an older controller cannot bypass.
+        #[tokio::test]
+        async fn a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("sdel-held-repo")).await;
+            let app = build_app(state.clone());
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({
+                "title": "held task", "skill_tags": ["coding"]
+            })).await;
+            let task_id = created["id"].as_str().unwrap();
+            let task_path = format!("/repos/{repo_id}/tasks/{task_id}");
+
+            let (status, held) = post_json_as(&app, Some(&alice), &format!("{task_path}/execution-hold"), serde_json::json!({"reason":"benchmark"})).await;
+            assert_eq!(status, StatusCode::OK, "{held}");
+            assert_eq!(held["execution_release"], "held");
+
+            let (status, refused) = post_json_as(&app, Some(&alice), &format!("{task_path}/claim"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "a held task must not be claimed: {refused}");
+
+            let (status, refused_run) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/agent-runs"), serde_json::json!({
+                "harness": "managed",
+                "agent_task_id": task_id,
+            })).await;
+            assert_eq!(status, StatusCode::CONFLICT, "an older controller cannot bypass the hold by creating a Run: {refused_run}");
+
+            let (status, released) = post_json_as(&app, Some(&alice), &format!("{task_path}/execution-release"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{released}");
+            assert_eq!(released["execution_release"], "released");
+            let (status, claimed) = post_json_as(&app, Some(&alice), &format!("{task_path}/claim"), serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "a released task is claimable: {claimed}");
+        }
+
         /// REQ-ECI-001: a deployment pin names the deployment by its real UUID.
         /// That makes a valid Full Pin tag 65 characters, so the form guard
         /// must accept it (create and the human PATCH path) and still refuse a

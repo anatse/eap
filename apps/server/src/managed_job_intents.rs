@@ -207,7 +207,9 @@ fn lease_sql(job_created_rule: &str, pick: &str) -> String {
                    COALESCE(intent.start_not_before, intent.created_at) AS queued_since, intent.created_at
               FROM managed_job_intent intent
               JOIN agent_task task ON task.id = intent.task_id
-             WHERE (intent.lease_expires_at IS NULL OR intent.lease_expires_at <= now())
+             WHERE task.execution_release = 'released'
+               AND (task.repository_change_id IS NULL OR EXISTS (SELECT 1 FROM repository_change rc WHERE rc.id = task.repository_change_id AND rc.execution_release = 'released'))
+               AND (intent.lease_expires_at IS NULL OR intent.lease_expires_at <= now())
                AND NOT EXISTS (SELECT 1 FROM managed_task_recovery recovery
                                 WHERE recovery.task_id = task.id AND recovery.status <> 'confirmed')
                AND ((intent.state IN ('pending', 'run_created')
@@ -774,6 +776,8 @@ async fn undispatched_tasks(pool: &sqlx::PgPool, grace_seconds: i64, repo_ids: &
                 (task.spec_change_task_id IS NOT NULL OR task.merge_request_id IS NOT NULL) AS coding_ready
            FROM agent_task task
           WHERE task.status = 'open'
+            AND task.execution_release = 'released'
+            AND (task.repository_change_id IS NULL OR EXISTS (SELECT 1 FROM repository_change rc WHERE rc.id = task.repository_change_id AND rc.execution_release = 'released'))
             AND task.repo_id = ANY($2)
             AND task.updated_at < now() - make_interval(secs => $1)
             AND EXISTS (SELECT 1 FROM unnest(task.skill_tags) AS tag
@@ -797,6 +801,8 @@ async fn undispatched_repos(pool: &sqlx::PgPool, grace_seconds: i64) -> Result<V
     sqlx::query_scalar(
         "SELECT DISTINCT task.repo_id FROM agent_task task
           WHERE task.status = 'open'
+            AND task.execution_release = 'released'
+            AND (task.repository_change_id IS NULL OR EXISTS (SELECT 1 FROM repository_change rc WHERE rc.id = task.repository_change_id AND rc.execution_release = 'released'))
             AND task.updated_at < now() - make_interval(secs => $1)
             AND EXISTS (SELECT 1 FROM unnest(task.skill_tags) AS tag
                          WHERE lower(btrim(tag)) IN ('coding', 'explore', 'propose')
@@ -1666,7 +1672,9 @@ const LIST_DUE_RETRIES_SQL: &str = "SELECT retry.id, retry.intent_id, retry.repo
                 retry.active_time_remaining_seconds,
                 (SELECT intent.process FROM managed_job_intent intent WHERE intent.id = retry.intent_id) AS process
            FROM managed_job_retry retry
-          WHERE NOT EXISTS (SELECT 1 FROM managed_task_recovery recovery
+          WHERE NOT EXISTS (SELECT 1 FROM agent_task held WHERE held.id = retry.task_id AND (held.execution_release = 'held'
+                             OR EXISTS (SELECT 1 FROM repository_change rc WHERE rc.id = held.repository_change_id AND rc.execution_release = 'held')))
+            AND NOT EXISTS (SELECT 1 FROM managed_task_recovery recovery
                              WHERE recovery.task_id = retry.task_id AND recovery.status <> 'confirmed')
             AND ((retry.state IN ('reserved', 'run_created') AND (retry.not_before IS NULL OR retry.not_before <= now())
                  AND NOT EXISTS (SELECT 1 FROM agent_task task JOIN product_process_execution execution
@@ -3415,6 +3423,39 @@ mod managed_retry_tests {
         sqlx::query("UPDATE model_deployment_pause SET lifted_by = 'alice', lifted_at = now() WHERE deployment_catalog_entity_id = $1").bind(deployment).execute(&pool).await.unwrap();
         // Another test's sweep may have taken it first: a lease on the lifted intent is the same fact as "it was due".
         assert!(handed_out_within(&pool, intent_id, 10).await, "once the pause is lifted the same intent is due");
+    }
+
+    /// SDEL L1 (REQ-SDEL-005): a change-level hold keeps both an undispatched task and an existing pending intent away from
+    /// the controller; releasing the change makes both available without a second release.
+    #[tokio::test]
+    async fn a_change_hold_keeps_undispatched_tasks_and_pending_intents_away_from_the_controller() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let deployment = paused_deployment(&pool).await;
+        let repo_id = RepoId::generate();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
+            .bind(repo_id.as_uuid()).bind(format!("sdel-held-{repo_id}")).bind(format!("/tmp/sdel-held-{repo_id}")).execute(&pool).await.unwrap();
+        let change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO repository_change (id, repo_id, kind, status, execution_release) VALUES ($1, $2, 'operations', 'IN_PROGRESS', 'held')")
+            .bind(change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let undispatched = tasks.create(Uuid::new_v4(), repo_id, "held undispatched", "", AgentTaskPriority::Normal, "author", None, Some(change_id), &["coding".to_string()]).await.unwrap();
+        let with_intent = tasks.create(Uuid::new_v4(), repo_id, "held intent", "", AgentTaskPriority::Normal, "author", None, Some(change_id), &["coding".to_string()]).await.unwrap();
+        let intent_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO managed_job_intent
+                (id, repo_id, task_id, dedup_key, operation_key, profile_id, profile_version, attempt, state, selection_explanation, deployment_catalog_entity_id)
+             VALUES ($1, $2, $3, $4, $4, 'test-profile', 1, 1, 'pending', '{}', $5)",
+        ).bind(intent_id).bind(repo_id.as_uuid()).bind(with_intent.id).bind(format!("sdel-{intent_id}")).bind(deployment).execute(&pool).await.unwrap();
+
+        let offered = undispatched_tasks(&pool, 0, &[repo_id.as_uuid()]).await.unwrap();
+        assert!(!offered.iter().any(|task| task.task_id == undispatched.id), "a held task is not offered to the sweep");
+        assert!(!sweep_of_intents_profile(&pool, intent_id).await.contains(&intent_id), "a held intent is not leased");
+
+        tasks.release_execution_for_change(change_id, repo_id, "owner", "ready").await.unwrap();
+        sqlx::query("UPDATE model_deployment_pause SET lifted_by = 'alice', lifted_at = now() WHERE deployment_catalog_entity_id = $1").bind(deployment).execute(&pool).await.unwrap();
+        let offered = undispatched_tasks(&pool, 0, &[repo_id.as_uuid()]).await.unwrap();
+        assert!(offered.iter().any(|task| task.task_id == undispatched.id), "release makes the task dispatchable");
+        assert!(handed_out_within(&pool, intent_id, 10).await, "release makes the pending intent due");
     }
 
     /// The pause holds new work only: an intent whose Job already ran is reconciled to its terminal state during a pause.
