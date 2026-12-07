@@ -1035,7 +1035,7 @@ fn build_validation_job(spec: ValidationJobSpec<'_>) -> Result<Job, McpError> {
             let repository_cache = repo_id.to_string();
             pod_spec["initContainers"].as_array_mut().unwrap().insert(0, serde_json::json!({
                 "name": "validation-build-cache-setup",
-                "image": image,
+                "image": "docker.io/alpine/git:latest",
                 "command": ["sh", "-c", "mkdir -p \"/tmp/build-cache-root/$CACHE_REPO_ID\""],
                 "env": [{ "name": "CACHE_REPO_ID", "value": repository_cache }],
                 "securityContext": { "allowPrivilegeEscalation": false, "runAsNonRoot": true, "runAsUser": 1000, "capabilities": { "drop": ["ALL"] } },

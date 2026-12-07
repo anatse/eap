@@ -1131,7 +1131,17 @@ use super::*;
         // The breaker opens once more; a version of the deployment without the setting has no breaker, whatever the state says.
         sqlx::query("UPDATE model_deployment_breaker SET state = 'open', generation = generation + 1, cooldown_until = now() + interval '300 seconds', probe_request_key = NULL, probe_expires_at = NULL WHERE deployment_catalog_entity_id = $1").bind(deployment.id).execute(&pool).await?;
         state.model_catalog.new_version(deployment.id, 1, &body(false), "test-admin").await?;
-        let (status, admitted) = admit("setting-removed").await;
+        let updated_run_id = Uuid::new_v4();
+        state.agent_runs.create(metadata::NewAgentRun {
+            id: updated_run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None, repository_change_id: None, parent_run_id: None,
+            subject: "brk-agent".into(), token_kind: "agent".into(), harness: "test".into(), provider: Some("brk-provider".into()),
+            model_id: Some("test-model".into()), profile_id: None, profile_version: None, deployment_id: Some("brk-model".into()),
+            deployment_catalog_entity_id: Some(deployment.id), deployment_version: Some(2),
+            model_secret_store: Some("platform".into()), model_secret_name: Some("brk-key".into()), model_secret_version: Some(1),
+        }).await?;
+        let updated_grant = run_grant_as(&pool, "brk-agent", updated_run_id).await;
+        let (status, admitted) = post_json_as(&app, Some(&updated_grant), &format!("/repos/{}/agent-runs/{updated_run_id}/model-requests/admit", repo_id.as_uuid()),
+            serde_json::json!({"request_key":"setting-removed", "origin":"coding", "estimated_input_tokens":10})).await;
         assert_eq!(status, StatusCode::CREATED, "a version without the setting has no breaker: {admitted}");
         Ok(())
     }
