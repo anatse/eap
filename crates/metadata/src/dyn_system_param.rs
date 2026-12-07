@@ -18,6 +18,8 @@ pub const VALIDATION_OPERATOR_MAX_ACTIVE: &str = "validation.concurrent.operator
 pub const VALIDATION_AUTOMATIC_MAX_ACTIVE: &str = "validation.concurrent.automatic_max_active";
 /// Maximum validation executions dispatched at once across all server pods.
 pub const VALIDATION_DISPATCHER_MAX_ACTIVE: &str = "validation.concurrent.dispatcher_max_active";
+/// How long a validation dispatcher lease remains valid without renewal.
+pub const VALIDATION_DISPATCHER_LEASE_SECONDS: &str = "validation.dispatcher.lease_seconds";
 pub const VALIDATION_BUILD_PROFILES: &str = "validation.build_profiles";
 pub const AI_REVIEW_QUEUE_POLL_INTERVAL_SECONDS: &str = "ai_review.queue.poll_interval_seconds";
 pub const AI_REVIEW_QUEUE_STALE_RUN_SECONDS: &str = "ai_review.queue.stale_run_seconds";
@@ -34,6 +36,7 @@ pub const AI_REVIEW_QUEUE_RETRY_BASE_DEFAULT: i64 = 30;
 pub const AI_REVIEW_QUEUE_RETRY_MAX_DEFAULT: i64 = 900;
 pub const AI_REVIEW_DEPLOYMENT_SLOT_LEASE_DEFAULT: i64 = 660;
 pub const AI_REVIEW_RUN_MAX_DURATION_DEFAULT: i64 = 600;
+pub const VALIDATION_DISPATCHER_LEASE_DEFAULT_SECONDS: i32 = 90;
 
 /// The value type a parameter's editor and validation use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -149,6 +152,15 @@ pub const DYNAMIC_PARAMETERS: &[DynSystemParamDefinition] = &[
         default: DynParamDefault::Integer(3),
         minimum: Some(1),
         maximum: Some(8),
+    },
+    DynSystemParamDefinition {
+        key: VALIDATION_DISPATCHER_LEASE_SECONDS,
+        display_name: "Срок аренды validation dispatcher (секунды)",
+        description: "Сколько секунд validation execution остаётся закреплённым за dispatcher без продления lease. Значение перечитывается при каждом claim без перезапуска.",
+        kind: DynParamKind::Integer,
+        default: DynParamDefault::Integer(VALIDATION_DISPATCHER_LEASE_DEFAULT_SECONDS as i64),
+        minimum: Some(1),
+        maximum: Some(3600),
     },
     DynSystemParamDefinition {
         key: VALIDATION_BUILD_PROFILES,

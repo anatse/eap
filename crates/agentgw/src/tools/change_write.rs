@@ -459,9 +459,10 @@ impl AgentGateway {
         let ReservedValidation { validation_slot: _validation_slot, sandbox_profile, clone_url, commands, runner, services, reservation, execution_repository } =
             self.reserve_validation_execution(repo_id, &sha, image, command, subject, meta, selected_commands, check_context, &acceptance, true, false).await?;
         let execution_id = reservation.execution.id;
-        let lease = execution_repository.claim(execution_id, 90).await
+        let lease_seconds = validation_dispatcher_lease_seconds(&self.db_pool).await;
+        let lease = execution_repository.claim(execution_id, lease_seconds.into()).await
             .map_err(|error| McpError::internal_error(format!("failed to claim validation execution: {error}"), None))?
-            .ok_or_else(|| McpError::invalid_request("validation execution {execution_id} could not be claimed because it is active, terminal, or waiting for the cluster-wide dispatch slot; a queued execution remains durable", None))?;
+            .ok_or_else(|| McpError::invalid_request(format!("validation execution {execution_id} could not be claimed because it is active, terminal, or waiting for the cluster-wide dispatch slot; a queued execution remains durable"), None))?;
         let lease_token = lease.lease_token;
         let target_url = validation_target_url(repo_id, execution_id);
         if reservation.created
@@ -890,7 +891,8 @@ impl AgentGateway {
                     }
                 }
 
-                match repository.claim_next(90).await {
+                let lease_seconds = validation_dispatcher_lease_seconds(&gateway.db_pool).await;
+                match repository.claim_next(lease_seconds.into()).await {
                     Ok(Some(lease)) => {
                         let gateway = gateway.clone();
                         active.spawn(async move {
@@ -1015,6 +1017,15 @@ impl AgentGateway {
         ).await;
         Ok(())
     }
+}
+
+async fn validation_dispatcher_lease_seconds(pool: &sqlx::PgPool) -> i32 {
+    metadata::DynSystemParams::new(pool.clone())
+        .integer(
+            metadata::VALIDATION_DISPATCHER_LEASE_SECONDS,
+            metadata::VALIDATION_DISPATCHER_LEASE_DEFAULT_SECONDS,
+        )
+        .await
 }
 
 /// What `reserve_validation_execution` leaves behind: the durable reservation and what the Job will need.
