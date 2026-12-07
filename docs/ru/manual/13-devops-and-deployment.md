@@ -389,6 +389,25 @@ client и фронтенд согласованно.
 | Клиент Keycloak | `platform-bff` — конфиденциальный, PKCE S256, redirect `https://127.0.0.1:5173/oauth2/callback`; `platform-web` остался только как e2e-клиент набора `web/e2e` |
 | Переменные скрипта | `IAM_PROXY_PUBLIC_PORT`, `IAM_PROXY_SPA_UPSTREAM` (по умолчанию Vite dev `127.0.0.1:5174`), `IAM_PROXY_TLS_DIR` |
 
+**Операционное правило для Keycloak dev-stack (найдено живьём 2026-12-07):** под Keycloak переживает
+рестарты контейнера — H2-БД живёт в поде, а `--import-realm` импортирует **только в пустую БД**.
+Изменения в `keycloak/realm-export.json` сами по себе на живой realm **не попадают** (и конфигмап
+обновить недостаточно). Применять их на живом realm нужно partial-импортом:
+
+```sh
+TOK=$(curl -s http://127.0.0.1:8081/realms/master/protocol/openid-connect/token \
+  -d grant_type=password -d client_id=admin-cli -d username=admin -d password=admin \
+  | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4)
+python3 -c "import json; r=json.load(open('keycloak/realm-export.json')); \
+  p={k:r[k] for k in ('realm','enabled','clients','users','clientScopes','defaultDefaultClientScopes') if k in r}; \
+  p['policy']='OVERWRITE'; json.dump(p, open('/tmp/pi.json','w'))"
+curl -s -X POST http://127.0.0.1:8081/admin/realms/platform/partialImport \
+  -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' --data-binary @/tmp/pi.json
+```
+
+Пока realm-изменения не применены, вход показывает «Client not found» (клиента `platform-bff` нет
+в живом realm — его auto-recovery SPA честно подсвечивает).
+
 Машинные клиенты (MCP, PAT, git-over-HTTPS, workers) идут на бэкенд `:8080` напрямую и **не**
 через шлюз: MCP-клиенты — `https://127.0.0.1:8080/mcp` с PAT Bearer (старый путь через порт
 браузера перестаёт работать: шлюз strip'ает входящий `Authorization`). Реализация шлюза
