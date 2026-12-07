@@ -53,6 +53,12 @@ providers:
     extraAudiences:
     - platform-api
     issuerURL: http://127.0.0.1:8081/realms/platform
+    # Keycloak does not echo the nonce in the REFRESHED id_token, so nonce
+    # verification fails on every session refresh and kills the session
+    # (measured: "nonce verification failed" -> 401s on the user's pages).
+    # The keycloak-oidc provider's own converted config sets this; restoring
+    # it here. PKCE + the confidential client carry the replay protection.
+    insecureSkipNonce: true
     userIDClaim: email
   provider: keycloak-oidc
   scope: openid
