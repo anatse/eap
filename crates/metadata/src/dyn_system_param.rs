@@ -151,7 +151,7 @@ pub const DYNAMIC_PARAMETERS: &[DynSystemParamDefinition] = &[
         kind: DynParamKind::Integer,
         default: DynParamDefault::Integer(3),
         minimum: Some(1),
-        maximum: Some(i64::from(i32::MAX)),
+        maximum: Some(i32::MAX as i64),
     },
     DynSystemParamDefinition {
         key: VALIDATION_DISPATCHER_LEASE_SECONDS,

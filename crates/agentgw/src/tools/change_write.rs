@@ -985,10 +985,39 @@ impl AgentGateway {
         if let Err(error) = auth::pat::revoke(&self.db_pool, job_pat.id, &lease.subject).await {
             tracing::warn!(%error, pat_id = %job_pat.id, "failed to revoke dispatcher clone credential");
         }
-        let output = result.map_err(|error| {
-            tracing::error!(%error, execution_id = %lease.id, "validation execution remains leased for reconciliation");
-            error
-        })?;
+        let output = match result {
+            Ok(output) => output,
+            Err(error) => {
+                tracing::error!(%error, execution_id = %lease.id, "validation dispatcher execution failed");
+                let execution_repository = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone());
+                match execution_repository.get(lease.id).await {
+                    Ok(execution) => {
+                        let outcome = match execution.status.as_str() {
+                            "failed" => Some("job failed"),
+                            "timed_out" => Some("timed out"),
+                            "cancelled" => Some("cancelled"),
+                            _ => None,
+                        };
+                        if let Some(outcome) = outcome {
+                            let (status, conclusion) = validation_outcome_to_check(outcome);
+                            let details = serde_json::json!({
+                                "execution_id": lease.id,
+                                "outcome": outcome,
+                                "implementation_sha": sha.to_string(),
+                            });
+                            if let Err(check_error) = self.check_runs.upsert_check_run(
+                                lease.repo_id, &sha, &check_context, status, Some(conclusion), details,
+                                Some(&validation_target_url(lease.repo_id, lease.id)), &[],
+                            ).await {
+                                tracing::error!(%check_error, execution_id = %lease.id, "failed to persist terminal validation Check Run");
+                            }
+                        }
+                    }
+                    Err(read_error) => tracing::error!(%read_error, execution_id = %lease.id, "failed to read validation execution after dispatcher error"),
+                }
+                return Err(error);
+            }
+        };
         if runner_name == "jenkins" {
             let status = if output.succeeded { "succeeded" } else { "failed" };
             let _ = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone())
