@@ -31,7 +31,7 @@ use git::GitBackend;
 use metadata::{AgentTaskRepository, MergeRequestRepository};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 /// What adoption is read and applied against. Borrowed, so the server and the gateway pass
@@ -235,6 +235,15 @@ pub async fn preview_adoption(source: &AdoptionSourceCtx<'_>, system_id: Uuid, s
 
             let mut added = Vec::new();
             let mut edges = Vec::new();
+            // The plan states what adoption materializes: the imported snapshot's stored
+            // checkbox (`adopt`'s CASE reads `spec_change_task.done`), not the live
+            // agent-task progress `change.tasks` carries -- before adoption nothing is
+            // materialized, so that projection reads `false` for a checked source line.
+            let stored_done: HashMap<Uuid, bool> = checklist_rows(source, repository_change.spec_change_id)
+                .await
+                .into_iter()
+                .map(|row| (row.id, row.done))
+                .collect();
             for line_id in &bound_ids {
                 let Some(task) = change.task(*line_id) else { continue };
                 if !adopted_line_ids.contains(line_id) {
@@ -242,7 +251,7 @@ pub async fn preview_adoption(source: &AdoptionSourceCtx<'_>, system_id: Uuid, s
                         spec_change_task_id: task.id,
                         number: task.number.clone(),
                         text: task.text.clone(),
-                        done: task.done,
+                        done: task.id.as_ref().and_then(|id| HashMap::get(&stored_done, id)).copied().unwrap_or(task.done),
                         depends_on: task.fields.depends_on.clone(),
                     });
                 }
@@ -769,6 +778,7 @@ async fn merge_artifacts_divergent(source: &AdoptionSourceCtx<'_>, source_repo_i
 /// any non-cancelled task stays visible in both directions.
 #[derive(sqlx::FromRow)]
 struct ChecklistRow {
+    id: Uuid,
     section: Option<String>,
     number: Option<String>,
     text: String,
@@ -778,7 +788,7 @@ struct ChecklistRow {
 
 async fn checklist_rows(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid) -> Vec<ChecklistRow> {
     sqlx::query_as(
-        "SELECT sct.section, sct.number, sct.text, sct.done, \
+        "SELECT sct.id, sct.section, sct.number, sct.text, sct.done, \
                 (EXISTS (SELECT 1 FROM agent_task at WHERE at.spec_change_task_id = sct.id) \
                  AND NOT EXISTS (SELECT 1 FROM agent_task at WHERE at.spec_change_task_id = sct.id AND at.status <> 'cancelled')) AS retired \
          FROM spec_change_task sct \
