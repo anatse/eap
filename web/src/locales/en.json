@@ -1606,6 +1606,8 @@
     "active": "active",
     "archived": "archived",
     "change_origin": { "inherited": "Inherited", "line": "Line" },
+    "start_change": "Start change",
+    "starting_change": "Starting…",
     "change_counts": "{{deltas}} requirement changes · {{tasks}} tasks",
     "tasks_completed": "complete",
     "tasks_in_progress_short": "{{done}}/{{total}} tasks · in progress",

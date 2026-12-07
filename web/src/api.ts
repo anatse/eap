@@ -4095,8 +4095,8 @@ export async function listConversationSessions(repoId: string): Promise<Conversa
   return (await res.json()) as ConversationSessionInfo[];
 }
 
-export async function createConversationSession(repoId: string, options: { title?: string; mode?: "explore" | "intent"; client_key?: string; spec_sha?: string } = {}): Promise<ConversationSessionInfo> {
-  const res = await apiMutate(`/repos/${repoId}/conversations`, "POST", { title: options.title?.trim() || undefined, mode: options.mode, client_key: options.client_key, spec_sha: options.spec_sha });
+export async function createConversationSession(repoId: string, options: { title?: string; mode?: "explore" | "intent"; client_key?: string; spec_sha?: string; inherited_source?: { target_ref: string; source_ref: string; source_sha: string; source_path: string; source_change_id?: string } } = {}): Promise<ConversationSessionInfo> {
+  const res = await apiMutate(`/repos/${repoId}/conversations`, "POST", { title: options.title?.trim() || undefined, mode: options.mode, client_key: options.client_key, spec_sha: options.spec_sha, inherited_source: options.inherited_source });
   await expectOk(res, "POST conversation session");
   return (await res.json()) as ConversationSessionInfo;
 }
