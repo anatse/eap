@@ -6,7 +6,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::evidence;
+use crate::{DynSystemParams, VALIDATION_DISPATCHER_MAX_ACTIVE, evidence};
 
 /// Return the Kubernetes Job name assigned to one durable execution.
 pub fn validation_job_name(execution_id: Uuid) -> String {
@@ -282,7 +282,7 @@ impl PostgresValidationExecutionRepository {
         finish_existing(tx, existing, &input, &manifest_sha256).await
     }
 
-    /// Claim one known execution with compare-and-set semantics.
+    /// Claim one known execution under the cluster-wide validation dispatch limit.
     pub async fn claim(
         &self,
         id: Uuid,
@@ -290,6 +290,36 @@ impl PostgresValidationExecutionRepository {
     ) -> Result<Option<ValidationExecutionLease>> {
         if !(1..=3600).contains(&lease_seconds) {
             return Err(Error::InvalidInput("validation dispatcher lease must be 1 to 3600 seconds".into()));
+        }
+        let max_active = DynSystemParams::new(self.pool.clone())
+            .integer(VALIDATION_DISPATCHER_MAX_ACTIVE, 3)
+            .await;
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('validation-execution-dispatch', 0))")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let active_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM validation_execution WHERE status IN ('preparing', 'running', 'cancelling')",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        let row_state = sqlx::query_as::<_, (String, bool)>(
+            "SELECT status, COALESCE(lease_expires_at, '-infinity'::timestamptz) <= now() FROM validation_execution WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        let can_claim = match row_state {
+            Some((status, _)) if status == "queued" => active_count < i64::from(max_active),
+            Some((status, expired)) if matches!(status.as_str(), "preparing" | "running" | "cancelling") => expired,
+            _ => false,
+        };
+        if !can_claim {
+            tx.commit().await.map_err(db_error)?;
+            return Ok(None);
         }
         let lease_token = Uuid::new_v4();
         let row = sqlx::query_as::<_, LeaseRow>(
@@ -305,23 +335,40 @@ impl PostgresValidationExecutionRepository {
         .bind(id)
         .bind(lease_token)
         .bind(lease_seconds)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
         Ok(row.map(Into::into))
     }
 
     /// Atomically lease the oldest queued execution or reclaim an expired dispatcher lease.
+    /// The advisory transaction lock makes the global active-count check shared across server pods.
     pub async fn claim_next(&self, lease_seconds: i64) -> Result<Option<ValidationExecutionLease>> {
         if !(1..=3600).contains(&lease_seconds) {
             return Err(Error::InvalidInput("validation dispatcher lease must be 1 to 3600 seconds".into()));
         }
+        let max_active = DynSystemParams::new(self.pool.clone())
+            .integer(VALIDATION_DISPATCHER_MAX_ACTIVE, 3)
+            .await;
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('validation-execution-dispatch', 0))")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let active_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM validation_execution WHERE status IN ('preparing', 'running', 'cancelling')",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        let allow_queued = active_count < i64::from(max_active);
         let lease_token = Uuid::new_v4();
         let row = sqlx::query_as::<_, LeaseRow>(
             "WITH candidate AS ( \
                  SELECT id FROM validation_execution \
-                 WHERE status = 'queued' OR (status IN ('preparing', 'running', 'cancelling') AND COALESCE(lease_expires_at, '-infinity'::timestamptz) <= now()) \
-                 ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1 \
+                 WHERE (status = 'queued' AND $3) OR (status IN ('preparing', 'running', 'cancelling') AND COALESCE(lease_expires_at, '-infinity'::timestamptz) <= now()) \
+                 ORDER BY CASE WHEN status = 'queued' THEN 1 ELSE 0 END, created_at, id FOR UPDATE SKIP LOCKED LIMIT 1 \
              ) \
              UPDATE validation_execution AS execution SET \
                  status = CASE WHEN execution.status = 'queued' THEN 'preparing' ELSE execution.status END, \
@@ -334,9 +381,11 @@ impl PostgresValidationExecutionRepository {
         )
         .bind(lease_token)
         .bind(lease_seconds)
-        .fetch_optional(&self.pool)
+        .bind(allow_queued)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
         Ok(row.map(Into::into))
     }
 

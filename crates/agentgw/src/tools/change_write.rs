@@ -459,9 +459,10 @@ impl AgentGateway {
         let ReservedValidation { validation_slot: _validation_slot, sandbox_profile, clone_url, commands, runner, services, reservation, execution_repository } =
             self.reserve_validation_execution(repo_id, &sha, image, command, subject, meta, selected_commands, check_context, &acceptance, true, false).await?;
         let execution_id = reservation.execution.id;
-        let lease = execution_repository.claim(execution_id, 90).await
+        let lease_seconds = validation_dispatcher_lease_seconds(&self.db_pool).await;
+        let lease = execution_repository.claim(execution_id, lease_seconds.into()).await
             .map_err(|error| McpError::internal_error(format!("failed to claim validation execution: {error}"), None))?
-            .ok_or_else(|| McpError::invalid_request("validation execution is already active or terminal; no duplicate Job was started", None))?;
+            .ok_or_else(|| McpError::invalid_request(format!("validation execution {execution_id} could not be claimed because it is active, terminal, or waiting for the cluster-wide dispatch slot; a queued execution remains durable"), None))?;
         let lease_token = lease.lease_token;
         let target_url = validation_target_url(repo_id, execution_id);
         if reservation.created
@@ -882,17 +883,52 @@ impl AgentGateway {
         let gateway = self.clone();
         tokio::spawn(async move {
             let repository = metadata::PostgresValidationExecutionRepository::new(gateway.db_pool.clone());
+            let mut active = tokio::task::JoinSet::new();
             loop {
-                match repository.claim_next(90).await {
+                while let Some(result) = active.try_join_next() {
+                    if let Err(error) = result {
+                        tracing::error!(%error, "durable validation dispatcher task panicked");
+                    }
+                }
+
+                let lease_seconds = validation_dispatcher_lease_seconds(&gateway.db_pool).await;
+                match repository.claim_next(lease_seconds.into()).await {
                     Ok(Some(lease)) => {
-                        if let Err(error) = gateway.dispatch_validation_execution(lease).await {
-                            tracing::error!(%error, "durable validation dispatcher attempt failed; lease expiry permits reconciliation");
+                        let gateway = gateway.clone();
+                        active.spawn(async move {
+                            if let Err(error) = gateway.dispatch_validation_execution(lease).await {
+                                tracing::error!(%error, "durable validation dispatcher attempt failed; lease expiry permits reconciliation");
+                            }
+                        });
+                    }
+                    Ok(None) => {
+                        if active.is_empty() {
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        } else {
+                            tokio::select! {
+                                joined = active.join_next() => {
+                                    if let Some(Err(error)) = joined {
+                                        tracing::error!(%error, "durable validation dispatcher task panicked");
+                                    }
+                                }
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                            }
                         }
                     }
-                    Ok(None) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
                     Err(error) => {
                         tracing::error!(%error, "durable validation dispatcher could not claim work");
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        if active.is_empty() {
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        } else {
+                            tokio::select! {
+                                joined = active.join_next() => {
+                                    if let Some(Err(error)) = joined {
+                                        tracing::error!(%error, "durable validation dispatcher task panicked");
+                                    }
+                                }
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                            }
+                        }
                     }
                 }
             }
@@ -919,6 +955,18 @@ impl AgentGateway {
         ).map_err(|error| McpError::internal_error(format!("invalid persisted validation services: {error}"), None))?;
         let sha = common::Oid::new(lease.implementation_sha.clone())
             .map_err(|error| McpError::internal_error(format!("invalid persisted validation SHA: {error}"), None))?;
+        if let Err(error) = self.check_runs.upsert_check_run(
+            lease.repo_id,
+            &sha,
+            &check_context,
+            CheckStatus::InProgress,
+            None,
+            serde_json::json!({"execution_id": lease.id, "stage": "dispatching", "implementation_sha": sha.to_string()}),
+            Some(&validation_target_url(lease.repo_id, lease.id)),
+            &[],
+        ).await {
+            tracing::error!(%error, execution_id = %lease.id, "failed to persist validation Check Run progress");
+        }
         let job_pat = auth::pat::create_agent_scoped(
             &self.db_pool,
             &lease.subject,
@@ -949,10 +997,39 @@ impl AgentGateway {
         if let Err(error) = auth::pat::revoke(&self.db_pool, job_pat.id, &lease.subject).await {
             tracing::warn!(%error, pat_id = %job_pat.id, "failed to revoke dispatcher clone credential");
         }
-        let output = result.map_err(|error| {
-            tracing::error!(%error, execution_id = %lease.id, "validation execution remains leased for reconciliation");
-            error
-        })?;
+        let output = match result {
+            Ok(output) => output,
+            Err(error) => {
+                tracing::error!(%error, execution_id = %lease.id, "validation dispatcher execution failed");
+                let execution_repository = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone());
+                match execution_repository.get(lease.id).await {
+                    Ok(execution) => {
+                        let outcome = match execution.status.as_str() {
+                            "failed" => Some("job failed"),
+                            "timed_out" => Some("timed out"),
+                            "cancelled" => Some("cancelled"),
+                            _ => None,
+                        };
+                        if let Some(outcome) = outcome {
+                            let (status, conclusion) = validation_outcome_to_check(outcome);
+                            let details = serde_json::json!({
+                                "execution_id": lease.id,
+                                "outcome": outcome,
+                                "implementation_sha": sha.to_string(),
+                            });
+                            if let Err(check_error) = self.check_runs.upsert_check_run(
+                                lease.repo_id, &sha, &check_context, status, Some(conclusion), details,
+                                Some(&validation_target_url(lease.repo_id, lease.id)), &[],
+                            ).await {
+                                tracing::error!(%check_error, execution_id = %lease.id, "failed to persist terminal validation Check Run");
+                            }
+                        }
+                    }
+                    Err(read_error) => tracing::error!(%read_error, execution_id = %lease.id, "failed to read validation execution after dispatcher error"),
+                }
+                return Err(error);
+            }
+        };
         if runner_name == "jenkins" {
             let status = if output.succeeded { "succeeded" } else { "failed" };
             let _ = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone())
@@ -981,6 +1058,15 @@ impl AgentGateway {
         ).await;
         Ok(())
     }
+}
+
+async fn validation_dispatcher_lease_seconds(pool: &sqlx::PgPool) -> i32 {
+    metadata::DynSystemParams::new(pool.clone())
+        .integer(
+            metadata::VALIDATION_DISPATCHER_LEASE_SECONDS,
+            metadata::VALIDATION_DISPATCHER_LEASE_DEFAULT_SECONDS,
+        )
+        .await
 }
 
 /// What `reserve_validation_execution` leaves behind: the durable reservation and what the Job will need.
