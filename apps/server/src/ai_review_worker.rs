@@ -319,6 +319,30 @@ pub(crate) async fn drain_one(
             .await
             .map_err(|error| Error::Other(format!("failed to mark AI review dry-run running: {error}")))?;
     }
+    let mr = deps.merge_requests.get(run.mr_id).await?;
+    if mr.target_repo_id != run.repo_id || mr.source_repo_id != run.repo_id {
+        return cancel(
+            deps,
+            &run,
+            "the run's merge request belongs to another repository",
+        )
+        .await;
+    }
+    if is_dry_run {
+        let base = match common::Oid::new(run.base_sha.clone()) {
+            Ok(oid) => oid,
+            Err(error) => return fail(deps, &run, &format!("the saved base SHA is invalid: {error}")).await,
+        };
+        let head = match common::Oid::new(run.head_sha.clone()) {
+            Ok(oid) => oid,
+            Err(error) => return fail(deps, &run, &format!("the saved head SHA is invalid: {error}")).await,
+        };
+        let diff = match deps.git_backend.diff_tree(mr.target_repo_id, base, head, git::DiffBudget::default()).await {
+            Ok(diff) => diff,
+            Err(error) => return fail(deps, &run, &format!("the saved diff cannot be read: {error}")).await,
+        };
+        return drain_managed_process(deps, &run, &mr, &diff, settings).await;
+    }
     let Some(rule) = deps.runs.get_rule(run.repo_id).await? else {
         return cancel(deps, &run, "the repository has no AI review rule").await;
     };
@@ -339,33 +363,6 @@ pub(crate) async fn drain_one(
             )
             .await;
         }
-    }
-    let mr = deps.merge_requests.get(run.mr_id).await?;
-    if mr.target_repo_id != run.repo_id || mr.source_repo_id != run.repo_id {
-        return cancel(
-            deps,
-            &run,
-            "the run's merge request belongs to another repository",
-        )
-        .await;
-    }
-    if is_dry_run {
-        if rule.trigger_mode != AiReviewTriggerMode::Tags {
-            return cancel(deps, &run, "managed dry-run requires tag-based review").await;
-        }
-        let base = match common::Oid::new(run.base_sha.clone()) {
-            Ok(oid) => oid,
-            Err(error) => return fail(deps, &run, &format!("the saved base SHA is invalid: {error}")).await,
-        };
-        let head = match common::Oid::new(run.head_sha.clone()) {
-            Ok(oid) => oid,
-            Err(error) => return fail(deps, &run, &format!("the saved head SHA is invalid: {error}")).await,
-        };
-        let diff = match deps.git_backend.diff_tree(mr.target_repo_id, base, head, git::DiffBudget::default()).await {
-            Ok(diff) => diff,
-            Err(error) => return fail(deps, &run, &format!("the saved diff cannot be read: {error}")).await,
-        };
-        return drain_managed_process(deps, &run, &mr, &diff, settings).await;
     }
     if mr.status != MergeRequestStatus::Open {
         return cancel(deps, &run, "the merge request is not open").await;

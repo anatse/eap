@@ -935,12 +935,6 @@ pub async fn start_ai_review_dry_run(
         Ok(repo) => repo,
         Err(error) => return error_response(error),
     };
-    let rules = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
-    match rules.get_rule(repo_id).await {
-        Ok(Some(rule)) if rule.enabled && rule.trigger_mode == AiReviewTriggerMode::Tags => {}
-        Ok(_) => return error_response(Error::Conflict("managed tag-based AI review must be enabled for dry-run".to_owned())),
-        Err(error) => return error_response(error),
-    }
     let process = match rules.get_process_version(process_id, body.process_version).await {
         Ok(Some(process)) => process,
         Ok(None) => return (StatusCode::NOT_FOUND, "the requested AI review process version does not exist").into_response(),
