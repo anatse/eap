@@ -879,24 +879,28 @@ impl AgentGateway {
         if STARTED.swap(true, Ordering::AcqRel) {
             return;
         }
-        let gateway = self.clone();
-        tokio::spawn(async move {
-            let repository = metadata::PostgresValidationExecutionRepository::new(gateway.db_pool.clone());
-            loop {
-                match repository.claim_next(90).await {
-                    Ok(Some(lease)) => {
-                        if let Err(error) = gateway.dispatch_validation_execution(lease).await {
-                            tracing::error!(%error, "durable validation dispatcher attempt failed; lease expiry permits reconciliation");
+        // Dynamic per-principal validation quotas top out at eight. Multiple claimers let
+        // independent durable executions use those reserved slots instead of serializing Jobs.
+        for _ in 0..8 {
+            let gateway = self.clone();
+            tokio::spawn(async move {
+                let repository = metadata::PostgresValidationExecutionRepository::new(gateway.db_pool.clone());
+                loop {
+                    match repository.claim_next(90).await {
+                        Ok(Some(lease)) => {
+                            if let Err(error) = gateway.dispatch_validation_execution(lease).await {
+                                tracing::error!(%error, "durable validation dispatcher attempt failed; lease expiry permits reconciliation");
+                            }
+                        }
+                        Ok(None) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+                        Err(error) => {
+                            tracing::error!(%error, "durable validation dispatcher could not claim work");
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                         }
                     }
-                    Ok(None) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
-                    Err(error) => {
-                        tracing::error!(%error, "durable validation dispatcher could not claim work");
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     pub(crate) async fn dispatch_validation_execution(
