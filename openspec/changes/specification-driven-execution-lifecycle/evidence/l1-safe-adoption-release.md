@@ -39,7 +39,7 @@
 | `metadata::migration_default_release_preserves_existing_dispatch_limits` | default released would unblock blocked/cancelled/held-change tasks | ok |
 | `server::a_hold_does_not_cancel_an_existing_run_and_release_needs_a_person` | hold cancelled the Run or an agent could release | ok |
 | `server::concurrent_claims_on_a_released_task_leave_exactly_one_winner` | both claimants won | exactly one 200, one 409 |
-| `agent-controller::a_lost_claim_cancels_the_run` (existing) | — | a lost claim cancels its Run, no duplicate |
+| `agent-controller::losing_the_claim_race_cancels_the_created_run_and_is_a_claim_conflict` (existing) | — | a lost claim cancels its own Run before any Job or model call; exactly one claim wins |
 
 Команды: `cargo test --locked -p metadata adoption_holds_the_change`,
 `cargo test --locked -p metadata release_is_idempotent`,
@@ -64,6 +64,34 @@
 - Migration не делает безусловный backfill `released`: старые строки — `NULL`; default только для
   новых строк.
 
+## Concurrent Run semantics (Owner Decision 2026-12-07, Option 1)
+
+Требуемая гарантия — отсутствие дублирующего исполнения, а не отсутствие записи о
+проигранной попытке диспетчеризации. Порядок create Run → claim → submit и компенсация
+проигранного claim сохраняются; новый unique index и смена порядка не вводятся.
+
+- Ровно один claim успешен: `concurrent_claims_on_a_released_task_leave_exactly_one_winner`.
+- Проигравший Run отменяется с outcome `claim_conflict` (`cancel_agent_run`;
+  `losing_the_claim_race_cancels_the_created_run_and_is_a_claim_conflict`).
+- `adapter.submit` не вызывается: `reconcile_managed_intents` завершает проход через
+  `block_intent_on_claim_conflict` + `continue` до submit. Worker Job не создаётся,
+  model calls отсутствуют, инженерных side effects нет.
+- Ledger сохраняет достоверную историю: отменённый Run видим с outcome `claim_conflict`.
+
+Crash consistency. Исполнение запускается только из записей диспетчеризации
+(`managed_job_intent`, `managed_job_retry`, recovery), и `adapter.submit` вызывается
+исключительно после успешной подготовки и claim; сама строка `agent_run` ни одним путём
+в Job не превращается. Отменённый Run терминален (переход отклоняется: run already
+terminal), а Run, оставшийся `created` после сбоя, не имеет ни intent-lease, ни Job, ни
+опубликованного checkpoint для continuation. Повторный проход после рестарта идёт через
+`prepare_managed_run`: на своём уже взятом claim он явно отказывается создавать второй Run
+(`the_controller_does_not_classify_its_own_task_claim_as_a_claim_conflict`), на чужом даёт
+`ClaimConflict` без Run (`a_task_that_is_already_taken_gets_no_run_and_is_reported_as_a_claim_conflict`).
+
+Performance classification. `claim_conflict` до submit — dispatch contention, а не
+неудачное инженерное исполнение; такие Run не считаются начавшими инженерную работу
+(для будущего Managed Agent Effectiveness Audit; analytics не меняется).
+
 ## Acceptance mapping
 
 | L1 criterion | Evidence |
@@ -72,7 +100,7 @@
 | release проверяется на sweep и claim/run boundary | lease/undispatched filters + claim SQL + create-run validation |
 | повторная adoption сохраняет hold | metadata test |
 | pending intents не обходят release | due-intent lease filter + server test |
-| concurrent release/claim не создаёт дублирующий Run | claim CAS + release is idempotent UPDATE; covered by existing claim-race tests plus metadata release test |
+| concurrent release/claim не даёт дублирующего исполнения (лишняя запись отменённого Run допустима) | claim CAS + release is idempotent UPDATE; compensation in `prepare_managed_run`; covered by existing claim-race tests plus metadata release test |
 | released tasks становятся eligible после DAG | release only changes hold; existing dependency gate remains |
 | Strict auto-release / Standard hold | contract fixed; implementation L3 (3.3) |
 | migration не разблокирует blocked/cancelled/invalid | defaults `released` only for historical rows; no status rewrite |
