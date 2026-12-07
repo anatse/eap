@@ -184,7 +184,12 @@ impl AgentGateway {
         // which only fetches it for the status transition) so every branch
         // -- allow included -- sees the same resolved globs the baseline
         // decision would have.
-        let repo_id = self.agent_runs.get(agent_run_id).await.map_err(Self::map_agent_run_error)?.repo_id;
+        let run = self.agent_runs.get(agent_run_id).await.map_err(Self::map_agent_run_error)?;
+        let repo_id = run.repo_id;
+        let task_tags = match run.agent_task_id {
+            Some(task_id) => self.agent_tasks.get(task_id).await.map(|task| task.skill_tags).unwrap_or_default(),
+            None => Vec::new(),
+        };
         observe_changed_paths(&mut facts, paths);
         if let Some(target_ref) = target_ref {
             let rules = self
@@ -198,8 +203,22 @@ impl AgentGateway {
         facts.contains_binary |= contains_binary;
         facts.changes_permission_mode |= changes_permission_mode;
         let decision = self.apply_agent_run_path_policy(metadata::evaluate_risk(&facts), repo_id).await;
+        let autonomy = metadata::agent_autonomy_policy::resolve_for(
+            &self.db_pool,
+            repo_id,
+            &task_tags,
+            metadata::AutonomyMode::StrictControl,
+            false,
+        )
+        .await
+        .unwrap_or(metadata::ResolvedAutonomyPolicy {
+            mode: metadata::AutonomyMode::StrictControl,
+            source: metadata::AutonomySource::Default,
+            source_org_path: None,
+            mandatory: false,
+        });
 
-        let (initial_verdict, initial_reason) = if !decision.allow {
+        let (mut initial_verdict, mut initial_reason) = if !decision.allow {
             if decision.risk_class > baseline.risk_class {
                 ("escalate", "concrete change facts increased the minimum risk; human decision required".to_string())
             } else {
@@ -215,6 +234,17 @@ impl AgentGateway {
         } else {
             ("allow", "the run risk policy allows this action for the observed facts".to_string())
         };
+        // S4 REQ-AAU-002: Standard Engineering Autonomy may prepare the
+        // change in an approved branch without a human gate. The risk facts
+        // and risk class stay exactly as evaluated; this only removes the
+        // intermediate approval for the preparation actions.
+        if matches!(initial_verdict, "human_gate" | "escalate")
+            && autonomy.mode == metadata::AutonomyMode::StandardEngineeringAutonomy
+            && standard_autonomy_allows_preparation(tool, &facts)
+        {
+            initial_verdict = "allow";
+            initial_reason = "standard engineering autonomy allows preparing this change; the risk facts remain for review and merge".to_string();
+        }
 
         let facts_json = serde_json::to_value(&facts)
             .map_err(|error| McpError::internal_error(format!("failed to serialize policy facts: {error}"), None))?;
@@ -465,6 +495,16 @@ impl AgentGateway {
     }
 }
 
+/// The actions Standard Engineering Autonomy may prepare without an
+/// intermediate human gate. Merge, protected refs, permission changes and
+/// deletions keep the strict behaviour.
+fn standard_autonomy_allows_preparation(tool: &str, facts: &metadata::RiskFacts) -> bool {
+    matches!(tool, "propose_file_change" | "create_merge_request")
+        && !facts.protected_branch
+        && !facts.changes_permission_mode
+        && !facts.contains_deletion
+}
+
 #[cfg(test)]
 mod approval_lineage_tests {
     use super::approved_by_for_run;
@@ -530,4 +570,31 @@ mod approval_lineage_tests {
             "a changed operation still needs its own approval"
         );
     }
+    /// REQ-AAU-002: Standard autonomy may prepare auth/dependency changes in
+    /// an approved branch, but merge, protected refs, permission changes and
+    /// deletions keep the strict behaviour.
+    #[test]
+    fn standard_autonomy_allows_preparation_but_not_merge_protected_or_permissions() {
+        let facts = metadata::RiskFacts {
+            repository_count: 1, file_count: 2, sensitive_path_count: 1,
+            changes_security: true, changes_infrastructure: false, changes_public_api: false,
+            changes_shared_dependency: true, protected_branch: false, required_check_count: 0,
+            required_check_contexts: Vec::new(), contains_deletion: false, contains_binary: false,
+            changes_permission_mode: false,
+        };
+        assert!(super::standard_autonomy_allows_preparation("propose_file_change", &facts));
+        assert!(super::standard_autonomy_allows_preparation("create_merge_request", &facts));
+        assert!(!super::standard_autonomy_allows_preparation("merge_merge_request", &facts));
+
+        let mut protected = facts.clone();
+        protected.protected_branch = true;
+        assert!(!super::standard_autonomy_allows_preparation("propose_file_change", &protected));
+        let mut permissions = facts.clone();
+        permissions.changes_permission_mode = true;
+        assert!(!super::standard_autonomy_allows_preparation("propose_file_change", &permissions));
+        let mut deletion = facts;
+        deletion.contains_deletion = true;
+        assert!(!super::standard_autonomy_allows_preparation("propose_file_change", &deletion));
+    }
+
 }
