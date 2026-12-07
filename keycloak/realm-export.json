@@ -46,7 +46,9 @@
       ]
     }
   ],
-  "defaultDefaultClientScopes": ["platform-api-audience"],
+  "defaultDefaultClientScopes": [
+    "platform-api-audience"
+  ],
   "clients": [
     {
       "clientId": "platform-server",
@@ -59,7 +61,9 @@
       "directAccessGrantsEnabled": false,
       "redirectUris": [],
       "webOrigins": [],
-      "defaultClientScopes": ["platform-api-audience"]
+      "defaultClientScopes": [
+        "platform-api-audience"
+      ]
     },
     {
       "clientId": "platform-web",
@@ -69,9 +73,22 @@
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": false,
-      "redirectUris": ["http://127.0.0.1:5173/*", "http://localhost:5173/*", "https://127.0.0.1:5173/*", "https://localhost:5173/*"],
-      "webOrigins": ["http://127.0.0.1:5173", "http://localhost:5173", "https://127.0.0.1:5173", "https://localhost:5173"],
-      "defaultClientScopes": ["platform-api-audience", "basic"],
+      "redirectUris": [
+        "http://127.0.0.1:5173/*",
+        "http://localhost:5173/*",
+        "https://127.0.0.1:5173/*",
+        "https://localhost:5173/*"
+      ],
+      "webOrigins": [
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "https://127.0.0.1:5173",
+        "https://localhost:5173"
+      ],
+      "defaultClientScopes": [
+        "platform-api-audience",
+        "basic"
+      ],
       "attributes": {
         "pkce.code.challenge.method": "S256"
       }
@@ -91,8 +108,16 @@
         "https://127.0.0.1:5173/oauth2/callback",
         "https://127.0.0.1:4443/oauth2/callback"
       ],
-      "webOrigins": ["http://127.0.0.1:4180", "http://127.0.0.1:5173", "https://127.0.0.1:5173", "https://127.0.0.1:4443"],
-      "defaultClientScopes": ["platform-api-audience", "basic"],
+      "webOrigins": [
+        "http://127.0.0.1:4180",
+        "http://127.0.0.1:5173",
+        "https://127.0.0.1:5173",
+        "https://127.0.0.1:4443"
+      ],
+      "defaultClientScopes": [
+        "platform-api-audience",
+        "basic"
+      ],
       "attributes": {
         "pkce.code.challenge.method": "S256"
       },
@@ -120,7 +145,11 @@
       "enabled": true,
       "serviceAccountClientId": "platform-server",
       "clientRoles": {
-        "realm-management": ["view-users", "query-users", "query-groups"]
+        "realm-management": [
+          "view-users",
+          "query-users",
+          "query-groups"
+        ]
       }
     },
     {
@@ -140,5 +169,7 @@
         }
       ]
     }
-  ]
+  ],
+  "ssoSessionIdleTimeout": 43200,
+  "ssoSessionMaxLifespan": 604800
 }
