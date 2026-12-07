@@ -176,6 +176,13 @@ impl AgentGateway {
         };
         let mut facts: RiskFacts = serde_json::from_value(facts_json)
             .map_err(|error| McpError::internal_error(format!("stored Agent Run policy facts are invalid: {error}"), None))?;
+        let baseline_mode = baseline_json
+            .get("autonomy_mode")
+            .and_then(serde_json::Value::as_str)
+            .and_then(metadata::AutonomyMode::parse)
+            // A run created before S4 stays Strict rather than silently
+            // gaining Standard on a later policy change.
+            .unwrap_or(metadata::AutonomyMode::StrictControl);
         let baseline: RiskDecision = serde_json::from_value(baseline_json)
             .map_err(|error| McpError::internal_error(format!("stored Agent Run policy decision is invalid: {error}"), None))?;
         // `repo-scoped-agent-path-policy` (REQ-AEP-002): the repo/org
@@ -203,7 +210,7 @@ impl AgentGateway {
         facts.contains_binary |= contains_binary;
         facts.changes_permission_mode |= changes_permission_mode;
         let decision = self.apply_agent_run_path_policy(metadata::evaluate_risk(&facts), repo_id).await;
-        let autonomy = metadata::agent_autonomy_policy::resolve_for(
+        let current_autonomy = metadata::agent_autonomy_policy::resolve_for(
             &self.db_pool,
             repo_id,
             &task_tags,
@@ -217,6 +224,16 @@ impl AgentGateway {
             source_org_path: None,
             mandatory: false,
         });
+        // The run's starting mode is the floor: a later Strict->Standard
+        // change cannot expand it. Current mandatory/task tightening does
+        // apply immediately (current_autonomy is Strict).
+        let autonomy_mode = if baseline_mode == metadata::AutonomyMode::StrictControl
+            || current_autonomy.mode == metadata::AutonomyMode::StrictControl
+        {
+            metadata::AutonomyMode::StrictControl
+        } else {
+            metadata::AutonomyMode::StandardEngineeringAutonomy
+        };
 
         let (mut initial_verdict, mut initial_reason) = if !decision.allow {
             if decision.risk_class > baseline.risk_class {
@@ -239,8 +256,8 @@ impl AgentGateway {
         // and risk class stay exactly as evaluated; this only removes the
         // intermediate approval for the preparation actions.
         if matches!(initial_verdict, "human_gate" | "escalate")
-            && autonomy.mode == metadata::AutonomyMode::StandardEngineeringAutonomy
-            && standard_autonomy_allows_preparation(tool, &facts)
+            && autonomy_mode == metadata::AutonomyMode::StandardEngineeringAutonomy
+            && standard_autonomy_allows_preparation(tool, &facts, paths, &decision.allowed_path_globs)
         {
             initial_verdict = "allow";
             initial_reason = "standard engineering autonomy allows preparing this change; the risk facts remain for review and merge".to_string();
@@ -498,11 +515,14 @@ impl AgentGateway {
 /// The actions Standard Engineering Autonomy may prepare without an
 /// intermediate human gate. Merge, protected refs, permission changes and
 /// deletions keep the strict behaviour.
-fn standard_autonomy_allows_preparation(tool: &str, facts: &metadata::RiskFacts) -> bool {
+fn standard_autonomy_allows_preparation(tool: &str, facts: &metadata::RiskFacts, paths: &[String], allowed_path_globs: &[String]) -> bool {
     matches!(tool, "propose_file_change" | "create_merge_request")
+        && facts.sensitive_path_count == 0
+        && !facts.changes_infrastructure
         && !facts.protected_branch
         && !facts.changes_permission_mode
         && !facts.contains_deletion
+        && (paths.is_empty() || allowed_path_globs.is_empty() || paths.iter().all(|path| allowed_path_globs.iter().any(|glob| path_glob_matches(path, glob))))
 }
 
 #[cfg(test)]
@@ -576,25 +596,34 @@ mod approval_lineage_tests {
     #[test]
     fn standard_autonomy_allows_preparation_but_not_merge_protected_or_permissions() {
         let facts = metadata::RiskFacts {
-            repository_count: 1, file_count: 2, sensitive_path_count: 1,
+            repository_count: 1, file_count: 2, sensitive_path_count: 0,
             changes_security: true, changes_infrastructure: false, changes_public_api: false,
             changes_shared_dependency: true, protected_branch: false, required_check_count: 0,
             required_check_contexts: Vec::new(), contains_deletion: false, contains_binary: false,
             changes_permission_mode: false,
         };
-        assert!(super::standard_autonomy_allows_preparation("propose_file_change", &facts));
-        assert!(super::standard_autonomy_allows_preparation("create_merge_request", &facts));
-        assert!(!super::standard_autonomy_allows_preparation("merge_merge_request", &facts));
+        let paths = vec!["src/auth/session.rs".to_string(), "Cargo.lock".to_string()];
+        let globs = vec!["src/**".to_string(), "Cargo.lock".to_string()];
+        assert!(super::standard_autonomy_allows_preparation("propose_file_change", &facts, &paths, &globs));
+        assert!(super::standard_autonomy_allows_preparation("create_merge_request", &facts, &paths, &globs));
+        assert!(!super::standard_autonomy_allows_preparation("merge_merge_request", &facts, &paths, &globs));
+        assert!(!super::standard_autonomy_allows_preparation("propose_file_change", &facts, &["docs/readme.md".into()], &globs), "out of scope");
 
         let mut protected = facts.clone();
         protected.protected_branch = true;
-        assert!(!super::standard_autonomy_allows_preparation("propose_file_change", &protected));
+        assert!(!super::standard_autonomy_allows_preparation("propose_file_change", &protected, &paths, &globs));
         let mut permissions = facts.clone();
         permissions.changes_permission_mode = true;
-        assert!(!super::standard_autonomy_allows_preparation("propose_file_change", &permissions));
+        assert!(!super::standard_autonomy_allows_preparation("propose_file_change", &permissions, &paths, &globs));
+        let mut sensitive = facts.clone();
+        sensitive.sensitive_path_count = 1;
+        assert!(!super::standard_autonomy_allows_preparation("propose_file_change", &sensitive, &paths, &globs));
+        let mut infra = facts.clone();
+        infra.changes_infrastructure = true;
+        assert!(!super::standard_autonomy_allows_preparation("propose_file_change", &infra, &paths, &globs));
         let mut deletion = facts;
         deletion.contains_deletion = true;
-        assert!(!super::standard_autonomy_allows_preparation("propose_file_change", &deletion));
+        assert!(!super::standard_autonomy_allows_preparation("propose_file_change", &deletion, &paths, &globs));
     }
 
 }

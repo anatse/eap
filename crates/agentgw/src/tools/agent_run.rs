@@ -463,8 +463,15 @@ impl AgentGateway {
         let policy_decision_id = Uuid::new_v4();
         let facts_json = serde_json::to_value(&risk_facts)
             .map_err(|error| McpError::internal_error(format!("failed to serialize risk facts: {error}"), None))?;
-        let decision_json = serde_json::to_value(&risk_decision)
+        let mut decision_json = serde_json::to_value(&risk_decision)
             .map_err(|error| McpError::internal_error(format!("failed to serialize risk decision: {error}"), None))?;
+        // S4 REQ-AAU-001: pin the mode the run started under. A later
+        // Strict->Standard change must not expand this run's powers.
+        if let Ok(policy) = metadata::agent_autonomy_policy::resolve_for(
+            &self.db_pool, run.repo_id, &task_tags, metadata::AutonomyMode::StrictControl, false,
+        ).await {
+            decision_json["autonomy_mode"] = serde_json::json!(policy.mode.as_str());
+        }
         if let Err(error) = sqlx::query(
             "INSERT INTO agent_run_policy_decision (id, agent_run_id, policy_version, risk_class, facts, decision) VALUES ($1, $2, $3, $4, $5, $6)",
         )
