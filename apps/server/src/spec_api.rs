@@ -1796,7 +1796,7 @@ pub async fn get_spec_changes(State(state): State<AppState>, headers: HeaderMap,
     }
 }
 
-async fn parse_line_changes(state: &AppState, repo_id: RepoId, sha: &common::Oid) -> Result<Vec<spec::ParsedChangeInput>, Box<Response>> {
+pub(crate) async fn parse_line_changes(state: &AppState, repo_id: RepoId, sha: &common::Oid) -> Result<Vec<spec::ParsedChangeInput>, Box<Response>> {
     let entries = state.git_backend.list_tree(repo_id, sha.clone(), "openspec/changes").await
         .map_err(|error| { tracing::error!(%error, %repo_id, %sha, "failed to read selected OpenSpec changes"); (StatusCode::INTERNAL_SERVER_ERROR, "failed to read selected OpenSpec changes").into_response() })?
         .unwrap_or_default();

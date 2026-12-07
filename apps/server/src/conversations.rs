@@ -246,7 +246,7 @@ pub async fn create_session(
         let proposal_path = format!("{}proposal.md", source.source_path);
         if state
             .git_backend
-            .read_blob_at_path(RepoId::new(repo_id), source_sha, &proposal_path)
+            .read_blob_at_path(RepoId::new(repo_id), source_sha.clone(), &proposal_path)
             .await
             .map_err(error_response)?
             .is_none()
@@ -254,6 +254,55 @@ pub async fn create_session(
             return Err((
                 StatusCode::NOT_FOUND,
                 "inherited change proposal was not found at the pinned source",
+            )
+                .into_response());
+        }
+        let slug = source
+            .source_path
+            .strip_prefix("openspec/changes/")
+            .and_then(|path| path.strip_suffix('/'))
+            .filter(|slug| !slug.is_empty() && !slug.contains('/'))
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "source_path must name one OpenSpec change directory",
+                )
+                    .into_response()
+            })?;
+        let selected_changes = crate::spec_api::parse_line_changes(
+            &state,
+            RepoId::new(repo_id),
+            &source_sha,
+        )
+        .await
+        .map_err(|response| *response)?;
+        let default_branch = state
+            .git_backend
+            .resolve_head(RepoId::new(repo_id))
+            .await
+            .map_err(error_response)?
+            .ok_or_else(|| {
+                (StatusCode::CONFLICT, "repository has no default branch").into_response()
+            })?;
+        let default_sha = crate::browse::resolve_ref(
+            state.git_backend.as_ref(),
+            RepoId::new(repo_id),
+            &format!("refs/heads/{}", default_branch.trim_start_matches("refs/heads/")),
+        )
+        .await?;
+        let default_changes = crate::spec_api::parse_line_changes(
+            &state,
+            RepoId::new(repo_id),
+            &default_sha,
+        )
+        .await
+        .map_err(|response| *response)?;
+        let source_change = selected_changes.iter().find(|change| change.slug == slug);
+        let inherited_change = default_changes.iter().find(|change| change.slug == slug);
+        if source_change.is_none() || source_change != inherited_change {
+            return Err((
+                StatusCode::CONFLICT,
+                "selected change is not identical to a change in the default catalog",
             )
                 .into_response());
         }
