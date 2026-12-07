@@ -16,6 +16,8 @@ use sqlx::PgPool;
 pub const VALIDATION_OPERATOR_MAX_ACTIVE: &str = "validation.concurrent.operator_max_active";
 /// How many automatic (`agent/validate`) validation executions one principal may run at once.
 pub const VALIDATION_AUTOMATIC_MAX_ACTIVE: &str = "validation.concurrent.automatic_max_active";
+/// Maximum validation executions dispatched at once across all server pods.
+pub const VALIDATION_DISPATCHER_MAX_ACTIVE: &str = "validation.concurrent.dispatcher_max_active";
 pub const VALIDATION_BUILD_PROFILES: &str = "validation.build_profiles";
 pub const AI_REVIEW_QUEUE_POLL_INTERVAL_SECONDS: &str = "ai_review.queue.poll_interval_seconds";
 pub const AI_REVIEW_QUEUE_STALE_RUN_SECONDS: &str = "ai_review.queue.stale_run_seconds";
@@ -134,6 +136,15 @@ pub const DYNAMIC_PARAMETERS: &[DynSystemParamDefinition] = &[
         key: VALIDATION_AUTOMATIC_MAX_ACTIVE,
         display_name: "Parallel automatic validations",
         description: "How many automatic agent/validate executions of one principal may run at once. The next reservation reads it; no restart.",
+        kind: DynParamKind::Integer,
+        default: DynParamDefault::Integer(3),
+        minimum: Some(1),
+        maximum: Some(8),
+    },
+    DynSystemParamDefinition {
+        key: VALIDATION_DISPATCHER_MAX_ACTIVE,
+        display_name: "Глобальный параллелизм validation",
+        description: "Максимум одновременно выполняемых validation Jobs во всём кластере, общий для всех POD. Диспетчер применяет лимит через PostgreSQL; квоты на principal остаются отдельным ограничением. Значение перечитывается при каждом claim без перезапуска.",
         kind: DynParamKind::Integer,
         default: DynParamDefault::Integer(3),
         minimum: Some(1),

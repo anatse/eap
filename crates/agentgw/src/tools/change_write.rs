@@ -461,7 +461,7 @@ impl AgentGateway {
         let execution_id = reservation.execution.id;
         let lease = execution_repository.claim(execution_id, 90).await
             .map_err(|error| McpError::internal_error(format!("failed to claim validation execution: {error}"), None))?
-            .ok_or_else(|| McpError::invalid_request("validation execution is already active or terminal; no duplicate Job was started", None))?;
+            .ok_or_else(|| McpError::invalid_request("validation execution {execution_id} could not be claimed because it is active, terminal, or waiting for the cluster-wide dispatch slot; a queued execution remains durable", None))?;
         let lease_token = lease.lease_token;
         let target_url = validation_target_url(repo_id, execution_id);
         if reservation.created
@@ -879,28 +879,58 @@ impl AgentGateway {
         if STARTED.swap(true, Ordering::AcqRel) {
             return;
         }
-        // Dynamic per-principal validation quotas top out at eight. Multiple claimers let
-        // independent durable executions use those reserved slots instead of serializing Jobs.
-        for _ in 0..8 {
-            let gateway = self.clone();
-            tokio::spawn(async move {
-                let repository = metadata::PostgresValidationExecutionRepository::new(gateway.db_pool.clone());
-                loop {
-                    match repository.claim_next(90).await {
-                        Ok(Some(lease)) => {
+        let gateway = self.clone();
+        tokio::spawn(async move {
+            let repository = metadata::PostgresValidationExecutionRepository::new(gateway.db_pool.clone());
+            let mut active = tokio::task::JoinSet::new();
+            loop {
+                while let Some(result) = active.try_join_next() {
+                    if let Err(error) = result {
+                        tracing::error!(%error, "durable validation dispatcher task panicked");
+                    }
+                }
+
+                match repository.claim_next(90).await {
+                    Ok(Some(lease)) => {
+                        let gateway = gateway.clone();
+                        active.spawn(async move {
                             if let Err(error) = gateway.dispatch_validation_execution(lease).await {
                                 tracing::error!(%error, "durable validation dispatcher attempt failed; lease expiry permits reconciliation");
                             }
+                        });
+                    }
+                    Ok(None) => {
+                        if active.is_empty() {
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        } else {
+                            tokio::select! {
+                                joined = active.join_next() => {
+                                    if let Some(Err(error)) = joined {
+                                        tracing::error!(%error, "durable validation dispatcher task panicked");
+                                    }
+                                }
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                            }
                         }
-                        Ok(None) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
-                        Err(error) => {
-                            tracing::error!(%error, "durable validation dispatcher could not claim work");
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "durable validation dispatcher could not claim work");
+                        if active.is_empty() {
                             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        } else {
+                            tokio::select! {
+                                joined = active.join_next() => {
+                                    if let Some(Err(error)) = joined {
+                                        tracing::error!(%error, "durable validation dispatcher task panicked");
+                                    }
+                                }
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                            }
                         }
                     }
                 }
-            });
-        }
+            }
+        });
     }
 
     pub(crate) async fn dispatch_validation_execution(
