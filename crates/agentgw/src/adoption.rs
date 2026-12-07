@@ -778,7 +778,7 @@ struct ChecklistRow {
 
 async fn checklist_rows(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid) -> Vec<ChecklistRow> {
     sqlx::query_as(
-        "SELECT sct.section, sct.number, sct.text, sct.done, \
+        "SELECT sct.id, sct.section, sct.number, sct.text, sct.done, \
                 (EXISTS (SELECT 1 FROM agent_task at WHERE at.spec_change_task_id = sct.id) \
                  AND NOT EXISTS (SELECT 1 FROM agent_task at WHERE at.spec_change_task_id = sct.id AND at.status <> 'cancelled')) AS retired \
          FROM spec_change_task sct \
