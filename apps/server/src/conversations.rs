@@ -269,13 +269,10 @@ pub async fn create_session(
                 )
                     .into_response()
             })?;
-        let selected_changes = crate::spec_api::parse_line_changes(
-            &state,
-            RepoId::new(repo_id),
-            &source_sha,
-        )
-        .await
-        .map_err(|response| *response)?;
+        let selected_changes =
+            crate::spec_api::parse_line_changes(&state, RepoId::new(repo_id), &source_sha)
+                .await
+                .map_err(|response| *response)?;
         let default_branch = state
             .git_backend
             .resolve_head(RepoId::new(repo_id))
@@ -287,16 +284,16 @@ pub async fn create_session(
         let default_sha = crate::browse::resolve_ref(
             state.git_backend.as_ref(),
             RepoId::new(repo_id),
-            &format!("refs/heads/{}", default_branch.trim_start_matches("refs/heads/")),
+            &format!(
+                "refs/heads/{}",
+                default_branch.trim_start_matches("refs/heads/")
+            ),
         )
         .await?;
-        let default_changes = crate::spec_api::parse_line_changes(
-            &state,
-            RepoId::new(repo_id),
-            &default_sha,
-        )
-        .await
-        .map_err(|response| *response)?;
+        let default_changes =
+            crate::spec_api::parse_line_changes(&state, RepoId::new(repo_id), &default_sha)
+                .await
+                .map_err(|response| *response)?;
         let source_change = selected_changes.iter().find(|change| change.slug == slug);
         let inherited_change = default_changes.iter().find(|change| change.slug == slug);
         if source_change.is_none() || source_change != inherited_change {
@@ -329,13 +326,17 @@ pub async fn create_session(
     }
     .map_err(error_response)?;
     if let Some((source, target_sha)) = inherited_source {
+        let source_context = format!(
+            "Продолжай из унаследованного OpenSpec-каталога `{}` по `{}` @ `{}`. Создай новый change для `{}`; считай исходные документы входом, но не переноси задачи, approvals, evidence, workspace или статусы.",
+            source.source_path, source.source_ref, source.source_sha, source.target_ref,
+        );
         state
             .conversations
             .append_event(NewConversationEvent {
                 session_id: session.id,
                 client_event_id: "inherited-source:v1".to_string(),
                 kind: "provenance".to_string(),
-                actor_subject: claims.subject,
+                actor_subject: claims.subject.clone(),
                 payload: serde_json::json!({
                     "action": "inherited_source_pinned",
                     "target_ref": source.target_ref,
@@ -346,6 +347,17 @@ pub async fn create_session(
                     "source_path": source.source_path,
                     "source_change_id": source.source_change_id,
                 }),
+            })
+            .await
+            .map_err(error_response)?;
+        state
+            .conversations
+            .append_event(NewConversationEvent {
+                session_id: session.id,
+                client_event_id: "inherited-source-context:v1".to_string(),
+                kind: "message".to_string(),
+                actor_subject: claims.subject,
+                payload: serde_json::json!({ "text": source_context }),
             })
             .await
             .map_err(error_response)?;
