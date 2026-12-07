@@ -45,13 +45,21 @@ Wait for `migrate`, `vault-init` and `seed` to exit with status 0. The published
 
 ## Sign in and review
 
-Open http://127.0.0.1:5173 and sign in as `demo` with `Demo-Password-1!`. Open **Repositories**, select `demo/sample-service`, and choose **Merge requests** to inspect the seeded health-check change.
+> **This release's compose bundle does not ship the IAM gateway yet.** The browser-facing sign-in flow described below (server-side tokens via the `iam-proxy` gateway, capability `browser-session-bff`) is deployed in the k8s dev-stack; wiring the gateway into this compose bundle is a tracked follow-up. See the deployment manual (RU), chapter 13, section "IAM-шлюз (iam-proxy)".
 
-To clone over SSH, add your public key under **SSH keys** and copy the clone command from the `demo/hello-world` repository page. The SSH endpoint is `127.0.0.1:2233`. For HTTP cloning, create a personal access token and use it as the password when Git prompts.
+Open **https://127.0.0.1:5173** and sign in as `demo` with `Demo-Password-1!`. The browser-facing port is the IAM gateway (`iam-proxy`, oauth2-proxy in the k8s dev-stack): it performs the Keycloak OIDC flow server-side, keeps the access token in an HttpOnly session cookie, and injects `Authorization: Bearer` into `/api/*` requests -- the browser never sees a token, and identity comes from the backend (`GET /api/me`). The gateway is a swappable BFF implementation, not a hard dependency.
+
+Open **Repositories**, select `demo/sample-service`, and choose **Merge requests** to inspect the seeded health-check change.
+
+To clone over SSH, add your public key under **SSH keys** and copy the clone command from the `demo/hello-world` repository page. The SSH endpoint is `127.0.0.1:2233`. For HTTP cloning, create a personal access token and use it as the password when Git prompts -- machine clients (git, MCP, curl) talk to the backend on `127.0.0.1:8080` directly and must not go through the gateway port.
 
 ```sh
 git clone http://127.0.0.1:8080/demo/hello-world.git
 ```
+
+MCP clients use `https://127.0.0.1:8080/mcp` with a PAT Bearer token -- pointing them at the browser-facing port stops working by design (the gateway strips client-supplied Authorization headers).
+
+If sign-in misbehaves after stand iterations (stale cookies), clear cookies for `127.0.0.1` in the browser once; sessions refresh automatically (cookie_refresh is deliberately shorter than the Keycloak access token lifespan) and any API 401 redirects to sign-in and back to the same page.
 
 ## Troubleshooting and optional configuration
 
