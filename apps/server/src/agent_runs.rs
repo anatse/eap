@@ -1229,26 +1229,7 @@ pub async fn list_pending_agent_run_policy_evaluations(
 async fn approval_continuation(
     state: &AppState,
     run: &AgentRun,
-    approval_id: Uuid,
 ) -> Result<ApprovalContinuationResponse, Error> {
-    let stored: Option<(serde_json::Value,)> = sqlx::query_as(
-        "SELECT data FROM agent_run_event \
-         WHERE run_id = $1 AND event = 'approval_continuation' AND data->>'approval_id' = $2 \
-         ORDER BY seq DESC LIMIT 1",
-    )
-    .bind(run.id)
-    .bind(approval_id.to_string())
-    .fetch_optional(&state.db_pool)
-    .await
-    .map_err(|error| Error::Other(format!("failed to read approval continuation: {error}")))?;
-    if let Some((data,)) = stored {
-        return Ok(ApprovalContinuationResponse {
-            status: data.get("status").and_then(serde_json::Value::as_str).unwrap_or("blocked").to_owned(),
-            reason: data.get("reason").and_then(serde_json::Value::as_str).map(str::to_owned),
-            checkpoint_id: data.get("checkpoint_id").and_then(serde_json::Value::as_str).and_then(|id| Uuid::parse_str(id).ok()),
-        });
-    }
-
     let blocked = |reason: String| ApprovalContinuationResponse {
         status: "blocked".to_owned(),
         reason: Some(reason),
@@ -1338,21 +1319,6 @@ async fn approval_continuation(
             checkpoint_id: Some(checkpoint_id),
         });
     }
-    let event = crate::events::AgentCheckpointRecovery {
-        repo_id: run.repo_id.as_uuid().to_string(),
-        run_id: run.id.to_string(),
-        checkpoint_id: checkpoint_id.to_string(),
-    };
-    let payload = serde_json::to_value(event).map_err(|error| Error::Other(error.to_string()))?;
-    crate::outbox::record_event(
-        &state.db_pool,
-        run.repo_id.as_uuid(),
-        crate::events::AGENT_CHECKPOINT_RECOVERY_TOPIC,
-        &format!("{}:{}", run.id, checkpoint_id),
-        &payload,
-    )
-    .await
-    .map_err(|error| Error::Other(format!("failed to request checkpoint recovery: {error}")))?;
     Ok(ApprovalContinuationResponse {
         status: "requested".to_owned(),
         reason: None,
@@ -1360,8 +1326,13 @@ async fn approval_continuation(
     })
 }
 
-async fn record_approval_continuation(
-    state: &AppState,
+/// Persist the continuation outcome and, when requested, the existing
+/// checkpoint-recovery outbox event in the same transaction as the approval.
+/// A crash therefore leaves either both or neither; a retry of the approval
+/// finds the durable event and does not request a second recovery.
+async fn persist_approval_continuation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: RepoId,
     run_id: Uuid,
     approval_id: Uuid,
     continuation: &ApprovalContinuationResponse,
@@ -1378,10 +1349,51 @@ async fn record_approval_continuation(
     )
     .bind(run_id)
     .bind(&data)
-    .execute(&state.db_pool)
+    .execute(&mut **tx)
     .await
     .map_err(|error| Error::Other(format!("failed to record approval continuation: {error}")))?;
+    if continuation.status == "requested"
+        && let Some(checkpoint_id) = continuation.checkpoint_id
+    {
+        let event = crate::events::AgentCheckpointRecovery {
+            repo_id: repo_id.as_uuid().to_string(),
+            run_id: run_id.to_string(),
+            checkpoint_id: checkpoint_id.to_string(),
+        };
+        let payload = serde_json::to_value(event).map_err(|error| Error::Other(error.to_string()))?;
+        crate::outbox::record_event(
+            &mut **tx,
+            repo_id.as_uuid(),
+            crate::events::AGENT_CHECKPOINT_RECOVERY_TOPIC,
+            &format!("{run_id}:{checkpoint_id}"),
+            &payload,
+        )
+        .await
+        .map_err(|error| Error::Other(format!("failed to request checkpoint recovery: {error}")))?;
+    }
     Ok(())
+}
+
+async fn stored_approval_continuation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_id: Uuid,
+    approval_id: Uuid,
+) -> Result<Option<ApprovalContinuationResponse>, Error> {
+    let stored: Option<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT data FROM agent_run_event \
+         WHERE run_id = $1 AND event = 'approval_continuation' AND data->>'approval_id' = $2 \
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(run_id)
+    .bind(approval_id.to_string())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| Error::Other(format!("failed to read approval continuation: {error}")))?;
+    Ok(stored.map(|(data,)| ApprovalContinuationResponse {
+        status: data.get("status").and_then(serde_json::Value::as_str).unwrap_or("blocked").to_owned(),
+        reason: data.get("reason").and_then(serde_json::Value::as_str).map(str::to_owned),
+        checkpoint_id: data.get("checkpoint_id").and_then(serde_json::Value::as_str).and_then(|id| Uuid::parse_str(id).ok()),
+    }))
 }
 
 pub async fn approve_agent_run_policy(
@@ -1437,7 +1449,15 @@ pub async fn approve_agent_run_policy(
     if facts_hash.is_empty() {
         return (StatusCode::CONFLICT, "policy evaluation predates approval hashing and cannot be approved safely").into_response();
     }
-    if let Err(error) = sqlx::query(
+    let continuation = match approval_continuation(&state, &run).await {
+        Ok(continuation) => continuation,
+        Err(error) => return error_response(error),
+    };
+    let mut tx = match state.db_pool.begin().await {
+        Ok(tx) => tx,
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    };
+    let inserted = match sqlx::query(
         "INSERT INTO agent_run_policy_approval
              (agent_run_id, policy_evaluation_id, action, risk_class, facts_hash, approved_by, approver_kind, reason)
          VALUES ($1, $2, $3, $4, $5, $6, 'human', $7)
@@ -1450,30 +1470,70 @@ pub async fn approve_agent_run_policy(
     .bind(&facts_hash)
     .bind(&claims.subject)
     .bind(&request.reason)
-    .execute(&state.db_pool)
+    .execute(&mut *tx)
     .await
     {
-        return error_response(Error::Other(format!("failed to persist policy approval: {error}")));
-    }
-    let approval: (Uuid, String, String, String, String, Option<String>, chrono::DateTime<chrono::Utc>) = match sqlx::query_as(
-        "SELECT id, action, risk_class, approved_by, approver_kind, reason, created_at
-         FROM agent_run_policy_approval
-         WHERE agent_run_id = $1 AND policy_evaluation_id = $2",
-    )
-    .bind(run_id)
-    .bind(evaluation_id)
-    .fetch_one(&state.db_pool)
-    .await
-    {
-        Ok(approval) => approval,
-        Err(error) => return error_response(Error::Other(format!("failed to read persisted policy approval: {error}"))),
+        Ok(result) => result,
+        Err(error) => return error_response(Error::Other(format!("failed to persist policy approval: {error}"))),
     };
-    let continuation = match approval_continuation(&state, &run, evaluation_id).await {
-        Ok(continuation) => continuation,
-        Err(error) => return error_response(error),
+    let approval: (Uuid, String, String, String, String, Option<String>, chrono::DateTime<chrono::Utc>) = if inserted.rows_affected() == 0 {
+        // A concurrent or repeated approval: serialize on the existing row,
+        // then return the continuation it already durably recorded.
+        let approval = match sqlx::query_as::<_, (Uuid, String, String, String, String, Option<String>, chrono::DateTime<chrono::Utc>)>(
+            "SELECT id, action, risk_class, approved_by, approver_kind, reason, created_at
+             FROM agent_run_policy_approval
+             WHERE agent_run_id = $1 AND policy_evaluation_id = $2 FOR UPDATE",
+        )
+        .bind(run_id)
+        .bind(evaluation_id)
+        .fetch_one(&mut *tx)
+        .await
+        {
+            Ok(approval) => approval,
+            Err(error) => return error_response(Error::Other(format!("failed to read persisted policy approval: {error}"))),
+        };
+        match stored_approval_continuation(&mut tx, run_id, approval.0).await {
+            Ok(Some(stored)) => {
+                if let Err(error) = tx.commit().await {
+                    return error_response(Error::Other(error.to_string()));
+                }
+                return Json(AgentRunPolicyApprovalResponse {
+                    approval_id: approval.0,
+                    repo_id: id,
+                    run_id,
+                    policy_evaluation_id: evaluation_id,
+                    action: approval.1,
+                    risk_class: approval.2,
+                    approved_by: approval.3,
+                    approver_kind: approval.4,
+                    reason: approval.5,
+                    created_at: approval.6,
+                    continuation: stored,
+                }).into_response();
+            }
+            Ok(None) => approval,
+            Err(error) => return error_response(error),
+        }
+    } else {
+        match sqlx::query_as::<_, (Uuid, String, String, String, String, Option<String>, chrono::DateTime<chrono::Utc>)>(
+            "SELECT id, action, risk_class, approved_by, approver_kind, reason, created_at
+             FROM agent_run_policy_approval
+             WHERE agent_run_id = $1 AND policy_evaluation_id = $2",
+        )
+        .bind(run_id)
+        .bind(evaluation_id)
+        .fetch_one(&mut *tx)
+        .await
+        {
+            Ok(approval) => approval,
+            Err(error) => return error_response(Error::Other(format!("failed to read persisted policy approval: {error}"))),
+        }
     };
-    if let Err(error) = record_approval_continuation(&state, run_id, evaluation_id, &continuation).await {
+    if let Err(error) = persist_approval_continuation(&mut tx, repo_id, run_id, approval.0, &continuation).await {
         return error_response(error);
+    }
+    if let Err(error) = tx.commit().await {
+        return error_response(Error::Other(error.to_string()));
     }
     Json(AgentRunPolicyApprovalResponse {
         approval_id: approval.0,

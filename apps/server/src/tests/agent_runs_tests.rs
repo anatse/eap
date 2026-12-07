@@ -1264,20 +1264,65 @@ async fn a_human_approval_requests_the_existing_checkpoint_recovery_once() {
     sqlx::query("INSERT INTO agent_checkpoint (id, run_id, task_id, schema_version, state, manifest, manifest_hash, expires_at) VALUES ($1, $2, $3, 1, 'PUBLISHED', '{\"task_prompt\":\"continue\"}', 'h', now() + interval '1 hour')")
         .bind(Uuid::new_v4()).bind(run_id).bind(task_id).execute(&pool).await.unwrap();
 
-    let app = build_app(state);
+    let app = build_app(state.clone());
     let human = authenticated_as(&pool, "s2-human").await;
     let path = format!("/repos/{}/agent-runs/{run_id}/policy-approvals", repo_id.as_uuid());
-    let (status, first) = post_json_as(&app, Some(&human), &path, serde_json::json!({"policy_evaluation_id": evaluation_id})).await;
-    assert_eq!(status, StatusCode::OK, "{first}");
-    assert_eq!(first["continuation"]["status"], "requested", "{first}");
+    let request = serde_json::json!({"policy_evaluation_id": evaluation_id});
+    let agent = run_grant_as(&pool, "s2-agent", run_id).await;
+    let (status, refused) = post_json_as(&app, Some(&agent), &path, request.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "an agent cannot approve its own gate: {refused}");
+    let (first, second) = tokio::join!(
+        post_json_as(&app, Some(&human), &path, request.clone()),
+        post_json_as(&app, Some(&human), &path, request.clone()),
+    );
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    assert_eq!(second.0, StatusCode::OK, "{}", second.1);
+    assert_eq!(first.1["continuation"]["status"], "requested", "{}", first.1);
+    assert_eq!(second.1["continuation"]["status"], "requested", "{}", second.1);
     let once: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE topic = 'agent-checkpoint-recovery' AND event_key LIKE $1")
         .bind(format!("{run_id}:%")).fetch_one(&pool).await.unwrap();
-    assert_eq!(once, 1, "exactly one recovery intent");
+    assert_eq!(once, 1, "two concurrent approvals request exactly one recovery intent");
 
-    let (status, again) = post_json_as(&app, Some(&human), &path, serde_json::json!({"policy_evaluation_id": evaluation_id})).await;
+    let (status, again) = post_json_as(&app, Some(&human), &path, request).await;
     assert_eq!(status, StatusCode::OK, "{again}");
     assert_eq!(again["continuation"]["status"], "requested", "{again}");
     let twice: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE topic = 'agent-checkpoint-recovery' AND event_key LIKE $1")
         .bind(format!("{run_id}:%")).fetch_one(&pool).await.unwrap();
     assert_eq!(twice, 1, "a repeated approval does not request a second continuation");
+
+    // AC-08: the pinned deployment version changed after the Run was created.
+    sqlx::query("UPDATE catalog_entity SET current_version = 2 WHERE id = $1").bind(deployment_id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 2, '{\"enabled\": true}', 'test')").bind(deployment_id).execute(&pool).await.unwrap();
+    let (task_id, run_id, evaluation_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    state.agent_tasks.create(task_id, repo_id, "S2 changed task", "work", metadata::AgentTaskPriority::Normal, "s2-agent", None, None, &[]).await.unwrap();
+    sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, subject, token_kind, harness, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, status) VALUES ($1, $2, $3, 's2-agent', 'agent', 'test', $4, 1, 's2-model', $5, 1, 'platform', 's2-key', 1, 'waiting_human')")
+        .bind(run_id).bind(repo_id.as_uuid()).bind(task_id).bind(profile_id.to_string()).bind(deployment_id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO agent_run_policy_evaluation (id, agent_run_id, action, verdict, policy_version, risk_class, facts, decision, reason, requested_paths, facts_hash) VALUES ($1, $2, 'propose_file_change', 'human_gate', 'v1', 'HIGH', '{}', '{}', 'needs approval', '{}', 'hash-2')")
+        .bind(evaluation_id).bind(run_id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO agent_checkpoint (id, run_id, task_id, schema_version, state, manifest, manifest_hash, expires_at) VALUES ($1, $2, $3, 1, 'PUBLISHED', '{\"task_prompt\":\"continue\"}', 'h', now() + interval '1 hour')")
+        .bind(Uuid::new_v4()).bind(run_id).bind(task_id).execute(&pool).await.unwrap();
+    let (status, blocked) = post_json_as(&app, Some(&human), &format!("/repos/{}/agent-runs/{run_id}/policy-approvals", repo_id.as_uuid()), serde_json::json!({"policy_evaluation_id": evaluation_id})).await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+    assert_eq!(blocked["continuation"]["status"], "blocked", "{blocked}");
+    assert!(blocked["continuation"]["reason"].as_str().unwrap_or_default().contains("changed"), "{blocked}");
+
+    // AC-09: the pinned deployment's existing token window is exhausted.
+    let budget_deployment = Uuid::new_v4();
+    sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, 'deployment', $3, 1, 'test')")
+        .bind(budget_deployment).bind(org_id.as_uuid()).bind(format!("s2-budget-{}", Uuid::new_v4().simple())).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 1, '{\"enabled\":true,\"token_limit\":10,\"token_window_seconds\":3600,\"max_output_tokens\":5}', 'test')").bind(budget_deployment).execute(&pool).await.unwrap();
+    let (task_id, run_id, evaluation_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    state.agent_tasks.create(task_id, repo_id, "S2 budget task", "work", metadata::AgentTaskPriority::Normal, "s2-agent", None, None, &[]).await.unwrap();
+    sqlx::query("INSERT INTO agent_run (id, repo_id, agent_task_id, subject, token_kind, harness, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, status) VALUES ($1, $2, $3, 's2-agent', 'agent', 'test', $4, 1, 's2-budget', $5, 1, 'platform', 's2-key', 1, 'waiting_human')")
+        .bind(run_id).bind(repo_id.as_uuid()).bind(task_id).bind(profile_id.to_string()).bind(budget_deployment).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO deployment_token_usage_event (deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, input_tokens, output_tokens, is_unknown, request_state, request_outcome) VALUES ($1, $2, $3, 'used-all', 'coding', 10, 0, false, 'known', 'success')")
+        .bind(budget_deployment).bind(repo_id.as_uuid()).bind(run_id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO agent_run_policy_evaluation (id, agent_run_id, action, verdict, policy_version, risk_class, facts, decision, reason, requested_paths, facts_hash) VALUES ($1, $2, 'propose_file_change', 'human_gate', 'v1', 'HIGH', '{}', '{}', 'needs approval', '{}', 'hash-3')")
+        .bind(evaluation_id).bind(run_id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO agent_checkpoint (id, run_id, task_id, schema_version, state, manifest, manifest_hash, expires_at) VALUES ($1, $2, $3, 1, 'PUBLISHED', '{\"task_prompt\":\"continue\"}', 'h', now() + interval '1 hour')")
+        .bind(Uuid::new_v4()).bind(run_id).bind(task_id).execute(&pool).await.unwrap();
+    let (status, budget) = post_json_as(&app, Some(&human), &format!("/repos/{}/agent-runs/{run_id}/policy-approvals", repo_id.as_uuid()), serde_json::json!({"policy_evaluation_id": evaluation_id})).await;
+    assert_eq!(status, StatusCode::OK, "{budget}");
+    assert_eq!(budget["continuation"]["status"], "blocked", "{budget}");
+    assert!(budget["continuation"]["reason"].as_str().unwrap_or_default().contains("budget"), "{budget}");
 }
