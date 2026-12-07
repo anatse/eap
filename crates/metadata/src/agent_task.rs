@@ -707,8 +707,10 @@ pub fn validate_start_not_before(at: DateTime<Utc>, now: DateTime<Utc>) -> Resul
     Ok(())
 }
 
+type ClaimConflictRow = (String, Option<String>, String, String);
+
 async fn claim_conflict_reason(pool: &PgPool, id: Uuid, actor: &str, action: &str) -> Error {
-    let row: sqlx::Result<Option<(String, Option<String>, String, String)>> = sqlx::query_as(
+    let row: sqlx::Result<Option<ClaimConflictRow>> = sqlx::query_as(
         "SELECT task.status, task.claimed_by, COALESCE(task.execution_release, 'released'), \
                 COALESCE((SELECT rc.execution_release FROM repository_change rc WHERE rc.id = task.repository_change_id), 'released') \
            FROM agent_task task WHERE task.id = $1",

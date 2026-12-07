@@ -70,6 +70,8 @@ fn task_mode(tags: &[String]) -> Option<AutonomyMode> {
         .and_then(AutonomyMode::parse)
 }
 
+type AutonomyPolicyRow = (Option<String>, bool, String, Option<String>, bool);
+
 /// Resolve the effective mode for one repository. `default_mode` is the
 /// deployment-level fallback (Strict when no deployment override exists).
 pub async fn resolve_for(
@@ -79,7 +81,7 @@ pub async fn resolve_for(
     default_mode: AutonomyMode,
     default_mandatory: bool,
 ) -> Result<ResolvedAutonomyPolicy> {
-    let row: Option<(Option<String>, bool, String, Option<String>, bool)> = sqlx::query_as(
+    let row: Option<AutonomyPolicyRow> = sqlx::query_as(
         "SELECT r.autonomy_mode, r.autonomy_mandatory, ro.path::text, ro.autonomy_mode, ro.autonomy_mandatory \
          FROM repository r JOIN organization ro ON ro.id = r.org_id WHERE r.id = $1",
     )
