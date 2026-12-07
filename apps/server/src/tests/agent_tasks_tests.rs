@@ -1043,4 +1043,13 @@ async fn an_agent_cannot_create_a_task_with_an_execution_pin_over_mcp() {
         "skill_tags": ["coding", "product-process-profile:bench@7"]
     })).await;
     assert!(!is_error(&created), "a person may create a pinned task over MCP: {created}");
+
+    let full_pin = "product-process-deployment:35d1dfe1-facc-47f8-9bf3-1e8db708fbbd@2";
+    assert_eq!(full_pin.chars().count(), 65, "a real Full Pin is longer than the old 64-character cap");
+    let human = format!("Bearer {}", auth::pat::create(&fixture.pool, &fixture.subject, "full-pin operator", None).await.unwrap().token);
+    let created = call(human, serde_json::json!({
+        "repo_id": repo, "title": "human full-pin task",
+        "skill_tags": ["coding", "product-process-profile:bench@7", full_pin]
+    })).await;
+    assert!(!is_error(&created), "a person may create a Full Pin with a UUID deployment over MCP: {created}");
 }

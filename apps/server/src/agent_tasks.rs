@@ -380,7 +380,8 @@ fn parse_priority(s: &str) -> Result<AgentTaskPriority, Response> {
 /// checked here is only whether a value could plausibly be a label at
 /// all: non-empty, no newline, a sane length cap, no exact duplicate.
 const MAX_SKILL_TAGS: usize = 20;
-const MAX_SKILL_TAG_LEN: usize = 64;
+// A Full Pin's `product-process-deployment:<uuid>@<version>` is 65 characters.
+const MAX_SKILL_TAG_LEN: usize = 80;
 
 #[allow(clippy::result_large_err)]
 /// REQ-ECI-001/005: the execution-pin tags as a set, so an agent's ordinary
