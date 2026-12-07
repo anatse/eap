@@ -64,6 +64,32 @@
 - Migration не делает безусловный backfill `released`: старые строки — `NULL`; default только для
   новых строк.
 
+## L1 Engineering & Deployment Acceptance (2026-12-07)
+
+Основание: Owner Decision «L1 Engineering Accepted», merge L1 `007d084ae`, evidence
+correction `c2e0113bd`, deployment acceptance после штатного redeploy.
+
+| Проверка | Факт |
+|---|---|
+| Фактический master | `c2e0113bd0f0402cdfee04af5bb6e4f6b705c525` |
+| Deployed server | `git_sha = c2e0113bd…`, built 2026-12-07T16:18:43Z, version `0.0.0` |
+| Deployed controller | 2/2 pod, image `…/agent-controller@sha256:076bc935…`, rollout 2026-12-07T16:24:13Z |
+| Migration 0257 | все три changeset `EXECUTED` в 15:34:46Z; зарегистрировано 269 файлов, применено 269, pending нет |
+| Release schema | `execution_release` в `agent_task` и `repository_change`, default `released`, исторические строки `NULL` |
+| Исторические ограничения | 2558 задач и 237 changes со `NULL`; blocked 81, cancelled 551, in_progress 152, open 113 не изменились после redeploy |
+| Pending-intent lease | до и после redeploy одинаково: 17 `pending`, 3 с действующим lease, все — effectively released (исторические `NULL`) |
+| Unintended dispatch | после redeploy не создано ни одного `agent_run`; состав `managed_job_intent` не изменился (520 blocked / 17 job_created / 17 pending) |
+| Исторические артефакты | 8 approvals, 27207 evidence, 1689 merged MR, 743 decisions — без переписывания |
+| Effective release | гейты claim/lease/create-run читают `task.execution_release` и `change.execution_release` (`managed_job_intents.rs:210,779,804,1675`); живых `held` строк нет, поэтому поведение hold в проде не наблюдалось — оно покрыто существующими тестами |
+| Mixed-version | controller и server подняты одной версией; до этого платформа ~1.5 часа работала на новом controller (`076bc935…`) со старым server `8a4ea08bf` без dispatch-аномалий |
+
+Controller после rollout отказал в dispatch задаче без назначенного профиля
+(`NoEligibleProfile`, task `44039df9…`), то есть eligibility и отсутствие unintended
+dispatch подтверждены на работающем controller.
+
+tasks 1.1–1.3 отмечены `[x]` по этому acceptance; штатный adoption материализует их как
+`done` и не открывает повторно.
+
 ## Concurrent Run semantics (Owner Decision 2026-12-07, Option 1)
 
 Требуемая гарантия — отсутствие дублирующего исполнения, а не отсутствие записи о
