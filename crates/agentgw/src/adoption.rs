@@ -235,6 +235,15 @@ pub async fn preview_adoption(source: &AdoptionSourceCtx<'_>, system_id: Uuid, s
 
             let mut added = Vec::new();
             let mut edges = Vec::new();
+            // The plan states what adoption materializes: the imported snapshot's stored
+            // checkbox (`adopt`'s CASE reads `spec_change_task.done`), not the live
+            // agent-task progress `change.tasks` carries -- before adoption nothing is
+            // materialized, so that projection reads `false` for a checked source line.
+            let stored_done: HashMap<Uuid, bool> = checklist_rows(source, repository_change.spec_change_id)
+                .await
+                .into_iter()
+                .map(|row| (row.id, row.done))
+                .collect();
             for line_id in &bound_ids {
                 let Some(task) = change.task(*line_id) else { continue };
                 if !adopted_line_ids.contains(line_id) {
@@ -242,7 +251,7 @@ pub async fn preview_adoption(source: &AdoptionSourceCtx<'_>, system_id: Uuid, s
                         spec_change_task_id: task.id,
                         number: task.number.clone(),
                         text: task.text.clone(),
-                        done: task.done,
+                        done: task.id.as_ref().and_then(|id| HashMap::get(&stored_done, id)).copied().unwrap_or(task.done),
                         depends_on: task.fields.depends_on.clone(),
                     });
                 }
