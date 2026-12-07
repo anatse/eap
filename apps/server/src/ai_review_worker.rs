@@ -278,6 +278,9 @@ pub(crate) enum AiReviewDrainOutcome {
         run_id: uuid::Uuid,
         comment_id: uuid::Uuid,
     },
+    DryRunCompleted {
+        run_id: uuid::Uuid,
+    },
     Refused {
         run_id: uuid::Uuid,
         reason: String,
@@ -293,13 +296,53 @@ pub(crate) async fn drain_one(
     deps: &AiReviewWorkerDeps<'_>,
 ) -> Result<AiReviewDrainOutcome, Error> {
     let settings = queue_settings(deps.pool).await;
-    let Some(run) = deps
+    let Some(mut run) = deps
         .runs
         .claim_run(deps.repo, i64::from(settings.stale_run_seconds))
         .await?
     else {
         return Ok(AiReviewDrainOutcome::Nothing);
     };
+    let dry_run_tag: Option<String> = sqlx::query_scalar(
+        "SELECT selected_tag FROM ai_review_dry_run d JOIN ai_review_run r ON r.id = d.run_id WHERE r.id = $1",
+    )
+    .bind(run.id)
+    .fetch_optional(deps.pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to read AI review dry-run: {error}")))?;
+    let is_dry_run = dry_run_tag.is_some();
+    if let Some(tag) = dry_run_tag {
+        run.selected_tag = tag;
+        sqlx::query("UPDATE ai_review_dry_run SET status = 'running' WHERE run_id = $1 AND status IN ('queued', 'running')")
+            .bind(run.id)
+            .execute(deps.pool)
+            .await
+            .map_err(|error| Error::Other(format!("failed to mark AI review dry-run running: {error}")))?;
+    }
+    let mr = deps.merge_requests.get(run.mr_id).await?;
+    if mr.target_repo_id != run.repo_id || mr.source_repo_id != run.repo_id {
+        return cancel(
+            deps,
+            &run,
+            "the run's merge request belongs to another repository",
+        )
+        .await;
+    }
+    if is_dry_run {
+        let base = match common::Oid::new(run.base_sha.clone()) {
+            Ok(oid) => oid,
+            Err(error) => return fail(deps, &run, &format!("the saved base SHA is invalid: {error}")).await,
+        };
+        let head = match common::Oid::new(run.head_sha.clone()) {
+            Ok(oid) => oid,
+            Err(error) => return fail(deps, &run, &format!("the saved head SHA is invalid: {error}")).await,
+        };
+        let diff = match deps.git_backend.diff_tree(mr.target_repo_id, base, head, git::DiffBudget::default()).await {
+            Ok(diff) => diff,
+            Err(error) => return fail(deps, &run, &format!("the saved diff cannot be read: {error}")).await,
+        };
+        return drain_managed_process(deps, &run, &mr, &diff, settings).await;
+    }
     let Some(rule) = deps.runs.get_rule(run.repo_id).await? else {
         return cancel(deps, &run, "the repository has no AI review rule").await;
     };
@@ -320,15 +363,6 @@ pub(crate) async fn drain_one(
             )
             .await;
         }
-    }
-    let mr = deps.merge_requests.get(run.mr_id).await?;
-    if mr.target_repo_id != run.repo_id {
-        return cancel(
-            deps,
-            &run,
-            "the run's merge request belongs to another repository",
-        )
-        .await;
     }
     if mr.status != MergeRequestStatus::Open {
         return cancel(deps, &run, "the merge request is not open").await;
@@ -666,6 +700,28 @@ async fn drain_managed_process(
     }
     let reviewer_output = [(0_i16, supervisor_result.as_str())];
     let (findings, _rejected) = validate_and_reject(&reviewer_output, diff);
+    let is_dry_run: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ai_review_dry_run WHERE run_id = $1)")
+        .bind(run.id)
+        .fetch_one(deps.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to inspect AI review dry-run state: {error}")))?;
+    if is_dry_run {
+        let findings = serde_json::to_value(&findings)
+            .map_err(|error| Error::Other(format!("failed to serialize AI review dry-run findings: {error}")))?;
+        let updated = sqlx::query(
+            "UPDATE ai_review_dry_run SET status = 'completed', findings = $2, error = NULL, finished_at = now() WHERE run_id = $1 AND status = 'running'",
+        )
+        .bind(run.id)
+        .bind(findings)
+        .execute(deps.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to save AI review dry-run findings: {error}")))?;
+        if updated.rows_affected() != 1 {
+            return Err(Error::Conflict("AI review dry-run is no longer running".to_owned()));
+        }
+        deps.runs.set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::DryRunCompleted).await?;
+        return Ok(AiReviewDrainOutcome::DryRunCompleted { run_id: run.id });
+    }
     let publish_deps = AiReviewPublishDeps {
         runs: deps.runs,
         merge_requests: deps.merge_requests,
@@ -884,6 +940,14 @@ async fn cancel(
     run: &AiReviewRun,
     reason: &str,
 ) -> Result<AiReviewDrainOutcome, Error> {
+    sqlx::query(
+        "UPDATE ai_review_dry_run SET status = 'cancelled', error = $2, finished_at = now() WHERE run_id = $1 AND status IN ('queued', 'running')",
+    )
+    .bind(run.id)
+    .bind(reason)
+    .execute(deps.pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to cancel AI review dry-run audit: {error}")))?;
     deps.runs
         .set_run_state(run.id, None, AiReviewRunState::Cancelled)
         .await?;
@@ -898,6 +962,21 @@ async fn fail(
     run: &AiReviewRun,
     reason: &str,
 ) -> Result<AiReviewDrainOutcome, Error> {
+    let is_dry_run: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM ai_review_dry_run WHERE run_id = $1)")
+        .bind(run.id)
+        .fetch_one(deps.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to inspect AI review dry-run failure: {error}")))?;
+    if is_dry_run {
+        sqlx::query("UPDATE ai_review_dry_run SET status = 'failed', error = $2, finished_at = now() WHERE run_id = $1")
+            .bind(run.id)
+            .bind(reason)
+            .execute(deps.pool)
+            .await
+            .map_err(|error| Error::Other(format!("failed to save AI review dry-run failure: {error}")))?;
+        deps.runs.set_run_state(run.id, None, AiReviewRunState::Failed).await?;
+        return Ok(AiReviewDrainOutcome::Failed { run_id: run.id, reason: reason.to_owned() });
+    }
     match deps.merge_requests.get(run.mr_id).await {
         Ok(mr) => {
             if let Some(rule) = deps.runs.get_rule(run.repo_id).await? {
@@ -1009,6 +1088,9 @@ pub(crate) fn spawn(state: crate::AppState) {
                 }
                 Ok(AiReviewDrainOutcome::Published { run_id, comment_id }) => {
                     tracing::info!(%run_id, %comment_id, "AI review run published")
+                }
+                Ok(AiReviewDrainOutcome::DryRunCompleted { run_id }) => {
+                    tracing::info!(%run_id, "AI review dry-run completed without publication")
                 }
                 Ok(AiReviewDrainOutcome::Refused { run_id, reason }) => {
                     tracing::info!(%run_id, %reason, "AI review run refused")

@@ -2093,6 +2093,37 @@ export interface AiReviewProcessInput {
   supervisor_profile_id: string;
 }
 
+export interface AiReviewDryRunStage {
+  stage: number;
+  kind: "reviewer" | "supervisor";
+  position: number;
+  profile_id: string;
+  agent_task_id: string;
+  task_status: string;
+  result: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  reported_cost_micros: number | null;
+}
+
+export interface AiReviewDryRun {
+  id: string;
+  run_id: string;
+  source_run_id: string;
+  status: "queued" | "running" | "completed" | "cancelled" | "failed";
+  findings: unknown[] | null;
+  error: string | null;
+  stages: AiReviewDryRunStage[];
+  created_at: string;
+  finished_at: string | null;
+}
+
+export interface AiReviewDryRunCreated {
+  id: string;
+  run_id: string;
+  status: "queued";
+}
+
 export async function listOrgAiReviewProcesses(orgId: string): Promise<AiReviewProcess[]> {
   const res = await expectOk(await apiFetch(`/orgs/${orgId}/ai-review-processes`), "GET organization AI review processes");
   return (await res.json()) as AiReviewProcess[];
@@ -2146,6 +2177,20 @@ export async function saveRepoAiReviewProcess(repoId: string, process: AiReviewP
   const res = await apiMutate(`/repos/${repoId}/ai-review-processes`, "PUT", process);
   await expectOk(res, "PUT repository AI review process");
   return (await res.json()) as AiReviewProcess;
+}
+
+export async function startAiReviewDryRun(repoId: string, process: AiReviewProcess, mrId: string): Promise<AiReviewDryRunCreated> {
+  const res = await apiMutate(`/repos/${repoId}/ai-review-processes/${process.id}/dry-run`, "POST", {
+    mr_id: mrId,
+    process_version: process.version,
+  });
+  await expectOk(res, "POST AI review process dry-run");
+  return (await res.json()) as AiReviewDryRunCreated;
+}
+
+export async function getAiReviewDryRun(repoId: string, id: string): Promise<AiReviewDryRun> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/ai-review-dry-runs/${id}`), "GET AI review dry-run");
+  return (await res.json()) as AiReviewDryRun;
 }
 
 /// `GET /orgs/{id}/branch-protection-defaults` -- requires `admin` on the org.
