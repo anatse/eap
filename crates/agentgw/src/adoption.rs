@@ -212,7 +212,7 @@ pub async fn preview_adoption(source: &AdoptionSourceCtx<'_>, system_id: Uuid, s
         blockers.push(blocker);
     }
 
-    let snapshot_ids = snapshot_task_ids(source, &change.source_repo_id, &change.slug, fence.pinned_commit.as_deref()).await;
+    let snapshot_ids = snapshot_task_ids(source, repository_change.spec_change_id, &change.source_repo_id, &change.slug, fence.pinned_commit.as_deref()).await;
     match source.spec.tasks_bound_to_repository_change(source.metadata, system_id, slug, repository_change.id).await {
         Ok(bound_ids) if !bound_ids.iter().any(|id| snapshot_ids.contains(id)) => blockers.push(AdoptionBlocker {
             code: "no_tasks_bound".to_owned(),
@@ -369,7 +369,7 @@ pub async fn apply_adoption(
         source.spec.ensure_execution_plan(repository_change.spec_change_id, mr_id, &intent_sha, &spec_sha, &approved_commit).await?;
     }
 
-    let snapshot_ids = snapshot_task_ids(source, &change.source_repo_id, &change.slug, fence.pinned_commit.as_deref()).await;
+    let snapshot_ids = snapshot_task_ids(source, repository_change.spec_change_id, &change.source_repo_id, &change.slug, fence.pinned_commit.as_deref()).await;
     let bound_ids = source.spec.tasks_bound_to_repository_change(source.metadata, system_id, slug, repository_change.id).await?
         .into_iter()
         .filter(|id| snapshot_ids.contains(id))
@@ -809,14 +809,18 @@ async fn checklist_rows(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid) ->
 
 /// The rows represented by the immutable checklist snapshot. Retired rows remain in the
 /// projection for history, but a removed line must not return to the queue on re-adoption.
-async fn snapshot_task_ids(source: &AdoptionSourceCtx<'_>, source_repo_id: &RepoId, slug: &str, pinned: Option<&str>) -> HashSet<Uuid> {
+async fn snapshot_task_ids(source: &AdoptionSourceCtx<'_>, spec_change_id: Uuid, source_repo_id: &RepoId, slug: &str, pinned: Option<&str>) -> HashSet<Uuid> {
     let Some(pinned) = pinned.and_then(|commit| Oid::new(commit.to_owned()).ok()) else { return HashSet::new() };
     let path = format!("openspec/changes/{slug}/tasks.md");
     let Ok(Some(blob)) = source.git_backend.read_blob_at_path(*source_repo_id, pinned, &path).await else { return HashSet::new() };
     let Ok(tasks) = spec::parse_tasks(&String::from_utf8_lossy(&blob)) else { return HashSet::new() };
-    let rows = checklist_rows(source, tasks.first().map(|_| Uuid::nil()).unwrap_or_default()).await;
-    let _ = rows;
-    HashSet::new()
+    checklist_rows(source, spec_change_id).await
+        .into_iter()
+        .filter(|row| tasks.iter().any(|task| {
+            task.section == row.section && task.number == row.number && task.text == row.text
+        }))
+        .map(|row| row.id)
+        .collect()
 }
 
 async fn content_blockers(source: &AdoptionSourceCtx<'_>, system_id: Uuid, spec_change_id: Uuid, source_repo_id: &RepoId, slug: &str, repo_id: RepoId, fence: &Fence) -> Vec<AdoptionBlocker> {
@@ -968,12 +972,13 @@ async fn pin_content_blockers(source: &AdoptionSourceCtx<'_>, spec_change_id: Uu
         .filter(|row| row.retired)
         .map(|row| (row.section.as_deref(), row.number.as_deref()))
         .collect();
-    let visible: Vec<_> = parsed
+    let mut visible: Vec<_> = parsed
         .iter()
         .filter(|task| !retired.contains(&(task.section.as_deref(), task.number.as_deref())))
         .collect();
+    visible.sort_by(|a, b| (&a.section, &a.number, &a.text).cmp(&(&b.section, &b.number, &b.text)));
     let parsed_texts: HashSet<&str> = visible.iter().map(|task| normalized_line_text(&task.text)).collect();
-    let stored: Vec<_> = rows
+    let mut stored: Vec<_> = rows
         .iter()
         .filter(|row| !row.retired)
         .filter(|row| {
@@ -983,11 +988,11 @@ async fn pin_content_blockers(source: &AdoptionSourceCtx<'_>, spec_change_id: Uu
             number_present || !parsed_texts.contains(normalized_line_text(&row.text))
         })
         .collect();
+    stored.sort_by(|a, b| (&a.section, &a.number, &a.text).cmp(&(&b.section, &b.number, &b.text)));
     let mismatch = visible.len() != stored.len()
-        || visible
-            .iter()
-            .zip(stored.iter())
-            .any(|(task, row)| task.number.as_deref() != row.number.as_deref() || task.text != row.text[..] || task.done != row.done);
+        || visible.iter().zip(stored.iter()).any(|(task, row)| {
+            task.section != row.section || task.number != row.number || task.text != row.text || task.done != row.done
+        });
     if mismatch {
         return vec![AdoptionBlocker {
             code: "source_out_of_sync".to_owned(),
