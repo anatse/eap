@@ -894,6 +894,174 @@ pub async fn put_ai_review_rule(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AiReviewDryRunRequest {
+    pub mr_id: Uuid,
+    pub process_version: i32,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+struct AiReviewDryRunResponse {
+    id: Uuid,
+    run_id: Uuid,
+    source_run_id: Uuid,
+    status: String,
+    findings: Option<serde_json::Value>,
+    error: Option<String>,
+    stages: serde_json::Value,
+    created_at: chrono::DateTime<chrono::Utc>,
+    finished_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+pub async fn start_ai_review_dry_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo_id, process_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<AiReviewDryRunRequest>,
+) -> Response {
+    let repo_id = RepoId::new(repo_id);
+    let claims = match authn::authenticate(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if let Err(response) = state.authorizer
+        .enforce(&claims, Resource::Repository(repo_id), Action::Admin)
+        .await.map_err(authn::forbidden)
+    {
+        return response;
+    }
+
+    let repo = match state.metadata.get_repository(repo_id).await {
+        Ok(repo) => repo,
+        Err(error) => return error_response(error),
+    };
+    let rules = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
+    match rules.get_rule(repo_id).await {
+        Ok(Some(rule)) if rule.enabled && rule.trigger_mode == AiReviewTriggerMode::Tags => {}
+        Ok(_) => return error_response(Error::Conflict("managed tag-based AI review must be enabled for dry-run".to_owned())),
+        Err(error) => return error_response(error),
+    }
+    let process = match rules.get_process_version(process_id, body.process_version).await {
+        Ok(Some(process)) => process,
+        Ok(None) => return (StatusCode::NOT_FOUND, "the requested AI review process version does not exist").into_response(),
+        Err(error) => return error_response(error),
+    };
+    let mut org_scope = Vec::new();
+    if let Some(org_id) = repo.org_id {
+        match state.organizations.list_ancestors(common::OrgId::new(org_id)).await {
+            Ok(ancestors) => org_scope.extend(ancestors.into_iter().map(|org| org.id.as_uuid())),
+            Err(error) => return error_response(error),
+        }
+        org_scope.push(org_id);
+    }
+    if process.repo_id != Some(repo_id) && !process.org_id.is_some_and(|org_id| org_scope.contains(&org_id)) {
+        return error_response(Error::NotFound("the process is not effective for this repository".to_owned()));
+    }
+    let mr = match state.merge_requests.get(body.mr_id).await {
+        Ok(mr) => mr,
+        Err(error) => return error_response(error),
+    };
+    if mr.target_repo_id != repo_id || mr.source_repo_id != repo_id {
+        return error_response(Error::InvalidInput("AI review dry-run requires a same-repository merge request".to_owned()));
+    }
+    let source_run: Option<(Uuid, String, String, i64)> = match sqlx::query_as(
+        r#"SELECT id, head_sha, base_sha, generation FROM ai_review_run
+           WHERE repo_id = $1 AND mr_id = $2 AND dry_run = false AND process_id IS NOT NULL
+             AND state = 'published' ORDER BY created_at DESC, id DESC LIMIT 1"#,
+    )
+    .bind(repo_id.as_uuid())
+    .bind(body.mr_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    {
+        Ok(run) => run,
+        Err(error) => return error_response(Error::Other(format!("failed to find a saved review snapshot: {error}"))),
+    };
+    let Some((source_run_id, head_sha, base_sha, generation)) = source_run else {
+        return error_response(Error::Conflict("the merge request has no completed managed review snapshot".to_owned()));
+    };
+
+    let run_id = Uuid::new_v4();
+    let dry_run_id = Uuid::new_v4();
+    let mut tx = match state.db_pool.begin().await {
+        Ok(tx) => tx,
+        Err(error) => return error_response(Error::Other(format!("failed to start AI review dry-run transaction: {error}"))),
+    };
+    let insert_run = sqlx::query(
+        r#"INSERT INTO ai_review_run
+           (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation, dry_run)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true)"#,
+    )
+    .bind(run_id)
+    .bind(repo_id.as_uuid())
+    .bind(body.mr_id)
+    .bind(&head_sha)
+    .bind(&base_sha)
+    .bind(&process.tag)
+    .bind(process.id)
+    .bind(process.version)
+    .bind(generation)
+    .execute(&mut *tx)
+    .await;
+    if let Err(error) = insert_run {
+        return error_response(Error::Other(format!("failed to queue AI review dry-run: {error}")));
+    }
+    let insert_dry_run = sqlx::query(
+        "INSERT INTO ai_review_dry_run (id, run_id, source_run_id, requested_by) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(dry_run_id)
+    .bind(run_id)
+    .bind(source_run_id)
+    .bind(&claims.subject)
+    .execute(&mut *tx)
+    .await;
+    if let Err(error) = insert_dry_run {
+        return error_response(Error::Other(format!("failed to record AI review dry-run audit: {error}")));
+    }
+    if let Err(error) = tx.commit().await {
+        return error_response(Error::Other(format!("failed to commit AI review dry-run: {error}")));
+    }
+    Json(serde_json::json!({ "id": dry_run_id, "run_id": run_id, "status": "queued" })).into_response()
+}
+
+pub async fn get_ai_review_dry_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo_id, dry_run_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let repo_id = RepoId::new(repo_id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    let row: Result<Option<AiReviewDryRunResponse>, Error> = sqlx::query_as(
+        r#"SELECT d.id, d.run_id, d.source_run_id, d.status, d.findings, d.error,
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                        'stage', pt.stage, 'kind', pt.kind, 'position', pt.position,
+                        'profile_id', pt.profile_id, 'agent_task_id', pt.agent_task_id,
+                        'task_status', task.status, 'result', pt.result_body,
+                        'input_tokens', ar.input_tokens, 'output_tokens', ar.output_tokens,
+                        'reported_cost_micros', ar.reported_cost_micros
+                    ) ORDER BY pt.stage, (pt.kind = 'supervisor'), pt.position)
+                    FROM ai_review_process_task pt
+                    JOIN agent_task task ON task.id = pt.agent_task_id
+                    LEFT JOIN agent_run ar ON ar.agent_task_id = task.id
+                    WHERE pt.review_run_id = d.run_id
+                  ), '[]'::jsonb), d.created_at, d.finished_at
+           FROM ai_review_dry_run d WHERE d.repo_id = $1 AND d.id = $2"#,
+    )
+    .bind(repo_id.as_uuid())
+    .bind(dry_run_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to read AI review dry-run: {error}")));
+    match row {
+        Ok(Some(row)) => Json(row).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "AI review dry-run not found").into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
 /// Requests a manual review rerun. Repeating one Idempotency-Key returns the same run.
 pub async fn rerun_ai_review(
     State(state): State<AppState>,
