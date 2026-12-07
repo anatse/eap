@@ -73,3 +73,4 @@ mod spec_adoption_preview_tests;
 mod adopt_cancelled_rows_tests;
 mod spec_approved_evidence_tests;
 mod system_repositories_tests;
+mod agent_autonomy_policy_tests;

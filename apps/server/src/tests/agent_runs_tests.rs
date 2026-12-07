@@ -1329,3 +1329,56 @@ async fn a_human_approval_requests_the_existing_checkpoint_recovery_once() {
     assert_eq!(budget["continuation"]["status"], "blocked", "{budget}");
     assert!(budget["continuation"]["reason"].as_str().unwrap_or_default().contains("budget"), "{budget}");
 }
+
+/// S4 AC-03/04/05/06: the same auth + Cargo.lock change is gated under the
+/// default Strict Control and prepared as a real Draft MR under Standard.
+#[tokio::test]
+async fn standard_autonomy_prepares_auth_and_lockfile_as_a_draft_mr_while_strict_gates_them() {
+    // Strict Control: the existing fixture runs with the default mode.
+    let (strict_app, strict_grant, strict_run, strict_repo, _, _strict_guard) = protected_repo_with_a_run(&[]).await;
+    let strict = propose_in_run(&strict_app, &strict_grant, strict_repo, strict_run, "agent/strict-auth", "src/auth/session.rs").await;
+    assert!(is_refusal(&strict), "Strict must gate an auth change: {strict}");
+
+    // Standard Engineering Autonomy: enable it before the run is created,
+    // so its baseline decision pins Standard.
+    let repo_root = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+    let pool = state.db_pool.clone();
+    let org = common::OrgId::generate();
+    let suffix = Uuid::new_v4().simple().to_string();
+    state.organizations.create_organization(org, None, "S4 Org", common::OrgSlug::new(format!("s4_autonomy_{suffix}")).unwrap()).await.unwrap();
+    let subject = format!("s4-agent-{suffix}");
+    bind_and_invalidate(&state, org, &subject, metadata::Role::Developer, metadata::Effect::Allow).await;
+    let repo = RepoId::generate();
+    state.git_backend.create_repo(repo).await.unwrap();
+    state.metadata.create_repository(repo, common::RepoPath::new(format!("s4-autonomy-{suffix}")).unwrap(), Some(org.as_uuid()), "/tmp/unused").await.unwrap();
+    seed_bare_repo(&state.storage.repo_dir(repo)).await;
+    sqlx::query("UPDATE repository SET autonomy_mode = 'standard_engineering_autonomy' WHERE id = $1").bind(repo.as_uuid()).execute(&pool).await.unwrap();
+    let agent_token = auth::pat::create_agent(&pool, &subject, "s4 agent", None).await.unwrap();
+    let bearer = format!("Bearer {}", agent_token.token);
+    let app = build_app(state);
+    let session = mcp_initialize(&app).await;
+    let created = mcp_call_tool(&app, &session, Some(&bearer), "create_agent_run", serde_json::json!({ "repo_id": repo.as_uuid(), "harness": "s4-autonomy-test" })).await;
+    let run = created["result"]["structuredContent"].clone();
+    let run_id = Uuid::parse_str(run["id"].as_str().unwrap()).unwrap();
+    let grant = format!("Bearer {}", run["grant_token"].as_str().unwrap());
+    let proposed = mcp_call_tool(&app, &session, Some(&grant), "propose_file_change", serde_json::json!({
+        "repo_id": repo.as_uuid(), "agent_run_id": run_id, "new_branch": "agent/standard-auth",
+        "files": [
+            {"path": "src/auth/session.rs", "content": "pub fn session() {}\n"},
+            {"path": "Cargo.lock", "content": "# lock\n"}
+        ],
+        "message": "auth and lockfile under Standard", "author_name": "Agent", "author_email": "agent@example.com"
+    })).await;
+    assert!(proposed["result"]["structuredContent"]["commit"].is_string(), "Standard must prepare auth and Cargo.lock: {proposed}");
+    let opened = mcp_call_tool(&app, &session, Some(&grant), "open_merge_request", serde_json::json!({
+        "repo_id": repo.as_uuid(), "agent_run_id": run_id, "source_branch": "agent/standard-auth", "title": "Standard draft"
+    })).await;
+    assert_eq!(opened["result"]["structuredContent"]["is_draft"], true, "a Draft MR must be created: {opened}");
+    let (verdict, risk_class): (String, String) = sqlx::query_as(
+        "SELECT verdict, risk_class FROM agent_run_policy_evaluation WHERE agent_run_id = $1 AND action = 'propose_file_change' ORDER BY created_at DESC LIMIT 1",
+    ).bind(run_id).fetch_one(&pool).await.unwrap();
+    assert_eq!((verdict.as_str(), risk_class.as_str()), ("allow", "HIGH"), "Standard allows preparation but keeps HIGH risk facts");
+}

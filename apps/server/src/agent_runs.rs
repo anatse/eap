@@ -954,13 +954,20 @@ pub async fn create_agent_run(
             return error_response(Error::Other(format!("failed to serialize Agent Run risk facts: {error}")));
         }
     };
-    let decision_json = match serde_json::to_value(&risk_decision) {
+    let mut decision_json = match serde_json::to_value(&risk_decision) {
         Ok(value) => value,
         Err(error) => {
             let _ = auth::pat::revoke(&state.db_pool, grant.id, &subject).await;
             return error_response(Error::Other(format!("failed to serialize Agent Run risk decision: {error}")));
         }
     };
+    // S4 REQ-AAU-001: pin the run's starting mode; later changes cannot
+    // silently expand it.
+    if let Ok(policy) = metadata::agent_autonomy_policy::resolve_for(
+        &state.db_pool, repo_id, &task_tags, metadata::AutonomyMode::StrictControl, false,
+    ).await {
+        decision_json["autonomy_mode"] = serde_json::json!(policy.mode.as_str());
+    }
     if !replayed
         && let Err(error) = sqlx::query(
         "INSERT INTO agent_run_policy_decision (id, agent_run_id, policy_version, risk_class, facts, decision) VALUES ($1, $2, $3, $4, $5, $6)",

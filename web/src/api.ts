@@ -1,9 +1,10 @@
-// API wrapper over the real REST routes. Same-origin `/api/*`: the iam-proxy
-// web layer injects `Authorization: Bearer <session token>` server-side
-// (REQ-AUTH-001) -- the SPA never attaches credentials itself, and any
-// Authorization header a caller tried to set would be dropped by the proxy
-// anyway (measured, evidence/2.1).
+// UI-1c: a thin fetch wrapper over the real REST routes UI-1a added
+// (`GET /repos`, `GET /repos/{id}/tree`, `GET /repos/{id}/blob`) --
+// every call attaches the real Bearer token from `auth.ts`, the same
+// header shape `App.tsx`'s own original `GET /repos` call already
+// proved round-trips against the real backend.
 
+import { getAccessToken } from "./auth";
 import { config } from "./config";
 
 export interface RepoSummary {
@@ -771,6 +772,16 @@ export interface AgentRunPathPolicy {
   source_org_path?: string;
 }
 
+export type AgentAutonomyMode = "strict_control" | "standard_engineering_autonomy";
+
+export interface AgentAutonomyPolicy {
+  repo_id: string;
+  mode: AgentAutonomyMode;
+  source: "repository" | "organization" | "deployment" | "task" | "default";
+  source_org_path?: string | null;
+  mandatory: boolean;
+}
+
 /// Effective repo-scoped limits and the source of each risk-class value.
 export interface AgentRunActionBudget {
   repo_id: string;
@@ -869,36 +880,23 @@ export interface SshKeyInfo {
   revoked_at?: string;
 }
 
-/// Any API 401 means the server-side session is dead (the proxy injects
-/// credentials itself; the SPA has nothing to renew) -- recover instead of
-/// showing dead error states: redirect to the proxy's sign-in, returning
-/// to the current page. If the Keycloak SSO session is alive this is
-/// seamless; if not, it lands on the login form. The cooldown guard keeps
-/// a broken session from looping login -> 401 -> login.
-let lastAuthRedirect = 0;
-function redirectToLogin(): void {
-  if (Date.now() - lastAuthRedirect < 10_000) return;
-  lastAuthRedirect = Date.now();
-  const here = window.location.pathname + window.location.search;
-  window.location.assign(`${config.authBaseUrl}/oauth2/start?rd=${encodeURIComponent(here || "/")}`);
-}
-
 async function apiFetch(path: string): Promise<Response> {
-  const res = await fetch(`${config.apiBaseUrl}/api${path}`);
-  if (res.status === 401) redirectToLogin();
-  return res;
+  return fetch(`${config.apiBaseUrl}${path}`, {
+    headers: { Authorization: `Bearer ${getAccessToken() ?? ""}` },
+  });
 }
 
-/// Mutating calls (`POST`/`PUT`/`PATCH`/`DELETE`) -- no Authorization header
-/// here either; the proxy injects it from the server-side session.
+/// UI-3b's own first mutating calls (`POST`/`PATCH`/`DELETE`) -- every
+/// prior slice only ever needed `apiFetch`'s plain `GET`.
 async function apiMutate(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown): Promise<Response> {
-  const res = await fetch(`${config.apiBaseUrl}/api${path}`, {
+  return fetch(`${config.apiBaseUrl}${path}`, {
     method,
-    headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+    headers: {
+      Authorization: `Bearer ${getAccessToken() ?? ""}`,
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+    },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
-  if (res.status === 401) redirectToLogin();
-  return res;
 }
 
 async function expectOk(res: Response, what: string): Promise<Response> {
@@ -2762,6 +2760,23 @@ export async function getAgentRunPathPolicy(repoId: string): Promise<AgentRunPat
 
 /// `PUT /repos/{id}/agent-run-path-policy` -- requires `admin` on the repo.
 /// `allowedPathGlobs` must be non-empty (the server rejects an empty list).
+/// S4 `agent-autonomy-policy`: effective inherited mode and its source.
+export async function getAgentAutonomyPolicy(repoId: string): Promise<AgentAutonomyPolicy> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-autonomy-policy`), "GET agent autonomy policy");
+  return (await res.json()) as AgentAutonomyPolicy;
+}
+
+/// `PUT /repos/{id}/agent-autonomy-policy` -- requires `admin` on the repo; agent tokens are refused.
+export async function setAgentAutonomyPolicy(repoId: string, mode: AgentAutonomyMode, mandatory = false): Promise<AgentAutonomyPolicy> {
+  const res = await expectOk(await apiMutate(`/repos/${repoId}/agent-autonomy-policy`, "PUT", { mode, mandatory }), "PUT agent autonomy policy");
+  return (await res.json()) as AgentAutonomyPolicy;
+}
+
+export async function clearAgentAutonomyPolicy(repoId: string): Promise<AgentAutonomyPolicy> {
+  const res = await expectOk(await apiMutate(`/repos/${repoId}/agent-autonomy-policy`, "DELETE"), "DELETE agent autonomy policy");
+  return (await res.json()) as AgentAutonomyPolicy;
+}
+
 export async function setAgentRunPathPolicy(repoId: string, allowedPathGlobs: string[]): Promise<AgentRunPathPolicy> {
   const res = await apiMutate(`/repos/${repoId}/agent-run-path-policy`, "PUT", { allowed_path_globs: allowedPathGlobs });
   await expectOk(res, "PUT agent run path policy");
@@ -4144,9 +4159,10 @@ export async function streamConversationEvents(
   let delayMs = 1000;
   while (!signal.aborted) {
     try {
-      const res = await fetch(`${config.apiBaseUrl}/api/repos/${repoId}/conversations/${sessionId}/stream`, {
+      const res = await fetch(`${config.apiBaseUrl}/repos/${repoId}/conversations/${sessionId}/stream`, {
         signal,
         headers: {
+          Authorization: `Bearer ${getAccessToken() ?? ""}`,
           Accept: "text/event-stream",
           ...(cursor > 0 ? { "Last-Event-ID": String(cursor) } : {}),
         },

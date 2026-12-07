@@ -23,6 +23,7 @@
 pub mod agent_run;
 pub mod agent_run_action_budget;
 pub mod agent_run_path_policy;
+pub mod agent_autonomy_policy;
 pub mod agent_task;
 pub mod agent_task_event;
 pub mod dispatch_wait;
@@ -103,6 +104,7 @@ pub use agent_run_path_policy::{
     AgentRunPathPolicyRepository, PathPolicySource, PostgresAgentRunPathPolicyRepository,
     ResolvedPathPolicy,
 };
+pub use agent_autonomy_policy::{AutonomyMode, AutonomySource, ResolvedAutonomyPolicy};
 pub use agent_task::{
     AgentTask, AgentTaskBlockedReason, AgentTaskPage, AgentTaskPageFilters, AgentTaskPriority,
     AgentTaskRepository, AgentTaskStatus, EvidenceBindingUpdate, MAX_START_DELAY_DAYS,
@@ -172,9 +174,8 @@ pub use conversation::{
     refuse_reserved_shapes_on_plain_append,
 };
 pub use dyn_system_param::{
-    definition as dyn_system_param_definition, DYNAMIC_PARAMETERS, DynParamKind,
-    DynSystemParamDefinition, DynSystemParamView, DynSystemParams,
-    VALIDATION_AUTOMATIC_MAX_ACTIVE, VALIDATION_BUILD_PROFILES, VALIDATION_OPERATOR_MAX_ACTIVE,
+    DYNAMIC_PARAMETERS, DynParamKind, DynSystemParamDefinition, DynSystemParamView,
+    DynSystemParams, VALIDATION_AUTOMATIC_MAX_ACTIVE, VALIDATION_OPERATOR_MAX_ACTIVE,
 };
 pub use external_issue::{
     ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository,
