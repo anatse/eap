@@ -84,7 +84,7 @@ mod tests {
         let profile = parsed.get("ccache-image:1").unwrap();
         assert_eq!(profile.environment.get("CCACHE_DIR").map(String::as_str), Some("/cache"));
         assert_eq!(profile.cache.as_ref().unwrap().environment.get("CXX").map(String::as_str), Some("clang++"));
-        assert!(parsed.get("ccache-image:2").is_none());
+        assert!(!parsed.contains_key("ccache-image:2"));
     }
 
     #[test]
