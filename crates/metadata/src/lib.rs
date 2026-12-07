@@ -174,8 +174,9 @@ pub use conversation::{
     refuse_reserved_shapes_on_plain_append,
 };
 pub use dyn_system_param::{
-    DYNAMIC_PARAMETERS, DynParamKind, DynSystemParamDefinition, DynSystemParamView,
-    DynSystemParams, VALIDATION_AUTOMATIC_MAX_ACTIVE, VALIDATION_OPERATOR_MAX_ACTIVE,
+    definition as dyn_system_param_definition, DYNAMIC_PARAMETERS, DynParamKind,
+    DynSystemParamDefinition, DynSystemParamView, DynSystemParams,
+    VALIDATION_AUTOMATIC_MAX_ACTIVE, VALIDATION_BUILD_PROFILES, VALIDATION_OPERATOR_MAX_ACTIVE,
 };
 pub use external_issue::{
     ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository,
