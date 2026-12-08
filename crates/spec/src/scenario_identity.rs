@@ -105,7 +105,6 @@ pub fn canonical_scenario_id(requirement_id: &str, name: &str, text: &str, alloc
 /// canonical text, and verify instructions sorted by context; the version prefix makes a change of the covered field
 /// set observable.
 pub fn scenario_fingerprint(
-    capability_id: &str,
     requirement_id: &str,
     id: &str,
     name: &str,
@@ -117,8 +116,6 @@ pub fn scenario_fingerprint(
     ordered.sort_by(|left, right| left.context.cmp(&right.context).then(left.command.cmp(&right.command)));
     let mut digest = Sha256::new();
     digest.update(FINGERPRINT_VERSION.as_bytes());
-    digest.update([0]);
-    digest.update(capability_id.as_bytes());
     digest.update([0]);
     digest.update(requirement_id.as_bytes());
     digest.update([0]);
@@ -159,20 +156,20 @@ mod tests {
 
     #[test]
     fn editing_the_body_does_not_change_the_identity_but_changes_the_fingerprint() {
-        let before = scenario_fingerprint("cap", "REQ-X", "SC-1", "Name", TEXT, true, &verify());
-        let reflowed = scenario_fingerprint("cap", "REQ-X", "SC-1", "Name", &TEXT.replace(' ', "  \n "), true, &verify());
+        let before = scenario_fingerprint("REQ-X", "SC-1", "Name", TEXT, true, &verify());
+        let reflowed = scenario_fingerprint("REQ-X", "SC-1", "Name", &TEXT.replace(' ', "  \n "), true, &verify());
         assert_eq!(before, reflowed, "canonical whitespace keeps the fingerprint");
-        let edited = scenario_fingerprint("cap", "REQ-X", "SC-1", "Name", &format!("{TEXT} changed"), true, &verify());
+        let edited = scenario_fingerprint("REQ-X", "SC-1", "Name", &format!("{TEXT} changed"), true, &verify());
         assert_ne!(before, edited, "a body edit changes the fingerprint");
         assert_eq!(scenario_id("REQ-X", "Name", TEXT), scenario_id("REQ-X", "Name", &format!("{TEXT} changed")));
     }
 
     #[test]
     fn requiredness_and_verify_instructions_are_part_of_the_fingerprint() {
-        let base = scenario_fingerprint("cap", "REQ-X", "SC-1", "Name", TEXT, true, &verify());
-        assert_ne!(base, scenario_fingerprint("cap", "REQ-X", "SC-1", "Name", TEXT, false, &verify()), "requiredness counts");
+        let base = scenario_fingerprint("REQ-X", "SC-1", "Name", TEXT, true, &verify());
+        assert_ne!(base, scenario_fingerprint("REQ-X", "SC-1", "Name", TEXT, false, &verify()), "requiredness counts");
         let other_context = [FingerprintVerification { context: "ci/y".into(), command: Some("cargo test".into()) }];
-        assert_ne!(base, scenario_fingerprint("cap", "REQ-X", "SC-1", "Name", TEXT, true, &other_context), "verify context counts");
+        assert_ne!(base, scenario_fingerprint("REQ-X", "SC-1", "Name", TEXT, true, &other_context), "verify context counts");
         assert!(base.starts_with("cag-fp/1:"), "the fingerprint is versioned");
     }
 

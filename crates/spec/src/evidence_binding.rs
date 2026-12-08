@@ -30,6 +30,9 @@ pub struct BoundScenario {
     /// CAG REQ-CAG-003: the stable canonical identity (allocated `scenario-id` token, else provisional). Distinct from
     /// `scenario_key`, which is a content hash used for the evidence check-run context.
     pub canonical_scenario_id: String,
+    /// CAG REQ-CAG-003 (D4): the versioned content fingerprint from the one shared implementation — a changed
+    /// text/verify/requiredness is visible here without changing the identity.
+    pub scenario_fingerprint: String,
     /// The `verify: context=` of the scenario.
     pub context: String,
     /// The id of the `.platform/tasks.yaml` task whose `contexts` list that context.
@@ -142,13 +145,27 @@ fn bind_scenario(binding: &mut EvidenceBinding, graph: &Graph, site: &ScenarioSi
         return;
     }
     let key = scenario_key(site.requirement_id, site.requirement_text, site.scenario_name, site.text);
+    let canonical_id = crate::scenario_identity::scenario_id(site.requirement_id, site.scenario_name, site.text);
+    let fingerprint_inputs: Vec<crate::scenario_identity::FingerprintVerification> = verifications
+        .iter()
+        .map(|v| crate::scenario_identity::FingerprintVerification { context: v.context.clone(), command: v.command.clone() })
+        .collect();
+    let fingerprint = crate::scenario_identity::scenario_fingerprint(
+        site.requirement_id,
+        &canonical_id,
+        site.scenario_name,
+        site.text,
+        scenario_requires_verification(site.text),
+        &fingerprint_inputs,
+    );
     for verification in verifications {
         match resolve_context(graph, &verification.context) {
             Ok(task) => binding.scenarios.push(BoundScenario {
                 requirement_id: site.requirement_id.to_owned(),
                 scenario_name: site.scenario_name.to_owned(),
                 scenario_key: key.clone(),
-                canonical_scenario_id: crate::scenario_identity::scenario_id(site.requirement_id, site.scenario_name, site.text),
+                canonical_scenario_id: canonical_id.clone(),
+                scenario_fingerprint: fingerprint.clone(),
                 context: verification.context,
                 repository_task_id: task,
                 required: verification.required,
