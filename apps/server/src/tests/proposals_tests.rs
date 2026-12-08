@@ -1207,7 +1207,7 @@ use super::*;
             .bind(fixture.repo_id.as_uuid()).bind(system_id).bind(&base_sha).execute(&fixture.pool).await.unwrap();
         fixture.state.spec.replace_changes(fixture.repo_id, system_id, &[spec::ParsedChangeInput {
             slug: "show-model".to_string(), title: Some("Показывать модель ответа".to_string()), proposal: Some("Показывать модель ответа под сообщением".to_string()),
-            created_from_sha: base_sha.clone(), archived_at: None, repository_ids: vec![fixture.repo_id.as_uuid()], deltas: vec![],
+            created_from_sha: base_sha.clone(), archived_at: None, change_class: None, repository_ids: vec![fixture.repo_id.as_uuid()], deltas: vec![],
             tasks: vec![spec::ChangeTask::new(Some("Реализация".to_string()), Some("1.1".to_string()), "Показывать модель ответа под сообщением".to_string(), false, None)],
         }]).await.unwrap();
 
@@ -1583,7 +1583,7 @@ use super::*;
             title: Some("Approved implementation".to_string()),
             proposal: Some("Implement one real task".to_string()),
             created_from_sha: base_sha.clone(),
-            archived_at: None,
+            archived_at: None, change_class: None,
             repository_ids: repositories,
             deltas: vec![],
             tasks: vec![spec::ChangeTask::new(Some("Implementation".to_string()), Some("1.1".to_string()), "Implement the accepted behavior".to_string(), false, None)],
@@ -1862,7 +1862,7 @@ use super::*;
             title: Some("Показывать модель ответа".to_string()),
             proposal: Some("Показывать модель ответа под сообщением".to_string()),
             created_from_sha: base_sha.clone(),
-            archived_at: None,
+            archived_at: None, change_class: None,
             repository_ids: vec![fixture.repo_id.as_uuid(), other.as_uuid()],
             deltas: vec![],
             tasks: spec::parse_tasks(&tasks_bound_to(&fixture.ids, &[&own_path, &other_path])).unwrap(),

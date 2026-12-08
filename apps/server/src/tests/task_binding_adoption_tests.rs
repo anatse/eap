@@ -117,7 +117,7 @@ impl MergedChange {
         let repository_ids = self.state.spec.list_repository_changes(self.system_id.as_uuid(), &slug).await.unwrap().into_iter().map(|c| c.repo_id.as_uuid()).collect();
         self.state.spec.replace_changes(self.backend, self.system_id.as_uuid(), &[spec::ParsedChangeInput {
             slug, title: Some("A change with bound lines".to_string()), proposal: Some("Each line names its repository".to_string()),
-            created_from_sha: sha.to_owned(), archived_at: None, repository_ids, deltas: vec![], tasks: spec::parse_tasks(&text).unwrap(),
+            created_from_sha: sha.to_owned(), archived_at: None, change_class: None, repository_ids, deltas: vec![], tasks: spec::parse_tasks(&text).unwrap(),
         }]).await.unwrap();
     }
 
@@ -208,7 +208,7 @@ pub(super) async fn merged_change_of(lines: impl Fn(&str, &str, &str) -> Vec<Lin
         title: Some("A change with bound lines".to_string()),
         proposal: Some("Each line names its repository".to_string()),
         created_from_sha: base_sha.clone(),
-        archived_at: None,
+        archived_at: None, change_class: None,
         repository_ids,
         deltas: vec![],
         tasks,

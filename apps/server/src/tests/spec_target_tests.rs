@@ -40,11 +40,11 @@ async fn rest_and_mcp_confirm_target_without_rewriting_historical_snapshot() {
     state.spec.replace_changes(repo_id, system_id.as_uuid(), &[
         spec::ParsedChangeInput {
             slug: "legacy-release".into(), title: Some("Release change".into()), proposal: Some("Historical proposal".into()),
-            created_from_sha: base.to_string(), archived_at: None, repository_ids: vec![repo_id.as_uuid()], deltas: vec![], tasks: vec![],
+            created_from_sha: base.to_string(), archived_at: None, change_class: None, repository_ids: vec![repo_id.as_uuid()], deltas: vec![], tasks: vec![],
         },
         spec::ParsedChangeInput {
             slug: "snapshot-mcp".into(), title: Some("MCP snapshot change".into()), proposal: Some("Unpinned change".into()),
-            created_from_sha: base.to_string(), archived_at: None, repository_ids: vec![repo_id.as_uuid()], deltas: vec![], tasks: vec![],
+            created_from_sha: base.to_string(), archived_at: None, change_class: None, repository_ids: vec![repo_id.as_uuid()], deltas: vec![], tasks: vec![],
         },
     ]).await.unwrap();
     let change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = 'legacy-release'")
@@ -158,7 +158,7 @@ async fn mcp_workspace_pins_an_owner_confirmed_primary_target_and_retries_idempo
         .bind(repo_id.as_uuid()).bind(system_id.as_uuid()).bind(base.to_string()).execute(&pool).await.unwrap();
     state.spec.replace_changes(repo_id, system_id.as_uuid(), &[spec::ParsedChangeInput {
         slug: "workspace-primary".into(), title: Some("Primary workspace change".into()), proposal: Some("Historical proposal".into()),
-        created_from_sha: base.to_string(), archived_at: None, repository_ids: vec![repo_id.as_uuid()], deltas: vec![], tasks: vec![],
+        created_from_sha: base.to_string(), archived_at: None, change_class: None, repository_ids: vec![repo_id.as_uuid()], deltas: vec![], tasks: vec![],
     }]).await.unwrap();
     let change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = 'workspace-primary'")
         .bind(system_id.as_uuid()).fetch_one(&pool).await.unwrap();
@@ -404,7 +404,7 @@ async fn owner_confirms_an_uncertain_change_on_the_primary_line_without_a_snapsh
         .bind(repo_id.as_uuid()).bind(system_id.as_uuid()).bind(base.to_string()).execute(&pool).await.unwrap();
     state.spec.replace_changes(repo_id, system_id.as_uuid(), &[spec::ParsedChangeInput {
         slug: "legacy-primary".into(), title: Some("Uncertain legacy change".into()), proposal: Some("Historical proposal".into()),
-        created_from_sha: base.to_string(), archived_at: None, repository_ids: vec![repo_id.as_uuid()], deltas: vec![], tasks: vec![],
+        created_from_sha: base.to_string(), archived_at: None, change_class: None, repository_ids: vec![repo_id.as_uuid()], deltas: vec![], tasks: vec![],
     }]).await.unwrap();
     let change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = 'legacy-primary'")
         .bind(system_id.as_uuid()).fetch_one(&pool).await.unwrap();

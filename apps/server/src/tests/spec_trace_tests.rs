@@ -55,7 +55,7 @@ use super::*;
         let pinned_sha = rev_parse(dir, "HEAD").await;
         let tasks = spec::parse_tasks("## 1. Work\n- [ ] 1.1 Red task (Sonnet; REQ-TRC-001; без зависимостей; ловушка: x)\n- [ ] 1.2 Green task (Opus; REQ-TRC-001; без зависимостей)\n- [ ] 1.3 Task without any Merge Request (Sonnet)\n- [ ] 1.4 Task whose branch is gone (Sonnet)\n").unwrap();
         let delta = spec::ChangeDelta { capability_key: "trace-cap".into(), requirement_key: "REQ-TRC-001".into(), operation: spec::ChangeOperation::Added, name: "Trace thing".into(), text: "The platform MUST trace.".into() };
-        let change = spec::ParsedChangeInput { slug: slug.clone(), title: Some("Trace change".into()), proposal: Some("p".into()), created_from_sha: pinned_sha.clone(), archived_at: None, repository_ids: vec![repo_id.as_uuid()], deltas: vec![delta], tasks };
+        let change = spec::ParsedChangeInput { slug: slug.clone(), title: Some("Trace change".into()), proposal: Some("p".into()), created_from_sha: pinned_sha.clone(), archived_at: None, change_class: None, repository_ids: vec![repo_id.as_uuid()], deltas: vec![delta], tasks };
         state.spec.replace_changes(repo_id, system_id.as_uuid(), &[change]).await.unwrap();
 
         let agent_subject = format!("trace-agent-{}", Uuid::new_v4().simple());
