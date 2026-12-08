@@ -904,6 +904,9 @@ async fn ensure_process_task(
                 format!("product-process-profile:{profile_id}@{profile_version}"),
             ];
             let task_title = format!("AI review {} for MR {}", kind.as_str(), mr.id);
+            let operations = spec::SpecStore::new(deps.pool.clone())
+                .ensure_operations_change(run.repo_id)
+                .await?;
             let description = format!(
                 "Review merge request {} at head {} and base {}.\nTag: {}.\nProcess {} version {}, stage {}.\nRole: {}.\n\nTitle: {}\n\nDescription:\n{}\n\nDiff:\n{}\n\nReviewer results:\n{}",
                 mr.id,
@@ -928,7 +931,7 @@ async fn ensure_process_task(
                     AgentTaskPriority::Normal,
                     "ai-review",
                     Some(mr.id),
-                    None,
+                    Some(operations.id),
                     &tags,
                 )
                 .await?
