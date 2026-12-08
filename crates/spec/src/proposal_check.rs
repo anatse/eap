@@ -294,10 +294,21 @@ mod tests {
         run_with_scope(spec, tasks, &scope)
     }
 
+    /// D-01: the same proposal under an explicit `change.yaml`.
+    fn run_class(change: &str, spec: &str) -> Vec<ProposalProblem> {
+        let specs = [("model-display", spec)];
+        let scope = [TaskRepositoryScope { repository_id: uuid::Uuid::nil(), path: "fixture".into() }];
+        check_proposal_with_scope(
+            &ProposalFiles { intent: "# Модель ответа\n", proposal: "# Почему\nЧеловек просит видеть модель.\n", design: "# Дизайн\nСобытие несёт модель.\n", tasks: TASKS, specs: &specs, change },
+            &scope,
+            &issued,
+        )
+    }
+
     fn run_with_scope(spec: &str, tasks: &str, scope: &[TaskRepositoryScope]) -> Vec<ProposalProblem> {
         let specs = [("model-display", spec)];
         check_proposal_with_scope(
-            &ProposalFiles { intent: "# Модель ответа\n", proposal: "# Почему\nЧеловек просит видеть модель.\n", design: "# Дизайн\nСобытие несёт модель.\n", tasks, specs: &specs },
+            &ProposalFiles { intent: "# Модель ответа\n", proposal: "# Почему\nЧеловек просит видеть модель.\n", design: "# Дизайн\nСобытие несёт модель.\n", tasks, specs: &specs, change: "" },
             scope,
             &issued,
         )
@@ -310,6 +321,48 @@ mod tests {
     #[test]
     fn a_real_proposal_has_no_problems() {
         assert_eq!(run(SPEC, TASKS), vec![]);
+    }
+
+    /// D-01 (REQ-SDEL-001): the classification rules. Red until `change.yaml`
+    /// and its delta rules exist in the validator.
+    #[test]
+    fn a_functional_change_without_a_delta_is_refused() {
+        // No change.yaml at all is the historical default: functional.
+        let found = run_class("", "");
+        assert!(found.iter().any(|p| p.code == "functional_without_delta"), "{found:?}");
+        let found = run("", TASKS);
+        assert!(found.iter().any(|p| p.code == "functional_without_delta"), "{found:?}");
+    }
+
+    #[test]
+    fn a_functional_change_with_a_delta_is_not_named_by_the_class_rules() {
+        assert!(!run_class("", SPEC).iter().any(|p| p.code == "functional_without_delta"), "{:?}", run_class("", SPEC));
+        assert!(!run_class("change_class: functional\n", SPEC).iter().any(|p| p.code == "functional_without_delta"));
+    }
+
+    #[test]
+    fn a_nonfunctional_class_cannot_add_requirements() {
+        let change = "change_class: operational\n";
+        let found = run_class(change, SPEC);
+        assert!(found.iter().any(|p| p.code == "classification_bypasses_specification"), "{found:?}");
+        // A MODIFIED-only delta is not new functionality: technical improvement may carry it.
+        let modified = SPEC.replace("## ADDED Requirements", "## MODIFIED Requirements");
+        assert!(!run_class("change_class: technical_improvement\n", &modified).iter().any(|p| p.code == "classification_bypasses_specification"));
+    }
+
+    #[test]
+    fn an_implementation_correction_needs_refs_when_it_has_no_delta() {
+        let found = run_class("change_class: implementation_correction\n", "");
+        assert!(found.iter().any(|p| p.code == "correction_without_refs"), "{found:?}");
+        let with_refs = "change_class: implementation_correction\nrequirements:\n  - id: REQ-XYZ-001\n    relation: corrects\n";
+        assert!(!run_class(with_refs, "").iter().any(|p| p.code == "correction_without_refs"), "{:?}", run_class(with_refs, ""));
+    }
+
+    #[test]
+    fn an_unknown_class_is_refused_not_guessed() {
+        let found = run_class("change_class: experimental\n", SPEC);
+        assert!(found.iter().any(|p| p.code == "change_class_unreadable"), "{found:?}");
+        // Refused outright: a class the platform cannot name is never silently re-read as one it can.
     }
 
     #[test]
@@ -430,7 +483,7 @@ mod tests {
 
     fn source_problems(spec: &str) -> Vec<ProposalProblem> {
         let specs = [("model-display", spec)];
-        check_sources(&ProposalFiles { intent: "i", proposal: "p", design: "d", tasks: TASKS, specs: &specs }, &ledger())
+        check_sources(&ProposalFiles { intent: "i", proposal: "p", design: "d", tasks: TASKS, specs: &specs, change: "" }, &ledger())
     }
 
     #[test]
