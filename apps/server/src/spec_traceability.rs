@@ -329,17 +329,6 @@ pub async fn required_scenario_blockers(
             })?;
             candidate_requirements.extend(parsed.requirements);
         }
-        let candidate_scenarios: Vec<(String, bool)> = candidate_requirements
-            .iter()
-            .flat_map(|req| {
-                req.scenarios.iter().map(|scenario| {
-                    (
-                        scenario.id.clone(),
-                        spec::scenario_requires_verification(&scenario.text),
-                    )
-                })
-            })
-            .collect();
 
         // ---- Baseline (design D2, REQ-CAG-002) ----
         // An amendment (one accepted snapshot of this change in this repository) is held
@@ -434,24 +423,83 @@ pub async fn required_scenario_blockers(
                 }
             }
         }
-        for (requirement_id, name, text) in obligations {
-            let allocation = spec::scenario_identity::ScenarioAllocation::default();
-            let canonical = spec::scenario_identity::canonical_scenario_id(
-                &requirement_id,
-                &name,
-                &text,
-                &allocation,
-            );
-            match candidate_scenarios.iter().find(|(id, _)| *id == canonical) {
-                None => blockers.push(format!(
-                    "accepted required scenario {:?} ({requirement_id}) is removed by the candidate; authorization REQ-CAG-006 required (fail-closed)",
-                    name
+        // ---- Classes (design D5, REQ-CAG-004): matched by canonical_scenario_id,
+        // compared by scenario_fingerprint — never by scenario name. Removed and
+        // downgraded hold the accepted obligation; modified re-demands evidence (the
+        // evidence loop below, whose scenario_key follows the same content change).
+        let baseline_entries: Vec<ScenarioClassInput> = obligations
+            .iter()
+            .map(|(requirement_id, name, text)| {
+                let allocation = spec::scenario_identity::ScenarioAllocation::default();
+                let canonical =
+                    spec::scenario_identity::canonical_scenario_id(requirement_id, name, text, &allocation);
+                let verifications = spec::scenario_verifications(text);
+                let fingerprint = spec::scenario_identity::scenario_fingerprint(
+                    requirement_id,
+                    &canonical,
+                    name,
+                    text,
+                    true,
+                    &verifications
+                        .iter()
+                        .map(|verification| spec::scenario_identity::FingerprintVerification {
+                            context: verification.context.clone(),
+                            command: verification.command.clone(),
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                ScenarioClassInput {
+                    canonical_id: canonical,
+                    fingerprint,
+                    required: true,
+                    requirement_id: requirement_id.clone(),
+                    name: name.clone(),
+                }
+            })
+            .collect();
+        let candidate_entries: Vec<ScenarioClassInput> = candidate_requirements
+            .iter()
+            .flat_map(|req| {
+                req.scenarios.iter().map(|scenario| {
+                    let verifications = spec::scenario_verifications(&scenario.text);
+                    let fingerprint = spec::scenario_identity::scenario_fingerprint(
+                        req.id.as_str(),
+                        &scenario.id,
+                        &scenario.name,
+                        &scenario.text,
+                        spec::scenario_requires_verification(&scenario.text),
+                        &verifications
+                            .iter()
+                            .map(|verification| spec::scenario_identity::FingerprintVerification {
+                                context: verification.context.clone(),
+                                command: verification.command.clone(),
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                    ScenarioClassInput {
+                        canonical_id: scenario.id.clone(),
+                        fingerprint,
+                        required: spec::scenario_requires_verification(&scenario.text),
+                        requirement_id: req.id.as_str().to_string(),
+                        name: scenario.name.clone(),
+                    }
+                })
+            })
+            .collect();
+        for (class, scenario) in classify_scenarios(&baseline_entries, &candidate_entries) {
+            match class {
+                ScenarioClass::Removed => blockers.push(format!(
+                    "accepted required scenario {:?} ({}) is removed by the candidate; authorization REQ-CAG-006 required (fail-closed)",
+                    scenario.name, scenario.requirement_id
                 )),
-                Some((_, false)) => blockers.push(format!(
-                    "accepted required scenario {:?} ({requirement_id}) is downgraded to optional by the candidate; authorization REQ-CAG-006 required (fail-closed)",
-                    name
+                ScenarioClass::Downgraded => blockers.push(format!(
+                    "accepted required scenario {:?} ({}) is downgraded to optional by the candidate; authorization REQ-CAG-006 required (fail-closed)",
+                    scenario.name, scenario.requirement_id
                 )),
-                Some((_, true)) => {}
+                // Added and modified re-demand evidence, which the loop below already does
+                // on the pinned head; unchanged reuses it (task 3.1 tightens the reuse
+                // predicate to exact SHA + fingerprint).
+                ScenarioClass::Added | ScenarioClass::Modified | ScenarioClass::Unchanged => {}
             }
         }
 
@@ -582,6 +630,58 @@ fn collect_required_scenarios(
             }
         }
     }
+}
+
+/// One scenario as the classifier (design D5, REQ-CAG-004) sees it: identity, content
+/// fingerprint and requiredness, plus the naming the blocker messages cite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScenarioClassInput {
+    canonical_id: String,
+    fingerprint: String,
+    required: bool,
+    requirement_id: String,
+    name: String,
+}
+
+/// The five comparison classes of design D5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ScenarioClass {
+    Added,
+    Modified,
+    Unchanged,
+    Removed,
+    Downgraded,
+}
+
+/// Classifies every scenario of the union of baseline and candidate, matched strictly by
+/// `canonical_id` (never by name: a rename with an allocated token is modified, not
+/// remove+add) and compared by the full `fingerprint`.
+fn classify_scenarios(
+    baseline: &[ScenarioClassInput],
+    candidate: &[ScenarioClassInput],
+) -> Vec<(ScenarioClass, ScenarioClassInput)> {
+    let mut result = Vec::new();
+    for entry in candidate {
+        match baseline.iter().find(|accepted| accepted.canonical_id == entry.canonical_id) {
+            None => result.push((ScenarioClass::Added, entry.clone())),
+            Some(accepted) => {
+                let class = if accepted.required && !entry.required {
+                    ScenarioClass::Downgraded
+                } else if accepted.fingerprint != entry.fingerprint {
+                    ScenarioClass::Modified
+                } else {
+                    ScenarioClass::Unchanged
+                };
+                result.push((class, accepted.clone()));
+            }
+        }
+    }
+    for accepted in baseline {
+        if !candidate.iter().any(|entry| entry.canonical_id == accepted.canonical_id) {
+            result.push((ScenarioClass::Removed, accepted.clone()));
+        }
+    }
+    result
 }
 
 fn status_is_at_least(status: &str, threshold: &str) -> bool {
@@ -1141,5 +1241,79 @@ mod tests {
         assert!(!status_is_at_least("IN_PROGRESS", "COMPLETED"));
         assert!(status_is_at_least("VERIFIED", "COMPLETED"));
         assert!(status_is_at_least("MERGED", "COMPLETED"));
+    }
+
+    // ---- CAG task 2.3 (REQ-CAG-004, design D5): the five classes ----
+
+    fn class_entry(id: &str, fingerprint: &str, required: bool) -> ScenarioClassInput {
+        ScenarioClassInput {
+            canonical_id: id.to_string(),
+            fingerprint: fingerprint.to_string(),
+            required,
+            requirement_id: "REQ-DEMO-001".to_string(),
+            name: "Scenario".to_string(),
+        }
+    }
+
+    fn classes(result: &[(ScenarioClass, ScenarioClassInput)]) -> Vec<(ScenarioClass, String)> {
+        result.iter().map(|(class, entry)| (*class, entry.canonical_id.clone())).collect()
+    }
+
+    #[test]
+    fn the_five_classes_follow_identity_fingerprint_and_requiredness() {
+        let baseline = [
+            class_entry("kept", "fp-a", true),
+            class_entry("edited", "fp-b", true),
+            class_entry("optional-kept", "fp-c", false),
+            class_entry("demoted", "fp-d", true),
+            class_entry("dropped", "fp-e", true),
+        ];
+        let candidate = [
+            class_entry("kept", "fp-a", true),          // unchanged
+            class_entry("edited", "fp-b2", true),       // modified: same id, new fingerprint
+            class_entry("optional-kept", "fp-c", false), // optional stays optional (not downgraded)
+            class_entry("demoted", "fp-d", false),      // downgraded: required true -> false
+            class_entry("fresh", "fp-f", true),         // added
+            // "dropped" absent from the candidate: removed
+        ];
+        let result = classify_scenarios(&baseline, &candidate);
+        let mut actual = classes(&result);
+        actual.sort();
+        let mut expected = [
+            (ScenarioClass::Added, "fresh"),
+            (ScenarioClass::Unchanged, "kept"),
+            (ScenarioClass::Modified, "edited"),
+            (ScenarioClass::Unchanged, "optional-kept"),
+            (ScenarioClass::Downgraded, "demoted"),
+            (ScenarioClass::Removed, "dropped"),
+        ]
+        .map(|(class, id)| (class, id.to_string()));
+        expected.sort();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_rename_with_an_allocated_token_is_modified_not_remove_add() {
+        // The name is not the identity (design D5's own trap): the same allocated id with a
+        // new name changes the fingerprint, and the class is modified.
+        let baseline = [ScenarioClassInput {
+            name: "Old name".to_string(),
+            ..class_entry("SC-9", "fp-old", true)
+        }];
+        let candidate = [ScenarioClassInput {
+            name: "New name".to_string(),
+            ..class_entry("SC-9", "fp-new", true)
+        }];
+        assert_eq!(
+            classes(&classify_scenarios(&baseline, &candidate)),
+            [(ScenarioClass::Modified, "SC-9")].map(|(class, id)| (class, id.to_string()))
+        );
+        // And a genuinely different id under the same name is remove+add, never "unchanged".
+        let candidate = [class_entry("SC-10", "fp-old", true)];
+        assert_eq!(
+            classes(&classify_scenarios(&baseline, &candidate)),
+            [(ScenarioClass::Added, "SC-10"), (ScenarioClass::Removed, "SC-9")]
+                .map(|(class, id)| (class, id.to_string()))
+        );
     }
 }
