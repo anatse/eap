@@ -18,6 +18,10 @@ struct StoredProposalCandidate {
     /// silently falling back to the proposal repository.
     #[serde(default)]
     repositories: Vec<Uuid>,
+    /// D-01 (REQ-SDEL-001): the change's `change.yaml`, verbatim. Empty
+    /// means a `functional` change, the historical default.
+    #[serde(default)]
+    change_class_yaml: String,
 }
 
 impl StoredProposalCandidate {
@@ -779,6 +783,7 @@ impl AgentGateway {
                     McpError::invalid_request("specs is required for a new proposal", None)
                 })?,
                 repositories: params.repositories.clone(),
+                change_class_yaml: params.change_class_yaml.clone().unwrap_or_default(),
             }
         };
         // The scope is part of the candidate, so a repair keeps it. A repair
@@ -902,6 +907,7 @@ impl AgentGateway {
             candidate.proposal.as_str(),
             candidate.design.as_str(),
             candidate.tasks.as_str(),
+            candidate.change_class_yaml.as_str(),
         ]
         .into_iter()
         .chain(specs.iter().map(|(_, content)| *content))
@@ -973,6 +979,7 @@ impl AgentGateway {
             design: &candidate.design,
             tasks: &candidate.tasks,
             specs: &specs,
+            change: &candidate.change_class_yaml,
         };
         // A scope problem makes the task-binding check meaningless (its
         // subject is the very scope that is wrong); report the scope itself.
@@ -1139,6 +1146,12 @@ impl AgentGateway {
             format!("openspec/changes/{slug}/scope.yaml"),
             change_scope_file(&scope_repositories).into_bytes(),
         ));
+        if !candidate.change_class_yaml.trim().is_empty() {
+            files.push((
+                format!("openspec/changes/{slug}/change.yaml"),
+                candidate.change_class_yaml.trim_end().as_bytes().to_vec(),
+            ));
+        }
         let operations: Vec<git::FileOp> = files
             .iter()
             .map(|(path, content)| git::FileOp::Write {

@@ -45,6 +45,10 @@ pub struct SubmitProposalParams {
     /// list together with its patches.
     #[serde(default)]
     pub repositories: Vec<Uuid>,
+    /// D-01 (REQ-SDEL-001): the change's `change.yaml` (`change_class`,
+    /// direct requirement refs). Empty means `functional`.
+    #[serde(default)]
+    pub change_class_yaml: Option<String>,
     /// A bounded repair of the durable candidate returned by a prior `repair` response.
     #[serde(default)]
     pub repair: Option<ProposalRepairParam>,
