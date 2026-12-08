@@ -3097,7 +3097,10 @@ impl SpecStore {
 
         let mut scenarios_by_requirement: HashMap<Uuid, Vec<Scenario>> = HashMap::new();
         for (requirement_id, name, text, _position) in scenario_rows {
-            scenarios_by_requirement.entry(requirement_id).or_default().push(Scenario { name, text });
+            // shortcut: the DB projection has no `scenario_id` column yet, so the read path leaves it empty; the
+            // authoritative parser/projection path computes it. Wire `spec_scenario.scenario_id` in the 1.1 projection
+            // migration before any consumer depends on the id from this read.
+            scenarios_by_requirement.entry(requirement_id).or_default().push(Scenario { name, text, id: String::new() });
         }
 
         let mut requirements_by_capability: HashMap<Uuid, Vec<Requirement>> = HashMap::new();
@@ -4642,8 +4645,8 @@ mod tests {
                     name: "Releases are tagged".to_string(),
                     text: "Every release MUST carry an immutable tag.".to_string(),
                     scenarios: vec![
-                        Scenario { name: "A release is cut".to_string(), text: "- **WHEN** a release is cut\n- **THEN** a tag is created".to_string() },
-                        Scenario { name: "A tag already exists".to_string(), text: "- **WHEN** the tag exists\n- **THEN** the release is rejected".to_string() },
+                        Scenario { name: "A release is cut".to_string(), text: "- **WHEN** a release is cut\n- **THEN** a tag is created".to_string(), id: String::new() },
+                        Scenario { name: "A tag already exists".to_string(), text: "- **WHEN** the tag exists\n- **THEN** the release is rejected".to_string(), id: String::new() },
                     ],
                 }],
                 findings: vec![],

@@ -140,6 +140,9 @@ impl RequirementId {
 pub struct Scenario {
     pub name: String,
     pub text: String,
+    /// Stable identity (CAG REQ-CAG-003): the allocated `<!-- scenario-id: … -->` token, else the deterministic
+    /// provisional id. Computed after the requirement id is final, so it resolves the same way in every consumer.
+    pub id: String,
 }
 
 /// A factual link from an OpenSpec scenario to the check that proves it.
@@ -365,7 +368,7 @@ pub(crate) fn parse_document(capability_id: &str, content: &str) -> Result<Parse
             if req.scenarios.len() >= MAX_SCENARIOS_PER_REQUIREMENT {
                 return Err(ParseError::TooManyScenarios { requirement: req.name.clone(), limit: MAX_SCENARIOS_PER_REQUIREMENT, actual: req.scenarios.len() + 1 });
             }
-            req.scenarios.push(Scenario { name: name.to_string(), text: String::new() });
+            req.scenarios.push(Scenario { name: name.to_string(), text: String::new(), id: String::new() });
             scenario_bodies.last_mut().expect("a requirement exists, so its scenario bucket does").push(Vec::new());
             sink = Sink::ScenarioBody;
             continue;
@@ -504,6 +507,17 @@ pub(crate) fn parse_document(capability_id: &str, content: &str) -> Result<Parse
                 }
             }
             flat_index += 1;
+        }
+    }
+
+    // CAG REQ-CAG-003: the stable scenario identity is resolved once the requirement id is final, so a provisional
+    // requirement key yields a deterministic provisional scenario id and an allocated token is taken verbatim.
+    for group in groups.iter_mut() {
+        for req in group.requirements.iter_mut() {
+            let requirement_id = req.id.as_str().to_owned();
+            for scenario in req.scenarios.iter_mut() {
+                scenario.id = crate::scenario_identity::scenario_id(&requirement_id, &scenario.name, &scenario.text);
+            }
         }
     }
 
