@@ -64,8 +64,8 @@ pub use work_graph::{WorkGraph, WorkGraphEdge, WorkPackageNode, WORK_PACKAGE_SUM
 pub use archive::{apply_change_delta, SyncError};
 pub use config::{parse_config, resolve_agreement, resolve_agreement_layered, AgreementChannel, AgreementLayer, AgreementLevel, AgreementProvenance, AvailableArtifactType, ConfigParseError, ResolvedAgreement, ResolvedRule, WorkingAgreementConfig, MAX_CONFIG_BYTES, NO_AGREEMENT_DECLARED};
 pub use change::{
-    is_valid_slug, parse_archived_dir_name, parse_delta_file, parse_proposal, parse_scope_file, parse_tasks, render_scope_file, ChangeDelta, ChangeOperation, ChangeParseError, ChangeTask,
-    ParsedProposal, MAX_PROPOSAL_BYTES, MAX_TASKS, MAX_TASKS_BYTES,
+    is_valid_slug, parse_archived_dir_name, parse_change_class_file, parse_delta_file, parse_proposal, parse_scope_file, parse_tasks, render_change_class_file, render_scope_file,
+    ChangeClassFile, ChangeDelta, ChangeOperation, ChangeParseError, ChangeRequirementRef, ChangeTask, ParsedProposal, MAX_PROPOSAL_BYTES, MAX_TASKS, MAX_TASKS_BYTES,
 };
 pub use parser::{
     check_unique_ids, parse, scenario_requires_verification, scenario_verifications, Capability, DuplicateId, Finding, FindingKind, ParseError, Requirement, RequirementId, Scenario,

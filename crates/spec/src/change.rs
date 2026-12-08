@@ -286,6 +286,64 @@ pub fn render_scope_file(repositories: &[Uuid]) -> String {
     out
 }
 
+/// D-01 (REQ-SDEL-001): the platform-owned `change.yaml` of a change — its
+/// class and its direct requirement references. An absent file means
+/// `functional` (the historical default), never an unclassified change.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeClassFile {
+    #[serde(default)]
+    pub change_class: Option<String>,
+    #[serde(default)]
+    pub requirements: Vec<ChangeRequirementRef>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeRequirementRef {
+    pub id: String,
+    pub relation: String,
+}
+
+pub const CHANGE_CLASSES: &[&str] =
+    &["functional", "implementation_correction", "technical_improvement", "operational"];
+pub const CHANGE_REQUIREMENT_RELATIONS: &[&str] = &["implements", "corrects", "touches"];
+
+/// Parses `change.yaml`. Refuses unknown keys and unknown class/relation
+/// words: a classification the platform cannot name would silently weaken
+/// the delta rules it is meant to trigger.
+pub fn parse_change_class_file(content: &str) -> Result<ChangeClassFile, String> {
+    let parsed: ChangeClassFile = serde_yaml::from_str(content).map_err(|error| error.to_string())?;
+    if let Some(class) = &parsed.change_class {
+        if !CHANGE_CLASSES.contains(&class.as_str()) {
+            return Err(format!(
+                "change.yaml declares unknown change_class {class:?}; use one of {CHANGE_CLASSES:?}"
+            ));
+        }
+    }
+    for requirement in &parsed.requirements {
+        if !CHANGE_REQUIREMENT_RELATIONS.contains(&requirement.relation.as_str()) {
+            return Err(format!(
+                "change.yaml declares unknown relation {:?} for {}; use implements, corrects or touches",
+                requirement.relation, requirement.id
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Renders the `change.yaml` a proposal writes for a declared class.
+pub fn render_change_class_file(class: &str, requirements: &[ChangeRequirementRef]) -> String {
+    let mut out = format!("change_class: {class}\n");
+    if !requirements.is_empty() {
+        out.push_str("requirements:\n");
+        for requirement in requirements {
+            out.push_str(&format!("  - id: {}\n    relation: {}\n", requirement.id, requirement.relation));
+        }
+    }
+    out
+}
+
 /// One `openspec/changes/<slug>/specs/<capability_key>/spec.md` — the
 /// delta file for one capability. Reuses [`parser::parse_document`] (this
 /// module's own doc) and maps each `## ADDED/MODIFIED/REMOVED

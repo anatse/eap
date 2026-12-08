@@ -7,7 +7,7 @@
 //! trap and dependencies that exist and do not loop. The parser is reused, not
 //! copied, so what is checked here is what the projection would store.
 
-use crate::{parse_delta_file, parse_tasks, resolve_task_repository_bindings, ChangeOperation, TaskRepositoryScope};
+use crate::{parse_change_class_file, parse_delta_file, parse_tasks, resolve_task_repository_bindings, ChangeOperation, TaskRepositoryScope};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -21,6 +21,9 @@ pub struct ProposalFiles<'a> {
     pub tasks: &'a str,
     /// `(capability key, spec.md)` for each `specs/<capability>/spec.md`.
     pub specs: &'a [(&'a str, &'a str)],
+    /// The change's `change.yaml` (D-01, REQ-SDEL-001); empty means a
+    /// `functional` change, the historical default.
+    pub change: &'a str,
 }
 
 /// One reason a proposal is not ready. `code` is stable and meant for a machine (and
@@ -81,6 +84,8 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
 
     // Requirements: an id the platform issued, a normative word, a scenario with WHEN and THEN.
     let mut requirement_ids: BTreeSet<String> = BTreeSet::new();
+    let mut delta_requirements = 0usize;
+    let mut added_requirements = 0usize;
     for (capability, text) in files.specs {
         let deltas = match parse_delta_file(capability, text) {
             Ok((deltas, _findings)) => deltas,
@@ -89,6 +94,8 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
                 continue;
             }
         };
+        delta_requirements += deltas.iter().filter(|delta| delta.operation != ChangeOperation::Removed).count();
+        added_requirements += deltas.iter().filter(|delta| delta.operation == ChangeOperation::Added).count();
         for delta in deltas.iter().filter(|delta| delta.operation != ChangeOperation::Removed) {
             let subject = if delta.requirement_key.starts_with("REQ-") { delta.requirement_key.clone() } else { delta.name.clone() };
             if !delta.requirement_key.starts_with("REQ-") {
