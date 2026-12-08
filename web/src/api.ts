@@ -1,5 +1,5 @@
-Warning: truncated output (original token count: 51426)
-Total output lines: 4823
+Warning: truncated output (original token count: 51657)
+Total output lines: 4842
 
 // UI-1c: a thin fetch wrapper over the real REST routes UI-1a added
 // (`GET /repos`, `GET /repos/{id}/tree`, `GET /repos/{id}/blob`) --
@@ -868,12 +868,13 @@ async function apiFetch(path: string): Promise<Response> {
 
 /// UI-3b's own first mutating calls (`POST`/`PATCH`/`DELETE`) -- every
 /// prior slice only ever needed `apiFetch`'s plain `GET`.
-async function apiMutate(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown): Promise<Response> {
+async function apiMutate(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown, extraHeaders: Record<string, string> = {}): Promise<Response> {
   return fetch(`${config.apiBaseUrl}${path}`, {
     method,
     headers: {
       Authorization: `Bearer ${getAccessToken() ?? ""}`,
       ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      ...extraHeaders,
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
@@ -1554,7 +1555,1697 @@ export async function requestRecovery(repoId: string, taskId: string, body: { ex
 }
 
 export async function getTaskDiagnostics(repoId: string, taskId: string): Promise<TaskDiagnostics> {
-  return (await expectOk(await apiFetch(`/repos/${repoId}/tasks/${taskId}/…21426 tokens truncated…_request_target_branch: string | null;
+  return (await expectOk(await apiFetch(`/repos/${repoId}/tasks/${taskId}/diagnostics`), "GET task diagnostics")).json() as Promise<TaskDiagnostics>;
+}
+
+export const claimTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "claim");
+export const releaseTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "release");
+export const completeTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "complete");
+export const cancelTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "cancel");
+/// REQ-ACI-017: a person returns a task stopped for decomposition or clarification to the queue; agent tokens are refused.
+export const reopenTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "reopen");
+
+/// REQ-ACI-029: "continue now" for a task whose chain waits for a model limit -- its waiting retries become due at once and
+/// the pause of their deployment is lifted. A person only: an agent token gets 403. No attempt is spent.
+///
+/// `409` is not a failure here: it says the task does not wait (any more) -- the wait ended by itself between the page's last
+/// read and the click -- so the result is "nothing resumed" and the caller refreshes.
+export async function resumeWait(repoId: string, taskId: string): Promise<{ retries_resumed: number; pauses_lifted: number }> {
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/resume-wait`, "POST", {});
+  if (res.status === 409) return { retries_resumed: 0, pauses_lifted: 0 };
+  await expectOk(res, "POST task resume-wait");
+  return (await res.json()) as { retries_resumed: number; pauses_lifted: number };
+}
+
+/// agent-task-orchestration task 1.3 (REQ-AEP-004): a blocker or
+/// dependent task -- deliberately narrower than `AgentTaskInfo`, just
+/// enough to identify and show why a task waits. A blocker in a
+/// repository this caller cannot read is simply absent from the list
+/// the server returns (never a redacted placeholder), so an empty
+/// `blockers` array for a `blocked` task is a real, visible gap worth
+/// saying so in the UI rather than treating as "no blockers".
+export interface DependencyTaskInfo {
+  id: string;
+  repo_id: string;
+  title: string;
+  status: AgentTaskInfo["status"];
+}
+
+/// `GET /repos/{id}/tasks/{task_id}/dependencies` -- what must finish
+/// before this task can start.
+export async function listTaskBlockers(repoId: string, taskId: string): Promise<DependencyTaskInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/tasks/${taskId}/dependencies`), "GET task blockers");
+  return (await res.json()) as DependencyTaskInfo[];
+}
+
+/// `GET /repos/{id}/tasks/{task_id}/blocked` -- the reverse direction:
+/// what this task is holding up.
+export async function listTaskBlocked(repoId: string, taskId: string): Promise<DependencyTaskInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/tasks/${taskId}/blocked`), "GET tasks blocked by this one");
+  return (await res.json()) as DependencyTaskInfo[];
+}
+
+/// `POST /repos/{id}/tasks/{task_id}/dependencies` -- `blockingTaskId`
+/// may live in a different repository (REQ-AEP-004 is cross-repository
+/// by design); the server checks write access on its repo independently.
+export async function addTaskDependency(repoId: string, taskId: string, blockingTaskId: string): Promise<AgentTaskInfo> {
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/dependencies`, "POST", { blocking_task_id: blockingTaskId });
+  await expectOk(res, "POST task dependency");
+  return (await res.json()) as AgentTaskInfo;
+}
+
+/// `DELETE /repos/{id}/tasks/{task_id}/dependencies/{blocking_task_id}`
+/// -- if this was the last unfinished blocker, the task unblocks in the
+/// same call (design.md's own named escape hatch for a `cancelled`
+/// blocker, which never unblocks its dependents on its own).
+export async function removeTaskDependency(repoId: string, taskId: string, blockingTaskId: string): Promise<AgentTaskInfo> {
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/dependencies/${blockingTaskId}`, "DELETE");
+  await expectOk(res, "DELETE task dependency");
+  return (await res.json()) as AgentTaskInfo;
+}
+
+/// UI-2a's `GET /repos/{id}/blame` -- one entry per line of `path` as it
+/// exists at `ref`. `null` on a 404, same "absence is a normal case"
+/// contract as `getTree`/`getBlob`.
+export async function getBlame(repoId: string, path: string, ref?: string): Promise<BlameLine[] | null> {
+  const qs = new URLSearchParams({ path });
+  if (ref) qs.set("ref", ref);
+  const res = await apiFetch(`/repos/${repoId}/blame?${qs.toString()}`);
+  if (res.status === 404) return null;
+  await expectOk(res, "GET blame");
+  return (await res.json()) as BlameLine[];
+}
+
+/// UI-3a's `GET /orgs` -- every root org the caller may read by default.
+/// NF-8 (`tasks/new_features_plan.md`): `opts.action` filters by a
+/// different `Action` than the default `read` (e.g. `"admin"` for a
+/// repo-creation org picker, since `POST /repos` requires `admin` on
+/// the chosen org), and `opts.flat` returns every org at any depth, not
+/// only roots -- a caller who is `admin` on a sub-org, never a root,
+/// would otherwise never see it. The org tree's own entry point either
+/// way; a UI expands one root via `getOrgDescendants` when not using
+/// `flat`.
+export async function listOrgs(opts?: { action?: "read" | "write" | "admin" | "grant"; flat?: boolean }): Promise<OrgSummary[]> {
+  const qs = new URLSearchParams();
+  if (opts?.action) qs.set("action", opts.action);
+  if (opts?.flat) qs.set("flat", "true");
+  const suffix = qs.toString();
+  const res = await expectOk(await apiFetch(`/orgs${suffix ? `?${suffix}` : ""}`), "GET /orgs");
+  return (await res.json()) as OrgSummary[];
+}
+
+/// `GET /orgs/{id}/descendants` -- every node strictly below `orgId`, at
+/// any depth, root-first -- a full subtree in one call, not one call per
+/// tree level.
+export async function getOrgDescendants(orgId: string): Promise<OrgSummary[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/descendants`), "GET org descendants");
+  return (await res.json()) as OrgSummary[];
+}
+
+export async function getOrgAncestors(orgId: string): Promise<OrgSummary[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/ancestors`), "GET org ancestors");
+  return (await res.json()) as OrgSummary[];
+}
+
+/// `POST /orgs` -- `parentId` omitted creates a root org (open to any
+/// authenticated caller, auto-granted Owner); otherwise requires `admin`
+/// on `parentId`, enforced server-side.
+export async function createOrg(name: string, slug: string, parentId?: string): Promise<OrgSummary> {
+  const res = await apiMutate("/orgs", "POST", { name, slug, parent_id: parentId });
+  await expectOk(res, "POST /orgs");
+  return (await res.json()) as OrgSummary;
+}
+
+/// `PATCH /orgs/{id}` -- backlog item 5: `name` and `slug` are two real,
+/// independent fields (`name` is the org's display name; `slug` is its
+/// path segment) -- this used to accept only `slug` and call that a
+/// "rename," which meant the UI's rename dialog could never actually
+/// change what the user means by "rename." Either field may be sent
+/// alone or together; `undefined` leaves that field untouched.
+export async function renameOrg(orgId: string, updates: { name?: string; slug?: string }): Promise<OrgSummary> {
+  const body: Record<string, unknown> = {};
+  if (updates.name !== undefined) body.name = updates.name;
+  if (updates.slug !== undefined) body.slug = updates.slug;
+  const res = await apiMutate(`/orgs/${orgId}`, "PATCH", body);
+  await expectOk(res, "PATCH org");
+  return (await res.json()) as OrgSummary;
+}
+
+/// `DELETE /orgs/{id}` -- backlog item 3. Refused (409) server-side with
+/// a child org, a repository still pointing at it, or if the node is a
+/// synthetic per-repo node -- see `orgs.rs`'s own doc for exactly which
+/// condition maps to which message. `expectOk` surfaces that message
+/// (via its own `HTTP {status}: {text}` shape) to the caller unchanged.
+export async function deleteOrg(orgId: string): Promise<void> {
+  const res = await apiMutate(`/orgs/${orgId}`, "DELETE");
+  await expectOk(res, "DELETE org");
+}
+
+/// `PATCH /orgs/{id}` -- the "Project" fields half ("Наброски" idea #1,
+/// typed per Phase 9 D1), same route `renameOrg` above uses for its own
+/// field, applied independently server-side. `architectureDoc: ""`
+/// clears it back to null; `undefined` leaves whatever is already
+/// stored untouched.
+export async function updateOrgProjectFields(orgId: string, kind: OrgKind, architectureDoc?: string): Promise<OrgSummary> {
+  const body: Record<string, unknown> = { kind };
+  if (architectureDoc !== undefined) body.architecture_doc = architectureDoc;
+  const res = await apiMutate(`/orgs/${orgId}`, "PATCH", body);
+  await expectOk(res, "PATCH org");
+  return (await res.json()) as OrgSummary;
+}
+
+/// `POST /orgs/{id}/move` -- re-parents an org. Moving to the root is not
+/// supported by the backend (see `orgs.rs`'s own doc) -- `newParentId` is
+/// required here, not optional.
+export async function moveOrg(orgId: string, newParentId: string): Promise<OrgSummary> {
+  const res = await apiMutate(`/orgs/${orgId}/move`, "POST", { parent_id: newParentId });
+  await expectOk(res, "POST org move");
+  return (await res.json()) as OrgSummary;
+}
+
+/// `GET /orgs/{id}` -- a single org's own detail, for `OrgDetailPage`'s
+/// header (name/slug/path) -- the tree view only ever has a summary in
+/// hand, never the org this specific page was navigated to standalone
+/// (e.g. a bookmark/direct link).
+export async function getOrg(orgId: string): Promise<OrgSummary> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}`), "GET org");
+  return (await res.json()) as OrgSummary;
+}
+
+/// `GET /orgs/{id}/role-bindings` -- requires `admin` on the org,
+/// enforced server-side; a 403 here is real, not a bug.
+export async function listRoleBindings(orgId: string): Promise<RoleBindingInfo[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/role-bindings`), "GET role bindings");
+  return (await res.json()) as RoleBindingInfo[];
+}
+
+/// `POST /orgs/{id}/role-bindings` -- requires `grant` (only `Owner`
+/// carries it), enforced server-side. `subject` is a Keycloak `sub` (or
+/// PAT-resolved identity), not a display name -- see `role_bindings.rs`'s
+/// own doc for why.
+export async function createRoleBinding(orgId: string, subject: string, role: string, effect: "allow" | "deny" = "allow"): Promise<RoleBindingInfo> {
+  const res = await apiMutate(`/orgs/${orgId}/role-bindings`, "POST", { subject, role, effect });
+  await expectOk(res, "POST role binding");
+  return (await res.json()) as RoleBindingInfo;
+}
+
+/// `DELETE /orgs/{id}/role-bindings/{bindingId}` -- requires `grant`, same
+/// as create.
+export async function deleteRoleBinding(orgId: string, bindingId: string): Promise<void> {
+  const res = await apiMutate(`/orgs/${orgId}/role-bindings/${bindingId}`, "DELETE");
+  await expectOk(res, "DELETE role binding");
+}
+
+/// `GET /orgs/{id}/system-repositories` (task 9a-1) -- a System's
+/// explicit engineering composition, ACL-filtered per row server-side
+/// (`system_repositories.rs`'s own D18 doc: a member repo the caller
+/// can't `Read` is silently absent, not a 403 for the whole call).
+/// `id` must name a `kind = 'SYSTEM'` org node or the server 400s.
+export async function listSystemRepositories(orgId: string): Promise<SystemRepositoryInfo[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/system-repositories`), "GET system repositories");
+  return (await res.json()) as SystemRepositoryInfo[];
+}
+
+/// `POST /orgs/{id}/system-repositories` -- requires `admin` on the
+/// System **and** `admin` on `repoId` itself (D18: membership must not
+/// be mintable by someone with no standing on the repository). A `403`
+/// here is the caller lacking that repo-level admin, by design, not a
+/// bug -- surface it verbatim via `expectOk`'s thrown error. A second
+/// `SPEC` repository (D14: at most one) or a repo already a member both
+/// come back as a real `409`, same treatment.
+export async function addSystemRepository(orgId: string, repoId: string, role: SystemRepositoryRole): Promise<SystemRepositoryInfo> {
+  const res = await apiMutate(`/orgs/${orgId}/system-repositories`, "POST", { repo_id: repoId, role });
+  await expectOk(res, "POST system repository");
+  return (await res.json()) as SystemRepositoryInfo;
+}
+
+/// `DELETE /orgs/{id}/system-repositories/{repoId}` -- `admin` on the
+/// System alone (removing a repo from a System's composition takes
+/// nothing away from whoever actually owns/administers it).
+export async function removeSystemRepository(orgId: string, repoId: string): Promise<void> {
+  const res = await apiMutate(`/orgs/${orgId}/system-repositories/${repoId}`, "DELETE");
+  await expectOk(res, "DELETE system repository");
+}
+
+/// `GET /repos/{id}/permissions` (UI-18) -- requires `admin` on the
+/// repository, enforced server-side. The resolved "who can reach this
+/// repo and why" view -- different from a raw `role-bindings` listing,
+/// this walks the whole ancestor chain plus the repo's own node.
+export async function listRepoPermissions(repoId: string): Promise<RepoPermissionInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/permissions`), "GET repo permissions");
+  return (await res.json()) as RepoPermissionInfo[];
+}
+
+/// `GET /me` (backlog item 7) -- the caller's own identity, read from
+/// the server-verified token, not decoded client-side (`auth.ts` never
+/// decodes the JWT -- the server already verified signature/issuer/
+/// expiry, so it's the honest source, and this also makes the check
+/// reusable by an agent acting through a grant). `client_id` is what
+/// lets the header visibly distinguish a token issued to an agent grant
+/// from a human login.
+export interface CurrentUser {
+  subject: string;
+  username?: string;
+  display_name: string;
+  client_id?: string;
+  realm_roles: string[];
+}
+
+export async function getCurrentUser(): Promise<CurrentUser> {
+  const res = await expectOk(await apiFetch("/me"), "GET /me");
+  return (await res.json()) as CurrentUser;
+}
+
+/// UI-17: one real Keycloak user (`GET /users`, NF-26). `sub` is the
+/// stable join key `createRoleBinding`'s own `subject` param needs --
+/// `username`/`email`/`display_name` exist only to make the picker
+/// legible to a human, never sent anywhere.
+export interface UserInfo {
+  sub: string;
+  username: string;
+  email?: string;
+  display_name?: string;
+  /** Client-side only: Keycloak does not know this subject, its name is the one its access token was given. */
+  known_from_token?: boolean;
+}
+
+/// Backlog item 8: `GET /users` grew real server-side paging -- the
+/// response is now one page, not a bare array.
+export interface UserPage {
+  items: UserInfo[];
+  has_more: boolean;
+}
+
+/// `GET /users` -- any authenticated caller (identity lookup, not a
+/// capability grant, `users.rs`'s own doc). `search` is Keycloak's own
+/// fuzzy match; omitted lists every user. `limit` defaults to 20
+/// server-side, capped at 100 (a request above the cap is a 400); `offset`
+/// pages past the first `limit` rows. `has_more` says whether a further
+/// page exists.
+export async function listUsers(opts?: { search?: string; offset?: number; limit?: number }): Promise<UserPage> {
+  const qs = new URLSearchParams();
+  if (opts?.search) qs.set("search", opts.search);
+  if (opts?.offset !== undefined) qs.set("offset", String(opts.offset));
+  if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
+  const suffix = qs.toString();
+  const res = await expectOk(await apiFetch(`/users${suffix ? `?${suffix}` : ""}`), "GET users");
+  return (await res.json()) as UserPage;
+}
+
+/// Backlog item 1 (tasks/impove_05_09.md) follow-up: a subject `GET
+/// /users` can never resolve because its own Keycloak account was
+/// deleted (found live -- an orphaned PAT's subject 404s against
+/// Keycloak's own Admin API directly) still has one real fallback
+/// source of a human-readable label: the newest PAT it ever minted own
+/// self-chosen name. See `@/lib/userDirectory`'s own `UserDirectoryProvider`
+/// for where this actually gets merged in.
+export interface PatIdentityInfo {
+  subject: string;
+  name: string;
+}
+
+export async function listPatIdentities(): Promise<PatIdentityInfo[]> {
+  const res = await expectOk(await apiFetch("/pat-identities"), "GET pat-identities");
+  return (await res.json()) as PatIdentityInfo[];
+}
+
+/// `GET /orgs/{id}/task-reference-patterns` (UI-8c) -- requires `admin`
+/// on the org, same as role bindings.
+export async function listTaskReferencePatterns(orgId: string): Promise<TaskReferencePatternInfo[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/task-reference-patterns`), "GET task reference patterns");
+  return (await res.json()) as TaskReferencePatternInfo[];
+}
+
+/// `POST /orgs/{id}/task-reference-patterns` -- requires `admin`.
+/// `urlTemplate` omitted (not just empty) when blank, matching the
+/// backend's own "empty string normalizes to no template" handling.
+export async function createTaskReferencePattern(orgId: string, trackerName: string, pattern: string, urlTemplate: string): Promise<TaskReferencePatternInfo> {
+  const res = await apiMutate(`/orgs/${orgId}/task-reference-patterns`, "POST", {
+    tracker_name: trackerName,
+    pattern,
+    ...(urlTemplate.trim() ? { url_template: urlTemplate.trim() } : {}),
+  });
+  await expectOk(res, "POST task reference pattern");
+  return (await res.json()) as TaskReferencePatternInfo;
+}
+
+/// `DELETE /orgs/{id}/task-reference-patterns/{patternId}` -- requires
+/// `admin`. Patterns aren't editable in place (`task_references.rs`'s
+/// own doc) -- change one by deleting and re-creating it.
+export async function deleteTaskReferencePattern(orgId: string, patternId: string): Promise<void> {
+  const res = await apiMutate(`/orgs/${orgId}/task-reference-patterns/${patternId}`, "DELETE");
+  await expectOk(res, "DELETE task reference pattern");
+}
+
+/// `GET /repos/{id}/branch-protection` -- requires `admin` on the repo.
+/// Returns this repo's own rules *and* any org-level default it inherits
+/// (backlog item 6).
+export async function listBranchProtectionRules(repoId: string): Promise<BranchProtectionListing> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/branch-protection`), "GET branch protection");
+  return (await res.json()) as BranchProtectionListing;
+}
+
+/// `POST /repos/{id}/branch-protection` -- requires `admin` on the repo.
+export async function createBranchProtectionRule(
+  repoId: string,
+  opts: {
+    pattern: string;
+    blockDirectPush?: boolean;
+    blockForcePush?: boolean;
+    requiredApprovals?: number;
+    requiredHumanApprovals?: number;
+    allowedPushers?: string[];
+    requiredCheckContexts?: string[];
+  },
+): Promise<BranchProtectionRule> {
+  const res = await apiMutate(`/repos/${repoId}/branch-protection`, "POST", {
+    pattern: opts.pattern,
+    block_direct_push: opts.blockDirectPush ?? false,
+    block_force_push: opts.blockForcePush ?? true,
+    required_approvals: opts.requiredApprovals ?? 0,
+    required_human_approvals: opts.requiredHumanApprovals ?? 0,
+    allowed_pushers: opts.allowedPushers ?? [],
+    required_check_contexts: opts.requiredCheckContexts ?? [],
+  });
+  await expectOk(res, "POST branch protection");
+  return (await res.json()) as BranchProtectionRule;
+}
+
+/// `DELETE /repos/{id}/branch-protection/{ruleId}` -- requires `admin` on
+/// the repo.
+export async function deleteBranchProtectionRule(repoId: string, ruleId: string): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/branch-protection/${ruleId}`, "DELETE");
+  await expectOk(res, "DELETE branch protection");
+}
+
+/// Backlog item 3 (tasks/impove_05_09.md): the repo-scoped
+/// default-reviewer list -- subjects auto-suggested as reviewers on
+/// every new merge request against this repo.
+export interface DefaultReviewersResponse {
+  subjects: string[];
+}
+
+/// `GET /repos/{id}/default-reviewers` -- requires `read` on the repo.
+export async function listDefaultReviewers(repoId: string): Promise<string[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/default-reviewers`), "GET default reviewers");
+  return ((await res.json()) as DefaultReviewersResponse).subjects;
+}
+
+/// `POST /repos/{id}/default-reviewers` -- requires `admin` on the repo.
+/// Idempotent: adding an already-listed subject is a no-op, not a
+/// conflict. Returns the full, updated list.
+export async function addDefaultReviewer(repoId: string, subject: string): Promise<string[]> {
+  const res = await apiMutate(`/repos/${repoId}/default-reviewers`, "POST", { subject });
+  await expectOk(res, "POST default reviewer");
+  return ((await res.json()) as DefaultReviewersResponse).subjects;
+}
+
+/// `DELETE /repos/{id}/default-reviewers/{subject}` -- requires `admin`
+/// on the repo. Idempotent: removing a never-listed subject is still a
+/// 204.
+export async function removeDefaultReviewer(repoId: string, subject: string): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/default-reviewers/${encodeURIComponent(subject)}`, "DELETE");
+  await expectOk(res, "DELETE default reviewer");
+}
+
+/// managed-mr-ai-review 2.2: the repo-level AI review rule. `read`
+/// on the repo to see it, `admin` to change it.
+export interface AiReviewRuleReviewer {
+  position: number;
+  model: string;
+  focus: string;
+  skills: string[];
+}
+
+export interface AiReviewRule {
+  enabled: boolean;
+  trigger_mode: "title" | "tags";
+  sequence_mode: "sequential" | "parallel";
+  synthesizer_model: string | null;
+  token_budget: number | null;
+  follow_up_tasks: boolean;
+  reviewers: AiReviewRuleReviewer[];
+}
+
+export interface AiReviewRuleReviewerInput {
+  model: string;
+  focus: string;
+  skills: string[];
+}
+
+export interface AiReviewRuleInput {
+  enabled: boolean;
+  trigger_mode: "title" | "tags";
+  sequence_mode: "sequential" | "parallel";
+  synthesizer_model: string | null;
+  token_budget: number | null;
+  follow_up_tasks: boolean;
+  reviewers: AiReviewRuleReviewerInput[];
+}
+
+/// `GET /repos/{id}/ai-review-rule` -- requires `read` on the repo. A
+/// repository with no rule answers the disabled default.
+export async function getAiReviewRule(repoId: string): Promise<AiReviewRule> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/ai-review-rule`), "GET AI review rule");
+  return (await res.json()) as AiReviewRule;
+}
+
+/// `PUT /repos/{id}/ai-review-rule` -- requires `admin` on the repo.
+export async function saveAiReviewRule(repoId: string, rule: AiReviewRuleInput): Promise<AiReviewRule> {
+  const res = await apiMutate(`/repos/${repoId}/ai-review-rule`, "PUT", rule);
+  await expectOk(res, "PUT AI review rule");
+  return (await res.json()) as AiReviewRule;
+}
+
+export interface AiReviewProcessStage {
+  profiles: string[];
+  mode: "sequential" | "parallel";
+}
+
+export type AiReviewCondition =
+  | { type: "task_type"; value: string }
+  | { type: "tag"; value: string }
+  | { type: "stage_outcome"; stage_id: string; is: string }
+  | { type: "finding_count"; stage_id: string; minimum: number }
+  | { type: "all" | "any"; conditions: AiReviewCondition[] }
+  | { type: "not"; condition: AiReviewCondition };
+
+export type AiReviewBlock =
+  | { type: "stage"; id: string; reviewers: AiReviewProcessStage; supervisor_profile_id: string }
+  | { type: "sequence"; blocks: AiReviewBlock[] }
+  | { type: "parallel"; blocks: AiReviewBlock[] }
+  | { type: "branch"; cases: { condition: AiReviewCondition; block: AiReviewBlock }[]; default: AiReviewBlock };
+
+export interface AiReviewProcess {
+  id: string;
+  tag: string;
+  org_id: string | null;
+  repo_id: string | null;
+  stages: AiReviewProcessStage[];
+  tree: AiReviewBlock;
+  supervisor_profile_id: string;
+  version: number;
+  updated_by: string;
+  updated_at: string;
+  inherited: boolean;
+}
+
+export interface AiReviewProcessInput {
+  tag: string;
+  stages: AiReviewProcessStage[];
+  supervisor_profile_id: string;
+  tree?: AiReviewBlock;
+}
+
+export async function listOrgAiReviewProcesses(orgId: string): Promise<AiReviewProcess[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/ai-review-processes`), "GET organization AI review processes");
+  return (await res.json()) as AiReviewProcess[];
+}
+
+export async function saveOrgAiReviewProcess(orgId: string, process: AiReviewProcessInput): Promise<AiReviewProcess> {
+  const res = await apiMutate(`/orgs/${orgId}/ai-review-processes`, "PUT", process);
+  await expectOk(res, "PUT organization AI review process");
+  return (await res.json()) as AiReviewProcess;
+}
+
+export interface AiReviewDataPolicy {
+  configured: boolean;
+  provider_ids: string[];
+  allowed_regions: string[];
+  updated_by?: string | null;
+  updated_at?: string | null;
+}
+
+export async function getOrgAiReviewDataPolicy(orgId: string): Promise<AiReviewDataPolicy> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/ai-review-data-policy`), "GET organization AI review data policy");
+  return (await res.json()) as AiReviewDataPolicy;
+}
+
+export async function saveOrgAiReviewDataPolicy(orgId: string, policy: Pick<AiReviewDataPolicy, "provider_ids" | "allowed_regions">): Promise<AiReviewDataPolicy> {
+  const res = await apiMutate(`/orgs/${orgId}/ai-review-data-policy`, "PUT", policy);
+  await expectOk(res, "PUT organization AI review data policy");
+  return (await res.json()) as AiReviewDataPolicy;
+}
+
+export interface AiReviewPresetProfile {
+  id: string;
+  slug: string;
+  display_name: string;
+  role: "reviewer" | "supervisor";
+  origin: "predefined";
+}
+
+export async function installOrgAiReviewProfilePresets(orgId: string): Promise<AiReviewPresetProfile[]> {
+  const res = await apiMutate(`/orgs/${orgId}/ai-review-processes/predefined-profiles`, "POST", {});
+  await expectOk(res, "POST organization AI review profile presets");
+  return (await res.json()) as AiReviewPresetProfile[];
+}
+
+export async function listRepoAiReviewProcesses(repoId: string): Promise<AiReviewProcess[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/ai-review-processes`), "GET repository AI review processes");
+  return (await res.json()) as AiReviewProcess[];
+}
+
+export async function saveRepoAiReviewProcess(repoId: string, process: AiReviewProcessInput): Promise<AiReviewProcess> {
+  const res = await apiMutate(`/repos/${repoId}/ai-review-processes`, "PUT", process);
+  await expectOk(res, "PUT repository AI review process");
+  return (await res.json()) as AiReviewProcess;
+}
+
+export interface AiReviewDryRun {
+  run_id: string;
+  state: string;
+  selected_blocks: { block_path: number[]; status: string; selected_case: number | null }[];
+  findings: unknown[];
+}
+
+export async function startAiReviewDryRun(repoId: string, mrId: string, idempotencyKey: string): Promise<{ run_id: string; state: string }> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/ai-review-dry-runs`, "POST", {}, { "Idempotency-Key": idempotencyKey });
+  await expectOk(res, "POST AI review dry-run");
+  return (await res.json()) as { run_id: string; state: string };
+}
+
+export async function getAiReviewDryRun(repoId: string, runId: string): Promise<AiReviewDryRun> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/ai-review-dry-runs/${runId}`), "GET AI review dry-run");
+  return (await res.json()) as AiReviewDryRun;
+}
+
+/// `GET /orgs/{id}/branch-protection-defaults` -- requires `admin` on the org.
+export async function listOrgBranchProtectionDefaults(orgId: string): Promise<OrgBranchProtectionDefault[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/branch-protection-defaults`), "GET org branch protection defaults");
+  return (await res.json()) as OrgBranchProtectionDefault[];
+}
+
+/// `POST /orgs/{id}/branch-protection-defaults` -- requires `admin` on
+/// the org. A repository under this org's own subtree inherits this
+/// default for `pattern` unless it declares its own rule for the
+/// identical pattern (backlog item 6).
+export async function createOrgBranchProtectionDefault(
+  orgId: string,
+  opts: {
+    pattern: string;
+    blockDirectPush?: boolean;
+    blockForcePush?: boolean;
+    requiredApprovals?: number;
+    requiredHumanApprovals?: number;
+    allowedPushers?: string[];
+    requiredCheckContexts?: string[];
+  },
+): Promise<OrgBranchProtectionDefault> {
+  const res = await apiMutate(`/orgs/${orgId}/branch-protection-defaults`, "POST", {
+    pattern: opts.pattern,
+    block_direct_push: opts.blockDirectPush ?? false,
+    block_force_push: opts.blockForcePush ?? true,
+    required_approvals: opts.requiredApprovals ?? 0,
+    required_human_approvals: opts.requiredHumanApprovals ?? 0,
+    allowed_pushers: opts.allowedPushers ?? [],
+    required_check_contexts: opts.requiredCheckContexts ?? [],
+  });
+  await expectOk(res, "POST org branch protection default");
+  return (await res.json()) as OrgBranchProtectionDefault;
+}
+
+/// `DELETE /orgs/{id}/branch-protection-defaults/{ruleId}` -- requires
+/// `admin` on the org.
+export async function deleteOrgBranchProtectionDefault(orgId: string, ruleId: string): Promise<void> {
+  const res = await apiMutate(`/orgs/${orgId}/branch-protection-defaults/${ruleId}`, "DELETE");
+  await expectOk(res, "DELETE org branch protection default");
+}
+
+/// `GET /repos/{id}/merge-requests` -- every MR against this repo (as
+/// target), newest first per the backend's own default ordering.
+export async function listMergeRequests(repoId: string, status?: "open" | "merged" | "closed"): Promise<MergeRequestInfo[]> {
+  const qs = status ? `?status=${status}` : "";
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests${qs}`), "GET merge requests");
+  return (await res.json()) as MergeRequestInfo[];
+}
+
+/// `GET /repos/{id}/merge-requests/{mrId}`.
+export async function getMergeRequest(repoId: string, mrId: string): Promise<MergeRequestDetail> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}`), "GET merge request");
+  return (await res.json()) as MergeRequestDetail;
+}
+
+/// `POST /repos/{id}/merge-requests` -- `sourceRepoId` defaults to
+/// `repoId` (the overwhelmingly common same-repo case); pass a different
+/// id for a cross-fork MR. `stackedOnMrId`: stacked pull requests --
+/// when set, `targetBranch` is ignored server-side and computed instead
+/// from that (must be open, must live in this same repo) merge request's
+/// own source branch.
+export async function createMergeRequest(
+  repoId: string,
+  opts: { sourceRepoId?: string; sourceBranch: string; targetBranch: string; title: string; description?: string; draft?: boolean; stackedOnMrId?: string; changeIntent?: string },
+): Promise<MergeRequestInfo> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests`, "POST", {
+    source_repo_id: opts.sourceRepoId ?? repoId,
+    source_branch: opts.sourceBranch,
+    target_branch: opts.targetBranch,
+    title: opts.title,
+    description: opts.description ?? "",
+    draft: opts.draft ?? false,
+    stacked_on_mr_id: opts.stackedOnMrId,
+    change_intent: opts.changeIntent,
+  });
+  await expectOk(res, "POST merge request");
+  return (await res.json()) as MergeRequestInfo;
+}
+
+/// `POST /repos/{id}/merge-requests/{mrId}/close`.
+export async function closeMergeRequest(repoId: string, mrId: string): Promise<MergeRequestInfo> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/close`, "POST");
+  await expectOk(res, "POST close merge request");
+  return (await res.json()) as MergeRequestInfo;
+}
+
+/// `POST /repos/{id}/merge-requests/{mr_id}/reopen` -- `close`'s own
+/// inverse. Refused (409) for anything but a `closed` merge request; a
+/// `merged` one never goes back this way (see the route's own doc).
+export async function reopenMergeRequest(repoId: string, mrId: string): Promise<MergeRequestInfo> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/reopen`, "POST");
+  await expectOk(res, "POST reopen merge request");
+  return (await res.json()) as MergeRequestInfo;
+}
+
+/// `POST /repos/{id}/merge-requests/{mrId}/mark-ready`.
+export async function markMergeRequestReady(repoId: string, mrId: string): Promise<MergeRequestInfo> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/mark-ready`, "POST");
+  await expectOk(res, "POST mark ready");
+  return (await res.json()) as MergeRequestInfo;
+}
+
+/// `POST /repos/{id}/merge-requests/{mrId}/rerun-verification` -- requests
+/// the same repository-controlled `agent/validate` pipeline used on MR open.
+export async function rerunMergeRequestVerification(repoId: string, mrId: string): Promise<{ sha: string; context: string; status: string }> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/rerun-verification`, "POST");
+  await expectOk(res, "POST rerun verification");
+  return (await res.json()) as { sha: string; context: string; status: string };
+}
+
+/// `POST /repos/{id}/merge-requests/{mrId}/merge`. A 409 with a
+/// `conflicting_paths`/`blocked_by_base_mr_id` body (REQ-CR-004/006)
+/// throws `MergeFailureError` instead of the generic HTTP-status message
+/// `expectOk` would otherwise produce, so a caller can show the real
+/// files or the blocking merge request rather than just "request failed".
+export async function mergeMergeRequest(repoId: string, mrId: string): Promise<MergeRequestInfo> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/merge`, "POST");
+  if (res.status === 409) {
+    const text = await res.text().catch(() => "");
+    const body = text ? ((): MergeFailureBody | null => { try { return JSON.parse(text) as MergeFailureBody; } catch { return null; } })() : null;
+    if (body && Array.isArray(body.conflicting_paths)) {
+      throw new MergeFailureError(body);
+    }
+    throw new Error(`POST merge -> HTTP 409${text ? `: ${text}` : ""}`);
+  }
+  await expectOk(res, "POST merge");
+  return (await res.json()) as MergeRequestInfo;
+}
+
+/// `GET /repos/{id}/merge-requests/{mrId}/reviews`.
+export async function listReviews(repoId: string, mrId: string): Promise<MrReviewInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/reviews`), "GET reviews");
+  return (await res.json()) as MrReviewInfo[];
+}
+
+/// `POST /repos/{id}/merge-requests/{mrId}/reviews` -- `state` is
+/// `"approved"` or `"changes_requested"`. Upserts on `(mr_id,
+/// reviewer_subject)`: a caller's later review supersedes their own
+/// earlier one, the backend's own real GitHub-matching semantics.
+export async function submitReview(repoId: string, mrId: string, mrState: "approved" | "changes_requested"): Promise<MrReviewInfo> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/reviews`, "POST", { state: mrState });
+  await expectOk(res, "POST review");
+  return (await res.json()) as MrReviewInfo;
+}
+
+/// Backlog item 4 (tasks/impove_05_09.md): who is *expected* to review
+/// this merge request -- distinct from `MrReviewInfo` above (who
+/// *has*). Seeded from the target repo's own default-reviewer list
+/// (backlog item 3) when the MR is opened, and separately addable.
+
+/// `GET /repos/{id}/merge-requests/{mrId}/requested-reviewers`.
+export async function listRequestedReviewers(repoId: string, mrId: string): Promise<string[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/requested-reviewers`), "GET requested reviewers");
+  return ((await res.json()) as { subjects: string[] }).subjects;
+}
+
+/// `POST /repos/{id}/merge-requests/{mrId}/requested-reviewers` --
+/// idempotent, returns the full updated list.
+export async function addRequestedReviewer(repoId: string, mrId: string, subject: string): Promise<string[]> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/requested-reviewers`, "POST", { subject });
+  await expectOk(res, "POST requested reviewer");
+  return ((await res.json()) as { subjects: string[] }).subjects;
+}
+
+/// `DELETE /repos/{id}/merge-requests/{mrId}/requested-reviewers/{subject}`
+/// -- idempotent.
+export async function removeRequestedReviewer(repoId: string, mrId: string, subject: string): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/requested-reviewers/${encodeURIComponent(subject)}`, "DELETE");
+  await expectOk(res, "DELETE requested reviewer");
+}
+
+/// `GET /repos/{id}/merge-requests/{mrId}/diff` (UI-4a) -- the real diff
+/// content between this MR's target and source tips.
+export async function getMrDiff(repoId: string, mrId: string): Promise<MrDiff> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/diff`), "GET diff");
+  return (await res.json()) as MrDiff;
+}
+
+/// `GET /repos/{id}/merge-requests/{mrId}/commits` (UI-4d) -- the real
+/// `target..source` commit range this MR would add, newest first.
+export async function getMrCommits(repoId: string, mrId: string): Promise<CommitInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/commits`), "GET MR commits");
+  return (await res.json()) as CommitInfo[];
+}
+
+/// `GET /repos/{id}/commits/{sha}/check-runs` -- every check run
+/// reported against a commit, most recently updated first. Called with
+/// an MR's own `source_oid` (from `getMrDiff`) for that MR's own
+/// check-run status.
+export async function listCheckRuns(repoId: string, sha: string): Promise<CheckRunInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/check-runs`), "GET check runs");
+  return (await res.json()) as CheckRunInfo[];
+}
+
+/// `GET /repos/{id}/commits/{sha}/comments` -- every comment (general
+/// and inline) on this commit.
+export async function listComments(repoId: string, sha: string): Promise<CommitComment[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/comments`), "GET comments");
+  return (await res.json()) as CommitComment[];
+}
+
+/// `GET /repos/{id}/commits/{sha}/diff` (UI-2d).
+export async function getCommitDiff(repoId: string, sha: string): Promise<CommitDiff> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/diff`), "GET commit diff");
+  return (await res.json()) as CommitDiff;
+}
+
+/// `GET /repos/{id}/commits/{sha}/task-references` (UI-8b).
+export async function listTaskReferences(repoId: string, sha: string): Promise<TaskReference[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/task-references`), "GET task references");
+  return (await res.json()) as TaskReference[];
+}
+
+/// `GET /repos/{id}/task-references?reference_text=` -- "Наброски" idea
+/// #4: every commit in this repo whose extracted task reference exactly
+/// matches `referenceText`, oldest first. The reverse of
+/// `listTaskReferences` above.
+export async function searchTaskReferences(repoId: string, referenceText: string): Promise<TaskReference[]> {
+  const res = await expectOk(
+    await apiFetch(`/repos/${repoId}/task-references?reference_text=${encodeURIComponent(referenceText)}`),
+    "GET task reference search",
+  );
+  return (await res.json()) as TaskReference[];
+}
+
+/// `GET /repos/{id}/commits/{sha}/rationale` -- the full rationale bundle
+/// for one commit ("Наброски" idea #3).
+export async function getRationale(repoId: string, sha: string): Promise<Rationale> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/rationale`), "GET commit rationale");
+  return (await res.json()) as Rationale;
+}
+
+/// `GET /repos/{id}/merge-requests/{mrId}/comments` -- every comment
+/// across this MR's own commit range, not just the current source tip.
+/// Found live: a comment left while an earlier push was the tip went
+/// silently invisible the moment a later push moved it -- `listComments`
+/// (keyed to one exact sha) can't find it, this can.
+export async function getMrComments(repoId: string, mrId: string): Promise<CommitCommen…1657 tokens truncated…-remote
+/// mirrors.
+export async function createMirror(repoId: string, remoteUrl: string, direction: "pull" | "push" | "both", credentialsSecretId?: string): Promise<MirrorInfo> {
+  const res = await apiMutate(`/repos/${repoId}/mirrors`, "POST", { remote_url: remoteUrl, direction, credentials_secret_id: credentialsSecretId });
+  await expectOk(res, "POST mirror");
+  return (await res.json()) as MirrorInfo;
+}
+
+export async function listMirrorSyncs(repoId: string, mirrorId: string): Promise<MirrorSyncAttempt[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/mirrors/${mirrorId}/syncs`), "GET mirror sync history");
+  return (await res.json()) as MirrorSyncAttempt[];
+}
+
+/// REQ-RMR-011: queue one direction for an existing mirror. The server only
+/// records the durable work; the scheduler's worker performs it, so a double
+/// click is one queue row, not two parallel syncs.
+export async function manualMirrorSync(repoId: string, mirrorId: string, direction: "pull" | "push"): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/mirrors/${mirrorId}/sync`, "POST", { direction });
+  await expectOk(res, "POST manual mirror sync");
+}
+
+export async function listMirrorCredentials(orgId: string): Promise<MirrorCredentialInfo[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/mirror-credentials`), "GET mirror credentials");
+  return (await res.json()) as MirrorCredentialInfo[];
+}
+
+export async function createMirrorCredential(orgId: string, input: Record<string, string>): Promise<MirrorCredentialInfo> {
+  const res = await apiMutate(`/orgs/${orgId}/mirror-credentials`, "POST", input);
+  await expectOk(res, "POST mirror credential");
+  return (await res.json()) as MirrorCredentialInfo;
+}
+
+export async function updateMirrorCredential(orgId: string, credentialId: string, input: Record<string, string>): Promise<MirrorCredentialInfo> {
+  const res = await apiMutate(`/orgs/${orgId}/mirror-credentials/${credentialId}`, "PUT", input);
+  await expectOk(res, "PUT mirror credential");
+  return (await res.json()) as MirrorCredentialInfo;
+}
+
+export async function revokeMirrorCredential(orgId: string, credentialId: string): Promise<void> {
+  const res = await apiMutate(`/orgs/${orgId}/mirror-credentials/${credentialId}`, "DELETE");
+  await expectOk(res, "DELETE mirror credential");
+}
+
+/// NF-33's "detach" -- `DELETE /repos/{id}/mirrors/{mirror_id}`. Turns a
+/// mirror-imported repository into an ordinary, independently-owned one
+/// (`mirrors::delete_mirror`'s own doc); also the general "stop syncing
+/// this mirror" action for one created through the plain `createMirror`
+/// dialog above.
+export async function deleteMirror(repoId: string, mirrorId: string): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/mirrors/${mirrorId}`, "DELETE");
+  await expectOk(res, "DELETE mirror");
+}
+
+/// `GET /repos/{id}/agent-activity` (Phase 7, 7E) -- every recorded
+/// Agent Gateway action against this repository, newest first. The same
+/// `agent_provenance` rows the MCP tool `list_agent_activity` reads,
+/// over REST -- this is the only web-UI-visible surface for anything
+/// the whole Agent Gateway (7A-7F) does, so this call is what makes an
+/// agent's real actions observable to a human without needing an MCP
+/// client at all.
+export async function listAgentActivity(repoId: string, limit?: number): Promise<AgentActivityEntry[]> {
+  const query = limit !== undefined ? `?limit=${limit}` : "";
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-activity${query}`), "GET agent activity");
+  return (await res.json()) as AgentActivityEntry[];
+}
+
+/// `GET /repos/{id}/agent-runs` -- durable lifecycle objects for the pilot
+/// control plane, newest first. This deliberately lives beside activity: a
+/// run is the parent narrative, while activity rows are its observed actions.
+export async function listAgentRuns(repoId: string, limit?: number): Promise<AgentRunInfo[]> {
+  const query = limit !== undefined ? `?limit=${limit}` : "";
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs${query}`), "GET agent runs");
+  return (await res.json()) as AgentRunInfo[];
+}
+
+export async function getAgentRun(repoId: string, runId: string): Promise<AgentRunInfo> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}`), "GET agent run");
+  return (await res.json()) as AgentRunInfo;
+}
+
+export interface AgentRunEvent {
+  seq: number;
+  event: "check_started" | "command_waiting" | "check_finished" | string;
+  data: Record<string, unknown>;
+  recorded_at: string;
+}
+
+export async function listAgentRunEvents(repoId: string, runId: string): Promise<AgentRunEvent[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/events`), "GET agent run events");
+  return (await res.json()) as AgentRunEvent[];
+}
+
+export interface ChangeViewInfo {
+  id: string;
+  repo_id: string;
+  spec_change_id: string | null;
+  kind: string;
+  status: string;
+  tasks: Array<{ id: string; title: string; status: string; claimed_by: string | null; merge_request_id: string | null; description: string; blocked_reason: string | null; product_process_execution_id: string | null }>;
+  task_dependencies: Array<{ blocked_task_id: string; blocking_task_id: string; blocking_status: string }>;
+  runs: Array<{ id: string; agent_task_id: string | null; parent_run_id: string | null; status: string; harness: string; model_id: string | null; input_tokens: number | null; output_tokens: number | null; reported_cost_micros: number | null; usage_source: string | null }>;
+  artifacts: Array<{ id: string; agent_task_id: string | null; commit_sha: string | null; merge_request_id: string | null; action: string }>;
+  merge_requests: Array<{ id: string; title: string; status: string; target_branch: string; source_branch: string; merge_commit_oid: string | null }>;
+  checkpoints: Array<{ id: string; run_id: string; task_id: string; state: string; manifest_hash: string; created_at: string }>;
+  conversations: Array<{ id: string; title: string | null; status: string; updated_at: string }>;
+  /// `run_id`: for a task stopped for decomposition, the run whose summary is the `reason`.
+  blockers: Array<{ kind: string; id: string; reason: string; run_id: string | null; waiting_on: "agent" | "person" | "system"; next_action: string }>;
+  usage: { attempts: number; input_tokens: number | null; output_tokens: number | null; reported_cost_micros: number | null; input_tokens_reported: boolean; output_tokens_reported: boolean; cost_reported: boolean };
+  checks: Array<{ id: string; sha: string; context: string; status: string; conclusion: string | null; target_url: string | null }>;
+  dev_evidence: Array<{ id: string; execution_plan_id: string; environment: string; status: string; desired_versions: unknown; actual_versions: unknown; desired_parameters: unknown; evidence: { status_url?: string | null; logs_url?: string | null; message?: string | null; verification?: string } }>;
+}
+
+/// AIP-008: one stable-ID keyed read that joins the lifecycle without
+/// guessing from display names. Null usage means the linked attempts did not
+/// all report that metric; callers must not render it as zero.
+export interface HumanAcceptanceResponse {
+  accepted: boolean;
+  missing: string[];
+  event_id: string | null;
+}
+
+export async function acceptChange(
+  repoId: string,
+  changeId: string,
+  request: { conversation_session_id?: string; intent_sha?: string; spec_sha?: string; commit_sha: string; client_event_id: string },
+): Promise<HumanAcceptanceResponse> {
+  const res = await apiMutate(`/repos/${repoId}/changes/${changeId}/acceptance`, "POST", request);
+  if (res.status !== 409) await expectOk(res, "POST change acceptance");
+  return (await res.json()) as HumanAcceptanceResponse;
+}
+
+export async function getChangeView(repoId: string, changeId: string): Promise<ChangeViewInfo> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/changes/${changeId}/view`), "GET change view");
+  return (await res.json()) as ChangeViewInfo;
+}
+
+/// Evidence endpoints used to render one human-readable Agent Run timeline.
+/// They are read-only and repository-scoped by the server, just like the run
+/// list itself.
+/// `GET /repos/{id}/agent-runs/{run}/journal` (REQ-ARJ-005): one page of the detailed journal of a managed run, with the rights to read the run.
+export interface AgentRunJournalEntry {
+  seq: number;
+  kind: "model_request" | "model_response" | "tool_call" | "note";
+  round: number | null;
+  recorded_at: string;
+  truncated: boolean;
+  original_size_bytes: number;
+  body: unknown;
+  error: string | null;
+}
+
+export interface AgentRunJournalPage {
+  run: { enabled: boolean; incomplete: boolean; first_missing_seq: number | null };
+  entries: AgentRunJournalEntry[];
+  next_after_seq: number | null;
+}
+
+export async function getAgentRunJournal(repoId: string, runId: string, afterSeq = 0, limit = 50): Promise<AgentRunJournalPage> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/journal?after_seq=${afterSeq}&limit=${limit}`), "GET agent run journal");
+  return (await res.json()) as AgentRunJournalPage;
+}
+
+/// `GET /repos/{id}/tasks/{task}/history` (REQ-ATH-002): the history of a task over all its runs. A run event says whether a detailed journal
+/// was written; the journal itself is read with `getAgentRunJournal`.
+export interface TaskHistoryEvent {
+  seq: number;
+  kind: string;
+  run_id: string | null;
+  actor: string | null;
+  data: Record<string, unknown>;
+  recorded_at: string;
+  diagnostic?: ManagedStartDiagnostic | null;
+  journal: { enabled: boolean; incomplete: boolean; entries: number; state: "written" | "not_written" } | null;
+}
+
+export interface TaskHistoryPage {
+  task_id: string;
+  events: TaskHistoryEvent[];
+  diagnostics: DiagnosticProjection;
+  dispatch_evaluation: { state: string; reason: string; excluded_candidates: Array<{ reason: string; count: number }>; updated_at: string } | null;
+  next_after_seq: number | null;
+}
+
+export async function getTaskHistory(repoId: string, taskId: string, afterSeq = 0, limit = 100): Promise<TaskHistoryPage> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/tasks/${taskId}/history?after_seq=${afterSeq}&limit=${limit}`), "GET task history");
+  return (await res.json()) as TaskHistoryPage;
+}
+
+/// REQ-ARJ-001 / REQ-ARJ-004: the organization's detailed run journal -- on or off, how many days it is kept, and "delete journals".
+export interface RunJournalSettings {
+  enabled: boolean;
+  retention_days: number;
+}
+
+export async function getRunJournalSettings(orgId: string): Promise<RunJournalSettings> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/agent-run-journal`), "GET run journal settings");
+  return (await res.json()) as RunJournalSettings;
+}
+
+export async function putRunJournalSettings(orgId: string, settings: RunJournalSettings): Promise<RunJournalSettings> {
+  const res = await expectOk(await apiMutate(`/orgs/${orgId}/agent-run-journal`, "PUT", settings), "PUT run journal settings");
+  return (await res.json()) as RunJournalSettings;
+}
+
+/// Removes every journal entry of every run of the organization, bodies and index; the runs stay. Returns how many entries went.
+export async function deleteRunJournals(orgId: string): Promise<number> {
+  const res = await expectOk(await apiMutate(`/orgs/${orgId}/agent-run-journal/entries`, "DELETE"), "DELETE run journals");
+  return ((await res.json()) as { deleted: number }).deleted;
+}
+
+/// A runtime parameter as the generic editor sees it: key, human name, description, type, bounds and value.
+export interface DynamicParameter {
+  key: string;
+  display_name: string;
+  description: string;
+  kind: "integer" | "boolean" | "text";
+  value: unknown;
+  default_value: unknown;
+  minimum: number | null;
+  maximum: number | null;
+}
+
+export async function getDynamicParameters(orgId: string): Promise<DynamicParameter[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/dynamic-parameters`), "GET dynamic parameters");
+  return (await res.json()) as DynamicParameter[];
+}
+
+export async function putDynamicParameter(orgId: string, key: string, value: unknown): Promise<DynamicParameter> {
+  const res = await expectOk(await apiMutate(`/orgs/${orgId}/dynamic-parameters/${encodeURIComponent(key)}`, "PUT", { value }), "PUT dynamic parameter");
+  return (await res.json()) as DynamicParameter;
+}
+
+export async function listAgentRunFeedback(repoId: string, runId: string): Promise<AgentRunFeedbackEvent[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/feedback`), "GET agent run feedback");
+  return (await res.json()) as AgentRunFeedbackEvent[];
+}
+
+export async function listAgentRunPolicyEvaluations(repoId: string, runId: string): Promise<AgentRunPolicyEvaluation[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/policy-evaluations`), "GET agent run policy evaluations");
+  return (await res.json()) as AgentRunPolicyEvaluation[];
+}
+
+/// `POST /repos/{id}/agent-runs/{run_id}/policy-approvals` -- a human-only
+/// credential approves one `human_gate`/`escalate` policy evaluation on
+/// that run, unblocking its retried action. `repo-scoped-agent-path-
+/// policy` task 1.5 (REQ-AEP-003): the typed client for what used to be a
+/// hand-typed DevTools `fetch()`.
+export async function approveAgentRunPolicy(repoId: string, runId: string, policyEvaluationId: string, reason?: string): Promise<void> {
+  await expectOk(
+    await apiMutate(`/repos/${repoId}/agent-runs/${runId}/policy-approvals`, "POST", { policy_evaluation_id: policyEvaluationId, reason }),
+    "POST agent run policy approval",
+  );
+}
+
+/// `GET /repos/{id}/agent-runs/policy-evaluations/pending` -- every
+/// `human_gate`/`escalate` evaluation across this repository's Agent Runs
+/// with no matching approval yet, oldest first.
+export async function listPendingAgentRunPolicyEvaluations(repoId: string): Promise<PendingAgentRunPolicyEvaluation[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/policy-evaluations/pending`), "GET pending agent run policy evaluations");
+  return (await res.json()) as PendingAgentRunPolicyEvaluation[];
+}
+
+/// `GET /repos/{id}/agent-run-path-policy` -- requires `read` on the repo.
+export async function getAgentRunPathPolicy(repoId: string): Promise<AgentRunPathPolicy> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-run-path-policy`), "GET agent run path policy");
+  return (await res.json()) as AgentRunPathPolicy;
+}
+
+/// `PUT /repos/{id}/agent-run-path-policy` -- requires `admin` on the repo.
+/// `allowedPathGlobs` must be non-empty (the server rejects an empty list).
+export async function setAgentRunPathPolicy(repoId: string, allowedPathGlobs: string[]): Promise<AgentRunPathPolicy> {
+  const res = await apiMutate(`/repos/${repoId}/agent-run-path-policy`, "PUT", { allowed_path_globs: allowedPathGlobs });
+  await expectOk(res, "PUT agent run path policy");
+  return (await res.json()) as AgentRunPathPolicy;
+}
+
+/// `DELETE /repos/{id}/agent-run-path-policy` -- requires `admin` on the
+/// repo. Reverts this repository to the nearest organization/deployment
+/// default.
+export async function clearAgentRunPathPolicy(repoId: string): Promise<void> {
+  await expectOk(await apiMutate(`/repos/${repoId}/agent-run-path-policy`, "DELETE"), "DELETE agent run path policy");
+}
+
+/// Repo action-budget settings. Reads require repository read access; mutations
+/// require repository admin access. Null values inherit deployment defaults.
+export async function getAgentRunActionBudget(repoId: string): Promise<AgentRunActionBudget> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-run-action-budget`), "GET agent run action budget");
+  return (await res.json()) as AgentRunActionBudget;
+}
+
+export async function setAgentRunActionBudget(
+  repoId: string,
+  overrides: Pick<AgentRunActionBudget, "low_actions" | "medium_actions" | "high_actions">,
+): Promise<AgentRunActionBudget> {
+  const res = await apiMutate(`/repos/${repoId}/agent-run-action-budget`, "PUT", overrides);
+  await expectOk(res, "PUT agent run action budget");
+  return (await res.json()) as AgentRunActionBudget;
+}
+
+export async function clearAgentRunActionBudget(repoId: string): Promise<void> {
+  await expectOk(await apiMutate(`/repos/${repoId}/agent-run-action-budget`, "DELETE"), "DELETE agent run action budget");
+}
+
+export interface ValidationAutostart {
+  repo_id: string;
+  enabled: boolean;
+  image: string | null;
+}
+
+export async function getValidationAutostart(repoId: string): Promise<ValidationAutostart> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/validation-autostart`), "GET validation autostart");
+  return (await res.json()) as ValidationAutostart;
+}
+
+export async function setValidationAutostart(repoId: string, setting: { enabled: boolean; image: string | null }): Promise<ValidationAutostart> {
+  const res = await expectOk(await apiMutate(`/repos/${repoId}/validation-autostart`, "PUT", setting), "PUT validation autostart");
+  return (await res.json()) as ValidationAutostart;
+}
+
+export async function getAgentRunContextPack(repoId: string, runId: string): Promise<ContextPackInfo> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-runs/${runId}/context-pack`), "GET agent context pack");
+  return (await res.json()) as ContextPackInfo;
+}
+
+/// `GET /ssh-keys` (P3-6) -- the caller's own keys, including revoked
+/// ones (`ssh_keys.rs`'s own doc), scoped by the Bearer token's subject
+/// server-side.
+export async function listSshKeys(): Promise<SshKeyInfo[]> {
+  const res = await expectOk(await apiFetch("/ssh-keys"), "GET ssh keys");
+  return (await res.json()) as SshKeyInfo[];
+}
+
+/// `POST /ssh-keys` -- `publicKeyOpenssh` is a full `"ssh-ed25519 AAAA... comment"`
+/// line; the fingerprint is always derived server-side, never taken from
+/// the client.
+export async function registerSshKey(name: string, publicKeyOpenssh: string): Promise<SshKeyInfo> {
+  const res = await apiMutate("/ssh-keys", "POST", { name, public_key_openssh: publicKeyOpenssh });
+  await expectOk(res, "POST ssh key");
+  return (await res.json()) as SshKeyInfo;
+}
+
+/// `DELETE /ssh-keys/{id}` -- immediate, no cache/TTL delay (`ssh_keys.rs`'s
+/// own doc): a revoked key stops authenticating on its very next attempt.
+export async function revokeSshKey(id: string): Promise<void> {
+  await expectOk(await apiMutate(`/ssh-keys/${id}`, "DELETE"), "DELETE ssh key");
+}
+
+/// `GET /repos/{id}/webhooks` (UI-12) -- requires `admin` on the repo,
+/// same gate every other webhook route below needs (`webhooks.rs`'s own
+/// `authorize`).
+export async function listWebhooks(repoId: string): Promise<WebhookConfigInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/webhooks`), "GET webhooks");
+  return (await res.json()) as WebhookConfigInfo[];
+}
+
+/// `POST /repos/{id}/webhooks` -- `secret` is the raw HMAC signing key,
+/// accepted exactly once and never returned (`webhooks.rs`'s own doc).
+/// `transformWasmBase64` is UI-12's own out-of-scope input (no upload UI
+/// yet) -- always omitted from here. `events` omitted (the default,
+/// `["push"]`) when not given -- task-webhooks (REQ-TWH-001).
+export async function createWebhook(repoId: string, url: string, secret: string, events?: WebhookEventType[]): Promise<WebhookConfigInfo> {
+  const res = await apiMutate(`/repos/${repoId}/webhooks`, "POST", { url, secret, ...(events ? { events } : {}) });
+  await expectOk(res, "POST webhook");
+  return (await res.json()) as WebhookConfigInfo;
+}
+
+/// `DELETE /repos/{id}/webhooks/{webhook_id}` -- `RoleBindingsPanel`'s
+/// own precedent (`deleteRoleBinding`), not `RepoMirrorsPage` (which has
+/// no delete route at all).
+export async function deleteWebhook(repoId: string, webhookId: string): Promise<void> {
+  await expectOk(await apiMutate(`/repos/${repoId}/webhooks/${webhookId}`, "DELETE"), "DELETE webhook");
+}
+
+/// `GET /repos/{id}/webhooks/{webhook_id}/deliveries` -- newest first,
+/// same keyset-pagination shape as `GET /audit-events`; UI-12 only ever
+/// requests the first page (no "load more" yet).
+export async function listWebhookDeliveries(repoId: string, webhookId: string): Promise<WebhookDeliveryInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/webhooks/${webhookId}/deliveries`), "GET webhook deliveries");
+  return (await res.json()) as WebhookDeliveryInfo[];
+}
+
+/// `PATCH /repos/{id}/webhooks/{webhook_id}` (UI-13, `NF-13`) -- URL and
+/// (task-webhooks, REQ-TWH-001) event subscription; the signing secret
+/// has its own dedicated rotation call below. `events` omitted leaves
+/// the existing subscription untouched (`webhooks.rs`'s own `COALESCE`).
+export async function patchWebhook(repoId: string, webhookId: string, url: string, events?: WebhookEventType[]): Promise<WebhookConfigInfo> {
+  const res = await apiMutate(`/repos/${repoId}/webhooks/${webhookId}`, "PATCH", { url, ...(events ? { events } : {}) });
+  await expectOk(res, "PATCH webhook");
+  return (await res.json()) as WebhookConfigInfo;
+}
+
+/// `POST /repos/{id}/webhooks/{webhook_id}/rotate-secret` (UI-13,
+/// `NF-13`) -- rotates the signing secret **in place**: the old
+/// delete-and-recreate workaround this replaces would `CASCADE`-destroy
+/// the entire delivery log (`webhooks.rs`'s own doc), which is exactly
+/// why the plan sequences this action first among the three.
+export async function rotateWebhookSecret(repoId: string, webhookId: string, secret: string): Promise<WebhookConfigInfo> {
+  const res = await apiMutate(`/repos/${repoId}/webhooks/${webhookId}/rotate-secret`, "POST", { secret });
+  await expectOk(res, "POST rotate webhook secret");
+  return (await res.json()) as WebhookConfigInfo;
+}
+
+/// `POST /repos/{id}/webhooks/{webhook_id}/deliveries/{delivery_id}/redeliver`
+/// (UI-13, `NF-13`) -- re-sends a past delivery on demand over the same
+/// signing/transform path the automatic pipeline uses, updating the same
+/// delivery row in place (never a new one).
+export async function redeliverWebhookDelivery(repoId: string, webhookId: string, deliveryId: string): Promise<WebhookDeliveryInfo> {
+  const res = await apiMutate(`/repos/${repoId}/webhooks/${webhookId}/deliveries/${deliveryId}/redeliver`, "POST");
+  await expectOk(res, "POST redeliver webhook delivery");
+  return (await res.json()) as WebhookDeliveryInfo;
+}
+
+/// UI-16: one listed personal access token (`pats.rs`). `repo_ids`/
+/// `path_globs`/`tool_allowlist` are only ever non-null for a scoped
+/// agent grant -- `null`/absent on each means no restriction on that
+/// axis, the same convention `POST /pats`'s own request body uses.
+export interface PatInfo {
+  id: string;
+  name: string;
+  kind: "human" | "agent";
+  created_at: string;
+  expires_at?: string;
+  /// Absent/undefined for an active token -- `listPats` intentionally
+  /// still returns revoked ones (an audit trail, not just "my active
+  /// grants"), so this is the only way to tell them apart.
+  revoked_at?: string;
+  repo_ids?: string[];
+  path_globs?: string[];
+  tool_allowlist?: string[];
+  agent_run_id?: string;
+}
+
+export interface PatPage {
+  items: PatInfo[];
+  next_cursor?: string;
+}
+
+/// `GET /pats` -- bounded, owner-scoped server-side source/search/cursor query.
+export async function listPats(options: { source?: "all" | "human" | "agent_run"; search?: string; limit?: number; cursor?: string } = {}): Promise<PatPage> {
+  const params = new URLSearchParams();
+  if (options.source) params.set("source", options.source);
+  if (options.search) params.set("search", options.search);
+  if (options.limit !== undefined) params.set("limit", String(options.limit));
+  if (options.cursor) params.set("cursor", options.cursor);
+  const query = params.toString();
+  const suffix = query ? `?${query}` : "";
+  const res = await expectOk(await apiFetch(`/pats${suffix}`), "GET /pats");
+  return (await res.json()) as PatPage;
+}
+
+/// `POST /pats` (NF-10, scope fields NF-20) -- `repoIds`/`pathGlobs`/
+/// `toolAllowlist` are only ever sent for `kind: "agent"`; the backend
+/// itself 400s if any is present alongside `kind: "human"`. Returns the
+/// full `pat_<id>_<secret>` token, shown to the caller exactly once --
+/// nothing that could reconstruct it is ever returned again.
+export async function createPat(
+  name: string,
+  kind: "human" | "agent",
+  expiresAt?: string,
+  repoIds?: string[],
+  pathGlobs?: string[],
+  toolAllowlist?: string[],
+): Promise<{ id: string; token: string }> {
+  const res = await apiMutate("/pats", "POST", {
+    name,
+    kind,
+    expires_at: expiresAt,
+    repo_ids: repoIds,
+    path_globs: pathGlobs,
+    tool_allowlist: toolAllowlist,
+  });
+  await expectOk(res, "POST /pats");
+  return (await res.json()) as { id: string; token: string };
+}
+
+/// `DELETE /pats/{id}` -- immediate, no cache/TTL delay, the same
+/// "a revoked credential stops authenticating on its very next attempt"
+/// contract `revokeSshKey` already has.
+export async function revokePat(id: string): Promise<void> {
+  await expectOk(await apiMutate(`/pats/${id}`, "DELETE"), "DELETE pat");
+}
+
+/// Owner-scoped retention for revoked Agent Run grants. The server persists
+/// this setting independently from the audit archive retention policy.
+export async function getAgentRunGrantRetention(): Promise<{ retention_days: number }> {
+  const res = await expectOk(await apiFetch("/pats/agent-run-retention"), "GET Agent Run grant retention");
+  return (await res.json()) as { retention_days: number };
+}
+
+export async function setAgentRunGrantRetention(days: number): Promise<{ retention_days: number }> {
+  const res = await apiMutate("/pats/agent-run-retention", "PUT", { retention_days: days });
+  await expectOk(res, "PUT Agent Run grant retention");
+  return (await res.json()) as { retention_days: number };
+}
+
+/// UI-16: one registered MCP tool (`agent_tools.rs`, NF-20) -- a real,
+/// macro-maintained enumeration, never a hand-maintained frontend array
+/// (that module's own doc: a missing tool here would be a silent
+/// allowlist gap, not a cosmetic one).
+export interface AgentToolInfo {
+  name: string;
+  description?: string;
+  /// The tool's argument JSON Schema (MCP `tools/list`'s `inputSchema`).
+  /// The agent guide renders each tool's parameters from this.
+  input_schema: JsonSchemaObject;
+}
+
+/// The subset of JSON Schema the agent guide reads to render a tool's
+/// parameters -- an object schema with named properties.
+export interface JsonSchemaObject {
+  type?: string;
+  properties?: Record<string, JsonSchemaProperty>;
+  required?: string[];
+}
+
+export interface JsonSchemaProperty {
+  type?: string | string[];
+  description?: string;
+  enum?: unknown[];
+  default?: unknown;
+  format?: string;
+  items?: JsonSchemaProperty;
+  anyOf?: JsonSchemaProperty[];
+}
+
+/// `GET /agent-tools` (NF-20).
+export async function listAgentTools(): Promise<AgentToolInfo[]> {
+  const res = await expectOk(await apiFetch("/agent-tools"), "GET /agent-tools");
+  return (await res.json()) as AgentToolInfo[];
+}
+
+/// Task 8b (phase 8a-7's own read route, `GET /repos/{id}/architecture`).
+/// `visible: false` means `repo`/`path_glob` were redacted server-side
+/// (plan §8.10) — the element itself, and the fact that it has *a*
+/// binding, still shows; only the specific repo it points at is hidden.
+export interface ArchitectureBindingInfo {
+  visible: boolean;
+  repo: string | null;
+  path_glob: string | null;
+}
+
+export interface ArchitectureElementInfo {
+  stable_id: string | null;
+  name: string;
+  kind: "system" | "container" | "component" | "external_system";
+  parent: string | null;
+  bindings: ArchitectureBindingInfo[];
+}
+
+export interface ArchitectureRelationInfo {
+  from: string;
+  to: string;
+  kind: string | null;
+  protocol: string | null;
+  port: string | null;
+  data: string | null;
+}
+
+/// Task 8g: a real, declared `environment_source` row for one stand.
+/// `visible: false` means this source names a repo the caller can't
+/// read (the same redaction posture `ArchitectureBindingInfo` already
+/// uses) -- `repo`/`path`/`dialect` still show, `last_import_error`
+/// does not (it can leak content shape). `editable` is only ever true
+/// for a same-repo source (v1 scope) -- see `proposeSourceEdit`.
+export interface ArchitectureSourceInfo {
+  path: string;
+  dialect: string;
+  layer_index: number;
+  git_ref: string | null;
+  repo: string | null;
+  visible: boolean;
+  editable: boolean;
+  last_import_error: string | null;
+}
+
+export interface ArchitectureEnvironmentInfo {
+  name: string;
+  sources: ArchitectureSourceInfo[];
+  deployment: ArchitectureDeploymentBindingInfo | null;
+}
+
+export interface ArchitectureDeploymentParameterInfo {
+  name: string;
+  type: string;
+  required: boolean;
+}
+
+export interface ArchitectureDeploymentBindingInfo {
+  source_ref: string;
+  adapter: string;
+  integration_ref: string | null;
+  job: string | null;
+  secret_refs: string[];
+  parameters: ArchitectureDeploymentParameterInfo[];
+  status_endpoint: string | null;
+  logs_endpoint: string | null;
+  result_policy: { required_checks: string[] } | null;
+}
+
+/// Matches `ArchitectureDiagramNode` (`components/ArchitectureDiagram.tsx`)
+/// plus `element_name`, the join key back to `ArchitectureElementInfo`
+/// a clicked node scrolls to.
+export interface ArchitectureDiagramNodeInfo {
+  id: string;
+  href: string;
+  element_name: string;
+}
+
+export interface ArchitectureInfo {
+  source_sha: string;
+  parse_error: string | null;
+  elements: ArchitectureElementInfo[];
+  relations: ArchitectureRelationInfo[];
+  diagram: { mermaid_source: string; nodes: ArchitectureDiagramNodeInfo[] };
+  environments: ArchitectureEnvironmentInfo[];
+}
+
+/// A `NotFound` (with the backend's own real reason text) on a 404 --
+/// same "a repo that never declared `architecture.yaml` is a normal
+/// state, not an error" contract `getTree`/`getBlob` already follow.
+export async function getArchitecture(repoId: string): Promise<ArchitectureInfo | NotFound> {
+  const res = await apiFetch(`/repos/${repoId}/architecture`);
+  if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "this repository has never declared an architecture.yaml" };
+  await expectOk(res, "GET architecture");
+  return (await res.json()) as ArchitectureInfo;
+}
+
+export interface ProposeArchitectureEditResult {
+  mr_id: string;
+  branch: string;
+  commit: string;
+}
+
+/// `POST /repos/{id}/architecture/edits` (task 8b). `sourceSha` is a CAS
+/// anchor — pass `ArchitectureInfo.source_sha` exactly as it was when
+/// the edit was loaded; the backend 409s (a real, readable message, not
+/// a generic one) if the default branch moved since. `expectOk` surfaces
+/// that message as-is through `Error`, so a caller only needs
+/// `catch (e) { setError(String(e)); }`, the same pattern every other
+/// mutating call in this file already uses.
+export async function proposeArchitectureEdit(
+  repoId: string,
+  args: { sourceSha: string; content: string; branch: string; title: string; description?: string },
+): Promise<ProposeArchitectureEditResult> {
+  const res = await apiMutate(`/repos/${repoId}/architecture/edits`, "POST", {
+    source_sha: args.sourceSha,
+    content: args.content,
+    branch: args.branch,
+    title: args.title,
+    description: args.description ?? "",
+  });
+  await expectOk(res, "POST architecture edit");
+  return (await res.json()) as ProposeArchitectureEditResult;
+}
+
+/// `POST /repos/{id}/architecture/sources/edit` (task 8g) -- same shape
+/// and CAS contract as `proposeArchitectureEdit`, generalized to any
+/// same-repo declared `environment_source` path (the backend refuses a
+/// `path` that isn't one of this repo's own declared sources).
+export async function proposeSourceEdit(
+  repoId: string,
+  args: { sourceSha: string; path: string; content: string; branch: string; title: string; description?: string },
+): Promise<ProposeArchitectureEditResult> {
+  const res = await apiMutate(`/repos/${repoId}/architecture/sources/edit`, "POST", {
+    source_sha: args.sourceSha,
+    path: args.path,
+    content: args.content,
+    branch: args.branch,
+    title: args.title,
+    description: args.description ?? "",
+  });
+  await expectOk(res, "POST source edit");
+  return (await res.json()) as ProposeArchitectureEditResult;
+}
+
+/// Task 9a-5/9a-7 (`apps/server/src/spec_api.rs`) -- the OpenSpec
+/// projection of a repository's `openspec/specs/` tree.
+///
+/// `FindingKind` values mirror `crates/spec::parser::FindingKind`'s own
+/// `#[serde(rename_all = "snake_case")]` wire form exactly (never
+/// retyped/duplicated beyond this literal union, per the "test/type
+/// exercises the artifact, not a copy" spirit -- there is nothing to
+/// desync here since this *is* the wire contract).
+export type SpecFindingKind = "missing_id" | "misplaced_id" | "malformed_id";
+
+export interface SpecFindingInfo {
+  kind: SpecFindingKind;
+  requirement: string | null;
+  detail: string;
+}
+
+export interface SpecCapabilitySummaryInfo {
+  key: string;
+  title: string | null;
+  purpose: string | null;
+  requirement_count: number;
+}
+
+/// `last_good_sha: null` means this repository has never had a
+/// successful import -- `capabilities`/`findings` are then necessarily
+/// empty (nothing ever parsed). `parse_error` set alongside a non-null
+/// `last_good_sha` is the "degrade but stay visible" case (`spec_api.rs`'s
+/// own module doc): the projection below is `last_good_sha`'s content,
+/// not `source_sha`'s -- the UI must show both shas, not just one, or a
+/// broken push looks like it did nothing.
+export interface SpecInfo {
+  source_sha: string;
+  last_good_sha: string | null;
+  parse_error: string | null;
+  scope: "SYSTEM" | "REPOSITORY";
+  system_id: string | null;
+  /// Which repository's `openspec/specs/` this projection was read from.
+  /// For an implementation repository inside a System this is the System's
+  /// SPEC repository, not the requested one (REQ-AGENT-SDD-021). Optional
+  /// so the page still works against a server from before this field
+  /// existed (a rolling deployment): absent means "own tree".
+  source_repo_id?: string;
+  /// `"own"`, `"system"`, or `"own_system_has_no_spec"` -- see
+  /// `spec::SpecResolution`. The last one means the repository's own tree is
+  /// a temporary fallback because the System has no imported projection yet.
+  resolution?: "own" | "system" | "own_system_has_no_spec";
+  /// The System involved in the choice: whose projection is shown, or whose
+  /// specification is still missing. Absent when `resolution` is `"own"`.
+  resolution_system_id?: string | null;
+  /// True when this repository still has its own `openspec/specs/` but the
+  /// answer came from the System's SPEC repository. Only then may the page
+  /// say the local tree is not used. Absent on an older server.
+  requested_repo_has_own_projection?: boolean;
+  /// system_id/scope are a snapshot from the last successful push, not a
+  /// live join -- true means this repository's System registration has
+  /// changed since then and a fresh push would report a different
+  /// system_id/change history than what is shown here (2026-09-10).
+  system_registration_out_of_date: boolean;
+  capabilities: SpecCapabilitySummaryInfo[];
+  findings: SpecFindingInfo[];
+}
+
+export interface SpecStatusInfo {
+  status: "empty" | "pending" | "ready" | "error";
+  current_sha: string | null;
+  source_sha: string | null;
+  last_good_sha: string | null;
+  parse_error: string | null;
+}
+
+export interface SpecScenarioInfo {
+  name: string;
+  text: string;
+}
+
+/// `is_stable: false` means `id` is a provisional `PROV-<CAPABILITY>-<NAME>`
+/// key synthesized because nobody has allocated a real `REQ-...` id for
+/// this requirement yet (`POST /systems/{id}/spec/requirement-ids`) --
+/// never render it as though it were a stable id.
+export interface SpecRequirementInfo {
+  id: string;
+  is_stable: boolean;
+  name: string;
+  text: string;
+  scenarios: SpecScenarioInfo[];
+}
+
+export interface SpecCapabilityInfo {
+  key: string;
+  title: string | null;
+  purpose: string | null;
+  requirements: SpecRequirementInfo[];
+}
+
+/// System-level OpenSpec change projection (`GET /systems/{id}/spec/changes`).
+/// The repository specification page uses the `system_id` carried by its
+/// current projection to load this history without making the repository
+/// page pretend that a multi-repository change belongs to one repo only.
+export interface SpecChangeSummaryInfo {
+  source_repo_id: string;
+  slug: string;
+  title: string | null;
+  created_from_sha: string;
+  archived_at: string | null;
+  delta_count: number;
+  task_count: number;
+  /// Optional for rolling deployments: an older server still returns the
+  /// original summary shape, in which case the UI must not guess progress.
+  completed_task_count?: number;
+}
+
+export interface SpecChangeDeltaInfo {
+  capability_key: string;
+  requirement_key: string;
+  operation: "ADDED" | "MODIFIED" | "REMOVED" | string;
+  name: string;
+  text: string;
+}
+
+/// Fields read from a `tasks.md` line by the server (REQ-SVW-001). All optional:
+/// an older server does not send them, and the page falls back to `text`.
+export interface SpecTaskFields {
+  description?: string;
+  /// The model the line declares -- a claim in text, not the model that ran.
+  model?: string;
+  model_note?: string;
+  requirements?: string[];
+  depends_on?: string[];
+  evidence?: string[];
+  proof?: string;
+  trap?: string;
+}
+
+export interface SpecChangeTaskInfo extends SpecTaskFields {
+  section: string | null;
+  number: string | null;
+  text: string;
+  done: boolean;
+  /// The real `spec_change_task` row id once this line has been read back
+  /// from the store (absent only for output the pure markdown parser
+  /// produces on its own, which this REST response never is) -- joins
+  /// against `SpecChangeAdoptedTask.spec_change_task_id` below to fold the
+  /// real per-repository agent-task status into this same checklist line.
+  id?: string;
+}
+
+export interface SpecRepositoryChangeInfo {
+  id: string;
+  spec_change_id: string;
+  repo_id: string;
+  status: string;
+}
+
+export interface SpecChangeSnapshotInfo {
+  spec_change_id: string;
+  repo_id: string;
+  base_sha: string;
+  taken_at: string;
+}
+
+/// One coordinated agent workspace opened against a change (task 1.5,
+/// `openspec/changes/cross-repo-change-set`). There may be several for one
+/// change -- a retry, a different agent, reopened work.
+export interface SpecChangeWorkspaceInfo {
+  id: string;
+  workspace_key: string;
+  branch_prefix: string;
+  /// Branch-creation status only ("CREATING"/"READY"/"PARTIAL"/"FAILED").
+  status: string;
+  /// Whether this set can be merged, computed on every read from the merge
+  /// requests and the real Merge Gate — never stored:
+  /// "MERGED" | "PARTIALLY_MERGED" | "BLOCKED" | "READY". Optional for the
+  /// same rolling-deployment reason as `workspaces` itself: a server built
+  /// before task 1.3 returns a workspace with no readiness at all.
+  readiness?: string;
+  /// The repositories keeping the set from being merged, named rather than
+  /// counted.
+  outstanding?: SpecChangeOutstandingRepositoryInfo[];
+  repositories: SpecChangeWorkspaceRepositoryInfo[];
+}
+
+export interface SpecChangeOutstandingRepositoryInfo {
+  repo_id: string;
+  /// "NO_MERGE_REQUEST" | "CLOSED" | "BLOCKED".
+  state: string;
+  /// The Merge Gate's own reasons, verbatim, including a failing check's
+  /// context.
+  reasons: string[];
+}
+
+export interface SpecChangeWorkspaceRepositoryInfo {
+  repo_id: string;
+  repository_change_id: string;
+  branch_name: string;
+  branch_status: string;
+  branch_error: string | null;
+  merge_request_id: string | null;
+  mr_status: string | null;
+  mr_error: string | null;
+  /// Read live from the merge request itself, never cached -- present only
+  /// once `merge_request_id` is set.
+  merge_request_target_repo_id: string | null;
+  merge_request_target_branch: string | null;
   merge_request_status: string | null;
   stacked_on_mr_id: string | null;
 }

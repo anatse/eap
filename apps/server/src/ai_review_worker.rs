@@ -74,37 +74,37 @@ pub(crate) async fn resolve_deployment(
 ) -> Result<(uuid::Uuid, uuid::Uuid, String), String> {
     let org_id: Option<uuid::Uuid> =
         sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1")
-        .bind(repo_id.as_uuid())
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| format!("the review organization could not be read: {error}"))?
-        .flatten();
+            .bind(repo_id.as_uuid())
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| format!("the review organization could not be read: {error}"))?
+            .flatten();
     let org_id = org_id
         .ok_or_else(|| "managed review requires an organization-owned repository".to_owned())?;
     let deployment_id = uuid::Uuid::parse_str(model.trim()).ok();
     let deployment: Option<(uuid::Uuid, serde_json::Value)> =
         if let Some(deployment_id) = deployment_id {
-        sqlx::query_as(
-            "SELECT e.id, v.body FROM catalog_entity e \
+            sqlx::query_as(
+                "SELECT e.id, v.body FROM catalog_entity e \
              JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version \
              WHERE e.org_id = $1 AND e.kind = 'deployment' AND e.id = $2",
-        )
-        .bind(org_id)
-        .bind(deployment_id)
-        .fetch_optional(pool)
-        .await
-    } else {
-        sqlx::query_as(
-            "SELECT e.id, v.body FROM catalog_entity e \
+            )
+            .bind(org_id)
+            .bind(deployment_id)
+            .fetch_optional(pool)
+            .await
+        } else {
+            sqlx::query_as(
+                "SELECT e.id, v.body FROM catalog_entity e \
              JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version \
              WHERE e.org_id = $1 AND e.kind = 'deployment' AND e.slug = $2",
-        )
-        .bind(org_id)
-        .bind(model.trim())
-        .fetch_optional(pool)
-        .await
-    }
-    .map_err(|error| format!("the organization model catalog could not be read: {error}"))?;
+            )
+            .bind(org_id)
+            .bind(model.trim())
+            .fetch_optional(pool)
+            .await
+        }
+        .map_err(|error| format!("the organization model catalog could not be read: {error}"))?;
     let (deployment_id, deployment_body) = deployment.ok_or_else(|| {
         "the selected review deployment does not belong to the repository organization".to_owned()
     })?;
@@ -144,9 +144,9 @@ pub(crate) async fn resolve_deployment(
         .ok_or_else(|| "the review provider has no declared data residency".to_owned())?;
     let policy: Option<(Vec<String>,)> =
         sqlx::query_as("SELECT allowed_regions FROM ai_review_data_policy WHERE org_id = $1")
-    .bind(org_id)
-    .fetch_optional(pool)
-    .await
+            .bind(org_id)
+            .fetch_optional(pool)
+            .await
             .map_err(|error| {
                 format!("the organization review policy could not be read: {error}")
             })?;
@@ -255,6 +255,9 @@ pub(crate) struct AiReviewWorkerDeps<'a> {
 #[derive(Debug)]
 pub(crate) enum AiReviewDrainOutcome {
     Nothing,
+    DryRunComplete {
+        run_id: uuid::Uuid,
+    },
     Published {
         run_id: uuid::Uuid,
         comment_id: uuid::Uuid,
@@ -280,6 +283,11 @@ pub(crate) async fn drain_one(
     else {
         return Ok(AiReviewDrainOutcome::Nothing);
     };
+    let dry_run: bool = sqlx::query_scalar("SELECT dry_run FROM ai_review_run WHERE id = $1")
+        .bind(run.id)
+        .fetch_one(deps.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read AI review run mode: {error}")))?;
     let Some(rule) = deps.runs.get_rule(run.repo_id).await? else {
         return cancel(deps, &run, "the repository has no AI review rule").await;
     };
@@ -407,7 +415,7 @@ pub(crate) async fn drain_one(
     };
     let rendered = render_diff(&diff);
     if rule.trigger_mode == AiReviewTriggerMode::Tags {
-        return drain_managed_process(deps, &run, &mr, &diff, &rendered).await;
+        return drain_managed_process(deps, &run, &mr, &diff, &rendered, dry_run).await;
     }
     let subject = AiReviewSubject {
         title: &mr.title,
@@ -424,9 +432,9 @@ pub(crate) async fn drain_one(
     )
     .await
     {
-            Ok(outcome) => outcome,
-            Err(failure) => return fail(deps, &run, &failure.to_string()).await,
-        };
+        Ok(outcome) => outcome,
+        Err(failure) => return fail(deps, &run, &failure.to_string()).await,
+    };
     let reviewers: Vec<(i16, &str)> = outcome
         .reviewers
         .iter()
@@ -468,6 +476,7 @@ async fn drain_managed_process(
     mr: &metadata::MergeRequest,
     diff: &TreeDiff,
     rendered_diff: &str,
+    dry_run: bool,
 ) -> Result<AiReviewDrainOutcome, Error> {
     let (Some(process_id), Some(process_version)) = (run.process_id, run.process_version) else {
         return fail(deps, run, "tag-triggered run has no pinned process version").await;
@@ -546,16 +555,27 @@ async fn drain_managed_process(
         let Some((_, stage_id, stage, supervisor_profile_id)) =
             selected_stages.iter().find(|stage| &stage.0 == path)
         else {
-            return fail(deps, run, "the selected review stage is missing from its process tree").await;
+            return fail(
+                deps,
+                run,
+                "the selected review stage is missing from its process tree",
+            )
+            .await;
         };
         let stage_number = all_stage_ids
             .iter()
             .position(|id| id == stage_id)
             .and_then(|index| i16::try_from(index).ok())
-            .ok_or_else(|| Error::InvalidInput("the review process has too many stages".to_owned()))?;
-        highest_stage = Some(highest_stage.map_or(stage_number, |highest: i16| highest.max(stage_number)));
+            .ok_or_else(|| {
+                Error::InvalidInput("the review process has too many stages".to_owned())
+            })?;
+        highest_stage =
+            Some(highest_stage.map_or(stage_number, |highest: i16| highest.max(stage_number)));
         match run_managed_stage(
-            deps, run, mr, ManagedStageContext {
+            deps,
+            run,
+            mr,
+            ManagedStageContext {
                 process: &process,
                 stage_path: path,
                 stage_id: *stage_id,
@@ -564,8 +584,12 @@ async fn drain_managed_process(
                 stage_number,
                 rendered_diff,
             },
-        ).await? {
-            Some(_) => { block_states.insert(path.clone(), "done".to_owned()); }
+        )
+        .await?
+        {
+            Some(_) => {
+                block_states.insert(path.clone(), "done".to_owned());
+            }
             None => batch_pending = true,
         }
     }
@@ -573,8 +597,9 @@ async fn drain_managed_process(
         return defer_run(deps, run).await;
     }
     if let Some(highest_stage) = highest_stage {
-        let target_stage = highest_stage.checked_add(1)
-            .ok_or_else(|| Error::InvalidInput("the review process has too many stages".to_owned()))?;
+        let target_stage = highest_stage.checked_add(1).ok_or_else(|| {
+            Error::InvalidInput("the review process has too many stages".to_owned())
+        })?;
         for expected in run.current_stage..target_stage {
             if !deps.process_tasks.advance_stage(run.id, expected).await? {
                 return Ok(AiReviewDrainOutcome::Nothing);
@@ -593,18 +618,60 @@ async fn drain_managed_process(
         return Ok(AiReviewDrainOutcome::Nothing);
     }
     let Some((_, terminal_stage_id, _, _)) = selected_stages.last() else {
-        return fail(deps, run, "the pinned AI review process has no terminal stage").await;
+        return fail(
+            deps,
+            run,
+            "the pinned AI review process has no terminal stage",
+        )
+        .await;
     };
-    let terminal_stage = all_stage_ids.iter().position(|id| id == terminal_stage_id)
+    let terminal_stage = all_stage_ids
+        .iter()
+        .position(|id| id == terminal_stage_id)
         .and_then(|index| i16::try_from(index).ok())
         .ok_or_else(|| Error::InvalidInput("the review process has too many stages".to_owned()))?;
-    let supervisor_result = deps.process_tasks.list_stage(run.id, terminal_stage).await?
+    let supervisor_result = deps
+        .process_tasks
+        .list_stage(run.id, terminal_stage)
+        .await?
         .into_iter()
         .find(|task| task.kind == AiReviewProcessTaskKind::Supervisor)
         .and_then(|task| task.result_body)
-        .ok_or_else(|| Error::Conflict("the terminal review stage has no durable supervisor result".to_owned()))?;
+        .ok_or_else(|| {
+            Error::Conflict("the terminal review stage has no durable supervisor result".to_owned())
+        })?;
     let reviewer_output = [(0_i16, supervisor_result.as_str())];
     let (findings, _rejected) = validate_and_reject(&reviewer_output, diff);
+    if dry_run {
+        for path in process.tree.block_paths() {
+            if !selection.skipped_paths.contains(&path) {
+                deps.process_tasks
+                    .set_block_status(run.id, &path, "done", None)
+                    .await?;
+            }
+        }
+        deps.process_tasks
+            .set_block_status(run.id, &[], "done", None)
+            .await?;
+        let result = serde_json::to_value(findings).map_err(|error| {
+            Error::Other(format!("failed to serialize dry-run findings: {error}"))
+        })?;
+        let changed = sqlx::query(
+            "UPDATE ai_review_run SET dry_run_result = $2, state = 'dry_run_complete', updated_at = now() WHERE id = $1 AND state = 'running' AND dry_run = true",
+        )
+        .bind(run.id)
+        .bind(result)
+        .execute(deps.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to finish AI review dry-run: {error}")))?
+        .rows_affected();
+        if changed != 1 {
+            return Err(Error::Conflict(
+                "AI review dry-run was no longer running".to_owned(),
+            ));
+        }
+        return Ok(AiReviewDrainOutcome::DryRunComplete { run_id: run.id });
+    }
     let publish_deps = AiReviewPublishDeps {
         runs: deps.runs,
         merge_requests: deps.merge_requests,
@@ -676,7 +743,13 @@ async fn run_managed_stage(
     context: ManagedStageContext<'_>,
 ) -> Result<Option<String>, Error> {
     let ManagedStageContext {
-        process, stage_path, stage_id, stage, supervisor_profile_id, stage_number, rendered_diff,
+        process,
+        stage_path,
+        stage_id,
+        stage,
+        supervisor_profile_id,
+        stage_number,
+        rendered_diff,
     } = context;
     deps.process_tasks.ensure_block(run.id, stage_path).await?;
     deps.process_tasks
@@ -685,13 +758,25 @@ async fn run_managed_stage(
     let mut reviewer_results = Vec::with_capacity(stage.profiles.len());
     let mut reviewers_pending = false;
     for (position, profile_id) in stage.profiles.iter().enumerate() {
-        let position = i16::try_from(position)
-            .map_err(|_| Error::Other("AI review stage has too many reviewer profiles".to_owned()))?;
-        let (binding, task) = ensure_process_task(deps, ProcessTaskContext {
-            run, mr, process, stage: stage_number, stage_id,
-            kind: AiReviewProcessTaskKind::Reviewer, position,
-            profile_id: *profile_id, rendered_diff, reviewer_summary: "",
-        }).await?;
+        let position = i16::try_from(position).map_err(|_| {
+            Error::Other("AI review stage has too many reviewer profiles".to_owned())
+        })?;
+        let (binding, task) = ensure_process_task(
+            deps,
+            ProcessTaskContext {
+                run,
+                mr,
+                process,
+                stage: stage_number,
+                stage_id,
+                kind: AiReviewProcessTaskKind::Reviewer,
+                position,
+                profile_id: *profile_id,
+                rendered_diff,
+                reviewer_summary: "",
+            },
+        )
+        .await?;
         if task.status != AgentTaskStatus::Done {
             reviewers_pending = true;
             if stage.mode == AiReviewSequenceMode::Sequential {
@@ -716,12 +801,22 @@ async fn run_managed_stage(
         .map(|(position, result)| format!("Reviewer {position}:\n{result}"))
         .collect::<Vec<_>>()
         .join("\n\n");
-    let (supervisor, supervisor_task) = ensure_process_task(deps, ProcessTaskContext {
-        run, mr, process, stage: stage_number, stage_id,
-        kind: AiReviewProcessTaskKind::Supervisor, position: 0,
-        profile_id: supervisor_profile_id, rendered_diff,
-        reviewer_summary: &reviewer_summary,
-    }).await?;
+    let (supervisor, supervisor_task) = ensure_process_task(
+        deps,
+        ProcessTaskContext {
+            run,
+            mr,
+            process,
+            stage: stage_number,
+            stage_id,
+            kind: AiReviewProcessTaskKind::Supervisor,
+            position: 0,
+            profile_id: supervisor_profile_id,
+            rendered_diff,
+            reviewer_summary: &reviewer_summary,
+        },
+    )
+    .await?;
     if supervisor_task.status != AgentTaskStatus::Done {
         return Ok(None);
     }
@@ -946,6 +1041,9 @@ pub(crate) fn spawn(state: crate::AppState) {
             };
             match drain_one(&deps).await {
                 Ok(AiReviewDrainOutcome::Nothing) => tokio::time::sleep(DRAIN_IDLE).await,
+                Ok(AiReviewDrainOutcome::DryRunComplete { run_id }) => {
+                    tracing::info!(%run_id, "AI review dry-run completed")
+                }
                 Ok(AiReviewDrainOutcome::Published { run_id, comment_id }) => {
                     tracing::info!(%run_id, %comment_id, "AI review run published")
                 }

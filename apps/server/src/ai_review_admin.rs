@@ -888,7 +888,7 @@ pub async fn put_ai_review_rule(
     }
     let trigger_mode =
         match AiReviewTriggerMode::parse(req.trigger_mode.as_deref().unwrap_or("title")) {
-        Ok(mode) => mode,
+            Ok(mode) => mode,
             Err(_) => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -896,7 +896,7 @@ pub async fn put_ai_review_rule(
                 )
                     .into_response();
             }
-    };
+        };
     let sequence_mode = match AiReviewSequenceMode::parse(&req.sequence_mode) {
         Ok(mode) => mode,
         Err(_) => {
@@ -968,6 +968,25 @@ pub async fn rerun_ai_review(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((id, mr_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    start_ai_review_run(state, headers, id, mr_id, false).await
+}
+
+/// Queues the configured process on the current MR snapshot and returns findings without publishing.
+pub async fn dry_run_ai_review(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mr_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    start_ai_review_run(state, headers, id, mr_id, true).await
+}
+
+async fn start_ai_review_run(
+    state: AppState,
+    headers: HeaderMap,
+    id: Uuid,
+    mr_id: Uuid,
+    dry_run: bool,
 ) -> Response {
     let repo_id = RepoId::new(id);
     if let Err(response) = authorize(&state, &headers, repo_id, Action::Write).await {
@@ -1069,8 +1088,7 @@ pub async fn rerun_ai_review(
     };
     let process_id = process.as_ref().map(|process| process.id);
     let process_version = process.as_ref().map(|process| process.version);
-    let run = match rules
-        .manual_rerun(metadata::ManualAiReviewRerun {
+    let request = metadata::ManualAiReviewRerun {
         id: Uuid::new_v4(),
         repo_id,
         mr_id,
@@ -1081,27 +1099,38 @@ pub async fn rerun_ai_review(
         selected_tag: &selected_tag,
         process_id,
         process_version,
-        })
-        .await
-    {
+    };
+    if dry_run && process_id.is_none() {
+        return error_response(Error::Conflict(
+            "AI review dry-run requires a configured tag process".to_owned(),
+        ));
+    }
+    let run_result = if dry_run {
+        rules.enqueue_dry_run(request).await
+    } else {
+        rules.manual_rerun(request).await
+    };
+    let run = match run_result {
         Ok(run) => run,
         Err(error) => return error_response(error),
     };
-    if let Err(error) = rules
-        .cancel_runs_except_identity(
-        repo_id,
-        mr_id,
-        &run.head_sha,
-        &run.base_sha,
-        run.generation,
-        &run.selected_tag,
-        )
-        .await
+    if !dry_run
+        && let Err(error) = rules
+            .cancel_runs_except_identity(
+                repo_id,
+                mr_id,
+                &run.head_sha,
+                &run.base_sha,
+                run.generation,
+                &run.selected_tag,
+            )
+            .await
     {
         return error_response(error);
     }
     Json(serde_json::json!({
         "run_id": run.id,
+        "dry_run": dry_run,
         "generation": run.generation,
         "state": run.state.as_str(),
         "head_sha": run.head_sha,
@@ -1109,4 +1138,61 @@ pub async fn rerun_ai_review(
         "selected_tag": run.selected_tag
     }))
     .into_response()
+}
+
+pub async fn get_ai_review_dry_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo_id, run_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let repo_id = RepoId::new(repo_id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    let row: Option<(bool, Option<serde_json::Value>)> = match sqlx::query_as(
+        "SELECT dry_run, dry_run_result FROM ai_review_run WHERE id = $1 AND repo_id = $2",
+    )
+    .bind(run_id)
+    .bind(repo_id.as_uuid())
+    .fetch_optional(&state.db_pool)
+    .await
+    {
+        Ok(row) => row,
+        Err(error) => {
+            return error_response(Error::Other(format!(
+                "failed to read AI review dry-run: {error}"
+            )));
+        }
+    };
+    let Some((true, result)) = row else {
+        return error_response(Error::NotFound(format!("AI review dry-run {run_id}")));
+    };
+    let blocks: Vec<(Vec<i32>, String, Option<i32>)> = match sqlx::query_as(
+        "SELECT block_path, status, selected_case FROM ai_review_block_task WHERE run_id = $1 ORDER BY block_path",
+    )
+    .bind(run_id)
+    .fetch_all(&state.db_pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => return error_response(Error::Other(format!("failed to read AI review dry-run blocks: {error}"))),
+    };
+    let run = match PostgresAiReviewRuleRepository::new(state.db_pool.clone())
+        .get_run(run_id)
+        .await
+    {
+        Ok(Some(run)) => run,
+        Ok(None) => return error_response(Error::NotFound(format!("AI review dry-run {run_id}"))),
+        Err(error) => return error_response(error),
+    };
+    Json(serde_json::json!({
+        "run_id": run_id,
+        "state": run.state.as_str(),
+        "selected_blocks": blocks.into_iter().map(|(block_path, status, selected_case)| serde_json::json!({
+            "block_path": block_path,
+            "status": status,
+            "selected_case": selected_case,
+        })).collect::<Vec<_>>(),
+        "findings": result.unwrap_or_else(|| serde_json::json!([])),
+    })).into_response()
 }

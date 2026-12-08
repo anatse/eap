@@ -137,7 +137,10 @@ impl AiReviewBlock {
         ) -> bool {
             match block {
                 AiReviewBlock::Stage { .. } => {
-                    if statuses.get(path).is_some_and(|status| status == "done" || status == "skipped") {
+                    if statuses
+                        .get(path)
+                        .is_some_and(|status| status == "done" || status == "skipped")
+                    {
                         true
                     } else {
                         ready.push(path.clone());
@@ -165,13 +168,21 @@ impl AiReviewBlock {
                     complete
                 }
                 AiReviewBlock::Branch { cases, default } => {
-                    let Some((_, selected)) = selection.branch_selections.iter().find(|(branch_path, _)| branch_path == path) else {
+                    let Some((_, selected)) = selection
+                        .branch_selections
+                        .iter()
+                        .find(|(branch_path, _)| branch_path == path)
+                    else {
                         return false;
                     };
                     let (index, child) = match selected {
                         Some(index) => {
-                            let Ok(index) = usize::try_from(*index) else { return false; };
-                            let Some(case) = cases.get(index) else { return false; };
+                            let Ok(index) = usize::try_from(*index) else {
+                                return false;
+                            };
+                            let Some(case) = cases.get(index) else {
+                                return false;
+                            };
                             (index, &case.block)
                         }
                         None => (cases.len(), default.as_ref()),
@@ -185,7 +196,10 @@ impl AiReviewBlock {
         }
         let mut ready_paths = Vec::new();
         let complete = visit(self, &mut Vec::new(), selection, statuses, &mut ready_paths);
-        AiReviewExecutionFrontier { ready_paths, complete }
+        AiReviewExecutionFrontier {
+            ready_paths,
+            complete,
+        }
     }
 
     pub fn block_paths(&self) -> Vec<Vec<i32>> {
@@ -674,6 +688,7 @@ pub enum AiReviewRunState {
     Stale,
     Cancelled,
     Failed,
+    DryRunComplete,
 }
 
 impl AiReviewRunState {
@@ -685,6 +700,7 @@ impl AiReviewRunState {
             AiReviewRunState::Stale => "stale",
             AiReviewRunState::Cancelled => "cancelled",
             AiReviewRunState::Failed => "failed",
+            AiReviewRunState::DryRunComplete => "dry_run_complete",
         }
     }
 
@@ -696,6 +712,7 @@ impl AiReviewRunState {
             "stale" => Ok(AiReviewRunState::Stale),
             "cancelled" => Ok(AiReviewRunState::Cancelled),
             "failed" => Ok(AiReviewRunState::Failed),
+            "dry_run_complete" => Ok(AiReviewRunState::DryRunComplete),
             other => Err(Error::Other(format!(
                 "unknown ai_review_run.state {other:?} in a stored row"
             ))),
@@ -856,6 +873,8 @@ pub trait AiReviewRuleRepository: Send + Sync {
     /// already exists (a re-delivered event or a concurrent duplicate).
     async fn enqueue_run(&self, run: NewAiReviewRun<'_>) -> Result<Option<AiReviewRun>>;
 
+    async fn enqueue_dry_run(&self, request: ManualAiReviewRerun<'_>) -> Result<AiReviewRun>;
+
     async fn get_run(&self, id: Uuid) -> Result<Option<AiReviewRun>>;
 
     /// Claims the oldest run that is due: `queued`, or left `running` for longer than
@@ -907,6 +926,106 @@ pub struct PostgresAiReviewRuleRepository {
 impl PostgresAiReviewRuleRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    pub async fn enqueue_dry_run(&self, request: ManualAiReviewRerun<'_>) -> Result<AiReviewRun> {
+        let ManualAiReviewRerun {
+            id,
+            repo_id,
+            mr_id,
+            idempotency_key,
+            trigger_mode,
+            head_sha,
+            base_sha,
+            selected_tag,
+            process_id,
+            process_version,
+        } = request;
+        if idempotency_key.trim().is_empty() || idempotency_key.len() > 191 {
+            return Err(Error::InvalidInput(
+                "Idempotency-Key must contain 1 to 191 characters".to_owned(),
+            ));
+        }
+        let key = format!("dry-run:{idempotency_key}");
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| Error::Other(error.to_string()))?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("ai-review-rerun:{repo_id}:{mr_id}:{key}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| {
+                Error::Other(format!("failed to lock AI review dry-run key: {error}"))
+            })?;
+        let existing: Option<ManualAiReviewRunRow> = sqlx::query_as(
+            "SELECT run.id, run.repo_id, run.mr_id, run.head_sha, run.base_sha, run.selected_tag, run.process_id, run.process_version, run.current_stage, run.generation, run.state, run.created_at, run.updated_at \
+             FROM ai_review_manual_request request JOIN ai_review_run run ON run.id = request.review_run_id \
+             WHERE request.repo_id = $1 AND request.mr_id = $2 AND request.idempotency_key = $3",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(&key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read AI review dry-run key: {error}")))?;
+        if let Some(row) = existing {
+            tx.commit()
+                .await
+                .map_err(|error| Error::Other(error.to_string()))?;
+            return run_from_manual_row(row);
+        }
+        sqlx::query(
+            "INSERT INTO ai_review_generation (repo_id, mr_id, generation, marker_present, trigger_mode, selected_tag, process_id, process_version) \
+             VALUES ($1, $2, 1, true, $3, $4, $5, COALESCE($6, 0)) ON CONFLICT DO NOTHING",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(trigger_mode.as_str())
+        .bind(selected_tag)
+        .bind(process_id)
+        .bind(process_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to pin AI review dry-run generation: {error}")))?;
+        let generation: i64 = sqlx::query_scalar(
+            "SELECT generation FROM ai_review_generation WHERE repo_id = $1 AND mr_id = $2",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| {
+            Error::Other(format!(
+                "failed to read AI review dry-run generation: {error}"
+            ))
+        })?;
+        let row: ManualAiReviewRunRow = sqlx::query_as(
+            "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation, dry_run) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true) \
+             RETURNING id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
+        )
+        .bind(id)
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(head_sha)
+        .bind(base_sha)
+        .bind(selected_tag)
+        .bind(process_id)
+        .bind(process_version)
+        .bind(generation)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to enqueue AI review dry-run: {error}")))?;
+        sqlx::query("INSERT INTO ai_review_manual_request (repo_id, mr_id, idempotency_key, review_run_id) VALUES ($1, $2, $3, $4)")
+            .bind(repo_id.as_uuid()).bind(mr_id).bind(key).bind(id)
+            .execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to store AI review dry-run key: {error}")))?;
+        tx.commit()
+            .await
+            .map_err(|error| Error::Other(error.to_string()))?;
+        run_from_manual_row(row)
     }
 
     /// Creates one new generation for a human rerun, idempotent by caller key.
@@ -1440,7 +1559,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         let row: Option<(Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-             ON CONFLICT (repo_id, mr_id, head_sha, base_sha, generation, selected_tag) DO NOTHING \
+             ON CONFLICT (repo_id, mr_id, head_sha, base_sha, generation, selected_tag) WHERE dry_run = false DO NOTHING \
              RETURNING id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
         )
         .bind(id)
@@ -1488,6 +1607,10 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             },
         )
         .transpose()
+    }
+
+    async fn enqueue_dry_run(&self, request: ManualAiReviewRerun<'_>) -> Result<AiReviewRun> {
+        PostgresAiReviewRuleRepository::enqueue_dry_run(self, request).await
     }
 
     async fn get_run(&self, id: Uuid) -> Result<Option<AiReviewRun>> {
@@ -1953,7 +2076,9 @@ mod tests {
         };
         let tree = AiReviewBlock::Sequence {
             blocks: vec![
-                AiReviewBlock::Parallel { blocks: vec![stage(), stage()] },
+                AiReviewBlock::Parallel {
+                    blocks: vec![stage(), stage()],
+                },
                 stage(),
             ],
         };
@@ -2015,6 +2140,61 @@ mod tests {
             .await
             .unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn dry_run_is_idempotent_and_does_not_occupy_the_published_run_identity() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let rules = PostgresAiReviewRuleRepository::new(pool.clone());
+        let head = "b".repeat(40);
+        let base = "a".repeat(40);
+        let request = |id| ManualAiReviewRerun {
+            id,
+            repo_id,
+            mr_id,
+            idempotency_key: "preview-1",
+            trigger_mode: AiReviewTriggerMode::Tags,
+            head_sha: &head,
+            base_sha: &base,
+            selected_tag: "security",
+            process_id: None,
+            process_version: None,
+        };
+        let preview = rules
+            .enqueue_dry_run(request(Uuid::new_v4()))
+            .await
+            .unwrap();
+        let repeated = rules
+            .enqueue_dry_run(request(Uuid::new_v4()))
+            .await
+            .unwrap();
+        assert_eq!(preview.id, repeated.id);
+        assert_eq!(preview.generation, repeated.generation);
+        let dry_run: bool = sqlx::query_scalar("SELECT dry_run FROM ai_review_run WHERE id = $1")
+            .bind(preview.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(dry_run);
+        assert!(
+            rules
+                .enqueue_run(NewAiReviewRun {
+                    id: Uuid::new_v4(),
+                    repo_id,
+                    mr_id,
+                    head_sha: &head,
+                    base_sha: &base,
+                    selected_tag: "security",
+                    process_id: None,
+                    process_version: None,
+                    generation: preview.generation,
+                })
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     fn config() -> AiReviewRuleConfig {

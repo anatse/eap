@@ -272,4 +272,5 @@
     <include file="0256-ai-review-process-tree.sql" relativeToChangelogFile="true"/>
     <include file="0257-merge-request-change-intent.sql" relativeToChangelogFile="true"/>
     <include file="0258-ai-review-task-stage-id.sql" relativeToChangelogFile="true"/>
+    <include file="0259-ai-review-dry-run.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
