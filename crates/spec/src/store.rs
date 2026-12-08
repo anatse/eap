@@ -791,7 +791,7 @@ pub struct StoredSpecs {
 // (correctly) quiet; each is used exactly once, right next to its query.
 type CapabilityRow = (Uuid, String, Option<String>, Option<String>, i32);
 type RequirementRow = (Uuid, Uuid, String, bool, String, String, i32);
-type ScenarioRow = (Uuid, String, String, i32);
+type ScenarioRow = (Uuid, String, String, String, String, i32);
 type ExecutionPlanRow = (Uuid, Uuid, Uuid, String, String, String, DateTime<Utc>);
 
 impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
@@ -2798,11 +2798,12 @@ impl SpecStore {
                 .map_err(|e| Error::Other(format!("failed to insert requirement {}: {e}", requirement.id.as_str())))?;
 
                 for (scenario_position, scenario) in requirement.scenarios.iter().enumerate() {
-                    sqlx::query("INSERT INTO spec_scenario (id, requirement_id, name, text, position) VALUES ($1, $2, $3, $4, $5)")
+                    sqlx::query("INSERT INTO spec_scenario (id, requirement_id, name, text, scenario_id, position) VALUES ($1, $2, $3, $4, $5, $6)")
                         .bind(Uuid::new_v4())
                         .bind(requirement_id)
                         .bind(&scenario.name)
                         .bind(&scenario.text)
+                        .bind(&scenario.id)
                         .bind(scenario_position as i32)
                         .execute(&mut *tx)
                         .await
@@ -3085,7 +3086,7 @@ impl SpecStore {
         .map_err(|e| Error::Other(format!("failed to read spec_requirement: {e}")))?;
 
         let scenario_rows: Vec<ScenarioRow> = sqlx::query_as(
-            "SELECT s.requirement_id, s.name, s.text, s.position \
+            "SELECT s.requirement_id, s.name, s.text, s.scenario_id, r.requirement_key, s.position \
              FROM spec_scenario s JOIN spec_requirement r ON r.id = s.requirement_id \
              JOIN spec_capability c ON c.id = r.capability_id \
              WHERE c.repo_id = $1 ORDER BY s.requirement_id, s.position",
@@ -3096,11 +3097,16 @@ impl SpecStore {
         .map_err(|e| Error::Other(format!("failed to read spec_scenario: {e}")))?;
 
         let mut scenarios_by_requirement: HashMap<Uuid, Vec<Scenario>> = HashMap::new();
-        for (requirement_id, name, text, _position) in scenario_rows {
-            // shortcut: the DB projection has no `scenario_id` column yet, so the read path leaves it empty; the
-            // authoritative parser/projection path computes it. Wire `spec_scenario.scenario_id` in the 1.1 projection
-            // migration before any consumer depends on the id from this read.
-            scenarios_by_requirement.entry(requirement_id).or_default().push(Scenario { name, text, id: String::new() });
+        for (requirement_id, name, text, stored_id, requirement_key, _position) in scenario_rows {
+            // CAG REQ-CAG-003: an allocated token is persisted; an empty value (a historical row, or a provisional one)
+            // is resolved to the deterministic provisional id from the stored requirement key — so the identity is stable
+            // across the migration and a body edit.
+            let id = if stored_id.is_empty() {
+                crate::scenario_identity::scenario_id(&requirement_key, &name, &text)
+            } else {
+                stored_id
+            };
+            scenarios_by_requirement.entry(requirement_id).or_default().push(Scenario { name, text, id });
         }
 
         let mut requirements_by_capability: HashMap<Uuid, Vec<Requirement>> = HashMap::new();
@@ -4645,8 +4651,8 @@ mod tests {
                     name: "Releases are tagged".to_string(),
                     text: "Every release MUST carry an immutable tag.".to_string(),
                     scenarios: vec![
-                        Scenario { name: "A release is cut".to_string(), text: "- **WHEN** a release is cut\n- **THEN** a tag is created".to_string(), id: String::new() },
-                        Scenario { name: "A tag already exists".to_string(), text: "- **WHEN** the tag exists\n- **THEN** the release is rejected".to_string(), id: String::new() },
+                        Scenario { name: "A release is cut".to_string(), text: "- **WHEN** a release is cut\n- **THEN** a tag is created".to_string(), id: "PROV-SCEN-REQ-REL-001-a-release-is-cut".to_string() },
+                        Scenario { name: "A tag already exists".to_string(), text: "- **WHEN** the tag exists\n- **THEN** the release is rejected".to_string(), id: "PROV-SCEN-REQ-REL-001-a-tag-already-exists".to_string() },
                     ],
                 }],
                 findings: vec![],
@@ -4668,6 +4674,34 @@ mod tests {
                 }],
             },
         ]
+    }
+
+    #[tokio::test]
+    async fn an_empty_stored_scenario_id_resolves_to_the_deterministic_provisional_id() {
+        // CAG REQ-CAG-003, historical/mixed-version compatibility: a row written before the `scenario_id` column (or by a
+        // caller that supplies no id) reads back as its deterministic provisional id, so an old scenario keeps its
+        // identity without the migration rewriting the row.
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+        let capability = Capability {
+            id: "historical".to_string(),
+            title: None,
+            purpose: None,
+            requirements: vec![Requirement {
+                id: stable("REQ-HIST-001"),
+                name: "Old rule".to_string(),
+                text: "It MUST stay.".to_string(),
+                scenarios: vec![Scenario { name: "Old scenario".to_string(), text: "- **WHEN** a\n- **THEN** b".to_string(), id: String::new() }],
+            }],
+            findings: vec![],
+        };
+        store.replace_specs(repo_id, Some(system_id), SpecScope::System, "sha", &[capability]).await.unwrap();
+        let stored = store.get_specs(repo_id).await.unwrap().expect("a projection exists");
+        assert_eq!(
+            stored.capabilities[0].requirements[0].scenarios[0].id,
+            "PROV-SCEN-REQ-HIST-001-old-scenario",
+            "an empty stored id resolves to the deterministic provisional id"
+        );
     }
 
     #[tokio::test]

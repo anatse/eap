@@ -281,4 +281,5 @@
     <include file="0257-ai-review-dry-run.sql" relativeToChangelogFile="true"/>
     <include file="0257-proposal-adoption-work-queue.sql" relativeToChangelogFile="true"/>
     <include file="0257-sdel-execution-release.sql" relativeToChangelogFile="true"/>
+    <include file="0258-spec-scenario-id.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
