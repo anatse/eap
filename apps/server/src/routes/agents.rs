@@ -55,6 +55,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/repos/{id}/tasks/{task_id}/execution-release", post(agent_tasks::release_task_execution))
         .route("/repos/{id}/tasks/{task_id}/execution-hold", post(agent_tasks::hold_task_execution))
         .route("/repos/{id}/repository-changes/{change_id}/execution-release", post(agent_tasks::release_change_execution))
+        .route("/repos/{id}/repository-changes/{change_id}/execution-hold", post(agent_tasks::hold_change_execution))
         .route("/repos/{id}/tasks/{task_id}/cancel", post(agent_tasks::cancel_task))
         .route("/repos/{id}/tasks/{task_id}/reopen", post(agent_tasks::reopen_task))
         .route("/repos/{id}/tasks/{task_id}/recoveries", post(agent_task_recovery::request_recovery))

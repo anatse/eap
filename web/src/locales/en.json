@@ -231,6 +231,26 @@
     "truncated": "Showing the last: {{commits}} of {{commits_total}} commits, {{merge_requests}} of {{merge_requests_total}} merge requests. Older rows are not shown.",
     "no_run": "written without a Run"
   },
+  "execution_control": {
+    "title": "Execution control",
+    "adopted": "Tasks materialized",
+    "not_adopted": "Not adopted",
+    "held": "held",
+    "released": "released",
+    "task_count": "Tasks: {{count}}",
+    "task_held_count": "With own hold: {{count}}",
+    "reason": "Hold reason: {{reason}}",
+    "will_run": "Can run after release: {{tasks}}",
+    "release": "Release execution",
+    "hold": "Hold execution",
+    "task_release": "Release",
+    "task_hold": "Hold",
+    "blocked": "blocked: {{reason}}",
+    "warning": "Release permits execution and, depending on configuration, can cause an automatic dispatch.",
+    "confirm_release": "Clear the execution hold and allow this change to run?",
+    "reason_release": "Owner release from Execution Control",
+    "reason_hold": "Owner hold from Execution Control"
+  },
   "change_view": {
     "title": "Change {{id}}",
     "sections": "Change sections",

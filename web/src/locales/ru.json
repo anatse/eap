@@ -231,6 +231,26 @@
     "no_run": "записан без Run",
     "truncated": "Показаны последние: коммитов {{commits}} из {{commits_total}}, merge request {{merge_requests}} из {{merge_requests_total}}. Более старые строки не показаны."
   },
+  "execution_control": {
+    "title": "Управление исполнением",
+    "adopted": "Задачи материализованы",
+    "not_adopted": "Adoption не выполнена",
+    "held": "held",
+    "released": "released",
+    "task_count": "Задач: {{count}}",
+    "task_held_count": "С собственным hold: {{count}}",
+    "reason": "Причина hold: {{reason}}",
+    "will_run": "После release смогут выполняться: {{tasks}}",
+    "release": "Release execution",
+    "hold": "Hold execution",
+    "task_release": "Release",
+    "task_hold": "Hold",
+    "blocked": "blocked: {{reason}}",
+    "warning": "Release разрешает исполнение и при соответствующей конфигурации может привести к автоматическому dispatch.",
+    "confirm_release": "Снять execution hold и разрешить исполнение change?",
+    "reason_release": "Owner release из Execution Control",
+    "reason_hold": "Owner hold из Execution Control"
+  },
   "change_view": {
     "title": "Change {{id}}",
     "sections": "Разделы change",
