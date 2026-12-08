@@ -660,7 +660,7 @@ async fn drain_managed_process(
             Error::Other(format!("failed to serialize dry-run findings: {error}"))
         })?;
         let changed = sqlx::query(
-            "UPDATE ai_review_run SET dry_run_result = $2, state = 'dry_run_complete', updated_at = now() WHERE id = $1 AND state = 'running' AND dry_run = true",
+            "UPDATE ai_review_run SET dry_run_result = $2, state = 'dry_run_completed', updated_at = now() WHERE id = $1 AND state = 'running' AND dry_run = true",
         )
         .bind(run.id)
         .bind(result)

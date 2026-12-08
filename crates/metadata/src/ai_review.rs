@@ -700,7 +700,7 @@ impl AiReviewRunState {
             AiReviewRunState::Stale => "stale",
             AiReviewRunState::Cancelled => "cancelled",
             AiReviewRunState::Failed => "failed",
-            AiReviewRunState::DryRunComplete => "dry_run_complete",
+            AiReviewRunState::DryRunComplete => "dry_run_completed",
         }
     }
 
@@ -712,7 +712,7 @@ impl AiReviewRunState {
             "stale" => Ok(AiReviewRunState::Stale),
             "cancelled" => Ok(AiReviewRunState::Cancelled),
             "failed" => Ok(AiReviewRunState::Failed),
-            "dry_run_complete" => Ok(AiReviewRunState::DryRunComplete),
+            "dry_run_completed" => Ok(AiReviewRunState::DryRunComplete),
             other => Err(Error::Other(format!(
                 "unknown ai_review_run.state {other:?} in a stored row"
             ))),
