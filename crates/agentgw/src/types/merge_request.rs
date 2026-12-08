@@ -231,6 +231,33 @@ pub struct SubmitReviewParams {
     pub prompt_hash: Option<String>,
 }
 
+/// CAG task 3.2 (REQ-CAG-006, design D7): the substantive authorization record for lifting
+/// one removed/downgraded accepted required scenario.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AuthorizeRequiredScenarioParams {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+    /// The canonical scenario id (`PROV-SCEN-…` or the allocated token) being lifted.
+    pub canonical_scenario_id: String,
+    /// `"removed"` or `"downgraded"`.
+    pub operation: String,
+    /// Why the obligation is being lifted; stored verbatim with the authorization.
+    pub rationale: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct RequiredScenarioAuthorizationOutput {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+    pub canonical_scenario_id: String,
+    pub operation: String,
+    /// The pinned candidate SHA the authorization was granted against.
+    pub candidate_sha: String,
+    pub rationale: String,
+    pub authorized_by: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetDiffParams {
     pub repo_id: Uuid,
