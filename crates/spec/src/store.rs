@@ -2808,6 +2808,18 @@ impl SpecStore {
                         .execute(&mut *tx)
                         .await
                         .map_err(|e| Error::Other(format!("failed to insert scenario {}: {e}", scenario.name)))?;
+                    // CAG REQ-CAG-003: record the provisional→allocated continuity so a historical provisional id resolves
+                    // to the stable token it was later given.
+                    let provisional = crate::scenario_identity::provisional_scenario_id(requirement.id.as_str(), &scenario.name);
+                    if !scenario.id.is_empty() && scenario.id != provisional {
+                        sqlx::query("INSERT INTO spec_scenario_allocation (repo_id, provisional, allocated) VALUES ($1, $2, $3) ON CONFLICT (repo_id, provisional) DO UPDATE SET allocated = EXCLUDED.allocated")
+                            .bind(repo_id.as_uuid())
+                            .bind(&provisional)
+                            .bind(&scenario.id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| Error::Other(format!("failed to record scenario allocation {}: {e}", scenario.name)))?;
+                    }
                 }
             }
 
@@ -3096,16 +3108,26 @@ impl SpecStore {
         .await
         .map_err(|e| Error::Other(format!("failed to read spec_scenario: {e}")))?;
 
+        let allocation_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT provisional, allocated FROM spec_scenario_allocation WHERE repo_id = $1",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read spec_scenario_allocation: {e}")))?;
+        let allocation = crate::scenario_identity::ScenarioAllocation::from_pairs(allocation_rows);
+
         let mut scenarios_by_requirement: HashMap<Uuid, Vec<Scenario>> = HashMap::new();
         for (requirement_id, name, text, stored_id, requirement_key, _position) in scenario_rows {
             // CAG REQ-CAG-003: an allocated token is persisted; an empty value (a historical row, or a provisional one)
-            // is resolved to the deterministic provisional id from the stored requirement key — so the identity is stable
-            // across the migration and a body edit.
-            let id = if stored_id.is_empty() {
+            // is resolved to the deterministic provisional id. Then the recorded allocation maps a provisional id to the
+            // stable token it was later given — the continuity contract in one place.
+            let declared = if stored_id.is_empty() {
                 crate::scenario_identity::scenario_id(&requirement_key, &name, &text)
             } else {
                 stored_id
             };
+            let id = allocation.resolve(&declared);
             scenarios_by_requirement.entry(requirement_id).or_default().push(Scenario { name, text, id });
         }
 

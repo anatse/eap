@@ -282,4 +282,5 @@
     <include file="0257-proposal-adoption-work-queue.sql" relativeToChangelogFile="true"/>
     <include file="0257-sdel-execution-release.sql" relativeToChangelogFile="true"/>
     <include file="0258-spec-scenario-id.sql" relativeToChangelogFile="true"/>
+    <include file="0259-spec-scenario-allocation.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
