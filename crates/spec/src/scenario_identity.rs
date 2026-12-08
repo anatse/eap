@@ -64,6 +64,43 @@ pub fn scenario_id(requirement_id: &str, name: &str, text: &str) -> String {
     parse_scenario_id(text).unwrap_or_else(|| provisional_scenario_id(requirement_id, name))
 }
 
+/// The recorded provisional → allocated mapping (design D3). This is the one contract every consumer resolves through,
+/// so a scenario first seen under its provisional id keeps its identity after a stable token is allocated.
+#[derive(Debug, Clone, Default)]
+pub struct ScenarioAllocation(std::collections::BTreeMap<String, String>);
+
+impl ScenarioAllocation {
+    pub fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        let mut allocation = ScenarioAllocation::default();
+        for (provisional, allocated) in pairs {
+            allocation.record(provisional, allocated);
+        }
+        allocation
+    }
+
+    /// Records that `provisional` was allocated the stable token `allocated`. An id that resolves to itself is not
+    /// recorded (a provisional scenario stays provisional until a distinct token is allocated).
+    pub fn record(&mut self, provisional: impl Into<String>, allocated: impl Into<String>) {
+        let (provisional, allocated) = (provisional.into(), allocated.into());
+        if provisional != allocated {
+            self.0.insert(provisional, allocated);
+        }
+    }
+
+    /// The resolution contract: a declared provisional id resolves to its allocated token when one was recorded, while
+    /// an allocated token or an unallocated provisional resolves to itself.
+    pub fn resolve(&self, declared: &str) -> String {
+        self.0.get(declared).cloned().unwrap_or_else(|| declared.to_owned())
+    }
+}
+
+/// The canonical identity including the recorded allocation: the allocated token verbatim, else the provisional id
+/// resolved through [`ScenarioAllocation::resolve`]. This is what continuity means — the same scenario keeps one
+/// canonical id whichever form it was declared in.
+pub fn canonical_scenario_id(requirement_id: &str, name: &str, text: &str, allocation: &ScenarioAllocation) -> String {
+    allocation.resolve(&scenario_id(requirement_id, name, text))
+}
+
 /// The versioned content fingerprint over the canonicalised normative fields (design D4). Deterministic field order,
 /// canonical text, and verify instructions sorted by context; the version prefix makes a change of the covered field
 /// set observable.
@@ -137,5 +174,24 @@ mod tests {
         let other_context = [FingerprintVerification { context: "ci/y".into(), command: Some("cargo test".into()) }];
         assert_ne!(base, scenario_fingerprint("cap", "REQ-X", "SC-1", "Name", TEXT, true, &other_context), "verify context counts");
         assert!(base.starts_with("cag-fp/1:"), "the fingerprint is versioned");
+    }
+
+    #[test]
+    fn allocation_resolve_keeps_identity_across_provisional_and_allocated() {
+        let mut allocation = ScenarioAllocation::default();
+        let provisional = provisional_scenario_id("REQ-X-001", "Name");
+        assert_eq!(allocation.resolve(&provisional), provisional, "an unallocated provisional resolves to itself");
+
+        allocation.record(&provisional, "SC-9");
+        assert_eq!(allocation.resolve(&provisional), "SC-9", "the provisional resolves to its allocated token");
+        assert_eq!(allocation.resolve("SC-9"), "SC-9", "an allocated token resolves to itself");
+
+        // Continuity of one scenario: declared provisional before allocation, declared allocated after — the earlier id
+        // resolves to the later one, so historical evidence keeps pointing at the same scenario.
+        let before = canonical_scenario_id("REQ-X-001", "Name", "body", &ScenarioAllocation::default());
+        let after = canonical_scenario_id("REQ-X-001", "Name", "<!-- scenario-id: SC-9 -->\nbody", &allocation);
+        assert_eq!(before, provisional);
+        assert_eq!(after, "SC-9");
+        assert_eq!(allocation.resolve(&before), after, "the earlier provisional resolves to the later allocated id");
     }
 }
