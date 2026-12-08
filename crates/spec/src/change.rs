@@ -314,12 +314,12 @@ pub const CHANGE_REQUIREMENT_RELATIONS: &[&str] = &["implements", "corrects", "t
 /// the delta rules it is meant to trigger.
 pub fn parse_change_class_file(content: &str) -> Result<ChangeClassFile, String> {
     let parsed: ChangeClassFile = serde_yaml::from_str(content).map_err(|error| error.to_string())?;
-    if let Some(class) = &parsed.change_class {
-        if !CHANGE_CLASSES.contains(&class.as_str()) {
-            return Err(format!(
-                "change.yaml declares unknown change_class {class:?}; use one of {CHANGE_CLASSES:?}"
-            ));
-        }
+    if let Some(class) = &parsed.change_class
+        && !CHANGE_CLASSES.contains(&class.as_str())
+    {
+        return Err(format!(
+            "change.yaml declares unknown change_class {class:?}; use one of {CHANGE_CLASSES:?}"
+        ));
     }
     for requirement in &parsed.requirements {
         if !CHANGE_REQUIREMENT_RELATIONS.contains(&requirement.relation.as_str()) {
