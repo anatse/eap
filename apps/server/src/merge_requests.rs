@@ -1225,10 +1225,12 @@ pub(crate) async fn evaluate_merge_gate_for(
     // context to branch protection. Optional scenarios never enter this list.
     for blocker in crate::spec_traceability::required_scenario_blockers(
         &state.db_pool,
+        state.git_backend.as_ref(),
         state.check_runs.as_ref(),
         mr.id,
         mr.source_repo_id,
         &source_tip_for_gate,
+        &mr.target_branch,
     )
     .await?
     {
