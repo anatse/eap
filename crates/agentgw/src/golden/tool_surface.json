@@ -834,6 +834,87 @@
     }
   },
   {
+    "description": "Authorize removing or downgrading one accepted required scenario on an open Merge Request (human-only; binds the pinned candidate head SHA, the canonical scenario id, the operation and a rationale; a later head invalidates it)",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "canonical_scenario_id": {
+          "description": "The canonical scenario id (`PROV-SCEN-…` or the allocated token) being lifted.",
+          "type": "string"
+        },
+        "mr_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "operation": {
+          "description": "`\"removed\"` or `\"downgraded\"`.",
+          "type": "string"
+        },
+        "rationale": {
+          "description": "Why the obligation is being lifted; stored verbatim with the authorization.",
+          "type": "string"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id",
+        "mr_id",
+        "canonical_scenario_id",
+        "operation",
+        "rationale"
+      ],
+      "type": "object"
+    },
+    "name": "authorize_required_scenario",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "authorized_by": {
+          "type": "string"
+        },
+        "candidate_sha": {
+          "description": "The pinned candidate SHA the authorization was granted against.",
+          "type": "string"
+        },
+        "canonical_scenario_id": {
+          "type": "string"
+        },
+        "created_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "mr_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": "string"
+        },
+        "repo_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo_id",
+        "mr_id",
+        "canonical_scenario_id",
+        "operation",
+        "candidate_sha",
+        "rationale",
+        "authorized_by",
+        "created_at"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "description": "Cancel an open or in-progress task so no agent picks it up (a person's action; refused for a task that is done or already cancelled)",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

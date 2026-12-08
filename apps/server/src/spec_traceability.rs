@@ -531,16 +531,41 @@ pub async fn required_scenario_blockers(
                 })
             })
             .collect();
+        // Substantive authorization (design D7, REQ-CAG-006): only a recorded human
+        // authorization bound to this exact pinned head, this canonical scenario id and
+        // this operation lifts the obligation. A plain MR approval is not this record, and
+        // a moved head invalidates what was granted before it.
+        let authorized: std::collections::HashSet<(String, String)> = sqlx::query_as(
+            "SELECT canonical_scenario_id, operation FROM required_scenario_authorization \
+             WHERE merge_request_id = $1 AND candidate_sha = $2",
+        )
+        .bind(mr_id)
+        .bind(sha.as_str())
+        .fetch_all(db_pool)
+        .await
+        .map_err(|e| {
+            common::Error::Other(format!("failed to read required-scenario authorizations for MR {mr_id}: {e}"))
+        })?
+        .into_iter()
+        .collect();
         for (class, scenario) in classify_scenarios(&baseline_entries, &candidate_entries) {
             match class {
-                ScenarioClass::Removed => blockers.push(format!(
-                    "accepted required scenario {:?} ({}) is removed by the candidate; authorization REQ-CAG-006 required (fail-closed)",
-                    scenario.name, scenario.requirement_id
-                )),
-                ScenarioClass::Downgraded => blockers.push(format!(
-                    "accepted required scenario {:?} ({}) is downgraded to optional by the candidate; authorization REQ-CAG-006 required (fail-closed)",
-                    scenario.name, scenario.requirement_id
-                )),
+                ScenarioClass::Removed => {
+                    if !authorized.contains(&(scenario.canonical_id.clone(), "removed".to_string())) {
+                        blockers.push(format!(
+                            "accepted required scenario {:?} ({}) is removed by the candidate; authorization REQ-CAG-006 required (fail-closed)",
+                            scenario.name, scenario.requirement_id
+                        ));
+                    }
+                }
+                ScenarioClass::Downgraded => {
+                    if !authorized.contains(&(scenario.canonical_id.clone(), "downgraded".to_string())) {
+                        blockers.push(format!(
+                            "accepted required scenario {:?} ({}) is downgraded to optional by the candidate; authorization REQ-CAG-006 required (fail-closed)",
+                            scenario.name, scenario.requirement_id
+                        ));
+                    }
+                }
                 // Added and modified re-demand evidence, which the loop below already does
                 // on the pinned head; unchanged reuses it (task 3.1 tightens the reuse
                 // predicate to exact SHA + fingerprint).

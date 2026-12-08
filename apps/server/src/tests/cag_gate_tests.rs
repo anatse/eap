@@ -407,6 +407,161 @@ async fn an_amendment_is_compared_against_its_accepted_snapshot() {
     );
 }
 
+/// CAG task 3.2 (REQ-CAG-006, design D7): only the substantive human authorization — bound
+/// to the pinned head, the canonical scenario id and the operation — lifts a removed
+/// obligation. A plain MR approval lifts nothing; an authorization for another head lifts
+/// nothing; the lifting authorization is itself traceable.
+#[tokio::test]
+async fn only_the_substantive_authorization_lifts_a_removed_obligation() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let state = test_state_real_db(repo_root.path()).await;
+    let pool = state.db_pool.clone();
+    let org_id = common::OrgId::generate();
+    state.organizations.create_organization(
+        org_id,
+        None,
+        "CAG Auth",
+        common::OrgSlug::new(format!("cag_auth_{}", Uuid::new_v4().simple())).unwrap(),
+    ).await.unwrap();
+    let repo_id = create_repo_in_org(&state, org_id, &format!("cag-auth-{}", Uuid::new_v4().simple())).await;
+    seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+    let main = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "main").await.unwrap();
+
+    let slug = format!("auth-gate-{}", Uuid::new_v4().simple());
+    let accepted = format!(
+        "## ADDED Requirements\n\n### Requirement: Authorization gate\n<!-- id: REQ-CAG-AUTH-001 -->\nThe platform MUST hold accepted obligations until substantively authorized.\n\n#### Scenario: Authorized away\n<!-- acceptance: required -->\n- **WHEN** an authorized removal is recorded\n- **THEN** only then the obligation lifts\n"
+    );
+    let tree = state.git_backend.write_tree_with_files(
+        repo_id,
+        main.clone(),
+        &[git::FileOp::Write {
+            path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md"),
+            mode: git::FileMode::Regular,
+            content: accepted.as_bytes().to_vec(),
+        }],
+    ).await.unwrap();
+    let accepted_sha = state.git_backend.create_commit(
+        repo_id,
+        tree,
+        std::slice::from_ref(&main),
+        git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+        "accepted snapshot",
+    ).await.unwrap();
+    let accepted_sha = common::Oid::new(accepted_sha.to_string()).unwrap();
+
+    // The candidate removes the accepted scenario outright.
+    let amended = format!(
+        "## ADDED Requirements\n\n### Requirement: Authorization gate\n<!-- id: REQ-CAG-AUTH-001 -->\nThe platform MUST hold accepted obligations until substantively authorized.\n"
+    );
+    let tree = state.git_backend.write_tree_with_files(
+        repo_id,
+        accepted_sha.clone(),
+        &[git::FileOp::Write {
+            path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md"),
+            mode: git::FileMode::Regular,
+            content: amended.as_bytes().to_vec(),
+        }],
+    ).await.unwrap();
+    let head = state.git_backend.create_commit(
+        repo_id,
+        tree,
+        std::slice::from_ref(&accepted_sha),
+        git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+        "removes an accepted required scenario",
+    ).await.unwrap();
+    let head = common::Oid::new(head.to_string()).unwrap();
+    state.git_backend.update_ref(repo_id, "refs/heads/agent/auth", common::Oid::new("0".repeat(40)).unwrap(), head.clone()).await.unwrap();
+    let mr_id = Uuid::new_v4();
+    state.merge_requests.create(mr_id, repo_id, "main", repo_id, "agent/auth", "CAG authorization", "", "cag-agent", false, None).await.unwrap();
+
+    let system_id = common::OrgId::new(Uuid::new_v4());
+    sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+        .bind(system_id.as_uuid())
+        .bind(format!("cag-system-{}", system_id.as_uuid()))
+        .bind(format!("cag_sys_{}", &system_id.as_uuid().simple().to_string()[..16]))
+        .execute(&pool).await.unwrap();
+    let spec_change_id = Uuid::new_v4();
+    let repository_change_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+        .bind(repo_id.as_uuid()).bind(system_id.as_uuid()).bind(accepted_sha.to_string())
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, $4, $5)")
+        .bind(spec_change_id).bind(system_id.as_uuid()).bind(repo_id.as_uuid()).bind(&slug).bind(accepted_sha.to_string())
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'COMPLETED')")
+        .bind(repository_change_id).bind(spec_change_id).bind(repo_id.as_uuid())
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at) VALUES ($1, $2, $3, now())")
+        .bind(spec_change_id).bind(repo_id.as_uuid()).bind(main.to_string())
+        .execute(&pool).await.unwrap();
+    let agent_task_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, status, repository_change_id) VALUES ($1, $2, 'CAG gate fixture', 'cag-agent', 'in_progress', $3)")
+        .bind(agent_task_id).bind(repo_id.as_uuid()).bind(repository_change_id)
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, merge_request_id) VALUES ($1, 'cag-agent', 'agent', 'open_merge_request', $2, $3, $4, $5)")
+        .bind(repo_id.as_uuid()).bind(mr_id.to_string()).bind(repository_change_id).bind(agent_task_id).bind(mr_id)
+        .execute(&pool).await.unwrap();
+
+    let blockers = |sha: common::Oid| {
+        let state = state.clone();
+        async move {
+            crate::spec_traceability::required_scenario_blockers(
+                &state.db_pool,
+                state.git_backend.as_ref(),
+                state.check_runs.as_ref(),
+                mr_id,
+                repo_id,
+                &sha,
+                "main",
+            ).await.unwrap()
+        }
+    };
+    let held = |found: &Vec<String>| {
+        found.iter().any(|b| {
+            b.contains("Authorized away") && b.contains("removed") && b.contains("REQ-CAG-006")
+        })
+    };
+
+    // A plain human MR approval is not the substantive authorization: the obligation holds.
+    state.mr_reviews.submit_review(
+        Uuid::new_v4(),
+        mr_id,
+        "the-owner",
+        metadata::ReviewState::Approved,
+        metadata::ReviewAuthorKind::Human,
+        Some(head.as_str()),
+    ).await.unwrap();
+    let without = blockers(head.clone()).await;
+    assert!(held(&without), "a plain MR approval must not lift the obligation: {without:?}");
+
+    // An authorization bound to a DIFFERENT head lifts nothing (the pinned coordinates moved).
+    sqlx::query("INSERT INTO required_scenario_authorization (repo_id, merge_request_id, candidate_sha, canonical_scenario_id, operation, rationale, authorized_by) VALUES ($1, $2, $3, $4, 'removed', $5, 'the-owner')")
+        .bind(repo_id.as_uuid()).bind(mr_id).bind(main.to_string())
+        .bind("PROV-SCEN-REQ-CAG-AUTH-001-authorized-away")
+        .bind("obligation deliberately retired for the release cut")
+        .execute(&pool).await.unwrap();
+    let stale_grant = blockers(head.clone()).await;
+    assert!(held(&stale_grant), "an authorization for another head must not lift the obligation: {stale_grant:?}");
+
+    // The substantive authorization, bound to the pinned head, lifts exactly this scenario.
+    sqlx::query("INSERT INTO required_scenario_authorization (repo_id, merge_request_id, candidate_sha, canonical_scenario_id, operation, rationale, authorized_by) VALUES ($1, $2, $3, $4, 'removed', $5, 'the-owner')")
+        .bind(repo_id.as_uuid()).bind(mr_id).bind(head.to_string())
+        .bind("PROV-SCEN-REQ-CAG-AUTH-001-authorized-away")
+        .bind("obligation deliberately retired for the release cut")
+        .execute(&pool).await.unwrap();
+    let lifted = blockers(head.clone()).await;
+    assert!(!lifted.iter().any(|b| b.contains("Authorized away") && b.contains("removed")), "the substantive authorization lifts the obligation: {lifted:?}");
+    // The trace: the authorization row carries who, why, which scenario, which head.
+    let trace: (String, String, String, String) = sqlx::query_as(
+        "SELECT authorized_by, rationale, canonical_scenario_id, candidate_sha FROM required_scenario_authorization WHERE merge_request_id = $1 AND candidate_sha = $2",
+    )
+    .bind(mr_id).bind(head.to_string())
+    .fetch_one(&pool).await.unwrap();
+    assert_eq!(trace.0, "the-owner");
+    assert_eq!(trace.2, "PROV-SCEN-REQ-CAG-AUTH-001-authorized-away");
+    assert_eq!(trace.3, head.to_string());
+}
+
 /// CAG task 2.2, new-change half (REQ-CAG-002): a brand-new slug cannot walk around the
 /// accepted projection — removing a requirement that carries required scenarios in
 /// `openspec/specs` at the pinned target base is held.
