@@ -2812,13 +2812,30 @@ impl SpecStore {
                     // to the stable token it was later given.
                     let provisional = crate::scenario_identity::provisional_scenario_id(requirement.id.as_str(), &scenario.name);
                     if !scenario.id.is_empty() && scenario.id != provisional {
-                        sqlx::query("INSERT INTO spec_scenario_allocation (repo_id, provisional, allocated) VALUES ($1, $2, $3) ON CONFLICT (repo_id, provisional) DO NOTHING")
+                        let existing: Option<String> = sqlx::query_scalar("SELECT allocated FROM spec_scenario_allocation WHERE repo_id = $1 AND provisional = $2")
                             .bind(repo_id.as_uuid())
                             .bind(&provisional)
-                            .bind(&scenario.id)
-                            .execute(&mut *tx)
+                            .fetch_optional(&mut *tx)
                             .await
-                            .map_err(|e| Error::Other(format!("failed to record scenario allocation {}: {e}", scenario.name)))?;
+                            .map_err(|e| Error::Other(format!("failed to read scenario allocation {}: {e}", scenario.name)))?;
+                        match existing {
+                            Some(allocated) if allocated == scenario.id => {}
+                            Some(allocated) => {
+                                return Err(Error::Other(format!(
+                                    "ambiguous scenario re-allocation: provisional {provisional:?} was allocated {allocated:?} and cannot silently become {:?}",
+                                    scenario.id
+                                )));
+                            }
+                            None => {
+                                sqlx::query("INSERT INTO spec_scenario_allocation (repo_id, provisional, allocated) VALUES ($1, $2, $3)")
+                                    .bind(repo_id.as_uuid())
+                                    .bind(&provisional)
+                                    .bind(&scenario.id)
+                                    .execute(&mut *tx)
+                                    .await
+                                    .map_err(|e| Error::Other(format!("failed to record scenario allocation {}: {e}", scenario.name)))?;
+                            }
+                        }
                     }
                 }
             }
@@ -4724,6 +4741,48 @@ mod tests {
             "PROV-SCEN-REQ-HIST-001-old-scenario",
             "an empty stored id resolves to the deterministic provisional id"
         );
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_reallocation_of_a_scenario_id_is_refused() {
+        // CAG REQ-CAG-003: once a provisional id was allocated a stable token, a re-import that would silently map it to a
+        // different token is diagnosed, not overwritten.
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+        let capability = |allocated: &str| Capability {
+            id: "c".to_string(),
+            title: None,
+            purpose: None,
+            findings: vec![],
+            requirements: vec![Requirement {
+                id: stable("REQ-X-001"),
+                name: "R".to_string(),
+                text: "It MUST.".to_string(),
+                scenarios: vec![Scenario { name: "S".to_string(), text: format!("<!-- scenario-id: {allocated} -->\n- **WHEN** a"), id: allocated.to_string() }],
+            }],
+        };
+        store.replace_specs(repo_id, Some(system_id), SpecScope::System, "sha1", &[capability("SC-1")]).await.unwrap();
+        let error = store
+            .replace_specs(repo_id, Some(system_id), SpecScope::System, "sha2", &[capability("SC-2")])
+            .await
+            .expect_err("a conflicting re-allocation is diagnosed, not silently applied");
+        assert!(error.to_string().contains("ambiguous scenario re-allocation"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_scenario_identity_round_trips_parser_projection() {
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+        let document = "## Requirements\n\n### Requirement: R\n<!-- id: REQ-RT-001 -->\nIt MUST.\n\n#### Scenario: Allocated\n<!-- scenario-id: SC-RT -->\n- **WHEN** a\n\n#### Scenario: Provisional\n- **WHEN** b\n";
+        let capability = crate::parse("cap", document).expect("parses");
+        let expected: Vec<String> = capability.requirements[0].scenarios.iter().map(|s| s.id.clone()).collect();
+        store.replace_specs(repo_id, Some(system_id), SpecScope::System, "sha-rt", std::slice::from_ref(&capability)).await.unwrap();
+        let stored = store.get_specs(repo_id).await.unwrap().expect("a projection exists");
+        let round = &stored.capabilities[0].requirements[0].scenarios;
+        let got: Vec<String> = round.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(got, expected, "parser→projection keeps the same canonical ids");
+        assert_eq!(got, vec!["SC-RT".to_string(), "PROV-SCEN-REQ-RT-001-provisional".to_string()]);
+        assert!(round[0].text.contains("<!-- scenario-id: SC-RT -->"), "render/archive preserve the allocated token verbatim in the text: {}", round[0].text);
     }
 
     #[tokio::test]
