@@ -167,6 +167,9 @@ struct EvidenceLookup<'a> {
     /// The repository's recorded provisional → allocated scenario map: the same view the
     /// runner resolves identity through when it writes evidence.
     allocation: &'a spec::scenario_identity::ScenarioAllocation,
+    /// (execution id, check context) of this repository's succeeded validation executions
+    /// for the pinned SHA — the server-internal record a forged check-run cannot fake.
+    trusted_executions: &'a [(Uuid, String)],
 }
 
 fn build_scenario_evidence(
@@ -231,6 +234,22 @@ fn build_scenario_evidence(
                 .get("task_id")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|value| !value.is_empty())
+            // Trust (owner review §2): the details themselves are forgeable by any
+            // check-run writer, so the claimed validation execution must exist as a
+            // succeeded, server-internal record for this exact SHA and context.
+            && run
+                .details
+                .get("execution_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .is_some_and(|execution_id| {
+                    lookup
+                        .trusted_executions
+                        .iter()
+                        .any(|(trusted_id, trusted_context)| {
+                            *trusted_id == execution_id && trusted_context == &context
+                        })
+                })
     });
     let state = if check.is_some_and(|run| run.status != CheckStatus::Completed) {
         "pending"
@@ -339,6 +358,21 @@ pub async fn required_scenario_blockers(
         common::Error::Other(format!("failed to read spec_scenario_allocation for repo {repo_id}: {e}"))
     })?;
     let allocation = spec::scenario_identity::ScenarioAllocation::from_pairs(allocation_rows);
+    // Trust (design D6, owner review §2): succeeded validation executions for the pinned
+    // SHA are the only source a check run's claimed execution id may be verified against.
+    let trusted_executions: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, manifest->>'check_context' FROM validation_execution \
+         WHERE repo_id = $1 AND implementation_sha = $2 AND status = 'succeeded'",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(sha.as_str())
+    .fetch_all(db_pool)
+    .await
+    .map_err(|e| {
+        common::Error::Other(format!(
+            "failed to read validation executions for repo {repo_id}: {e}"
+        ))
+    })?;
     // Design D8: one slug resolving to more than one spec change (two Systems carrying the
     // same slug, both pinned to this merge request through this repository) is an ambiguous
     // binding — fail-closed, never an arbitrary pick of one baseline. The current schema
@@ -628,6 +662,7 @@ pub async fn required_scenario_blockers(
                             historical: &history,
                             candidate_sha: sha,
                             allocation: &allocation,
+                            trusted_executions: &trusted_executions,
                         },
                     );
                     if evidence.state != "passed" {
@@ -839,6 +874,22 @@ pub async fn run_and_publish(
     sha: &Oid,
     branch: &str,
 ) -> Result<CheckRun> {
+    // Trust (design D6, owner review §2): the same succeeded-execution verification the
+    // synchronous gate applies — the structural check must not trust check-run details
+    // either.
+    let trusted_executions: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, manifest->>'check_context' FROM validation_execution \
+         WHERE repo_id = $1 AND implementation_sha = $2 AND status = 'succeeded'",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(sha.as_str())
+    .fetch_all(&deps.db_pool)
+    .await
+    .map_err(|e| {
+        common::Error::Other(format!(
+            "failed to read validation executions for repo {repo_id}: {e}"
+        ))
+    })?;
     type ChangeRow = (Uuid, Uuid, String, String);
     let rows: Vec<ChangeRow> = sqlx::query_as(
         "SELECT rc.id, rc.spec_change_id, sc.slug, rc.status \
@@ -973,6 +1024,7 @@ pub async fn run_and_publish(
                                 historical: &historical_acceptance_checks,
                                 candidate_sha: sha,
                                 allocation: &allocation,
+                                trusted_executions: &trusted_executions,
                             },
                         ));
                     }
@@ -1151,6 +1203,12 @@ mod tests {
         spec::scenario_identity::ScenarioAllocation::default()
     }
 
+    /// The execution id a real runner record names, and the trust set that verifies it.
+    fn trusted_executions_for(context: &str) -> (Uuid, Vec<(Uuid, String)>) {
+        let id = Uuid::new_v4();
+        (id, vec![(id, context.to_string())])
+    }
+
     fn change(status: &str, task_adopted: bool, artifact_recorded: bool) -> ChangeFacts {
         ChangeFacts {
             repository_change_id: Uuid::new_v4(),
@@ -1192,7 +1250,7 @@ mod tests {
             &demo_scenario("Build passes", "scenario"),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &checks, historical: &[], candidate_sha: &sha, allocation: &default_allocation() },
+            &EvidenceLookup { checks: &checks, historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &[] },
         );
         assert_eq!(evidence.state, "missing");
         assert_eq!(evidence.command.as_deref(), Some("cargo test"));
@@ -1261,7 +1319,7 @@ mod tests {
             &demo_scenario("Build passes", "scenario"),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation() },
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &[] },
         );
         assert_eq!(evidence.state, "failed");
         assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
@@ -1296,7 +1354,7 @@ mod tests {
             &demo_scenario("Build passes", "scenario"),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[], historical: &[historic], candidate_sha: &old_sha, allocation: &default_allocation() },
+            &EvidenceLookup { checks: &[], historical: &[historic], candidate_sha: &old_sha, allocation: &default_allocation(), trusted_executions: &[] },
         );
         assert_eq!(evidence.state, "stale");
         assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
@@ -1304,6 +1362,47 @@ mod tests {
 
     #[test]
     fn runner_success_for_the_exact_scenario_and_sha_passes() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha_text = "4444444444444444444444444444444444444444";
+        let sha = Oid::new(sha_text.to_string()).unwrap();
+        let requirement = "REQ-DEMO-001";
+        let requirement_text = "requirement";
+        let scenario_name = "Build passes";
+        let scenario_text = "<!-- acceptance: required -->\n<!-- verify: context=ci/build -->";
+        let verification_context = "ci/build";
+        let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
+        let (execution_id, trusted) = trusted_executions_for(&format!("acceptance/{key}/{verification_context}"));
+        let check = completed_check(
+            repo_id,
+            &sha,
+            format!("acceptance/{key}/{verification_context}"),
+            runner_details(
+                requirement,
+                requirement_text,
+                scenario_name,
+                scenario_text,
+                sha_text,
+                verification_context,
+                serde_json::json!({ "execution_id": execution_id }),
+            ),
+        );
+        let contract = contract_for(verification_context, None);
+        let evidence = build_scenario_evidence(
+            requirement,
+            requirement_text,
+            &demo_scenario(scenario_name, scenario_text),
+            &contract,
+            std::slice::from_ref(&contract),
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted },
+        );
+        assert_eq!(evidence.state, "passed");
+        assert!(!scenario_evidence_blocks_merge_gate(&[evidence]));
+    }
+
+    #[test]
+    fn a_forged_record_without_a_real_execution_is_not_evidence() {
+        // Owner review §2: perfectly matching check details mean nothing without a
+        // succeeded, server-internal validation execution to back the claimed id.
         let repo_id = RepoId::new(Uuid::new_v4());
         let sha_text = "4444444444444444444444444444444444444444";
         let sha = Oid::new(sha_text.to_string()).unwrap();
@@ -1326,10 +1425,10 @@ mod tests {
             &demo_scenario(scenario_name, scenario_text),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation() },
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &[] },
         );
-        assert_eq!(evidence.state, "passed");
-        assert!(!scenario_evidence_blocks_merge_gate(&[evidence]));
+        assert_eq!(evidence.state, "failed");
+        assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
     }
 
     #[test]
@@ -1367,7 +1466,7 @@ mod tests {
             &demo_scenario(scenario_name, scenario_text),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation() },
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &[] },
         );
         assert_eq!(evidence.state, "failed");
         assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
@@ -1403,7 +1502,7 @@ mod tests {
             &scenario,
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: std::slice::from_ref(&rewritten), historical: &[], candidate_sha: &head, allocation: &default_allocation() },
+            &EvidenceLookup { checks: std::slice::from_ref(&rewritten), historical: &[], candidate_sha: &head, allocation: &default_allocation(), trusted_executions: &[] },
         );
         assert_ne!(evidence.state, "passed", "a rewritten ancestor record is not evidence: {evidence:?}");
         let honest = completed_check(
@@ -1418,7 +1517,7 @@ mod tests {
             &scenario,
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[], historical: &[honest, rewritten], candidate_sha: &head, allocation: &default_allocation() },
+            &EvidenceLookup { checks: &[], historical: &[honest, rewritten], candidate_sha: &head, allocation: &default_allocation(), trusted_executions: &[] },
         );
         assert_eq!(evidence.state, "stale", "an honest ancestor run is stale for the head, never reused");
     }
@@ -1459,6 +1558,7 @@ mod tests {
             "verification_context": verification_context,
             "command": serde_json::Value::Null,
             "task_id": "test-build",
+            "execution_id": Uuid::nil(),
         });
         if let serde_json::Value::Object(map) = overrides {
             for (field, value) in map {
