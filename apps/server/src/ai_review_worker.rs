@@ -13,7 +13,7 @@
 //! comment.
 
 use crate::ai_review_findings::validate_and_reject;
-use crate::ai_review_pipeline::{AiReviewExecutor, AiReviewLimits, AiReviewSubject, run_review};
+use crate::ai_review_pipeline::{AiReviewExecutionError, AiReviewExecutor, AiReviewLimits, AiReviewSubject, run_review};
 use crate::ai_review_publish::{AiReviewPublishDeps, AiReviewPublishOutcome, publish_review};
 use crate::ai_review_trigger::title_carries_marker;
 use crate::merge_requests::resolve_branch_tip;
@@ -184,10 +184,10 @@ impl AiReviewExecutor for GatewayAiReviewExecutor {
         repo_id: RepoId,
         request: &Value,
         redacted_values: usize,
-    ) -> Result<String, String> {
+    ) -> Result<String, AiReviewExecutionError> {
         let model = request["model"].as_str().unwrap_or_default();
         let (deployment_id, provider_id, data_residency) =
-            resolve_deployment(&self.pool, repo_id, model).await?;
+            resolve_deployment(&self.pool, repo_id, model).await.map_err(|error| AiReviewExecutionError::temporary(error, None))?;
         let audit_payload = serde_json::json!({
             "run_id": run_id,
             "repo_id": repo_id.as_uuid(),
@@ -200,7 +200,7 @@ impl AiReviewExecutor for GatewayAiReviewExecutor {
             .bind(audit_payload)
             .execute(&self.pool)
             .await
-            .map_err(|_| "the model-call audit could not be recorded; refusing the provider request".to_owned())?;
+            .map_err(|_| AiReviewExecutionError::permanent("the model-call audit could not be recorded; refusing the provider request"))?;
         let origin = "ai_review";
         let operation_id = uuid::Uuid::new_v4();
         let response = self
@@ -210,17 +210,17 @@ impl AiReviewExecutor for GatewayAiReviewExecutor {
             .json(request)
             .send()
             .await
-            .map_err(|error| format!("the model gateway could not be reached: {error}"))?;
+            .map_err(|error| AiReviewExecutionError::temporary(format!("the model gateway could not be reached: {error}"), None))?;
         let status = response.status();
         let body: Value = response
             .json()
             .await
-            .map_err(|error| format!("the model gateway answer is not JSON: {error}"))?;
+            .map_err(|error| AiReviewExecutionError::temporary(format!("the model gateway answer is not JSON: {error}"), None))?;
         if !status.is_success() {
-            return Err(format!(
+            return Err(AiReviewExecutionError::permanent(format!(
                 "the model gateway answered {status}: {}",
                 body.get("error").cloned().unwrap_or(Value::Null)
-            ));
+            )));
         }
         body.get("choices")
             .and_then(Value::as_array)
@@ -229,7 +229,7 @@ impl AiReviewExecutor for GatewayAiReviewExecutor {
             .and_then(|message| message.get("content"))
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| "the model gateway answer has no message content".to_owned())
+            .ok_or_else(|| AiReviewExecutionError::permanent("the model gateway answer has no message content"))
     }
 }
 
@@ -246,6 +246,8 @@ pub(crate) struct AiReviewWorkerDeps<'a> {
     pub process_tasks: &'a dyn AiReviewProcessTaskRepository,
     pub pool: &'a PgPool,
     pub follow_ups: &'a dyn AiReviewFollowUpRepository,
+    pub check_runs: &'a dyn metadata::CheckRunRepository,
+    pub branch_protection: &'a dyn metadata::BranchProtectionRepository,
     pub executor: &'a dyn AiReviewExecutor,
     /// The separate permission D4 requires for follow-up tasks (the admin gate of the rule's own
     /// settings is that permission, so the drain passes `true`).
@@ -428,7 +430,7 @@ pub(crate) async fn drain_one(
         run.repo_id,
         deps.executor,
         &subject,
-        AiReviewLimits::production(),
+        AiReviewLimits::production(Duration::from_secs(600)),
     )
     .await
     {
@@ -456,6 +458,7 @@ pub(crate) async fn drain_one(
         &mr.author_subject,
         &findings,
         deps.follow_up_allowed,
+        None,
     )
     .await?
     {
@@ -687,6 +690,7 @@ async fn drain_managed_process(
         &mr.author_subject,
         &findings,
         deps.follow_up_allowed,
+        None,
     )
     .await?
     {
@@ -1036,7 +1040,9 @@ pub(crate) fn spawn(state: crate::AppState) {
                 process_tasks: &process_tasks,
                 pool: &state.db_pool,
                 follow_ups: &follow_ups,
-                executor: &executor,
+                check_runs: state.check_runs.as_ref(),
+                branch_protection: state.branch_protection.as_ref(),
+                executor:
                 follow_up_allowed: true,
             };
             match drain_one(&deps).await {

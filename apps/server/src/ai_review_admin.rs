@@ -934,7 +934,7 @@ pub async fn put_ai_review_rule(
         return error_response(error);
     }
     if config.enabled {
-        if !crate::ai_review_redaction::is_available() {
+        if !agent_controller::review_redaction::is_available() {
             return error_response(Error::Conflict(
                 "managed review cannot be enabled because request redaction is unavailable".into(),
             ));
@@ -1046,6 +1046,7 @@ async fn start_ai_review_run(
                 git_backend: state.git_backend.as_ref(),
                 metadata: state.metadata.as_ref(),
                 organizations: state.organizations.as_ref(),
+                check_runs: state.check_runs.as_ref(),
             };
             match crate::ai_review_trigger::select_tagged_process(&deps, repo_id, &mr.tags).await {
                 Ok(Some((process, tag))) => (tag, Some(process)),
