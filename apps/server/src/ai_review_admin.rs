@@ -214,7 +214,7 @@ async fn ensure_ai_review_profile_presets(
                 .body
                 .get("allowed_tools")
                 .and_then(serde_json::Value::as_array)
-                .is_none_or(|tools| !tools.is_empty())
+                .is_none_or(|tools| tools.is_empty())
         {
             return Err(Error::Conflict(format!(
                 "catalog profile slug {preset_slug} is reserved for the managed review preset"
