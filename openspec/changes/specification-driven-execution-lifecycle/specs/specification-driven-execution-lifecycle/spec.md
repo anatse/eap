@@ -22,11 +22,13 @@ Technical improvement и operational change MUST требовать delta, ес�
 
 #### Scenario: Функциональное изменение без delta
 <!-- acceptance: required -->
+<!-- verify: context=ci/sdel-functional-without-delta; command=cargo test --locked -p spec --lib proposal_check::tests::a_functional_change_without_a_delta_is_refused -->
 - **WHEN** изменение классифицировано как `functional` и не содержит нормативной delta
 - **THEN** proposal отклоняется
 
 #### Scenario: Классификация не подменяет repository change
 <!-- acceptance: required -->
+<!-- verify: context=ci/sdel-classification-bypass; command=cargo test --locked -p spec --lib proposal_check::tests::a_nonfunctional_class_cannot_add_requirements -->
 - **WHEN** change имеет `change_class=implementation_correction` и связанный `repository_change.kind=operations`
 - **THEN** обе характеристики сохраняются независимо
 
@@ -44,12 +46,10 @@ criteria. `design.md` MUST NOT требоваться, если архитект
 принятие остаётся существующим human review/merge gate.
 
 #### Scenario: Исправление без delta
-<!-- acceptance: required -->
 - **WHEN** implementation correction ссылается на REQ-AUTH-001 и содержит observed/expected/reproduction/scope/verification
 - **THEN** proposal принимается без нормативной delta
 
 #### Scenario: Фиктивная delta
-<!-- acceptance: required -->
 - **WHEN** correction добавляет `MODIFIED` delta, текст которой совпадает с действующим требованием
 - **THEN** proposal отклоняется
 
@@ -65,7 +65,6 @@ references MUST сохраняться при adoption и archive. Послед�
 удаление требования MUST NOT терять исторические ссылки.
 
 #### Scenario: Trace после archive
-<!-- acceptance: required -->
 - **WHEN** implementation correction принята и заархивирована
 - **THEN** requirement reference, source SHA и evidence доступны в trace
 - **AND** нормативный текст требования не изменён
@@ -86,18 +85,15 @@ task-specific hold. Change hold MUST иметь приоритет. Task release
 повторная adoption MUST сохранять существующие ограничения.
 
 #### Scenario: Задача материализована под hold
-<!-- acceptance: required -->
 - **WHEN** change принят с неполной execution configuration
 - **THEN** adopted task создаётся held и не dispatch-eligible
 - **AND** повторная adoption не создаёт вторую задачу и не снимает hold
 
 #### Scenario: Change hold против task release
-<!-- acceptance: required -->
 - **WHEN** задача release, но change остаётся held
 - **THEN** задача не запускается
 
 #### Scenario: Task hold переживает release change
-<!-- acceptance: required -->
 - **WHEN** задача имеет task-specific hold, а затем release выполняется для всего change
 - **THEN** задача остаётся held до отдельного task release
 
@@ -115,12 +111,10 @@ controller, повторной adoption и crash recovery. Release всего ch
 зависимости.
 
 #### Scenario: Held task не запускается
-<!-- acceptance: required -->
 - **WHEN** adopted task имеет durable hold
 - **THEN** ни один dispatch path не создаёт Run и не делает model call
 
 #### Scenario: Released task ждёт DAG
-<!-- acceptance: required -->
 - **WHEN** задача released, но её зависимость не завершена
 - **THEN** eligibility показывает ожидание зависимости
 - **AND** после завершения зависимости задача становится eligible без нового release
@@ -146,22 +140,18 @@ configuration до claim MUST исключать использование ус
 автоматически отменять уже начатый Run.
 
 #### Scenario: Strict совместим с auto-release
-<!-- acceptance: required -->
 - **WHEN** Strict Control и execution start policy разрешают auto-release
 - **THEN** задача запускается автоматически, а human gates во время Run сохраняются
 
 #### Scenario: Standard не обходит hold
-<!-- acceptance: required -->
 - **WHEN** задача имеет явный hold при Standard Engineering Autonomy
 - **THEN** задача не запускается до release
 
 #### Scenario: Hold после pending intent
-<!-- acceptance: required -->
 - **WHEN** pending intent уже создан, затем задача или change переводится в held
 - **THEN** intent не получает lease и не создаёт Run
 
 #### Scenario: Hold после claim
-<!-- acceptance: required -->
 - **WHEN** успешный claim уже произошёл, затем устанавливается hold
 - **THEN** уже начатый Run продолжается, а новый Run не создаётся
 
@@ -188,17 +178,14 @@ Full → тот же Full. Замена закреплённых identity/versio
 legacy pin MUST NOT разрешать ослабить inherited Full Pin.
 
 #### Scenario: Change-level конфигурация
-<!-- acceptance: required -->
 - **WHEN** change задаёт Full Pin, а задача не задаёт override
 - **THEN** resolved configuration и Run используют закреплённые identity/version
 
 #### Scenario: Partial → Full
-<!-- acceptance: required -->
 - **WHEN** task-level override расширяет Partial до Full с тем же profile identity/version
 - **THEN** конфигурация принимается
 
 #### Scenario: Full → Auto запрещён
-<!-- acceptance: required -->
 - **WHEN** task-level override пытается заменить Full на Auto или другой deployment
 - **THEN** изменение отклоняется
 
@@ -213,12 +200,10 @@ legacy pin MUST NOT разрешать ослабить inherited Full Pin.
 блокировать dispatch и MUST NOT игнорироваться молча.
 
 #### Scenario: Legacy Partial
-<!-- acceptance: required -->
 - **WHEN** задача содержит только legacy profile pin
 - **THEN** конфигурация читается как Partial, а deployment разрешается штатно
 
 #### Scenario: Конфликт typed и legacy
-<!-- acceptance: required -->
 - **WHEN** typed Full Pin и legacy pins задают разные deployment
 - **THEN** dispatch блокируется с названной причиной конфликта
 
@@ -242,18 +227,15 @@ MUST NOT обходить новые ограничения. Новый adoption
 активироваться до подтверждённой совместимости развёрнутых компонентов.
 
 #### Scenario: Redeploy не запускает blocked
-<!-- acceptance: required -->
 - **WHEN** после миграции существует blocked или cancelled задача
 - **THEN** она остаётся неисполнимой
 - **AND** новый Run не создаётся
 
 #### Scenario: Старый controller и новый hold
-<!-- acceptance: required -->
 - **WHEN** controller старой версии пытается создать Run для held task
 - **THEN** server отклоняет Run creation, и новый Run не появляется
 
 #### Scenario: Pending intent предыдущей версии
-<!-- acceptance: required -->
 - **WHEN** pending intent создан до включения нового release contract
 - **THEN** он не получает lease, пока его change/task held
 
@@ -272,12 +254,10 @@ dispatch-иться, вместо принятия и бесконечного �
 Фиктивный repository change MUST NOT создаваться.
 
 #### Scenario: Несколько блокеров
-<!-- acceptance: required -->
 - **WHEN** задача held и ждёт зависимость
 - **THEN** eligibility показывает оба блокера и необходимое действие владельца
 
 #### Scenario: Задача без trace
-<!-- acceptance: required -->
 - **WHEN** REST/MCP получает managed write task без repository change trace
 - **THEN** операция отклоняется или возвращает названную причину неисполнимости
 - **AND** controller не получает структурно невалидный intent

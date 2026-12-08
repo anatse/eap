@@ -3,6 +3,10 @@ tasks:
     type: test
     contexts: [ci/ase/identity]
     command: ["cargo", "test", "--locked", "-p", "spec", "--test", "acceptance_execution_artifacts"]
+  - id: sdel-change-class
+    type: test
+    contexts: [ci/sdel-functional-without-delta, ci/sdel-classification-bypass]
+    command: ["sh", "-lc", "cargo test --locked -p spec --lib proposal_check::tests::a_functional_change_without_a_delta_is_refused && cargo test --locked -p spec --lib proposal_check::tests::a_nonfunctional_class_cannot_add_requirements"]
   - id: web-product-process-phase-result
     type: test
     contexts: [ci/product-process-phase-result]
