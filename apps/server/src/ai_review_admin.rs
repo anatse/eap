@@ -263,7 +263,7 @@ fn review_preset_body(
         "review_preset": preset,
         "ready": true,
         "capabilities": [role, "read-only"],
-        "allowed_tools": [],
+        "allowed_tools": agent_controller_core::REVIEW_CONTEXT_TOOLS,
         "isolation": required("isolation")?,
         "image": image,
         "service_account": required("service_account")?,
