@@ -121,6 +121,43 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
         }
     }
 
+    // D-01 (REQ-SDEL-001): the classification a proposal declares governs what it must
+    // carry, and it cannot route around the specification of new functionality. An absent
+    // `change.yaml` is a `functional` change (the historical default).
+    let class_file = if files.change.trim().is_empty() {
+        Default::default()
+    } else {
+        match parse_change_class_file(files.change) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                problems.push(problem("change_class_unreadable", "change.yaml", error));
+                Default::default()
+            }
+        }
+    };
+    let class = class_file.change_class.clone().unwrap_or_else(|| "functional".to_owned());
+    if class == "functional" && delta_requirements == 0 {
+        problems.push(problem(
+            "functional_without_delta",
+            "change.yaml",
+            "a functional change must carry a normative spec delta (`specs/<capability>/spec.md`); declare the class implementation_correction with requirement refs, or write the delta",
+        ));
+    }
+    if class != "functional" && added_requirements > 0 {
+        problems.push(problem(
+            "classification_bypasses_specification",
+            "change.yaml",
+            format!("{class} cannot add requirements: new functionality is specified by a functional change, whatever repository_change.kind says"),
+        ));
+    }
+    if class == "implementation_correction" && delta_requirements == 0 && class_file.requirements.is_empty() {
+        problems.push(problem(
+            "correction_without_refs",
+            "change.yaml",
+            "an implementation_correction without a delta must reference the stable requirements it corrects (`requirements: [{id: REQ-…, relation: corrects}]`)",
+        ));
+    }
+
     // Tasks: content, a requirement served, proof, trap, dependencies that exist and do not loop.
     let tasks = match parse_tasks(files.tasks) {
         Ok(tasks) => tasks,
