@@ -1042,7 +1042,7 @@ pub(crate) fn spawn(state: crate::AppState) {
                 follow_ups: &follow_ups,
                 check_runs: state.check_runs.as_ref(),
                 branch_protection: state.branch_protection.as_ref(),
-                executor:
+                executor: &executor,
                 follow_up_allowed: true,
             };
             match drain_one(&deps).await {

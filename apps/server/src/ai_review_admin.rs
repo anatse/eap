@@ -934,7 +934,7 @@ pub async fn put_ai_review_rule(
         return error_response(error);
     }
     if config.enabled {
-        if !agent_controller::review_redaction::is_available() {
+        if !agent_controller_core::review_redaction::is_available() {
             return error_response(Error::Conflict(
                 "managed review cannot be enabled because request redaction is unavailable".into(),
             ));
