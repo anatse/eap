@@ -23,6 +23,7 @@
 pub mod agent_run;
 pub mod agent_run_action_budget;
 pub mod agent_run_path_policy;
+pub mod agent_autonomy_policy;
 pub mod agent_task;
 pub mod agent_task_event;
 pub mod dispatch_wait;
@@ -39,8 +40,9 @@ pub mod agent_catalog;
 pub mod agent_run_feedback;
 pub mod agent_write_trace_policy;
 pub mod ai_review;
-pub mod ai_review_follow_up;
 pub mod ai_review_policy;
+pub mod ai_review_follow_up;
+pub mod ai_review_eval;
 pub mod ai_review_process_task;
 pub mod ai_review_reviewer;
 pub mod ai_review_summary;
@@ -65,6 +67,7 @@ pub mod mr_requested_reviewer;
 pub mod mr_review;
 pub mod organization;
 pub mod outbox;
+pub mod ref_lock;
 pub mod release;
 pub mod repo_default_reviewer;
 pub mod repo_star;
@@ -101,10 +104,12 @@ pub use agent_run_path_policy::{
     AgentRunPathPolicyRepository, PathPolicySource, PostgresAgentRunPathPolicyRepository,
     ResolvedPathPolicy,
 };
+pub use agent_autonomy_policy::{AutonomyMode, AutonomySource, ResolvedAutonomyPolicy};
 pub use agent_task::{
     AgentTask, AgentTaskBlockedReason, AgentTaskPage, AgentTaskPageFilters, AgentTaskPriority,
     AgentTaskRepository, AgentTaskStatus, EvidenceBindingUpdate, MAX_START_DELAY_DAYS,
-    PostgresAgentTaskRepository, cancel_pending_retries, validate_start_not_before,
+    PostgresAgentTaskRepository, cancel_pending_retries, carries_execution_pin,
+    validate_start_not_before,
 };
 pub use agent_write_trace_policy::{
     AgentWriteTracePolicyRepository, PostgresAgentWriteTracePolicyRepository, ResolvedTracePolicy,
@@ -120,6 +125,10 @@ pub use ai_review::{
 };
 pub use ai_review_follow_up::{
     AiReviewFollowUpKey, AiReviewFollowUpRepository, PostgresAiReviewFollowUpRepository,
+};
+pub use ai_review_eval::{
+    AiReviewEvalCase, AiReviewEvalRepository, AiReviewEvalRun, NewAiReviewEvalCase,
+    NewAiReviewEvalRun, PostgresAiReviewEvalRepository,
 };
 pub use ai_review_process_task::{
     AiReviewProcessTask, AiReviewProcessTaskKind, AiReviewProcessTaskRepository,
@@ -166,9 +175,11 @@ pub use conversation::{
     refuse_reserved_shapes_on_plain_append,
 };
 pub use dyn_system_param::{
-    DYNAMIC_PARAMETERS, DynParamKind, DynSystemParamDefinition, DynSystemParamView,
-    DynSystemParams, VALIDATION_AUTOMATIC_MAX_ACTIVE, VALIDATION_DISPATCHER_MAX_ACTIVE,
-    VALIDATION_OPERATOR_MAX_ACTIVE,
+    definition as dyn_system_param_definition, DYNAMIC_PARAMETERS, DynParamKind,
+    DynSystemParamDefinition, DynSystemParamView, DynSystemParams,
+    VALIDATION_AUTOMATIC_MAX_ACTIVE, VALIDATION_BUILD_PROFILES,
+    VALIDATION_DISPATCHER_LEASE_DEFAULT_SECONDS, VALIDATION_DISPATCHER_LEASE_SECONDS,
+    VALIDATION_DISPATCHER_MAX_ACTIVE, VALIDATION_OPERATOR_MAX_ACTIVE,
 };
 pub use external_issue::{
     ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository,
@@ -183,9 +194,7 @@ pub use mcp_audit::McpAuditPublisher;
 pub use merge_request::{
     MergeRequest, MergeRequestRepository, MergeRequestStatus, PostgresMergeRequestRepository,
 };
-pub use mirror::{
-    MirrorConfig, MirrorDirection, MirrorRepository, MirrorSyncWork, PostgresMirrorRepository,
-};
+pub use mirror::{MirrorConfig, MirrorDirection, MirrorRepository, MirrorSyncWork, PostgresMirrorRepository};
 pub use model_catalog::rehash_standing_checks;
 pub use model_catalog::{
     CatalogEntity, CatalogKind, ModelCatalogRepository, PostgresModelCatalogRepository,
