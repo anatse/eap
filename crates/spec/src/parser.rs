@@ -259,6 +259,9 @@ pub enum ParseError {
 
     #[error("requirement id {id} is claimed by both {first:?} and {second:?} in the same file")]
     DuplicateRequirementId { id: String, first: String, second: String },
+
+    #[error("scenario id {id} is claimed by both {first} and {second} — the canonical scenario identity collides")]
+    DuplicateScenarioId { id: String, first: String, second: String },
 }
 
 // ---------------------------------------------------------------------
@@ -517,6 +520,21 @@ pub(crate) fn parse_document(capability_id: &str, content: &str) -> Result<Parse
             let requirement_id = req.id.as_str().to_owned();
             for scenario in req.scenarios.iter_mut() {
                 scenario.id = crate::scenario_identity::scenario_id(&requirement_id, &scenario.name, &scenario.text);
+            }
+        }
+    }
+
+    // CAG REQ-CAG-003: after canonical resolution (allocated token or provisional id) the identities must be unique
+    // across the capability — two scenarios resolving to the same canonical id is a real collision, not a finding.
+    let mut seen_scenarios: BTreeMap<String, String> = BTreeMap::new();
+    for group in &groups {
+        for req in &group.requirements {
+            for scenario in &req.scenarios {
+                let site = format!("{} «{}»", req.name, scenario.name);
+                if let Some(first) = seen_scenarios.get(&scenario.id) {
+                    return Err(ParseError::DuplicateScenarioId { id: scenario.id.clone(), first: first.clone(), second: site });
+                }
+                seen_scenarios.insert(scenario.id.clone(), site);
             }
         }
     }

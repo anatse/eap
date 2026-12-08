@@ -27,6 +27,9 @@ pub struct BoundScenario {
     pub requirement_id: String,
     pub scenario_name: String,
     pub scenario_key: String,
+    /// CAG REQ-CAG-003: the stable canonical identity (allocated `scenario-id` token, else provisional). Distinct from
+    /// `scenario_key`, which is a content hash used for the evidence check-run context.
+    pub canonical_scenario_id: String,
     /// The `verify: context=` of the scenario.
     pub context: String,
     /// The id of the `.platform/tasks.yaml` task whose `contexts` list that context.
@@ -145,6 +148,7 @@ fn bind_scenario(binding: &mut EvidenceBinding, graph: &Graph, site: &ScenarioSi
                 requirement_id: site.requirement_id.to_owned(),
                 scenario_name: site.scenario_name.to_owned(),
                 scenario_key: key.clone(),
+                canonical_scenario_id: crate::scenario_identity::scenario_id(site.requirement_id, site.scenario_name, site.text),
                 context: verification.context,
                 repository_task_id: task,
                 required: verification.required,

@@ -30,3 +30,19 @@ fn an_allocated_id_survives_a_body_edit_and_a_provisional_one_follows_the_requir
         "PROV-SCEN-REQ-X-001-s"
     );
 }
+
+#[test]
+fn two_scenarios_resolving_to_the_same_canonical_id_are_refused() {
+    let document = "## Requirements\n\n### Requirement: One\n<!-- id: REQ-X-001 -->\nIt MUST.\n\n#### Scenario: A\n<!-- scenario-id: SAME -->\n- **WHEN** a\n\n### Requirement: Two\n<!-- id: REQ-X-002 -->\nIt MUST.\n\n#### Scenario: B\n<!-- scenario-id: SAME -->\n- **WHEN** b\n";
+    let error = parse("cap", document).expect_err("a canonical id collision is refused, not silently merged");
+    let message = error.to_string();
+    assert!(message.contains("SAME") && message.contains("collides"), "{message}");
+}
+
+#[test]
+fn distinct_provisional_ids_do_not_collide() {
+    let document = "## Requirements\n\n### Requirement: R\n<!-- id: REQ-X-001 -->\nIt MUST.\n\n#### Scenario: First\n- **WHEN** a\n\n#### Scenario: Second\n- **WHEN** b\n";
+    let capability = parse("cap", document).expect("distinct names yield distinct provisional ids");
+    let ids: Vec<&str> = capability.requirements[0].scenarios.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec!["PROV-SCEN-REQ-X-001-first", "PROV-SCEN-REQ-X-001-second"]);
+}
