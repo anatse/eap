@@ -339,8 +339,35 @@ pub async fn required_scenario_blockers(
         common::Error::Other(format!("failed to read spec_scenario_allocation for repo {repo_id}: {e}"))
     })?;
     let allocation = spec::scenario_identity::ScenarioAllocation::from_pairs(allocation_rows);
+    // Design D8: one slug resolving to more than one spec change (two Systems carrying the
+    // same slug, both pinned to this merge request through this repository) is an ambiguous
+    // binding — fail-closed, never an arbitrary pick of one baseline. The current schema
+    // already makes this unreachable (spec_source is keyed by repo, spec_change unique per
+    // (system, slug)), so the guard is a defense if that ever changes — the gate must not
+    // silently pick a baseline if it becomes reachable.
+    let mut slug_changes: std::collections::HashMap<&str, std::collections::BTreeSet<Uuid>> =
+        std::collections::HashMap::new();
+    for (slug, spec_change_id, _) in &slugs {
+        slug_changes
+            .entry(slug.as_str())
+            .or_default()
+            .insert(*spec_change_id);
+    }
     let mut blockers = Vec::new();
+    let mut ambiguous_slugs = std::collections::HashSet::new();
+    for (slug, ids) in &slug_changes {
+        if ids.len() > 1 {
+            ambiguous_slugs.insert((*slug).to_string());
+            blockers.push(format!(
+                "change {slug:?} resolves to {} different spec changes pinned to this merge request — ambiguous binding (fail-closed)",
+                ids.len()
+            ));
+        }
+    }
     for (slug, spec_change_id, created_from_sha) in slugs {
+        if ambiguous_slugs.contains(&slug) {
+            continue;
+        }
         // Read the candidate deltas for this slug from the tree at the pinned head. Any
         // read/parse failure is an explicit blocker: the gate never falls back to the
         // DB projection (that fallback is exactly what it exists to remove).
@@ -651,6 +678,14 @@ async fn read_change_deltas(
                 "candidate delta {path:?} unparseable at pinned head {oid} (fail-closed): {error}"
             )
         })?;
+        // Design D8: a delta file that parses to nothing (plain prose, a lost heading) is
+        // unparseable for gating purposes — silently treating it as "no obligations" would
+        // be exactly the fallback this gate exists to remove.
+        if rows.is_empty() {
+            return Err(format!(
+                "candidate delta {path:?} carries no recognizable delta at pinned head {oid} (fail-closed)"
+            ));
+        }
         deltas.extend(rows);
     }
     Ok(deltas)
