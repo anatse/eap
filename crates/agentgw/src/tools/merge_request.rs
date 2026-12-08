@@ -4,77 +4,6 @@
 use crate::*;
 
 impl AgentGateway {
-    async fn validate_change_merge_target(
-        &self,
-        repo_id: RepoId,
-        repository_change_id: Uuid,
-        target_branch: &str,
-        parent_mr_id: Option<Uuid>,
-    ) -> Result<(), McpError> {
-        type Target = (String, Option<String>, Option<Uuid>, Option<Uuid>, Option<String>, Option<bool>);
-        let target: Option<Target> = sqlx::query_as(
-            "SELECT change_row.kind, snapshot.target_ref, snapshot.binding_generation_id, current_binding.id, current_binding.continuity, (source_line.line_key = 'legacy' AND change.historical_target_state = 'CONFIRMED' AND change.active_target_line_id IS NULL) \
-             FROM repository_change change_row \
-             LEFT JOIN spec_change change ON change.id = change_row.spec_change_id \
-             LEFT JOIN system_line source_line ON source_line.id = change.line_id \
-             LEFT JOIN spec_change_snapshot snapshot ON snapshot.spec_change_id = change.id AND snapshot.repo_id = change_row.repo_id \
-             LEFT JOIN system_line_binding_generation pinned ON pinned.id = snapshot.binding_generation_id \
-             LEFT JOIN system_line_binding_generation current_binding ON current_binding.line_id = pinned.line_id AND current_binding.repo_id = pinned.repo_id AND current_binding.is_current \
-             WHERE change_row.id = $1 AND change_row.repo_id = $2",
-        )
-        .bind(repository_change_id)
-        .bind(repo_id.as_uuid())
-        .fetch_optional(&self.db_pool)
-        .await
-        .map_err(|error| McpError::internal_error(format!("failed to resolve the merge request's pinned target: {error}"), None))?;
-        if matches!(&target, Some((kind, ..)) if kind != "spec") {
-            return Ok(());
-        }
-        let Some((_, target_ref, snapshot_generation, current_generation, continuity, legacy_compatible)) = target else {
-            return Err(McpError::invalid_request("a spec-linked merge request requires an immutable target snapshot", None));
-        };
-        let target_ref = match (target_ref, snapshot_generation, continuity) {
-            (Some(target_ref), Some(snapshot_generation), Some(continuity)) => {
-                if current_generation != Some(snapshot_generation) || continuity != "CONTINUOUS" {
-                    return Err(McpError::invalid_request(format!("the pinned target {target_ref:?} no longer has continuous binding; confirm the target before opening a merge request"), None));
-                }
-                target_ref
-            }
-            (None, None, None) if legacy_compatible == Some(true) => {
-                let branch = self.git_backend.resolve_head(repo_id).await
-                    .map_err(|error| McpError::internal_error(format!("failed to resolve default branch: {error}"), None))?
-                    .ok_or_else(|| McpError::invalid_request("repository has no default branch", None))?;
-                format!("refs/heads/{}", branch.trim_start_matches("refs/heads/"))
-            }
-            _ => return Err(McpError::invalid_request("a spec-linked merge request requires an immutable target snapshot", None)),
-        };
-        let expected_branch = target_ref.strip_prefix("refs/heads/").ok_or_else(|| McpError::internal_error("snapshot target is not a branch ref", None))?;
-        if parent_mr_id.is_none() && target_branch != expected_branch {
-            return Err(McpError::invalid_request(format!("merge request target {target_branch:?} does not match the change's pinned target {target_ref:?}"), None));
-        }
-        let mut next = parent_mr_id;
-        let mut seen = std::collections::HashSet::new();
-        while let Some(mr_id) = next {
-            if !seen.insert(mr_id) {
-                return Err(McpError::invalid_request("stacked merge request chain contains a cycle", None));
-            }
-            let parent = self.merge_requests.get(mr_id).await.map_err(|error| McpError::internal_error(format!("failed to inspect stacked merge request {mr_id}: {error}"), None))?;
-            if parent.source_repo_id != repo_id || parent.target_repo_id != repo_id {
-                return Err(McpError::invalid_request("stacked merge request chain leaves the change's repository", None));
-            }
-            match parent.stacked_on_mr_id {
-                Some(parent_id) => next = Some(parent_id),
-                None => {
-                    if parent.target_branch != expected_branch {
-                        return Err(McpError::invalid_request(format!("stacked merge request chain ends at {:?}, but this change is pinned to {target_ref:?}", parent.target_branch), None));
-                    }
-                    next = None;
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) async fn open_merge_request_impl(&self, params: OpenMergeRequestParams, parts: http::request::Parts) -> Result<Json<OpenMergeRequestOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
@@ -90,6 +19,10 @@ impl AgentGateway {
 
         if params.title.is_empty() {
             return Err(McpError::invalid_request("title must not be empty", None));
+        }
+        let change_intent = params.change_intent.as_deref().map(str::trim).filter(|value| !value.is_empty());
+        if change_intent.is_some_and(|value| value.len() > 128) {
+            return Err(McpError::invalid_request("change_intent must be at most 128 bytes", None));
         }
         let meta = ProvenanceMeta {
             model_id: params.model_id.clone(),
@@ -113,6 +46,7 @@ impl AgentGateway {
                     title: &params.title,
                     description: &params.description,
                     tags: &params.tags,
+                    change_intent,
                     is_draft: params.is_draft,
                 },
                 meta,
@@ -317,9 +251,6 @@ impl AgentGateway {
                 Err(e) => return Err(McpError::internal_error(format!("failed to resolve HEAD: {e}"), None)),
             }
         };
-        if let Some(repository_change_id) = meta.repository_change_id {
-            self.validate_change_merge_target(repo_id, repository_change_id, &target_branch, spec.stacked_on_mr_id).await?;
-        }
         if spec.source_branch == target_branch {
             return Err(McpError::invalid_request("source and target cannot be the same branch", None));
         }
@@ -352,6 +283,7 @@ impl AgentGateway {
                 spec.is_draft,
                 spec.stacked_on_mr_id,
                 spec.tags,
+                spec.change_intent,
             )
             .await
             .map_err(|e| McpError::internal_error(format!("failed to open the merge request: {e}"), None))?;

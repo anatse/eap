@@ -99,10 +99,6 @@
 //! correct new target to pick — the child's own detail view just surfaces
 //! the parent's real status, so the abandonment is visible, not silent.
 
-use crate::ai_review_check;
-use crate::ai_review_trigger::{
-    AI_REVIEW_TITLE_TAG, AiReviewTriggerDeps, select_tagged_process, title_carries_marker,
-};
 use crate::architecture_conformance_scheduler::mark_dirty;
 use crate::authn;
 use crate::codeowners;
@@ -113,19 +109,16 @@ use crate::refs;
 use crate::state::AppState;
 use auth::authz::{Action, Resource};
 use axum::{
-    Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
+    Json,
 };
 use chrono::{DateTime, Utc};
 use common::{Error, Oid, RepoId};
 use git::{GitBackend, MergeStrategy, Signature};
 use metadata::merge_gate;
-use metadata::{
-    AgentRunStatus, AiReviewRuleRepository, CheckStatus, DiffSide, MergeRequest,
-    MergeRequestStatus, MrReview, PostgresAiReviewRuleRepository, ReviewState,
-};
+use metadata::{AgentRunStatus, CheckStatus, DiffSide, MergeRequest, MergeRequestStatus, MrReview, ReviewState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -145,18 +138,9 @@ fn error_response(e: Error) -> axum::response::Response {
 
 // Deliberate: see authn.rs's own note on this idiom.
 #[allow(clippy::result_large_err)]
-async fn authorize(
-    state: &AppState,
-    headers: &HeaderMap,
-    id: RepoId,
-    action: Action,
-) -> Result<auth::Claims, axum::response::Response> {
+async fn authorize(state: &AppState, headers: &HeaderMap, id: RepoId, action: Action) -> Result<auth::Claims, axum::response::Response> {
     let claims = authn::authenticate(state, headers).await?;
-    state
-        .authorizer
-        .enforce(&claims, Resource::Repository(id), action)
-        .await
-        .map_err(authn::forbidden)?;
+    state.authorizer.enforce(&claims, Resource::Repository(id), action).await.map_err(authn::forbidden)?;
     Ok(claims)
 }
 
@@ -170,6 +154,7 @@ pub struct MergeRequestResponse {
     pub title: String,
     pub description: String,
     pub tags: Vec<String>,
+    pub change_intent: Option<String>,
     pub author_subject: String,
     pub status: &'static str,
     pub is_draft: bool,
@@ -192,6 +177,7 @@ impl From<MergeRequest> for MergeRequestResponse {
             title: mr.title,
             description: mr.description,
             tags: mr.tags,
+            change_intent: mr.change_intent,
             author_subject: mr.author_subject,
             status: mr.status.as_str(),
             is_draft: mr.is_draft,
@@ -282,27 +268,21 @@ pub struct CoordinatedRepositoryResponse {
 /// Defensive throughout: any query failure here degrades to `None` rather
 /// than failing the whole MR detail read, matching `stacked_on`'s own
 /// "nested-summary convenience, never worth a 500" posture on this route.
-async fn coordinated_change_for(
-    state: &AppState,
-    claims: &auth::Claims,
-    mr_id: Uuid,
-    current_repo_id: RepoId,
-) -> Option<CoordinatedChangeResponse> {
+async fn coordinated_change_for(state: &AppState, claims: &auth::Claims, mr_id: Uuid, current_repo_id: RepoId) -> Option<CoordinatedChangeResponse> {
     type ChangeRow = (Uuid, Uuid, Uuid, String, Option<String>);
-    let (spec_change_id, system_id, _current_repository_change_id, slug, title): ChangeRow =
-        sqlx::query_as(
-            "SELECT sc.id, sc.system_id, rc.id, sc.slug, sc.title \
+    let (spec_change_id, system_id, _current_repository_change_id, slug, title): ChangeRow = sqlx::query_as(
+        "SELECT sc.id, sc.system_id, rc.id, sc.slug, sc.title \
          FROM agent_provenance ap \
          JOIN repository_change rc ON rc.id = ap.repository_change_id \
          JOIN spec_change sc ON sc.id = rc.spec_change_id \
          WHERE ap.merge_request_id = $1 \
          ORDER BY ap.created_at DESC LIMIT 1",
-        )
-        .bind(mr_id)
-        .fetch_optional(&state.db_pool)
-        .await
-        .ok()
-        .flatten()?;
+    )
+    .bind(mr_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    .ok()
+    .flatten()?;
 
     type SiblingRow = (Uuid, String, Option<Uuid>, Option<String>, Option<String>);
     let siblings: Vec<SiblingRow> = sqlx::query_as(
@@ -326,19 +306,8 @@ async fn coordinated_change_for(
     .ok()?;
 
     let mut repositories = Vec::with_capacity(siblings.len());
-    for (repo_id, repo_path, merge_request_id, merge_request_title, merge_request_status) in
-        siblings
-    {
-        if state
-            .authorizer
-            .enforce(
-                claims,
-                Resource::Repository(RepoId::new(repo_id)),
-                Action::Read,
-            )
-            .await
-            .is_err()
-        {
+    for (repo_id, repo_path, merge_request_id, merge_request_title, merge_request_status) in siblings {
+        if state.authorizer.enforce(claims, Resource::Repository(RepoId::new(repo_id)), Action::Read).await.is_err() {
             continue;
         }
         repositories.push(CoordinatedRepositoryResponse {
@@ -346,31 +315,17 @@ async fn coordinated_change_for(
             repo_path,
             merge_request_id,
             merge_request_title,
-            merge_request_status: merge_request_status
-                .and_then(|s| MergeRequestStatus::parse(&s).ok())
-                .map(|s| s.as_str()),
+            merge_request_status: merge_request_status.and_then(|s| MergeRequestStatus::parse(&s).ok()).map(|s| s.as_str()),
         });
     }
     if repositories.is_empty() {
         return None;
     }
-    Some(CoordinatedChangeResponse {
-        spec_change_id,
-        system_id,
-        slug,
-        title,
-        repositories,
-    })
+    Some(CoordinatedChangeResponse { spec_change_id, system_id, slug, title, repositories })
 }
 
 fn stacked_summary(mr: &MergeRequest) -> StackedMrSummaryResponse {
-    StackedMrSummaryResponse {
-        id: mr.id,
-        title: mr.title.clone(),
-        status: mr.status.as_str(),
-        source_branch: mr.source_branch.clone(),
-        target_branch: mr.target_branch.clone(),
-    }
+    StackedMrSummaryResponse { id: mr.id, title: mr.title.clone(), status: mr.status.as_str(), source_branch: mr.source_branch.clone(), target_branch: mr.target_branch.clone() }
 }
 
 #[derive(Debug, Deserialize)]
@@ -383,6 +338,8 @@ pub struct CreateMergeRequestRequest {
     pub description: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub change_intent: Option<String>,
     #[serde(default)]
     pub draft: bool,
     /// When set, `target_branch` above is ignored and computed instead
@@ -402,21 +359,10 @@ pub struct CreateMergeRequestRequest {
 /// crate already carries one necessary duplicate of this exact shape in
 /// `crates/agentgw`, across the crate boundary that one can't avoid —
 /// no reason to add a second, avoidable one inside this same crate).
-pub(crate) async fn resolve_branch_tip(
-    git_backend: &dyn GitBackend,
-    repo_id: RepoId,
-    branch_name: &str,
-) -> Result<Oid, Error> {
+pub(crate) async fn resolve_branch_tip(git_backend: &dyn GitBackend, repo_id: RepoId, branch_name: &str) -> Result<Oid, Error> {
     let refs = git_backend.list_refs(repo_id).await?;
     let ref_name = format!("refs/heads/{branch_name}");
-    refs.into_iter()
-        .find(|r| r.name == ref_name)
-        .map(|r| r.target)
-        .ok_or_else(|| {
-            Error::InvalidInput(format!(
-                "branch {branch_name:?} does not exist in repository {repo_id}"
-            ))
-        })
+    refs.into_iter().find(|r| r.name == ref_name).map(|r| r.target).ok_or_else(|| Error::InvalidInput(format!("branch {branch_name:?} does not exist in repository {repo_id}")))
 }
 
 /// `NF-18`: outbox-backed, not a direct synchronous Kafka publish (the
@@ -440,17 +386,8 @@ async fn publish_mr_opened(state: &AppState, mr: &MergeRequest) {
         source_repo_id: mr.source_repo_id.to_string(),
         source_branch: mr.source_branch.clone(),
     };
-    let value = serde_json::to_value(&payload)
-        .expect("MergeRequestOpened always serializes to a valid JSON value");
-    if let Err(e) = outbox::record_event(
-        &state.db_pool,
-        mr.target_repo_id.as_uuid(),
-        events::MERGE_REQUEST_OPENED_TOPIC,
-        &mr.id.to_string(),
-        &value,
-    )
-    .await
-    {
+    let value = serde_json::to_value(&payload).expect("MergeRequestOpened always serializes to a valid JSON value");
+    if let Err(e) = outbox::record_event(&state.db_pool, mr.target_repo_id.as_uuid(), events::MERGE_REQUEST_OPENED_TOPIC, &mr.id.to_string(), &value).await {
         tracing::error!(error = %e, mr_id = %mr.id, "merge request opened but failed to record its outbox event");
     }
 }
@@ -458,22 +395,9 @@ async fn publish_mr_opened(state: &AppState, mr: &MergeRequest) {
 /// See `publish_mr_opened`'s own doc — same outbox-backed, non-transactional
 /// shape, shared by every state-changing transition after creation.
 async fn publish_mr_updated(state: &AppState, mr: &MergeRequest) {
-    let payload = events::MergeRequestUpdated {
-        mr_id: mr.id.to_string(),
-        repo_id: mr.target_repo_id.to_string(),
-        status: mr.status.as_str().to_string(),
-    };
-    let value = serde_json::to_value(&payload)
-        .expect("MergeRequestUpdated always serializes to a valid JSON value");
-    if let Err(e) = outbox::record_event(
-        &state.db_pool,
-        mr.target_repo_id.as_uuid(),
-        events::MERGE_REQUEST_UPDATED_TOPIC,
-        &mr.id.to_string(),
-        &value,
-    )
-    .await
-    {
+    let payload = events::MergeRequestUpdated { mr_id: mr.id.to_string(), repo_id: mr.target_repo_id.to_string(), status: mr.status.as_str().to_string() };
+    let value = serde_json::to_value(&payload).expect("MergeRequestUpdated always serializes to a valid JSON value");
+    if let Err(e) = outbox::record_event(&state.db_pool, mr.target_repo_id.as_uuid(), events::MERGE_REQUEST_UPDATED_TOPIC, &mr.id.to_string(), &value).await {
         tracing::error!(error = %e, mr_id = %mr.id, "merge request updated but failed to record its outbox event");
     }
 }
@@ -482,10 +406,7 @@ async fn publish_mr_updated(state: &AppState, mr: &MergeRequest) {
 /// alongside [`publish_mr_updated`] from `mark_ready` only -- not
 /// `close`/`merge`/title-description edits, which also go through
 /// `MERGE_REQUEST_UPDATED_TOPIC` but never carry this one.
-async fn review_requested_context(
-    state: &AppState,
-    mr: &MergeRequest,
-) -> Option<events::ReviewRequestedContext> {
+async fn review_requested_context(state: &AppState, mr: &MergeRequest) -> Option<events::ReviewRequestedContext> {
     type ChangeRow = (Uuid, Uuid, Uuid, String, Option<String>);
     let (system_id, spec_change_id, repository_change_id, change_slug, change_title): ChangeRow = sqlx::query_as(
         "SELECT sc.system_id, sc.id, rc.id, sc.slug, sc.title          FROM agent_provenance ap          JOIN repository_change rc ON rc.id = ap.repository_change_id          JOIN spec_change sc ON sc.id = rc.spec_change_id          WHERE ap.merge_request_id = $1 AND rc.repo_id = $2          ORDER BY ap.created_at DESC LIMIT 1",
@@ -531,30 +452,12 @@ async fn review_requested_context(
         repository_change_id: repository_change_id.to_string(),
         change_slug,
         change_title,
-        requirements: requirements
-            .into_iter()
-            .map(|(capability_key, requirement_key, operation, name, text)| {
-                events::ReviewRequestedRequirement {
-                    capability_key,
-                    requirement_key,
-                    operation,
-                    name,
-                    text,
-                }
-            })
-            .collect(),
-        tasks: tasks
-            .into_iter()
-            .map(
-                |(id, section, number, text, done)| events::ReviewRequestedTask {
-                    id: id.to_string(),
-                    section,
-                    number,
-                    text,
-                    done,
-                },
-            )
-            .collect(),
+        requirements: requirements.into_iter().map(|(capability_key, requirement_key, operation, name, text)| events::ReviewRequestedRequirement {
+            capability_key, requirement_key, operation, name, text,
+        }).collect(),
+        tasks: tasks.into_iter().map(|(id, section, number, text, done)| events::ReviewRequestedTask {
+            id: id.to_string(), section, number, text, done,
+        }).collect(),
     })
 }
 
@@ -572,17 +475,8 @@ async fn publish_review_requested(state: &AppState, mr: &MergeRequest) {
         occurred_at: mr.updated_at.to_rfc3339(),
         context: review_requested_context(state, mr).await,
     };
-    let value = serde_json::to_value(&payload)
-        .expect("ReviewRequested always serializes to a valid JSON value");
-    if let Err(e) = outbox::record_event(
-        &state.db_pool,
-        mr.target_repo_id.as_uuid(),
-        events::REVIEW_REQUESTED_TOPIC,
-        &mr.id.to_string(),
-        &value,
-    )
-    .await
-    {
+    let value = serde_json::to_value(&payload).expect("ReviewRequested always serializes to a valid JSON value");
+    if let Err(e) = outbox::record_event(&state.db_pool, mr.target_repo_id.as_uuid(), events::REVIEW_REQUESTED_TOPIC, &mr.id.to_string(), &value).await {
         tracing::error!(error = %e, mr_id = %mr.id, "merge request marked ready but failed to record its review-requested outbox event");
     }
 }
@@ -612,9 +506,7 @@ pub async fn create_merge_request(
         return error_response(Error::InvalidInput("title must not be empty".to_string()));
     }
     if req.source_branch.is_empty() {
-        return error_response(Error::InvalidInput(
-            "source_branch must not be empty".to_string(),
-        ));
+        return error_response(Error::InvalidInput("source_branch must not be empty".to_string()));
     }
 
     // Stacking: `target_branch` is derived from the parent MR, not taken
@@ -644,8 +536,7 @@ pub async fn create_merge_request(
             // needs `Read` on it too -- otherwise a child MR's detail
             // page could leak a repo the caller never got standing on.
             if parent.target_repo_id != target_repo_id
-                && let Err(response) =
-                    authorize(&state, &headers, parent.target_repo_id, Action::Read).await
+                && let Err(response) = authorize(&state, &headers, parent.target_repo_id, Action::Read).await
             {
                 return response;
             }
@@ -653,62 +544,36 @@ pub async fn create_merge_request(
         }
         None => {
             if req.target_branch.is_empty() {
-                return error_response(Error::InvalidInput(
-                    "target_branch must not be empty".to_string(),
-                ));
+                return error_response(Error::InvalidInput("target_branch must not be empty".to_string()));
             }
             req.target_branch.clone()
         }
     };
     if source_repo_id == target_repo_id && req.source_branch == target_branch {
-        return error_response(Error::InvalidInput(
-            "source and target cannot be the same branch of the same repository".to_string(),
-        ));
+        return error_response(Error::InvalidInput("source and target cannot be the same branch of the same repository".to_string()));
     }
 
-    if let Err(e) =
-        resolve_branch_tip(state.git_backend.as_ref(), target_repo_id, &target_branch).await
-    {
+    if let Err(e) = resolve_branch_tip(state.git_backend.as_ref(), target_repo_id, &target_branch).await {
         return error_response(e);
     }
-    let source_sha = match resolve_branch_tip(
-        state.git_backend.as_ref(),
-        source_repo_id,
-        &req.source_branch,
-    )
-    .await
-    {
+    let source_sha = match resolve_branch_tip(state.git_backend.as_ref(), source_repo_id, &req.source_branch).await {
         Ok(sha) => sha,
         Err(e) => return error_response(e),
     };
 
+    let change_intent = req.change_intent.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    if change_intent.is_some_and(|value| value.len() > 128) {
+        return error_response(Error::InvalidInput("change_intent must be at most 128 bytes".to_owned()));
+    }
     match state
         .merge_requests
-        .create_with_tags(
-            Uuid::new_v4(),
-            target_repo_id,
-            &target_branch,
-            source_repo_id,
-            &req.source_branch,
-            &req.title,
-            &req.description,
-            &claims.subject,
-            req.draft,
-            req.stacked_on_mr_id,
-            &req.tags,
-        )
+        .create_with_tags(Uuid::new_v4(), target_repo_id, &target_branch, source_repo_id, &req.source_branch, &req.title, &req.description, &claims.subject, req.draft, req.stacked_on_mr_id, &req.tags, change_intent)
         .await
     {
         Ok(mr) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr.id, target_repo_id = %target_repo_id, source_repo_id = %source_repo_id, "merge request opened");
             publish_mr_opened(&state, &mr).await;
-            mark_source_branch_dirty_for_conformance(
-                &state,
-                source_repo_id,
-                &req.source_branch,
-                &source_sha,
-            )
-            .await;
+            mark_source_branch_dirty_for_conformance(&state, source_repo_id, &req.source_branch, &source_sha).await;
             seed_requested_reviewers_from_repo_defaults(&state, mr.id, target_repo_id).await;
             (StatusCode::CREATED, Json(MergeRequestResponse::from(mr))).into_response()
         }
@@ -745,29 +610,15 @@ pub async fn create_merge_request(
 /// branch, or a future retry of this same gap, still has a path to
 /// resolve it; logged so it's visible rather than silently repeating
 /// this exact bug on this MR forever.
-async fn mark_source_branch_dirty_for_conformance(
-    state: &AppState,
-    source_repo_id: RepoId,
-    source_branch: &str,
-    source_sha: &Oid,
-) {
+async fn mark_source_branch_dirty_for_conformance(state: &AppState, source_repo_id: RepoId, source_branch: &str, source_sha: &Oid) {
     match state.architecture.get_model(source_repo_id).await {
         Ok(None) => {} // not a bound repo -- same "nothing to check" posture as the trigger's own doc
         Ok(Some(_)) => {
-            if let Err(e) = mark_dirty(
-                &state.db_pool,
-                source_repo_id,
-                source_branch,
-                source_sha.as_str(),
-            )
-            .await
-            {
+            if let Err(e) = mark_dirty(&state.db_pool, source_repo_id, source_branch, source_sha.as_str()).await {
                 tracing::error!(error = %e, repo_id = %source_repo_id, branch = %source_branch, "failed to mark newly-opened MR's source branch dirty for architecture conformance");
             }
         }
-        Err(e) => {
-            tracing::error!(error = %e, repo_id = %source_repo_id, "failed to check whether repo is bound to an architecture model while opening a merge request")
-        }
+        Err(e) => tracing::error!(error = %e, repo_id = %source_repo_id, "failed to check whether repo is bound to an architecture model while opening a merge request"),
     }
 }
 
@@ -782,11 +633,7 @@ async fn mark_source_branch_dirty_for_conformance(
 /// same posture as `mark_source_branch_dirty_for_conformance` right
 /// above: a failure here must not fail MR creation, which has already
 /// succeeded by the time this runs.
-async fn seed_requested_reviewers_from_repo_defaults(
-    state: &AppState,
-    mr_id: Uuid,
-    target_repo_id: RepoId,
-) {
+async fn seed_requested_reviewers_from_repo_defaults(state: &AppState, mr_id: Uuid, target_repo_id: RepoId) {
     let defaults = match state.repo_default_reviewers.list(target_repo_id).await {
         Ok(defaults) => defaults,
         Err(e) => {
@@ -819,25 +666,12 @@ pub async fn list_merge_requests(
     let status = match query.status.as_deref() {
         Some(s) => match MergeRequestStatus::parse(s) {
             Ok(s) => Some(s),
-            Err(_) => {
-                return error_response(Error::InvalidInput(format!(
-                    "unknown status {s:?} (expected open, merged, or closed)"
-                )));
-            }
+            Err(_) => return error_response(Error::InvalidInput(format!("unknown status {s:?} (expected open, merged, or closed)"))),
         },
         None => None,
     };
-    match state
-        .merge_requests
-        .list_for_target_repo(repo_id, status)
-        .await
-    {
-        Ok(mrs) => Json(
-            mrs.into_iter()
-                .map(MergeRequestResponse::from)
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
+    match state.merge_requests.list_for_target_repo(repo_id, status).await {
+        Ok(mrs) => Json(mrs.into_iter().map(MergeRequestResponse::from).collect::<Vec<_>>()).into_response(),
         Err(e) => error_response(e),
     }
 }
@@ -850,18 +684,12 @@ pub async fn list_merge_requests(
 async fn get_owned(state: &AppState, repo_id: RepoId, mr_id: Uuid) -> Result<MergeRequest, Error> {
     let mr = state.merge_requests.get(mr_id).await?;
     if mr.target_repo_id != repo_id {
-        return Err(Error::NotFound(format!(
-            "merge request {mr_id} on repo {repo_id}"
-        )));
+        return Err(Error::NotFound(format!("merge request {mr_id} on repo {repo_id}")));
     }
     Ok(mr)
 }
 
-pub async fn get_merge_request(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, mr_id)): Path<(Uuid, Uuid)>,
-) -> impl IntoResponse {
+pub async fn get_merge_request(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     let claims = match authorize(&state, &headers, repo_id, Action::Read).await {
         Ok(claims) => claims,
@@ -875,13 +703,7 @@ pub async fn get_merge_request(
     // guarantees the row exists, but a detail read should never 500 over
     // this nested-summary convenience.
     let stacked_on = match mr.stacked_on_mr_id {
-        Some(parent_id) => state
-            .merge_requests
-            .get(parent_id)
-            .await
-            .ok()
-            .as_ref()
-            .map(stacked_summary),
+        Some(parent_id) => state.merge_requests.get(parent_id).await.ok().as_ref().map(stacked_summary),
         None => None,
     };
     let children = match state.merge_requests.list_children(mr.id).await {
@@ -895,14 +717,7 @@ pub async fn get_merge_request(
         Err(e) => return error_response(e),
     };
     let coordinated_change = coordinated_change_for(&state, &claims, mr.id, repo_id).await;
-    Json(MergeRequestDetailResponse {
-        mr: MergeRequestResponse::from(mr),
-        stacked_on,
-        children,
-        mergeability,
-        coordinated_change,
-    })
-    .into_response()
+    Json(MergeRequestDetailResponse { mr: MergeRequestResponse::from(mr), stacked_on, children, mergeability, coordinated_change }).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -929,16 +744,7 @@ pub async fn update_merge_request(
     if req.title.as_deref() == Some("") {
         return error_response(Error::InvalidInput("title must not be empty".to_string()));
     }
-    match state
-        .merge_requests
-        .update_fields_with_tags(
-            mr_id,
-            req.title.as_deref(),
-            req.description.as_deref(),
-            req.tags.as_deref(),
-        )
-        .await
-    {
+    match state.merge_requests.update_fields_with_tags(mr_id, req.title.as_deref(), req.description.as_deref(), req.tags.as_deref()).await {
         Ok(mr) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, "merge request updated");
             publish_mr_updated(&state, &mr).await;
@@ -1031,10 +837,7 @@ async fn reconcile_one_agent_run(state: &AppState, run_id: Uuid) {
             return;
         }
     };
-    if !matches!(
-        run.status,
-        AgentRunStatus::WaitingFeedback | AgentRunStatus::WaitingHuman
-    ) {
+    if !matches!(run.status, AgentRunStatus::WaitingFeedback | AgentRunStatus::WaitingHuman) {
         return;
     }
 
@@ -1092,133 +895,30 @@ async fn reconcile_one_agent_run(state: &AppState, run_id: Uuid) {
 /// refuse every one of its merge requests. `has_conflict` is `false` here
 /// for the same reason it is on the merge path — see `merge_gate`'s own
 /// module doc.
-pub(crate) async fn evaluate_merge_gate_for(
-    state: &AppState,
-    mr: &MergeRequest,
-) -> Result<merge_gate::GateDecision, Error> {
-    let source_tip_for_gate = resolve_branch_tip(
-        state.git_backend.as_ref(),
-        mr.source_repo_id,
-        &mr.source_branch,
-    )
-    .await?;
+pub(crate) async fn evaluate_merge_gate_for(state: &AppState, mr: &MergeRequest) -> Result<merge_gate::GateDecision, Error> {
+    let source_tip_for_gate = resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await?;
+    let checks = state.check_runs.list_check_runs(mr.source_repo_id, &source_tip_for_gate).await?;
     // `list_effective_rules`, not `list_rules`: an org-level default's own
     // `required_approvals`/`required_human_approvals` govern the Merge
     // Gate here too, unless this repo declares its own rule for the
     // identical pattern (backlog item 6).
-    let rules = state
-        .branch_protection
-        .list_effective_rules(mr.target_repo_id)
-        .await?;
+    let rules = state.branch_protection.list_effective_rules(mr.target_repo_id).await?;
     let target_ref_name_for_gate = format!("refs/heads/{}", mr.target_branch);
     let matched_rule = metadata::matching_rule(&rules, &target_ref_name_for_gate);
-    let required_check_contexts = matched_rule
-        .map(|rule| rule.required_check_contexts.as_slice())
-        .unwrap_or(&[]);
-    let checks = state
-        .check_runs
-        .list_check_runs(mr.source_repo_id, &source_tip_for_gate)
-        .await?;
-    let ai_required = required_check_contexts
-        .iter()
-        .any(|context| context == ai_review_check::REQUIRED_CONTEXT);
-    let expected = if ai_required {
-        let ai_rules = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
-        match ai_rules.get_rule(mr.target_repo_id).await? {
-            Some(rule) if rule.enabled && mr.status == MergeRequestStatus::Open => {
-                let target_tip = resolve_branch_tip(
-                    state.git_backend.as_ref(),
-                    mr.target_repo_id,
-                    &mr.target_branch,
-                )
-                .await?;
-                let base = state
-                    .git_backend
-                    .merge_base(
-                        mr.target_repo_id,
-                        target_tip,
-                        source_tip_for_gate.clone(),
-                        None,
-                    )
-                    .await?;
-                let generation: Option<i64> = sqlx::query_scalar(
-                    "SELECT generation FROM ai_review_generation WHERE repo_id = $1 AND mr_id = $2",
-                )
-                .bind(mr.target_repo_id.as_uuid())
-                .bind(mr.id)
-                .fetch_optional(&state.db_pool)
-                .await
-                .map_err(|error| {
-                    Error::Other(format!(
-                        "failed to read current AI review generation: {error}"
-                    ))
-                })?;
-                let selected = match rule.trigger_mode {
-                    metadata::AiReviewTriggerMode::Title => title_carries_marker(&mr.title)
-                        .then(|| (AI_REVIEW_TITLE_TAG.to_owned(), None, None)),
-                    metadata::AiReviewTriggerMode::Tags => {
-                        let deps = AiReviewTriggerDeps {
-                            rules: &ai_rules,
-                            check_runs: state.check_runs.as_ref(),
-                            merge_requests: state.merge_requests.as_ref(),
-                            git_backend: state.git_backend.as_ref(),
-                            metadata: state.metadata.as_ref(),
-                            organizations: state.organizations.as_ref(),
-                        };
-                        select_tagged_process(&deps, mr.target_repo_id, &mr.tags)
-                            .await
-                            .map_err(Error::Other)?
-                            .map(|(process, tag)| (tag, Some(process.id), Some(process.version)))
-                    }
-                };
-                selected.map(
-                    |(tag, process_id, process_version)| ai_review_check::Expected {
-                        head_sha: source_tip_for_gate.to_string(),
-                        base_sha: base.to_string(),
-                        trigger_mode: rule.trigger_mode,
-                        selected_tag: Some(tag),
-                        process_id,
-                        process_version,
-                        generation,
-                    },
-                )
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let gate_checks = ai_review_check::for_merge_gate(
-        &checks,
-        mr.id,
-        &mr.tags,
-        expected,
-        required_check_contexts,
-    );
+    let required_check_contexts = matched_rule.map(|rule| rule.required_check_contexts.as_slice()).unwrap_or(&[]);
     let now = Utc::now();
-    let check_state =
-        merge_gate::aggregate_required_check_state(&gate_checks, required_check_contexts, now);
+    let check_state = merge_gate::aggregate_required_check_state(&checks, required_check_contexts, now);
     // Backlog item 7 (tasks/impove_05_09.md, user-reported): name the
     // specific required context(s) responsible, not just "a required
     // check is failing" with no way to tell which one out of several.
-    let blocking_check_contexts =
-        merge_gate::blocking_check_contexts(&gate_checks, required_check_contexts, now);
+    let blocking_check_contexts = merge_gate::blocking_check_contexts(&checks, required_check_contexts, now);
     let required_approvals = matched_rule.map(|r| r.required_approvals).unwrap_or(0);
-    let required_human_approvals = matched_rule
-        .map(|r| r.required_human_approvals)
-        .unwrap_or(0);
+    let required_human_approvals = matched_rule.map(|r| r.required_human_approvals).unwrap_or(0);
     let reviews = state.mr_reviews.list_reviews(mr.id).await?;
     let approvals_satisfied = metadata::required_approvals_satisfied(&reviews, required_approvals);
-    let human_approvals_satisfied =
-        metadata::required_human_approvals_satisfied(&reviews, required_human_approvals);
+    let human_approvals_satisfied = metadata::required_human_approvals_satisfied(&reviews, required_human_approvals);
 
-    let mut decision = merge_gate::evaluate(
-        check_state,
-        approvals_satisfied,
-        human_approvals_satisfied,
-        false,
-        &blocking_check_contexts,
-    );
+    let mut decision = merge_gate::evaluate(check_state, approvals_satisfied, human_approvals_satisfied, false, &blocking_check_contexts);
 
     // Required OpenSpec acceptance is an objective gate in its own right;
     // it does not depend on an operator remembering to add a generic check
@@ -1243,23 +943,13 @@ pub(crate) async fn evaluate_merge_gate_for(
     // is already a separate layer around the pure gate function rather
     // than a parameter to it.
     let linked_tasks = state.agent_tasks.list_for_merge_request(mr.id).await?;
-    for task in linked_tasks.into_iter().filter(|t| {
-        !matches!(
-            t.status,
-            metadata::AgentTaskStatus::Done | metadata::AgentTaskStatus::Cancelled
-        )
-    }) {
+    for task in linked_tasks.into_iter().filter(|t| !matches!(t.status, metadata::AgentTaskStatus::Done | metadata::AgentTaskStatus::Cancelled)) {
         decision.allowed = false;
-        decision
-            .reasons
-            .push(format!("linked task not yet closed: {}", task.title));
+        decision.reasons.push(format!("linked task not yet closed: {}", task.title));
     }
 
     let blocking_comments = state.commit_comments.list_comments_for_mr(mr.id).await?;
-    for comment in blocking_comments
-        .into_iter()
-        .filter(metadata::is_unresolved_blocking_review_task)
-    {
+    for comment in blocking_comments.into_iter().filter(metadata::is_unresolved_blocking_review_task) {
         decision.allowed = false;
         decision.reasons.push(format!(
             "unresolved blocking review task {}: {}",
@@ -1341,10 +1031,7 @@ pub struct BlockedByBase {
 async fn resolve_stack_block(state: &AppState, mr: &MergeRequest) -> Option<BlockedByBase> {
     let base_mr_id = mr.stacked_on_mr_id?;
     match state.merge_requests.get(base_mr_id).await {
-        Ok(base_mr) if base_mr.status != MergeRequestStatus::Merged => Some(BlockedByBase {
-            merge_request_id: base_mr_id,
-            status: base_mr.status.as_str(),
-        }),
+        Ok(base_mr) if base_mr.status != MergeRequestStatus::Merged => Some(BlockedByBase { merge_request_id: base_mr_id, status: base_mr.status.as_str() }),
         // Either already merged, or the base row is gone (FK is ON DELETE
         // SET NULL, so this can only happen for a stale in-memory `mr`
         // read before a concurrent change) -- defensive, not a hard
@@ -1354,21 +1041,13 @@ async fn resolve_stack_block(state: &AppState, mr: &MergeRequest) -> Option<Bloc
     }
 }
 
-pub(crate) async fn evaluate_mergeability_for(
-    state: &AppState,
-    mr: &MergeRequest,
-) -> Result<MergeabilityDecision, Error> {
+pub(crate) async fn evaluate_mergeability_for(state: &AppState, mr: &MergeRequest) -> Result<MergeabilityDecision, Error> {
     if mr.status != MergeRequestStatus::Open || mr.is_draft {
         return Ok(MergeabilityDecision::default());
     }
 
     if let Some(blocked_by_base) = resolve_stack_block(state, mr).await {
-        return Ok(MergeabilityDecision {
-            status: MergeabilityStatus::Unknown,
-            conflicting_paths: Vec::new(),
-            gate_reasons: Vec::new(),
-            blocked_by_base: Some(blocked_by_base),
-        });
+        return Ok(MergeabilityDecision { status: MergeabilityStatus::Unknown, conflicting_paths: Vec::new(), gate_reasons: Vec::new(), blocked_by_base: Some(blocked_by_base) });
     }
 
     // Checked before the git tree merge, exactly mirroring `merge_one`'s
@@ -1382,117 +1061,39 @@ pub(crate) async fn evaluate_mergeability_for(
     // read it as "draft or not open" rather than "we couldn't tell".
     let gate_decision = evaluate_merge_gate_for(state, mr).await?;
     if !gate_decision.allowed {
-        return Ok(MergeabilityDecision {
-            status: MergeabilityStatus::GateBlocked,
-            conflicting_paths: Vec::new(),
-            gate_reasons: gate_decision.reasons,
-            blocked_by_base: None,
-        });
+        return Ok(MergeabilityDecision { status: MergeabilityStatus::GateBlocked, conflicting_paths: Vec::new(), gate_reasons: gate_decision.reasons, blocked_by_base: None });
     }
 
-    let target_tip = match resolve_branch_tip(
-        state.git_backend.as_ref(),
-        mr.target_repo_id,
-        &mr.target_branch,
-    )
-    .await
-    {
+    let target_tip = match resolve_branch_tip(state.git_backend.as_ref(), mr.target_repo_id, &mr.target_branch).await {
         Ok(tip) => tip,
-        Err(_) => {
-            return Ok(MergeabilityDecision {
-                status: MergeabilityStatus::Unknown,
-                ..Default::default()
-            });
-        }
+        Err(_) => return Ok(MergeabilityDecision { status: MergeabilityStatus::Unknown, ..Default::default() }),
     };
     let source_tip = if mr.source_repo_id == mr.target_repo_id {
-        match resolve_branch_tip(
-            state.git_backend.as_ref(),
-            mr.source_repo_id,
-            &mr.source_branch,
-        )
-        .await
-        {
+        match resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await {
             Ok(tip) => tip,
-            Err(_) => {
-                return Ok(MergeabilityDecision {
-                    status: MergeabilityStatus::Unknown,
-                    ..Default::default()
-                });
-            }
+            Err(_) => return Ok(MergeabilityDecision { status: MergeabilityStatus::Unknown, ..Default::default() }),
         }
     } else {
         let source_ref_name = format!("refs/heads/{}", mr.source_branch);
         let dest_ref = format!("refs/mr-source/{}", mr.id);
-        match state
-            .git_backend
-            .import_ref(
-                mr.target_repo_id,
-                mr.source_repo_id,
-                &source_ref_name,
-                &dest_ref,
-            )
-            .await
-        {
+        match state.git_backend.import_ref(mr.target_repo_id, mr.source_repo_id, &source_ref_name, &dest_ref).await {
             Ok(tip) => tip,
-            Err(_) => {
-                return Ok(MergeabilityDecision {
-                    status: MergeabilityStatus::Unknown,
-                    ..Default::default()
-                });
-            }
+            Err(_) => return Ok(MergeabilityDecision { status: MergeabilityStatus::Unknown, ..Default::default() }),
         }
     };
-    let base = match state
-        .git_backend
-        .merge_base(
-            mr.target_repo_id,
-            target_tip.clone(),
-            source_tip.clone(),
-            None,
-        )
-        .await
-    {
+    let base = match state.git_backend.merge_base(mr.target_repo_id, target_tip.clone(), source_tip.clone(), None).await {
         Ok(base) => base,
-        Err(_) => {
-            return Ok(MergeabilityDecision {
-                status: MergeabilityStatus::Unknown,
-                ..Default::default()
-            });
-        }
+        Err(_) => return Ok(MergeabilityDecision { status: MergeabilityStatus::Unknown, ..Default::default() }),
     };
-    let merge_result = state
-        .git_backend
-        .merge_trees(
-            mr.target_repo_id,
-            base,
-            target_tip,
-            source_tip,
-            MergeStrategy::Ort,
-        )
-        .await?;
+    let merge_result = state.git_backend.merge_trees(mr.target_repo_id, base, target_tip, source_tip, MergeStrategy::Ort).await?;
     if merge_result.conflicts.is_empty() {
-        Ok(MergeabilityDecision {
-            status: MergeabilityStatus::Mergeable,
-            conflicting_paths: Vec::new(),
-            gate_reasons: Vec::new(),
-            blocked_by_base: None,
-        })
+        Ok(MergeabilityDecision { status: MergeabilityStatus::Mergeable, conflicting_paths: Vec::new(), gate_reasons: Vec::new(), blocked_by_base: None })
     } else {
-        Ok(MergeabilityDecision {
-            status: MergeabilityStatus::Conflict,
-            conflicting_paths: merge_result.conflicts,
-            gate_reasons: Vec::new(),
-            blocked_by_base: None,
-        })
+        Ok(MergeabilityDecision { status: MergeabilityStatus::Conflict, conflicting_paths: merge_result.conflicts, gate_reasons: Vec::new(), blocked_by_base: None })
     }
 }
 
-pub async fn close_merge_request(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, mr_id)): Path<(Uuid, Uuid)>,
-) -> impl IntoResponse {
+pub async fn close_merge_request(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
         Ok(claims) => claims,
@@ -1520,11 +1121,7 @@ pub async fn close_merge_request(
 /// is different" reasoning. Same `write` standing as `close` itself
 /// (reopening is the same class of ordinary collaboration action, not a
 /// structural change), same `get_owned` scoping.
-pub async fn reopen_merge_request(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, mr_id)): Path<(Uuid, Uuid)>,
-) -> impl IntoResponse {
+pub async fn reopen_merge_request(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
         Ok(claims) => claims,
@@ -1555,11 +1152,7 @@ pub async fn reopen_merge_request(
     }
 }
 
-pub async fn mark_ready(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, mr_id)): Path<(Uuid, Uuid)>,
-) -> impl IntoResponse {
+pub async fn mark_ready(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
         Ok(claims) => claims,
@@ -1579,17 +1172,14 @@ pub async fn mark_ready(
     }
 }
 
+
 /// Re-run the repository's opted-in automatic verification for an open MR.
 /// The event is deliberately the same `merge-request-updated` signal used by
 /// the normal MR lifecycle, so the verify consumer remains the single owner
 /// of `.platform/verify.yaml`, image policy, sandbox creation, and result
 /// reporting. This endpoint only requests a new attempt; it never accepts a
 /// caller-supplied image or command.
-pub async fn rerun_verification(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, mr_id)): Path<(Uuid, Uuid)>,
-) -> impl IntoResponse {
+pub async fn rerun_verification(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
         Ok(claims) => claims,
@@ -1600,42 +1190,21 @@ pub async fn rerun_verification(
         Err(e) => return error_response(e),
     };
     if mr.status != MergeRequestStatus::Open {
-        return error_response(Error::Conflict(
-            "only an open merge request can be verified".to_string(),
-        ));
+        return error_response(Error::Conflict("only an open merge request can be verified".to_string()));
     }
     if mr.is_draft {
-        return error_response(Error::Conflict(
-            "draft merge requests are not automatically verified; mark it ready first".to_string(),
-        ));
+        return error_response(Error::Conflict("draft merge requests are not automatically verified; mark it ready first".to_string()));
     }
     if mr.source_repo_id != mr.target_repo_id {
-        return error_response(Error::Conflict(
-            "automatic verification does not support cross-fork merge requests".to_string(),
-        ));
+        return error_response(Error::Conflict("automatic verification does not support cross-fork merge requests".to_string()));
     }
-    let source_sha = match resolve_branch_tip(
-        state.git_backend.as_ref(),
-        mr.source_repo_id,
-        &mr.source_branch,
-    )
-    .await
-    {
+    let source_sha = match resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await {
         Ok(sha) => sha,
         Err(e) => return error_response(e),
     };
     if let Err(e) = state
         .check_runs
-        .upsert_check_run(
-            repo_id,
-            &source_sha,
-            "agent/validate",
-            CheckStatus::Queued,
-            None,
-            serde_json::json!({ "reason": "manual rerun", "actor": claims.subject }),
-            Some(&format!("/repos/{repo_id}/commits/{source_sha}")),
-            &[],
-        )
+        .upsert_check_run(repo_id, &source_sha, "agent/validate", CheckStatus::Queued, None, serde_json::json!({ "reason": "manual rerun", "actor": claims.subject }), Some(&format!("/repos/{repo_id}/commits/{source_sha}")), &[])
         .await
     {
         return error_response(e);
@@ -1645,21 +1214,7 @@ pub async fn rerun_verification(
     (StatusCode::ACCEPTED, Json(serde_json::json!({ "mr_id": mr_id, "sha": source_sha.as_str(), "context": "agent/validate", "status": "queued" }))).into_response()
 }
 
-#[derive(Debug, Default, serde::Deserialize)]
-pub struct MergeOptions {
-    /// Delete the source branch as part of the merge. Same-repository source
-    /// only: a fork's branch needs write on the fork, which the merge route
-    /// has not checked.
-    #[serde(default)]
-    pub delete_source_branch: bool,
-}
-
-pub async fn merge_merge_request(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, mr_id)): Path<(Uuid, Uuid)>,
-    Query(options): Query<MergeOptions>,
-) -> impl IntoResponse {
+pub async fn merge_merge_request(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let target_repo_id = RepoId::new(id);
     let claims = match authorize(&state, &headers, target_repo_id, Action::Write).await {
         Ok(claims) => claims,
@@ -1672,29 +1227,10 @@ pub async fn merge_merge_request(
     };
 
     match merge_one(&state, &claims, target_repo_id, &mr).await {
-        Ok(merged) => {
-            if options.delete_source_branch && mr.source_repo_id == target_repo_id {
-                // Best effort after the merge commit has landed: a protected
-                // branch or a race must not turn a successful merge into a
-                // failure. Same-repository only; a fork's branch is not ours
-                // to delete without a write check on the fork.
-                if let Err((status, error)) = crate::branches::delete_branch_ref(&state, target_repo_id, &claims.subject, &mr.source_branch).await {
-                    tracing::warn!(%status, %error, mr_id = %mr.id, branch = %mr.source_branch, "merged, but the source branch was not deleted");
-                }
-            }
-            (StatusCode::OK, Json(MergeRequestResponse::from(merged))).into_response()
-        }
+        Ok(merged) => (StatusCode::OK, Json(MergeRequestResponse::from(merged))).into_response(),
         Err(MergeFailure::Error(e)) => error_response(e),
-        Err(failure @ MergeFailure::Conflict { .. }) => (
-            StatusCode::CONFLICT,
-            Json(MergeFailureResponse::from(&failure)),
-        )
-            .into_response(),
-        Err(failure @ MergeFailure::BlockedByBase { .. }) => (
-            StatusCode::CONFLICT,
-            Json(MergeFailureResponse::from(&failure)),
-        )
-            .into_response(),
+        Err(failure @ MergeFailure::Conflict { .. }) => (StatusCode::CONFLICT, Json(MergeFailureResponse::from(&failure))).into_response(),
+        Err(failure @ MergeFailure::BlockedByBase { .. }) => (StatusCode::CONFLICT, Json(MergeFailureResponse::from(&failure))).into_response(),
     }
 }
 
@@ -1711,10 +1247,7 @@ pub(crate) enum MergeFailure {
     /// merge was attempted -- REQ-CR-004's own race case included.
     Conflict { conflicting_paths: Vec<String> },
     /// REQ-CR-006: stacked on a merge request that has not merged yet.
-    BlockedByBase {
-        base_mr_id: Uuid,
-        base_status: &'static str,
-    },
+    BlockedByBase { base_mr_id: Uuid, base_status: &'static str },
 }
 
 impl From<Error> for MergeFailure {
@@ -1727,16 +1260,8 @@ impl std::fmt::Display for MergeFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             MergeFailure::Error(e) => write!(f, "{e}"),
-            MergeFailure::Conflict { conflicting_paths } => {
-                write!(f, "merge conflict in: {}", conflicting_paths.join(", "))
-            }
-            MergeFailure::BlockedByBase {
-                base_mr_id,
-                base_status,
-            } => write!(
-                f,
-                "blocked: base merge request {base_mr_id} is not merged (status: {base_status})"
-            ),
+            MergeFailure::Conflict { conflicting_paths } => write!(f, "merge conflict in: {}", conflicting_paths.join(", ")),
+            MergeFailure::BlockedByBase { base_mr_id, base_status } => write!(f, "blocked: base merge request {base_mr_id} is not merged (status: {base_status})"),
         }
     }
 }
@@ -1755,11 +1280,7 @@ impl From<&MergeFailure> for MergeFailureResponse {
             MergeFailure::BlockedByBase { base_mr_id, .. } => (Vec::new(), Some(*base_mr_id)),
             MergeFailure::Error(_) => (Vec::new(), None),
         };
-        MergeFailureResponse {
-            reason: failure.to_string(),
-            conflicting_paths,
-            blocked_by_base_mr_id,
-        }
+        MergeFailureResponse { reason: failure.to_string(), conflicting_paths, blocked_by_base_mr_id }
     }
 }
 
@@ -1776,74 +1297,7 @@ impl From<&MergeFailure> for MergeFailureResponse {
 /// that skipped the gate, the conflict check or the ref CAS would not be a
 /// drifting copy, it would be a hole -- and the set path is precisely the
 /// one an agent can reach.
-async fn ensure_spec_change_merge_target(
-    state: &AppState,
-    repo_id: RepoId,
-    mr: &MergeRequest,
-) -> Result<(), Error> {
-    type Target = (Option<String>, Option<String>, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>, bool);
-    let target: Option<Target> = sqlx::query_as(
-        "SELECT snapshot.target_ref, snapshot.base_sha, snapshot.binding_generation_id, current_binding.id, current_binding.continuity, line.line_key, (source_line.line_key = 'legacy' AND change.historical_target_state = 'CONFIRMED' AND change.active_target_line_id IS NULL) \
-         FROM agent_provenance provenance \
-         JOIN repository_change change_row ON change_row.id = provenance.repository_change_id \
-         JOIN spec_change change ON change.id = change_row.spec_change_id \
-         JOIN system_line source_line ON source_line.id = change.line_id \
-         LEFT JOIN spec_change_snapshot snapshot ON snapshot.spec_change_id = change_row.spec_change_id AND snapshot.repo_id = change_row.repo_id \
-         LEFT JOIN system_line_binding_generation pinned ON pinned.id = snapshot.binding_generation_id \
-         LEFT JOIN system_line line ON line.id = pinned.line_id \
-         LEFT JOIN system_line_binding_generation current_binding ON current_binding.line_id = pinned.line_id AND current_binding.repo_id = pinned.repo_id AND current_binding.is_current \
-         WHERE provenance.merge_request_id = $1 AND change_row.repo_id = $2 AND change_row.kind = 'spec' \
-         ORDER BY provenance.created_at DESC LIMIT 1",
-    )
-    .bind(mr.id)
-    .bind(repo_id.as_uuid())
-    .fetch_optional(&state.db_pool)
-    .await
-    .map_err(|error| Error::Other(format!("failed to resolve the merge request's OpenSpec target: {error}")))?;
-    let Some((target_ref, base_sha, generation_id, current_generation, continuity, line_key, legacy_compatible)) = target else {
-        return Ok(());
-    };
-    if target_ref.is_none() && base_sha.is_none() && legacy_compatible {
-        let default_ref = state.git_backend.resolve_head(repo_id).await?
-            .ok_or_else(|| Error::Conflict("repository has no default branch".into()))?;
-        if mr.target_branch == default_ref.trim_start_matches("refs/heads/") {
-            return Ok(());
-        }
-    }
-    let (Some(target_ref), Some(base_sha), Some(generation_id), Some(current_generation), Some(continuity), Some(line_key)) =
-        (target_ref, base_sha, generation_id, current_generation, continuity, line_key)
-    else {
-        return Err(Error::Conflict("spec-linked merge request has no current immutable target snapshot".into()));
-    };
-    if generation_id != current_generation || continuity != "CONTINUOUS" {
-        return Err(Error::Conflict(format!("spec-linked merge request target {target_ref:?} has broken or changed binding continuity")));
-    }
-    let expected_ref = format!("refs/heads/{}", mr.target_branch);
-    if target_ref != expected_ref {
-        return Err(Error::Conflict(format!("merge request targets {expected_ref:?}, but its change is pinned to {target_ref:?}")));
-    }
-    let default_ref = state.git_backend.resolve_head(repo_id).await?
-        .ok_or_else(|| Error::Conflict("repository has no default branch".into()))?;
-    let default_ref = format!("refs/heads/{}", default_ref.trim_start_matches("refs/heads/"));
-    if !matches!(line_key.as_str(), "main" | "legacy") || target_ref != default_ref {
-        return Err(Error::Conflict("release merge requires line-aware execution and evidence, which are not yet available".into()));
-    }
-    let target_tip = resolve_branch_tip(state.git_backend.as_ref(), repo_id, &mr.target_branch).await?;
-    let base = Oid::new(base_sha)?;
-    if state.git_backend.merge_base(repo_id, base.clone(), target_tip, None).await? != base {
-        return Err(Error::Conflict(format!("merge request target {target_ref:?} moved outside its immutable snapshot history")));
-    }
-    Ok(())
-}
-
-pub(crate) async fn merge_one(
-    state: &AppState,
-    claims: &auth::Claims,
-    target_repo_id: RepoId,
-    mr: &MergeRequest,
-) -> Result<MergeRequest, MergeFailure> {
-    let _ref_lock = metadata::ref_lock::acquire(&state.db_pool, target_repo_id.as_uuid()).await
-        .map_err(|error| Error::Other(format!("failed to lock repository refs before merge: {error}")))?;
+pub(crate) async fn merge_one(state: &AppState, claims: &auth::Claims, target_repo_id: RepoId, mr: &MergeRequest) -> Result<MergeRequest, MergeFailure> {
     let mr_id = mr.id;
     // Fail fast, with a message naming *why*, before doing any git work --
     // the final `merge_into` call re-checks this same precondition
@@ -1852,7 +1306,6 @@ pub(crate) async fn merge_one(
     if mr.status != MergeRequestStatus::Open {
         return Err(Error::Conflict(format!("merge request {mr_id} is not open")).into());
     }
-    ensure_spec_change_merge_target(state, target_repo_id, mr).await?;
     if mr.is_draft {
         return Err(Error::Conflict(format!("merge request {mr_id} is still a draft")).into());
     }
@@ -1862,10 +1315,7 @@ pub(crate) async fn merge_one(
     // reason when it applies, regardless of whether the branches would
     // otherwise merge cleanly.
     if let Some(blocked_by_base) = resolve_stack_block(state, mr).await {
-        return Err(MergeFailure::BlockedByBase {
-            base_mr_id: blocked_by_base.merge_request_id,
-            base_status: blocked_by_base.status,
-        });
+        return Err(MergeFailure::BlockedByBase { base_mr_id: blocked_by_base.merge_request_id, base_status: blocked_by_base.status });
     }
 
     // P2-9's Merge Gate: approvals + checks, before any git work at all.
@@ -1874,28 +1324,14 @@ pub(crate) async fn merge_one(
     // module doc for why this isn't a separate dry run.
     let gate_decision = evaluate_merge_gate_for(state, mr).await?;
     if !gate_decision.allowed {
-        return Err(Error::Conflict(format!(
-            "merge gate blocked: {}",
-            gate_decision.reasons.join("; ")
-        ))
-        .into());
+        return Err(Error::Conflict(format!("merge gate blocked: {}", gate_decision.reasons.join("; "))).into());
     }
 
     let target_ref_name = format!("refs/heads/{}", mr.target_branch);
-    let target_tip = resolve_branch_tip(
-        state.git_backend.as_ref(),
-        target_repo_id,
-        &mr.target_branch,
-    )
-    .await?;
+    let target_tip = resolve_branch_tip(state.git_backend.as_ref(), target_repo_id, &mr.target_branch).await?;
 
     let source_tip = if mr.source_repo_id == target_repo_id {
-        resolve_branch_tip(
-            state.git_backend.as_ref(),
-            mr.source_repo_id,
-            &mr.source_branch,
-        )
-        .await?
+        resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await?
     } else {
         // §4.6's cross-fork case: the source's tip is not resolvable in
         // the target's own object store via alternates alone (those only
@@ -1903,83 +1339,37 @@ pub(crate) async fn merge_one(
         // for real first.
         let source_ref_name = format!("refs/heads/{}", mr.source_branch);
         let dest_ref = format!("refs/mr-source/{mr_id}");
-        state
-            .git_backend
-            .import_ref(
-                target_repo_id,
-                mr.source_repo_id,
-                &source_ref_name,
-                &dest_ref,
-            )
-            .await?
+        state.git_backend.import_ref(target_repo_id, mr.source_repo_id, &source_ref_name, &dest_ref).await?
     };
 
     let base = state
         .git_backend
         .merge_base(target_repo_id, target_tip.clone(), source_tip.clone(), None)
         .await
-        .map_err(|e| {
-            Error::Conflict(format!(
-                "{} and {} share no common ancestor: {e}",
-                mr.target_branch, mr.source_branch
-            ))
-        })?;
+        .map_err(|e| Error::Conflict(format!("{} and {} share no common ancestor: {e}", mr.target_branch, mr.source_branch)))?;
 
     // REQ-CR-004's own race case: a read moments ago may have reported
     // `MERGEABLE` (`evaluate_mergeability_for`, called by the read path)
     // and the target since moved -- this is the real, live recomputation,
     // and its conflict list is what actually gets reported, not a stale
     // one carried over from that earlier read.
-    let merge_result = state
-        .git_backend
-        .merge_trees(
-            target_repo_id,
-            base,
-            target_tip.clone(),
-            source_tip.clone(),
-            MergeStrategy::Ort,
-        )
-        .await?;
+    let merge_result = state.git_backend.merge_trees(target_repo_id, base, target_tip.clone(), source_tip.clone(), MergeStrategy::Ort).await?;
     if !merge_result.conflicts.is_empty() {
-        return Err(MergeFailure::Conflict {
-            conflicting_paths: merge_result.conflicts,
-        });
+        return Err(MergeFailure::Conflict { conflicting_paths: merge_result.conflicts });
     }
 
-    let author = Signature {
-        name: claims.display_name().to_string(),
-        email: format!("{}@platform.local", claims.subject),
-    };
-    let message = format!(
-        "Merge '{}' into {}\n\n{}",
-        mr.source_branch, mr.target_branch, mr.title
-    );
+    let author = Signature { name: claims.display_name().to_string(), email: format!("{}@platform.local", claims.subject) };
+    let message = format!("Merge '{}' into {}\n\n{}", mr.source_branch, mr.target_branch, mr.title);
     let new_commit = state
         .git_backend
-        .create_commit(
-            target_repo_id,
-            merge_result.tree,
-            &[target_tip.clone(), source_tip.clone()],
-            author,
-            &message,
-        )
+        .create_commit(target_repo_id, merge_result.tree, &[target_tip.clone(), source_tip.clone()], author, &message)
         .await?;
 
     state
         .git_backend
-        .update_ref(
-            target_repo_id,
-            &target_ref_name,
-            target_tip.clone(),
-            new_commit.clone(),
-        )
+        .update_ref(target_repo_id, &target_ref_name, target_tip.clone(), new_commit.clone())
         .await
-        .map_err(|e| {
-            Error::Conflict(format!(
-                "{} moved concurrently, please retry: {e}",
-                mr.target_branch
-            ))
-        })?;
+        .map_err(|e| Error::Conflict(format!("{} moved concurrently, please retry: {e}", mr.target_branch)))?;
 
     // The same durability + read-model pipeline a real `git push`'s
     // `post-receive`/`reference-transaction` hooks produce -- so this
@@ -1988,58 +1378,37 @@ pub(crate) async fn merge_one(
     // already real and durable on disk; a failure here is a (self-healing,
     // matching `reference_transaction`'s own "reconciliation, not
     // rollback" posture) read-model lag, not a failed merge.
-    let updates = vec![(
-        target_tip.as_str().to_string(),
-        new_commit.as_str().to_string(),
-        target_ref_name.clone(),
-    )];
+    let updates = vec![(target_tip.as_str().to_string(), new_commit.as_str().to_string(), target_ref_name.clone())];
     if let Err(e) = outbox::record_push(&state.db_pool, target_repo_id.as_uuid(), &updates).await {
         tracing::error!(error = %e, mr_id = %mr_id, repo_id = %target_repo_id, "merge landed but failed to record the outbox row");
     }
-    if let Err(e) = refs::mirror_transaction_with_fast_forwards(
-        &state.db_pool,
-        target_repo_id.as_uuid(),
-        &updates,
-        std::slice::from_ref(&target_ref_name),
-    )
-    .await
-    {
+    if let Err(e) = refs::mirror_transaction(&state.db_pool, target_repo_id.as_uuid(), &updates).await {
         tracing::error!(error = %e, mr_id = %mr_id, repo_id = %target_repo_id, "merge landed but failed to mirror the REF read-model");
     }
 
-    match state
-        .merge_requests
-        .merge_into(mr_id, new_commit.clone())
-        .await
-    {
+    match state.merge_requests.merge_into(mr_id, new_commit.clone()).await {
         Ok(merged) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, repo_id = %target_repo_id, merge_commit = %new_commit, "merge request merged");
             record_provenance_outcome(&state.db_pool, mr_id, "merged").await;
             reconcile_agent_runs_waiting_on(state, mr_id).await;
             crate::validation_executions::stop_validations_of_merge_request(state, &merged).await;
             publish_mr_updated(state, &merged).await;
-            if let Err(error) = crate::proposal_adoption::process_queued_proposal(state, mr_id).await {
-                tracing::error!(%error, mr_id = %mr_id, "failed to process queued proposal adoption after merge");
+            if let Err(error) = crate::proposal_adoption::reconcile_merged_proposal(state, mr_id).await {
+                tracing::warn!(%error, mr_id = %mr_id, "merge succeeded but approved proposal adoption is pending reconciliation");
             }
             // Stacking: telescope every open child stacked on this MR
             // onto its own real target. Log-and-continue on failure, same
             // posture as the outbox/refs-mirror side effects above this
             // function's own git-level merge -- pure bookkeeping, no
             // rollback needed (the read paths recompute live regardless).
-            match state
-                .merge_requests
-                .retarget_stacked_children(mr_id, target_repo_id, &merged.target_branch)
-                .await
-            {
+            match state.merge_requests.retarget_stacked_children(mr_id, target_repo_id, &merged.target_branch).await {
                 Ok(children) => {
                     for child in &children {
                         tracing::info!(actor = %claims.subject, parent_mr_id = %mr_id, child_mr_id = %child.id, new_target_branch = %child.target_branch, "stacked merge request retargeted after its parent merged");
                         publish_mr_updated(state, child).await;
                     }
                 }
-                Err(e) => {
-                    tracing::error!(error = %e, parent_mr_id = %mr_id, "merge request merged but failed to retarget its stacked children")
-                }
+                Err(e) => tracing::error!(error = %e, parent_mr_id = %mr_id, "merge request merged but failed to retarget its stacked children"),
             }
             Ok(merged)
         }
@@ -2071,14 +1440,7 @@ pub struct MrReviewResponse {
 
 impl From<MrReview> for MrReviewResponse {
     fn from(r: MrReview) -> Self {
-        Self {
-            id: r.id,
-            mr_id: r.mr_id,
-            reviewer_subject: r.reviewer_subject,
-            state: r.state.as_str(),
-            author_kind: r.author_kind.as_str(),
-            submitted_at: r.submitted_at,
-        }
+        Self { id: r.id, mr_id: r.mr_id, reviewer_subject: r.reviewer_subject, state: r.state.as_str(), author_kind: r.author_kind.as_str(), submitted_at: r.submitted_at }
     }
 }
 
@@ -2108,18 +1470,11 @@ pub async fn submit_review(
     // has anywhere to land, same reasoning `merge_into`/`close` already
     // apply to every other post-terminal transition attempt.
     if mr.status != MergeRequestStatus::Open {
-        return error_response(Error::Conflict(format!(
-            "merge request {mr_id} is not open"
-        )));
+        return error_response(Error::Conflict(format!("merge request {mr_id} is not open")));
     }
     let review_state = match ReviewState::parse(&req.state) {
         Ok(s) => s,
-        Err(_) => {
-            return error_response(Error::InvalidInput(format!(
-                "unknown review state {:?} (expected approved or changes_requested)",
-                req.state
-            )));
-        }
+        Err(_) => return error_response(Error::InvalidInput(format!("unknown review state {:?} (expected approved or changes_requested)", req.state))),
     };
 
     // NF-41: REST has no kind-aware auth path yet (unlike MCP's
@@ -2133,31 +1488,11 @@ pub async fn submit_review(
     // agent-authored today.
     // evidence-producers REQ-EVP-002: the decision is also a statement about the head the merge request has now. A head that cannot be read
     // leaves the decision without one, and that is logged: the review itself must not depend on it.
-    let head = match resolve_branch_tip(
-        state.git_backend.as_ref(),
-        mr.source_repo_id,
-        &mr.source_branch,
-    )
-    .await
-    {
+    let head = match resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await {
         Ok(tip) => Some(tip),
-        Err(error) => {
-            tracing::error!(%error, %mr_id, "review submitted without a head commit to make a statement about");
-            None
-        }
+        Err(error) => { tracing::error!(%error, %mr_id, "review submitted without a head commit to make a statement about"); None }
     };
-    match state
-        .mr_reviews
-        .submit_review(
-            Uuid::new_v4(),
-            mr_id,
-            &claims.subject,
-            review_state,
-            metadata::ReviewAuthorKind::Human,
-            head.as_ref().map(|tip| tip.as_str()),
-        )
-        .await
-    {
+    match state.mr_reviews.submit_review(Uuid::new_v4(), mr_id, &claims.subject, review_state, metadata::ReviewAuthorKind::Human, head.as_ref().map(|tip| tip.as_str())).await {
         Ok(review) => {
             tracing::info!(actor = %claims.subject, mr_id = %mr_id, state = review.state.as_str(), "merge request review submitted");
             let payload = events::ReviewSubmitted {
@@ -2167,27 +1502,12 @@ pub async fn submit_review(
                 state: review.state.as_str().to_string(),
                 agent_run_id: None,
             };
-            let value = serde_json::to_value(&payload)
-                .expect("ReviewSubmitted always serializes to a valid JSON value");
-            if let Err(e) = outbox::record_event(
-                &state.db_pool,
-                repo_id.as_uuid(),
-                events::REVIEW_SUBMITTED_TOPIC,
-                &review.id.to_string(),
-                &value,
-            )
-            .await
-            {
+            let value = serde_json::to_value(&payload).expect("ReviewSubmitted always serializes to a valid JSON value");
+            if let Err(e) = outbox::record_event(&state.db_pool, repo_id.as_uuid(), events::REVIEW_SUBMITTED_TOPIC, &review.id.to_string(), &value).await {
                 tracing::error!(error = %e, mr_id = %mr_id, review_id = %review.id, "review submitted but failed to record its outbox event");
             }
             if review.state.as_str() == "changes_requested" {
-                crate::agent_tasks::create_review_follow_up_task(
-                    &state,
-                    repo_id,
-                    mr_id,
-                    &mr.author_subject,
-                )
-                .await;
+                crate::agent_tasks::create_review_follow_up_task(&state, repo_id, mr_id, &mr.author_subject).await;
             }
             (StatusCode::OK, Json(MrReviewResponse::from(review))).into_response()
         }
@@ -2195,11 +1515,7 @@ pub async fn submit_review(
     }
 }
 
-pub async fn list_reviews(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, mr_id)): Path<(Uuid, Uuid)>,
-) -> impl IntoResponse {
+pub async fn list_reviews(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
         return response;
@@ -2208,13 +1524,7 @@ pub async fn list_reviews(
         return error_response(e);
     }
     match state.mr_reviews.list_reviews(mr_id).await {
-        Ok(reviews) => Json(
-            reviews
-                .into_iter()
-                .map(MrReviewResponse::from)
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
+        Ok(reviews) => Json(reviews.into_iter().map(MrReviewResponse::from).collect::<Vec<_>>()).into_response(),
         Err(e) => error_response(e),
     }
 }
@@ -2233,11 +1543,7 @@ pub struct RequestedReviewersResponse {
     pub subjects: Vec<String>,
 }
 
-pub async fn list_requested_reviewers(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, mr_id)): Path<(Uuid, Uuid)>,
-) -> impl IntoResponse {
+pub async fn list_requested_reviewers(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
         return response;
@@ -2272,28 +1578,16 @@ pub async fn add_requested_reviewer(
     if req.subject.trim().is_empty() {
         return error_response(Error::InvalidInput("subject must not be empty".to_string()));
     }
-    if let Err(e) = state
-        .mr_requested_reviewers
-        .add(mr_id, req.subject.trim())
-        .await
-    {
+    if let Err(e) = state.mr_requested_reviewers.add(mr_id, req.subject.trim()).await {
         return error_response(e);
     }
     match state.mr_requested_reviewers.list(mr_id).await {
-        Ok(subjects) => (
-            StatusCode::CREATED,
-            Json(RequestedReviewersResponse { subjects }),
-        )
-            .into_response(),
+        Ok(subjects) => (StatusCode::CREATED, Json(RequestedReviewersResponse { subjects })).into_response(),
         Err(e) => error_response(e),
     }
 }
 
-pub async fn remove_requested_reviewer(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, mr_id, subject)): Path<(Uuid, Uuid, String)>,
-) -> impl IntoResponse {
+pub async fn remove_requested_reviewer(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id, subject)): Path<(Uuid, Uuid, String)>) -> impl IntoResponse {
     let repo_id = RepoId::new(id);
     if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
         return response;
@@ -2344,19 +1638,11 @@ const CODEOWNERS_LOCATIONS: &[&str] = &["CODEOWNERS", ".github/CODEOWNERS", "doc
 /// `get_mr_commits`, and `get_mr_comments` -- all four need exactly
 /// this, and diverging would risk disagreeing about which two commits
 /// an MR's diff is even between.
-pub(crate) async fn resolve_mr_diff_tips(
-    state: &AppState,
-    target_repo_id: RepoId,
-    mr: &MergeRequest,
-    mr_id: Uuid,
-) -> Result<(Oid, Oid), Error> {
+pub(crate) async fn resolve_mr_diff_tips(state: &AppState, target_repo_id: RepoId, mr: &MergeRequest, mr_id: Uuid) -> Result<(Oid, Oid), Error> {
     if mr.status == MergeRequestStatus::Merged
         && let Some(merge_commit_oid) = &mr.merge_commit_oid
     {
-        let commits = state
-            .git_backend
-            .commit_log_page(target_repo_id, merge_commit_oid.clone(), 1)
-            .await?;
+        let commits = state.git_backend.commit_log_page(target_repo_id, merge_commit_oid.clone(), 1).await?;
         if let Some(merge_commit) = commits.into_iter().next()
             && let [target_tip, source_tip] = &merge_commit.parents[..]
         {
@@ -2364,46 +1650,20 @@ pub(crate) async fn resolve_mr_diff_tips(
         }
     }
 
-    let target_tip = resolve_branch_tip(
-        state.git_backend.as_ref(),
-        target_repo_id,
-        &mr.target_branch,
-    )
-    .await?;
+    let target_tip = resolve_branch_tip(state.git_backend.as_ref(), target_repo_id, &mr.target_branch).await?;
     let source_tip = if mr.source_repo_id == target_repo_id {
-        resolve_branch_tip(
-            state.git_backend.as_ref(),
-            mr.source_repo_id,
-            &mr.source_branch,
-        )
-        .await?
+        resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await?
     } else {
         let source_ref_name = format!("refs/heads/{}", mr.source_branch);
         let dest_ref = format!("refs/mr-source/{mr_id}");
-        state
-            .git_backend
-            .import_ref(
-                target_repo_id,
-                mr.source_repo_id,
-                &source_ref_name,
-                &dest_ref,
-            )
-            .await?
+        state.git_backend.import_ref(target_repo_id, mr.source_repo_id, &source_ref_name, &dest_ref).await?
     };
     Ok((target_tip, source_tip))
 }
 
-async fn read_codeowners(
-    state: &AppState,
-    repo_id: RepoId,
-    commit: Oid,
-) -> Result<Option<String>, Error> {
+async fn read_codeowners(state: &AppState, repo_id: RepoId, commit: Oid) -> Result<Option<String>, Error> {
     for path in CODEOWNERS_LOCATIONS {
-        if let Some(bytes) = state
-            .git_backend
-            .read_blob_at_path(repo_id, commit.clone(), path)
-            .await?
-        {
+        if let Some(bytes) = state.git_backend.read_blob_at_path(repo_id, commit.clone(), path).await? {
             return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
         }
     }
@@ -2426,11 +1686,7 @@ pub struct CodeownersForMrResponse {
     pub codeowners_file_found: bool,
 }
 
-pub async fn get_codeowners_for_mr(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, mr_id)): Path<(Uuid, Uuid)>,
-) -> impl IntoResponse {
+pub async fn get_codeowners_for_mr(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let target_repo_id = RepoId::new(id);
     if let Err(response) = authorize(&state, &headers, target_repo_id, Action::Read).await {
         return response;
@@ -2440,19 +1696,14 @@ pub async fn get_codeowners_for_mr(
         Err(e) => return error_response(e),
     };
 
-    let (target_tip, source_tip) =
-        match resolve_mr_diff_tips(&state, target_repo_id, &mr, mr_id).await {
-            Ok(tips) => tips,
-            Err(e) => return error_response(e),
-        };
+    let (target_tip, source_tip) = match resolve_mr_diff_tips(&state, target_repo_id, &mr, mr_id).await {
+        Ok(tips) => tips,
+        Err(e) => return error_response(e),
+    };
     // Live stand 2026-10-07: routing must see only what this MR actually touches. `target_tip` can be
     // ahead of the fork by commits this branch never saw; diffing straight against it made an
     // unrelated path target received afterward look like something this MR's own diff routes.
-    let diff_base = match state
-        .git_backend
-        .merge_base(target_repo_id, target_tip.clone(), source_tip.clone(), None)
-        .await
-    {
+    let diff_base = match state.git_backend.merge_base(target_repo_id, target_tip.clone(), source_tip.clone(), None).await {
         Ok(base) => base,
         Err(e) => return error_response(e),
     };
@@ -2460,11 +1711,7 @@ pub async fn get_codeowners_for_mr(
     // REQ-OPS-011: routing only ever needs the changed paths, never their
     // content -- `diff_tree_paths` reads no blob at all, unlike `diff_tree`
     // (whose hunks were built here and immediately discarded below).
-    let changed_paths: Vec<String> = match state
-        .git_backend
-        .diff_tree_paths(target_repo_id, diff_base, source_tip)
-        .await
-    {
+    let changed_paths: Vec<String> = match state.git_backend.diff_tree_paths(target_repo_id, diff_base, source_tip).await {
         Ok(paths) => paths.into_iter().map(|p| p.path).collect(),
         Err(e) => return error_response(e),
     };
@@ -2474,18 +1721,11 @@ pub async fn get_codeowners_for_mr(
         Err(e) => return error_response(e),
     };
     let codeowners_file_found = codeowners_content.is_some();
-    let rules = codeowners_content
-        .map(|c| codeowners::parse(&c))
-        .unwrap_or_default();
+    let rules = codeowners_content.map(|c| codeowners::parse(&c)).unwrap_or_default();
     let routed = codeowners::route(&rules, &changed_paths);
     let required_reviewers = codeowners::required_reviewers(&rules, &changed_paths);
 
-    Json(CodeownersForMrResponse {
-        required_reviewers,
-        routed,
-        codeowners_file_found,
-    })
-    .into_response()
+    Json(CodeownersForMrResponse { required_reviewers, routed, codeowners_file_found }).into_response()
 }
 
 #[derive(Debug, Serialize)]
@@ -2494,14 +1734,8 @@ pub enum ChangeKindResponse {
     Added,
     Deleted,
     Modified,
-    Renamed {
-        from: String,
-        similarity_percent: u8,
-    },
-    Copied {
-        from: String,
-        similarity_percent: u8,
-    },
+    Renamed { from: String, similarity_percent: u8 },
+    Copied { from: String, similarity_percent: u8 },
 }
 
 impl From<git::ChangeKind> for ChangeKindResponse {
@@ -2510,20 +1744,8 @@ impl From<git::ChangeKind> for ChangeKindResponse {
             git::ChangeKind::Added => Self::Added,
             git::ChangeKind::Deleted => Self::Deleted,
             git::ChangeKind::Modified => Self::Modified,
-            git::ChangeKind::Renamed {
-                from,
-                similarity_percent,
-            } => Self::Renamed {
-                from,
-                similarity_percent,
-            },
-            git::ChangeKind::Copied {
-                from,
-                similarity_percent,
-            } => Self::Copied {
-                from,
-                similarity_percent,
-            },
+            git::ChangeKind::Renamed { from, similarity_percent } => Self::Renamed { from, similarity_percent },
+            git::ChangeKind::Copied { from, similarity_percent } => Self::Copied { from, similarity_percent },
         }
     }
 }
@@ -2546,10 +1768,7 @@ impl From<git::DiffLine> for DiffLineResponse {
             git::DiffLineKind::Added => "added",
             git::DiffLineKind::Removed => "removed",
         };
-        Self {
-            kind,
-            content: line.content,
-        }
+        Self { kind, content: line.content }
     }
 }
 
@@ -2598,11 +1817,7 @@ impl From<git::FileChange> for FileChangeResponse {
             old_oid: change.old_oid.map(|o| o.to_string()),
             new_oid: change.new_oid.map(|o| o.to_string()),
             is_binary: change.is_binary,
-            hunks: change
-                .hunks
-                .into_iter()
-                .map(DiffHunkResponse::from)
-                .collect(),
+            hunks: change.hunks.into_iter().map(DiffHunkResponse::from).collect(),
             truncated: change.truncated,
         }
     }
@@ -2618,18 +1833,6 @@ pub struct MrDiffResponse {
     /// complete, so this is the only way a caller can tell "nothing more
     /// changed" apart from "we stopped paying for content."
     pub truncated: bool,
-    /// Content was loaded for a window of files; this is the offset of the
-    /// next window, `null` when the whole list was covered. The file list
-    /// itself is complete on every page.
-    pub next_offset: Option<usize>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct DiffQuery {
-    #[serde(default)]
-    pub offset: Option<usize>,
-    #[serde(default)]
-    pub limit: Option<usize>,
 }
 
 /// `GET /repos/{id}/merge-requests/{mr_id}/diff` (UI-4a) — the one real
@@ -2639,12 +1842,7 @@ pub struct DiffQuery {
 /// list, but nothing ever exposed the actual diff *content* to a caller.
 /// Shares `resolve_mr_diff_tips` with that handler, so the two can never
 /// disagree about which two commits an MR's diff is between.
-pub async fn get_mr_diff(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, mr_id)): Path<(Uuid, Uuid)>,
-    Query(query): Query<DiffQuery>,
-) -> impl IntoResponse {
+pub async fn get_mr_diff(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let target_repo_id = RepoId::new(id);
     if let Err(response) = authorize(&state, &headers, target_repo_id, Action::Read).await {
         return response;
@@ -2654,26 +1852,19 @@ pub async fn get_mr_diff(
         Err(e) => return error_response(e),
     };
 
-    let (target_tip, source_tip) =
-        match resolve_mr_diff_tips(&state, target_repo_id, &mr, mr_id).await {
-            Ok(tips) => tips,
-            Err(e) => return error_response(e),
-        };
+    let (target_tip, source_tip) = match resolve_mr_diff_tips(&state, target_repo_id, &mr, mr_id).await {
+        Ok(tips) => tips,
+        Err(e) => return error_response(e),
+    };
     // Live stand 2026-10-07: `target_tip` can be ahead of the fork point by commits this branch
     // never saw (another MR merged into target meanwhile). Diffing straight against it showed those
     // unrelated commits as part of this MR's own diff; the diff must be against the fork, like
     // `get_mr_commits`'s `target..source` walk already is.
-    let diff_base = match state
-        .git_backend
-        .merge_base(target_repo_id, target_tip.clone(), source_tip.clone(), None)
-        .await
-    {
+    let diff_base = match state.git_backend.merge_base(target_repo_id, target_tip.clone(), source_tip.clone(), None).await {
         Ok(base) => base,
         Err(e) => return error_response(e),
     };
 
-    let offset = query.offset.unwrap_or(0);
-    let limit = query.limit.unwrap_or(50).clamp(1, 200);
     // REQ-OPS-010: the real, live-measured OOM source this whole change
     // exists to close (`design.md`'s own smaps_rollup trace) -- a diff
     // touching a large vendored tree used to materialize every line of
@@ -2681,35 +1872,11 @@ pub async fn get_mr_diff(
     // `unlimited()`: the file list stays complete regardless (`diff_tree`'s
     // own contract), only content beyond the budget is left out and
     // surfaced via `truncated`.
-    match state
-        .git_backend
-        .diff_tree_page(
-            target_repo_id,
-            diff_base,
-            source_tip.clone(),
-            git::DiffBudget::new(state.mr_diff_max_content_bytes),
-            offset,
-            limit,
-        )
-        .await
-    {
+    match state.git_backend.diff_tree(target_repo_id, diff_base, source_tip.clone(), git::DiffBudget::default()).await {
         Ok(diff) => {
             let truncated = diff.truncated;
-            let total = diff.files.len();
-            let next_offset = (offset.saturating_add(limit) < total).then_some(offset.saturating_add(limit));
-            let files: Vec<FileChangeResponse> = diff
-                .files
-                .into_iter()
-                .map(FileChangeResponse::from)
-                .collect();
-            Json(MrDiffResponse {
-                target_oid: target_tip.to_string(),
-                source_oid: source_tip.to_string(),
-                files,
-                truncated,
-                next_offset,
-            })
-            .into_response()
+            let files: Vec<FileChangeResponse> = diff.files.into_iter().map(FileChangeResponse::from).collect();
+            Json(MrDiffResponse { target_oid: target_tip.to_string(), source_oid: source_tip.to_string(), files, truncated }).into_response()
         }
         Err(e) => error_response(e),
     }
@@ -2723,11 +1890,7 @@ pub async fn get_mr_diff(
 /// `get_mr_diff`/`get_codeowners_for_mr` for the same reason those two
 /// already do: the three must never disagree about which two commits an
 /// MR actually spans.
-pub async fn get_mr_commits(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, mr_id)): Path<(Uuid, Uuid)>,
-) -> impl IntoResponse {
+pub async fn get_mr_commits(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let target_repo_id = RepoId::new(id);
     if let Err(response) = authorize(&state, &headers, target_repo_id, Action::Read).await {
         return response;
@@ -2737,20 +1900,14 @@ pub async fn get_mr_commits(
         Err(e) => return error_response(e),
     };
 
-    let (target_tip, source_tip) =
-        match resolve_mr_diff_tips(&state, target_repo_id, &mr, mr_id).await {
-            Ok(tips) => tips,
-            Err(e) => return error_response(e),
-        };
+    let (target_tip, source_tip) = match resolve_mr_diff_tips(&state, target_repo_id, &mr, mr_id).await {
+        Ok(tips) => tips,
+        Err(e) => return error_response(e),
+    };
 
-    match state
-        .git_backend
-        .commit_log(target_repo_id, Some(target_tip), source_tip)
-        .await
-    {
+    match state.git_backend.commit_log(target_repo_id, Some(target_tip), source_tip).await {
         Ok(commits) => {
-            let commits: Vec<CommitInfoResponse> =
-                commits.into_iter().map(CommitInfoResponse::from).collect();
+            let commits: Vec<CommitInfoResponse> = commits.into_iter().map(CommitInfoResponse::from).collect();
             Json(commits).into_response()
         }
         Err(e) => error_response(e),
@@ -2785,11 +1942,7 @@ pub async fn get_mr_commits(
 /// (`create_mr_comment` below); this walk's own remapping limitation is
 /// unchanged and unaffected -- a new anchored comment is never inferred
 /// from a bare sha the way this listing's own union already is.
-pub async fn get_mr_comments(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, mr_id)): Path<(Uuid, Uuid)>,
-) -> impl IntoResponse {
+pub async fn get_mr_comments(State(state): State<AppState>, headers: HeaderMap, Path((id, mr_id)): Path<(Uuid, Uuid)>) -> impl IntoResponse {
     let target_repo_id = RepoId::new(id);
     if let Err(response) = authorize(&state, &headers, target_repo_id, Action::Read).await {
         return response;
@@ -2799,28 +1952,19 @@ pub async fn get_mr_comments(
         Err(e) => return error_response(e),
     };
 
-    let (target_tip, source_tip) =
-        match resolve_mr_diff_tips(&state, target_repo_id, &mr, mr_id).await {
-            Ok(tips) => tips,
-            Err(e) => return error_response(e),
-        };
+    let (target_tip, source_tip) = match resolve_mr_diff_tips(&state, target_repo_id, &mr, mr_id).await {
+        Ok(tips) => tips,
+        Err(e) => return error_response(e),
+    };
 
-    let commits = match state
-        .git_backend
-        .commit_log(target_repo_id, Some(target_tip.clone()), source_tip.clone())
-        .await
-    {
+    let commits = match state.git_backend.commit_log(target_repo_id, Some(target_tip.clone()), source_tip.clone()).await {
         Ok(commits) => commits,
         Err(e) => return error_response(e),
     };
 
     let mut comments = Vec::new();
     for commit in &commits {
-        match state
-            .commit_comments
-            .list_comments(target_repo_id, &commit.oid)
-            .await
-        {
+        match state.commit_comments.list_comments(target_repo_id, &commit.oid).await {
             Ok(sha_comments) => comments.extend(sha_comments),
             Err(e) => return error_response(e),
         }
@@ -2854,20 +1998,11 @@ pub async fn get_mr_comments(
 
     // `review-work-items` task 2.2: place each diff-anchored comment in the
     // current diff. One diff per distinct (recorded, current) pair.
-    let mut diffs: std::collections::HashMap<(String, String), Option<Vec<git::FileChange>>> =
-        std::collections::HashMap::new();
+    let mut diffs: std::collections::HashMap<(String, String), Option<Vec<git::FileChange>>> = std::collections::HashMap::new();
     let mut out = Vec::with_capacity(comments.len());
     for comment in comments {
-        let position = match (
-            &comment.diff_base_sha,
-            &comment.diff_head_sha,
-            comment.side,
-            &comment.file_path,
-            comment.line,
-        ) {
-            (Some(base), Some(head), Some(side), Some(path), Some(line))
-                if comment.mr_id.is_some() =>
-            {
+        let position = match (&comment.diff_base_sha, &comment.diff_head_sha, comment.side, &comment.file_path, comment.line) {
+            (Some(base), Some(head), Some(side), Some(path), Some(line)) if comment.mr_id.is_some() => {
                 let (recorded, current) = match side {
                     metadata::DiffSide::New => (head.clone(), source_tip.clone()),
                     metadata::DiffSide::Old => (base.clone(), target_tip.clone()),
@@ -2877,17 +2012,7 @@ pub async fn get_mr_comments(
                     let files = if recorded == current {
                         Some(Vec::new())
                     } else {
-                        state
-                            .git_backend
-                            .diff_tree(
-                                target_repo_id,
-                                recorded.clone(),
-                                current.clone(),
-                                git::DiffBudget::default(),
-                            )
-                            .await
-                            .ok()
-                            .map(|d| d.files)
+                        state.git_backend.diff_tree(target_repo_id, recorded.clone(), current.clone(), git::DiffBudget::default()).await.ok().map(|d| d.files)
                     };
                     diffs.insert(key.clone(), files);
                 }
@@ -2923,13 +2048,7 @@ pub async fn get_mr_comments(
 /// requires both ends inside the *same* hunk: a range that only looks
 /// contiguous by jumping hunks would anchor to a stretch of the file the
 /// diff never actually showed as one piece.
-fn anchor_range_in_diff(
-    files: &[git::FileChange],
-    path: &str,
-    side: DiffSide,
-    line: i32,
-    line_end: i32,
-) -> bool {
+fn anchor_range_in_diff(files: &[git::FileChange], path: &str, side: DiffSide, line: i32, line_end: i32) -> bool {
     files.iter().filter(|f| f.path == path).any(|f| {
         f.hunks.iter().any(|h| {
             let (start, len) = match side {
@@ -3000,66 +2119,36 @@ pub async fn create_mr_comment(
             "an anchor (diff_base_sha/diff_head_sha/side) requires file_path and line, and vice versa".to_string(),
         ));
     }
-    let (category, severity) = match crate::commit_comments::parse_classification(
-        req.category.as_deref(),
-        req.severity.as_deref(),
-    ) {
+    let (category, severity) = match crate::commit_comments::parse_classification(req.category.as_deref(), req.severity.as_deref()) {
         Ok(parsed) => parsed,
         Err(e) => return error_response(e),
     };
 
-    let anchor = match (
-        &anchor_fields.base_sha,
-        &anchor_fields.head_sha,
-        anchor_fields.side,
-    ) {
+    let anchor = match (&anchor_fields.base_sha, &anchor_fields.head_sha, anchor_fields.side) {
         (Some(base_sha), Some(head_sha), Some(side)) => {
             let line = req.line.expect("checked above: file_path.is_some() == line.is_some(), and anchor requires file_path");
             let line_end = req.line_end.unwrap_or(line);
-            let diff = match state
-                .git_backend
-                .diff_tree(
-                    target_repo_id,
-                    base_sha.clone(),
-                    head_sha.clone(),
-                    git::DiffBudget::default(),
-                )
-                .await
-            {
+            let diff = match state.git_backend.diff_tree(target_repo_id, base_sha.clone(), head_sha.clone(), git::DiffBudget::default()).await {
                 Ok(diff) => diff,
                 Err(e) => {
                     return error_response(Error::InvalidInput(format!(
                         "diff anchor could not be resolved (diff_base_sha {base_sha}, diff_head_sha {head_sha}): {e}"
-                    )));
+                    )))
                 }
             };
-            let path = req
-                .file_path
-                .as_deref()
-                .expect("checked above: anchor requires file_path");
+            let path = req.file_path.as_deref().expect("checked above: anchor requires file_path");
             if !anchor_range_in_diff(&diff.files, path, side, line, line_end) {
                 return error_response(Error::InvalidInput(format!(
                     "diff_base_sha/diff_head_sha's diff has no {side_str} line {line}..={line_end} at {path:?}",
                     side_str = side.as_str()
                 )));
             }
-            Some(metadata::DiffAnchor {
-                base_sha,
-                head_sha,
-                side,
-                line_end: req.line_end,
-            })
+            Some(metadata::DiffAnchor { base_sha, head_sha, side, line_end: req.line_end })
         }
         _ => None,
     };
 
-    let reply_to = match crate::commit_comments::resolve_reply_to(
-        &state,
-        req.parent_id,
-        metadata::CommentTarget::MergeRequest(mr_id),
-    )
-    .await
-    {
+    let reply_to = match crate::commit_comments::resolve_reply_to(&state, req.parent_id, metadata::CommentTarget::MergeRequest(mr_id)).await {
         Ok(reply_to) => reply_to,
         Err(e) => return error_response(e),
     };
@@ -3085,24 +2174,10 @@ pub async fn create_mr_comment(
         Ok(comment) => {
             tracing::info!(actor = %claims.subject, repo_id = %target_repo_id, mr_id = %mr_id, "merge request comment created");
             crate::commit_comments::publish_comment_posted(&state, target_repo_id, &comment).await;
-            if comment
-                .category
-                .as_ref()
-                .is_some_and(|category| category.as_str() == "issue")
-            {
-                crate::agent_tasks::create_review_follow_up_task(
-                    &state,
-                    target_repo_id,
-                    mr_id,
-                    &mr.author_subject,
-                )
-                .await;
+            if comment.category.as_ref().is_some_and(|category| category.as_str() == "issue") {
+                crate::agent_tasks::create_review_follow_up_task(&state, target_repo_id, mr_id, &mr.author_subject).await;
             }
-            (
-                StatusCode::CREATED,
-                Json(crate::commit_comments::CommitCommentResponse::from(comment)),
-            )
-                .into_response()
+            (StatusCode::CREATED, Json(crate::commit_comments::CommitCommentResponse::from(comment))).into_response()
         }
         Err(e) => error_response(e),
     }
@@ -3113,13 +2188,7 @@ mod anchor_tests {
     use super::*;
 
     fn hunk(old_start: u32, old_lines: u32, new_start: u32, new_lines: u32) -> git::DiffHunk {
-        git::DiffHunk {
-            old_start,
-            old_lines,
-            new_start,
-            new_lines,
-            lines: Vec::new(),
-        }
+        git::DiffHunk { old_start, old_lines, new_start, new_lines, lines: Vec::new() }
     }
 
     fn file(path: &str, hunks: Vec<git::DiffHunk>) -> git::FileChange {
@@ -3153,19 +2222,12 @@ mod anchor_tests {
     #[test]
     fn a_line_number_outside_every_hunk_is_not_a_real_position() {
         let files = single_hunk_files();
-        assert!(
-            !anchor_range_in_diff(&files, "f.txt", DiffSide::New, 4, 4),
-            "line 4 is past this hunk's own new_start+new_lines-1"
-        );
-        assert!(
-            !anchor_range_in_diff(&files, "f.txt", DiffSide::Old, 0, 0),
-            "line 0 is before this hunk's own old_start"
-        );
+        assert!(!anchor_range_in_diff(&files, "f.txt", DiffSide::New, 4, 4), "line 4 is past this hunk's own new_start+new_lines-1");
+        assert!(!anchor_range_in_diff(&files, "f.txt", DiffSide::Old, 0, 0), "line 0 is before this hunk's own old_start");
     }
 
     #[test]
-    fn a_range_spanning_past_one_hunk_into_the_next_is_rejected_even_though_each_end_is_individually_valid()
-     {
+    fn a_range_spanning_past_one_hunk_into_the_next_is_rejected_even_though_each_end_is_individually_valid() {
         // Two separate hunks in the same file: lines 1-2 and lines 10-11
         // (new side). Line 2 and line 10 are each individually real
         // positions, but 2..=10 never appeared as one contiguous piece of
@@ -3182,21 +2244,12 @@ mod anchor_tests {
         // A newly added file: `git diff` hunk header `@@ -0,0 +1,3 @@`.
         let files = vec![file("new.txt", vec![hunk(0, 0, 1, 3)])];
         assert!(anchor_range_in_diff(&files, "new.txt", DiffSide::New, 1, 3));
-        assert!(
-            !anchor_range_in_diff(&files, "new.txt", DiffSide::Old, 1, 1),
-            "an added file's diff has no old-side line at all (old_lines = 0)"
-        );
+        assert!(!anchor_range_in_diff(&files, "new.txt", DiffSide::Old, 1, 1), "an added file's diff has no old-side line at all (old_lines = 0)");
     }
 
     #[test]
     fn the_wrong_path_never_matches_another_files_hunks() {
         let files = single_hunk_files();
-        assert!(!anchor_range_in_diff(
-            &files,
-            "other.txt",
-            DiffSide::New,
-            2,
-            2
-        ));
+        assert!(!anchor_range_in_diff(&files, "other.txt", DiffSide::New, 2, 2));
     }
 }

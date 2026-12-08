@@ -25,8 +25,9 @@ use metadata::ai_review_policy::{
     AiReviewDataPolicy, AiReviewDataPolicyConfig, PostgresAiReviewDataPolicyRepository,
 };
 use metadata::{
-    AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewSequenceMode, AiReviewTriggerMode, CatalogKind,
-    MergeRequestStatus, NewAiReviewReviewer, PostgresAiReviewRuleRepository,
+    AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewSequenceMode,
+    AiReviewTriggerMode, CatalogKind, MergeRequestStatus, NewAiReviewReviewer,
+    PostgresAiReviewRuleRepository,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -213,9 +214,7 @@ async fn ensure_ai_review_profile_presets(
                 .body
                 .get("allowed_tools")
                 .and_then(serde_json::Value::as_array)
-                .is_none_or(|tools| tools.iter().any(|tool| {
-                    tool.as_str().is_none_or(|name| !agent_controller_core::REVIEW_CONTEXT_TOOLS.contains(&name))
-                }))
+                .is_none_or(|tools| !tools.is_empty())
         {
             return Err(Error::Conflict(format!(
                 "catalog profile slug {preset_slug} is reserved for the managed review preset"
@@ -264,7 +263,7 @@ fn review_preset_body(
         "review_preset": preset,
         "ready": true,
         "capabilities": [role, "read-only"],
-        "allowed_tools": agent_controller_core::REVIEW_CONTEXT_TOOLS,
+        "allowed_tools": [],
         "isolation": required("isolation")?,
         "image": image,
         "service_account": required("service_account")?,
@@ -286,6 +285,7 @@ pub struct AiReviewProcessResponse {
     pub org_id: Option<Uuid>,
     pub repo_id: Option<Uuid>,
     pub stages: Vec<metadata::ai_review::AiReviewProcessStage>,
+    pub tree: metadata::ai_review::AiReviewBlock,
     pub supervisor_profile_id: Uuid,
     pub version: i32,
     pub updated_by: String,
@@ -348,18 +348,38 @@ pub async fn get_ai_review_processes(
     Json(effective.into_values().collect::<Vec<_>>()).into_response()
 }
 
-fn process_json(process: metadata::ai_review::AiReviewProcess, inherited: bool) -> AiReviewProcessResponse {
+fn process_json(
+    process: metadata::ai_review::AiReviewProcess,
+    inherited: bool,
+) -> AiReviewProcessResponse {
     AiReviewProcessResponse {
         id: process.id,
         tag: process.tag,
         org_id: process.org_id,
         repo_id: process.repo_id.map(|repo_id| repo_id.as_uuid()),
         stages: process.stages,
+        tree: process.tree,
         supervisor_profile_id: process.supervisor_profile_id,
         version: process.version,
         updated_by: process.updated_by,
         updated_at: process.updated_at,
         inherited,
+    }
+}
+
+fn legacy_process_tree(
+    stages: &[metadata::ai_review::AiReviewProcessStage],
+    supervisor: Uuid,
+) -> metadata::ai_review::AiReviewBlock {
+    metadata::ai_review::AiReviewBlock::Sequence {
+        blocks: stages
+            .iter()
+            .map(|stage| metadata::ai_review::AiReviewBlock::Stage {
+                id: Uuid::new_v4(),
+                reviewers: stage.clone(),
+                supervisor_profile_id: supervisor,
+            })
+            .collect(),
     }
 }
 
@@ -429,11 +449,16 @@ pub async fn put_ai_review_process(
     if let Err(e) = validate_process_profiles(&state, profile_org_id, true, &body).await {
         return error_response(e);
     }
+    let tree = body
+        .tree
+        .clone()
+        .unwrap_or_else(|| legacy_process_tree(&body.stages, body.supervisor_profile_id));
     let config = metadata::ai_review::AiReviewProcessConfig {
         org_id: None,
         repo_id: Some(repo),
         tag: body.tag,
         stages: body.stages,
+        tree: Some(tree),
         supervisor_profile_id: body.supervisor_profile_id,
         updated_by: claims.subject,
     };
@@ -449,7 +474,10 @@ pub async fn put_ai_review_process(
 #[derive(Debug, Deserialize)]
 pub struct AiReviewProcessRequest {
     pub tag: String,
+    #[serde(default)]
     pub stages: Vec<metadata::ai_review::AiReviewProcessStage>,
+    #[serde(default)]
+    pub tree: Option<metadata::ai_review::AiReviewBlock>,
     pub supervisor_profile_id: Uuid,
 }
 
@@ -489,11 +517,16 @@ pub async fn put_org_ai_review_process(
     if let Err(e) = validate_process_profiles(&state, Some(id), false, &body).await {
         return error_response(e);
     }
+    let tree = body
+        .tree
+        .clone()
+        .unwrap_or_else(|| legacy_process_tree(&body.stages, body.supervisor_profile_id));
     let config = metadata::ai_review::AiReviewProcessConfig {
         org_id: Some(id),
         repo_id: None,
         tag: body.tag,
         stages: body.stages,
+        tree: Some(tree),
         supervisor_profile_id: body.supervisor_profile_id,
         updated_by: claims.subject,
     };
@@ -557,7 +590,11 @@ async fn validate_process_profiles(
                         == Some(true)
             })
             .filter_map(|runtime| {
-                runtime.body.get("profile_id").and_then(serde_json::Value::as_str).map(|slug| (runtime.org_id, slug.to_owned()))
+                runtime
+                    .body
+                    .get("profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|slug| (runtime.org_id, slug.to_owned()))
             })
             .collect::<std::collections::HashSet<_>>()
     };
@@ -583,16 +620,41 @@ async fn validate_process_profiles(
         .filter(|profile| supervisor_profiles.contains(&(profile.org_id, profile.slug.clone())))
         .map(|profile| profile.id)
         .collect();
-    if !supervisors.contains(&body.supervisor_profile_id)
-        || body
-            .stages
-            .iter()
-            .flat_map(|stage| &stage.profiles)
-            .any(|id| !reviewers.contains(id))
-    {
+    let tree = body
+        .tree
+        .clone()
+        .unwrap_or_else(|| legacy_process_tree(&body.stages, body.supervisor_profile_id));
+    if tree.validate().is_err() || !valid_tree_profiles(&tree, &reviewers, &supervisors) {
         return Err(Error::InvalidInput("stage profiles need an active reviewer runtime and the supervisor needs an active supervisor runtime".to_owned()));
     }
     Ok(())
+}
+
+fn valid_tree_profiles(
+    tree: &metadata::ai_review::AiReviewBlock,
+    reviewers: &std::collections::HashSet<Uuid>,
+    supervisors: &std::collections::HashSet<Uuid>,
+) -> bool {
+    use metadata::ai_review::AiReviewBlock;
+    match tree {
+        AiReviewBlock::Stage {
+            reviewers: group,
+            supervisor_profile_id,
+            ..
+        } => {
+            supervisors.contains(supervisor_profile_id)
+                && group.profiles.iter().all(|id| reviewers.contains(id))
+        }
+        AiReviewBlock::Sequence { blocks } | AiReviewBlock::Parallel { blocks } => blocks
+            .iter()
+            .all(|block| valid_tree_profiles(block, reviewers, supervisors)),
+        AiReviewBlock::Branch { cases, default } => {
+            cases
+                .iter()
+                .all(|case| valid_tree_profiles(&case.block, reviewers, supervisors))
+                && valid_tree_profiles(default, reviewers, supervisors)
+        }
+    }
 }
 
 fn error_response(e: Error) -> Response {
@@ -824,9 +886,16 @@ pub async fn put_ai_review_rule(
     if let Err(response) = authorize(&state, &headers, repo_id, Action::Admin).await {
         return response;
     }
-    let trigger_mode = match AiReviewTriggerMode::parse(req.trigger_mode.as_deref().unwrap_or("title")) {
+    let trigger_mode =
+        match AiReviewTriggerMode::parse(req.trigger_mode.as_deref().unwrap_or("title")) {
         Ok(mode) => mode,
-        Err(_) => return (StatusCode::BAD_REQUEST, "trigger_mode must be title or tags").into_response(),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "trigger_mode must be title or tags",
+                )
+                    .into_response();
+            }
     };
     let sequence_mode = match AiReviewSequenceMode::parse(&req.sequence_mode) {
         Ok(mode) => mode,
@@ -865,7 +934,7 @@ pub async fn put_ai_review_rule(
         return error_response(error);
     }
     if config.enabled {
-        if !agent_controller_core::review_redaction::is_available() {
+        if !crate::ai_review_redaction::is_available() {
             return error_response(Error::Conflict(
                 "managed review cannot be enabled because request redaction is unavailable".into(),
             ));
@@ -877,7 +946,7 @@ pub async fn put_ai_review_rule(
             .chain(config.synthesizer_model.iter().map(String::as_str));
         for model in models {
             if let Err(reason) =
-                metadata::ai_review_policy::resolve_deployment(&state.db_pool, repo_id, model, None).await
+                crate::ai_review_worker::resolve_deployment(&state.db_pool, repo_id, model).await
             {
                 return error_response(Error::InvalidInput(format!(
                     "managed review cannot be enabled: {reason}"
@@ -894,169 +963,6 @@ pub async fn put_ai_review_rule(
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub struct AiReviewDryRunRequest {
-    pub mr_id: Uuid,
-    pub process_version: i32,
-}
-
-#[derive(Debug, Serialize, sqlx::FromRow)]
-struct AiReviewDryRunResponse {
-    id: Uuid,
-    run_id: Uuid,
-    source_run_id: Uuid,
-    status: String,
-    findings: Option<serde_json::Value>,
-    error: Option<String>,
-    stages: serde_json::Value,
-    created_at: chrono::DateTime<chrono::Utc>,
-    finished_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-pub async fn start_ai_review_dry_run(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((repo_id, process_id)): Path<(Uuid, Uuid)>,
-    Json(body): Json<AiReviewDryRunRequest>,
-) -> Response {
-    let repo_id = RepoId::new(repo_id);
-    let claims = match authn::authenticate(&state, &headers).await {
-        Ok(claims) => claims,
-        Err(response) => return response,
-    };
-    if let Err(response) = state.authorizer
-        .enforce(&claims, Resource::Repository(repo_id), Action::Admin)
-        .await.map_err(authn::forbidden)
-    {
-        return response;
-    }
-
-    let repo = match state.metadata.get_repository(repo_id).await {
-        Ok(repo) => repo,
-        Err(error) => return error_response(error),
-    };
-    let rules = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
-    let process = match rules.get_process_version(process_id, body.process_version).await {
-        Ok(Some(process)) => process,
-        Ok(None) => return (StatusCode::NOT_FOUND, "the requested AI review process version does not exist").into_response(),
-        Err(error) => return error_response(error),
-    };
-    let mut org_scope = Vec::new();
-    if let Some(org_id) = repo.org_id {
-        match state.organizations.list_ancestors(common::OrgId::new(org_id)).await {
-            Ok(ancestors) => org_scope.extend(ancestors.into_iter().map(|org| org.id.as_uuid())),
-            Err(error) => return error_response(error),
-        }
-        org_scope.push(org_id);
-    }
-    if process.repo_id != Some(repo_id) && !process.org_id.is_some_and(|org_id| org_scope.contains(&org_id)) {
-        return error_response(Error::NotFound("the process is not effective for this repository".to_owned()));
-    }
-    let mr = match state.merge_requests.get(body.mr_id).await {
-        Ok(mr) => mr,
-        Err(error) => return error_response(error),
-    };
-    if mr.target_repo_id != repo_id || mr.source_repo_id != repo_id {
-        return error_response(Error::InvalidInput("AI review dry-run requires a same-repository merge request".to_owned()));
-    }
-    let source_run: Option<(Uuid, String, String, i64)> = match sqlx::query_as(
-        r#"SELECT id, head_sha, base_sha, generation FROM ai_review_run
-           WHERE repo_id = $1 AND mr_id = $2 AND dry_run = false AND process_id IS NOT NULL
-             AND state = 'published' ORDER BY created_at DESC, id DESC LIMIT 1"#,
-    )
-    .bind(repo_id.as_uuid())
-    .bind(body.mr_id)
-    .fetch_optional(&state.db_pool)
-    .await
-    {
-        Ok(run) => run,
-        Err(error) => return error_response(Error::Other(format!("failed to find a saved review snapshot: {error}"))),
-    };
-    let Some((source_run_id, head_sha, base_sha, generation)) = source_run else {
-        return error_response(Error::Conflict("the merge request has no completed managed review snapshot".to_owned()));
-    };
-
-    let run_id = Uuid::new_v4();
-    let dry_run_id = Uuid::new_v4();
-    let mut tx = match state.db_pool.begin().await {
-        Ok(tx) => tx,
-        Err(error) => return error_response(Error::Other(format!("failed to start AI review dry-run transaction: {error}"))),
-    };
-    let insert_run = sqlx::query(
-        r#"INSERT INTO ai_review_run
-           (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation, dry_run)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true)"#,
-    )
-    .bind(run_id)
-    .bind(repo_id.as_uuid())
-    .bind(body.mr_id)
-    .bind(&head_sha)
-    .bind(&base_sha)
-    .bind(&process.tag)
-    .bind(process.id)
-    .bind(process.version)
-    .bind(generation)
-    .execute(&mut *tx)
-    .await;
-    if let Err(error) = insert_run {
-        return error_response(Error::Other(format!("failed to queue AI review dry-run: {error}")));
-    }
-    let insert_dry_run = sqlx::query(
-        "INSERT INTO ai_review_dry_run (id, run_id, source_run_id, requested_by) VALUES ($1, $2, $3, $4)",
-    )
-    .bind(dry_run_id)
-    .bind(run_id)
-    .bind(source_run_id)
-    .bind(&claims.subject)
-    .execute(&mut *tx)
-    .await;
-    if let Err(error) = insert_dry_run {
-        return error_response(Error::Other(format!("failed to record AI review dry-run audit: {error}")));
-    }
-    if let Err(error) = tx.commit().await {
-        return error_response(Error::Other(format!("failed to commit AI review dry-run: {error}")));
-    }
-    Json(serde_json::json!({ "id": dry_run_id, "run_id": run_id, "status": "queued" })).into_response()
-}
-
-pub async fn get_ai_review_dry_run(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((repo_id, dry_run_id)): Path<(Uuid, Uuid)>,
-) -> Response {
-    let repo_id = RepoId::new(repo_id);
-    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
-        return response;
-    }
-    let row: Result<Option<AiReviewDryRunResponse>, Error> = sqlx::query_as(
-        r#"SELECT d.id, d.run_id, d.source_run_id, d.status, d.findings, d.error,
-                  COALESCE((
-                    SELECT jsonb_agg(jsonb_build_object(
-                        'stage', pt.stage, 'kind', pt.kind, 'position', pt.position,
-                        'profile_id', pt.profile_id, 'agent_task_id', pt.agent_task_id,
-                        'task_status', task.status, 'result', pt.result_body,
-                        'input_tokens', ar.input_tokens, 'output_tokens', ar.output_tokens,
-                        'reported_cost_micros', ar.reported_cost_micros
-                    ) ORDER BY pt.stage, (pt.kind = 'supervisor'), pt.position)
-                    FROM ai_review_process_task pt
-                    JOIN agent_task task ON task.id = pt.agent_task_id
-                    LEFT JOIN agent_run ar ON ar.agent_task_id = task.id
-                    WHERE pt.review_run_id = d.run_id
-                  ), '[]'::jsonb), d.created_at, d.finished_at
-           FROM ai_review_dry_run d WHERE d.repo_id = $1 AND d.id = $2"#,
-    )
-    .bind(repo_id.as_uuid())
-    .bind(dry_run_id)
-    .fetch_optional(&state.db_pool)
-    .await
-    .map_err(|error| Error::Other(format!("failed to read AI review dry-run: {error}")));
-    match row {
-        Ok(Some(row)) => Json(row).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, "AI review dry-run not found").into_response(),
-        Err(error) => error_response(error),
-    }
-}
-
 /// Requests a manual review rerun. Repeating one Idempotency-Key returns the same run.
 pub async fn rerun_ai_review(
     State(state): State<AppState>,
@@ -1067,36 +973,56 @@ pub async fn rerun_ai_review(
     if let Err(response) = authorize(&state, &headers, repo_id, Action::Write).await {
         return response;
     }
-    let Some(key) = headers.get("idempotency-key").and_then(|value| value.to_str().ok()).map(str::trim) else {
-        return (StatusCode::BAD_REQUEST, "Idempotency-Key header is required").into_response();
+    let Some(key) = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Idempotency-Key header is required",
+        )
+            .into_response();
     };
     let mr = match state.merge_requests.get(mr_id).await {
         Ok(mr) => mr,
         Err(error) => return error_response(error),
     };
     if mr.target_repo_id != repo_id || mr.source_repo_id != repo_id {
-        return error_response(Error::InvalidInput("AI review reruns require a same-repository merge request".to_owned()));
+        return error_response(Error::InvalidInput(
+            "AI review reruns require a same-repository merge request".to_owned(),
+        ));
     }
     if mr.status != MergeRequestStatus::Open || mr.is_draft {
-        return error_response(Error::Conflict("AI review can only be rerun for an open, non-draft merge request".to_owned()));
+        return error_response(Error::Conflict(
+            "AI review can only be rerun for an open, non-draft merge request".to_owned(),
+        ));
     }
     let rules = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
     let rule = match rules.get_rule(repo_id).await {
         Ok(Some(rule)) if rule.enabled => rule,
-        Ok(_) => return error_response(Error::Conflict("AI review is not enabled for this repository".to_owned())),
+        Ok(_) => {
+            return error_response(Error::Conflict(
+                "AI review is not enabled for this repository".to_owned(),
+            ));
+        }
         Err(error) => return error_response(error),
     };
     let (selected_tag, process) = match rule.trigger_mode {
         AiReviewTriggerMode::Title if crate::ai_review_trigger::title_carries_marker(&mr.title) => {
-            (crate::ai_review_trigger::AI_REVIEW_TITLE_TAG.to_owned(), None)
+            (
+                crate::ai_review_trigger::AI_REVIEW_TITLE_TAG.to_owned(),
+                None,
+            )
         }
         AiReviewTriggerMode::Title => {
-            return error_response(Error::Conflict("the merge request no longer carries the AI Review title marker".to_owned()));
+            return error_response(Error::Conflict(
+                "the merge request no longer carries the AI Review title marker".to_owned(),
+            ));
         }
         AiReviewTriggerMode::Tags => {
             let deps = crate::ai_review_trigger::AiReviewTriggerDeps {
                 rules: &rules,
-                check_runs: state.check_runs.as_ref(),
                 merge_requests: state.merge_requests.as_ref(),
                 git_backend: state.git_backend.as_ref(),
                 metadata: state.metadata.as_ref(),
@@ -1104,26 +1030,47 @@ pub async fn rerun_ai_review(
             };
             match crate::ai_review_trigger::select_tagged_process(&deps, repo_id, &mr.tags).await {
                 Ok(Some((process, tag))) => (tag, Some(process)),
-                Ok(None) => return error_response(Error::Conflict("no configured AI review process matches the merge request tags".to_owned())),
+                Ok(None) => {
+                    return error_response(Error::Conflict(
+                        "no configured AI review process matches the merge request tags".to_owned(),
+                    ));
+                }
                 Err(error) => return error_response(Error::Other(error)),
             }
         }
     };
-    let head = match resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &mr.source_branch).await {
+    let head = match resolve_branch_tip(
+        state.git_backend.as_ref(),
+        mr.source_repo_id,
+        &mr.source_branch,
+    )
+    .await
+    {
         Ok(head) => head,
         Err(error) => return error_response(error),
     };
-    let target = match resolve_branch_tip(state.git_backend.as_ref(), mr.target_repo_id, &mr.target_branch).await {
+    let target = match resolve_branch_tip(
+        state.git_backend.as_ref(),
+        mr.target_repo_id,
+        &mr.target_branch,
+    )
+    .await
+    {
         Ok(target) => target,
         Err(error) => return error_response(error),
     };
-    let base = match state.git_backend.merge_base(mr.target_repo_id, target, head.clone(), None).await {
+    let base = match state
+        .git_backend
+        .merge_base(mr.target_repo_id, target, head.clone(), None)
+        .await
+    {
         Ok(base) => base,
         Err(error) => return error_response(error),
     };
     let process_id = process.as_ref().map(|process| process.id);
     let process_version = process.as_ref().map(|process| process.version);
-    let run = match rules.manual_rerun(metadata::ManualAiReviewRerun {
+    let run = match rules
+        .manual_rerun(metadata::ManualAiReviewRerun {
         id: Uuid::new_v4(),
         repo_id,
         mr_id,
@@ -1134,28 +1081,23 @@ pub async fn rerun_ai_review(
         selected_tag: &selected_tag,
         process_id,
         process_version,
-    }).await {
+        })
+        .await
+    {
         Ok(run) => run,
         Err(error) => return error_response(error),
     };
-    if let Err(error) = crate::ai_review_check::queue(
-        state.check_runs.as_ref(),
-        crate::ai_review_check::Identity::from(&run),
-        &mr,
-        rule.trigger_mode,
-    )
-    .await
-    {
-        return error_response(error);
-    }
-    if let Err(error) = rules.cancel_runs_except_identity(
+    if let Err(error) = rules
+        .cancel_runs_except_identity(
         repo_id,
         mr_id,
         &run.head_sha,
         &run.base_sha,
         run.generation,
         &run.selected_tag,
-    ).await {
+        )
+        .await
+    {
         return error_response(error);
     }
     Json(serde_json::json!({
@@ -1165,5 +1107,6 @@ pub async fn rerun_ai_review(
         "head_sha": run.head_sha,
         "base_sha": run.base_sha,
         "selected_tag": run.selected_tag
-    })).into_response()
+    }))
+    .into_response()
 }
