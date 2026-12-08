@@ -57,6 +57,9 @@ async function setup(page: import("@playwright/test").Page, options: { view: typ
     const url = new URL(route.request().url());
     url.pathname = url.pathname.replace(/^\/api(?=\/)/, "");
     if (url.pathname === `/repos/${repoId}/changes/${changeId}/view`) return route.fulfill({ json: view });
+    if (url.pathname === `/repos/${repoId}/changes/${changeId}/release-explanation`) {
+      return route.fulfill({ json: { repository_change_id: changeId, status: "IN_PROGRESS", merged: false, merge_requests: [], commits: [], executions: [] } });
+    }
     if (url.pathname === `/repos/${repoId}/repository-changes/${changeId}/execution-release` && route.request().method() === "POST") {
       const status = options.releaseStatus ?? 200;
       if (status === 200) view = releasedView;
@@ -82,9 +85,11 @@ test("a held change shows its reason and the Owner release action, and the relea
   await expect(page.getByTestId("execution-control-warning")).toContainText("automatic dispatch");
   const release = page.getByTestId("execution-control-release");
   await expect(release).toBeVisible();
+  await card.screenshot({ path: "test-results/execution-control-held.png" });
   await release.click();
   await expect(page.getByTestId("execution-control-state")).toHaveText("released");
   await expect(page.getByTestId("execution-control-release")).toHaveCount(0);
+  await card.screenshot({ path: "test-results/execution-control-released.png" });
 });
 
 test("a refused release keeps the state and shows the error, never a false released", async ({ page }) => {
