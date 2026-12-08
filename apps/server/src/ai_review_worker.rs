@@ -12,6 +12,7 @@
 //! (marker gone, head moved, closed) cancels the run; a pipeline failure fails it; neither leaves a
 //! comment.
 
+use crate::ai_review_check::{Completion, Identity, complete as complete_check};
 use crate::ai_review_findings::validate_and_reject;
 use crate::ai_review_pipeline::{AiReviewExecutionError, AiReviewExecutor, AiReviewLimits, AiReviewSubject, run_review};
 use crate::ai_review_publish::{AiReviewPublishDeps, AiReviewPublishOutcome, publish_review};
@@ -458,14 +459,24 @@ pub(crate) async fn drain_one(
         &mr.author_subject,
         &findings,
         deps.follow_up_allowed,
-        None,
+        Some(("completed", None)),
     )
     .await?
     {
-        AiReviewPublishOutcome::Published(summary) => Ok(AiReviewDrainOutcome::Published {
-            run_id: run.id,
-            comment_id: summary.comment_id,
-        }),
+        AiReviewPublishOutcome::Published(summary) => {
+            deps.runs
+                .set_run_state(
+                    run.id,
+                    Some(AiReviewRunState::Running),
+                    AiReviewRunState::Published,
+                )
+                .await?;
+            complete_review_check(deps, &run, &mr, &findings, "completed", None).await?;
+            Ok(AiReviewDrainOutcome::Published {
+                run_id: run.id,
+                comment_id: summary.comment_id,
+            })
+        },
         AiReviewPublishOutcome::Refused { reason } => Ok(AiReviewDrainOutcome::Refused {
             run_id: run.id,
             reason,
@@ -690,7 +701,7 @@ async fn drain_managed_process(
         &mr.author_subject,
         &findings,
         deps.follow_up_allowed,
-        None,
+        Some(("completed", None)),
     )
     .await?
     {
@@ -705,6 +716,14 @@ async fn drain_managed_process(
             deps.process_tasks
                 .set_block_status(run.id, &[], "done", None)
                 .await?;
+            deps.runs
+                .set_run_state(
+                    run.id,
+                    Some(AiReviewRunState::Running),
+                    AiReviewRunState::Published,
+                )
+                .await?;
+            complete_review_check(deps, run, mr, &findings, "completed", None).await?;
             Ok(AiReviewDrainOutcome::Published {
                 run_id: run.id,
                 comment_id: summary.comment_id,
@@ -948,6 +967,39 @@ async fn defer_run(
         )
         .await?;
     Ok(AiReviewDrainOutcome::Nothing)
+}
+
+async fn complete_review_check(
+    deps: &AiReviewWorkerDeps<'_>,
+    run: &AiReviewRun,
+    mr: &metadata::MergeRequest,
+    findings: &[crate::ai_review_findings::ValidatedFinding],
+    outcome: &str,
+    reason: Option<&str>,
+) -> Result<(), Error> {
+    let trigger_mode = deps
+        .runs
+        .get_rule(run.repo_id)
+        .await?
+        .map(|rule| rule.trigger_mode)
+        .unwrap_or(AiReviewTriggerMode::Title);
+    let rules = deps
+        .branch_protection
+        .list_effective_rules(run.repo_id)
+        .await?;
+    complete_check(
+        deps.check_runs,
+        Identity::from(run),
+        mr,
+        trigger_mode,
+        Completion {
+            required: crate::ai_review_check::is_required(&mr.target_branch, &rules),
+            findings,
+            outcome,
+            reason,
+        },
+    )
+    .await
 }
 
 async fn cancel(
