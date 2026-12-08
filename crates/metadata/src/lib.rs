@@ -167,7 +167,8 @@ pub use conversation::{
 };
 pub use dyn_system_param::{
     DYNAMIC_PARAMETERS, DynParamKind, DynSystemParamDefinition, DynSystemParamView,
-    DynSystemParams, VALIDATION_AUTOMATIC_MAX_ACTIVE, VALIDATION_OPERATOR_MAX_ACTIVE,
+    DynSystemParams, VALIDATION_AUTOMATIC_MAX_ACTIVE, VALIDATION_DISPATCHER_MAX_ACTIVE,
+    VALIDATION_OPERATOR_MAX_ACTIVE,
 };
 pub use external_issue::{
     ExternalIssue, ExternalIssueComment, ExternalIssueKind, ExternalIssueRepository,
