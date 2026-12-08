@@ -24,7 +24,7 @@ change; Stage B — отдельный follow-on). Механизм и тест�
 
 ## 4. Неизменность прочих гейтов
 
-- [ ] 4.1 Регресс: `architecture/conformance`, структурный `spec/traceability`, `agent/validate`, approvals, linked tasks, branch protection, merge policy обязательны; candidate-aware меняет только источник сценариев. (Sonnet; зависит от 2.1–3.3; REQ-CAG-008; доказательство: тест — `agent/validate` упал ⇒ blocked, linked task открыт ⇒ blocked; ловушка: замена `merge_gate::evaluate`.)
+- [ ] 4.1 Регресс: `architecture/conformance`, структурный `spec/traceability`, `agent/validate`, approvals, linked tasks, branch protection, merge policy обязательны; candidate-aware меняет только источник сценариев. (Sonnet; зависит от 2.1, 2.2, 2.3, 3.1, 3.2, 3.3; REQ-CAG-008; доказательство: тест — `agent/validate` упал ⇒ blocked, linked task открыт ⇒ blocked; ловушка: замена `merge_gate::evaluate`.)
 
 ## 5. Тесты и разделённые этапы
 
