@@ -93,13 +93,13 @@ fn scenario_identity(
     requirement: &str,
     scenario: &spec::Scenario,
     verifications: &[spec::ScenarioVerification],
+    allocation: &spec::scenario_identity::ScenarioAllocation,
 ) -> (String, String) {
-    let allocation = spec::scenario_identity::ScenarioAllocation::default();
     let id = spec::scenario_identity::canonical_scenario_id(
         requirement,
         &scenario.name,
         &scenario.text,
-        &allocation,
+        allocation,
     );
     let fingerprints: Vec<spec::scenario_identity::FingerprintVerification> = verifications
         .iter()
@@ -158,15 +158,27 @@ fn scenario_evidence_blocks_merge_gate(evidence: &[ScenarioEvidence]) -> bool {
         .any(|item| item.required && item.state != "passed")
 }
 
+/// The exact pinned inputs evidence is judged against (design D6): only check runs recorded
+/// for the pinned candidate SHA, with provenance written by the runner for the same identity.
+struct EvidenceLookup<'a> {
+    checks: &'a [CheckRun],
+    historical: &'a [CheckRun],
+    candidate_sha: &'a Oid,
+    /// The repository's recorded provisional → allocated scenario map: the same view the
+    /// runner resolves identity through when it writes evidence.
+    allocation: &'a spec::scenario_identity::ScenarioAllocation,
+}
+
 fn build_scenario_evidence(
     requirement: &str,
     requirement_text: &str,
     scenario: &spec::Scenario,
     verification: &spec::ScenarioVerification,
     all_verifications: &[spec::ScenarioVerification],
-    checks: &[CheckRun],
-    historical_checks: &[CheckRun],
+    lookup: &EvidenceLookup<'_>,
 ) -> ScenarioEvidence {
+    let checks = lookup.checks;
+    let historical_checks = lookup.historical;
     let scenario_key = spec::scenario_key(
         requirement,
         requirement_text,
@@ -174,14 +186,19 @@ fn build_scenario_evidence(
         &scenario.text,
     );
     let (canonical_scenario_id, scenario_fingerprint) =
-        scenario_identity(requirement, scenario, all_verifications);
+        scenario_identity(requirement, scenario, all_verifications, lookup.allocation);
     let context = format!("acceptance/{scenario_key}/{}", verification.context);
     let check = checks.iter().find(|run| run.context == context);
     let valid_runner_evidence = check.is_some_and(|run| {
+        // Design D6 (REQ-CAG-005): the runner's own record must name the pinned candidate
+        // SHA — never an ancestor "rewritten" as the head — and carry the same scenario
+        // identity, versioned fingerprint, verification context and command the candidate
+        // declares. Anything else is not evidence for this scenario on this head.
         run.details
             .get("implementation_sha")
             .and_then(serde_json::Value::as_str)
             == Some(run.sha.as_str())
+            && run.sha == *lookup.candidate_sha
             && run
                 .details
                 .get("requirement_id")
@@ -194,9 +211,21 @@ fn build_scenario_evidence(
                 == Some(scenario_key.as_str())
             && run
                 .details
+                .get("canonical_scenario_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(canonical_scenario_id.as_str())
+            && run
+                .details
+                .get("scenario_fingerprint")
+                .and_then(serde_json::Value::as_str)
+                == Some(scenario_fingerprint.as_str())
+            && run
+                .details
                 .get("verification_context")
                 .and_then(serde_json::Value::as_str)
                 == Some(verification.context.as_str())
+            && run.details.get("command").and_then(serde_json::Value::as_str)
+                == verification.command.as_deref()
             && run
                 .details
                 .get("task_id")
@@ -297,6 +326,19 @@ pub async fn required_scenario_blockers(
     let history = check_runs
         .list_check_runs_by_context_prefix(repo_id, "acceptance/")
         .await?;
+    // CAG REQ-CAG-003: the same recorded allocation view the evidence writers resolve
+    // identity through — an allocated scenario keeps its identity across provisional →
+    // allocated on both sides of the comparison.
+    let allocation_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT provisional, allocated FROM spec_scenario_allocation WHERE repo_id = $1",
+    )
+    .bind(repo_id.as_uuid())
+    .fetch_all(db_pool)
+    .await
+    .map_err(|e| {
+        common::Error::Other(format!("failed to read spec_scenario_allocation for repo {repo_id}: {e}"))
+    })?;
+    let allocation = spec::scenario_identity::ScenarioAllocation::from_pairs(allocation_rows);
     let mut blockers = Vec::new();
     for (slug, spec_change_id, created_from_sha) in slugs {
         // Read the candidate deltas for this slug from the tree at the pinned head. Any
@@ -430,9 +472,12 @@ pub async fn required_scenario_blockers(
         let baseline_entries: Vec<ScenarioClassInput> = obligations
             .iter()
             .map(|(requirement_id, name, text)| {
-                let allocation = spec::scenario_identity::ScenarioAllocation::default();
-                let canonical =
-                    spec::scenario_identity::canonical_scenario_id(requirement_id, name, text, &allocation);
+                let canonical = spec::scenario_identity::canonical_scenario_id(
+                    requirement_id,
+                    name,
+                    text,
+                    &allocation,
+                );
                 let verifications = spec::scenario_verifications(text);
                 let fingerprint = spec::scenario_identity::scenario_fingerprint(
                     requirement_id,
@@ -477,7 +522,7 @@ pub async fn required_scenario_blockers(
                             .collect::<Vec<_>>(),
                     );
                     ScenarioClassInput {
-                        canonical_id: scenario.id.clone(),
+                        canonical_id: allocation.resolve(&scenario.id),
                         fingerprint,
                         required: spec::scenario_requires_verification(&scenario.text),
                         requirement_id: req.id.as_str().to_string(),
@@ -526,8 +571,12 @@ pub async fn required_scenario_blockers(
                         scenario,
                         verification,
                         &verifications,
-                        &current,
-                        &history,
+                        &EvidenceLookup {
+                            checks: &current,
+                            historical: &history,
+                            candidate_sha: sha,
+                            allocation: &allocation,
+                        },
                     );
                     if evidence.state != "passed" {
                         blockers.push(format!(
@@ -749,6 +798,15 @@ pub async fn run_and_publish(
 
     let mut changes = Vec::with_capacity(rows.len());
     let checks = deps.check_runs.list_check_runs(repo_id, sha).await?;
+    // CAG REQ-CAG-003: the same allocation view the evidence writers resolve identity through.
+    let allocation_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT provisional, allocated FROM spec_scenario_allocation WHERE repo_id = $1",
+    )
+    .bind(repo_id.as_uuid())
+    .fetch_all(&deps.db_pool)
+    .await
+    .map_err(|e| common::Error::Other(format!("failed to read spec_scenario_allocation for repo {repo_id}: {e}")))?;
+    let allocation = spec::scenario_identity::ScenarioAllocation::from_pairs(allocation_rows);
     let historical_acceptance_checks = deps
         .check_runs
         .list_check_runs_by_context_prefix(repo_id, "acceptance/")
@@ -822,7 +880,7 @@ pub async fn run_and_publish(
                         && verifications.is_empty()
                     {
                         let (canonical_scenario_id, scenario_fingerprint) =
-                            scenario_identity(&requirement, &scenario, &verifications);
+                            scenario_identity(&requirement, &scenario, &verifications, &allocation);
                         scenario_evidence.push(ScenarioEvidence {
                             requirement: requirement.clone(),
                             scenario: scenario.name.clone(),
@@ -850,8 +908,12 @@ pub async fn run_and_publish(
                             &scenario,
                             verification,
                             &verifications,
-                            &checks,
-                            &historical_acceptance_checks,
+                            &EvidenceLookup {
+                                checks: &checks,
+                                historical: &historical_acceptance_checks,
+                                candidate_sha: sha,
+                                allocation: &allocation,
+                            },
                         ));
                     }
                 }
@@ -1025,6 +1087,10 @@ mod tests {
         }
     }
 
+    fn default_allocation() -> spec::scenario_identity::ScenarioAllocation {
+        spec::scenario_identity::ScenarioAllocation::default()
+    }
+
     fn change(status: &str, task_adopted: bool, artifact_recorded: bool) -> ChangeFacts {
         ChangeFacts {
             repository_change_id: Uuid::new_v4(),
@@ -1045,7 +1111,7 @@ mod tests {
         let checks = vec![CheckRun {
             id: Uuid::new_v4(),
             repo_id,
-            sha,
+            sha: sha.clone(),
             context: "ci/optional".to_string(),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Success),
@@ -1066,8 +1132,7 @@ mod tests {
             &demo_scenario("Build passes", "scenario"),
             &contract,
             std::slice::from_ref(&contract),
-            &checks,
-            &[],
+            &EvidenceLookup { checks: &checks, historical: &[], candidate_sha: &sha, allocation: &default_allocation() },
         );
         assert_eq!(evidence.state, "missing");
         assert_eq!(evidence.command.as_deref(), Some("cargo test"));
@@ -1115,7 +1180,7 @@ mod tests {
         let check = CheckRun {
             id: Uuid::new_v4(),
             repo_id,
-            sha,
+            sha: sha.clone(),
             context: format!("acceptance/{key}/ci/build"),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Success),
@@ -1136,8 +1201,7 @@ mod tests {
             &demo_scenario("Build passes", "scenario"),
             &contract,
             std::slice::from_ref(&contract),
-            &[check],
-            &[],
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation() },
         );
         assert_eq!(evidence.state, "failed");
         assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
@@ -1156,7 +1220,7 @@ mod tests {
         let historic = CheckRun {
             id: Uuid::new_v4(),
             repo_id,
-            sha: old_sha,
+            sha: old_sha.clone(),
             context: format!("acceptance/{key}/ci/build"),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Success),
@@ -1172,8 +1236,7 @@ mod tests {
             &demo_scenario("Build passes", "scenario"),
             &contract,
             std::slice::from_ref(&contract),
-            &[],
-            &[historic],
+            &EvidenceLookup { checks: &[], historical: &[historic], candidate_sha: &old_sha, allocation: &default_allocation() },
         );
         assert_eq!(evidence.state, "stale");
         assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
@@ -1187,44 +1250,117 @@ mod tests {
         let requirement = "REQ-DEMO-001";
         let requirement_text = "requirement";
         let scenario_name = "Build passes";
-        let scenario_text = "scenario";
+        let scenario_text = "<!-- acceptance: required -->\n<!-- verify: context=ci/build -->";
         let verification_context = "ci/build";
         let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
-        let check = CheckRun {
-            id: Uuid::new_v4(),
+        let check = completed_check(
             repo_id,
-            sha,
-            context: format!("acceptance/{key}/{verification_context}"),
-            status: CheckStatus::Completed,
-            conclusion: Some(CheckConclusion::Success),
-            details: serde_json::json!({
-                "implementation_sha": sha_text,
-                "requirement_id": requirement,
-                "scenario_key": key,
-                "verification_context": verification_context,
-                "task_id": "test-build"
-            }),
-            target_url: None,
-            annotations: Vec::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-        };
-        let contract = spec::ScenarioVerification {
-            context: verification_context.to_string(),
-            command: None,
-            required: true,
-        };
+            &sha,
+            format!("acceptance/{key}/{verification_context}"),
+            runner_details(requirement, requirement_text, scenario_name, scenario_text, sha_text, verification_context, serde_json::json!({})),
+        );
+        let contract = contract_for(verification_context, None);
         let evidence = build_scenario_evidence(
             requirement,
             requirement_text,
             &demo_scenario(scenario_name, scenario_text),
             &contract,
             std::slice::from_ref(&contract),
-            &[check],
-            &[],
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation() },
         );
         assert_eq!(evidence.state, "passed");
         assert!(!scenario_evidence_blocks_merge_gate(&[evidence]));
+    }
+
+    #[test]
+    fn a_fingerprint_drift_at_the_exact_sha_is_not_evidence() {
+        // The trap of design D6: a green runner record that claims the candidate's SHA but
+        // was written for different scenario content must stay a blocker, not be rewritten
+        // as evidence for the head.
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha_text = "4444444444444444444444444444444444444444";
+        let sha = Oid::new(sha_text.to_string()).unwrap();
+        let requirement = "REQ-DEMO-001";
+        let requirement_text = "requirement";
+        let scenario_name = "Build passes";
+        let scenario_text = "<!-- acceptance: required -->\n<!-- verify: context=ci/build -->";
+        let verification_context = "ci/build";
+        let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
+        let check = completed_check(
+            repo_id,
+            &sha,
+            format!("acceptance/{key}/{verification_context}"),
+            runner_details(
+                requirement,
+                requirement_text,
+                scenario_name,
+                scenario_text,
+                sha_text,
+                verification_context,
+                serde_json::json!({ "scenario_fingerprint": "cag-fp/1:diverged" }),
+            ),
+        );
+        let contract = contract_for(verification_context, None);
+        let evidence = build_scenario_evidence(
+            requirement,
+            requirement_text,
+            &demo_scenario(scenario_name, scenario_text),
+            &contract,
+            std::slice::from_ref(&contract),
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation() },
+        );
+        assert_eq!(evidence.state, "failed");
+        assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
+    }
+
+    #[test]
+    fn evidence_for_an_ancestor_sha_does_not_pass_for_the_head() {
+        // implementation_sha claiming the head while the run itself sits on an ancestor is
+        // the "rewrite as candidate-SHA" move D6 forbids; and an honestly-run ancestor
+        // check never passes for the head either.
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let head_text = "4444444444444444444444444444444444444444";
+        let ancestor_text = "3333333333333333333333333333333333333333";
+        let head = Oid::new(head_text.to_string()).unwrap();
+        let ancestor = Oid::new(ancestor_text.to_string()).unwrap();
+        let requirement = "REQ-DEMO-001";
+        let requirement_text = "requirement";
+        let scenario_name = "Build passes";
+        let scenario_text = "<!-- acceptance: required -->\n<!-- verify: context=ci/build -->";
+        let verification_context = "ci/build";
+        let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
+        let rewritten = completed_check(
+            repo_id,
+            &ancestor,
+            format!("acceptance/{key}/{verification_context}"),
+            runner_details(requirement, requirement_text, scenario_name, scenario_text, head_text, verification_context, serde_json::json!({})),
+        );
+        let contract = contract_for(verification_context, None);
+        let scenario = demo_scenario(scenario_name, scenario_text);
+        let evidence = build_scenario_evidence(
+            requirement,
+            requirement_text,
+            &scenario,
+            &contract,
+            std::slice::from_ref(&contract),
+            &EvidenceLookup { checks: std::slice::from_ref(&rewritten), historical: &[], candidate_sha: &head, allocation: &default_allocation() },
+        );
+        assert_ne!(evidence.state, "passed", "a rewritten ancestor record is not evidence: {evidence:?}");
+        let honest = completed_check(
+            repo_id,
+            &ancestor,
+            format!("acceptance/{key}/{verification_context}"),
+            runner_details(requirement, requirement_text, scenario_name, scenario_text, ancestor_text, verification_context, serde_json::json!({})),
+        );
+        let evidence = build_scenario_evidence(
+            requirement,
+            requirement_text,
+            &scenario,
+            &contract,
+            std::slice::from_ref(&contract),
+            &EvidenceLookup { checks: &[], historical: &[honest, rewritten], candidate_sha: &head, allocation: &default_allocation() },
+        );
+        assert_eq!(evidence.state, "stale", "an honest ancestor run is stale for the head, never reused");
     }
 
     #[test]
@@ -1234,6 +1370,66 @@ mod tests {
         assert!(result[0].scoped);
         assert!(result[0].task_adopted);
         assert!(!result[0].artifact_recorded);
+    }
+
+    // ---- CAG task 3.1 (REQ-CAG-005, design D6): exact-SHA runner evidence ----
+
+    /// Builds the check-run details the way the real runner does (see
+    /// agentgw's `change_write`): identity, versioned fingerprint, context and command,
+    /// all bound to one exact SHA. Overriding fields models a forged or drifted record.
+    fn runner_details(
+        requirement: &str,
+        requirement_text: &str,
+        scenario_name: &str,
+        scenario_text: &str,
+        sha_text: &str,
+        verification_context: &str,
+        overrides: serde_json::Value,
+    ) -> serde_json::Value {
+        let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
+        let scenario = demo_scenario(scenario_name, scenario_text);
+        let verifications = spec::scenario_verifications(scenario_text);
+        let (canonical, fingerprint) = scenario_identity(requirement, &scenario, &verifications, &default_allocation());
+        let mut details = serde_json::json!({
+            "implementation_sha": sha_text,
+            "requirement_id": requirement,
+            "scenario_key": key,
+            "canonical_scenario_id": canonical,
+            "scenario_fingerprint": fingerprint,
+            "verification_context": verification_context,
+            "command": serde_json::Value::Null,
+            "task_id": "test-build",
+        });
+        if let serde_json::Value::Object(map) = overrides {
+            for (field, value) in map {
+                details[field] = value;
+            }
+        }
+        details
+    }
+
+    fn completed_check(repo_id: RepoId, sha: &Oid, context: String, details: serde_json::Value) -> CheckRun {
+        CheckRun {
+            id: Uuid::new_v4(),
+            repo_id,
+            sha: sha.clone(),
+            context,
+            status: CheckStatus::Completed,
+            conclusion: Some(CheckConclusion::Success),
+            details,
+            target_url: None,
+            annotations: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    fn contract_for(context: &str, command: Option<&str>) -> spec::ScenarioVerification {
+        spec::ScenarioVerification {
+            context: context.to_string(),
+            command: command.map(str::to_string),
+            required: true,
+        }
     }
 
     #[test]
