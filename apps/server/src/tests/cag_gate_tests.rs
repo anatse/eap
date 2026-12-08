@@ -558,6 +558,116 @@ async fn only_the_substantive_authorization_lifts_a_removed_obligation() {
     assert_eq!(trace.3, head.to_string());
 }
 
+/// CAG task 4.1 (REQ-CAG-008, design D9): the candidate-aware source changes ONLY where the
+/// required scenarios come from — every other gate input keeps its own reason in the same
+/// decision. A failing `agent/validate`, an open linked task and the candidate's missing
+/// evidence all block the one real decision together.
+#[tokio::test]
+async fn the_candidate_gate_leaves_every_other_merge_gate_reason_in_place() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let state = test_state_real_db(repo_root.path()).await;
+    let pool = state.db_pool.clone();
+    let org_id = common::OrgId::generate();
+    state.organizations.create_organization(
+        org_id,
+        None,
+        "CAG Regression",
+        common::OrgSlug::new(format!("cag_regr_{}", Uuid::new_v4().simple())).unwrap(),
+    ).await.unwrap();
+    let repo_id = create_repo_in_org(&state, org_id, &format!("cag-regr-{}", Uuid::new_v4().simple())).await;
+    seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+    let main = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "main").await.unwrap();
+
+    let slug = format!("regr-gate-{}", Uuid::new_v4().simple());
+    let delta = format!(
+        "## ADDED Requirements\n\n### Requirement: Regression gate\n<!-- id: REQ-CAG-REGR-001 -->\nThe platform MUST keep every other gate beside the candidate source.\n\n#### Scenario: Candidate evidence missing\n<!-- acceptance: required -->\n- **WHEN** the candidate carries a required scenario\n- **THEN** its evidence is demanded\n"
+    );
+    let tree = state.git_backend.write_tree_with_files(
+        repo_id,
+        main.clone(),
+        &[git::FileOp::Write {
+            path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md"),
+            mode: git::FileMode::Regular,
+            content: delta.as_bytes().to_vec(),
+        }],
+    ).await.unwrap();
+    let head = state.git_backend.create_commit(
+        repo_id,
+        tree,
+        std::slice::from_ref(&main),
+        git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+        "candidate",
+    ).await.unwrap();
+    let head = common::Oid::new(head.to_string()).unwrap();
+    state.git_backend.update_ref(repo_id, "refs/heads/agent/regr", common::Oid::new("0".repeat(40)).unwrap(), head.clone()).await.unwrap();
+    let mr_id = Uuid::new_v4();
+    state.merge_requests.create(mr_id, repo_id, "main", repo_id, "agent/regr", "CAG regression", "", "cag-agent", false, None).await.unwrap();
+
+    let system_id = common::OrgId::new(Uuid::new_v4());
+    sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+        .bind(system_id.as_uuid())
+        .bind(format!("cag-system-{}", system_id.as_uuid()))
+        .bind(format!("cag_sys_{}", &system_id.as_uuid().simple().to_string()[..16]))
+        .execute(&pool).await.unwrap();
+    let spec_change_id = Uuid::new_v4();
+    let repository_change_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+        .bind(repo_id.as_uuid()).bind(system_id.as_uuid()).bind(head.to_string())
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, $4, $5)")
+        .bind(spec_change_id).bind(system_id.as_uuid()).bind(repo_id.as_uuid()).bind(&slug).bind(head.to_string())
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'IN_PROGRESS')")
+        .bind(repository_change_id).bind(spec_change_id).bind(repo_id.as_uuid())
+        .execute(&pool).await.unwrap();
+    // The linked task is open AND tied to this merge request: its own gate reason.
+    let agent_task_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, status, repository_change_id, merge_request_id) VALUES ($1, $2, 'CAG regression fixture', 'cag-agent', 'in_progress', $3, $4)")
+        .bind(agent_task_id).bind(repo_id.as_uuid()).bind(repository_change_id).bind(mr_id)
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, merge_request_id) VALUES ($1, 'cag-agent', 'agent', 'open_merge_request', $2, $3, $4, $5)")
+        .bind(repo_id.as_uuid()).bind(mr_id.to_string()).bind(repository_change_id).bind(agent_task_id).bind(mr_id)
+        .execute(&pool).await.unwrap();
+
+    // A failed required `agent/validate` on the exact head: the other check gate's reason.
+    state.check_runs.upsert_check_run(
+        repo_id,
+        &head,
+        "agent/validate",
+        metadata::CheckStatus::Completed,
+        Some(metadata::CheckConclusion::Failure),
+        serde_json::json!({}),
+        None,
+        &[],
+    ).await.unwrap();
+
+    let mr = state.merge_requests.get(mr_id).await.unwrap();
+    let decision = crate::merge_requests::evaluate_merge_gate_for(&state, &mr).await.unwrap();
+    assert!(!decision.allowed, "{:?}", decision.reasons);
+    // The candidate-aware source: the candidate tree's scenario blocks (without a verify
+    // contract it names the missing verification; with one, the missing evidence).
+    assert!(
+        decision.reasons.iter().any(|reason| reason.contains("Candidate evidence missing") && (reason.contains("acceptance evidence") || reason.contains("missing verification"))),
+        "{:?}",
+        decision.reasons
+    );
+    // Every other gate keeps its own reason in the same decision — none was replaced. The
+    // failed `agent/validate` check surfaces as the aggregate's failing-check reason.
+    assert!(
+        decision.reasons.iter().any(|reason| reason.contains("required check") && reason.contains("failing")),
+        "{:?}",
+        decision.reasons
+    );
+    assert!(
+        decision
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("linked task not yet closed") && reason.contains("CAG regression fixture")),
+        "{:?}",
+        decision.reasons
+    );
+}
+
 /// CAG task 3.3 (REQ-CAG-007, design D8): an unparseable candidate tree is an explicit
 /// fail-closed blocker — never a silent fallback to the accepted projection.
 #[tokio::test]
