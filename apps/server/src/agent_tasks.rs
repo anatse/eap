@@ -864,6 +864,34 @@ pub async fn release_change_execution(
     }
 }
 
+/// SDEL L4 (REQ-SDEL-004/005): re-hold a whole repository change, stronger than any task-level release. A task-specific
+/// hold survives both directions; the change hold does not rewrite individual task rows. Person-only, like release.
+// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn hold_change_execution(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, change_id)): Path<(Uuid, Uuid)>,
+    request: Option<Json<ExecutionReleaseRequest>>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if crate::agent_runs::token_kind(&state, &headers).await == "agent" {
+        return (StatusCode::FORBIDDEN, "only a person may hold execution").into_response();
+    }
+    let reason = request.and_then(|Json(r)| r.reason).unwrap_or_else(|| "owner execution hold".to_owned());
+    match state.agent_tasks.hold_execution_for_change(change_id, repo_id, &claims.subject, &reason).await {
+        Ok(held_tasks) => Json(serde_json::json!({
+            "repository_change_id": change_id,
+            "held_tasks": held_tasks,
+        })).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
 /// `POST /repos/{id}/tasks/{task_id}/complete` -- `write`. Same
 /// claimant restriction as [`release_task`].
 pub async fn complete_task(State(state): State<AppState>, headers: HeaderMap, Path((id, task_id)): Path<(Uuid, Uuid)>) -> Response {

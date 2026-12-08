@@ -7,6 +7,7 @@ import { CheckpointsTab, ConversationTab, Id, MergeTab, RunsTab, StatusChip, Sta
 import { countBy, describeCounts, shortId, splitTasks } from "@/components/change/changeSummary";
 import { ProcessCard } from "@/components/change/ProcessCard";
 import { ReleaseExplanationCard } from "@/components/change/ReleaseExplanationCard";
+import { ExecutionControlCard } from "@/components/change/ExecutionControlCard";
 import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -72,6 +73,8 @@ export function RepoChangeViewPage() {
     const timer = window.setInterval(() => void listProductProcessExecutions(repoId, changeId).then(setExecutions).catch((reason: unknown) => setProcessMessage(String(reason))), 1500);
     return () => window.clearInterval(timer);
   }, [repoId, changeId, executions]);
+
+  const refreshView = () => void getChangeView(repoId, changeId).then(setView).catch((reason: unknown) => setError(String(reason)));
 
   if (error) {
     return <main className="mx-auto max-w-5xl p-6"><Alert variant="destructive"><AlertTitle>Не удалось загрузить change</AlertTitle><AlertDescription>{error}</AlertDescription></Alert></main>;
@@ -255,6 +258,7 @@ export function RepoChangeViewPage() {
               message={processMessage}
             />
             <ReleaseExplanationCard repoId={repoId} changeId={changeId} />
+            <ExecutionControlCard repoId={repoId} changeId={changeId} view={view} onRefresh={refreshView} />
             <Card className="gap-3 p-4" data-testid="tasks-preview">
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold">{t("change_view.tab_tasks")}</h2>

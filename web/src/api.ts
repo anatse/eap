@@ -1617,6 +1617,32 @@ export const cancelTask = (repoId: string, taskId: string) => taskAction(repoId,
 /// REQ-ACI-017: a person returns a task stopped for decomposition or clarification to the queue; agent tokens are refused.
 export const reopenTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "reopen");
 
+/// SDEL L4 (REQ-SDEL-005): durable task-level execution release, separate from `releaseTask` (which frees a claim).
+export async function releaseTaskExecution(repoId: string, taskId: string, reason?: string): Promise<AgentTaskInfo> {
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/execution-release`, "POST", { reason });
+  await expectOk(res, "POST task execution release");
+  return (await res.json()) as AgentTaskInfo;
+}
+
+/// SDEL L4 (REQ-SDEL-004): a task-specific execution hold that a change release does not clear.
+export async function holdTaskExecution(repoId: string, taskId: string, reason?: string): Promise<AgentTaskInfo> {
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/execution-hold`, "POST", { reason });
+  await expectOk(res, "POST task execution hold");
+  return (await res.json()) as AgentTaskInfo;
+}
+
+/// SDEL L4 (REQ-SDEL-005): release every held task of a change; person-only.
+export async function releaseChangeExecution(repoId: string, changeId: string, reason?: string): Promise<{ repository_change_id: string; released_tasks: number }> {
+  const res = await apiMutate(`/repos/${repoId}/repository-changes/${changeId}/execution-release`, "POST", { reason });
+  return (await expectOk(res, "POST change execution release")).json() as Promise<{ repository_change_id: string; released_tasks: number }>;
+}
+
+/// SDEL L4 (REQ-SDEL-004): re-hold a whole change; person-only.
+export async function holdChangeExecution(repoId: string, changeId: string, reason?: string): Promise<{ repository_change_id: string; held_tasks: number }> {
+  const res = await apiMutate(`/repos/${repoId}/repository-changes/${changeId}/execution-hold`, "POST", { reason });
+  return (await expectOk(res, "POST change execution hold")).json() as Promise<{ repository_change_id: string; held_tasks: number }>;
+}
+
 /// REQ-ACI-029: "continue now" for a task whose chain waits for a model limit -- its waiting retries become due at once and
 /// the pause of their deployment is lifted. A person only: an agent token gets 403. No attempt is spent.
 ///
@@ -2666,7 +2692,12 @@ export interface ChangeViewInfo {
   spec_change_id: string | null;
   kind: string;
   status: string;
-  tasks: Array<{ id: string; title: string; status: string; claimed_by: string | null; merge_request_id: string | null; description: string; blocked_reason: string | null; product_process_execution_id: string | null }>;
+  /// SDEL L4 (REQ-SDEL-004/005): durable change-level execution state and who/when/why.
+  execution_release: string;
+  execution_release_at: string | null;
+  execution_release_by: string | null;
+  execution_release_reason: string | null;
+  tasks: Array<{ id: string; title: string; status: string; claimed_by: string | null; merge_request_id: string | null; description: string; blocked_reason: string | null; product_process_execution_id: string | null; execution_release: string; effective_execution_release: string }>;
   task_dependencies: Array<{ blocked_task_id: string; blocking_task_id: string; blocking_status: string }>;
   runs: Array<{ id: string; agent_task_id: string | null; parent_run_id: string | null; status: string; harness: string; model_id: string | null; input_tokens: number | null; output_tokens: number | null; reported_cost_micros: number | null; usage_source: string | null }>;
   artifacts: Array<{ id: string; agent_task_id: string | null; commit_sha: string | null; merge_request_id: string | null; action: string }>;
