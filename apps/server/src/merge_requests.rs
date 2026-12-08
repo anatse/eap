@@ -170,6 +170,7 @@ pub struct MergeRequestResponse {
     pub title: String,
     pub description: String,
     pub tags: Vec<String>,
+    pub change_intent: Option<String>,
     pub author_subject: String,
     pub status: &'static str,
     pub is_draft: bool,
@@ -192,6 +193,7 @@ impl From<MergeRequest> for MergeRequestResponse {
             title: mr.title,
             description: mr.description,
             tags: mr.tags,
+            change_intent: mr.change_intent,
             author_subject: mr.author_subject,
             status: mr.status.as_str(),
             is_draft: mr.is_draft,
@@ -383,6 +385,8 @@ pub struct CreateMergeRequestRequest {
     pub description: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub change_intent: Option<String>,
     #[serde(default)]
     pub draft: bool,
     /// When set, `target_branch` above is ignored and computed instead
@@ -682,6 +686,11 @@ pub async fn create_merge_request(
         Err(e) => return error_response(e),
     };
 
+    let change_intent = req.change_intent.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    if change_intent.is_some_and(|value| value.len() > 128) {
+        return error_response(Error::InvalidInput("change_intent must be at most 128 bytes".to_owned()));
+    }
+
     match state
         .merge_requests
         .create_with_tags(
@@ -696,6 +705,7 @@ pub async fn create_merge_request(
             req.draft,
             req.stacked_on_mr_id,
             &req.tags,
+            change_intent,
         )
         .await
     {
