@@ -2812,7 +2812,7 @@ impl SpecStore {
                     // to the stable token it was later given.
                     let provisional = crate::scenario_identity::provisional_scenario_id(requirement.id.as_str(), &scenario.name);
                     if !scenario.id.is_empty() && scenario.id != provisional {
-                        sqlx::query("INSERT INTO spec_scenario_allocation (repo_id, provisional, allocated) VALUES ($1, $2, $3) ON CONFLICT (repo_id, provisional) DO UPDATE SET allocated = EXCLUDED.allocated")
+                        sqlx::query("INSERT INTO spec_scenario_allocation (repo_id, provisional, allocated) VALUES ($1, $2, $3) ON CONFLICT (repo_id, provisional) DO NOTHING")
                             .bind(repo_id.as_uuid())
                             .bind(&provisional)
                             .bind(&scenario.id)
