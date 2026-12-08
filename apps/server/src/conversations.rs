@@ -1804,6 +1804,7 @@ mod tests {
                 design: &text("/design.md"),
                 tasks: &text("/tasks.md"),
                 specs: &specs,
+                change: "",
             },
             &|_| true,
         );
