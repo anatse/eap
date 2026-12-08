@@ -30,7 +30,9 @@
 
 use common::{Oid, RepoId, Result};
 use git::GitBackend;
-use metadata::{BranchProtectionRepository, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus};
+use metadata::{
+    BranchProtectionRepository, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus,
+};
 use serde::Serialize;
 use sqlx::PgPool;
 use std::collections::BTreeSet;
@@ -93,13 +95,20 @@ fn scenario_identity(
     verifications: &[spec::ScenarioVerification],
 ) -> (String, String) {
     let allocation = spec::scenario_identity::ScenarioAllocation::default();
-    let id = spec::scenario_identity::canonical_scenario_id(requirement, &scenario.name, &scenario.text, &allocation);
+    let id = spec::scenario_identity::canonical_scenario_id(
+        requirement,
+        &scenario.name,
+        &scenario.text,
+        &allocation,
+    );
     let fingerprints: Vec<spec::scenario_identity::FingerprintVerification> = verifications
         .iter()
-        .map(|verification| spec::scenario_identity::FingerprintVerification {
-            context: verification.context.clone(),
-            command: verification.command.clone(),
-        })
+        .map(
+            |verification| spec::scenario_identity::FingerprintVerification {
+                context: verification.context.clone(),
+                command: verification.command.clone(),
+            },
+        )
         .collect();
     let fingerprint = spec::scenario_identity::scenario_fingerprint(
         requirement,
@@ -144,7 +153,9 @@ fn scenario_evidence_state(check: Option<&CheckRun>) -> &'static str {
 /// require `spec/traceability`; once that context is required, publishing a
 /// failure is what makes the existing Merge Gate enforce the evidence.
 fn scenario_evidence_blocks_merge_gate(evidence: &[ScenarioEvidence]) -> bool {
-    evidence.iter().any(|item| item.required && item.state != "passed")
+    evidence
+        .iter()
+        .any(|item| item.required && item.state != "passed")
 }
 
 fn build_scenario_evidence(
@@ -156,18 +167,41 @@ fn build_scenario_evidence(
     checks: &[CheckRun],
     historical_checks: &[CheckRun],
 ) -> ScenarioEvidence {
-    let scenario_key = spec::scenario_key(requirement, requirement_text, &scenario.name, &scenario.text);
-    let (canonical_scenario_id, scenario_fingerprint) = scenario_identity(requirement, scenario, all_verifications);
+    let scenario_key = spec::scenario_key(
+        requirement,
+        requirement_text,
+        &scenario.name,
+        &scenario.text,
+    );
+    let (canonical_scenario_id, scenario_fingerprint) =
+        scenario_identity(requirement, scenario, all_verifications);
     let context = format!("acceptance/{scenario_key}/{}", verification.context);
-    let check = checks
-        .iter()
-        .find(|run| run.context == context);
+    let check = checks.iter().find(|run| run.context == context);
     let valid_runner_evidence = check.is_some_and(|run| {
-        run.details.get("implementation_sha").and_then(serde_json::Value::as_str) == Some(run.sha.as_str())
-            && run.details.get("requirement_id").and_then(serde_json::Value::as_str) == Some(requirement)
-            && run.details.get("scenario_key").and_then(serde_json::Value::as_str) == Some(scenario_key.as_str())
-            && run.details.get("verification_context").and_then(serde_json::Value::as_str) == Some(verification.context.as_str())
-            && run.details.get("task_id").and_then(serde_json::Value::as_str).is_some_and(|value| !value.is_empty())
+        run.details
+            .get("implementation_sha")
+            .and_then(serde_json::Value::as_str)
+            == Some(run.sha.as_str())
+            && run
+                .details
+                .get("requirement_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(requirement)
+            && run
+                .details
+                .get("scenario_key")
+                .and_then(serde_json::Value::as_str)
+                == Some(scenario_key.as_str())
+            && run
+                .details
+                .get("verification_context")
+                .and_then(serde_json::Value::as_str)
+                == Some(verification.context.as_str())
+            && run
+                .details
+                .get("task_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| !value.is_empty())
     });
     let state = if check.is_some_and(|run| run.status != CheckStatus::Completed) {
         "pending"
@@ -214,8 +248,8 @@ pub async fn required_scenario_blockers(
 ) -> Result<Vec<String>> {
     // Which changes this MR carries: the provenance join stays the *identity* source
     // (slug + spec_change), while the *content* always comes from the candidate tree.
-    let slugs: Vec<(String, Uuid)> = sqlx::query_as(
-        "SELECT DISTINCT sc.slug, sc.id \
+    let slugs: Vec<(String, Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT DISTINCT sc.slug, sc.id, sc.created_from_sha \
          FROM agent_provenance ap \
          JOIN repository_change rc ON rc.id = ap.repository_change_id \
          JOIN spec_change sc ON sc.id = rc.spec_change_id \
@@ -226,21 +260,24 @@ pub async fn required_scenario_blockers(
     .bind(repo_id.as_uuid())
     .fetch_all(db_pool)
     .await
-    .map_err(|e| common::Error::Other(format!("failed to load the changes pinned to MR {mr_id}: {e}")))?;
+    .map_err(|e| {
+        common::Error::Other(format!(
+            "failed to load the changes pinned to MR {mr_id}: {e}"
+        ))
+    })?;
 
     // Design D1: pin the target base once, before any candidate read. Unresolvable is a
     // fail-closed blocker (design D8), never a silent pass.
-    let target_base_sha = match git_backend
-        .list_refs(repo_id)
-        .await
-        .ok()
-        .and_then(|refs| {
-            refs.into_iter()
-                .find(|reference| reference.name == format!("refs/heads/{target_branch}"))
-                .map(|reference| reference.target)
-        }) {
-        Some(tip) => match git_backend.merge_base(repo_id, tip, sha.clone(), None).await {
-            Ok(base) => Some(base),
+    let target_base_sha = match git_backend.list_refs(repo_id).await.ok().and_then(|refs| {
+        refs.into_iter()
+            .find(|reference| reference.name == format!("refs/heads/{target_branch}"))
+            .map(|reference| reference.target)
+    }) {
+        Some(tip) => match git_backend
+            .merge_base(repo_id, tip, sha.clone(), None)
+            .await
+        {
+            Ok(base) => base,
             Err(error) => {
                 return Ok(vec![format!(
                     "candidate baseline cannot be pinned: merge base of target branch {target_branch:?} with head {sha} is unresolvable (fail-closed): {error}"
@@ -253,58 +290,33 @@ pub async fn required_scenario_blockers(
             )]);
         }
     };
-    // Task 2.2 replaces this pin with the amendment/new-change baseline resolution; Stage A
-    // task 2.1 only fixes the pin itself.
-    let _baseline_sha = target_base_sha;
+    // The pinned target base IS the baseline for a new change (design D2); an amendment
+    // resolves its own accepted snapshot instead.
 
     let current = check_runs.list_check_runs(repo_id, sha).await?;
-    let history = check_runs.list_check_runs_by_context_prefix(repo_id, "acceptance/").await?;
+    let history = check_runs
+        .list_check_runs_by_context_prefix(repo_id, "acceptance/")
+        .await?;
     let mut blockers = Vec::new();
-    for (slug, _spec_change_id) in slugs {
+    for (slug, spec_change_id, created_from_sha) in slugs {
         // Read the candidate deltas for this slug from the tree at the pinned head. Any
         // read/parse failure is an explicit blocker: the gate never falls back to the
         // DB projection (that fallback is exactly what it exists to remove).
-        let specs_dir = format!("{CHANGES_DIR}/{slug}/specs");
-        let entries = match git_backend.list_tree(repo_id, sha.clone(), &specs_dir).await {
-            Ok(entries) => entries.unwrap_or_default(),
-            Err(error) => {
-                blockers.push(format!(
-                    "candidate tree {specs_dir:?} unreadable at pinned head {sha} (fail-closed): {error}"
-                ));
+        let deltas = match read_change_deltas(git_backend, repo_id, sha, &slug).await {
+            Ok(deltas) => deltas,
+            Err(message) => {
+                blockers.push(message);
                 continue;
             }
         };
-        let mut deltas = Vec::new();
-        for entry in entries.iter().filter(|entry| entry.is_dir) {
-            let path = format!("{specs_dir}/{}/spec.md", entry.name);
-            let bytes = match git_backend.read_blob_at_path(repo_id, sha.clone(), &path).await {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => continue, // a capability directory without spec.md gates on nothing
-                Err(error) => {
-                    blockers.push(format!(
-                        "candidate delta {path:?} unreadable at pinned head {sha} (fail-closed): {error}"
-                    ));
-                    continue;
-                }
-            };
-            let content = match String::from_utf8(bytes) {
-                Ok(content) => content,
-                Err(_) => {
-                    blockers.push(format!(
-                        "candidate delta {path:?} is not valid UTF-8 at pinned head {sha} (fail-closed)"
-                    ));
-                    continue;
-                }
-            };
-            match spec::parse_delta_file(&entry.name, &content) {
-                Ok((rows, _findings)) => deltas.extend(rows),
-                Err(error) => blockers.push(format!(
-                    "candidate delta {path:?} unparseable at pinned head {sha} (fail-closed): {error}"
-                )),
-            }
-        }
 
-        for delta in deltas.iter().filter(|delta| delta.operation != spec::ChangeOperation::Removed) {
+        // The candidate's own scenario set, as (canonical id, required) pairs: what the
+        // obligations below are compared against.
+        let mut candidate_requirements = Vec::new();
+        for delta in deltas
+            .iter()
+            .filter(|delta| delta.operation != spec::ChangeOperation::Removed)
+        {
             let document = format!(
                 "## Requirements\n### Requirement: {}\n<!-- id: {} -->\n{}\n",
                 delta.name, delta.requirement_key, delta.text
@@ -315,35 +327,261 @@ pub async fn required_scenario_blockers(
                     delta.requirement_key
                 ))
             })?;
-            for req in parsed.requirements {
-                for scenario in req.scenarios {
-                    if !spec::scenario_requires_verification(&scenario.text) {
-                        continue;
-                    }
-                    let verifications = spec::scenario_verifications(&scenario.text);
-                    if verifications.is_empty() {
-                        blockers.push(format!("required scenario {:?} ({}) has missing verification", scenario.name, delta.requirement_key));
-                        continue;
-                    }
-                    for verification in verifications.iter().filter(|item| item.required) {
-                        let evidence = build_scenario_evidence(
-                            &delta.requirement_key,
-                            &req.text,
-                            &scenario,
-                            verification,
-                            &verifications,
-                            &current,
-                            &history,
-                        );
-                        if evidence.state != "passed" {
-                            blockers.push(format!("required scenario {:?} ({}) acceptance evidence is {}", scenario.name, delta.requirement_key, evidence.state));
+            candidate_requirements.extend(parsed.requirements);
+        }
+        let candidate_scenarios: Vec<(String, bool)> = candidate_requirements
+            .iter()
+            .flat_map(|req| {
+                req.scenarios.iter().map(|scenario| {
+                    (
+                        scenario.id.clone(),
+                        spec::scenario_requires_verification(&scenario.text),
+                    )
+                })
+            })
+            .collect();
+
+        // ---- Baseline (design D2, REQ-CAG-002) ----
+        // An amendment (one accepted snapshot of this change in this repository) is held
+        // against its own accepted tree; a new change against the accepted projection at
+        // the pinned target base, plus the accepted obligations of every requirement the
+        // candidate MODIFIES or REMOVES. Ambiguous or unresolvable is fail-closed.
+        let snapshot_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM spec_change_snapshot WHERE spec_change_id = $1 AND repo_id = $2",
+        )
+        .bind(spec_change_id)
+        .bind(repo_id.as_uuid())
+        .fetch_one(db_pool)
+        .await
+        .map_err(|e| {
+            common::Error::Other(format!(
+                "failed to load accepted snapshots of change {slug:?}: {e}"
+            ))
+        })?;
+        // (requirement id, scenario name, scenario text) of every required scenario the
+        // accepted state carries — what the candidate must not silently drop or downgrade.
+        let mut obligations: Vec<(String, String, String)> = Vec::new();
+        if snapshot_count > 1 {
+            blockers.push(format!(
+                "change {slug:?} has {snapshot_count} accepted snapshots in this repository — ambiguous amendment (fail-closed)"
+            ));
+        } else if snapshot_count == 1 {
+            let Some(created_from) = created_from_sha
+                .as_deref()
+                .filter(|value| !value.is_empty())
+            else {
+                blockers.push(format!(
+                    "change {slug:?} has an accepted snapshot but no created_from_sha to resolve it against (fail-closed)"
+                ));
+                continue;
+            };
+            match Oid::new(created_from.to_string()) {
+                    Ok(accepted_oid) => match read_change_deltas(git_backend, repo_id, &accepted_oid, &slug).await {
+                        Ok(accepted_deltas) => {
+                            for delta in accepted_deltas.iter().filter(|delta| delta.operation != spec::ChangeOperation::Removed) {
+                                collect_required_scenarios(&delta.requirement_key, &delta.text, &mut obligations);
+                            }
                         }
+                        Err(message) => blockers.push(message),
+                    },
+                    Err(error) => blockers.push(format!(
+                        "change {slug:?}'s accepted snapshot created_from_sha {created_from:?} does not resolve (fail-closed): {error}"
+                    )),
+                }
+        } else {
+            // New change: the accepted projection at the pinned target base is the baseline
+            // for every requirement the candidate MODIFIES or REMOVES.
+            let touched: std::collections::BTreeMap<&str, Vec<&str>> = deltas
+                .iter()
+                .filter(|delta| {
+                    matches!(
+                        delta.operation,
+                        spec::ChangeOperation::Modified | spec::ChangeOperation::Removed
+                    )
+                })
+                .fold(std::collections::BTreeMap::new(), |mut map, delta| {
+                    map.entry(delta.capability_key.as_str())
+                        .or_default()
+                        .push(delta.requirement_key.as_str());
+                    map
+                });
+            for (capability, requirement_ids) in touched {
+                match read_projection_requirements(
+                    git_backend,
+                    repo_id,
+                    &target_base_sha,
+                    capability,
+                )
+                .await
+                {
+                    Ok(requirements) => {
+                        for (requirement_id, scenarios) in requirements {
+                            if !requirement_ids.contains(&requirement_id.as_str()) {
+                                continue;
+                            }
+                            for scenario in scenarios {
+                                if spec::scenario_requires_verification(&scenario.text) {
+                                    obligations.push((
+                                        requirement_id.clone(),
+                                        scenario.name.clone(),
+                                        scenario.text.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(message) => blockers.push(message),
+                }
+            }
+        }
+        for (requirement_id, name, text) in obligations {
+            let allocation = spec::scenario_identity::ScenarioAllocation::default();
+            let canonical = spec::scenario_identity::canonical_scenario_id(
+                &requirement_id,
+                &name,
+                &text,
+                &allocation,
+            );
+            match candidate_scenarios.iter().find(|(id, _)| *id == canonical) {
+                None => blockers.push(format!(
+                    "accepted required scenario {:?} ({requirement_id}) is removed by the candidate; authorization REQ-CAG-006 required (fail-closed)",
+                    name
+                )),
+                Some((_, false)) => blockers.push(format!(
+                    "accepted required scenario {:?} ({requirement_id}) is downgraded to optional by the candidate; authorization REQ-CAG-006 required (fail-closed)",
+                    name
+                )),
+                Some((_, true)) => {}
+            }
+        }
+
+        // Evidence (task 2.1 behaviour unchanged): every candidate required scenario needs
+        // its acceptance evidence on the pinned head.
+        for req in &candidate_requirements {
+            for scenario in &req.scenarios {
+                if !spec::scenario_requires_verification(&scenario.text) {
+                    continue;
+                }
+                let verifications = spec::scenario_verifications(&scenario.text);
+                if verifications.is_empty() {
+                    blockers.push(format!(
+                        "required scenario {:?} ({}) has missing verification",
+                        scenario.name,
+                        req.id.as_str()
+                    ));
+                    continue;
+                }
+                for verification in verifications.iter().filter(|item| item.required) {
+                    let evidence = build_scenario_evidence(
+                        req.id.as_str(),
+                        &req.text,
+                        scenario,
+                        verification,
+                        &verifications,
+                        &current,
+                        &history,
+                    );
+                    if evidence.state != "passed" {
+                        blockers.push(format!(
+                            "required scenario {:?} ({}) acceptance evidence is {}",
+                            scenario.name,
+                            req.id.as_str(),
+                            evidence.state
+                        ));
                     }
                 }
             }
         }
     }
     Ok(blockers)
+}
+
+/// Reads and parses every delta file under `openspec/changes/<slug>/specs/` at `oid`.
+/// `Err` carries a fail-closed blocker message; the gate never falls back to the DB
+/// projection on a read or parse failure.
+async fn read_change_deltas(
+    git_backend: &dyn GitBackend,
+    repo_id: RepoId,
+    oid: &Oid,
+    slug: &str,
+) -> std::result::Result<Vec<spec::ChangeDelta>, String> {
+    let specs_dir = format!("{CHANGES_DIR}/{slug}/specs");
+    let entries = git_backend
+        .list_tree(repo_id, oid.clone(), &specs_dir)
+        .await
+        .map_err(|error| format!("candidate tree {specs_dir:?} unreadable at pinned head {oid} (fail-closed): {error}"))?
+        .unwrap_or_default();
+    let mut deltas = Vec::new();
+    for entry in entries.iter().filter(|entry| entry.is_dir) {
+        let path = format!("{specs_dir}/{}/spec.md", entry.name);
+        let bytes = git_backend
+            .read_blob_at_path(repo_id, oid.clone(), &path)
+            .await
+            .map_err(|error| format!("candidate delta {path:?} unreadable at pinned head {oid} (fail-closed): {error}"))?;
+        let Some(bytes) = bytes else { continue };
+        let content = String::from_utf8(bytes).map_err(|_| {
+            format!(
+                "candidate delta {path:?} is not valid UTF-8 at pinned head {oid} (fail-closed)"
+            )
+        })?;
+        let (rows, _findings) = spec::parse_delta_file(&entry.name, &content).map_err(|error| {
+            format!(
+                "candidate delta {path:?} unparseable at pinned head {oid} (fail-closed): {error}"
+            )
+        })?;
+        deltas.extend(rows);
+    }
+    Ok(deltas)
+}
+
+/// Reads the accepted projection's requirements (with their scenarios) for one capability
+/// from `openspec/specs/<capability>/spec.md` at `base`. A missing file is an empty set —
+/// there is no accepted requirement to hold — but a read or parse failure is fail-closed.
+async fn read_projection_requirements(
+    git_backend: &dyn GitBackend,
+    repo_id: RepoId,
+    base: &Oid,
+    capability: &str,
+) -> std::result::Result<Vec<(String, Vec<spec::Scenario>)>, String> {
+    let path = format!("openspec/specs/{capability}/spec.md");
+    let Some(bytes) = git_backend
+        .read_blob_at_path(repo_id, base.clone(), &path)
+        .await
+        .map_err(|error| format!("accepted projection {path:?} unreadable at pinned target base {base} (fail-closed): {error}"))?
+    else {
+        return Ok(Vec::new());
+    };
+    let content = String::from_utf8(bytes)
+        .map_err(|_| format!("accepted projection {path:?} is not valid UTF-8 at pinned target base {base} (fail-closed)"))?;
+    let parsed = spec::parse(capability, &content)
+        .map_err(|error| format!("accepted projection {path:?} unparseable at pinned target base {base} (fail-closed): {error}"))?;
+    Ok(parsed
+        .requirements
+        .into_iter()
+        .map(|req| (req.id.as_str().to_string(), req.scenarios))
+        .collect())
+}
+
+/// Collects a delta text's required scenarios (requirement id, scenario name, body) into
+/// `out`, for baseline obligation tracking.
+fn collect_required_scenarios(
+    requirement_id: &str,
+    requirement_text: &str,
+    out: &mut Vec<(String, String, String)>,
+) {
+    let document = format!(
+        "## Requirements\n### Requirement: placeholder\n<!-- id: {requirement_id} -->\n{requirement_text}\n"
+    );
+    let Ok(parsed) = spec::parse("baseline", &document) else {
+        return;
+    };
+    for req in parsed.requirements {
+        for scenario in req.scenarios {
+            if spec::scenario_requires_verification(&scenario.text) {
+                out.push((requirement_id.to_string(), scenario.name, scenario.text));
+            }
+        }
+    }
 }
 
 fn status_is_at_least(status: &str, threshold: &str) -> bool {
@@ -411,7 +649,10 @@ pub async fn run_and_publish(
 
     let mut changes = Vec::with_capacity(rows.len());
     let checks = deps.check_runs.list_check_runs(repo_id, sha).await?;
-    let historical_acceptance_checks = deps.check_runs.list_check_runs_by_context_prefix(repo_id, "acceptance/").await?;
+    let historical_acceptance_checks = deps
+        .check_runs
+        .list_check_runs_by_context_prefix(repo_id, "acceptance/")
+        .await?;
     for (repository_change_id, spec_change_id, slug, status) in rows {
         let requirements: Vec<(String, String)> = sqlx::query_as(
             "SELECT requirement_key, operation FROM spec_change_delta \
@@ -468,20 +709,29 @@ pub async fn run_and_publish(
         .map_err(|e| common::Error::Other(format!("failed to load scenario verification contracts for spec change {slug:?}: {e}")))?;
         let mut scenario_evidence = Vec::new();
         for (capability, requirement, name, text, _operation) in deltas {
-            let document = format!("## Requirements\n### Requirement: {name}\n<!-- id: {requirement} -->\n{text}\n");
+            let document = format!(
+                "## Requirements\n### Requirement: {name}\n<!-- id: {requirement} -->\n{text}\n"
+            );
             let Ok(parsed) = spec::parse(&capability, &document) else {
                 continue;
             };
             for req in parsed.requirements {
                 for scenario in req.scenarios {
                     let verifications = spec::scenario_verifications(&scenario.text);
-                    if spec::scenario_requires_verification(&scenario.text) && verifications.is_empty() {
+                    if spec::scenario_requires_verification(&scenario.text)
+                        && verifications.is_empty()
+                    {
                         let (canonical_scenario_id, scenario_fingerprint) =
                             scenario_identity(&requirement, &scenario, &verifications);
                         scenario_evidence.push(ScenarioEvidence {
                             requirement: requirement.clone(),
                             scenario: scenario.name.clone(),
-                            scenario_key: spec::scenario_key(&requirement, &req.text, &scenario.name, &scenario.text),
+                            scenario_key: spec::scenario_key(
+                                &requirement,
+                                &req.text,
+                                &scenario.name,
+                                &scenario.text,
+                            ),
                             canonical_scenario_id,
                             scenario_fingerprint,
                             required: true,
@@ -611,8 +861,11 @@ pub async fn run_and_publish(
     // context names are "required" for a given target branch.
     let rules = deps.branch_protection.list_effective_rules(repo_id).await?;
     let ref_name = format!("refs/heads/{branch}");
-    let context_is_required = metadata::matching_rule(&rules, &ref_name)
-        .is_some_and(|rule| rule.required_check_contexts.iter().any(|context| context == TRACEABILITY_CHECK_CONTEXT));
+    let context_is_required = metadata::matching_rule(&rules, &ref_name).is_some_and(|rule| {
+        rule.required_check_contexts
+            .iter()
+            .any(|context| context == TRACEABILITY_CHECK_CONTEXT)
+    });
     let scenario_evidence_blocks_merge_gate = scenario_evidence_incomplete && context_is_required;
     let details = serde_json::json!({
         "check": "spec-traceability",
@@ -665,7 +918,11 @@ mod tests {
 
     fn demo_scenario(name: &str, text: &str) -> spec::Scenario {
         let id = spec::scenario_identity::scenario_id("REQ-DEMO-001", name, text);
-        spec::Scenario { name: name.to_string(), text: text.to_string(), id }
+        spec::Scenario {
+            name: name.to_string(),
+            text: text.to_string(),
+            id,
+        }
     }
 
     fn change(status: &str, task_adopted: bool, artifact_recorded: bool) -> ChangeFacts {
@@ -703,7 +960,15 @@ mod tests {
             command: Some("cargo test".to_string()),
             required: false,
         };
-        let evidence = build_scenario_evidence("REQ-DEMO-001", "requirement", &demo_scenario("Build passes", "scenario"), &contract, std::slice::from_ref(&contract), &checks, &[]);
+        let evidence = build_scenario_evidence(
+            "REQ-DEMO-001",
+            "requirement",
+            &demo_scenario("Build passes", "scenario"),
+            &contract,
+            std::slice::from_ref(&contract),
+            &checks,
+            &[],
+        );
         assert_eq!(evidence.state, "missing");
         assert_eq!(evidence.command.as_deref(), Some("cargo test"));
         assert!(!scenario_evidence_blocks_merge_gate(&[evidence]));
@@ -748,15 +1013,32 @@ mod tests {
         let sha = Oid::new("2222222222222222222222222222222222222222".to_string()).unwrap();
         let key = spec::scenario_key("REQ-DEMO-001", "requirement", "Build passes", "scenario");
         let check = CheckRun {
-            id: Uuid::new_v4(), repo_id, sha,
+            id: Uuid::new_v4(),
+            repo_id,
+            sha,
             context: format!("acceptance/{key}/ci/build"),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Success),
             details: serde_json::json!({ "implementation_sha": "2222222222222222222222222222222222222222" }),
-            target_url: None, annotations: Vec::new(), created_at: chrono::Utc::now(), updated_at: chrono::Utc::now(),
+            target_url: None,
+            annotations: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
         };
-        let contract = spec::ScenarioVerification { context: "ci/build".to_string(), command: None, required: true };
-        let evidence = build_scenario_evidence("REQ-DEMO-001", "requirement", &demo_scenario("Build passes", "scenario"), &contract, std::slice::from_ref(&contract), &[check], &[]);
+        let contract = spec::ScenarioVerification {
+            context: "ci/build".to_string(),
+            command: None,
+            required: true,
+        };
+        let evidence = build_scenario_evidence(
+            "REQ-DEMO-001",
+            "requirement",
+            &demo_scenario("Build passes", "scenario"),
+            &contract,
+            std::slice::from_ref(&contract),
+            &[check],
+            &[],
+        );
         assert_eq!(evidence.state, "failed");
         assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
     }
@@ -765,17 +1047,34 @@ mod tests {
     fn evidence_only_on_another_sha_is_stale() {
         let repo_id = RepoId::new(Uuid::new_v4());
         let old_sha = Oid::new("3333333333333333333333333333333333333333".to_string()).unwrap();
-        let contract = spec::ScenarioVerification { context: "ci/build".to_string(), command: None, required: true };
+        let contract = spec::ScenarioVerification {
+            context: "ci/build".to_string(),
+            command: None,
+            required: true,
+        };
         let key = spec::scenario_key("REQ-DEMO-001", "requirement", "Build passes", "scenario");
         let historic = CheckRun {
-            id: Uuid::new_v4(), repo_id, sha: old_sha,
+            id: Uuid::new_v4(),
+            repo_id,
+            sha: old_sha,
             context: format!("acceptance/{key}/ci/build"),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Success),
-            details: serde_json::json!({}), target_url: None, annotations: Vec::new(),
-            created_at: chrono::Utc::now(), updated_at: chrono::Utc::now(),
+            details: serde_json::json!({}),
+            target_url: None,
+            annotations: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
         };
-        let evidence = build_scenario_evidence("REQ-DEMO-001", "requirement", &demo_scenario("Build passes", "scenario"), &contract, std::slice::from_ref(&contract), &[], &[historic]);
+        let evidence = build_scenario_evidence(
+            "REQ-DEMO-001",
+            "requirement",
+            &demo_scenario("Build passes", "scenario"),
+            &contract,
+            std::slice::from_ref(&contract),
+            &[],
+            &[historic],
+        );
         assert_eq!(evidence.state, "stale");
         assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
     }
@@ -792,7 +1091,9 @@ mod tests {
         let verification_context = "ci/build";
         let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
         let check = CheckRun {
-            id: Uuid::new_v4(), repo_id, sha,
+            id: Uuid::new_v4(),
+            repo_id,
+            sha,
             context: format!("acceptance/{key}/{verification_context}"),
             status: CheckStatus::Completed,
             conclusion: Some(CheckConclusion::Success),
@@ -803,10 +1104,25 @@ mod tests {
                 "verification_context": verification_context,
                 "task_id": "test-build"
             }),
-            target_url: None, annotations: Vec::new(), created_at: chrono::Utc::now(), updated_at: chrono::Utc::now(),
+            target_url: None,
+            annotations: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
         };
-        let contract = spec::ScenarioVerification { context: verification_context.to_string(), command: None, required: true };
-        let evidence = build_scenario_evidence(requirement, requirement_text, &demo_scenario(scenario_name, scenario_text), &contract, std::slice::from_ref(&contract), &[check], &[]);
+        let contract = spec::ScenarioVerification {
+            context: verification_context.to_string(),
+            command: None,
+            required: true,
+        };
+        let evidence = build_scenario_evidence(
+            requirement,
+            requirement_text,
+            &demo_scenario(scenario_name, scenario_text),
+            &contract,
+            std::slice::from_ref(&contract),
+            &[check],
+            &[],
+        );
         assert_eq!(evidence.state, "passed");
         assert!(!scenario_evidence_blocks_merge_gate(&[evidence]));
     }

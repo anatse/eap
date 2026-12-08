@@ -15,40 +15,85 @@ async fn required_scenario_blockers_read_the_candidate_tree_at_the_pinned_head()
     let state = test_state_real_db(repo_root.path()).await;
     let pool = state.db_pool.clone();
     let org_id = common::OrgId::generate();
-    state.organizations.create_organization(
+    state
+        .organizations
+        .create_organization(
+            org_id,
+            None,
+            "CAG Gate",
+            common::OrgSlug::new(format!("cag_gate_{}", Uuid::new_v4().simple())).unwrap(),
+        )
+        .await
+        .unwrap();
+    let repo_id = create_repo_in_org(
+        &state,
         org_id,
-        None,
-        "CAG Gate",
-        common::OrgSlug::new(format!("cag_gate_{}", Uuid::new_v4().simple())).unwrap(),
-    ).await.unwrap();
-    let repo_id = create_repo_in_org(&state, org_id, &format!("cag-gate-{}", Uuid::new_v4().simple())).await;
+        &format!("cag-gate-{}", Uuid::new_v4().simple()),
+    )
+    .await;
     seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
-    let main = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "main").await.unwrap();
+    let main =
+        crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "main")
+            .await
+            .unwrap();
 
     let slug = format!("cand-gate-{}", Uuid::new_v4().simple());
-    let delta = format!(
-        "## ADDED Requirements\n\n### Requirement: Candidate gate\n<!-- id: REQ-CAG-GATE-001 -->\nThe platform MUST evaluate required scenarios from the candidate tree.\n\n#### Scenario: Candidate only\n<!-- acceptance: required -->\n- **WHEN** the candidate tree carries a required scenario\n- **THEN** the gate demands its evidence\n"
-    );
-    let tree = state.git_backend.write_tree_with_files(
-        repo_id,
-        main.clone(),
-        &[git::FileOp::Write {
-            path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md"),
-            mode: git::FileMode::Regular,
-            content: delta.into_bytes(),
-        }],
-    ).await.unwrap();
-    let head = state.git_backend.create_commit(
-        repo_id,
-        tree,
-        std::slice::from_ref(&main),
-        git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
-        "candidate",
-    ).await.unwrap();
+    let delta = "## ADDED Requirements\n\n### Requirement: Candidate gate\n<!-- id: REQ-CAG-GATE-001 -->\nThe platform MUST evaluate required scenarios from the candidate tree.\n\n#### Scenario: Candidate only\n<!-- acceptance: required -->\n- **WHEN** the candidate tree carries a required scenario\n- **THEN** the gate demands its evidence\n".to_string();
+    let tree = state
+        .git_backend
+        .write_tree_with_files(
+            repo_id,
+            main.clone(),
+            &[git::FileOp::Write {
+                path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md"),
+                mode: git::FileMode::Regular,
+                content: delta.as_bytes().to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+    let head = state
+        .git_backend
+        .create_commit(
+            repo_id,
+            tree,
+            std::slice::from_ref(&main),
+            git::Signature {
+                name: "C".to_owned(),
+                email: "c@example.invalid".to_owned(),
+            },
+            "candidate",
+        )
+        .await
+        .unwrap();
     let head = common::Oid::new(head.to_string()).unwrap();
-    state.git_backend.update_ref(repo_id, "refs/heads/agent/cand", common::Oid::new("0".repeat(40)).unwrap(), head.clone()).await.unwrap();
+    state
+        .git_backend
+        .update_ref(
+            repo_id,
+            "refs/heads/agent/cand",
+            common::Oid::new("0".repeat(40)).unwrap(),
+            head.clone(),
+        )
+        .await
+        .unwrap();
     let mr_id = Uuid::new_v4();
-    state.merge_requests.create(mr_id, repo_id, "main", repo_id, "agent/cand", "CAG candidate", "", "cag-agent", false, None).await.unwrap();
+    state
+        .merge_requests
+        .create(
+            mr_id,
+            repo_id,
+            "main",
+            repo_id,
+            "agent/cand",
+            "CAG candidate",
+            "",
+            "cag-agent",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
 
     // The SDEL bootstrap case: provenance ties the MR to an adopted repository change
     // whose delta projection is empty — the change was never imported to the default
@@ -95,39 +140,446 @@ async fn required_scenario_blockers_read_the_candidate_tree_at_the_pinned_head()
                 repo_id,
                 &sha,
                 target_branch,
-            ).await.unwrap()
+            )
+            .await
+            .unwrap()
         }
     };
     let pinned = blockers(head.clone(), "main").await;
-    let candidate_only = pinned.iter().find(|b| b.contains("Candidate only")).expect("the candidate tree's required scenario must gate even without a DB projection");
-    assert!(candidate_only.contains("REQ-CAG-GATE-001"), "{candidate_only}");
-    assert!(!pinned.iter().any(|b| b.contains("Ghost")), "a DB-only delta the candidate tree does not carry must not gate: {pinned:?}");
+    let candidate_only = pinned
+        .iter()
+        .find(|b| b.contains("Candidate only"))
+        .expect("the candidate tree's required scenario must gate even without a DB projection");
+    assert!(
+        candidate_only.contains("REQ-CAG-GATE-001"),
+        "{candidate_only}"
+    );
+    assert!(
+        !pinned.iter().any(|b| b.contains("Ghost")),
+        "a DB-only delta the candidate tree does not carry must not gate: {pinned:?}"
+    );
 
     // Pinning (D1): the evaluation reads exact SHAs. Moving the branch does not
     // retroactively change the pinned result; a new head is a new evaluation.
-    let tree = state.git_backend.write_tree_with_files(
-        repo_id,
-        head.clone(),
-        &[git::FileOp::Delete { path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md") }],
-    ).await.unwrap();
-    let next = state.git_backend.create_commit(
-        repo_id,
-        tree,
-        std::slice::from_ref(&head),
-        git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
-        "candidate scenario removed",
-    ).await.unwrap();
+    let tree = state
+        .git_backend
+        .write_tree_with_files(
+            repo_id,
+            head.clone(),
+            &[git::FileOp::Delete {
+                path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md"),
+            }],
+        )
+        .await
+        .unwrap();
+    let next = state
+        .git_backend
+        .create_commit(
+            repo_id,
+            tree,
+            std::slice::from_ref(&head),
+            git::Signature {
+                name: "C".to_owned(),
+                email: "c@example.invalid".to_owned(),
+            },
+            "candidate scenario removed",
+        )
+        .await
+        .unwrap();
     let next = common::Oid::new(next.to_string()).unwrap();
-    state.git_backend.update_ref(repo_id, "refs/heads/agent/cand", head.clone(), next.clone()).await.unwrap();
+    state
+        .git_backend
+        .update_ref(repo_id, "refs/heads/agent/cand", head.clone(), next.clone())
+        .await
+        .unwrap();
 
     let after_move = blockers(head.clone(), "main").await;
-    assert_eq!(pinned, after_move, "the pinned result must not change because the branch moved");
+    assert_eq!(
+        pinned, after_move,
+        "the pinned result must not change because the branch moved"
+    );
     let reevaluated = blockers(next.clone(), "main").await;
-    assert!(!reevaluated.iter().any(|b| b.contains("Candidate only")), "a new head is a new evaluation: the scenario is gone from the new candidate tree: {reevaluated:?}");
+    assert!(
+        !reevaluated.iter().any(|b| b.contains("Candidate only")),
+        "a new head is a new evaluation: the scenario is gone from the new candidate tree: {reevaluated:?}"
+    );
 
     // Fail-closed: a target branch that cannot be pinned is an explicit blocker,
     // never a silent pass.
     let unpinnable = blockers(head.clone(), "no-such-branch").await;
     assert!(!unpinnable.is_empty(), "{unpinnable:?}");
-    assert!(unpinnable.iter().any(|b| b.contains("fail-closed") || b.contains("baseline")), "{unpinnable:?}");
+    assert!(
+        unpinnable
+            .iter()
+            .any(|b| b.contains("fail-closed") || b.contains("baseline")),
+        "{unpinnable:?}"
+    );
+}
+
+/// CAG task 2.2, amendment half (REQ-CAG-002): an amendment of an accepted change is
+/// compared against its own accepted snapshot, so dropping an accepted required scenario
+/// from the candidate blocks even before authorization exists.
+#[tokio::test]
+async fn an_amendment_is_compared_against_its_accepted_snapshot() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let state = test_state_real_db(repo_root.path()).await;
+    let pool = state.db_pool.clone();
+    let org_id = common::OrgId::generate();
+    state
+        .organizations
+        .create_organization(
+            org_id,
+            None,
+            "CAG Amendment",
+            common::OrgSlug::new(format!("cag_amend_{}", Uuid::new_v4().simple())).unwrap(),
+        )
+        .await
+        .unwrap();
+    let repo_id = create_repo_in_org(
+        &state,
+        org_id,
+        &format!("cag-amend-{}", Uuid::new_v4().simple()),
+    )
+    .await;
+    seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+    let main =
+        crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "main")
+            .await
+            .unwrap();
+
+    let slug = format!("amend-gate-{}", Uuid::new_v4().simple());
+    // Commit A: the accepted snapshot carried two required scenarios.
+    let accepted = "## ADDED Requirements\n\n### Requirement: Amendment gate\n<!-- id: REQ-CAG-AMEND-001 -->\nThe platform MUST hold accepted obligations across amendments.\n\n#### Scenario: Accepted obligation\n<!-- acceptance: required -->\n- **WHEN** an accepted required scenario is dropped\n- **THEN** the gate holds it\n\n#### Scenario: Still carried\n<!-- acceptance: required -->\n- **WHEN** the amendment keeps a scenario\n- **THEN** only its evidence is demanded\n".to_string();
+    let tree = state
+        .git_backend
+        .write_tree_with_files(
+            repo_id,
+            main.clone(),
+            &[git::FileOp::Write {
+                path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md"),
+                mode: git::FileMode::Regular,
+                content: accepted.as_bytes().to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+    let accepted_sha = state
+        .git_backend
+        .create_commit(
+            repo_id,
+            tree,
+            std::slice::from_ref(&main),
+            git::Signature {
+                name: "C".to_owned(),
+                email: "c@example.invalid".to_owned(),
+            },
+            "accepted snapshot",
+        )
+        .await
+        .unwrap();
+    let accepted_sha = common::Oid::new(accepted_sha.to_string()).unwrap();
+
+    // Commit B: the candidate amendment drops "Accepted obligation" but keeps "Still carried".
+    let amended = "## ADDED Requirements\n\n### Requirement: Amendment gate\n<!-- id: REQ-CAG-AMEND-001 -->\nThe platform MUST hold accepted obligations across amendments.\n\n#### Scenario: Still carried\n<!-- acceptance: required -->\n- **WHEN** the amendment keeps a scenario\n- **THEN** only its evidence is demanded\n".to_string();
+    let tree = state
+        .git_backend
+        .write_tree_with_files(
+            repo_id,
+            accepted_sha.clone(),
+            &[git::FileOp::Write {
+                path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md"),
+                mode: git::FileMode::Regular,
+                content: amended.as_bytes().to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+    let head = state
+        .git_backend
+        .create_commit(
+            repo_id,
+            tree,
+            std::slice::from_ref(&accepted_sha),
+            git::Signature {
+                name: "C".to_owned(),
+                email: "c@example.invalid".to_owned(),
+            },
+            "amendment drops an accepted obligation",
+        )
+        .await
+        .unwrap();
+    let head = common::Oid::new(head.to_string()).unwrap();
+    state
+        .git_backend
+        .update_ref(
+            repo_id,
+            "refs/heads/agent/amend",
+            common::Oid::new("0".repeat(40)).unwrap(),
+            head.clone(),
+        )
+        .await
+        .unwrap();
+    let mr_id = Uuid::new_v4();
+    state
+        .merge_requests
+        .create(
+            mr_id,
+            repo_id,
+            "main",
+            repo_id,
+            "agent/amend",
+            "CAG amendment",
+            "",
+            "cag-agent",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let system_id = common::OrgId::new(Uuid::new_v4());
+    sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+        .bind(system_id.as_uuid())
+        .bind(format!("cag-system-{}", system_id.as_uuid()))
+        .bind(format!("cag_sys_{}", &system_id.as_uuid().simple().to_string()[..16]))
+        .execute(&pool).await.unwrap();
+    let spec_change_id = Uuid::new_v4();
+    let repository_change_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+        .bind(repo_id.as_uuid()).bind(system_id.as_uuid()).bind(accepted_sha.to_string())
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, $4, $5)")
+        .bind(spec_change_id).bind(system_id.as_uuid()).bind(repo_id.as_uuid()).bind(&slug).bind(accepted_sha.to_string())
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'COMPLETED')")
+        .bind(repository_change_id).bind(spec_change_id).bind(repo_id.as_uuid())
+        .execute(&pool).await.unwrap();
+    // The acceptance record: one accepted snapshot of this change in this repository.
+    sqlx::query("INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at) VALUES ($1, $2, $3, now())")
+        .bind(spec_change_id).bind(repo_id.as_uuid()).bind(main.to_string())
+        .execute(&pool).await.unwrap();
+    let agent_task_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, status, repository_change_id) VALUES ($1, $2, 'CAG gate fixture', 'cag-agent', 'in_progress', $3)")
+        .bind(agent_task_id).bind(repo_id.as_uuid()).bind(repository_change_id)
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, merge_request_id) VALUES ($1, 'cag-agent', 'agent', 'open_merge_request', $2, $3, $4, $5)")
+        .bind(repo_id.as_uuid()).bind(mr_id.to_string()).bind(repository_change_id).bind(agent_task_id).bind(mr_id)
+        .execute(&pool).await.unwrap();
+
+    let blockers = |sha: common::Oid| {
+        let state = state.clone();
+        async move {
+            crate::spec_traceability::required_scenario_blockers(
+                &state.db_pool,
+                state.git_backend.as_ref(),
+                state.check_runs.as_ref(),
+                mr_id,
+                repo_id,
+                &sha,
+                "main",
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let pinned_blockers = blockers(head.clone()).await;
+    let dropped = pinned_blockers.iter().find(|b| b.contains("Accepted obligation")).expect("the amendment dropping an accepted required scenario must be held against its snapshot");
+    assert!(dropped.contains("REQ-CAG-AMEND-001"), "{dropped}");
+    assert!(
+        dropped.contains("removed") || dropped.contains("authorization"),
+        "{dropped}"
+    );
+    // The kept scenario is still gated only for its evidence, not as an obligation violation.
+    assert!(
+        !pinned_blockers.iter().any(|b| b.contains("Still carried")
+            && (b.contains("removed") || b.contains("authorization"))),
+        "{pinned_blockers:?}"
+    );
+
+    // Fail-closed: an amendment whose accepted snapshot cannot be resolved is an explicit
+    // blocker, never an empty baseline.
+    sqlx::query("UPDATE spec_change SET created_from_sha = '0123456789abcdef0123456789abcdef01234567' WHERE id = $1")
+        .bind(spec_change_id).execute(&pool).await.unwrap();
+    let unresolvable = blockers(head).await;
+    assert!(
+        unresolvable.iter().any(|b| b.contains("fail-closed")),
+        "{unresolvable:?}"
+    );
+}
+
+/// CAG task 2.2, new-change half (REQ-CAG-002): a brand-new slug cannot walk around the
+/// accepted projection — removing a requirement that carries required scenarios in
+/// `openspec/specs` at the pinned target base is held.
+#[tokio::test]
+async fn a_new_change_cannot_remove_accepted_projection_obligations() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let state = test_state_real_db(repo_root.path()).await;
+    let pool = state.db_pool.clone();
+    let org_id = common::OrgId::generate();
+    state
+        .organizations
+        .create_organization(
+            org_id,
+            None,
+            "CAG New Slug",
+            common::OrgSlug::new(format!("cag_newslug_{}", Uuid::new_v4().simple())).unwrap(),
+        )
+        .await
+        .unwrap();
+    let repo_id = create_repo_in_org(
+        &state,
+        org_id,
+        &format!("cag-newslug-{}", Uuid::new_v4().simple()),
+    )
+    .await;
+    seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+    let main =
+        crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "main")
+            .await
+            .unwrap();
+
+    // The accepted projection on the target base carries a required scenario: committed on
+    // `main` itself, so the pinned target base (the merge base with the branch) owns it.
+    let projection = "## Requirements\n\n### Requirement: Projection gate\n<!-- id: REQ-CAG-PROJ-001 -->\nThe platform MUST hold projection obligations.\n\n#### Scenario: Accepted projection\n<!-- acceptance: required -->\n- **WHEN** a new slug drops the requirement\n- **THEN** the gate holds the accepted scenario\n";
+    let tree = state
+        .git_backend
+        .write_tree_with_files(
+            repo_id,
+            main.clone(),
+            &[git::FileOp::Write {
+                path: "openspec/specs/trace-cap/spec.md".to_owned(),
+                mode: git::FileMode::Regular,
+                content: projection.as_bytes().to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+    let old_main = main.clone();
+    let main = state
+        .git_backend
+        .create_commit(
+            repo_id,
+            tree,
+            std::slice::from_ref(&main),
+            git::Signature {
+                name: "C".to_owned(),
+                email: "c@example.invalid".to_owned(),
+            },
+            "accepted projection",
+        )
+        .await
+        .unwrap();
+    let main = common::Oid::new(main.to_string()).unwrap();
+    state
+        .git_backend
+        .update_ref(repo_id, "refs/heads/main", old_main, main.clone())
+        .await
+        .unwrap();
+
+    let slug = format!("newslug-gate-{}", Uuid::new_v4().simple());
+    // The candidate is a brand-new change that REMOVES that very requirement.
+    let delta = "## REMOVED Requirements\n\n### Requirement: Projection gate\n<!-- id: REQ-CAG-PROJ-001 -->\nThe platform MUST hold projection obligations.\n";
+    let tree = state
+        .git_backend
+        .write_tree_with_files(
+            repo_id,
+            main.clone(),
+            &[git::FileOp::Write {
+                path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md").to_owned(),
+                mode: git::FileMode::Regular,
+                content: delta.as_bytes().to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+    let head = state
+        .git_backend
+        .create_commit(
+            repo_id,
+            tree,
+            std::slice::from_ref(&main),
+            git::Signature {
+                name: "C".to_owned(),
+                email: "c@example.invalid".to_owned(),
+            },
+            "new slug removes an accepted requirement",
+        )
+        .await
+        .unwrap();
+    let head = common::Oid::new(head.to_string()).unwrap();
+    state
+        .git_backend
+        .update_ref(
+            repo_id,
+            "refs/heads/agent/newslug",
+            common::Oid::new("0".repeat(40)).unwrap(),
+            head.clone(),
+        )
+        .await
+        .unwrap();
+    let mr_id = Uuid::new_v4();
+    state
+        .merge_requests
+        .create(
+            mr_id,
+            repo_id,
+            "main",
+            repo_id,
+            "agent/newslug",
+            "CAG new slug",
+            "",
+            "cag-agent",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let system_id = common::OrgId::new(Uuid::new_v4());
+    sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+        .bind(system_id.as_uuid())
+        .bind(format!("cag-system-{}", system_id.as_uuid()))
+        .bind(format!("cag_sys_{}", &system_id.as_uuid().simple().to_string()[..16]))
+        .execute(&pool).await.unwrap();
+    let spec_change_id = Uuid::new_v4();
+    let repository_change_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+        .bind(repo_id.as_uuid()).bind(system_id.as_uuid()).bind(head.to_string())
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, $4, $5)")
+        .bind(spec_change_id).bind(system_id.as_uuid()).bind(repo_id.as_uuid()).bind(&slug).bind(head.to_string())
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'IN_PROGRESS')")
+        .bind(repository_change_id).bind(spec_change_id).bind(repo_id.as_uuid())
+        .execute(&pool).await.unwrap();
+    // No spec_change_snapshot: a brand-new change. The baseline is the projection at the
+    // pinned target base.
+    let agent_task_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, status, repository_change_id) VALUES ($1, $2, 'CAG gate fixture', 'cag-agent', 'in_progress', $3)")
+        .bind(agent_task_id).bind(repo_id.as_uuid()).bind(repository_change_id)
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, merge_request_id) VALUES ($1, 'cag-agent', 'agent', 'open_merge_request', $2, $3, $4, $5)")
+        .bind(repo_id.as_uuid()).bind(mr_id.to_string()).bind(repository_change_id).bind(agent_task_id).bind(mr_id)
+        .execute(&pool).await.unwrap();
+
+    let blockers = crate::spec_traceability::required_scenario_blockers(
+        &state.db_pool,
+        state.git_backend.as_ref(),
+        state.check_runs.as_ref(),
+        mr_id,
+        repo_id,
+        &head,
+        "main",
+    )
+    .await
+    .unwrap();
+    let held = blockers
+        .iter()
+        .find(|b| b.contains("Accepted projection"))
+        .expect("a new slug must not walk around the accepted projection's required scenario");
+    assert!(held.contains("REQ-CAG-PROJ-001"), "{held}");
+    assert!(
+        held.contains("removed") || held.contains("authorization"),
+        "{held}"
+    );
 }
