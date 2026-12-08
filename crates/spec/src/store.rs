@@ -404,6 +404,9 @@ pub struct ParsedChangeInput {
     /// scope yet; the parser/importer keeps that valid so a draft can be
     /// projected before planning is complete.
     pub repository_ids: Vec<Uuid>,
+    /// D-01 (REQ-SDEL-001): the declared classification; `None` (or an
+    /// absent `change.yaml`) is `functional`, the historical default.
+    pub change_class: Option<String>,
     pub deltas: Vec<ChangeDelta>,
     pub tasks: Vec<ChangeTask>,
 }
@@ -438,6 +441,9 @@ pub struct StoredChange {
     pub proposal: Option<String>,
     pub created_from_sha: String,
     pub archived_at: Option<DateTime<Utc>>,
+    /// D-01 (REQ-SDEL-001): the projected classification (`functional` …),
+    /// separate from `repository_change.kind`.
+    pub change_class: String,
     pub deltas: Vec<ChangeDelta>,
     pub tasks: Vec<ChangeTask>,
 }
@@ -3284,11 +3290,12 @@ impl SpecStore {
                 _ => change.created_from_sha.clone(),
             };
             let change_id: Uuid = sqlx::query_scalar(
-                "INSERT INTO spec_change (id, system_id, line_id, repo_id, slug, title, proposal, created_from_sha, archived_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                "INSERT INTO spec_change (id, system_id, line_id, repo_id, slug, title, proposal, created_from_sha, archived_at, change_class) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, 'functional')) \
                  ON CONFLICT (line_id, slug) DO UPDATE SET \
                    repo_id = EXCLUDED.repo_id, title = EXCLUDED.title, proposal = EXCLUDED.proposal, \
-                   created_from_sha = EXCLUDED.created_from_sha, archived_at = EXCLUDED.archived_at \
+                   created_from_sha = EXCLUDED.created_from_sha, archived_at = EXCLUDED.archived_at, \
+                   change_class = EXCLUDED.change_class \
                  RETURNING id",
             )
             .bind(Uuid::new_v4())
@@ -3300,6 +3307,7 @@ impl SpecStore {
             .bind(&change.proposal)
             .bind(&created_from_sha)
             .bind(change.archived_at)
+            .bind(change.change_class.as_deref().map(str::trim).filter(|class| !class.is_empty()))
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| Error::Other(format!("failed to upsert spec_change {:?}: {e}", change.slug)))?;
@@ -4362,9 +4370,9 @@ impl SpecStore {
     }
 
     pub async fn get_change_for_line(&self, system_id: Uuid, line_key: &str, slug: &str) -> Result<Option<StoredChange>> {
-        type ChangeRow = (Uuid, Uuid, Option<String>, Option<String>, String, Option<DateTime<Utc>>);
-        let Some((id, source_repo_id, title, proposal, created_from_sha, archived_at)) = sqlx::query_as::<_, ChangeRow>(
-            "SELECT c.id, c.repo_id, c.title, c.proposal, c.created_from_sha, c.archived_at FROM spec_change c WHERE c.system_id = $1 AND c.slug = $2 AND (c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3) OR (c.active_target_line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3) AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') AND NOT EXISTS (SELECT 1 FROM spec_change selected WHERE selected.system_id = c.system_id AND selected.slug = c.slug AND selected.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3))))",
+        type ChangeRow = (Uuid, Uuid, Option<String>, Option<String>, String, Option<DateTime<Utc>>, String);
+        let Some((id, source_repo_id, title, proposal, created_from_sha, archived_at, change_class)) = sqlx::query_as::<_, ChangeRow>(
+            "SELECT c.id, c.repo_id, c.title, c.proposal, c.created_from_sha, c.archived_at, c.change_class FROM spec_change c WHERE c.system_id = $1 AND c.slug = $2 AND (c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3) OR (c.active_target_line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3) AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') AND NOT EXISTS (SELECT 1 FROM spec_change selected WHERE selected.system_id = c.system_id AND selected.slug = c.slug AND selected.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3))))",
         )
         .bind(system_id)
         .bind(slug)
@@ -4424,7 +4432,7 @@ impl SpecStore {
             .map(|(task_id, section, number, text, done, _position)| ChangeTask::new(section, number, text, done, Some(task_id)))
             .collect();
 
-        Ok(Some(StoredChange { source_repo_id: RepoId::new(source_repo_id), slug: slug.to_string(), title, proposal, created_from_sha, archived_at, deltas, tasks }))
+        Ok(Some(StoredChange { source_repo_id: RepoId::new(source_repo_id), slug: slug.to_string(), title, proposal, created_from_sha, archived_at, change_class, deltas, tasks }))
     }
 }
 
@@ -5518,7 +5526,7 @@ mod tests {
             RepoId::new(sqlx::query_scalar::<_, Uuid>("SELECT repo_id FROM spec_change WHERE slug = 'lifecycle-test'").fetch_one(&pool).await.unwrap()),
             system_id,
             &[ParsedChangeInput {
-                slug: "lifecycle-test".to_string(), title: Some("Updated".to_string()), proposal: None, created_from_sha: "new-sha".to_string(), archived_at: None,
+                slug: "lifecycle-test".to_string(), title: Some("Updated".to_string()), proposal: None, created_from_sha: "new-sha".to_string(), archived_at: None, change_class: None,
                 repository_ids: vec![repo_id.as_uuid()], deltas: vec![], tasks: vec![ChangeTask::new(Some("Implementation".to_string()), Some("1.1".to_string()), "Updated lifecycle".to_string(), true, None)],
             }],
         ).await.unwrap();
@@ -5543,7 +5551,7 @@ mod tests {
             title: None,
             proposal: None,
             created_from_sha: sha.to_string(),
-            archived_at: None,
+            archived_at: None, change_class: None,
             repository_ids: vec![implementation_repo.as_uuid()],
             deltas: vec![],
             tasks: vec![ChangeTask::new(Some("Implementation".to_string()), Some("1.1".to_string()), "Implement lifecycle".to_string(), true, None)],
