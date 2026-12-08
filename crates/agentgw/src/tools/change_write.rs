@@ -258,6 +258,20 @@ impl AgentGateway {
             .task_id
             .clone()
             .ok_or_else(|| McpError::invalid_request("scenario has no resolved task", None))?;
+        let allocation = crate::scenario_allocation(&self.db_pool, repo_id).await;
+        let (canonical_scenario_id, scenario_fingerprint, command) = crate::acceptance_identity(
+            &capability,
+            &allocation,
+            requirement_id,
+            scenario_key,
+            verification_context,
+        )
+        .ok_or_else(|| {
+            McpError::invalid_request(
+                format!("scenario {scenario_key} ({verification_context}) was not found in {spec_path} for identity recording"),
+                None,
+            )
+        })?;
         let commands = execution
             .tasks
             .into_iter()
@@ -277,6 +291,9 @@ impl AgentGateway {
                 scenario_key: scenario_key.to_string(),
                 verification_context: verification_context.to_string(),
                 task_id,
+                canonical_scenario_id,
+                scenario_fingerprint,
+                command,
             },
         ))
     }
@@ -591,7 +608,10 @@ impl AgentGateway {
                 if let Some(evidence) = &acceptance {
                     details["requirement_id"] = serde_json::json!(evidence.requirement_id);
                     details["scenario_key"] = serde_json::json!(evidence.scenario_key);
+                    details["canonical_scenario_id"] = serde_json::json!(evidence.canonical_scenario_id);
+                    details["scenario_fingerprint"] = serde_json::json!(evidence.scenario_fingerprint);
                     details["verification_context"] = serde_json::json!(evidence.verification_context);
+                    details["command"] = serde_json::json!(evidence.command);
                     details["task_id"] = serde_json::json!(evidence.task_id);
                 }
                 details

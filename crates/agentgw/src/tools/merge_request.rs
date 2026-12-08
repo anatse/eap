@@ -560,8 +560,94 @@ impl AgentGateway {
         Ok(Json(MrReviewDetail::from(review)))
     }
 
-    pub(crate) async fn get_diff_impl(&self, params: GetDiffParams, parts: http::request::Parts) -> Result<Json<GetDiffOutput>, McpError> {
+    /// CAG task 3.2 (REQ-CAG-006, design D7): the substantive human authorization for one
+    /// removed/downgraded accepted required scenario. The row binds the exact pinned
+    /// candidate head, the canonical scenario id, the operation and the rationale — the
+    /// facts a plain MR approval never carries — so a moved head invalidates the grant.
+    pub(crate) async fn authorize_required_scenario_impl(
+        &self,
+        params: AuthorizeRequiredScenarioParams,
+        parts: http::request::Parts,
+    ) -> Result<Json<RequiredScenarioAuthorizationOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        if kind != auth::pat::TokenKind::Human {
+            return Err(McpError::invalid_request(
+                "only a human credential may authorize removing or downgrading an accepted required scenario (REQ-CAG-006)",
+                None,
+            ));
+        }
+        let repo_id = RepoId::new(params.repo_id);
+        self.authorize_tool(&claims, repo_id, Action::Write, "authorize_required_scenario", None).await?;
+        let mr = self.owned_mr(repo_id, params.mr_id).await?;
+        if mr.status != MergeRequestStatus::Open {
+            return Err(McpError::invalid_request(format!("merge request {} is not open", params.mr_id), None));
+        }
+        if !matches!(params.operation.as_str(), "removed" | "downgraded") {
+            return Err(McpError::invalid_request(format!("unknown operation {:?} (expected removed or downgraded)", params.operation), None));
+        }
+        let canonical = params.canonical_scenario_id.trim();
+        if canonical.is_empty() || canonical.len() > 256 {
+            return Err(McpError::invalid_request("canonical_scenario_id must be a non-empty id of at most 256 characters", None));
+        }
+        let rationale = params.rationale.trim();
+        if rationale.is_empty() || rationale.len() > 4096 {
+            return Err(McpError::invalid_request("rationale must be a non-empty explanation of at most 4096 characters", None));
+        }
+        // The pinned candidate snapshot (design D7): the source head at authorization time.
+        // A later head is a new evaluation and needs a new authorization.
+        let head = self.resolve_branch_tip(mr.source_repo_id, &mr.source_branch).await.map_err(|error| {
+            McpError::invalid_request(format!("the merge request's source head cannot be resolved to pin the authorization: {error}"), None)
+        })?;
+        sqlx::query(
+            "INSERT INTO required_scenario_authorization \
+                 (repo_id, merge_request_id, candidate_sha, canonical_scenario_id, operation, rationale, authorized_by) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT (merge_request_id, canonical_scenario_id, operation, candidate_sha) DO NOTHING",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(params.mr_id)
+        .bind(head.as_str())
+        .bind(canonical)
+        .bind(&params.operation)
+        .bind(rationale)
+        .bind(&claims.subject)
+        .execute(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to persist the required-scenario authorization: {error}"), None))?;
+        let row: (String, String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+            "SELECT rationale, authorized_by, created_at FROM required_scenario_authorization \
+             WHERE merge_request_id = $1 AND canonical_scenario_id = $2 AND operation = $3 AND candidate_sha = $4",
+        )
+        .bind(params.mr_id)
+        .bind(canonical)
+        .bind(&params.operation)
+        .bind(head.as_str())
+        .fetch_one(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to read back the authorization: {error}"), None))?;
+        self.record_provenance(
+            repo_id,
+            &claims.subject,
+            kind,
+            "authorize_required_scenario",
+            &format!("{}/{}/{}", params.mr_id, params.operation, canonical),
+            None,
+            &ProvenanceMeta::default(),
+        )
+        .await;
+        Ok(Json(RequiredScenarioAuthorizationOutput {
+            repo_id: params.repo_id,
+            mr_id: params.mr_id,
+            canonical_scenario_id: canonical.to_string(),
+            operation: params.operation,
+            candidate_sha: head.to_string(),
+            rationale: row.0,
+            authorized_by: row.1,
+            created_at: row.2,
+        }))
+    }
+
+    pub(crate) async fn get_diff_impl(&self, params: GetDiffParams, parts: http::request::Parts) -> Result<Json<GetDiffOutput>, McpError> {        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "get_diff", path: None, resource_ref: "" }).await?;
         let mr = self.owned_mr(repo_id, params.mr_id).await?;

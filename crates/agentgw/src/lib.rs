@@ -1126,6 +1126,75 @@ struct AcceptanceEvidence {
     scenario_key: String,
     verification_context: String,
     task_id: String,
+    /// CAG task 3.1 (REQ-CAG-005, design D6): the scenario's stable identity, versioned
+    /// fingerprint and declared command, recorded so the gate can bind evidence to exactly
+    /// this scenario content on this exact SHA.
+    canonical_scenario_id: String,
+    scenario_fingerprint: String,
+    command: Option<String>,
+}
+
+/// The repository's recorded provisional → allocated scenario map (CAG REQ-CAG-003): the one
+/// allocation view every evidence-writing path and the gate must resolve identity through.
+pub(crate) async fn scenario_allocation(
+    db_pool: &sqlx::PgPool,
+    repo_id: RepoId,
+) -> spec::scenario_identity::ScenarioAllocation {
+    let pairs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT provisional, allocated FROM spec_scenario_allocation WHERE repo_id = $1",
+    )
+    .bind(repo_id.as_uuid())
+    .fetch_all(db_pool)
+    .await
+    .unwrap_or_default();
+    spec::scenario_identity::ScenarioAllocation::from_pairs(pairs)
+}
+
+/// The scenario's canonical identity, versioned fingerprint and the declared command of the
+/// named verification context — the fields design D6 binds evidence with. Found from the
+/// parsed capability by requirement id and scenario key (never by display name alone).
+pub(crate) fn acceptance_identity(
+    capability: &spec::Capability,
+    allocation: &spec::scenario_identity::ScenarioAllocation,
+    requirement_id: &str,
+    scenario_key: &str,
+    verification_context: &str,
+) -> Option<(String, String, Option<String>)> {
+    for requirement in &capability.requirements {
+        if requirement.id.as_str() != requirement_id {
+            continue;
+        }
+        for scenario in &requirement.scenarios {
+            let key = spec::scenario_key(requirement_id, &requirement.text, &scenario.name, &scenario.text);
+            if key != scenario_key {
+                continue;
+            }
+            let canonical =
+                spec::scenario_identity::canonical_scenario_id(requirement_id, &scenario.name, &scenario.text, allocation);
+            let verifications = spec::scenario_verifications(&scenario.text);
+            let command = verifications
+                .iter()
+                .find(|verification| verification.context == verification_context)
+                .and_then(|verification| verification.command.clone());
+            let fingerprints: Vec<spec::scenario_identity::FingerprintVerification> = verifications
+                .iter()
+                .map(|verification| spec::scenario_identity::FingerprintVerification {
+                    context: verification.context.clone(),
+                    command: verification.command.clone(),
+                })
+                .collect();
+            let fingerprint = spec::scenario_identity::scenario_fingerprint(
+                requirement_id,
+                &canonical,
+                &scenario.name,
+                &scenario.text,
+                spec::scenario_requires_verification(&scenario.text),
+                &fingerprints,
+            );
+            return Some((canonical, fingerprint, command));
+        }
+    }
+    None
 }
 
 /// Parse and topologically order the repository-owned task graph. The gateway
@@ -1845,7 +1914,9 @@ pub const ACCEPTANCE_CHECK_PREFIX: &str = "acceptance/";
 pub enum DeclaredTaskChecks {
     /// An ad-hoc task, or one naming no requirement or no required scenario: the attempt proves itself (path A).
     Nothing,
-    Declared(Vec<spec::ScenarioTaskExecution>),
+    /// CAG task 3.1: each item carries its parsed capability so the evidence writer can
+    /// record the scenario's canonical identity and fingerprint beside the binding.
+    Declared(Vec<(spec::Capability, spec::ScenarioTaskExecution)>),
     /// The declared checks cannot be resolved on the commit; the attempt ends as `evidence_invalid`.
     Invalid(String),
 }
@@ -1897,7 +1968,13 @@ pub async fn declared_task_checks_at(
             Err(error) => return Ok(DeclaredTaskChecks::Invalid(format!("{spec_path} cannot be read as a specification: {error}"))),
         };
         match spec::declared_task_checks(&capability, task_graph.as_deref(), sha.as_str(), &requirement_ids) {
-            Ok(checks) => declared.extend(checks),
+            Ok(checks) => {
+                declared.extend(
+                    checks
+                        .into_iter()
+                        .map(|execution| (capability.clone(), execution)),
+                );
+            }
             Err(error) => return Ok(DeclaredTaskChecks::Invalid(format!("{spec_path}: {error}"))),
         }
     }
@@ -2388,6 +2465,8 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     "list_review_task_history", "post_comment", "transition_review_task",
     // Human decisions and identity: never an agent's own call.
     "approve_agent_run_policy", "submit_conversation_action", "ensure_system_for_repository",
+    // CAG REQ-CAG-006 (design D7): lifting an accepted required scenario is an owner's substantive decision.
+    "authorize_required_scenario",
     // Generating a consolidation change writes into the SPEC repository and starts its review: a person's call.
     "start_spec_consolidation", "export_system_spec",
     // Resolving an uncertain historical target is an owner decision.
@@ -3276,6 +3355,16 @@ impl AgentGateway {
     #[tool(name = "submit_review", description = "Submit (or update) a review on a Merge Request -- approved or changes_requested")]
     async fn submit_review(&self, Parameters(params): Parameters<SubmitReviewParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<MrReviewDetail>, McpError> {
         self.submit_review_impl(params, parts).await
+    }
+
+    /// CAG task 3.2 (REQ-CAG-006, design D7): the one substantive authorization that may
+    /// lift a removed/downgraded accepted required scenario. A human credential only; the
+    /// record binds the exact canonical scenario id, the operation, a non-empty rationale
+    /// and the pinned candidate SHA (the MR's source head at authorization time), so a
+    /// later head, another scenario or a plain MR approval lifts nothing.
+    #[tool(name = "authorize_required_scenario", description = "Authorize removing or downgrading one accepted required scenario on an open Merge Request (human-only; binds the pinned candidate head SHA, the canonical scenario id, the operation and a rationale; a later head invalidates it)")]
+    async fn authorize_required_scenario(&self, Parameters(params): Parameters<AuthorizeRequiredScenarioParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<RequiredScenarioAuthorizationOutput>, McpError> {
+        self.authorize_required_scenario_impl(params, parts).await
     }
 
     /// NF-22. `Action::Read` only, matching `GET .../diff`'s own real

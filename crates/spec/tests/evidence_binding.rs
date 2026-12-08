@@ -28,6 +28,8 @@ fn a_named_scenario_of_the_delta_is_bound_to_the_task_that_runs_its_check() {
     assert_eq!((bound.requirement_id.as_str(), bound.scenario_name.as_str()), ("REQ-D-001", "Есть проверка"));
     assert_eq!((bound.context.as_str(), bound.repository_task_id.as_str(), bound.source), ("ci/unit", "unit", BindingSource::Delta));
     assert_eq!(bound.scenario_key.len(), 64, "the platform's own scenario key");
+    assert!(bound.canonical_scenario_id.starts_with("PROV-SCEN-REQ-D-001-"), "the stable canonical identity is carried too: {}", bound.canonical_scenario_id);
+    assert!(bound.scenario_fingerprint.starts_with("cag-fp/1:"), "the versioned fingerprint comes from the single shared implementation: {}", bound.scenario_fingerprint);
     assert_eq!(binding.blocking_reason(), None);
 }
 
