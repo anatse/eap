@@ -175,7 +175,6 @@ pub mod edit_scope;
 pub mod evidence_command;
 pub mod context_select;
 pub mod validation_services;
-mod validation_build_profiles;
 pub mod model_catalog_service;
 pub mod context_compile;
 pub mod context_manifest;
@@ -259,7 +258,7 @@ pub fn backend_build_info() -> BackendBuildInfo {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or("unknown")
             .to_string(),
-        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0255"),
+        schema_head: configured_build_value("APP_DB_SCHEMA_HEAD", "0231"),
     }
 }
 
@@ -950,8 +949,6 @@ fn validation_checkout_script(authenticated_clone_url: &str, sha: &str) -> Strin
 
 struct ValidationJobSpec<'a> {
     job_name: &'a str,
-    repo_id: Uuid,
-    build_profile: Option<&'a validation_build_profiles::ValidationBuildProfile>,
     clone_url: &'a str,
     pat_token: &'a str,
     sha: &'a str,
@@ -964,28 +961,39 @@ struct ValidationJobSpec<'a> {
 
 /// The runner and its live tests serialize this same production Job artifact.
 fn build_validation_job(spec: ValidationJobSpec<'_>) -> Result<Job, McpError> {
-    let ValidationJobSpec { job_name, repo_id, build_profile, clone_url, pat_token, sha, image, commands, sandbox_profile, kata_runtime_class, services } = spec;
-    let authenticated_clone_url = inject_credential(clone_url, pat_token);
-    // The generated script performs a bounded fetch of the one resolved
-    // immutable SHA and checks out FETCH_HEAD. It never walks the default
-    // branch or advertises/fetches every ref, which keeps repositories
-    // with many branches from turning validation bootstrap into a full
-    // clone. `/tmp/workspace`, not `/workspace` -- found live: an
-    // arbitrary caller-supplied `image` almost never has `/` itself
-    // writable by a non-root UID (mode 0755, root-owned, on
-    // virtually every base image), but `/tmp` is conventionally
-    // world-writable (mode 1777) everywhere.
-    let checkout_script = validation_checkout_script(&authenticated_clone_url, sha);
-    let command_script = validation_commands_script(commands);
+    let ValidationJobSpec { job_name, clone_url, pat_token, sha, image, commands, sandbox_profile, kata_runtime_class, services } = spec;
+        let authenticated_clone_url = inject_credential(clone_url, pat_token);
+        // The generated script performs a bounded fetch of the one resolved
+        // immutable SHA and checks out FETCH_HEAD. It never walks the default
+        // branch or advertises/fetches every ref, which keeps repositories
+        // with many branches from turning validation bootstrap into a full
+        // clone. `/tmp/workspace`, not `/workspace` -- found live: an
+        // arbitrary caller-supplied `image` almost never has `/` itself
+        // writable by a non-root UID (mode 0755, root-owned, on
+        // virtually every base image), but `/tmp` is conventionally
+        // world-writable (mode 1777) everywhere.
+        let checkout_script = validation_checkout_script(&authenticated_clone_url, sha);
+        let command_script = validation_commands_script(commands);
 
-    let mut validation_env = Vec::new();
-    if let Some(profile) = build_profile {
-        let mut environment = profile.environment.clone();
-        if let Some(cache) = &profile.cache {
-            environment.extend(cache.environment.clone());
+        // The validation image is intentionally a preloaded, offline toolchain.
+        // Do not overwrite its rustup PATH with the generic cargo path: the
+        // image keeps Rust 1.98.1 under /opt/rustup. The image also carries
+        // the pinned glibc ONNX Runtime archive used by ort-sys; these two
+        // variables make cargo test/build use that archive without a hidden
+        // network download or the image's musl-oriented static-link flags.
+        let mut validation_env = vec![
+            serde_json::json!({ "name": "PATH", "value": "/opt/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/opt/rustup/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }),
+        ];
+        if image.contains("rust-validation") {
+            validation_env.push(serde_json::json!({ "name": "CARGO_BUILD_TARGET", "value": "x86_64-unknown-linux-gnu" }));
+            validation_env.push(serde_json::json!({ "name": "RUSTFLAGS", "value": "" }));
+            validation_env.push(serde_json::json!({ "name": "ORT_LIB_PATH", "value": "/opt/onnxruntime" }));
+            validation_env.push(serde_json::json!({ "name": "ORT_SKIP_DOWNLOAD", "value": "1" }));
+            // The workspace contains memory-heavy native crates. Keep cargo
+            // from discovering all host CPUs and starting enough rustc
+            // processes to hit the container limit during the final crates.
+            validation_env.push(serde_json::json!({ "name": "CARGO_BUILD_JOBS", "value": "4" }));
         }
-        validation_env.extend(environment.into_iter().map(|(name, value)| serde_json::json!({ "name": name, "value": value })));
-    }
         let mut container_spec = serde_json::json!({
             "name": "validate",
             "image": image,
@@ -1030,28 +1038,7 @@ fn build_validation_job(spec: ValidationJobSpec<'_>) -> Result<Job, McpError> {
             "containers": [container_spec.take()],
             "volumes": [{ "name": "workspace", "emptyDir": {} }],
         });
-        let mut validation_mounts = vec![serde_json::json!({ "name": "workspace", "mountPath": "/tmp/workspace" })];
-        if let Some(cache) = build_profile.and_then(|profile| profile.cache.as_ref()) {
-            let repository_cache = repo_id.to_string();
-            pod_spec["initContainers"].as_array_mut().unwrap().insert(0, serde_json::json!({
-                "name": "validation-build-cache-setup",
-                "image": "docker.io/alpine/git:latest",
-                "command": ["sh", "-c", "mkdir -p \"/tmp/build-cache-root/$CACHE_REPO_ID\""],
-                "env": [{ "name": "CACHE_REPO_ID", "value": repository_cache }],
-                "securityContext": { "allowPrivilegeEscalation": false, "runAsNonRoot": true, "runAsUser": 1000, "capabilities": { "drop": ["ALL"] } },
-                "volumeMounts": [{ "name": "validation-build-cache", "mountPath": "/tmp/build-cache-root" }],
-            }));
-            pod_spec["volumes"].as_array_mut().unwrap().push(serde_json::json!({
-                "name": "validation-build-cache",
-                "persistentVolumeClaim": { "claimName": cache.claim_name },
-            }));
-            validation_mounts.push(serde_json::json!({
-                "name": "validation-build-cache",
-                "mountPath": cache.mount_path,
-                "subPath": repository_cache,
-            }));
-        }
-        pod_spec["containers"][0]["volumeMounts"] = serde_json::Value::Array(validation_mounts);
+        pod_spec["containers"][0]["volumeMounts"] = serde_json::json!([{ "name": "workspace", "mountPath": "/tmp/workspace" }]);
         validation_services::configure_postgres_runtime(&mut pod_spec, services)
             .map_err(|error| McpError::invalid_request(error, None))?;
         let runtime_class = AgentGateway::runtime_class_for_sandbox_profile(sandbox_profile, kata_runtime_class)
@@ -1960,13 +1947,7 @@ pub fn pilot_continuation_scope(repo_id: RepoId, caller: &auth::pat::AgentScope)
     ];
     let base = pilot_agent_run_scope(repo_id, caller);
     let tool_allowlist = base.tool_allowlist.map(|tools| {
-        tools
-            .into_iter()
-            .filter(|tool| {
-                CONTINUATION_TOOLS.iter().any(|allowed| *allowed == tool)
-                    || CODING_WORKER_OWN_TOOLS.iter().any(|allowed| *allowed == tool)
-            })
-            .collect()
+        tools.into_iter().filter(|tool| CONTINUATION_TOOLS.iter().any(|allowed| *allowed == tool)).collect()
     });
     auth::pat::AgentScope { tool_allowlist, ..base }
 }
@@ -1991,7 +1972,7 @@ pub fn change_scope_file(repositories: &[RepoId]) -> String {
 }
 
 /// What a read-only AI reviewer may call (`managed-mr-ai-review`): read the repository and the
-/// specification, search and report. It never writes git, opens or merges a
+/// specification, search, checkpoint its own loop and report. It never writes git, opens or merges a
 /// merge request, comments, claims a task or decides anything. The list is applied by the platform
 /// from the task's `reviewer` tag, so a profile naming `*` cannot widen it.
 const REVIEW_RUN_TOOLS: &[&str] = &[
@@ -1999,7 +1980,7 @@ const REVIEW_RUN_TOOLS: &[&str] = &[
     "list_capabilities", "get_requirement", "search_commits", "explain_commit",
     "find_code_references", "search_code", "semantic_search_code", "semantic_search_files",
     "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
-    "get_tool_skills", "get_agent_run", "record_agent_run_usage", "transition_agent_run",
+    "get_tool_skills", "get_agent_run", "create_checkpoint", "record_agent_run_usage", "transition_agent_run",
 ];
 
 /// The scope of a reviewer run: the ordinary run scope narrowed to [`REVIEW_RUN_TOOLS`]. Narrowing
@@ -2043,9 +2024,7 @@ pub fn run_scope_for_chain(
 ) -> auth::pat::AgentScope {
     let proposing = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("propose"));
     let exploring = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("explore"));
-    let reviewing = task_tags.iter().any(|tag| {
-        tag.trim().eq_ignore_ascii_case("reviewer") || tag.trim().eq_ignore_ascii_case("supervisor")
-    });
+    let reviewing = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("reviewer"));
     let mut scope = if proposing {
         pilot_proposal_scope(repo_id, caller)
     } else if reviewing {
@@ -2137,11 +2116,9 @@ pub const CODING_WORKER_OWN_TOOLS: &[&str] = &["create_context_pack", "compile_c
 /// report of the attempt's end or the report of its usage.
 pub const PROPOSE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "record_agent_run_usage", "transition_agent_run"];
 pub const EXPLORE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "get_explore_context", "get_tool_skills", "publish_explore_result", "record_agent_run_usage", "transition_agent_run"];
-/// Bookkeeping of a read-only review worker: loading the pack, reporting usage and outcome,
-/// and recording findings for the review its own task was bound to.
-pub const REVIEW_WORKER_OWN_TOOLS: &[&str] = &[
-    "create_context_pack", "record_agent_run_usage", "transition_agent_run", "publish_reviewer_result", "publish_ai_review_eval_result",
-];
+/// The one tool a read-only reviewer calls on its own: it reports findings for the work its task
+/// was bound to. It stays out of ordinary grants and is restored only for a `reviewer` task.
+pub const REVIEW_WORKER_OWN_TOOLS: &[&str] = &["publish_reviewer_result"];
 
 /// The tools a process document names across all its `model` stages, as platform tool names (stages write
 /// them `mcp__<name>`): the union REQ-ACI-023 grants for the whole chain. `None` when no stage names any --
@@ -2378,8 +2355,6 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     "cancel_task",
     // Restored only for a `reviewer` task (REVIEW_WORKER_OWN_TOOLS), never for an ordinary run.
     "publish_reviewer_result",
-    "publish_ai_review_eval_result",
-    "create_ai_review_eval_run", "get_ai_review_eval_run", "finish_ai_review_eval_run",
     // Stopping a Job is a person's or an external agent's call, not a default power of a run.
     "cancel_validation",
     // Scoped coding follow-up may restore these only when its pinned profile,
@@ -2390,9 +2365,6 @@ const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
     "approve_agent_run_policy", "submit_conversation_action", "ensure_system_for_repository",
     // Generating a consolidation change writes into the SPEC repository and starts its review: a person's call.
     "start_spec_consolidation", "export_system_spec",
-    // Resolving an uncertain historical target is an owner decision.
-    "confirm_spec_change_target",
-    "create_spec_change_snapshot", "preview_spec_change_snapshot",
     // Spawning more executions, or destroying refs, is not a default run power.
     "create_agent_run", "delete_branch", "start_product_process_execution", "command_product_process_execution", "link_task_to_product_process_execution",
     // Writes into the review/conversation/dependency graph: a profile that
@@ -3414,26 +3386,6 @@ impl AgentGateway {
         self.publish_reviewer_result_impl(params, parts).await
     }
 
-    #[tool(name = "publish_ai_review_eval_result", description = "Store this managed run's result for its pinned AI review eval case; eval results are isolated from merge requests and Merge Gate")]
-    async fn publish_ai_review_eval_result(&self, Parameters(params): Parameters<PublishAiReviewEvalResultParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<PublishAiReviewEvalResultOutput>, McpError> {
-        self.publish_ai_review_eval_result_impl(params, parts).await
-    }
-
-    #[tool(name = "create_ai_review_eval_run", description = "Create a durable eval run and bind its versioned cases to open reviewer tasks pinned to exact profile versions; this does not create or modify merge requests")]
-    async fn create_ai_review_eval_run(&self, Parameters(params): Parameters<CreateAiReviewEvalRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<CreateAiReviewEvalRunOutput>, McpError> {
-        self.create_ai_review_eval_run_impl(params, parts).await
-    }
-
-    #[tool(name = "get_ai_review_eval_run", description = "Read the durable cases, managed run ids, saved results and report for one AI review eval run")]
-    async fn get_ai_review_eval_run(&self, Parameters(params): Parameters<GetAiReviewEvalRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<GetAiReviewEvalRunOutput>, McpError> {
-        self.get_ai_review_eval_run_impl(params, parts).await
-    }
-
-    #[tool(name = "finish_ai_review_eval_run", description = "Store an eval report after every case is terminal; incomplete or unavailable cases keep the eval run incomplete")]
-    async fn finish_ai_review_eval_run(&self, Parameters(params): Parameters<FinishAiReviewEvalRunParams>, Extension(parts): Extension<http::request::Parts>) -> Result<Json<FinishAiReviewEvalRunOutput>, McpError> {
-        self.finish_ai_review_eval_run_impl(params, parts).await
-    }
-
 
     /// The earlier finished questions and answers of the conversation this run's
     /// own question was asked in -- so a follow-up can be understood.
@@ -4082,24 +4034,6 @@ impl AgentGateway {
         self.list_spec_changes_impl(params, parts).await
     }
 
-    #[tool(name = "preview_spec_change_snapshot", description = "Resolve the selected line's exact repository refs and SHAs for a System change without writing a snapshot")]
-    async fn preview_spec_change_snapshot(
-        &self,
-        Parameters(params): Parameters<SpecChangeSnapshotParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<ObjectOutput>, McpError> {
-        self.preview_spec_change_snapshot_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
-    }
-
-    #[tool(name = "create_spec_change_snapshot", description = "Persist immutable selected-line refs and SHAs for a System change after checking repository write access")]
-    async fn create_spec_change_snapshot(
-        &self,
-        Parameters(params): Parameters<SpecChangeSnapshotParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<ObjectOutput>, McpError> {
-        self.create_spec_change_snapshot_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
-    }
-
     /// Lists the durable product-process launches for one existing repository change.
     #[tool(name = "list_product_process_executions", description = "List version-pinned product-process executions for one repository change")]
     async fn list_product_process_executions(
@@ -4168,15 +4102,6 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<GetSpecChangeOutput>, McpError> {
         self.get_spec_change_impl(params, parts).await
-    }
-
-    #[tool(name = "confirm_spec_change_target", description = "As a System administrator, confirm the future target line for an uncertain historical change after checking repository write access and fast-forward compatibility with every immutable snapshot. The decision is recorded separately and does not change historical SHAs.")]
-    async fn confirm_spec_change_target(
-        &self,
-        Parameters(params): Parameters<ConfirmSpecChangeTargetParams>,
-        Extension(parts): Extension<http::request::Parts>,
-    ) -> Result<Json<ObjectOutput>, McpError> {
-        self.confirm_spec_change_target_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
     }
 
     /// Phase 9e: read the complete trace for a System-level change. The
@@ -4277,7 +4202,7 @@ impl AgentGateway {
         self.get_workspace_status_impl(params, parts).await
     }
 
-    #[tool(name = "create_workspace", description = "Create or resume a durable coordinated workspace pinned to a System change line, with one UUID-owned baseline branch per repository")]
+    #[tool(name = "create_workspace", description = "Create or resume a durable coordinated workspace with one baseline branch per repository in a System change")]
     async fn create_workspace(
         &self,
         Parameters(params): Parameters<CreateWorkspaceParams>,
