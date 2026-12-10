@@ -284,4 +284,5 @@
     <include file="0258-spec-scenario-id.sql" relativeToChangelogFile="true"/>
     <include file="0259-spec-scenario-allocation.sql" relativeToChangelogFile="true"/>
     <include file="0260-required-scenario-authorization.sql" relativeToChangelogFile="true"/>
+    <include file="0261-authorization-coordinates.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

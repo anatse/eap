@@ -253,6 +253,12 @@ pub struct RequiredScenarioAuthorizationOutput {
     pub operation: String,
     /// The pinned candidate SHA the authorization was granted against.
     pub candidate_sha: String,
+    /// The pinned target base: a moved base invalidates the grant.
+    pub target_base_sha: String,
+    /// The pinned target branch name.
+    pub target_branch: String,
+    /// The pinned accepted baseline (the change's created_from_sha).
+    pub baseline_sha: String,
     pub rationale: String,
     pub authorized_by: String,
     pub created_at: chrono::DateTime<chrono::Utc>,

@@ -532,8 +532,9 @@ async fn only_the_substantive_authorization_lifts_a_removed_obligation() {
     assert!(held(&without), "a plain MR approval must not lift the obligation: {without:?}");
 
     // An authorization bound to a DIFFERENT head lifts nothing (the pinned coordinates moved).
-    sqlx::query("INSERT INTO required_scenario_authorization (repo_id, merge_request_id, candidate_sha, canonical_scenario_id, operation, rationale, authorized_by) VALUES ($1, $2, $3, $4, 'removed', $5, 'the-owner')")
+    sqlx::query("INSERT INTO required_scenario_authorization (repo_id, merge_request_id, candidate_sha, target_base_sha, target_branch, baseline_sha, canonical_scenario_id, operation, rationale, authorized_by) VALUES ($1, $2, $3, $4, 'main', $5, $6, 'removed', $7, 'the-owner')")
         .bind(repo_id.as_uuid()).bind(mr_id).bind(main.to_string())
+        .bind(main.to_string()).bind(accepted_sha.to_string())
         .bind("PROV-SCEN-REQ-CAG-AUTH-001-authorized-away")
         .bind("obligation deliberately retired for the release cut")
         .execute(&pool).await.unwrap();
@@ -541,8 +542,9 @@ async fn only_the_substantive_authorization_lifts_a_removed_obligation() {
     assert!(held(&stale_grant), "an authorization for another head must not lift the obligation: {stale_grant:?}");
 
     // The substantive authorization, bound to the pinned head, lifts exactly this scenario.
-    sqlx::query("INSERT INTO required_scenario_authorization (repo_id, merge_request_id, candidate_sha, canonical_scenario_id, operation, rationale, authorized_by) VALUES ($1, $2, $3, $4, 'removed', $5, 'the-owner')")
+    sqlx::query("INSERT INTO required_scenario_authorization (repo_id, merge_request_id, candidate_sha, target_base_sha, target_branch, baseline_sha, canonical_scenario_id, operation, rationale, authorized_by) VALUES ($1, $2, $3, $4, 'main', $5, $6, 'removed', $7, 'the-owner')")
         .bind(repo_id.as_uuid()).bind(mr_id).bind(head.to_string())
+        .bind(main.to_string()).bind(accepted_sha.to_string())
         .bind("PROV-SCEN-REQ-CAG-AUTH-001-authorized-away")
         .bind("obligation deliberately retired for the release cut")
         .execute(&pool).await.unwrap();
@@ -582,8 +584,10 @@ async fn the_sdel_deadlock_scenario_resolves_through_the_ordinary_merge_gate() {
     let main = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "main").await.unwrap();
 
     let slug = format!("sdel-gate-{}", Uuid::new_v4().simple());
-    // The accepted snapshot: two required scenarios, each declaring its verification.
-    let accepted = "## ADDED Requirements\n\n### Requirement: SDEL gate\n<!-- id: REQ-CAG-SDEL-001 -->\nThe platform MUST resolve accepted obligations without a bootstrap deadlock.\n\n#### Scenario: Obligation kept\n<!-- acceptance: required -->\n<!-- verify: context=ci/build; command=make pr -->\n- **WHEN** the amendment keeps the scenario\n- **THEN** exact-SHA evidence is demanded\n\n#### Scenario: Obligation relaxed\n<!-- acceptance: required -->\n<!-- verify: context=ci/build; command=make pr -->\n- **WHEN** the amendment downgrades the scenario\n- **THEN** authorization is demanded\n".to_string();
+    // The accepted snapshot — the ORIGINAL deadlock shape: two required scenarios with NO
+    // verify contract, so the legacy delta-reading gate demanded evidence in a context that
+    // could never exist.
+    let accepted = "## ADDED Requirements\n\n### Requirement: SDEL gate\n<!-- id: REQ-CAG-SDEL-001 -->\nThe platform MUST resolve accepted obligations without a bootstrap deadlock.\n\n#### Scenario: Obligation kept\n<!-- acceptance: required -->\n- **WHEN** the amendment keeps the scenario\n- **THEN** exact-SHA evidence is demanded\n\n#### Scenario: Obligation relaxed\n<!-- acceptance: required -->\n- **WHEN** the amendment downgrades the scenario\n- **THEN** authorization is demanded\n".to_string();
     let tree = state.git_backend.write_tree_with_files(
         repo_id,
         main.clone(),
@@ -602,9 +606,9 @@ async fn the_sdel_deadlock_scenario_resolves_through_the_ordinary_merge_gate() {
     ).await.unwrap();
     let accepted_sha = common::Oid::new(accepted_sha.to_string()).unwrap();
 
-    // The amendment: keeps "Obligation kept" verbatim; downgrades "Obligation relaxed" to
-    // optional. Same texts, so the kept scenario's evidence key is computable below.
-    let amended = "## ADDED Requirements\n\n### Requirement: SDEL gate\n<!-- id: REQ-CAG-SDEL-001 -->\nThe platform MUST resolve accepted obligations without a bootstrap deadlock.\n\n#### Scenario: Obligation kept\n<!-- acceptance: required -->\n<!-- verify: context=ci/build; command=make pr -->\n- **WHEN** the amendment keeps the scenario\n- **THEN** exact-SHA evidence is demanded\n\n#### Scenario: Obligation relaxed\n<!-- verify: context=ci/build; command=make pr -->\n- **WHEN** the amendment downgrades the scenario\n- **THEN** authorization is demanded\n".to_string();
+    // The first amendment commit — the kept scenario is STILL without verify: the original
+    // deadlock reproduction. The relaxed scenario is downgraded outright.
+    let amended = "## ADDED Requirements\n\n### Requirement: SDEL gate\n<!-- id: REQ-CAG-SDEL-001 -->\nThe platform MUST resolve accepted obligations without a bootstrap deadlock.\n\n#### Scenario: Obligation kept\n<!-- acceptance: required -->\n- **WHEN** the amendment keeps the scenario\n- **THEN** exact-SHA evidence is demanded\n\n#### Scenario: Obligation relaxed\n<!-- verify: context=ci/build; command=make pr -->\n- **WHEN** the amendment downgrades the scenario\n- **THEN** authorization is demanded\n".to_string();
     let tree = state.git_backend.write_tree_with_files(
         repo_id,
         accepted_sha.clone(),
@@ -614,15 +618,38 @@ async fn the_sdel_deadlock_scenario_resolves_through_the_ordinary_merge_gate() {
             content: amended.as_bytes().to_vec(),
         }],
     ).await.unwrap();
-    let head = state.git_backend.create_commit(
+    let head1 = state.git_backend.create_commit(
         repo_id,
         tree,
         std::slice::from_ref(&accepted_sha),
         git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
-        "amendment downgrades one obligation",
+        "amendment, kept scenario still without verify",
+    ).await.unwrap();
+    let head1 = common::Oid::new(head1.to_string()).unwrap();
+    state.git_backend.update_ref(repo_id, "refs/heads/agent/sdel", common::Oid::new("0".repeat(40)).unwrap(), head1.clone()).await.unwrap();
+
+    // The candidate fixes the kept obligation by ADDING the verify contract (head2): the
+    // scenario becomes modified, and its evidence becomes satisfiable on this head. Created
+    // only after the deadlock has been observed on head1.
+    let amended_verified = "## ADDED Requirements\n\n### Requirement: SDEL gate\n<!-- id: REQ-CAG-SDEL-001 -->\nThe platform MUST resolve accepted obligations without a bootstrap deadlock.\n\n#### Scenario: Obligation kept\n<!-- acceptance: required -->\n<!-- verify: context=ci/build; command=make pr -->\n- **WHEN** the amendment keeps the scenario\n- **THEN** exact-SHA evidence is demanded\n\n#### Scenario: Obligation relaxed\n<!-- verify: context=ci/build; command=make pr -->\n- **WHEN** the amendment downgrades the scenario\n- **THEN** authorization is demanded\n".to_string();
+    let tree = state.git_backend.write_tree_with_files(
+        repo_id,
+        head1.clone(),
+        &[git::FileOp::Write {
+            path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md"),
+            mode: git::FileMode::Regular,
+            content: amended_verified.as_bytes().to_vec(),
+        }],
+    ).await.unwrap();
+    let head = state.git_backend.create_commit(
+        repo_id,
+        tree,
+        std::slice::from_ref(&head1),
+        git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+        "amendment adds the verify contract",
     ).await.unwrap();
     let head = common::Oid::new(head.to_string()).unwrap();
-    state.git_backend.update_ref(repo_id, "refs/heads/agent/sdel", common::Oid::new("0".repeat(40)).unwrap(), head.clone()).await.unwrap();
+    state.git_backend.update_ref(repo_id, "refs/heads/agent/sdel", head1.clone(), head.clone()).await.unwrap();
     let mr_id = Uuid::new_v4();
     state.merge_requests.create(mr_id, repo_id, "main", repo_id, "agent/sdel", "CAG SDEL", "", "cag-agent", false, None).await.unwrap();
 
@@ -670,6 +697,25 @@ async fn the_sdel_deadlock_scenario_resolves_through_the_ordinary_merge_gate() {
         }
     };
 
+    // The deadlock, observed on head1 (branch rolled back): the kept required scenario
+    // without a verify contract makes the gate demand evidence in a context that cannot
+    // exist, and the unauthorized downgrade blocks beside it. This is the original SDEL
+    // bootstrap-deadlock, reproduced against the accepted snapshot.
+    state.git_backend.update_ref(repo_id, "refs/heads/agent/sdel", head.clone(), head1.clone()).await.unwrap();
+    let deadlocked = decision(&state).await;
+    assert!(!deadlocked.allowed, "{:?}", deadlocked.reasons);
+    assert!(
+        deadlocked.reasons.iter().any(|reason| reason.contains("Obligation kept") && reason.contains("has missing verification")),
+        "{:?}",
+        deadlocked.reasons
+    );
+    assert!(
+        deadlocked.reasons.iter().any(|reason| reason.contains("Obligation relaxed") && reason.contains("downgraded")),
+        "{:?}",
+        deadlocked.reasons
+    );
+    state.git_backend.update_ref(repo_id, "refs/heads/agent/sdel", head1.clone(), head.clone()).await.unwrap();
+
     // Unauthorized downgrade: the amendment blocks on the relaxed obligation.
     let unauthorized = decision(&state).await;
     assert!(!unauthorized.allowed, "{:?}", unauthorized.reasons);
@@ -679,9 +725,11 @@ async fn the_sdel_deadlock_scenario_resolves_through_the_ordinary_merge_gate() {
         unauthorized.reasons
     );
 
-    // The substantive authorization for exactly the downgraded scenario on the pinned head.
-    sqlx::query("INSERT INTO required_scenario_authorization (repo_id, merge_request_id, candidate_sha, canonical_scenario_id, operation, rationale, authorized_by) VALUES ($1, $2, $3, $4, 'downgraded', $5, 'the-owner')")
+    // The substantive authorization for exactly the downgraded scenario, bound to ALL the
+    // pinned coordinates (owner review §2).
+    sqlx::query("INSERT INTO required_scenario_authorization (repo_id, merge_request_id, candidate_sha, target_base_sha, target_branch, baseline_sha, canonical_scenario_id, operation, rationale, authorized_by) VALUES ($1, $2, $3, $4, 'main', $5, $6, 'downgraded', $7, 'the-owner')")
         .bind(repo_id.as_uuid()).bind(mr_id).bind(head.to_string())
+        .bind(main.to_string()).bind(accepted_sha.to_string())
         .bind("PROV-SCEN-REQ-CAG-SDEL-001-obligation-relaxed")
         .bind("obligation relaxed for the release cut, review 222e6a69")
         .execute(&pool).await.unwrap();
@@ -768,6 +816,50 @@ async fn the_sdel_deadlock_scenario_resolves_through_the_ordinary_merge_gate() {
     ).await.unwrap();
     let with_failing_validate = decision(&state).await;
     assert!(!with_failing_validate.allowed, "a failing agent/validate must still block: {:?}", with_failing_validate.reasons);
+
+    // Owner review §2: coordinate invalidation, proven against the same grant. A changed
+    // target base, a changed target branch or a changed accepted baseline each re-blocks
+    // the previously authorized downgrade, with the head untouched.
+    let blockers_at = |sha: common::Oid, target_branch: &'static str| {
+        let state = state.clone();
+        async move {
+            crate::spec_traceability::required_scenario_blockers(
+                &state.db_pool,
+                state.git_backend.as_ref(),
+                state.check_runs.as_ref(),
+                mr_id,
+                repo_id,
+                &sha,
+                target_branch,
+            ).await.unwrap()
+        }
+    };
+    // (a) A changed target base: `main` fast-forwards into the branch's own history, so the
+    // merge base with the head moves from the old main to the accepted snapshot — a
+    // coordinate the grant was not pinned to.
+    state.git_backend.update_ref(repo_id, "refs/heads/main", main.clone(), accepted_sha.clone()).await.unwrap();
+    let rebased = blockers_at(head.clone(), "main").await;
+    assert!(
+        rebased.iter().any(|b| b.contains("Obligation relaxed") && b.contains("downgraded")),
+        "an authorization for the old target base must not lift the obligation on a new one: {rebased:?}"
+    );
+    state.git_backend.update_ref(repo_id, "refs/heads/main", accepted_sha.clone(), main.clone()).await.unwrap();
+
+    // (b) A changed target branch: same head, same base lineage, a different branch name.
+    state.git_backend.update_ref(repo_id, "refs/heads/release/1", common::Oid::new("0".repeat(40)).unwrap(), main.clone()).await.unwrap();
+    let other_branch = blockers_at(head.clone(), "release/1").await;
+    assert!(
+        other_branch.iter().any(|b| b.contains("Obligation relaxed") && b.contains("downgraded")),
+        "an authorization pinned to 'main' must not lift on another target branch: {other_branch:?}"
+    );
+
+    // (c) A changed accepted baseline: the amendment re-accepted onto a newer snapshot.
+    sqlx::query("UPDATE spec_change SET created_from_sha = $1 WHERE id = $2")
+        .bind(head1.to_string()).bind(spec_change_id)
+        .execute(&pool).await.unwrap();
+    let rebaselined = blockers_at(head.clone(), "main").await;
+    let stale = rebaselined.iter().find(|b| b.contains("pinned to a different accepted baseline")).expect("an authorization pinned to the old accepted baseline must fail closed on a new one");
+    assert!(stale.contains("Obligation relaxed"), "{stale}");
 }
 
 /// CAG task 4.1 (REQ-CAG-008, design D9): the candidate-aware source changes ONLY where the

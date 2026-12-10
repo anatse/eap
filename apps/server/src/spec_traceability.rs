@@ -592,38 +592,52 @@ pub async fn required_scenario_blockers(
                 })
             })
             .collect();
-        // Substantive authorization (design D7, REQ-CAG-006): only a recorded human
-        // authorization bound to this exact pinned head, this canonical scenario id and
-        // this operation lifts the obligation. A plain MR approval is not this record, and
-        // a moved head invalidates what was granted before it.
-        let authorized: std::collections::HashSet<(String, String)> = sqlx::query_as(
-            "SELECT canonical_scenario_id, operation FROM required_scenario_authorization \
-             WHERE merge_request_id = $1 AND candidate_sha = $2",
+        // Substantive authorization (design D7, REQ-CAG-006; owner review §2): only a
+        // recorded human authorization bound to this exact set of pinned coordinates —
+        // head, target base, target branch AND the accepted baseline — lifts the
+        // obligation. Any changed coordinate makes the grant worthless, and a grant pinned
+        // to a different baseline is itself a fail-closed blocker: the owner authorized a
+        // different accepted state than the one now being evaluated.
+        let grants: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT a.canonical_scenario_id, a.operation, a.baseline_sha \
+             FROM required_scenario_authorization a \
+             WHERE a.merge_request_id = $1 AND a.candidate_sha = $2 \
+               AND a.target_base_sha = $3 AND a.target_branch = $4",
         )
         .bind(mr_id)
         .bind(sha.as_str())
+        .bind(target_base_sha.as_str())
+        .bind(target_branch)
         .fetch_all(db_pool)
         .await
         .map_err(|e| {
             common::Error::Other(format!("failed to read required-scenario authorizations for MR {mr_id}: {e}"))
-        })?
-        .into_iter()
-        .collect();
-        for (class, scenario) in classify_scenarios(&baseline_entries, &candidate_entries) {
+        })?;
+        for (class, entry) in classify_scenarios(&baseline_entries, &candidate_entries) {
             match class {
                 ScenarioClass::Removed => {
-                    if !authorized.contains(&(scenario.canonical_id.clone(), "removed".to_string())) {
+                    let granted = grants.iter().any(|(canonical, operation, baseline)| {
+                        canonical == &entry.canonical_id
+                            && operation == "removed"
+                            && baseline == created_from_sha.as_deref().unwrap_or("")
+                    });
+                    if !granted {
                         blockers.push(format!(
                             "accepted required scenario {:?} ({}) is removed by the candidate; authorization REQ-CAG-006 required (fail-closed)",
-                            scenario.name, scenario.requirement_id
+                            entry.name, entry.requirement_id
                         ));
                     }
                 }
                 ScenarioClass::Downgraded => {
-                    if !authorized.contains(&(scenario.canonical_id.clone(), "downgraded".to_string())) {
+                    let granted = grants.iter().any(|(canonical, operation, baseline)| {
+                        canonical == &entry.canonical_id
+                            && operation == "downgraded"
+                            && baseline == created_from_sha.as_deref().unwrap_or("")
+                    });
+                    if !granted {
                         blockers.push(format!(
                             "accepted required scenario {:?} ({}) is downgraded to optional by the candidate; authorization REQ-CAG-006 required (fail-closed)",
-                            scenario.name, scenario.requirement_id
+                            entry.name, entry.requirement_id
                         ));
                     }
                 }
@@ -631,6 +645,17 @@ pub async fn required_scenario_blockers(
                 // on the pinned head; unchanged reuses it (task 3.1 tightens the reuse
                 // predicate to exact SHA + fingerprint).
                 ScenarioClass::Added | ScenarioClass::Modified | ScenarioClass::Unchanged => {}
+            }
+            // A grant naming this scenario but pinned to another accepted baseline is a
+            // coordinate change, not a lift (owner review §2): fail-closed, even when the
+            // obligation itself no longer exists in the new baseline.
+            if grants.iter().any(|(canonical, _, baseline)| {
+                canonical == &entry.canonical_id && baseline != created_from_sha.as_deref().unwrap_or("")
+            }) {
+                blockers.push(format!(
+                    "authorization for scenario {:?} ({}) is pinned to a different accepted baseline (fail-closed)",
+                    entry.name, entry.requirement_id
+                ));
             }
         }
 
