@@ -614,6 +614,10 @@ impl AgentGateway {
                     details["command"] = serde_json::json!(evidence.command);
                     details["task_id"] = serde_json::json!(evidence.task_id);
                 }
+                // CAG REQ-CAG-005 (design D6): the check details alone are forgeable by any
+                // check-run writer; the execution id is what the gate verifies against the
+                // server-internal validation_execution record.
+                details["execution_id"] = serde_json::json!(execution_id);
                 details
             }
             Err(_) => serde_json::json!({

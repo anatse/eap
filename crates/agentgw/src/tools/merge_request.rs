@@ -661,20 +661,48 @@ impl AgentGateway {
         if rationale.is_empty() || rationale.len() > 4096 {
             return Err(McpError::invalid_request("rationale must be a non-empty explanation of at most 4096 characters", None));
         }
-        // The pinned candidate snapshot (design D7): the source head at authorization time.
-        // A later head is a new evaluation and needs a new authorization.
+        // The pinned candidate snapshot (design D7, owner review §2): every significant
+        // coordinate is recorded here and the grant dies with any of them — the head, the
+        // target base, the target branch and the accepted baseline of the change.
         let head = self.resolve_branch_tip(mr.source_repo_id, &mr.source_branch).await.map_err(|error| {
             McpError::invalid_request(format!("the merge request's source head cannot be resolved to pin the authorization: {error}"), None)
         })?;
+        let target_tip = self.resolve_branch_tip(mr.target_repo_id, &mr.target_branch).await.map_err(|error| {
+            McpError::invalid_request(format!("the target branch cannot be resolved to pin the authorization: {error}"), None)
+        })?;
+        let target_base = self.git_backend.merge_base(mr.target_repo_id, target_tip, head.clone(), None).await.map_err(|error| {
+            McpError::invalid_request(format!("the merge base with the target branch cannot be pinned: {error}"), None)
+        })?;
+        let changes: Vec<(Option<String>,)> = sqlx::query_as(
+            "SELECT DISTINCT sc.created_from_sha FROM agent_provenance ap \
+             JOIN repository_change rc ON rc.id = ap.repository_change_id \
+             JOIN spec_change sc ON sc.id = rc.spec_change_id \
+             WHERE ap.merge_request_id = $1 AND rc.repo_id = $2",
+        )
+        .bind(params.mr_id)
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|error| McpError::internal_error(format!("failed to read the pinned changes: {error}"), None))?;
+        if changes.len() != 1 {
+            return Err(McpError::invalid_request(
+                format!("the merge request pins {} spec changes — the authorization needs exactly one accepted baseline", changes.len()),
+                None,
+            ));
+        }
+        let baseline_sha = changes[0].0.clone().unwrap_or_default();
         sqlx::query(
             "INSERT INTO required_scenario_authorization \
-                 (repo_id, merge_request_id, candidate_sha, canonical_scenario_id, operation, rationale, authorized_by) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 (repo_id, merge_request_id, candidate_sha, target_base_sha, target_branch, baseline_sha, canonical_scenario_id, operation, rationale, authorized_by) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT (merge_request_id, canonical_scenario_id, operation, candidate_sha) DO NOTHING",
         )
         .bind(repo_id.as_uuid())
         .bind(params.mr_id)
         .bind(head.as_str())
+        .bind(target_base.as_str())
+        .bind(&mr.target_branch)
+        .bind(&baseline_sha)
         .bind(canonical)
         .bind(&params.operation)
         .bind(rationale)
@@ -682,8 +710,9 @@ impl AgentGateway {
         .execute(&self.db_pool)
         .await
         .map_err(|error| McpError::internal_error(format!("failed to persist the required-scenario authorization: {error}"), None))?;
-        let row: (String, String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
-            "SELECT rationale, authorized_by, created_at FROM required_scenario_authorization \
+        let row: (String, String, chrono::DateTime<chrono::Utc>, String, String, String) = sqlx::query_as(
+            "SELECT rationale, authorized_by, created_at, target_base_sha, target_branch, baseline_sha \
+             FROM required_scenario_authorization \
              WHERE merge_request_id = $1 AND canonical_scenario_id = $2 AND operation = $3 AND candidate_sha = $4",
         )
         .bind(params.mr_id)
@@ -709,6 +738,9 @@ impl AgentGateway {
             canonical_scenario_id: canonical.to_string(),
             operation: params.operation,
             candidate_sha: head.to_string(),
+            target_base_sha: row.3,
+            target_branch: row.4,
+            baseline_sha: row.5,
             rationale: row.0,
             authorized_by: row.1,
             created_at: row.2,
