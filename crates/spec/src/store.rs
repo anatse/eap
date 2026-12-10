@@ -2957,14 +2957,22 @@ impl SpecStore {
             .await
             .map_err(|e| Error::Other(format!("failed to allocate requirement ids: {e}")))?;
 
-            // Highest key the projection occupies above the current floor: any
-            // number in (floor, next_number] that is taken pushes the floor up.
+            // Highest key the projection OR an accepted/declared change delta
+            // occupies above the current floor: any number in
+            // (floor, next_number] that is taken pushes the floor up. The
+            // delta half is what keeps ids of accepted-but-not-yet-
+            // consolidated changes unique (the observed REQ-CAG failure).
             let occupied_max: Option<i64> = sqlx::query_scalar(
-                "SELECT MAX((regexp_match(r.requirement_key, '^REQ-' || $2 || '-([0-9]+)$'))[1]::BIGINT) \
-                 FROM spec_requirement r JOIN spec_source s ON s.repo_id = r.repo_id \
-                 WHERE s.system_id = $1 \
-                   AND (regexp_match(r.requirement_key, '^REQ-' || $2 || '-([0-9]+)$'))[1]::BIGINT > $3 \
-                   AND (regexp_match(r.requirement_key, '^REQ-' || $2 || '-([0-9]+)$'))[1]::BIGINT <= $4",
+                "SELECT MAX(tail) FROM ( \
+                   SELECT (regexp_match(r.requirement_key, '^REQ-' || $2 || '-([0-9]+)$'))[1]::BIGINT AS tail \
+                   FROM spec_requirement r JOIN spec_source s ON s.repo_id = r.repo_id \
+                   WHERE s.system_id = $1 \
+                 UNION ALL \
+                   SELECT (regexp_match(d.requirement_key, '^REQ-' || $2 || '-([0-9]+)$'))[1]::BIGINT \
+                   FROM spec_change_delta d JOIN spec_change c ON c.id = d.spec_change_id \
+                   WHERE c.system_id = $1 \
+                 ) t \
+                 WHERE tail > $3 AND tail <= $4",
             )
             .bind(system_id)
             .bind(prefix)
