@@ -5083,6 +5083,55 @@ mod tests {
         assert_eq!(next, vec!["REQ-REL-006".to_string()]);
     }
 
+    // Owner-approved repair 2026-12-10 (backlog: allocator can issue ids already
+    // occupied by accepted but not yet consolidated changes): once the counter row
+    // exists, the seed branch never runs again, so ids consolidated into the
+    // projection above the counter come back as "new" allocations. The allocator
+    // must skip occupied keys no matter how the counter row got there.
+    #[tokio::test]
+    async fn allocate_requirement_ids_skips_ids_occupied_by_a_projection_that_grew_past_the_counter() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let system_id = make_system(&pool).await;
+        let (store, repo_id) = store_with_repo().await;
+
+        // The counter starts below the projection, exactly like the observed CAG
+        // case: REQ-CAG-001..008 were consolidated while the counter sat at 3.
+        store.allocate_requirement_ids(system_id, "REL", 3).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'REPOSITORY', 'sha') ON CONFLICT (repo_id) DO UPDATE SET system_id = EXCLUDED.system_id")
+            .bind(repo_id.as_uuid())
+            .bind(system_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let capability_id = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_capability (id, repo_id, capability_key, title, position) VALUES ($1, $2, 'rel', 'Rel', 0)")
+            .bind(capability_id)
+            .bind(repo_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (n, key) in ["REQ-REL-004", "REQ-REL-005", "REQ-REL-008"].iter().enumerate() {
+            sqlx::query("INSERT INTO spec_requirement (id, capability_id, repo_id, requirement_key, is_stable, name, text, position) VALUES ($1, $2, $3, $4, true, 'n', 't', $5)")
+                .bind(uuid::Uuid::new_v4())
+                .bind(capability_id)
+                .bind(repo_id.as_uuid())
+                .bind(key)
+                .bind(n as i32)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        // The counter sits at 3; the projection occupies 004, 005 and 008. Both
+        // next batches must land on free numbers only.
+        let first = store.allocate_requirement_ids(system_id, "REL", 2).await.unwrap();
+        assert_eq!(first, vec!["REQ-REL-006".to_string(), "REQ-REL-007".to_string()]);
+        let second = store.allocate_requirement_ids(system_id, "REL", 2).await.unwrap();
+        // 009 lands inside the counter window above the floor; the free-but-skipped
+        // gap is legal (gaps are expected, ids are never reclaimed).
+        assert_eq!(second, vec!["REQ-REL-010".to_string(), "REQ-REL-011".to_string()]);
+    }
+
     #[tokio::test]
     async fn an_id_is_issued_only_up_to_what_was_allocated_for_its_own_prefix_and_system() {
         let pool = test_support::ephemeral_db_pool().await;
