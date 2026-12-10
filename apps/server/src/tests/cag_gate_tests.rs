@@ -412,6 +412,192 @@ async fn an_amendment_is_compared_against_its_accepted_snapshot() {
 /// to the pinned head, the canonical scenario id and the operation — lifts a removed
 /// obligation. A plain MR approval lifts nothing; an authorization for another head lifts
 /// nothing; the lifting authorization is itself traceable.
+/// Stage B task 1.2 (REQ-CAG-010, B3): the person-only MCP tool itself — `authorize_required_scenario` —
+/// is the only door to a substantive authorization. Proven through the real MCP surface (§4b): an agent
+/// credential is refused, the human grant comes back pinned to every coordinate (candidate head, target
+/// base, target branch, accepted baseline), the obligation actually lifts for that head, and a new
+/// source head invalidates the grant — the gate holds the obligation again.
+#[tokio::test]
+async fn the_mcp_authorize_tool_is_human_only_and_pins_every_coordinate() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let state = test_state_real_db(repo_root.path()).await;
+    let pool = state.db_pool.clone();
+    let org_id = common::OrgId::generate();
+    state.organizations.create_organization(
+        org_id,
+        None,
+        "CAG Auth MCP",
+        common::OrgSlug::new(format!("cag_auth_mcp_{}", Uuid::new_v4().simple())).unwrap(),
+    ).await.unwrap();
+    let repo_id = create_repo_in_org(&state, org_id, &format!("cag-auth-mcp-{}", Uuid::new_v4().simple())).await;
+    seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+    let main = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "main").await.unwrap();
+
+    let slug = format!("auth-mcp-{}", Uuid::new_v4().simple());
+    let accepted = "## ADDED Requirements\n\n### Requirement: Authorization gate\n<!-- id: REQ-CAG-AUTH-002 -->\nThe platform MUST hold accepted obligations until substantively authorized.\n\n#### Scenario: Authorized away\n<!-- acceptance: required -->\n- **WHEN** an authorized removal is recorded\n- **THEN** only then the obligation lifts\n".to_string();
+    let tree = state.git_backend.write_tree_with_files(
+        repo_id,
+        main.clone(),
+        &[git::FileOp::Write {
+            path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md"),
+            mode: git::FileMode::Regular,
+            content: accepted.as_bytes().to_vec(),
+        }],
+    ).await.unwrap();
+    let accepted_sha = state.git_backend.create_commit(
+        repo_id,
+        tree,
+        std::slice::from_ref(&main),
+        git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+        "accepted snapshot",
+    ).await.unwrap();
+    let accepted_sha = common::Oid::new(accepted_sha.to_string()).unwrap();
+
+    let amended = "## ADDED Requirements\n\n### Requirement: Authorization gate\n<!-- id: REQ-CAG-AUTH-002 -->\nThe platform MUST hold accepted obligations until substantively authorized.\n".to_string();
+    let tree = state.git_backend.write_tree_with_files(
+        repo_id,
+        accepted_sha.clone(),
+        &[git::FileOp::Write {
+            path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md"),
+            mode: git::FileMode::Regular,
+            content: amended.as_bytes().to_vec(),
+        }],
+    ).await.unwrap();
+    let head = state.git_backend.create_commit(
+        repo_id,
+        tree,
+        std::slice::from_ref(&accepted_sha),
+        git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+        "removes an accepted required scenario",
+    ).await.unwrap();
+    let head = common::Oid::new(head.to_string()).unwrap();
+    state.git_backend.update_ref(repo_id, "refs/heads/agent/auth", common::Oid::new("0".repeat(40)).unwrap(), head.clone()).await.unwrap();
+    let mr_id = Uuid::new_v4();
+    state.merge_requests.create(mr_id, repo_id, "main", repo_id, "agent/auth", "CAG authorization MCP", "", "cag-agent", false, None).await.unwrap();
+
+    let system_id = common::OrgId::new(Uuid::new_v4());
+    sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+        .bind(system_id.as_uuid())
+        .bind(format!("cag-system-{}", system_id.as_uuid()))
+        .bind(format!("cag_sys_{}", &system_id.as_uuid().simple().to_string()[..16]))
+        .execute(&pool).await.unwrap();
+    let spec_change_id = Uuid::new_v4();
+    let repository_change_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+        .bind(repo_id.as_uuid()).bind(system_id.as_uuid()).bind(accepted_sha.to_string())
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, $4, $5)")
+        .bind(spec_change_id).bind(system_id.as_uuid()).bind(repo_id.as_uuid()).bind(&slug).bind(accepted_sha.to_string())
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'COMPLETED')")
+        .bind(repository_change_id).bind(spec_change_id).bind(repo_id.as_uuid())
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at) VALUES ($1, $2, $3, now())")
+        .bind(spec_change_id).bind(repo_id.as_uuid()).bind(main.to_string())
+        .execute(&pool).await.unwrap();
+    let agent_task_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, status, repository_change_id) VALUES ($1, $2, 'CAG gate MCP fixture', 'cag-agent', 'in_progress', $3)")
+        .bind(agent_task_id).bind(repo_id.as_uuid()).bind(repository_change_id)
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, merge_request_id) VALUES ($1, 'cag-agent', 'agent', 'open_merge_request', $2, $3, $4, $5)")
+        .bind(repo_id.as_uuid()).bind(mr_id.to_string()).bind(repository_change_id).bind(agent_task_id).bind(mr_id)
+        .execute(&pool).await.unwrap();
+
+    bind_and_invalidate(&state, org_id, "human-owner", metadata::Role::Owner, metadata::Effect::Allow).await;
+    let human = format!("Bearer {}", auth::pat::create(&pool, "human-owner", "the person authorizing the removal", None).await.unwrap().token);
+    let agent = format!("Bearer {}", auth::pat::create_agent(&pool, "cag-agent", "the agent asking for the lift", None).await.unwrap().token);
+    let app = build_app(state.clone());
+    let session = mcp_initialize(&app).await;
+    let call = |auth: String, tool_args: serde_json::Value| {
+        let app = app.clone();
+        let session = session.clone();
+        async move {
+            mcp_call_tool(&app, &session, Some(auth.as_str()), "authorize_required_scenario", tool_args).await
+        }
+    };
+    let tool_args = serde_json::json!({
+        "repo_id": repo_id.as_uuid(),
+        "mr_id": mr_id,
+        "canonical_scenario_id": "PROV-SCEN-REQ-CAG-AUTH-002-authorized-away",
+        "operation": "removed",
+        "rationale": "obligation deliberately retired for the Stage B live fixture",
+    });
+
+    let blockers = |sha: common::Oid| {
+        let state = state.clone();
+        async move {
+            crate::spec_traceability::required_scenario_blockers(
+                &state.db_pool,
+                state.git_backend.as_ref(),
+                state.check_runs.as_ref(),
+                mr_id,
+                repo_id,
+                &sha,
+                "main",
+            ).await.unwrap()
+        }
+    };
+    let held = |found: &Vec<String>| {
+        found.iter().any(|b| b.contains("Authorized away") && b.contains("removed") && b.contains("REQ-CAG-006"))
+    };
+
+    // Half one: an agent credential is refused at the door — no grant row appears.
+    let refused = call(agent.clone(), tool_args.clone()).await;
+    assert!(refused.to_string().contains("only a human credential"), "{refused}");
+    let rows: (i64,) = sqlx::query_as("SELECT count(*) FROM required_scenario_authorization WHERE merge_request_id = $1")
+        .bind(mr_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(rows.0, 0, "a refused call must not leave an authorization row");
+
+    // Half two: the human call succeeds and returns every pinned coordinate.
+    let granted = call(human.clone(), tool_args).await;
+    let out = &granted["result"]["structuredContent"];
+    assert_eq!(out["candidate_sha"].as_str(), Some(head.as_str()), "{granted}");
+    assert_eq!(out["target_base_sha"].as_str(), Some(main.as_str()), "{granted}");
+    assert_eq!(out["target_branch"].as_str(), Some("main"), "{granted}");
+    assert_eq!(out["baseline_sha"].as_str(), Some(accepted_sha.as_str()), "{granted}");
+    assert_eq!(out["authorized_by"].as_str(), Some("human-owner"), "{granted}");
+    assert!(out["rationale"].as_str().unwrap().contains("Stage B live fixture"), "{granted}");
+
+    // The grant actually lifts the obligation for the pinned head.
+    let lifted = blockers(head.clone()).await;
+    assert!(!lifted.iter().any(|b| b.contains("Authorized away") && b.contains("removed")), "{lifted:?}");
+
+    // Half three: a new source head invalidates the grant — the gate holds again.
+    let tree = state.git_backend.write_tree_with_files(
+        repo_id,
+        head.clone(),
+        &[git::FileOp::Write {
+            path: format!("openspec/changes/{slug}/specs/trace-cap/extra.md"),
+            mode: git::FileMode::Regular,
+            content: b"unrelated edit that moves the head\n".to_vec(),
+        }],
+    ).await.unwrap();
+    let new_head = state.git_backend.create_commit(
+        repo_id,
+        tree,
+        std::slice::from_ref(&head),
+        git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+        "moves the source head after the authorization",
+    ).await.unwrap();
+    let new_head = common::Oid::new(new_head.to_string()).unwrap();
+    state.git_backend.update_ref(repo_id, "refs/heads/agent/auth", head.clone(), new_head.clone()).await.unwrap();
+    let stale = blockers(new_head.clone()).await;
+    assert!(held(&stale), "a grant pinned to the old head must not lift the obligation for the new head: {stale:?}");
+
+    // And the tool re-pins honestly: a new human call binds the new head, not the old one.
+    let regranted = call(human.clone(), serde_json::json!({
+        "repo_id": repo_id.as_uuid(),
+        "mr_id": mr_id,
+        "canonical_scenario_id": "PROV-SCEN-REQ-CAG-AUTH-002-authorized-away",
+        "operation": "removed",
+        "rationale": "re-authorized for the moved head",
+    })).await;
+    assert_eq!(regranted["result"]["structuredContent"]["candidate_sha"].as_str(), Some(new_head.as_str()), "{regranted}");
+
+    // The fixture ids above are part of the provenance rows the gate reads; keep them named.
+    let _ = (spec_change_id, repository_change_id);
+}
+
 #[tokio::test]
 async fn only_the_substantive_authorization_lifts_a_removed_obligation() {
     let repo_root = tempfile::tempdir().unwrap();
