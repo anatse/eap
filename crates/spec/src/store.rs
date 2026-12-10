@@ -2933,25 +2933,58 @@ impl SpecStore {
         // actually wins the race for this `(system_id, prefix)`; every
         // other concurrent caller takes the `DO UPDATE` branch and adds
         // `count` to the row that's actually committed.
-        let next_number: i64 = sqlx::query_scalar(
-            "INSERT INTO spec_requirement_id_allocation (system_id, prefix, next_number) \
-             VALUES ($1, $2, $3) \
-             ON CONFLICT (system_id, prefix) DO UPDATE \
-                 SET next_number = spec_requirement_id_allocation.next_number + $4 \
-             RETURNING next_number",
-        )
-        .bind(system_id)
-        .bind(prefix)
-        .bind(seed + count)
-        .bind(count)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| Error::Other(format!("failed to allocate requirement ids: {e}")))?;
+        //
+        // The seed can only help the very first call: once the counter
+        // row exists, the `DO UPDATE` branch ignores it, and ids that
+        // reach the projection by another path (an accepted-but-not-yet-
+        // consolidated change, a hand-written id) would come back as
+        // "new" allocations. So every batch is checked against the
+        // projection's occupied keys and the counter is advanced past
+        // any collision until the whole range is free.
+        loop {
+            let next_number: i64 = sqlx::query_scalar(
+                "INSERT INTO spec_requirement_id_allocation (system_id, prefix, next_number) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (system_id, prefix) DO UPDATE \
+                     SET next_number = spec_requirement_id_allocation.next_number + $4 \
+                 RETURNING next_number",
+            )
+            .bind(system_id)
+            .bind(prefix)
+            .bind(seed + count)
+            .bind(count)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to allocate requirement ids: {e}")))?;
 
-        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the id allocation: {e}")))?;
-
-        let start = next_number - count;
-        Ok((1..=count).map(|i| format!("REQ-{prefix}-{:03}", start + i)).collect())
+            // Highest key the projection occupies above the current floor: any
+            // number in (floor, next_number] that is taken pushes the floor up.
+            let occupied_max: Option<i64> = sqlx::query_scalar(
+                "SELECT MAX((regexp_match(r.requirement_key, '^REQ-' || $2 || '-([0-9]+)$'))[1]::BIGINT) \
+                 FROM spec_requirement r JOIN spec_source s ON s.repo_id = r.repo_id \
+                 WHERE s.system_id = $1 \
+                   AND (regexp_match(r.requirement_key, '^REQ-' || $2 || '-([0-9]+)$'))[1]::BIGINT > $3 \
+                   AND (regexp_match(r.requirement_key, '^REQ-' || $2 || '-([0-9]+)$'))[1]::BIGINT <= $4",
+            )
+            .bind(system_id)
+            .bind(prefix)
+            .bind(floor)
+            .bind(next_number)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to check occupied requirement ids: {e}")))?;
+            if let Some(m) = occupied_max {
+                floor = m;
+            }
+            if next_number - floor >= count {
+                // Free window of `count` numbers inside (floor, next_number]:
+                // sit as high as the counter window allows so sequential calls
+                // keep climbing the counter instead of reusing the floor gap.
+                let start = std::cmp::max(next_number - count, floor);
+                tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the id allocation: {e}")))?;
+                return Ok((1..=count).map(|i| format!("REQ-{prefix}-{:03}", start + i)).collect());
+            }
+        }
     }
 
     /// Whether the platform stands behind this requirement id for this System: it was
