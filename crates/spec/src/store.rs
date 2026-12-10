@@ -2940,7 +2940,10 @@ impl SpecStore {
         // consolidated change, a hand-written id) would come back as
         // "new" allocations. So every batch is checked against the
         // projection's occupied keys and the counter is advanced past
-        // any collision until the whole range is free.
+        // any collision until the whole range is free. Occupancy is read from
+        // both the consolidated projection (spec_requirement) and declared
+        // change deltas (spec_change_delta), so an accepted-but-not-yet-
+        // consolidated id is skipped too.
         loop {
             let next_number: i64 = sqlx::query_scalar(
                 "INSERT INTO spec_requirement_id_allocation (system_id, prefix, next_number) \
