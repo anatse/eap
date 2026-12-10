@@ -887,6 +887,58 @@ async fn the_apply_refuses_a_pin_that_is_not_the_current_approved_commit() {
     assert_eq!(change.numbers_adopted().await, vec!["1.1", "1.2"]);
 }
 
+/// A retired line absent from the pinned checklist stays in history and is not requeued.
+#[tokio::test]
+async fn a_retired_line_missing_from_the_pinned_checklist_is_not_requeued() {
+    let change = fenced_change(&[("1.1", "Write the gateway")]).await;
+    let stale_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) \
+         VALUES ($1, $2, '1. Plan', '4.7', 'Removed checklist line', false, 2)",
+    )
+    .bind(stale_id)
+    .bind(change.spec_change_id)
+    .execute(&change.pool)
+    .await
+    .unwrap();
+    let repository_change_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM repository_change WHERE spec_change_id = $1 LIMIT 1",
+    )
+    .bind(change.spec_change_id)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_task (id, repo_id, title, status, priority, author_subject, spec_change_task_id, repository_change_id) \
+         VALUES ($1, $2, 'removed checklist line', 'cancelled', 'normal', 'mirror-test', $3, $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(change.repo.as_uuid())
+    .bind(stale_id)
+    .bind(repository_change_id)
+    .execute(&change.pool)
+    .await
+    .unwrap();
+
+    let (preview_status, preview) = change.preview().await;
+    assert_eq!(preview_status, StatusCode::OK, "{preview}");
+    assert!(preview["blockers"].as_array().unwrap().is_empty(), "{preview}");
+    let added: Vec<&str> = preview["plan"]["added"].as_array().unwrap()
+        .iter().filter_map(|task| task["number"].as_str()).collect();
+    assert_eq!(added, vec!["1.1"], "only the pinned checklist line is planned: {preview}");
+
+    let (apply_status, apply_body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(apply_status, StatusCode::OK, "the pinned checklist applies: {apply_body}");
+    let live_stale_tasks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM agent_task WHERE spec_change_task_id = $1 AND status <> 'cancelled'",
+    )
+    .bind(stale_id)
+    .fetch_one(&change.pool)
+    .await
+    .unwrap();
+    assert_eq!(live_stale_tasks, 0, "the removed 4.7 line must not return to the queue");
+}
+
 /// A retry through either surface after the first adoption must not duplicate the queue.
 #[tokio::test]
 async fn adopting_twice_does_not_duplicate_the_queue() {

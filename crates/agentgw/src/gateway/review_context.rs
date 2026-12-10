@@ -581,37 +581,6 @@ fn review_file_priority(path: &str) -> u8 {
     }
 }
 
-#[cfg(test)]
-mod review_diff_policy_tests {
-    use super::{review_file_priority, review_path_is_included};
-
-    #[test]
-    fn vendored_generated_binary_like_and_lock_paths_are_excluded() {
-        for path in [
-            "vendor/lib/src.rs",
-            "crates/app/third_party/lib.rs",
-            "web/node_modules/pkg/index.ts",
-            "target/generated.rs",
-            "src/client.generated.ts",
-            "src/types.pb.go",
-            "web/app.min.js",
-            "web/app.js.map",
-            "Cargo.lock",
-        ] {
-            assert!(!review_path_is_included(path), "{path} must be omitted");
-        }
-        assert!(review_path_is_included("crates/server/src/lib.rs"));
-        assert!(review_path_is_included("openspec/changes/example/specs/code-review/spec.md"));
-    }
-
-    #[test]
-    fn source_files_precede_tests_and_documentation_within_the_diff_budget() {
-        assert!(review_file_priority("src/review.rs") < review_file_priority("tests/review.rs"));
-        assert!(review_file_priority("tests/review.rs") < review_file_priority("README.md"));
-        assert_eq!(review_file_priority("src/review.rs"), review_file_priority("src/review.ts"));
-    }
-}
-
 fn read_content(file: &Value) -> Option<&str> {
     file["content"]
         .as_str()
@@ -647,4 +616,35 @@ fn proposal_goals(proposal: &str) -> Option<&str> {
         }
     }
     Some(proposal.get(start..)?.trim()).filter(|s| start > 0 && !s.is_empty())
+}
+
+#[cfg(test)]
+mod review_diff_policy_tests {
+    use super::{review_file_priority, review_path_is_included};
+
+    #[test]
+    fn vendored_generated_binary_like_and_lock_paths_are_excluded() {
+        for path in [
+            "vendor/lib/src.rs",
+            "crates/app/third_party/lib.rs",
+            "web/node_modules/pkg/index.ts",
+            "target/generated.rs",
+            "src/client.generated.ts",
+            "src/types.pb.go",
+            "web/app.min.js",
+            "web/app.js.map",
+            "Cargo.lock",
+        ] {
+            assert!(!review_path_is_included(path), "{path} must be omitted");
+        }
+        assert!(review_path_is_included("crates/server/src/lib.rs"));
+        assert!(review_path_is_included("openspec/changes/example/specs/code-review/spec.md"));
+    }
+
+    #[test]
+    fn source_files_precede_tests_and_documentation_within_the_diff_budget() {
+        assert!(review_file_priority("src/review.rs") < review_file_priority("tests/review.rs"));
+        assert!(review_file_priority("tests/review.rs") < review_file_priority("README.md"));
+        assert_eq!(review_file_priority("src/review.rs"), review_file_priority("src/review.ts"));
+    }
 }
