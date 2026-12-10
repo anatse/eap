@@ -17,6 +17,9 @@ pub struct OpenMergeRequestParams {
     pub description: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Optional immutable review routing hint fixed when the merge request is created.
+    #[serde(default)]
+    pub change_intent: Option<String>,
     /// **Defaults to `true`** — deliberately stricter than
     /// `POST /repos/{id}/merge-requests`'s own REST default (`false`).
     /// An MR's `is_draft` isn't cosmetic: `MergeRequestRepository::merge`
@@ -105,6 +108,7 @@ pub struct MergeRequestDetail {
     pub title: String,
     pub description: String,
     pub tags: Vec<String>,
+    pub change_intent: Option<String>,
     pub author_subject: String,
     pub status: &'static str,
     pub is_draft: bool,

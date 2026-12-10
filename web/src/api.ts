@@ -1,9 +1,13 @@
-// API wrapper over the real REST routes. Same-origin `/api/*`: the iam-proxy
-// web layer injects `Authorization: Bearer <session token>` server-side
-// (REQ-AUTH-001) -- the SPA never attaches credentials itself, and any
-// Authorization header a caller tried to set would be dropped by the proxy
-// anyway (measured, evidence/2.1).
+Warning: truncated output (original token count: 51657)
+Total output lines: 4842
 
+// UI-1c: a thin fetch wrapper over the real REST routes UI-1a added
+// (`GET /repos`, `GET /repos/{id}/tree`, `GET /repos/{id}/blob`) --
+// every call attaches the real Bearer token from `auth.ts`, the same
+// header shape `App.tsx`'s own original `GET /repos` call already
+// proved round-trips against the real backend.
+
+import { getAccessToken } from "./auth";
 import { config } from "./config";
 
 export interface RepoSummary {
@@ -23,8 +27,6 @@ export interface RepoSummary {
   /// means the repository has no mirror; the remote URL and secrets are never
   /// part of it.
   mirror?: RepoMirrorSummary;
-  /// Whether this caller may open the admin-only mirror history.
-  can_admin?: boolean;
 }
 
 export interface RepoMirrorSummary {
@@ -36,10 +38,8 @@ export interface RepoMirrorEntry {
   direction: string;
   last_pull_status?: string;
   last_pull_synced_at?: string;
-  last_pull_outcome?: string;
   last_push_status?: string;
   last_push_synced_at?: string;
-  last_push_outcome?: string;
 }
 
 export interface TreeEntry {
@@ -204,6 +204,7 @@ export interface BranchProtectionListing {
 
 export interface MergeRequestInfo {
   tags?: string[];
+  change_intent?: string | null;
   id: string;
   target_repo_id: string;
   target_branch: string;
@@ -383,9 +384,6 @@ export interface MrDiff {
   /// itself is always complete, so this is the only way to tell "nothing
   /// more changed" apart from "the backend stopped paying for content."
   truncated: boolean;
-  /// Content is loaded for a window of files; the offset of the next window,
-  /// `null` when the whole list is covered.
-  next_offset?: number | null;
 }
 
 /// `GET /repos/{id}/commits/{sha}/diff` (UI-2d) -- a single commit's own
@@ -590,10 +588,8 @@ export interface MirrorInfo {
   credentials_secret_id?: string;
   last_pull_status?: string;
   last_pull_synced_at?: string;
-  last_pull_outcome?: string;
   last_push_status?: string;
   last_push_synced_at?: string;
-  last_push_outcome?: string;
 }
 
 export interface MirrorSyncAttempt {
@@ -743,11 +739,6 @@ export interface AgentRunPolicyEvaluation {
   requested_paths: string[];
   facts_hash: string;
   created_at: string;
-  /// Set when a human already approved this evaluation; the evaluation's
-  /// `verdict` stays `human_gate`/`escalate` regardless.
-  approval_id?: string | null;
-  approved_by?: string | null;
-  approved_at?: string | null;
 }
 
 /// One `agent_run_policy_evaluation` row still awaiting a human decision,
@@ -769,16 +760,6 @@ export interface AgentRunPathPolicy {
   allowed_path_globs: string[];
   source: "repository" | "organization" | "deployment" | "default";
   source_org_path?: string;
-}
-
-export type AgentAutonomyMode = "strict_control" | "standard_engineering_autonomy";
-
-export interface AgentAutonomyPolicy {
-  repo_id: string;
-  mode: AgentAutonomyMode;
-  source: "repository" | "organization" | "deployment" | "task" | "default";
-  source_org_path?: string | null;
-  mandatory: boolean;
 }
 
 /// Effective repo-scoped limits and the source of each risk-class value.
@@ -879,57 +860,24 @@ export interface SshKeyInfo {
   revoked_at?: string;
 }
 
-/// Any API 401 means the server-side session is dead (the proxy injects
-/// credentials itself; the SPA has nothing to renew) -- recover instead of
-/// showing dead error states: redirect to the proxy's sign-in, returning
-/// to the current page. If the Keycloak SSO session is alive this is
-/// seamless; if not, it lands on the login form. The cooldown guard keeps
-/// a broken session from looping login -> 401 -> login. Network-level
-/// failures are recovered the same way: a dead session can also surface as
-/// a 302 that fetch follows cross-origin and dies on CORS (user-reported
-/// "network error" after token expiry, 2026-12-07) -- an opaque failure
-/// with no status to inspect.
-let lastAuthRedirect = 0;
-function recoverAuth(): void {
-  if (Date.now() - lastAuthRedirect < 10_000) return;
-  lastAuthRedirect = Date.now();
-  const here = window.location.pathname + window.location.search;
-  window.location.assign(`${config.authBaseUrl}/oauth2/start?rd=${encodeURIComponent(here || "/")}`);
-}
-
 async function apiFetch(path: string): Promise<Response> {
-  let res: Response;
-  try {
-    res = await fetch(`${config.apiBaseUrl}/api${path}`, {
-      headers: { "X-Requested-With": "fetch" },
-    });
-  } catch {
-    recoverAuth();
-    throw new Error(`${path}: network error -- redirecting to sign-in`);
-  }
-  if (res.status === 401) recoverAuth();
-  return res;
+  return fetch(`${config.apiBaseUrl}${path}`, {
+    headers: { Authorization: `Bearer ${getAccessToken() ?? ""}` },
+  });
 }
 
-/// Mutating calls (`POST`/`PUT`/`PATCH`/`DELETE`) -- no Authorization header
-/// here either; the proxy injects it from the server-side session.
-async function apiMutate(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown): Promise<Response> {
-  let res: Response;
-  try {
-    res = await fetch(`${config.apiBaseUrl}/api${path}`, {
-      method,
-      headers: {
-        "X-Requested-With": "fetch",
-        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-  } catch {
-    recoverAuth();
-    throw new Error(`${path}: network error -- redirecting to sign-in`);
-  }
-  if (res.status === 401) recoverAuth();
-  return res;
+/// UI-3b's own first mutating calls (`POST`/`PATCH`/`DELETE`) -- every
+/// prior slice only ever needed `apiFetch`'s plain `GET`.
+async function apiMutate(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown, extraHeaders: Record<string, string> = {}): Promise<Response> {
+  return fetch(`${config.apiBaseUrl}${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${getAccessToken() ?? ""}`,
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      ...extraHeaders,
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
 }
 
 async function expectOk(res: Response, what: string): Promise<Response> {
@@ -1617,32 +1565,6 @@ export const cancelTask = (repoId: string, taskId: string) => taskAction(repoId,
 /// REQ-ACI-017: a person returns a task stopped for decomposition or clarification to the queue; agent tokens are refused.
 export const reopenTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "reopen");
 
-/// SDEL L4 (REQ-SDEL-005): durable task-level execution release, separate from `releaseTask` (which frees a claim).
-export async function releaseTaskExecution(repoId: string, taskId: string, reason?: string): Promise<AgentTaskInfo> {
-  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/execution-release`, "POST", { reason });
-  await expectOk(res, "POST task execution release");
-  return (await res.json()) as AgentTaskInfo;
-}
-
-/// SDEL L4 (REQ-SDEL-004): a task-specific execution hold that a change release does not clear.
-export async function holdTaskExecution(repoId: string, taskId: string, reason?: string): Promise<AgentTaskInfo> {
-  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/execution-hold`, "POST", { reason });
-  await expectOk(res, "POST task execution hold");
-  return (await res.json()) as AgentTaskInfo;
-}
-
-/// SDEL L4 (REQ-SDEL-005): release every held task of a change; person-only.
-export async function releaseChangeExecution(repoId: string, changeId: string, reason?: string): Promise<{ repository_change_id: string; released_tasks: number }> {
-  const res = await apiMutate(`/repos/${repoId}/repository-changes/${changeId}/execution-release`, "POST", { reason });
-  return (await expectOk(res, "POST change execution release")).json() as Promise<{ repository_change_id: string; released_tasks: number }>;
-}
-
-/// SDEL L4 (REQ-SDEL-004): re-hold a whole change; person-only.
-export async function holdChangeExecution(repoId: string, changeId: string, reason?: string): Promise<{ repository_change_id: string; held_tasks: number }> {
-  const res = await apiMutate(`/repos/${repoId}/repository-changes/${changeId}/execution-hold`, "POST", { reason });
-  return (await expectOk(res, "POST change execution hold")).json() as Promise<{ repository_change_id: string; held_tasks: number }>;
-}
-
 /// REQ-ACI-029: "continue now" for a task whose chain waits for a model limit -- its waiting retries become due at once and
 /// the pause of their deployment is lifted. A person only: an agent token gets 403. No attempt is spent.
 ///
@@ -2100,12 +2022,27 @@ export interface AiReviewProcessStage {
   mode: "sequential" | "parallel";
 }
 
+export type AiReviewCondition =
+  | { type: "task_type"; value: string }
+  | { type: "tag"; value: string }
+  | { type: "stage_outcome"; stage_id: string; is: string }
+  | { type: "finding_count"; stage_id: string; minimum: number }
+  | { type: "all" | "any"; conditions: AiReviewCondition[] }
+  | { type: "not"; condition: AiReviewCondition };
+
+export type AiReviewBlock =
+  | { type: "stage"; id: string; reviewers: AiReviewProcessStage; supervisor_profile_id: string }
+  | { type: "sequence"; blocks: AiReviewBlock[] }
+  | { type: "parallel"; blocks: AiReviewBlock[] }
+  | { type: "branch"; cases: { condition: AiReviewCondition; block: AiReviewBlock }[]; default: AiReviewBlock };
+
 export interface AiReviewProcess {
   id: string;
   tag: string;
   org_id: string | null;
   repo_id: string | null;
   stages: AiReviewProcessStage[];
+  tree: AiReviewBlock;
   supervisor_profile_id: string;
   version: number;
   updated_by: string;
@@ -2117,37 +2054,7 @@ export interface AiReviewProcessInput {
   tag: string;
   stages: AiReviewProcessStage[];
   supervisor_profile_id: string;
-}
-
-export interface AiReviewDryRunStage {
-  stage: number;
-  kind: "reviewer" | "supervisor";
-  position: number;
-  profile_id: string;
-  agent_task_id: string;
-  task_status: string;
-  result: string | null;
-  input_tokens: number | null;
-  output_tokens: number | null;
-  reported_cost_micros: number | null;
-}
-
-export interface AiReviewDryRun {
-  id: string;
-  run_id: string;
-  source_run_id: string;
-  status: "queued" | "running" | "completed" | "cancelled" | "failed";
-  findings: unknown[] | null;
-  error: string | null;
-  stages: AiReviewDryRunStage[];
-  created_at: string;
-  finished_at: string | null;
-}
-
-export interface AiReviewDryRunCreated {
-  id: string;
-  run_id: string;
-  status: "queued";
+  tree?: AiReviewBlock;
 }
 
 export async function listOrgAiReviewProcesses(orgId: string): Promise<AiReviewProcess[]> {
@@ -2205,17 +2112,21 @@ export async function saveRepoAiReviewProcess(repoId: string, process: AiReviewP
   return (await res.json()) as AiReviewProcess;
 }
 
-export async function startAiReviewDryRun(repoId: string, process: AiReviewProcess, mrId: string): Promise<AiReviewDryRunCreated> {
-  const res = await apiMutate(`/repos/${repoId}/ai-review-processes/${process.id}/dry-run`, "POST", {
-    mr_id: mrId,
-    process_version: process.version,
-  });
-  await expectOk(res, "POST AI review process dry-run");
-  return (await res.json()) as AiReviewDryRunCreated;
+export interface AiReviewDryRun {
+  run_id: string;
+  state: string;
+  selected_blocks: { block_path: number[]; status: string; selected_case: number | null }[];
+  findings: unknown[];
 }
 
-export async function getAiReviewDryRun(repoId: string, id: string): Promise<AiReviewDryRun> {
-  const res = await expectOk(await apiFetch(`/repos/${repoId}/ai-review-dry-runs/${id}`), "GET AI review dry-run");
+export async function startAiReviewDryRun(repoId: string, mrId: string, idempotencyKey: string): Promise<{ run_id: string; state: string }> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/ai-review-dry-runs`, "POST", {}, { "Idempotency-Key": idempotencyKey });
+  await expectOk(res, "POST AI review dry-run");
+  return (await res.json()) as { run_id: string; state: string };
+}
+
+export async function getAiReviewDryRun(repoId: string, runId: string): Promise<AiReviewDryRun> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/ai-review-dry-runs/${runId}`), "GET AI review dry-run");
   return (await res.json()) as AiReviewDryRun;
 }
 
@@ -2283,7 +2194,7 @@ export async function getMergeRequest(repoId: string, mrId: string): Promise<Mer
 /// own source branch.
 export async function createMergeRequest(
   repoId: string,
-  opts: { sourceRepoId?: string; sourceBranch: string; targetBranch: string; title: string; description?: string; draft?: boolean; stackedOnMrId?: string },
+  opts: { sourceRepoId?: string; sourceBranch: string; targetBranch: string; title: string; description?: string; draft?: boolean; stackedOnMrId?: string; changeIntent?: string },
 ): Promise<MergeRequestInfo> {
   const res = await apiMutate(`/repos/${repoId}/merge-requests`, "POST", {
     source_repo_id: opts.sourceRepoId ?? repoId,
@@ -2293,6 +2204,7 @@ export async function createMergeRequest(
     description: opts.description ?? "",
     draft: opts.draft ?? false,
     stacked_on_mr_id: opts.stackedOnMrId,
+    change_intent: opts.changeIntent,
   });
   await expectOk(res, "POST merge request");
   return (await res.json()) as MergeRequestInfo;
@@ -2334,9 +2246,8 @@ export async function rerunMergeRequestVerification(repoId: string, mrId: string
 /// throws `MergeFailureError` instead of the generic HTTP-status message
 /// `expectOk` would otherwise produce, so a caller can show the real
 /// files or the blocking merge request rather than just "request failed".
-export async function mergeMergeRequest(repoId: string, mrId: string, deleteSourceBranch = false): Promise<MergeRequestInfo> {
-  const qs = deleteSourceBranch ? "?delete_source_branch=true" : "";
-  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/merge${qs}`, "POST");
+export async function mergeMergeRequest(repoId: string, mrId: string): Promise<MergeRequestInfo> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/merge`, "POST");
   if (res.status === 409) {
     const text = await res.text().catch(() => "");
     const body = text ? ((): MergeFailureBody | null => { try { return JSON.parse(text) as MergeFailureBody; } catch { return null; } })() : null;
@@ -2393,9 +2304,8 @@ export async function removeRequestedReviewer(repoId: string, mrId: string, subj
 
 /// `GET /repos/{id}/merge-requests/{mrId}/diff` (UI-4a) -- the real diff
 /// content between this MR's target and source tips.
-export async function getMrDiff(repoId: string, mrId: string, offset = 0, limit = 50): Promise<MrDiff> {
-  const qs = new URLSearchParams({ offset: String(offset), limit: String(limit) });
-  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/diff?${qs}`), "GET diff");
+export async function getMrDiff(repoId: string, mrId: string): Promise<MrDiff> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/diff`), "GET diff");
   return (await res.json()) as MrDiff;
 }
 
@@ -2458,143 +2368,7 @@ export async function getRationale(repoId: string, sha: string): Promise<Rationa
 /// Found live: a comment left while an earlier push was the tip went
 /// silently invisible the moment a later push moved it -- `listComments`
 /// (keyed to one exact sha) can't find it, this can.
-export async function getMrComments(repoId: string, mrId: string): Promise<CommitComment[]> {
-  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/comments`), "GET MR comments");
-  return (await res.json()) as CommitComment[];
-}
-
-/// `POST /repos/{id}/commits/{sha}/comments` -- `filePath`/`line` must
-/// both be set (an inline comment) or both omitted (a general one),
-/// enforced server-side.
-export async function createComment(repoId: string, sha: string, body: string, filePath?: string, line?: number, parentId?: string): Promise<CommitComment> {
-  const res = await apiMutate(`/repos/${repoId}/commits/${sha}/comments`, "POST", { body, file_path: filePath, line, parent_id: parentId });
-  await expectOk(res, "POST comment");
-  return (await res.json()) as CommitComment;
-}
-
-/// A real diff anchor for [`createMrComment`] -- the exact `(base, head)`
-/// diff this comment was composed against, which side of it, and an
-/// optional range end. Verified server-side against the real computed
-/// diff between `diffBaseSha`/`diffHeadSha` (`anchor_range_in_diff`),
-/// not merely stored as given.
-export interface MrCommentAnchor {
-  diffBaseSha: string;
-  diffHeadSha: string;
-  side: "old" | "new";
-  /// Omitted for a single-line comment -- `line` alone is the whole range.
-  lineEnd?: number;
-}
-
-/// `POST /repos/{id}/merge-requests/{mr_id}/comments` (`review-work-items`
-/// task 2.1) -- a real MR-anchored comment, distinct from
-/// [`createComment`]'s bare commit anchor: `mr_id` is set, `sha` is not,
-/// and (when `anchor` is given) the comment carries a verified diff
-/// position instead of just a file/line pair. This is the fix for a real
-/// trap -- a comment created from an MR's diff view used to go through
-/// `createComment` keyed only by the source tip's sha, which is not
-/// actually scoped to *this* merge request at all (any other MR whose own
-/// commit range happens to include that same sha would show it too).
-export async function createMrComment(
-  repoId: string,
-  mrId: string,
-  body: string,
-  filePath?: string,
-  line?: number,
-  anchor?: MrCommentAnchor,
-  parentId?: string,
-  category?: "comment" | "improvement" | "issue",
-  severity?: "minor" | "major" | "blocking",
-): Promise<CommitComment> {
-  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/comments`, "POST", {
-    body,
-    file_path: filePath,
-    line,
-    line_end: anchor?.lineEnd,
-    diff_base_sha: anchor?.diffBaseSha,
-    diff_head_sha: anchor?.diffHeadSha,
-    side: anchor?.side,
-    parent_id: parentId,
-    category,
-    severity,
-  });
-  await expectOk(res, "POST MR comment");
-  return (await res.json()) as CommitComment;
-}
-
-/// `GET /repos/{id}/comments/{comment_id}/replies?after=&limit=`
-/// (`review-work-items` task 2.2) -- one discussion's own next page of
-/// replies, oldest first. `after` is the last reply's own `created_at`
-/// from the previous page; omitted for the first page.
-
-export type ReviewTaskTransitionState = "addressed" | "resolved" | "dismissed" | "open";
-
-/// Server-authorized lifecycle transition for an issue-backed review task.
-export async function transitionReviewTask(repoId: string, commentId: string, state: ReviewTaskTransitionState, reason?: string): Promise<CommitComment> {
-  const res = await apiMutate(`/repos/${repoId}/comments/${commentId}/review-task/transition`, "POST", { state, reason });
-  await expectOk(res, "POST review task transition");
-  return (await res.json()) as CommitComment;
-}
-
-export async function listReplies(repoId: string, commentId: string, opts?: { after?: string; limit?: number }): Promise<CommentReplyPage> {
-  const qs = new URLSearchParams();
-  if (opts?.after) qs.set("after", opts.after);
-  if (opts?.limit) qs.set("limit", String(opts.limit));
-  const suffix = qs.toString() ? `?${qs.toString()}` : "";
-  const res = await expectOk(await apiFetch(`/repos/${repoId}/comments/${commentId}/replies${suffix}`), "GET comment replies");
-  return (await res.json()) as CommentReplyPage;
-}
-
-/// One page of search results plus whether a real next page exists --
-/// `results.length === limit` alone can't tell (the true last page can
-/// legitimately be exactly `limit` items long too).
-export interface SearchResultPage<T> {
-  results: T[];
-  has_more: boolean;
-}
-
-/// `GET /search/commits?q=&repo_id=&limit=&offset=` (UI-6) -- `repo_id`
-/// scopes to one repository, `q must not be empty` server-side (empty is
-/// treated as "no query yet" client-side instead, see `SearchPage`).
-/// `offset` pages through already-ACL-filtered results ("Load more").
-export async function searchCommits(q: string, opts?: { repoId?: string; limit?: number; offset?: number }): Promise<SearchResultPage<CommitHit>> {
-  const qs = new URLSearchParams({ q });
-  if (opts?.repoId) qs.set("repo_id", opts.repoId);
-  if (opts?.limit) qs.set("limit", String(opts.limit));
-  if (opts?.offset) qs.set("offset", String(opts.offset));
-  const res = await expectOk(await apiFetch(`/search/commits?${qs.toString()}`), "GET search commits");
-  return (await res.json()) as SearchResultPage<CommitHit>;
-}
-
-/// `GET /search/code?q=&repo_id=&limit=&offset=` (NF-35) -- same shape as
-/// `searchCommits`.
-export async function searchCode(q: string, opts?: { repoId?: string; limit?: number; offset?: number }): Promise<SearchResultPage<FileHit>> {
-  const qs = new URLSearchParams({ q });
-  if (opts?.repoId) qs.set("repo_id", opts.repoId);
-  if (opts?.limit) qs.set("limit", String(opts.limit));
-  if (opts?.offset) qs.set("offset", String(opts.offset));
-  const res = await expectOk(await apiFetch(`/search/code?${qs.toString()}`), "GET search code");
-  return (await res.json()) as SearchResultPage<FileHit>;
-}
-
-/// `GET /cluster/nodes` (P3-4) -- every node whose heartbeat is still
-/// fresh, any authenticated caller.
-export async function listClusterNodes(): Promise<ClusterNode[]> {
-  const res = await expectOk(await apiFetch("/cluster/nodes"), "GET cluster nodes");
-  return (await res.json()) as ClusterNode[];
-}
-
-/// `GET /repos/{id}/mirrors` (UI-6) -- this repository's own mirror
-/// configs, with real sync status. Requires `admin` on the repo, same
-/// gate `createMirror` already needs.
-export async function listMirrors(repoId: string): Promise<MirrorInfo[]> {
-  const res = await expectOk(await apiFetch(`/repos/${repoId}/mirrors`), "GET mirrors");
-  return (await res.json()) as MirrorInfo[];
-}
-
-/// `POST /repos/{id}/mirrors` -- pull-direction only, `mirror_scheduler.rs`'s
-/// own doc; `credentials_secret_id` isn't taken here since minting a
-/// secret is a separate, deliberately unexposed call (`mirrors.rs`'s own
-/// "resolve, don't mint" doc) -- this UI only ever creates anonymous-remote
+export async function getMrComments(repoId: string, mrId: string): Promise<CommitCommen…1657 tokens truncated…-remote
 /// mirrors.
 export async function createMirror(repoId: string, remoteUrl: string, direction: "pull" | "push" | "both", credentialsSecretId?: string): Promise<MirrorInfo> {
   const res = await apiMutate(`/repos/${repoId}/mirrors`, "POST", { remote_url: remoteUrl, direction, credentials_secret_id: credentialsSecretId });
@@ -2692,12 +2466,7 @@ export interface ChangeViewInfo {
   spec_change_id: string | null;
   kind: string;
   status: string;
-  /// SDEL L4 (REQ-SDEL-004/005): durable change-level execution state and who/when/why.
-  execution_release: string;
-  execution_release_at: string | null;
-  execution_release_by: string | null;
-  execution_release_reason: string | null;
-  tasks: Array<{ id: string; title: string; status: string; claimed_by: string | null; merge_request_id: string | null; description: string; blocked_reason: string | null; product_process_execution_id: string | null; execution_release: string; effective_execution_release: string }>;
+  tasks: Array<{ id: string; title: string; status: string; claimed_by: string | null; merge_request_id: string | null; description: string; blocked_reason: string | null; product_process_execution_id: string | null }>;
   task_dependencies: Array<{ blocked_task_id: string; blocking_task_id: string; blocking_status: string }>;
   runs: Array<{ id: string; agent_task_id: string | null; parent_run_id: string | null; status: string; harness: string; model_id: string | null; input_tokens: number | null; output_tokens: number | null; reported_cost_micros: number | null; usage_source: string | null }>;
   artifacts: Array<{ id: string; agent_task_id: string | null; commit_sha: string | null; merge_request_id: string | null; action: string }>;
@@ -2869,23 +2638,6 @@ export async function getAgentRunPathPolicy(repoId: string): Promise<AgentRunPat
 
 /// `PUT /repos/{id}/agent-run-path-policy` -- requires `admin` on the repo.
 /// `allowedPathGlobs` must be non-empty (the server rejects an empty list).
-/// S4 `agent-autonomy-policy`: effective inherited mode and its source.
-export async function getAgentAutonomyPolicy(repoId: string): Promise<AgentAutonomyPolicy> {
-  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-autonomy-policy`), "GET agent autonomy policy");
-  return (await res.json()) as AgentAutonomyPolicy;
-}
-
-/// `PUT /repos/{id}/agent-autonomy-policy` -- requires `admin` on the repo; agent tokens are refused.
-export async function setAgentAutonomyPolicy(repoId: string, mode: AgentAutonomyMode, mandatory = false): Promise<AgentAutonomyPolicy> {
-  const res = await expectOk(await apiMutate(`/repos/${repoId}/agent-autonomy-policy`, "PUT", { mode, mandatory }), "PUT agent autonomy policy");
-  return (await res.json()) as AgentAutonomyPolicy;
-}
-
-export async function clearAgentAutonomyPolicy(repoId: string): Promise<AgentAutonomyPolicy> {
-  const res = await expectOk(await apiMutate(`/repos/${repoId}/agent-autonomy-policy`, "DELETE"), "DELETE agent autonomy policy");
-  return (await res.json()) as AgentAutonomyPolicy;
-}
-
 export async function setAgentRunPathPolicy(repoId: string, allowedPathGlobs: string[]): Promise<AgentRunPathPolicy> {
   const res = await apiMutate(`/repos/${repoId}/agent-run-path-policy`, "PUT", { allowed_path_globs: allowedPathGlobs });
   await expectOk(res, "PUT agent run path policy");
@@ -3185,7 +2937,6 @@ export interface ArchitectureSourceInfo {
   dialect: string;
   layer_index: number;
   git_ref: string | null;
-  source_sha?: string | null;
   repo: string | null;
   visible: boolean;
   editable: boolean;
@@ -3227,7 +2978,6 @@ export interface ArchitectureDiagramNodeInfo {
 
 export interface ArchitectureInfo {
   source_sha: string;
-  line_ref?: string;
   parse_error: string | null;
   elements: ArchitectureElementInfo[];
   relations: ArchitectureRelationInfo[];
@@ -3238,9 +2988,8 @@ export interface ArchitectureInfo {
 /// A `NotFound` (with the backend's own real reason text) on a 404 --
 /// same "a repo that never declared `architecture.yaml` is a normal
 /// state, not an error" contract `getTree`/`getBlob` already follow.
-export async function getArchitecture(repoId: string, lineRef?: string | null): Promise<ArchitectureInfo | NotFound> {
-  const query = lineRef ? `?ref=${encodeURIComponent(lineRef)}` : "";
-  const res = await apiFetch(`/repos/${repoId}/architecture${query}`);
+export async function getArchitecture(repoId: string): Promise<ArchitectureInfo | NotFound> {
+  const res = await apiFetch(`/repos/${repoId}/architecture`);
   if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "this repository has never declared an architecture.yaml" };
   await expectOk(res, "GET architecture");
   return (await res.json()) as ArchitectureInfo;
@@ -3261,11 +3010,10 @@ export interface ProposeArchitectureEditResult {
 /// mutating call in this file already uses.
 export async function proposeArchitectureEdit(
   repoId: string,
-  args: { sourceSha: string; targetRef?: string | null; content: string; branch: string; title: string; description?: string },
+  args: { sourceSha: string; content: string; branch: string; title: string; description?: string },
 ): Promise<ProposeArchitectureEditResult> {
   const res = await apiMutate(`/repos/${repoId}/architecture/edits`, "POST", {
     source_sha: args.sourceSha,
-    target_ref: args.targetRef ?? null,
     content: args.content,
     branch: args.branch,
     title: args.title,
@@ -3281,11 +3029,10 @@ export async function proposeArchitectureEdit(
 /// `path` that isn't one of this repo's own declared sources).
 export async function proposeSourceEdit(
   repoId: string,
-  args: { sourceSha: string; targetRef?: string | null; path: string; content: string; branch: string; title: string; description?: string },
+  args: { sourceSha: string; path: string; content: string; branch: string; title: string; description?: string },
 ): Promise<ProposeArchitectureEditResult> {
   const res = await apiMutate(`/repos/${repoId}/architecture/sources/edit`, "POST", {
     source_sha: args.sourceSha,
-    target_ref: args.targetRef ?? null,
     path: args.path,
     content: args.content,
     branch: args.branch,
@@ -3328,7 +3075,6 @@ export interface SpecCapabilitySummaryInfo {
 /// broken push looks like it did nothing.
 export interface SpecInfo {
   source_sha: string;
-  line_ref?: string;
   last_good_sha: string | null;
   parse_error: string | null;
   scope: "SYSTEM" | "REPOSITORY";
@@ -3406,7 +3152,6 @@ export interface SpecChangeSummaryInfo {
   /// Optional for rolling deployments: an older server still returns the
   /// original summary shape, in which case the UI must not guess progress.
   completed_task_count?: number;
-  catalog_origin?: "inherited" | "line";
 }
 
 export interface SpecChangeDeltaInfo {
@@ -3517,16 +3262,13 @@ export interface SpecChangeInfo extends SpecChangeSummaryInfo {
   /// scenario a stale-but-still-running backend hits) -- the UI must
   /// degrade to "no workspaces known" rather than crash.
   workspaces?: SpecChangeWorkspaceInfo[];
-  source_sha?: string;
-  line_ref?: string;
 }
 
 /// A `NotFound` (with the backend's own real reason text) on a 404 --
 /// same "a repo that never declared this tree is a normal state, not an
 /// error" contract `getArchitecture`/`getTree`/`getBlob` already follow.
-export async function getSpec(repoId: string, lineRef?: string | null): Promise<SpecInfo | NotFound> {
-  const query = lineRef ? `?ref=${encodeURIComponent(lineRef)}` : "";
-  const res = await apiFetch(`/repos/${repoId}/spec${query}`);
+export async function getSpec(repoId: string): Promise<SpecInfo | NotFound> {
+  const res = await apiFetch(`/repos/${repoId}/spec`);
   if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "this repository has never declared an openspec/specs/ tree" };
   await expectOk(res, "GET spec");
   return (await res.json()) as SpecInfo;
@@ -3811,12 +3553,8 @@ export async function getWorkingAgreement(repoId: string): Promise<WorkingAgreem
 /// `GET /repos/{id}/spec/capabilities/{key}` -- the full requirement list
 /// (with scenarios) for one capability, loaded lazily as each capability
 /// is expanded rather than all at once with `getSpec`.
-export async function getSpecCapability(repoId: string, key: string, lineRef?: string | null, sourceSha?: string | null): Promise<SpecCapabilityInfo | NotFound> {
-  const params = new URLSearchParams();
-  if (lineRef) params.set("ref", lineRef);
-  if (sourceSha) params.set("source_sha", sourceSha);
-  const query = params.size ? `?${params}` : "";
-  const res = await apiFetch(`/repos/${repoId}/spec/capabilities/${encodeURIComponent(key)}${query}`);
+export async function getSpecCapability(repoId: string, key: string): Promise<SpecCapabilityInfo | NotFound> {
+  const res = await apiFetch(`/repos/${repoId}/spec/capabilities/${encodeURIComponent(key)}`);
   if (res.status === 404) return { reason: (await res.text().catch(() => "")) || "no such capability" };
   await expectOk(res, "GET spec capability");
   return (await res.json()) as SpecCapabilityInfo;
@@ -3824,24 +3562,16 @@ export async function getSpecCapability(repoId: string, key: string, lineRef?: s
 
 /// `GET /systems/{id}/spec/changes` -- the history projection is owned by a
 /// System because one change can coordinate several implementation repos.
-export async function getSpecChanges(systemId: string, lineRef?: string | null, sourceSha?: string | null): Promise<SpecChangeSummaryInfo[]> {
-  const params = new URLSearchParams();
-  if (lineRef) params.set("ref", lineRef);
-  if (sourceSha) params.set("source_sha", sourceSha);
-  const query = params.size ? `?${params}` : "";
-  const res = await apiFetch(`/systems/${systemId}/spec/changes${query}`);
+export async function getSpecChanges(systemId: string): Promise<SpecChangeSummaryInfo[]> {
+  const res = await apiFetch(`/systems/${systemId}/spec/changes`);
   await expectOk(res, "GET spec changes");
   return (await res.json()) as SpecChangeSummaryInfo[];
 }
 
 /// `GET /systems/{id}/spec/changes/{slug}` -- load one change lazily so the
 /// history list stays small while expanded rows show the actual traceability.
-export async function getSpecChange(systemId: string, slug: string, lineRef?: string | null, sourceSha?: string | null): Promise<SpecChangeInfo> {
-  const params = new URLSearchParams();
-  if (lineRef) params.set("ref", lineRef);
-  if (sourceSha) params.set("source_sha", sourceSha);
-  const query = params.size ? `?${params}` : "";
-  const res = await apiFetch(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}${query}`);
+export async function getSpecChange(systemId: string, slug: string): Promise<SpecChangeInfo> {
+  const res = await apiFetch(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}`);
   await expectOk(res, "GET spec change");
   return (await res.json()) as SpecChangeInfo;
 }
@@ -4060,13 +3790,6 @@ export async function adoptSpecChange(systemId: string, slug: string, repoId: st
   await expectOk(res, "POST spec change adopt");
 }
 
-/// D-02: the owner names the line further work on an uncertain change continues
-/// on. The server records the decision without rewriting the historical snapshot.
-export async function confirmSpecChangeTarget(systemId: string, slug: string, lineKey: string, reason: string, decision: "restore" | "new_generation" = "new_generation"): Promise<void> {
-  const res = await apiMutate(`/systems/${systemId}/spec/changes/${encodeURIComponent(slug)}/target`, "POST", { line_key: lineKey, reason, decision });
-  await expectOk(res, "POST spec change target");
-}
-
 // ------------------------------------------------------------------
 // Backlog item 2: the "about this repository" sidebar.
 // ------------------------------------------------------------------
@@ -4171,8 +3894,8 @@ export async function listConversationSessions(repoId: string): Promise<Conversa
   return (await res.json()) as ConversationSessionInfo[];
 }
 
-export async function createConversationSession(repoId: string, options: { title?: string; mode?: "explore" | "intent"; client_key?: string; spec_sha?: string; inherited_source?: { target_ref: string; source_ref: string; source_sha: string; source_path: string; source_change_id?: string } } = {}): Promise<ConversationSessionInfo> {
-  const res = await apiMutate(`/repos/${repoId}/conversations`, "POST", { title: options.title?.trim() || undefined, mode: options.mode, client_key: options.client_key, spec_sha: options.spec_sha, inherited_source: options.inherited_source });
+export async function createConversationSession(repoId: string, options: { title?: string; mode?: "explore" | "intent"; client_key?: string; spec_sha?: string } = {}): Promise<ConversationSessionInfo> {
+  const res = await apiMutate(`/repos/${repoId}/conversations`, "POST", { title: options.title?.trim() || undefined, mode: options.mode, client_key: options.client_key, spec_sha: options.spec_sha });
   await expectOk(res, "POST conversation session");
   return (await res.json()) as ConversationSessionInfo;
 }
@@ -4268,10 +3991,10 @@ export async function streamConversationEvents(
   let delayMs = 1000;
   while (!signal.aborted) {
     try {
-      const res = await fetch(`${config.apiBaseUrl}/api/repos/${repoId}/conversations/${sessionId}/stream`, {
+      const res = await fetch(`${config.apiBaseUrl}/repos/${repoId}/conversations/${sessionId}/stream`, {
         signal,
         headers: {
-          "X-Requested-With": "fetch",
+          Authorization: `Bearer ${getAccessToken() ?? ""}`,
           Accept: "text/event-stream",
           ...(cursor > 0 ? { "Last-Event-ID": String(cursor) } : {}),
         },

@@ -142,10 +142,10 @@
     <include file="0127-conversation-explore-request.sql" relativeToChangelogFile="true"/>
     <include file="0128-conversation-version-approval.sql" relativeToChangelogFile="true"/>
     <include file="0129-model-catalog.sql" relativeToChangelogFile="true"/>
-    <include file="0130-spec-execution-plan.sql" relativeToChangelogFile="true"/>
     <include file="0130-model-catalog-global-slugs.sql" relativeToChangelogFile="true"/>
-    <include file="0131-model-catalog-secret.sql" relativeToChangelogFile="true"/>
+    <include file="0130-spec-execution-plan.sql" relativeToChangelogFile="true"/>
     <include file="0131-dev-verification-session.sql" relativeToChangelogFile="true"/>
+    <include file="0131-model-catalog-secret.sql" relativeToChangelogFile="true"/>
     <include file="0132-agent-rework-task.sql" relativeToChangelogFile="true"/>
     <include file="0133-model-catalog-verification.sql" relativeToChangelogFile="true"/>
     <include file="0134-model-catalog-assignment.sql" relativeToChangelogFile="true"/>
@@ -277,11 +277,15 @@
     <include file="0254-system-development-context-primary-target.sql" relativeToChangelogFile="true"/>
     <include file="0255-system-development-context-binding-decision.sql" relativeToChangelogFile="true"/>
     <include file="0256-agent-autonomy-policy.sql" relativeToChangelogFile="true"/>
+    <include file="0256-ai-review-process-tree.sql" relativeToChangelogFile="true"/>
     <include file="0256-ai-review-retention.sql" relativeToChangelogFile="true"/>
     <include file="0257-ai-review-dry-run.sql" relativeToChangelogFile="true"/>
+    <include file="0257-merge-request-change-intent.sql" relativeToChangelogFile="true"/>
     <include file="0257-proposal-adoption-work-queue.sql" relativeToChangelogFile="true"/>
     <include file="0257-sdel-execution-release.sql" relativeToChangelogFile="true"/>
+    <include file="0258-ai-review-task-stage-id.sql" relativeToChangelogFile="true"/>
     <include file="0258-spec-scenario-id.sql" relativeToChangelogFile="true"/>
+    <include file="0259-ai-review-dry-run.sql" relativeToChangelogFile="true"/>
     <include file="0259-spec-scenario-allocation.sql" relativeToChangelogFile="true"/>
     <include file="0260-required-scenario-authorization.sql" relativeToChangelogFile="true"/>
     <include file="0261-authorization-coordinates.sql" relativeToChangelogFile="true"/>

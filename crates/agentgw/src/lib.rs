@@ -1801,6 +1801,7 @@ struct OpenMergeRequestSpec<'a> {
     title: &'a str,
     description: &'a str,
     tags: &'a [String],
+    change_intent: Option<&'a str>,
     is_draft: bool,
 }
 
@@ -2555,6 +2556,7 @@ const SEMANTIC_SEARCH_ARCH_DEFAULT_LIMIT: i64 = 10;impl From<MergeRequest> for M
             title: mr.title,
             description: mr.description,
             tags: mr.tags,
+            change_intent: mr.change_intent,
             author_subject: mr.author_subject,
             status: mr.status.as_str(),
             is_draft: mr.is_draft,

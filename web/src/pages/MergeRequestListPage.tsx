@@ -283,6 +283,7 @@ function CreateMergeRequestDialog({
   const [stackedOnMrId, setStackedOnMrId] = useState(NO_STACK);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
+  const [changeIntent, setChangeIntent] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -308,9 +309,10 @@ function CreateMergeRequestDialog({
     setSubmitting(true);
     setError(null);
     try {
-      const mr = await createMergeRequest(repoId, { sourceBranch, targetBranch, title, description, stackedOnMrId: stackParent ? stackParent.id : undefined });
+      const mr = await createMergeRequest(repoId, { sourceBranch, targetBranch, title, description, changeIntent: changeIntent.trim() || undefined, stackedOnMrId: stackParent ? stackParent.id : undefined });
       setTitle("");
       setDescription("");
+      setChangeIntent("");
       setStackedOnMrId(NO_STACK);
       onOpenChange(false);
       await onCreated(mr);
@@ -358,6 +360,7 @@ function CreateMergeRequestDialog({
             </div>
           )}
           <Input placeholder={t("mr_list_page.create_dialog.title_placeholder")} value={title} onChange={(e) => setTitle(e.target.value)} />
+          <Input maxLength={128} placeholder={t("mr_list_page.create_dialog.change_intent_placeholder")} value={changeIntent} onChange={(e) => setChangeIntent(e.target.value)} />
           <textarea
             placeholder={t("mr_list_page.create_dialog.description_placeholder")}
             value={description}

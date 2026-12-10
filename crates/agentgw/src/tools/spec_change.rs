@@ -266,7 +266,7 @@ impl AgentGateway {
                 &claims,
                 kind,
                 "start_spec_consolidation",
-                OpenMergeRequestSpec { repo_id: spec_repo, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: &title, description: &description, tags: &[], is_draft: true },
+                OpenMergeRequestSpec { repo_id: spec_repo, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: &title, description: &description, tags: &[], change_intent: None, is_draft: true },
                 ProvenanceMeta::default(),
             )
             .await?;
@@ -381,7 +381,7 @@ impl AgentGateway {
                 &claims,
                 kind,
                 "export_system_spec",
-                OpenMergeRequestSpec { repo_id, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: &title, description: &description, tags: &[], is_draft: true },
+                OpenMergeRequestSpec { repo_id, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: &title, description: &description, tags: &[], change_intent: None, is_draft: true },
                 ProvenanceMeta::default(),
             )
             .await?;
@@ -493,6 +493,7 @@ impl AgentGateway {
                 title: &params.title,
                 description: &params.description,
                 tags: &[],
+                change_intent: None,
                 is_draft: params.is_draft,
             };
             match self.open_one_merge_request(&claims, kind, "open_change_set", spec, meta).await {
