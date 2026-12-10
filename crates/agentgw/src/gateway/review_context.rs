@@ -3,6 +3,7 @@
 use crate::context_search_lane::SearchLane;
 use crate::context_select::{ItemKind, ItemSource, SelectedItem, Selection, digest};
 use crate::*;
+use metadata::AgentRunPathPolicyRepository as _;
 use serde_json::{Value, json};
 
 const MAX_REVIEW_CONTEXT_BYTES: usize = 160 * 1024;
@@ -259,6 +260,22 @@ impl AgentGateway {
     ) -> Result<Result<Value, String>, McpError> {
         let base = common::Oid::new(input.base_sha.clone()).map_err(read_error)?;
         let head = common::Oid::new(input.head_sha.clone()).map_err(read_error)?;
+        let default_path_globs = &self.agent_run_path_policy_config.allowed_path_globs;
+        let (allowed_path_globs, path_policy_source) =
+            match metadata::PostgresAgentRunPathPolicyRepository::new(self.db_pool.clone())
+                .resolve_for(repo_id, default_path_globs)
+                .await
+            {
+                Ok(policy) => (policy.allowed_path_globs, policy.source.as_str().to_owned()),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        %repo_id,
+                        "failed to resolve managed review path policy; using deployment defaults"
+                    );
+                    (default_path_globs.clone(), "default_fallback".to_owned())
+                }
+            };
         let diff = self
             .git_backend
             .diff_tree(
@@ -289,9 +306,7 @@ impl AgentGateway {
                 }
                 _ => &file.path,
             };
-            if !review_path_is_included(&file.path)
-                || !review_path_is_included(old_path)
-                || file.is_binary
+            if !review_diff_file_is_included(file, old_path, &allowed_path_globs)
             {
                 omitted_count += 1;
                 if omitted_paths.len() < 20 {
@@ -360,6 +375,7 @@ impl AgentGateway {
             "omitted_files": omitted_count,
             "truncated_files": truncated_count,
             "omitted_path_samples": omitted_paths,
+            "path_policy_source": path_policy_source,
         });
         let provenance: Option<ReviewChange> = sqlx::query_as(
             "SELECT rc.id AS repository_change_id, sc.id AS spec_change_id, sc.system_id,
@@ -557,7 +573,17 @@ impl AgentGateway {
 
 const MAX_REVIEW_DIFF_BYTES: usize = 96 * 1024;
 
-fn review_path_is_included(path: &str) -> bool {
+fn review_diff_file_is_included(
+    file: &git::FileChange,
+    old_path: &str,
+    allowed_path_globs: &[String],
+) -> bool {
+    !file.is_binary
+        && review_path_is_included(&file.path, allowed_path_globs)
+        && review_path_is_included(old_path, allowed_path_globs)
+}
+
+fn review_path_is_included(path: &str, allowed_path_globs: &[String]) -> bool {
     const EXCLUDED_DIRECTORIES: &[&str] = &[
         "vendor", "third_party", "node_modules", "target", "dist", "build", "generated", "gen",
     ];
@@ -566,9 +592,11 @@ fn review_path_is_included(path: &str) -> bool {
     ];
     let mut segments = path.split('/');
     let filename = segments.next_back().unwrap_or(path);
-    !segments.any(|segment| EXCLUDED_DIRECTORIES.contains(&segment))
+    !git::has_binary_extension(path)
+        && !segments.any(|segment| EXCLUDED_DIRECTORIES.contains(&segment))
         && !matches!(filename, "Cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml")
         && !GENERATED_SUFFIXES.iter().any(|suffix| filename.ends_with(suffix))
+        && allowed_path_globs.iter().any(|glob| git::glob::glob_covers_path(glob, path))
 }
 
 fn review_file_priority(path: &str) -> u8 {
@@ -620,10 +648,14 @@ fn proposal_goals(proposal: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod review_diff_policy_tests {
-    use super::{review_file_priority, review_path_is_included};
+    use super::{review_diff_file_is_included, review_file_priority, review_path_is_included};
+    use common::RepoId;
+    use git::{DiffBudget, FileMode, FileOp, GitBackend, GitBinaryBackend, Oid, Signature};
+    use storage::LocalFilesystemRepositoryStorage;
 
     #[test]
     fn vendored_generated_binary_like_and_lock_paths_are_excluded() {
+        let allow_all = vec!["*".to_owned()];
         for path in [
             "vendor/lib/src.rs",
             "crates/app/third_party/lib.rs",
@@ -635,10 +667,98 @@ mod review_diff_policy_tests {
             "web/app.js.map",
             "Cargo.lock",
         ] {
-            assert!(!review_path_is_included(path), "{path} must be omitted");
+            assert!(!review_path_is_included(path, &allow_all), "{path} must be omitted");
         }
-        assert!(review_path_is_included("crates/server/src/lib.rs"));
-        assert!(review_path_is_included("openspec/changes/example/specs/code-review/spec.md"));
+        assert!(review_path_is_included("crates/server/src/lib.rs", &allow_all));
+        assert!(review_path_is_included("openspec/changes/example/specs/code-review/spec.md", &allow_all));
+    }
+
+    #[tokio::test]
+    async fn real_git_diff_applies_path_policy_and_fallback_exclusions() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let repo_id = RepoId::generate();
+        backend.create_repo(repo_id).await.unwrap();
+
+        let base_tree = backend
+            .write_tree_with_files(
+                repo_id,
+                Oid::new(git::EMPTY_TREE_OID.to_owned()).unwrap(),
+                &[
+                    FileOp::Write {
+                        path: "src/service.rs".into(),
+                        mode: FileMode::Regular,
+                        content: b"fn before() {}\\n".to_vec(),
+                    },
+                    FileOp::Write {
+                        path: "src/generated/client.generated.rs".into(),
+                        mode: FileMode::Regular,
+                        content: b"fn old_generated() {}\\n".to_vec(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let author = Signature {
+            name: "review-context-test".into(),
+            email: "review-context-test@example.invalid".into(),
+        };
+        let base = backend
+            .create_commit(repo_id, base_tree, &[], author.clone(), "base")
+            .await
+            .unwrap();
+        let head_tree = backend
+            .write_tree_with_files(
+                repo_id,
+                base.clone(),
+                &[
+                    FileOp::Write {
+                        path: "src/service.rs".into(),
+                        mode: FileMode::Regular,
+                        content: b"fn after() {}\\n".to_vec(),
+                    },
+                    FileOp::Write {
+                        path: "src/generated/client.generated.rs".into(),
+                        mode: FileMode::Regular,
+                        content: b"fn new_generated() {}\\n".to_vec(),
+                    },
+                    FileOp::Write {
+                        path: "vendor/lib.rs".into(),
+                        mode: FileMode::Regular,
+                        content: b"pub fn vendored() {}\\n".to_vec(),
+                    },
+                    FileOp::Write {
+                        path: "docs/guide.md".into(),
+                        mode: FileMode::Regular,
+                        content: b"documentation\\n".to_vec(),
+                    },
+                    FileOp::Write {
+                        path: "data/payload.bin".into(),
+                        mode: FileMode::Regular,
+                        content: vec![0, 1, 2, 255],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let head = backend
+            .create_commit(repo_id, head_tree, &[base.clone()], author, "review changes")
+            .await
+            .unwrap();
+        let diff = backend
+            .diff_tree(repo_id, base, head, DiffBudget::new(262_144))
+            .await
+            .unwrap();
+
+        let policy = vec!["src/**".to_owned()];
+        let included: Vec<_> = diff
+            .files
+            .iter()
+            .filter(|file| review_diff_file_is_included(file, &file.path, &policy))
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(included, ["src/service.rs"]);
+        assert_eq!(diff.files.len() - included.len(), 4);
     }
 
     #[test]
