@@ -260,22 +260,13 @@ impl AgentGateway {
     ) -> Result<Result<Value, String>, McpError> {
         let base = common::Oid::new(input.base_sha.clone()).map_err(read_error)?;
         let head = common::Oid::new(input.head_sha.clone()).map_err(read_error)?;
-        let default_path_globs = &self.agent_run_path_policy_config.allowed_path_globs;
-        let (allowed_path_globs, path_policy_source) =
-            match metadata::PostgresAgentRunPathPolicyRepository::new(self.db_pool.clone())
-                .resolve_for(repo_id, default_path_globs)
-                .await
-            {
-                Ok(policy) => (policy.allowed_path_globs, policy.source.as_str().to_owned()),
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        %repo_id,
-                        "failed to resolve managed review path policy; using deployment defaults"
-                    );
-                    (default_path_globs.clone(), "default_fallback".to_owned())
-                }
-            };
+        // The coding grant's default write scope does not define review coverage.
+        let policy = metadata::PostgresAgentRunPathPolicyRepository::new(self.db_pool.clone())
+            .resolve_for(repo_id, &["*".to_owned()])
+            .await
+            .map_err(read_error)?;
+        let allowed_path_globs = policy.allowed_path_globs;
+        let path_policy_source = policy.source.as_str();
         let diff = self
             .git_backend
             .diff_tree(
