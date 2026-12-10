@@ -640,8 +640,8 @@ fn proposal_goals(proposal: &str) -> Option<&str> {
 #[cfg(test)]
 mod review_diff_policy_tests {
     use super::{review_diff_file_is_included, review_file_priority, review_path_is_included};
-    use common::RepoId;
-    use git::{DiffBudget, FileMode, FileOp, GitBackend, GitBinaryBackend, Oid, Signature};
+    use common::{Oid, RepoId};
+    use git::{DiffBudget, FileMode, FileOp, GitBackend, GitBinaryBackend, Signature};
     use storage::LocalFilesystemRepositoryStorage;
 
     #[test]
