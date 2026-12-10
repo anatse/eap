@@ -2906,6 +2906,9 @@ impl SpecStore {
     /// different requirement.
     pub async fn allocate_requirement_ids(&self, system_id: Uuid, prefix: &str, count: i64) -> Result<Vec<String>> {
         let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start transaction: {e}")))?;
+        // Numbers at or below `floor` are known taken: 0 at first, then the
+        // highest key the projection was seen to occupy (see the loop below).
+        let mut floor: i64 = 0;
 
         // Seed: one past the highest numeric tail already present in this
         // System's projection for this exact prefix, or 0 (so the first
