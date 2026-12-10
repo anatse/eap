@@ -5130,14 +5130,36 @@ mod tests {
                 .unwrap();
         }
 
-        // The counter sits at 3; the projection occupies 004, 005 and 008. Both
-        // next batches must land on free numbers only.
+        // The counter sits at 3; the projection occupies 004, 005 and 008, and an
+        // accepted-but-not-consolidated delta occupies 012 (the observed CAG
+        // shape). Both next batches must land on free numbers only.
+        sqlx::query("INSERT INTO system_line (id, system_id, line_key) VALUES ($1, $2, 'main')")
+            .bind(uuid::Uuid::new_v4())
+            .bind(system_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha, line_id) VALUES ($1, $2, $3, 'rel-followup', 'sha', (SELECT id FROM system_line WHERE system_id=$2))")
+            .bind(uuid::Uuid::new_v4())
+            .bind(system_id)
+            .bind(repo_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_change_delta (id, spec_change_id, capability_key, requirement_key, operation, name, text, position) VALUES ($1, (SELECT id FROM spec_change WHERE slug='rel-followup'), 'rel', 'REQ-REL-012', 'ADDED', 'n', 't', 0)")
+            .bind(uuid::Uuid::new_v4())
+            .execute(&pool)
+            .await
+            .unwrap();
         let first = store.allocate_requirement_ids(system_id, "REL", 2).await.unwrap();
         assert_eq!(first, vec!["REQ-REL-006".to_string(), "REQ-REL-007".to_string()]);
         let second = store.allocate_requirement_ids(system_id, "REL", 2).await.unwrap();
         // 009 lands inside the counter window above the floor; the free-but-skipped
-        // gap is legal (gaps are expected, ids are never reclaimed).
+        // gap is legal (gaps are expected, ids are never reclaimed). 012 is held by
+        // the unconsolidated delta and is skipped the same way.
         assert_eq!(second, vec!["REQ-REL-010".to_string(), "REQ-REL-011".to_string()]);
+        let third = store.allocate_requirement_ids(system_id, "REL", 2).await.unwrap();
+        assert_eq!(third, vec!["REQ-REL-014".to_string(), "REQ-REL-015".to_string()]);
     }
 
     #[tokio::test]
