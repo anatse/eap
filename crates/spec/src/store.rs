@@ -2943,7 +2943,8 @@ impl SpecStore {
         // any collision until the whole range is free. Occupancy is read from
         // both the consolidated projection (spec_requirement) and declared
         // change deltas (spec_change_delta), so an accepted-but-not-yet-
-        // consolidated id is skipped too.
+        // consolidated id is skipped too; an id burned on an abandoned draft
+        // stays reserved -- gaps are expected and never reclaimed.
         loop {
             let next_number: i64 = sqlx::query_scalar(
                 "INSERT INTO spec_requirement_id_allocation (system_id, prefix, next_number) \
