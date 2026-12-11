@@ -733,7 +733,7 @@ mod review_diff_policy_tests {
             .await
             .unwrap();
         let head = backend
-            .create_commit(repo_id, head_tree, &[base.clone()], author, "review changes")
+            .create_commit(repo_id, head_tree, std::slice::from_ref(&base), author, "review changes")
             .await
             .unwrap();
         let diff = backend
