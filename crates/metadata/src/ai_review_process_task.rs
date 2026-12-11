@@ -55,7 +55,7 @@ type ProcessTaskRow = (
 
 #[async_trait]
 pub trait AiReviewProcessTaskRepository: Send + Sync {
-    async fn ensure_block(&self, run_id: Uuid, path: &[i32]) -> Result<String>;
+    async fn ensure_block(&self, run_id: Uuid, path: &[i32]) -> Result<(String, Option<i32>)>;
     async fn set_block_status(
         &self,
         run_id: Uuid,
@@ -108,10 +108,10 @@ fn parse_row(row: ProcessTaskRow) -> Result<AiReviewProcessTask> {
 
 #[async_trait]
 impl AiReviewProcessTaskRepository for PostgresAiReviewProcessTaskRepository {
-    async fn ensure_block(&self, run_id: Uuid, path: &[i32]) -> Result<String> {
-        let status: String = sqlx::query_scalar("INSERT INTO ai_review_block_task (run_id, block_path, status) VALUES ($1, $2, 'pending') ON CONFLICT (run_id, block_path) DO UPDATE SET updated_at = now() RETURNING status")
+    async fn ensure_block(&self, run_id: Uuid, path: &[i32]) -> Result<(String, Option<i32>)> {
+        let block = sqlx::query_as("INSERT INTO ai_review_block_task (run_id, block_path, status) VALUES ($1, $2, 'pending') ON CONFLICT (run_id, block_path) DO UPDATE SET updated_at = now() RETURNING status, selected_case")
             .bind(run_id).bind(path).fetch_one(&self.pool).await.map_err(|error| Error::Other(format!("failed to ensure AI review block state: {error}")))?;
-        Ok(status)
+        Ok(block)
     }
 
     async fn set_block_status(
@@ -140,6 +140,19 @@ impl AiReviewProcessTaskRepository for PostgresAiReviewProcessTaskRepository {
     }
 
     async fn bind_task(&self, task: &AiReviewProcessTask) -> Result<AiReviewProcessTask> {
+        let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
+        let active: bool = sqlx::query_scalar(
+            "SELECT state IN ('queued', 'running') FROM ai_review_run WHERE id = $1 FOR UPDATE",
+        )
+        .bind(task.review_run_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to lock the parent review run: {error}")))?;
+        if !active {
+            crate::agent_task::cancel_review_tasks(&mut tx, &[task.agent_task_id]).await?;
+            tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+            return Err(Error::Conflict("the parent AI review run has ended".to_owned()));
+        }
         sqlx::query(
             "INSERT INTO ai_review_process_task (review_run_id, stage, stage_id, kind, position, profile_id, agent_task_id) \
              VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -152,9 +165,10 @@ impl AiReviewProcessTaskRepository for PostgresAiReviewProcessTaskRepository {
         .bind(task.position)
         .bind(task.profile_id)
         .bind(task.agent_task_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|error| Error::Other(format!("failed to bind AI review process task: {error}")))?;
+        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
         let bound = self
             .task_for_agent_task(task.agent_task_id)
             .await?

@@ -400,14 +400,6 @@ pub(crate) async fn drain_one(
         )
         .await;
     }
-    if base.as_str() != run.base_sha {
-        return cancel(
-            deps,
-            &run,
-            "the merge request merge base moved since this run was queued",
-        )
-        .await;
-    }
     let diff = match deps
         .git_backend
         .diff_tree(mr.target_repo_id, base, source, git::DiffBudget::default())
@@ -492,6 +484,9 @@ async fn drain_managed_process(
     rendered_diff: &str,
     dry_run: bool,
 ) -> Result<AiReviewDrainOutcome, Error> {
+    if chrono::Utc::now() - run.created_at >= chrono::Duration::minutes(10) {
+        return fail(deps, run, "the managed review exceeded its ten-minute deadline").await;
+    }
     let (Some(process_id), Some(process_version)) = (run.process_id, run.process_version) else {
         return fail(deps, run, "tag-triggered run has no pinned process version").await;
     };
@@ -507,9 +502,20 @@ async fn drain_managed_process(
         )
         .await;
     };
+    let snapshot: sqlx::types::Json<ReviewMrSnapshot> = sqlx::query_scalar(
+        "SELECT mr_snapshot FROM ai_review_run WHERE id = $1",
+    )
+    .bind(run.id)
+    .fetch_one(deps.pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to read the review snapshot: {error}")))?;
     let mut block_states = std::collections::HashMap::new();
+    let mut saved_branches = std::collections::HashMap::new();
     for path in process.tree.block_paths() {
-        let status = deps.process_tasks.ensure_block(run.id, &path).await?;
+        let (status, selected_case) = deps.process_tasks.ensure_block(run.id, &path).await?;
+        if let Some(selected_case) = selected_case {
+            saved_branches.insert(path.clone(), selected_case);
+        }
         block_states.insert(path, status);
     }
     deps.process_tasks
@@ -517,32 +523,38 @@ async fn drain_managed_process(
         .await?;
     let mut outcomes = std::collections::HashMap::new();
     let mut finding_counts = std::collections::HashMap::new();
-    for index in 0..run.current_stage.max(0) {
-        let task = deps
-            .process_tasks
-            .list_stage(run.id, index)
-            .await?
-            .into_iter()
-            .find(|task| task.kind == AiReviewProcessTaskKind::Supervisor)
-            .and_then(|task| task.stage_id.zip(task.result_body));
-        if let Some((stage_id, result)) = task {
-            let parsed: serde_json::Value = serde_json::from_str(&result).unwrap_or_default();
-            let outcome = parsed
-                .get("outcome")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("completed")
-                .to_owned();
-            let count = parsed
-                .get("findings")
-                .and_then(serde_json::Value::as_array)
-                .map_or(0, |findings| findings.len() as u32);
-            outcomes.insert(stage_id, outcome);
-            finding_counts.insert(stage_id, count);
-        }
+    let supervisor_results: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT binding.stage_id, binding.result_body
+         FROM ai_review_process_task binding
+         JOIN agent_task task ON task.id = binding.agent_task_id
+         WHERE binding.review_run_id = $1 AND binding.kind = 'supervisor'
+           AND binding.stage_id IS NOT NULL AND binding.result_body IS NOT NULL
+           AND task.status = 'done'",
+    )
+    .bind(run.id)
+    .fetch_all(deps.pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to read durable stage outcomes: {error}")))?;
+    for (stage_id, result) in supervisor_results {
+        let parsed: Value = serde_json::from_str(&result).unwrap_or_default();
+        let outcome = parsed
+            .get("outcome")
+            .and_then(Value::as_str)
+            .unwrap_or("completed")
+            .to_owned();
+        let count = parsed
+            .get("findings")
+            .or_else(|| parsed.is_array().then_some(&parsed))
+            .and_then(Value::as_array)
+            .map_or(0, |findings| findings.len() as u32);
+        outcomes.insert(stage_id, outcome);
+        finding_counts.insert(stage_id, count);
     }
     let context = metadata::AiReviewConditionContext {
-        task_type: mr.change_intent.as_deref(),
+        task_type: snapshot.task_type.as_deref(),
         tag: &run.selected_tag,
+        tags: &snapshot.tags,
+        saved_branches: &saved_branches,
         outcomes: &outcomes,
         finding_counts: &finding_counts,
     };
@@ -550,6 +562,9 @@ async fn drain_managed_process(
     let pending_branch = selection.pending_branch;
     let selected_stages = &selection.stages;
     for (path, selected_case) in &selection.branch_selections {
+        if saved_branches.contains_key(path) {
+            continue;
+        }
         let stored_case = (*selected_case).or(Some(-1));
         deps.process_tasks
             .set_block_status(run.id, path, "running", stored_case)
@@ -588,9 +603,9 @@ async fn drain_managed_process(
         match run_managed_stage(
             deps,
             run,
-            mr,
             ManagedStageContext {
                 process: &process,
+                snapshot: &snapshot,
                 stage_path: path,
                 stage_id: *stage_id,
                 stage,
@@ -736,9 +751,17 @@ async fn drain_managed_process(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ReviewMrSnapshot {
+    title: String,
+    description: String,
+    task_type: Option<String>,
+    tags: Vec<String>,
+}
+
 struct ProcessTaskContext<'a> {
     run: &'a AiReviewRun,
-    mr: &'a metadata::MergeRequest,
+    snapshot: &'a ReviewMrSnapshot,
     process: &'a AiReviewProcess,
     stage: i16,
     stage_id: uuid::Uuid,
@@ -751,6 +774,7 @@ struct ProcessTaskContext<'a> {
 
 struct ManagedStageContext<'a> {
     process: &'a AiReviewProcess,
+    snapshot: &'a ReviewMrSnapshot,
     stage_path: &'a [i32],
     stage_id: uuid::Uuid,
     stage: &'a metadata::AiReviewProcessStage,
@@ -762,11 +786,11 @@ struct ManagedStageContext<'a> {
 async fn run_managed_stage(
     deps: &AiReviewWorkerDeps<'_>,
     run: &AiReviewRun,
-    mr: &metadata::MergeRequest,
     context: ManagedStageContext<'_>,
 ) -> Result<Option<String>, Error> {
     let ManagedStageContext {
         process,
+        snapshot,
         stage_path,
         stage_id,
         stage,
@@ -774,7 +798,6 @@ async fn run_managed_stage(
         stage_number,
         rendered_diff,
     } = context;
-    deps.process_tasks.ensure_block(run.id, stage_path).await?;
     deps.process_tasks
         .set_block_status(run.id, stage_path, "running", None)
         .await?;
@@ -788,7 +811,7 @@ async fn run_managed_stage(
             deps,
             ProcessTaskContext {
                 run,
-                mr,
+                snapshot,
                 process,
                 stage: stage_number,
                 stage_id,
@@ -828,7 +851,7 @@ async fn run_managed_stage(
         deps,
         ProcessTaskContext {
             run,
-            mr,
+            snapshot,
             process,
             stage: stage_number,
             stage_id,
@@ -858,7 +881,7 @@ async fn ensure_process_task(
 ) -> Result<(AiReviewProcessTask, metadata::AgentTask), Error> {
     let ProcessTaskContext {
         run,
-        mr,
+        snapshot,
         process,
         stage,
         stage_id,
@@ -903,13 +926,13 @@ async fn ensure_process_task(
                 role.to_owned(),
                 format!("product-process-profile:{profile_id}@{profile_version}"),
             ];
-            let task_title = format!("AI review {} for MR {}", kind.as_str(), mr.id);
+            let task_title = format!("AI review {} for MR {}", kind.as_str(), run.mr_id);
             let operations = spec::SpecStore::new(deps.pool.clone())
                 .ensure_operations_change(run.repo_id)
                 .await?;
             let description = format!(
                 "Review merge request {} at head {} and base {}.\nTag: {}.\nProcess {} version {}, stage {}.\nRole: {}.\n\nTitle: {}\n\nDescription:\n{}\n\nDiff:\n{}\n\nReviewer results:\n{}",
-                mr.id,
+                run.mr_id,
                 run.head_sha,
                 run.base_sha,
                 run.selected_tag,
@@ -917,8 +940,8 @@ async fn ensure_process_task(
                 process.version,
                 stage,
                 role,
-                mr.title,
-                mr.description,
+                snapshot.title,
+                snapshot.description,
                 rendered_diff,
                 reviewer_summary,
             );
@@ -930,7 +953,7 @@ async fn ensure_process_task(
                     &description,
                     AgentTaskPriority::Normal,
                     "ai-review",
-                    Some(mr.id),
+                    Some(run.mr_id),
                     Some(operations.id),
                     &tags,
                 )
@@ -1011,7 +1034,7 @@ async fn cancel(
     reason: &str,
 ) -> Result<AiReviewDrainOutcome, Error> {
     deps.runs
-        .set_run_state(run.id, None, AiReviewRunState::Cancelled)
+        .set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Cancelled)
         .await?;
     Ok(AiReviewDrainOutcome::Refused {
         run_id: run.id,
@@ -1025,7 +1048,7 @@ async fn fail(
     reason: &str,
 ) -> Result<AiReviewDrainOutcome, Error> {
     deps.runs
-        .set_run_state(run.id, None, AiReviewRunState::Failed)
+        .set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Failed)
         .await?;
     Ok(AiReviewDrainOutcome::Failed {
         run_id: run.id,
