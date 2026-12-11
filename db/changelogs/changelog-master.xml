@@ -290,4 +290,5 @@
     <include file="0260-required-scenario-authorization.sql" relativeToChangelogFile="true"/>
     <include file="0261-authorization-coordinates.sql" relativeToChangelogFile="true"/>
     <include file="0262-ai-review-mr-snapshot.sql" relativeToChangelogFile="true"/>
+    <include file="0265-ai-review-controller-profile-pin.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

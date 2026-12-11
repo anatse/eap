@@ -923,8 +923,8 @@ async fn ensure_process_task(
     let task = match deps.agent_tasks.get(task_id).await {
         Ok(task) => task,
         Err(Error::NotFound(_)) => {
-            let profile_version: Option<i32> = sqlx::query_scalar(
-                "SELECT current_version FROM catalog_entity WHERE id = $1 AND kind = 'profile'",
+            let profile: Option<(String, i32)> = sqlx::query_as(
+                "SELECT slug, current_version FROM catalog_entity WHERE id = $1 AND kind = 'profile'",
             )
             .bind(profile_id)
             .fetch_optional(deps.pool)
@@ -934,7 +934,7 @@ async fn ensure_process_task(
                     "failed to resolve AI review profile version: {error}"
                 ))
             })?;
-            let profile_version = profile_version.ok_or_else(|| {
+            let (profile_slug, profile_version) = profile.ok_or_else(|| {
                 Error::NotFound(format!("AI review profile {profile_id} is unavailable"))
             })?;
             let role = match kind {
@@ -943,7 +943,7 @@ async fn ensure_process_task(
             };
             let tags = vec![
                 role.to_owned(),
-                format!("product-process-profile:{profile_id}@{profile_version}"),
+                format!("product-process-profile:{profile_slug}@{profile_version}"),
             ];
             let task_title = format!("AI review {} for MR {}", kind.as_str(), run.mr_id);
             let operations = spec::SpecStore::new(deps.pool.clone())
