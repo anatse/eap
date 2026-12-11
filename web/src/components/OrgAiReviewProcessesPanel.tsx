@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { getAiReviewDryRun, getOrgAncestors, installOrgAiReviewProfilePresets, listCatalog, listOrgAiReviewProcesses, listRepoAiReviewProcesses, saveOrgAiReviewProcess, saveRepoAiReviewProcess, startAiReviewDryRun, type AiReviewDryRun, type AiReviewProcess, type AiReviewProcessStage, type CatalogEntity } from "@/api";
+import { getOrgAncestors, installOrgAiReviewProfilePresets, listCatalog, listOrgAiReviewProcesses, listRepoAiReviewProcesses, saveOrgAiReviewProcess, saveRepoAiReviewProcess, type AiReviewBlock, type AiReviewCondition, type AiReviewProcess, type AiReviewProcessStage, type CatalogEntity } from "@/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -15,16 +15,12 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
   const [tag, setTag] = useState("");
   const [stages, setStages] = useState<AiReviewProcessStage[]>([]);
   const [supervisor, setSupervisor] = useState("");
+  const [treeDraft, setTreeDraft] = useState("");
+  const [treeEditorOpen, setTreeEditorOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [presetBusy, setPresetBusy] = useState(false);
   const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
-  const [dryRunRepoId, setDryRunRepoId] = useState(repoId ?? "");
-  const [dryRunMrId, setDryRunMrId] = useState("");
-  const [dryRunProcessId, setDryRunProcessId] = useState<string | null>(null);
-  const [dryRunStatus, setDryRunStatus] = useState<string | null>(null);
-  const [dryRunResult, setDryRunResult] = useState<AiReviewDryRun | null>(null);
-  const [dryRunBusy, setDryRunBusy] = useState(false);
 
   useEffect(() => {
     void Promise.all([
@@ -47,10 +43,6 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
     }).catch((error: unknown) => setMessage({ error: true, text: String(error) }));
   }, [orgId, repoId]);
 
-  useEffect(() => {
-    if (repoId) setDryRunRepoId(repoId);
-  }, [repoId]);
-
   const profileById = useMemo(() => new Map(profiles.map((profile) => [profile.id, profile])), [profiles]);
 
   function edit(process?: AiReviewProcess) {
@@ -58,6 +50,8 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
     setTag(process?.tag ?? "");
     setStages(process?.stages.map((stage) => ({ profiles: [...stage.profiles], mode: stage.mode })) ?? [emptyStage()]);
     setSupervisor(process?.supervisor_profile_id ?? "");
+    setTreeDraft(process ? JSON.stringify(process.tree, null, 2) : "");
+    setTreeEditorOpen(Boolean(process && (process.tree.type !== "sequence" || process.tree.blocks.some((block) => block.type !== "stage"))));
     setMessage(null);
   }
 
@@ -65,7 +59,15 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
     setBusy(true);
     setMessage(null);
     try {
-      const input = { tag: tag.trim(), stages, supervisor_profile_id: supervisor };
+      let tree: AiReviewBlock | undefined;
+      if (treeEditorOpen) {
+        try {
+          tree = JSON.parse(treeDraft) as AiReviewBlock;
+        } catch {
+          throw new Error(t("org_ai_review.invalid_tree_json"));
+        }
+      }
+      const input = { tag: tag.trim(), stages: treeEditorOpen ? [] : stages, supervisor_profile_id: supervisor, tree };
       const saved = repoId ? await saveRepoAiReviewProcess(repoId, input) : await saveOrgAiReviewProcess(orgId, input);
       setProcesses((current) => [...(current ?? []).filter((process) => process.tag !== saved.tag), saved].sort((left, right) => left.tag.localeCompare(right.tag)));
       setEditorOpen(false);
@@ -74,35 +76,6 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
       setMessage({ error: true, text: String(error) });
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function runDryRun(process: AiReviewProcess) {
-    const targetRepoId = dryRunRepoId.trim();
-    const mrId = dryRunMrId.trim();
-    if (!targetRepoId || !mrId) {
-      setMessage({ error: true, text: t("org_ai_review.dry_run_missing_ids") });
-      return;
-    }
-    setDryRunBusy(true);
-    setDryRunProcessId(process.id);
-    setDryRunResult(null);
-    setDryRunStatus("queued");
-    setMessage(null);
-    try {
-      const created = await startAiReviewDryRun(targetRepoId, process, mrId);
-      setDryRunStatus(created.status);
-      for (let attempt = 0; attempt < 150; attempt += 1) {
-        const result = await getAiReviewDryRun(targetRepoId, created.id);
-        setDryRunResult(result);
-        setDryRunStatus(result.status);
-        if (["completed", "failed", "cancelled"].includes(result.status)) break;
-        await new Promise((resolve) => setTimeout(resolve, 2000));
-      }
-    } catch (error) {
-      setMessage({ error: true, text: String(error) });
-    } finally {
-      setDryRunBusy(false);
     }
   }
 
@@ -122,6 +95,47 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
   function profileName(id: string) {
     const profile = profileById.get(id);
     return (typeof profile?.body.display_name === "string" && profile.body.display_name) || profile?.slug || id;
+  }
+
+  function conditionLabel(condition: AiReviewCondition): string {
+    switch (condition.type) {
+      case "task_type": return `Тип задачи: ${condition.value}`;
+      case "tag": return `Тег: ${condition.value}`;
+      case "stage_outcome": return `Результат стадии ${condition.stage_id}: ${condition.is}`;
+      case "finding_count": return `Находок в стадии ${condition.stage_id}: ≥ ${condition.minimum}`;
+      case "not": return `НЕ (${conditionLabel(condition.condition)})`;
+      case "all": return condition.conditions.map(conditionLabel).join(" И ");
+      case "any": return condition.conditions.map(conditionLabel).join(" ИЛИ ");
+    }
+  }
+
+  function renderBlock(block: AiReviewBlock, path: string): ReactNode {
+    if (block.type === "stage") {
+      return <li key={path} className="rounded border bg-muted/30 p-2 text-xs">
+        <div className="mb-1 font-medium">Стадия · {t(`org_ai_review.${block.reviewers.mode}`)}</div>
+        <p>{block.reviewers.profiles.map(profileName).join(", ")}</p>
+        <p className="mt-1 text-muted-foreground">↓ {t("org_ai_review.supervisor")}: {profileName(block.supervisor_profile_id)}</p>
+      </li>;
+    }
+    if (block.type === "sequence" || block.type === "parallel") {
+      return <li key={path} className="rounded border p-2">
+        <div className="mb-2 text-xs font-medium">{t(`org_ai_review.${block.type}`)}</div>
+        <ol className="flex flex-col gap-2">{block.blocks.map((child, index) => renderBlock(child, `${path}.${index}`))}</ol>
+      </li>;
+    }
+    return <li key={path} className="rounded border p-2">
+      <div className="mb-2 text-xs font-medium">{t("org_ai_review.branch")}</div>
+      <div className="grid gap-2 sm:grid-cols-2">
+        {block.cases.map((branchCase, index) => <div key={`${path}.case.${index}`} className="rounded border border-dashed p-2">
+          <p className="mb-2 text-xs">Если {conditionLabel(branchCase.condition)}</p>
+          <ol className="flex flex-col gap-2">{renderBlock(branchCase.block, `${path}.${index}`)}</ol>
+        </div>)}
+        <div className="rounded border border-dashed p-2">
+          <p className="mb-2 text-xs">{t("org_ai_review.default_case")}</p>
+          <ol className="flex flex-col gap-2">{renderBlock(block.default, `${path}.default`)}</ol>
+        </div>
+      </div>
+    </li>;
   }
 
   return (
@@ -151,43 +165,17 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
             <span className="text-xs text-muted-foreground">{t("org_ai_review.stage_count", { count: process.stages.length })}</span>
             <Button className="ml-auto" size="sm" variant="outline" onClick={() => edit(process)}>{t("org_ai_review.edit")}</Button>
           </div>
-          <div className="mt-3 flex flex-wrap items-end gap-2 rounded border bg-muted/20 p-3">
-            {!repoId && <label className="flex min-w-48 flex-1 flex-col gap-1 text-xs">{t("org_ai_review.dry_run_repo_id")}<Input value={dryRunRepoId} onChange={(event) => setDryRunRepoId(event.target.value)} /></label>}
-            <label className="flex min-w-48 flex-1 flex-col gap-1 text-xs">{t("org_ai_review.dry_run_mr_id")}<Input value={dryRunMrId} onChange={(event) => setDryRunMrId(event.target.value)} /></label>
-            <Button size="sm" variant="outline" disabled={dryRunBusy || !dryRunMrId.trim() || (!repoId && !dryRunRepoId.trim())} onClick={() => void runDryRun(process)}>
-              {dryRunBusy && dryRunProcessId === process.id ? t("org_ai_review.dry_run_running") : t("org_ai_review.dry_run")}
-            </Button>
-          </div>
-          {dryRunProcessId === process.id && dryRunStatus && (
-            <div className="mt-2 rounded border p-3 text-xs" aria-live="polite" data-testid="ai-review-dry-run-result">
-              <p className="font-medium">{t("org_ai_review.dry_run_status", { status: dryRunStatus })}</p>
-              {dryRunResult?.stages.map((stage) => (
-                <div key={stage.agent_task_id} className="mt-2 border-t pt-2">
-                  <p>{t("org_ai_review.stage", { number: stage.stage + 1 })} · {stage.kind} · {stage.task_status}</p>
-                  {stage.reported_cost_micros !== null && <p className="text-muted-foreground">{t("org_ai_review.dry_run_cost", { cost: stage.reported_cost_micros })}</p>}
-                  {stage.result && <pre className="mt-1 whitespace-pre-wrap break-words">{stage.result}</pre>}
-                </div>
-              ))}
-              {dryRunResult?.findings && <pre className="mt-2 whitespace-pre-wrap break-words">{JSON.stringify(dryRunResult.findings, null, 2)}</pre>}
-              {dryRunResult?.error && <p role="alert" className="mt-2 text-destructive">{dryRunResult.error}</p>}
-            </div>
-          )}
-          <ol className="mt-3 flex flex-col gap-2" aria-label={t("org_ai_review.process_graph")}>
-            {process.stages.map((stage, index) => (
-              <li key={`${process.id}-${index}`} className="rounded border bg-muted/30 p-2 text-xs">
-                <div className="mb-1 font-medium">{t("org_ai_review.stage", { number: index + 1 })} · {t(`org_ai_review.${stage.mode}`)}</div>
-                <p>{stage.profiles.map(profileName).join(", ")}</p>
-                <p className="mt-1 text-muted-foreground">↓ {t("org_ai_review.supervisor")}: {profileName(process.supervisor_profile_id)}</p>
-              </li>
-            ))}
-          </ol>
+          <ol className="mt-3 flex flex-col gap-2" aria-label={t("org_ai_review.process_graph")}>{renderBlock(process.tree, process.id)}</ol>
         </article>
       ))}
 
       {editorOpen ? (
         <div className="flex flex-col gap-3 rounded-md border p-4" data-testid="ai-review-process-editor">
           <label className="flex flex-col gap-1 text-xs font-medium">{t("org_ai_review.tag")}<Input value={tag} onChange={(event) => setTag(event.target.value)} /></label>
-          {stages.map((stage, index) => (
+          <Button size="sm" variant="outline" className="self-start" onClick={() => setTreeEditorOpen((open) => !open)}>{t(treeEditorOpen ? "org_ai_review.linear_editor" : "org_ai_review.tree_editor")}</Button>
+          {treeEditorOpen ? <label className="flex flex-col gap-1 text-xs font-medium">{t("org_ai_review.tree_json")}
+            <textarea aria-label={t("org_ai_review.tree_json")} className="min-h-72 rounded-md border bg-background p-3 font-mono text-xs" value={treeDraft} onChange={(event) => setTreeDraft(event.target.value)} spellCheck={false} />
+          </label> : stages.map((stage, index) => (
             <fieldset key={index} className="flex flex-col gap-2 rounded border p-3">
               <legend className="px-1 text-sm font-medium">{t("org_ai_review.stage", { number: index + 1 })}</legend>
               <label className="flex flex-col gap-1 text-xs">{t("org_ai_review.execution_mode")}
@@ -204,15 +192,15 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
               {stages.length > 1 && <Button size="sm" variant="ghost" className="self-start" onClick={() => setStages((current) => current.filter((_, i) => i !== index))}>{t("org_ai_review.remove_stage")}</Button>}
             </fieldset>
           ))}
-          <Button size="sm" variant="outline" className="self-start" onClick={() => setStages((current) => [...current, emptyStage()])}>{t("org_ai_review.add_stage")}</Button>
-          <label className="flex flex-col gap-1 text-xs font-medium">{t("org_ai_review.supervisor")}
+          {!treeEditorOpen && <Button size="sm" variant="outline" className="self-start" onClick={() => setStages((current) => [...current, emptyStage()])}>{t("org_ai_review.add_stage")}</Button>}
+          <label className="flex flex-col gap-1 text-xs font-medium">{t("org_ai_review.default_supervisor")}
             <select className="h-9 rounded-md border bg-background px-2" value={supervisor} onChange={(event) => setSupervisor(event.target.value)}>
               <option value="">{t("org_ai_review.select_profile")}</option>
               {supervisorProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profileName(profile.id)}</option>)}
             </select>
           </label>
           <div className="flex gap-2">
-            <Button size="sm" disabled={busy || !tag.trim() || stages.length === 0 || stages.some((stage) => stage.profiles.length === 0) || !supervisorIds.has(supervisor)} onClick={() => void save()}>{busy ? t("org_ai_review.saving") : t("org_ai_review.save")}</Button>
+            <Button size="sm" disabled={busy || !tag.trim() || !supervisorIds.has(supervisor) || (!treeEditorOpen && (stages.length === 0 || stages.some((stage) => stage.profiles.length === 0)))} onClick={() => void save()}>{busy ? t("org_ai_review.saving") : t("org_ai_review.save")}</Button>
             <Button size="sm" variant="ghost" onClick={() => { setTag(""); setEditorOpen(false); setStages([]); setSupervisor(""); }}>{t("org_ai_review.cancel")}</Button>
           </div>
         </div>

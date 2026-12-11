@@ -434,6 +434,7 @@ async fn owner_confirms_an_uncertain_change_on_the_primary_line_without_a_snapsh
         serde_json::json!({"line_key": "main", "reason": "confirm primary line"})).await;
     assert_eq!(wrong_line_status, StatusCode::CONFLICT, "a stack ending on a release line must not be accepted as master");
     sqlx::query("UPDATE merge_request SET target_branch = 'master' WHERE id = $1").bind(parent_id).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE merge_request SET target_branch = 'master' WHERE id = $1").bind(child_id).execute(&pool).await.unwrap();
     sqlx::query("UPDATE merge_request SET stacked_on_mr_id = $1 WHERE id = $2").bind(child_id).bind(parent_id).execute(&pool).await.unwrap();
     let (cycle_status, _) = post_json_as(&app, Some(&auth), &format!("/systems/{system_id}/spec/changes/legacy-primary/target"),
         serde_json::json!({"line_key": "main", "reason": "confirm primary line"})).await;

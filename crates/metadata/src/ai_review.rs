@@ -26,6 +26,562 @@ pub struct AiReviewProcessStage {
     pub mode: AiReviewSequenceMode,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AiReviewBlock {
+    Stage {
+        id: Uuid,
+        reviewers: AiReviewProcessStage,
+        supervisor_profile_id: Uuid,
+    },
+    Sequence {
+        blocks: Vec<AiReviewBlock>,
+    },
+    Parallel {
+        blocks: Vec<AiReviewBlock>,
+    },
+    Branch {
+        cases: Vec<AiReviewBranchCase>,
+        default: Box<AiReviewBlock>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiReviewBranchCase {
+    pub condition: AiReviewCondition,
+    pub block: AiReviewBlock,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AiReviewCondition {
+    TaskType { value: String },
+    Tag { value: String },
+    StageOutcome { stage_id: Uuid, is: String },
+    FindingCount { stage_id: Uuid, minimum: u32 },
+    All { conditions: Vec<AiReviewCondition> },
+    Any { conditions: Vec<AiReviewCondition> },
+    Not { condition: Box<AiReviewCondition> },
+}
+
+#[derive(Debug)]
+pub struct AiReviewConditionContext<'a> {
+    pub task_type: Option<&'a str>,
+    pub tag: &'a str,
+    pub outcomes: &'a std::collections::HashMap<Uuid, String>,
+    pub finding_counts: &'a std::collections::HashMap<Uuid, u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiReviewTreeSelection {
+    pub stages: Vec<(Vec<i32>, Uuid, AiReviewProcessStage, Uuid)>,
+    pub skipped_paths: Vec<Vec<i32>>,
+    pub branch_selections: Vec<(Vec<i32>, Option<i32>)>,
+    pub pending_branch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiReviewExecutionFrontier {
+    pub ready_paths: Vec<Vec<i32>>,
+    pub complete: bool,
+}
+
+impl AiReviewCondition {
+    fn is_ready(&self, context: &AiReviewConditionContext<'_>) -> bool {
+        match self {
+            Self::StageOutcome { stage_id, .. } => context.outcomes.contains_key(stage_id),
+            Self::FindingCount { stage_id, .. } => context.finding_counts.contains_key(stage_id),
+            Self::All { conditions } | Self::Any { conditions } => conditions
+                .iter()
+                .all(|condition| condition.is_ready(context)),
+            Self::Not { condition } => condition.is_ready(context),
+            Self::TaskType { .. } | Self::Tag { .. } => true,
+        }
+    }
+
+    pub fn matches(&self, context: &AiReviewConditionContext<'_>) -> bool {
+        match self {
+            Self::TaskType { value } => context.task_type == Some(value.as_str()),
+            Self::Tag { value } => context.tag == value,
+            Self::StageOutcome { stage_id, is } => context.outcomes.get(stage_id) == Some(is),
+            Self::FindingCount { stage_id, minimum } => context
+                .finding_counts
+                .get(stage_id)
+                .is_some_and(|count| count >= minimum),
+            Self::All { conditions } => {
+                !conditions.is_empty()
+                    && conditions
+                        .iter()
+                        .all(|condition| condition.matches(context))
+            }
+            Self::Any { conditions } => conditions
+                .iter()
+                .any(|condition| condition.matches(context)),
+            Self::Not { condition } => !condition.matches(context),
+        }
+    }
+}
+
+impl AiReviewBlock {
+    pub fn execution_frontier(
+        &self,
+        selection: &AiReviewTreeSelection,
+        statuses: &std::collections::HashMap<Vec<i32>, String>,
+    ) -> AiReviewExecutionFrontier {
+        fn visit(
+            block: &AiReviewBlock,
+            path: &mut Vec<i32>,
+            selection: &AiReviewTreeSelection,
+            statuses: &std::collections::HashMap<Vec<i32>, String>,
+            ready: &mut Vec<Vec<i32>>,
+        ) -> bool {
+            match block {
+                AiReviewBlock::Stage { .. } => {
+                    if statuses
+                        .get(path)
+                        .is_some_and(|status| status == "done" || status == "skipped")
+                    {
+                        true
+                    } else {
+                        ready.push(path.clone());
+                        false
+                    }
+                }
+                AiReviewBlock::Sequence { blocks } => {
+                    for (index, child) in blocks.iter().enumerate() {
+                        path.push(index as i32);
+                        let complete = visit(child, path, selection, statuses, ready);
+                        path.pop();
+                        if !complete {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                AiReviewBlock::Parallel { blocks } => {
+                    let mut complete = true;
+                    for (index, child) in blocks.iter().enumerate() {
+                        path.push(index as i32);
+                        complete &= visit(child, path, selection, statuses, ready);
+                        path.pop();
+                    }
+                    complete
+                }
+                AiReviewBlock::Branch { cases, default } => {
+                    let Some((_, selected)) = selection
+                        .branch_selections
+                        .iter()
+                        .find(|(branch_path, _)| branch_path == path)
+                    else {
+                        return false;
+                    };
+                    let (index, child) = match selected {
+                        Some(index) => {
+                            let Ok(index) = usize::try_from(*index) else {
+                                return false;
+                            };
+                            let Some(case) = cases.get(index) else {
+                                return false;
+                            };
+                            (index, &case.block)
+                        }
+                        None => (cases.len(), default.as_ref()),
+                    };
+                    path.push(index as i32);
+                    let complete = visit(child, path, selection, statuses, ready);
+                    path.pop();
+                    complete
+                }
+            }
+        }
+        let mut ready_paths = Vec::new();
+        let complete = visit(self, &mut Vec::new(), selection, statuses, &mut ready_paths);
+        AiReviewExecutionFrontier {
+            ready_paths,
+            complete,
+        }
+    }
+
+    pub fn block_paths(&self) -> Vec<Vec<i32>> {
+        fn walk(block: &AiReviewBlock, path: &mut Vec<i32>, paths: &mut Vec<Vec<i32>>) {
+            paths.push(path.clone());
+            match block {
+                AiReviewBlock::Stage { .. } => (),
+                AiReviewBlock::Sequence { blocks } | AiReviewBlock::Parallel { blocks } => {
+                    for (index, child) in blocks.iter().enumerate() {
+                        path.push(index as i32);
+                        walk(child, path, paths);
+                        path.pop();
+                    }
+                }
+                AiReviewBlock::Branch { cases, default } => {
+                    for (index, case) in cases.iter().enumerate() {
+                        path.push(index as i32);
+                        walk(&case.block, path, paths);
+                        path.pop();
+                    }
+                    path.push(cases.len() as i32);
+                    walk(default, path, paths);
+                    path.pop();
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        walk(self, &mut Vec::new(), &mut paths);
+        paths
+    }
+
+    pub fn stages(&self) -> Vec<AiReviewProcessStage> {
+        fn visit(block: &AiReviewBlock, stages: &mut Vec<AiReviewProcessStage>) {
+            match block {
+                AiReviewBlock::Stage { reviewers, .. } => stages.push(reviewers.clone()),
+                AiReviewBlock::Sequence { blocks } | AiReviewBlock::Parallel { blocks } => {
+                    for block in blocks {
+                        visit(block, stages);
+                    }
+                }
+                AiReviewBlock::Branch { cases, default } => {
+                    for case in cases {
+                        visit(&case.block, stages);
+                    }
+                    visit(default, stages);
+                }
+            }
+        }
+        let mut stages = Vec::new();
+        visit(self, &mut stages);
+        stages
+    }
+
+    pub fn stage_ids(&self) -> Vec<Uuid> {
+        fn visit(block: &AiReviewBlock, ids: &mut Vec<Uuid>) {
+            match block {
+                AiReviewBlock::Stage { id, .. } => ids.push(*id),
+                AiReviewBlock::Sequence { blocks } | AiReviewBlock::Parallel { blocks } => {
+                    for block in blocks {
+                        visit(block, ids);
+                    }
+                }
+                AiReviewBlock::Branch { cases, default } => {
+                    for case in cases {
+                        visit(&case.block, ids);
+                    }
+                    visit(default, ids);
+                }
+            }
+        }
+        let mut ids = Vec::new();
+        visit(self, &mut ids);
+        ids
+    }
+
+    pub fn selected_stages(&self, context: &AiReviewConditionContext<'_>) -> AiReviewTreeSelection {
+        fn walk(
+            block: &AiReviewBlock,
+            path: &mut Vec<i32>,
+            context: &AiReviewConditionContext<'_>,
+            stages: &mut Vec<(Vec<i32>, Uuid, AiReviewProcessStage, Uuid)>,
+            skipped: &mut Vec<Vec<i32>>,
+            branches: &mut Vec<(Vec<i32>, Option<i32>)>,
+            pending_branch: &mut bool,
+        ) {
+            match block {
+                AiReviewBlock::Stage {
+                    id,
+                    reviewers,
+                    supervisor_profile_id,
+                } => stages.push((path.clone(), *id, reviewers.clone(), *supervisor_profile_id)),
+                AiReviewBlock::Sequence { blocks } => {
+                    for (index, child) in blocks.iter().enumerate() {
+                        path.push(index as i32);
+                        let mut child_pending = false;
+                        walk(
+                            child,
+                            path,
+                            context,
+                            stages,
+                            skipped,
+                            branches,
+                            &mut child_pending,
+                        );
+                        path.pop();
+                        if child_pending {
+                            *pending_branch = true;
+                            break;
+                        }
+                    }
+                }
+                AiReviewBlock::Parallel { blocks } => {
+                    for (index, child) in blocks.iter().enumerate() {
+                        path.push(index as i32);
+                        let mut child_pending = false;
+                        walk(
+                            child,
+                            path,
+                            context,
+                            stages,
+                            skipped,
+                            branches,
+                            &mut child_pending,
+                        );
+                        path.pop();
+                        *pending_branch |= child_pending;
+                    }
+                }
+                AiReviewBlock::Branch { cases, default } => {
+                    let mut selected = None;
+                    for (index, case) in cases.iter().enumerate() {
+                        if !case.condition.is_ready(context) {
+                            *pending_branch = true;
+                            return;
+                        }
+                        if case.condition.matches(context) {
+                            selected = Some(index);
+                            break;
+                        }
+                    }
+                    branches.push((path.clone(), selected.map(|index| index as i32)));
+                    for (index, case) in cases.iter().enumerate() {
+                        if Some(index) != selected {
+                            collect_paths(&case.block, path, index as i32, skipped);
+                        }
+                    }
+                    if let Some(index) = selected {
+                        collect_paths(default, path, cases.len() as i32, skipped);
+                        path.push(index as i32);
+                        let mut child_pending = false;
+                        walk(
+                            &cases[index].block,
+                            path,
+                            context,
+                            stages,
+                            skipped,
+                            branches,
+                            &mut child_pending,
+                        );
+                        path.pop();
+                        *pending_branch |= child_pending;
+                    } else {
+                        path.push(cases.len() as i32);
+                        let mut child_pending = false;
+                        walk(
+                            default,
+                            path,
+                            context,
+                            stages,
+                            skipped,
+                            branches,
+                            &mut child_pending,
+                        );
+                        path.pop();
+                        *pending_branch |= child_pending;
+                    }
+                }
+            }
+        }
+        fn collect_paths(
+            block: &AiReviewBlock,
+            parent: &[i32],
+            index: i32,
+            skipped: &mut Vec<Vec<i32>>,
+        ) {
+            let mut path = parent.to_vec();
+            path.push(index);
+            skipped.push(path.clone());
+            match block {
+                AiReviewBlock::Stage { .. } => (),
+                AiReviewBlock::Sequence { blocks } | AiReviewBlock::Parallel { blocks } => {
+                    for (i, child) in blocks.iter().enumerate() {
+                        collect_paths(child, &path, i as i32, skipped);
+                    }
+                }
+                AiReviewBlock::Branch { cases, default } => {
+                    for (i, case) in cases.iter().enumerate() {
+                        collect_paths(&case.block, &path, i as i32, skipped);
+                    }
+                    collect_paths(default, &path, cases.len() as i32, skipped);
+                }
+            }
+        }
+        let mut stages = Vec::new();
+        let mut skipped = Vec::new();
+        let mut branches = Vec::new();
+        let mut pending_branch = false;
+        walk(
+            self,
+            &mut Vec::new(),
+            context,
+            &mut stages,
+            &mut skipped,
+            &mut branches,
+            &mut pending_branch,
+        );
+        AiReviewTreeSelection {
+            stages,
+            skipped_paths: skipped,
+            branch_selections: branches,
+            pending_branch,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        fn collect(block: &AiReviewBlock, ids: &mut std::collections::HashSet<Uuid>) -> Result<()> {
+            match block {
+                AiReviewBlock::Stage { id, reviewers, .. } => {
+                    if reviewers.profiles.is_empty() || !ids.insert(*id) {
+                        return Err(Error::InvalidInput(
+                            "review stages need reviewer profiles and unique stable IDs".to_owned(),
+                        ));
+                    }
+                }
+                AiReviewBlock::Sequence { blocks } | AiReviewBlock::Parallel { blocks } => {
+                    if blocks.is_empty() {
+                        return Err(Error::InvalidInput(
+                            "review sequences and parallel blocks must not be empty".to_owned(),
+                        ));
+                    }
+                    for block in blocks {
+                        collect(block, ids)?;
+                    }
+                }
+                AiReviewBlock::Branch { cases, default } => {
+                    if cases.is_empty() {
+                        return Err(Error::InvalidInput(
+                            "review branches need at least one case".to_owned(),
+                        ));
+                    }
+                    for case in cases {
+                        collect(&case.block, ids)?;
+                    }
+                    collect(default, ids)?;
+                }
+            }
+            Ok(())
+        }
+        let mut ids = std::collections::HashSet::new();
+        collect(self, &mut ids)?;
+        if ids.len() > i16::MAX as usize {
+            return Err(Error::InvalidInput(
+                "review process has too many stages".to_owned(),
+            ));
+        }
+        fn terminal_stages(block: &AiReviewBlock) -> Vec<Uuid> {
+            match block {
+                AiReviewBlock::Stage { id, .. } => vec![*id],
+                AiReviewBlock::Sequence { blocks } => {
+                    blocks.last().map(terminal_stages).unwrap_or_default()
+                }
+                AiReviewBlock::Parallel { blocks } => {
+                    blocks.iter().flat_map(terminal_stages).collect()
+                }
+                AiReviewBlock::Branch { cases, default } => cases
+                    .iter()
+                    .flat_map(|case| terminal_stages(&case.block))
+                    .chain(terminal_stages(default))
+                    .collect(),
+            }
+        }
+        if terminal_stages(self).len() != 1 {
+            return Err(Error::InvalidInput(
+                "review process needs one common terminal supervisor stage".to_owned(),
+            ));
+        }
+        fn validate_conditions(
+            block: &AiReviewBlock,
+            ids: &std::collections::HashSet<Uuid>,
+            available: &mut std::collections::HashSet<Uuid>,
+        ) -> Result<()> {
+            fn condition_refs(
+                condition: &AiReviewCondition,
+                ids: &std::collections::HashSet<Uuid>,
+                available: &std::collections::HashSet<Uuid>,
+            ) -> Result<()> {
+                match condition {
+                    AiReviewCondition::All { conditions }
+                    | AiReviewCondition::Any { conditions }
+                        if conditions.is_empty() =>
+                    {
+                        Err(Error::InvalidInput(
+                            "review condition groups must not be empty".to_owned(),
+                        ))
+                    }
+                    AiReviewCondition::StageOutcome { stage_id, .. }
+                    | AiReviewCondition::FindingCount { stage_id, .. }
+                        if !ids.contains(stage_id) =>
+                    {
+                        Err(Error::InvalidInput(format!(
+                            "review condition references unknown stage {stage_id}"
+                        )))
+                    }
+                    AiReviewCondition::StageOutcome { stage_id, .. }
+                    | AiReviewCondition::FindingCount { stage_id, .. }
+                        if !available.contains(stage_id) =>
+                    {
+                        Err(Error::InvalidInput(format!(
+                            "review condition stage {stage_id} must complete before the branch"
+                        )))
+                    }
+                    AiReviewCondition::All { conditions }
+                    | AiReviewCondition::Any { conditions } => conditions
+                        .iter()
+                        .try_for_each(|condition| condition_refs(condition, ids, available)),
+                    AiReviewCondition::Not { condition } => {
+                        condition_refs(condition, ids, available)
+                    }
+                    _ => Ok(()),
+                }
+            }
+            fn guaranteed_stages(block: &AiReviewBlock) -> std::collections::HashSet<Uuid> {
+                match block {
+                    AiReviewBlock::Stage { id, .. } => [*id].into_iter().collect(),
+                    AiReviewBlock::Sequence { blocks } | AiReviewBlock::Parallel { blocks } => {
+                        blocks.iter().flat_map(guaranteed_stages).collect()
+                    }
+                    AiReviewBlock::Branch { cases, default } => {
+                        let mut guaranteed = guaranteed_stages(default);
+                        for case in cases {
+                            let case_stages = guaranteed_stages(&case.block);
+                            guaranteed.retain(|id| case_stages.contains(id));
+                        }
+                        guaranteed
+                    }
+                }
+            }
+            match block {
+                AiReviewBlock::Stage { id, .. } => {
+                    available.insert(*id);
+                    Ok(())
+                }
+                AiReviewBlock::Sequence { blocks } => {
+                    for child in blocks {
+                        validate_conditions(child, ids, available)?;
+                    }
+                    Ok(())
+                }
+                AiReviewBlock::Parallel { blocks } => {
+                    for child in blocks {
+                        validate_conditions(child, ids, &mut available.clone())?;
+                    }
+                    for child in blocks {
+                        available.extend(guaranteed_stages(child));
+                    }
+                    Ok(())
+                }
+                AiReviewBlock::Branch { cases, default } => {
+                    for case in cases {
+                        condition_refs(&case.condition, ids, available)?;
+                        validate_conditions(&case.block, ids, &mut available.clone())?;
+                    }
+                    validate_conditions(default, ids, &mut available.clone())?;
+                    available.extend(guaranteed_stages(block));
+                    Ok(())
+                }
+            }
+        }
+        validate_conditions(self, &ids, &mut std::collections::HashSet::new())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiReviewProcess {
     pub id: Uuid,
@@ -33,6 +589,7 @@ pub struct AiReviewProcess {
     pub repo_id: Option<RepoId>,
     pub tag: String,
     pub stages: Vec<AiReviewProcessStage>,
+    pub tree: AiReviewBlock,
     pub supervisor_profile_id: Uuid,
     pub version: i32,
     pub updated_by: String,
@@ -45,6 +602,7 @@ pub struct AiReviewProcessConfig {
     pub repo_id: Option<RepoId>,
     pub tag: String,
     pub stages: Vec<AiReviewProcessStage>,
+    pub tree: Option<AiReviewBlock>,
     pub supervisor_profile_id: Uuid,
     pub updated_by: String,
 }
@@ -127,10 +685,10 @@ pub enum AiReviewRunState {
     Queued,
     Running,
     Published,
-    DryRunCompleted,
     Stale,
     Cancelled,
     Failed,
+    DryRunComplete,
 }
 
 impl AiReviewRunState {
@@ -139,10 +697,10 @@ impl AiReviewRunState {
             AiReviewRunState::Queued => "queued",
             AiReviewRunState::Running => "running",
             AiReviewRunState::Published => "published",
-            AiReviewRunState::DryRunCompleted => "dry_run_completed",
             AiReviewRunState::Stale => "stale",
             AiReviewRunState::Cancelled => "cancelled",
             AiReviewRunState::Failed => "failed",
+            AiReviewRunState::DryRunComplete => "dry_run_completed",
         }
     }
 
@@ -151,10 +709,10 @@ impl AiReviewRunState {
             "queued" => Ok(AiReviewRunState::Queued),
             "running" => Ok(AiReviewRunState::Running),
             "published" => Ok(AiReviewRunState::Published),
-            "dry_run_completed" => Ok(AiReviewRunState::DryRunCompleted),
             "stale" => Ok(AiReviewRunState::Stale),
             "cancelled" => Ok(AiReviewRunState::Cancelled),
             "failed" => Ok(AiReviewRunState::Failed),
+            "dry_run_completed" => Ok(AiReviewRunState::DryRunComplete),
             other => Err(Error::Other(format!(
                 "unknown ai_review_run.state {other:?} in a stored row"
             ))),
@@ -276,12 +834,6 @@ pub struct AiReviewRun {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AiReviewDeploymentSlot {
-    Acquired(Uuid),
-    Busy(DateTime<Utc>),
-}
-
 #[async_trait]
 pub trait AiReviewRuleRepository: Send + Sync {
     async fn list_processes(
@@ -321,6 +873,8 @@ pub trait AiReviewRuleRepository: Send + Sync {
     /// already exists (a re-delivered event or a concurrent duplicate).
     async fn enqueue_run(&self, run: NewAiReviewRun<'_>) -> Result<Option<AiReviewRun>>;
 
+    async fn enqueue_dry_run(&self, request: ManualAiReviewRerun<'_>) -> Result<AiReviewRun>;
+
     async fn get_run(&self, id: Uuid) -> Result<Option<AiReviewRun>>;
 
     /// Claims the oldest run that is due: `queued`, or left `running` for longer than
@@ -331,25 +885,6 @@ pub trait AiReviewRuleRepository: Send + Sync {
         repo_id: Option<RepoId>,
         stale_after_seconds: i64,
     ) -> Result<Option<AiReviewRun>>;
-
-    async fn retry_count(&self, run_id: Uuid) -> Result<i32>;
-
-    async fn reschedule_run(
-        &self,
-        run_id: Uuid,
-        retry_at: DateTime<Utc>,
-        retry_limit: Option<i32>,
-    ) -> Result<bool>;
-
-    async fn acquire_deployment_slot(
-        &self,
-        deployment_id: Uuid,
-        run_id: Uuid,
-        max_concurrency: i32,
-        lease_seconds: i32,
-    ) -> Result<AiReviewDeploymentSlot>;
-
-    async fn release_deployment_slot(&self, slot_id: Uuid) -> Result<()>;
 
     /// Cancels the queued/running runs of one `(repo, MR)`, sparing the run
     /// whose `head_sha` is `keep_head_sha` (the one just enqueued for the
@@ -388,27 +923,109 @@ pub struct PostgresAiReviewRuleRepository {
     pool: PgPool,
 }
 
-#[derive(sqlx::FromRow)]
-struct ClaimedAiReviewRunRow {
-    id: Uuid,
-    repo_id: Uuid,
-    mr_id: Uuid,
-    head_sha: String,
-    base_sha: String,
-    selected_tag: String,
-    process_id: Option<Uuid>,
-    process_version: Option<i32>,
-    current_stage: i16,
-    generation: i64,
-    state: String,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-    fairness_key: Uuid,
-}
-
 impl PostgresAiReviewRuleRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    pub async fn enqueue_dry_run(&self, request: ManualAiReviewRerun<'_>) -> Result<AiReviewRun> {
+        let ManualAiReviewRerun {
+            id,
+            repo_id,
+            mr_id,
+            idempotency_key,
+            trigger_mode,
+            head_sha,
+            base_sha,
+            selected_tag,
+            process_id,
+            process_version,
+        } = request;
+        if idempotency_key.trim().is_empty() || idempotency_key.len() > 191 {
+            return Err(Error::InvalidInput(
+                "Idempotency-Key must contain 1 to 191 characters".to_owned(),
+            ));
+        }
+        let key = format!("dry-run:{idempotency_key}");
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| Error::Other(error.to_string()))?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("ai-review-rerun:{repo_id}:{mr_id}:{key}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| {
+                Error::Other(format!("failed to lock AI review dry-run key: {error}"))
+            })?;
+        let existing: Option<ManualAiReviewRunRow> = sqlx::query_as(
+            "SELECT run.id, run.repo_id, run.mr_id, run.head_sha, run.base_sha, run.selected_tag, run.process_id, run.process_version, run.current_stage, run.generation, run.state, run.created_at, run.updated_at \
+             FROM ai_review_manual_request request JOIN ai_review_run run ON run.id = request.review_run_id \
+             WHERE request.repo_id = $1 AND request.mr_id = $2 AND request.idempotency_key = $3",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(&key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read AI review dry-run key: {error}")))?;
+        if let Some(row) = existing {
+            tx.commit()
+                .await
+                .map_err(|error| Error::Other(error.to_string()))?;
+            return run_from_manual_row(row);
+        }
+        sqlx::query(
+            "INSERT INTO ai_review_generation (repo_id, mr_id, generation, marker_present, trigger_mode, selected_tag, process_id, process_version) \
+             VALUES ($1, $2, 1, true, $3, $4, $5, COALESCE($6, 0)) ON CONFLICT DO NOTHING",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(trigger_mode.as_str())
+        .bind(selected_tag)
+        .bind(process_id)
+        .bind(process_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to pin AI review dry-run generation: {error}")))?;
+        let generation: i64 = sqlx::query_scalar(
+            "SELECT generation FROM ai_review_generation WHERE repo_id = $1 AND mr_id = $2",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| {
+            Error::Other(format!(
+                "failed to read AI review dry-run generation: {error}"
+            ))
+        })?;
+        let row: ManualAiReviewRunRow = sqlx::query_as(
+            "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation, dry_run) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true) \
+             RETURNING id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
+        )
+        .bind(id)
+        .bind(repo_id.as_uuid())
+        .bind(mr_id)
+        .bind(head_sha)
+        .bind(base_sha)
+        .bind(selected_tag)
+        .bind(process_id)
+        .bind(process_version)
+        .bind(generation)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to enqueue AI review dry-run: {error}")))?;
+        sqlx::query("INSERT INTO ai_review_manual_request (repo_id, mr_id, idempotency_key, review_run_id) VALUES ($1, $2, $3, $4)")
+            .bind(repo_id.as_uuid()).bind(mr_id).bind(key).bind(id)
+            .execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to store AI review dry-run key: {error}")))?;
+        tx.commit()
+            .await
+            .map_err(|error| Error::Other(error.to_string()))?;
+        run_from_manual_row(row)
     }
 
     /// Creates one new generation for a human rerun, idempotent by caller key.
@@ -592,8 +1209,8 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         org_id: Option<Uuid>,
         repo_id: Option<RepoId>,
     ) -> Result<Vec<AiReviewProcess>> {
-        let rows: Vec<(Uuid, Option<Uuid>, Option<Uuid>, String, serde_json::Value, Uuid, i32, String, DateTime<Utc>)> =
-            sqlx::query_as("SELECT id, org_id, repo_id, tag, stages, supervisor_profile_id, version, updated_by, updated_at FROM ai_review_process WHERE ($1::uuid IS NULL OR org_id = $1) AND ($2::uuid IS NULL OR repo_id = $2) ORDER BY tag")
+        let rows: Vec<(Uuid, Option<Uuid>, Option<Uuid>, String, serde_json::Value, serde_json::Value, Uuid, i32, String, DateTime<Utc>)> =
+            sqlx::query_as("SELECT id, org_id, repo_id, tag, stages, tree, supervisor_profile_id, version, updated_by, updated_at FROM ai_review_process WHERE ($1::uuid IS NULL OR org_id = $1) AND ($2::uuid IS NULL OR repo_id = $2) ORDER BY tag")
                 .bind(org_id).bind(repo_id.map(|id| id.as_uuid())).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         rows.into_iter()
             .map(
@@ -603,6 +1220,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
                     repo_id,
                     tag,
                     stages,
+                    tree,
                     supervisor_profile_id,
                     version,
                     updated_by,
@@ -611,12 +1229,15 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
                     let stages = serde_json::from_value(stages).map_err(|e| {
                         Error::Other(format!("invalid stored AI review stages: {e}"))
                     })?;
+                    let tree: AiReviewBlock = serde_json::from_value(tree)
+                        .map_err(|e| Error::Other(format!("invalid stored AI review tree: {e}")))?;
                     Ok(AiReviewProcess {
                         id,
                         org_id,
                         repo_id: repo_id.map(RepoId::new),
                         tag,
                         stages,
+                        tree,
                         supervisor_profile_id,
                         version,
                         updated_by,
@@ -662,12 +1283,17 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         let supervisor_profile_id = uuid_field("supervisor_profile_id")?.ok_or_else(|| {
             Error::Other("AI review process history has no supervisor profile".to_owned())
         })?;
+        let tree: AiReviewBlock = serde_json::from_value(
+            config.get("tree").cloned().unwrap_or_default(),
+        )
+        .map_err(|e| Error::Other(format!("invalid AI review process history tree: {e}")))?;
         Ok(Some(AiReviewProcess {
             id,
             org_id: uuid_field("org_id")?,
             repo_id: uuid_field("repo_id")?.map(RepoId::new),
             tag: tag.to_owned(),
             stages,
+            tree,
             supervisor_profile_id,
             version,
             updated_by,
@@ -679,7 +1305,6 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         let tag = config.tag.trim();
         if tag.is_empty()
             || config.org_id.is_some() == config.repo_id.is_some()
-            || config.stages.is_empty()
             || config.updated_by.trim().is_empty()
             || config.stages.iter().any(|stage| stage.profiles.is_empty())
         {
@@ -687,15 +1312,38 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
                 "AI review process needs exactly one scope, a tag, and non-empty stages".to_owned(),
             ));
         }
+        let tree = config.tree.unwrap_or_else(|| AiReviewBlock::Sequence {
+            blocks: config
+                .stages
+                .iter()
+                .map(|stage| AiReviewBlock::Stage {
+                    id: Uuid::new_v4(),
+                    reviewers: stage.clone(),
+                    supervisor_profile_id: config.supervisor_profile_id,
+                })
+                .collect(),
+        });
+        tree.validate()?;
+        let legacy_stages = if config.stages.is_empty() {
+            tree.stages()
+        } else {
+            config.stages.clone()
+        };
+        if legacy_stages.is_empty() {
+            return Err(Error::InvalidInput(
+                "AI review process must contain at least one stage".to_owned(),
+            ));
+        }
         let stages =
-            serde_json::to_value(&config.stages).map_err(|e| Error::Other(e.to_string()))?;
+            serde_json::to_value(&legacy_stages).map_err(|e| Error::Other(e.to_string()))?;
+        let tree_value = serde_json::to_value(&tree).map_err(|e| Error::Other(e.to_string()))?;
         let id = Uuid::new_v4();
         let query = if let Some(org_id) = config.org_id {
-            sqlx::query_as("INSERT INTO ai_review_process (id, org_id, repo_id, tag, stages, supervisor_profile_id, updated_by) VALUES ($1, $2, NULL, $3, $4, $5, $6) ON CONFLICT (org_id, tag) WHERE org_id IS NOT NULL DO UPDATE SET stages = EXCLUDED.stages, supervisor_profile_id = EXCLUDED.supervisor_profile_id, version = ai_review_process.version + 1, updated_by = EXCLUDED.updated_by, updated_at = now() RETURNING id, org_id, repo_id, tag, stages, supervisor_profile_id, version, updated_by, updated_at")
-                .bind(id).bind(org_id).bind(tag).bind(stages).bind(config.supervisor_profile_id).bind(&config.updated_by)
+            sqlx::query_as("INSERT INTO ai_review_process (id, org_id, repo_id, tag, stages, tree, supervisor_profile_id, updated_by) VALUES ($1, $2, NULL, $3, $4, $5, $6, $7) ON CONFLICT (org_id, tag) WHERE org_id IS NOT NULL DO UPDATE SET stages = EXCLUDED.stages, tree = EXCLUDED.tree, supervisor_profile_id = EXCLUDED.supervisor_profile_id, version = ai_review_process.version + 1, updated_by = EXCLUDED.updated_by, updated_at = now() RETURNING id, org_id, repo_id, tag, stages, supervisor_profile_id, version, updated_by, updated_at")
+                .bind(id).bind(org_id).bind(tag).bind(stages).bind(&tree_value).bind(config.supervisor_profile_id).bind(&config.updated_by)
         } else {
-            sqlx::query_as("INSERT INTO ai_review_process (id, org_id, repo_id, tag, stages, supervisor_profile_id, updated_by) VALUES ($1, NULL, $2, $3, $4, $5, $6) ON CONFLICT (repo_id, tag) WHERE repo_id IS NOT NULL DO UPDATE SET stages = EXCLUDED.stages, supervisor_profile_id = EXCLUDED.supervisor_profile_id, version = ai_review_process.version + 1, updated_by = EXCLUDED.updated_by, updated_at = now() RETURNING id, org_id, repo_id, tag, stages, supervisor_profile_id, version, updated_by, updated_at")
-                .bind(id).bind(config.repo_id.map(|repo_id| repo_id.as_uuid())).bind(tag).bind(stages).bind(config.supervisor_profile_id).bind(&config.updated_by)
+            sqlx::query_as("INSERT INTO ai_review_process (id, org_id, repo_id, tag, stages, tree, supervisor_profile_id, updated_by) VALUES ($1, NULL, $2, $3, $4, $5, $6, $7) ON CONFLICT (repo_id, tag) WHERE repo_id IS NOT NULL DO UPDATE SET stages = EXCLUDED.stages, tree = EXCLUDED.tree, supervisor_profile_id = EXCLUDED.supervisor_profile_id, version = ai_review_process.version + 1, updated_by = EXCLUDED.updated_by, updated_at = now() RETURNING id, org_id, repo_id, tag, stages, supervisor_profile_id, version, updated_by, updated_at")
+                .bind(id).bind(config.repo_id.map(|repo_id| repo_id.as_uuid())).bind(tag).bind(stages).bind(&tree_value).bind(config.supervisor_profile_id).bind(&config.updated_by)
         };
         let mut tx = self
             .pool
@@ -716,7 +1364,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
-        let history_config = serde_json::json!({"tag": &row.3, "org_id": row.1, "repo_id": row.2, "stages": &row.4, "supervisor_profile_id": row.5});
+        let history_config = serde_json::json!({"tag": &row.3, "org_id": row.1, "repo_id": row.2, "stages": &row.4, "tree": &tree_value, "supervisor_profile_id": row.5});
         sqlx::query("INSERT INTO ai_review_process_history (process_id, version, config, changed_by) VALUES ($1, $2, $3, $4)")
             .bind(row.0).bind(row.6).bind(history_config).bind(&config.updated_by).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
@@ -727,6 +1375,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             repo_id: row.2.map(RepoId::new),
             tag: row.3,
             stages,
+            tree,
             supervisor_profile_id: row.5,
             version: row.6,
             updated_by: row.7,
@@ -960,6 +1609,10 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .transpose()
     }
 
+    async fn enqueue_dry_run(&self, request: ManualAiReviewRerun<'_>) -> Result<AiReviewRun> {
+        PostgresAiReviewRuleRepository::enqueue_dry_run(self, request).await
+    }
+
     async fn get_run(&self, id: Uuid) -> Result<Option<AiReviewRun>> {
         let row: Option<(Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "SELECT id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at FROM ai_review_run WHERE id = $1",
@@ -1009,206 +1662,55 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         repo_id: Option<RepoId>,
         stale_after_seconds: i64,
     ) -> Result<Option<AiReviewRun>> {
-        let mut tx = self.pool.begin().await.map_err(|error| {
-            Error::Other(format!(
-                "failed to open the AI review claim transaction: {error}"
-            ))
-        })?;
-        sqlx::query(
-            "INSERT INTO ai_review_queue_schedule (fairness_key) \
-             SELECT DISTINCT COALESCE(repository.org_id, repository.id) \
-             FROM ai_review_run \
-             JOIN repository ON repository.id = ai_review_run.repo_id \
-             WHERE ($1::uuid IS NULL OR ai_review_run.repo_id = $1) \
-               AND ai_review_run.state IN ('queued', 'running') \
-             ON CONFLICT (fairness_key) DO NOTHING",
-        )
-        .bind(repo_id.map(|repo_id| repo_id.as_uuid()))
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| {
-            Error::Other(format!(
-                "failed to prepare AI review organization queue: {error}"
-            ))
-        })?;
-
-        let row: Option<ClaimedAiReviewRunRow> = sqlx::query_as(
-            "WITH candidate AS ( \
-                 SELECT run.id, COALESCE(repository.org_id, repository.id) AS fairness_key \
-                 FROM ai_review_run run \
-                 JOIN repository ON repository.id = run.repo_id \
-                 JOIN ai_review_queue_schedule schedule ON schedule.fairness_key = COALESCE(repository.org_id, repository.id) \
-                 WHERE ($2::uuid IS NULL OR run.repo_id = $2) \
-                   AND ((run.state = 'queued' AND run.retry_at <= now()) OR \
-                        (run.state = 'running' AND run.updated_at < now() - ($1::double precision * interval '1 second'))) \
-                 ORDER BY schedule.last_claimed_at NULLS FIRST, run.created_at, run.id \
-                 LIMIT 1 FOR UPDATE OF schedule, run SKIP LOCKED \
+        let row: Option<(Uuid, Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+            "UPDATE ai_review_run SET state = 'running', updated_at = now() \
+             WHERE id = ( \
+                 SELECT id FROM ai_review_run \
+                 WHERE ($2::uuid IS NULL OR repo_id = $2) \
+                   AND (state = 'queued' OR (state = 'running' AND updated_at < now() - ($1::double precision * interval '1 second'))) \
+                 ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED \
              ) \
-             UPDATE ai_review_run run SET state = 'running', updated_at = now() \
-             FROM candidate \
-             WHERE run.id = candidate.id \
-             RETURNING run.id, run.repo_id, run.mr_id, run.head_sha, run.base_sha, run.selected_tag, \
-                       run.process_id, run.process_version, run.current_stage, run.generation, run.state, \
-                       run.created_at, run.updated_at, candidate.fairness_key",
+             RETURNING id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
         )
         .bind(stale_after_seconds)
         .bind(repo_id.map(|repo_id| repo_id.as_uuid()))
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(|error| Error::Other(format!("failed to claim an AI review run: {error}")))?;
-        if let Some(row) = &row {
-            sqlx::query("UPDATE ai_review_queue_schedule SET last_claimed_at = now() WHERE fairness_key = $1")
-                .bind(row.fairness_key)
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| Error::Other(format!("failed to record AI review organization service: {error}")))?;
-        }
-        tx.commit().await.map_err(|error| {
-            Error::Other(format!("failed to commit the AI review claim: {error}"))
-        })?;
-        row.map(|row| {
-            Ok(AiReviewRun {
-                id: row.id,
-                repo_id: RepoId::new(row.repo_id),
-                mr_id: row.mr_id,
-                head_sha: row.head_sha,
-                base_sha: row.base_sha,
-                selected_tag: row.selected_tag,
-                process_id: row.process_id,
-                process_version: row.process_version,
-                current_stage: row.current_stage,
-                generation: row.generation,
-                state: AiReviewRunState::parse(&row.state)?,
-                created_at: row.created_at,
-                updated_at: row.updated_at,
-            })
-        })
-        .transpose()
-    }
-
-    async fn retry_count(&self, run_id: Uuid) -> Result<i32> {
-        sqlx::query_scalar("SELECT retry_count FROM ai_review_run WHERE id = $1")
-            .bind(run_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|error| {
-                Error::Other(format!("failed to read AI review retry count: {error}"))
-            })?
-            .ok_or_else(|| Error::NotFound(format!("AI review run {run_id} is not available")))
-    }
-
-    async fn reschedule_run(
-        &self,
-        run_id: Uuid,
-        retry_at: DateTime<Utc>,
-        retry_limit: Option<i32>,
-    ) -> Result<bool> {
-        let query = match retry_limit {
-            Some(_) => {
-                "UPDATE ai_review_run SET state = 'queued', retry_at = $2, retry_count = retry_count + 1, updated_at = now() WHERE id = $1 AND state = 'running' AND retry_count < $3"
-            }
-            None => {
-                "UPDATE ai_review_run SET state = 'queued', retry_at = $2, updated_at = now() WHERE id = $1 AND state = 'running'"
-            }
-        };
-        let mut request = sqlx::query(query).bind(run_id).bind(retry_at);
-        if let Some(retry_limit) = retry_limit {
-            request = request.bind(retry_limit);
-        }
-        let changed = request
-            .execute(&self.pool)
-            .await
-            .map_err(|error| Error::Other(format!("failed to reschedule AI review run: {error}")))?
-            .rows_affected();
-        Ok(changed == 1)
-    }
-
-    async fn acquire_deployment_slot(
-        &self,
-        deployment_id: Uuid,
-        run_id: Uuid,
-        max_concurrency: i32,
-        lease_seconds: i32,
-    ) -> Result<AiReviewDeploymentSlot> {
-        if max_concurrency < 1 || lease_seconds < 1 {
-            return Err(Error::InvalidInput(
-                "AI review deployment slot limits must be positive".to_owned(),
-            ));
-        }
-        let mut tx = self.pool.begin().await.map_err(|error| {
-            Error::Other(format!(
-                "failed to open AI review deployment slot transaction: {error}"
-            ))
-        })?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
-            .bind(deployment_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| {
-                Error::Other(format!(
-                    "failed to lock AI review deployment slots: {error}"
-                ))
-            })?;
-        sqlx::query("DELETE FROM ai_review_deployment_slot WHERE deployment_id = $1 AND expires_at <= now()")
-            .bind(deployment_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| Error::Other(format!("failed to clear expired AI review deployment slots: {error}")))?;
-        let active: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM ai_review_deployment_slot WHERE deployment_id = $1",
+        .map_err(|e| Error::Other(format!("failed to claim an AI review run: {e}")))?;
+        row.map(
+            |(
+                id,
+                repo_id,
+                mr_id,
+                head_sha,
+                base_sha,
+                selected_tag,
+                process_id,
+                process_version,
+                current_stage,
+                generation,
+                state,
+                created_at,
+                updated_at,
+            )| {
+                Ok(AiReviewRun {
+                    id,
+                    repo_id: RepoId::new(repo_id),
+                    mr_id,
+                    head_sha,
+                    base_sha,
+                    selected_tag,
+                    process_id,
+                    process_version,
+                    current_stage,
+                    generation,
+                    state: AiReviewRunState::parse(&state)?,
+                    created_at,
+                    updated_at,
+                })
+            },
         )
-        .bind(deployment_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|error| {
-            Error::Other(format!(
-                "failed to count AI review deployment slots: {error}"
-            ))
-        })?;
-        let result = if active >= i64::from(max_concurrency) {
-            let retry_at: DateTime<Utc> = sqlx::query_scalar(
-                "SELECT min(expires_at) FROM ai_review_deployment_slot WHERE deployment_id = $1",
-            )
-            .bind(deployment_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|error| {
-                Error::Other(format!(
-                    "failed to read AI review deployment slot expiry: {error}"
-                ))
-            })?;
-            AiReviewDeploymentSlot::Busy(retry_at)
-        } else {
-            let slot_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO ai_review_deployment_slot (id, deployment_id, run_id, expires_at) VALUES ($1, $2, $3, now() + ($4::double precision * interval '1 second'))")
-                .bind(slot_id)
-                .bind(deployment_id)
-                .bind(run_id)
-                .bind(lease_seconds)
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| Error::Other(format!("failed to acquire AI review deployment slot: {error}")))?;
-            AiReviewDeploymentSlot::Acquired(slot_id)
-        };
-        tx.commit().await.map_err(|error| {
-            Error::Other(format!(
-                "failed to commit AI review deployment slot: {error}"
-            ))
-        })?;
-        Ok(result)
-    }
-
-    async fn release_deployment_slot(&self, slot_id: Uuid) -> Result<()> {
-        sqlx::query("DELETE FROM ai_review_deployment_slot WHERE id = $1")
-            .bind(slot_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|error| {
-                Error::Other(format!(
-                    "failed to release AI review deployment slot: {error}"
-                ))
-            })?;
-        Ok(())
+        .transpose()
     }
 
     async fn cancel_outstanding_runs(
@@ -1283,40 +1785,336 @@ mod tests {
     use super::*;
     use crate::MergeRequestRepository;
 
+    #[test]
+    fn tree_selects_first_matching_case_and_records_skipped_paths() {
+        let first_id = Uuid::new_v4();
+        let fallback_id = Uuid::new_v4();
+        let block = AiReviewBlock::Branch {
+            cases: vec![AiReviewBranchCase {
+                condition: AiReviewCondition::Tag {
+                    value: "review".to_owned(),
+                },
+                block: AiReviewBlock::Stage {
+                    id: first_id,
+                    reviewers: AiReviewProcessStage {
+                        profiles: vec![Uuid::new_v4()],
+                        mode: AiReviewSequenceMode::Parallel,
+                    },
+                    supervisor_profile_id: Uuid::new_v4(),
+                },
+            }],
+            default: Box::new(AiReviewBlock::Stage {
+                id: fallback_id,
+                reviewers: AiReviewProcessStage {
+                    profiles: vec![Uuid::new_v4()],
+                    mode: AiReviewSequenceMode::Parallel,
+                },
+                supervisor_profile_id: Uuid::new_v4(),
+            }),
+        };
+        let outcomes = std::collections::HashMap::new();
+        let finding_counts = std::collections::HashMap::new();
+        let context = AiReviewConditionContext {
+            task_type: None,
+            tag: "review",
+            outcomes: &outcomes,
+            finding_counts: &finding_counts,
+        };
+        let selection = block.selected_stages(&context);
+        assert_eq!(selection.stages.len(), 1);
+        assert_eq!(selection.stages[0].1, first_id);
+        assert_eq!(selection.skipped_paths, vec![vec![1]]);
+        assert_eq!(selection.branch_selections, vec![(vec![], Some(0))]);
+    }
+
+    #[test]
+    fn task_type_uses_explicit_intent_and_defaults_when_absent() {
+        let stage = || {
+            let id = Uuid::new_v4();
+            (
+                id,
+                AiReviewBlock::Stage {
+                    id,
+                    reviewers: AiReviewProcessStage {
+                        profiles: vec![Uuid::new_v4()],
+                        mode: AiReviewSequenceMode::Parallel,
+                    },
+                    supervisor_profile_id: Uuid::new_v4(),
+                },
+            )
+        };
+        let (selected_id, _) = stage();
+        let (default_id, default) = stage();
+        let tree = AiReviewBlock::Sequence {
+            blocks: vec![
+                AiReviewBlock::Branch {
+                    cases: vec![AiReviewBranchCase {
+                        condition: AiReviewCondition::TaskType {
+                            value: "bugfix".to_owned(),
+                        },
+                        block: AiReviewBlock::Stage {
+                            id: selected_id,
+                            reviewers: AiReviewProcessStage {
+                                profiles: vec![Uuid::new_v4()],
+                                mode: AiReviewSequenceMode::Parallel,
+                            },
+                            supervisor_profile_id: Uuid::new_v4(),
+                        },
+                    }],
+                    default: Box::new(default),
+                },
+                stage().1,
+            ],
+        };
+        let outcomes = std::collections::HashMap::new();
+        let finding_counts = std::collections::HashMap::new();
+        let context = AiReviewConditionContext {
+            task_type: Some("bugfix"),
+            tag: "review",
+            outcomes: &outcomes,
+            finding_counts: &finding_counts,
+        };
+        let selected = tree.selected_stages(&context);
+        assert_eq!(selected.stages[0].1, selected_id);
+        let no_intent = AiReviewConditionContext {
+            task_type: None,
+            ..context
+        };
+        let fallback = tree.selected_stages(&no_intent);
+        assert_eq!(fallback.stages[0].1, default_id);
+        assert_eq!(fallback.skipped_paths, vec![vec![0, 0]]);
+    }
+
+    #[test]
+    fn stage_outcome_branch_waits_for_durable_outcome() {
+        let make_stage = |id| AiReviewBlock::Stage {
+            id,
+            reviewers: AiReviewProcessStage {
+                profiles: vec![Uuid::new_v4()],
+                mode: AiReviewSequenceMode::Parallel,
+            },
+            supervisor_profile_id: Uuid::new_v4(),
+        };
+        let previous_id = Uuid::new_v4();
+        let selected_id = Uuid::new_v4();
+        let tree = AiReviewBlock::Sequence {
+            blocks: vec![
+                make_stage(previous_id),
+                AiReviewBlock::Branch {
+                    cases: vec![AiReviewBranchCase {
+                        condition: AiReviewCondition::StageOutcome {
+                            stage_id: previous_id,
+                            is: "completed".to_owned(),
+                        },
+                        block: make_stage(selected_id),
+                    }],
+                    default: Box::new(make_stage(Uuid::new_v4())),
+                },
+                make_stage(Uuid::new_v4()),
+            ],
+        };
+        let outcomes = std::collections::HashMap::new();
+        let finding_counts = std::collections::HashMap::new();
+        let pending = tree.selected_stages(&AiReviewConditionContext {
+            task_type: None,
+            tag: "review",
+            outcomes: &outcomes,
+            finding_counts: &finding_counts,
+        });
+        assert_eq!(pending.stages.len(), 1);
+        assert!(pending.pending_branch);
+        assert!(pending.skipped_paths.is_empty());
+
+        let outcomes = [(previous_id, "completed".to_owned())].into();
+        let ready = tree.selected_stages(&AiReviewConditionContext {
+            task_type: None,
+            tag: "review",
+            outcomes: &outcomes,
+            finding_counts: &finding_counts,
+        });
+        assert!(!ready.pending_branch);
+        assert_eq!(ready.stages[1].1, selected_id);
+    }
+
+    #[test]
+    fn tree_rejects_conditions_with_unknown_stage_ids() {
+        let stage = || AiReviewBlock::Stage {
+            id: Uuid::new_v4(),
+            reviewers: AiReviewProcessStage {
+                profiles: vec![Uuid::new_v4()],
+                mode: AiReviewSequenceMode::Parallel,
+            },
+            supervisor_profile_id: Uuid::new_v4(),
+        };
+        let block = AiReviewBlock::Sequence {
+            blocks: vec![
+                AiReviewBlock::Branch {
+                    cases: vec![AiReviewBranchCase {
+                        condition: AiReviewCondition::StageOutcome {
+                            stage_id: Uuid::new_v4(),
+                            is: "completed".to_owned(),
+                        },
+                        block: stage(),
+                    }],
+                    default: Box::new(stage()),
+                },
+                stage(),
+            ],
+        };
+        assert!(block.validate().is_err());
+    }
+
+    #[test]
+    fn tree_rejects_outcome_conditions_that_depend_on_a_future_stage() {
+        let make_stage = |id| AiReviewBlock::Stage {
+            id,
+            reviewers: AiReviewProcessStage {
+                profiles: vec![Uuid::new_v4()],
+                mode: AiReviewSequenceMode::Parallel,
+            },
+            supervisor_profile_id: Uuid::new_v4(),
+        };
+        let future_id = Uuid::new_v4();
+        let tree = AiReviewBlock::Sequence {
+            blocks: vec![
+                AiReviewBlock::Branch {
+                    cases: vec![AiReviewBranchCase {
+                        condition: AiReviewCondition::StageOutcome {
+                            stage_id: future_id,
+                            is: "completed".to_owned(),
+                        },
+                        block: make_stage(Uuid::new_v4()),
+                    }],
+                    default: Box::new(make_stage(Uuid::new_v4())),
+                },
+                make_stage(future_id),
+                make_stage(Uuid::new_v4()),
+            ],
+        };
+        assert!(tree.validate().is_err());
+    }
+
+    #[test]
+    fn branch_tree_serializes_cases_as_named_objects() {
+        let block = AiReviewBlock::Branch {
+            cases: vec![AiReviewBranchCase {
+                condition: AiReviewCondition::Tag {
+                    value: "review".to_owned(),
+                },
+                block: AiReviewBlock::Sequence {
+                    blocks: vec![AiReviewBlock::Stage {
+                        id: Uuid::nil(),
+                        reviewers: AiReviewProcessStage {
+                            profiles: vec![Uuid::nil()],
+                            mode: AiReviewSequenceMode::Parallel,
+                        },
+                        supervisor_profile_id: Uuid::nil(),
+                    }],
+                },
+            }],
+            default: Box::new(AiReviewBlock::Parallel {
+                blocks: vec![AiReviewBlock::Stage {
+                    id: Uuid::new_v4(),
+                    reviewers: AiReviewProcessStage {
+                        profiles: vec![Uuid::new_v4()],
+                        mode: AiReviewSequenceMode::Sequential,
+                    },
+                    supervisor_profile_id: Uuid::new_v4(),
+                }],
+            }),
+        };
+        let value = serde_json::to_value(&block).unwrap();
+        assert!(value["cases"][0]["condition"].is_object());
+        assert!(value["cases"][0]["block"].is_object());
+        assert_eq!(
+            serde_json::from_value::<AiReviewBlock>(value).unwrap(),
+            block
+        );
+    }
+
+    #[test]
+    fn terminal_parallel_paths_require_a_shared_synthesis_stage() {
+        let stage = || AiReviewBlock::Stage {
+            id: Uuid::new_v4(),
+            reviewers: AiReviewProcessStage {
+                profiles: vec![Uuid::new_v4()],
+                mode: AiReviewSequenceMode::Parallel,
+            },
+            supervisor_profile_id: Uuid::new_v4(),
+        };
+        let parallel = AiReviewBlock::Parallel {
+            blocks: vec![stage(), stage()],
+        };
+        let outcomes = std::collections::HashMap::new();
+        let finding_counts = std::collections::HashMap::new();
+        let selection = parallel.selected_stages(&AiReviewConditionContext {
+            task_type: None,
+            tag: "review",
+            outcomes: &outcomes,
+            finding_counts: &finding_counts,
+        });
+        let frontier = parallel.execution_frontier(&selection, &std::collections::HashMap::new());
+        assert_eq!(frontier.ready_paths, vec![vec![0], vec![1]]);
+        assert!(!frontier.complete);
+        assert!(parallel.validate().is_err());
+        AiReviewBlock::Sequence {
+            blocks: vec![parallel, stage()],
+        }
+        .validate()
+        .unwrap();
+    }
+
+    #[test]
+    fn execution_frontier_runs_parallel_children_then_the_sequence_tail() {
+        let stage = || AiReviewBlock::Stage {
+            id: Uuid::new_v4(),
+            reviewers: AiReviewProcessStage {
+                profiles: vec![Uuid::new_v4()],
+                mode: AiReviewSequenceMode::Parallel,
+            },
+            supervisor_profile_id: Uuid::new_v4(),
+        };
+        let tree = AiReviewBlock::Sequence {
+            blocks: vec![
+                AiReviewBlock::Parallel {
+                    blocks: vec![stage(), stage()],
+                },
+                stage(),
+            ],
+        };
+        let outcomes = std::collections::HashMap::new();
+        let finding_counts = std::collections::HashMap::new();
+        let selection = tree.selected_stages(&AiReviewConditionContext {
+            task_type: None,
+            tag: "review",
+            outcomes: &outcomes,
+            finding_counts: &finding_counts,
+        });
+        let mut statuses = std::collections::HashMap::new();
+        let frontier = tree.execution_frontier(&selection, &statuses);
+        assert_eq!(frontier.ready_paths, vec![vec![0, 0], vec![0, 1]]);
+        statuses.insert(vec![0, 0], "done".to_owned());
+        assert_eq!(
+            tree.execution_frontier(&selection, &statuses).ready_paths,
+            vec![vec![0, 1]]
+        );
+        statuses.insert(vec![0, 1], "done".to_owned());
+        assert_eq!(
+            tree.execution_frontier(&selection, &statuses).ready_paths,
+            vec![vec![1]]
+        );
+        statuses.insert(vec![1], "done".to_owned());
+        let complete = tree.execution_frontier(&selection, &statuses);
+        assert!(complete.complete);
+        assert!(complete.ready_paths.is_empty());
+    }
+
     async fn make_repo(pool: &PgPool) -> RepoId {
         let id = RepoId::generate();
         sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $3)")
             .bind(id.as_uuid())
             .bind(format!("repo-{id}"))
             .bind(format!("/tmp/repo-{id}"))
-            .execute(pool)
-            .await
-            .unwrap();
-        id
-    }
-
-    async fn make_org(pool: &PgPool) -> Uuid {
-        let id = Uuid::new_v4();
-        let slug = format!("org_{}", id.simple());
-        sqlx::query(
-            "INSERT INTO organization (id, name, slug, path) VALUES ($1, $2, $3, text2ltree($3))",
-        )
-        .bind(id)
-        .bind(&slug)
-        .bind(&slug)
-        .execute(pool)
-        .await
-        .unwrap();
-        id
-    }
-
-    async fn make_repo_in_org(pool: &PgPool, org_id: Uuid) -> RepoId {
-        let id = RepoId::generate();
-        sqlx::query("INSERT INTO repository (id, path, disk_path, org_id) VALUES ($1, $2, $3, $4)")
-            .bind(id.as_uuid())
-            .bind(format!("repo-{id}"))
-            .bind(format!("/tmp/repo-{id}"))
-            .bind(org_id)
             .execute(pool)
             .await
             .unwrap();
@@ -1342,6 +2140,61 @@ mod tests {
             .await
             .unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn dry_run_is_idempotent_and_does_not_occupy_the_published_run_identity() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let mr_id = make_mr(&pool, repo_id).await;
+        let rules = PostgresAiReviewRuleRepository::new(pool.clone());
+        let head = "b".repeat(40);
+        let base = "a".repeat(40);
+        let request = |id| ManualAiReviewRerun {
+            id,
+            repo_id,
+            mr_id,
+            idempotency_key: "preview-1",
+            trigger_mode: AiReviewTriggerMode::Tags,
+            head_sha: &head,
+            base_sha: &base,
+            selected_tag: "security",
+            process_id: None,
+            process_version: None,
+        };
+        let preview = rules
+            .enqueue_dry_run(request(Uuid::new_v4()))
+            .await
+            .unwrap();
+        let repeated = rules
+            .enqueue_dry_run(request(Uuid::new_v4()))
+            .await
+            .unwrap();
+        assert_eq!(preview.id, repeated.id);
+        assert_eq!(preview.generation, repeated.generation);
+        let dry_run: bool = sqlx::query_scalar("SELECT dry_run FROM ai_review_run WHERE id = $1")
+            .bind(preview.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(dry_run);
+        assert!(
+            rules
+                .enqueue_run(NewAiReviewRun {
+                    id: Uuid::new_v4(),
+                    repo_id,
+                    mr_id,
+                    head_sha: &head,
+                    base_sha: &base,
+                    selected_tag: "security",
+                    process_id: None,
+                    process_version: None,
+                    generation: preview.generation,
+                })
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     fn config() -> AiReviewRuleConfig {
@@ -1642,67 +2495,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claiming_a_run_services_another_organization_before_the_same_org_again() {
-        let pool = test_support::ephemeral_db_pool().await;
-        let first_org = make_org(&pool).await;
-        let second_org = make_org(&pool).await;
-        let first_repo = make_repo_in_org(&pool, first_org).await;
-        let second_repo = make_repo_in_org(&pool, second_org).await;
-        let rules = PostgresAiReviewRuleRepository::new(pool.clone());
-
-        let mut queued = Vec::new();
-        for (repo_id, marker) in [(first_repo, "a"), (first_repo, "b"), (second_repo, "c")] {
-            let mr_id = make_mr(&pool, repo_id).await;
-            let generation = rules
-                .observe_title(repo_id, mr_id, true)
-                .await
-                .unwrap()
-                .generation;
-            let head = marker.repeat(40);
-            let run = rules
-                .enqueue_run(NewAiReviewRun {
-                    id: Uuid::new_v4(),
-                    repo_id,
-                    mr_id,
-                    head_sha: &head,
-                    base_sha: "base",
-                    selected_tag: "AI Review",
-                    process_id: None,
-                    process_version: None,
-                    generation,
-                })
-                .await
-                .unwrap()
-                .unwrap();
-            queued.push(run);
-        }
-        sqlx::query("UPDATE ai_review_run SET created_at = CASE id WHEN $1 THEN '2020-01-01T00:00:00Z'::timestamptz WHEN $2 THEN '2020-01-02T00:00:00Z'::timestamptz ELSE '2020-01-03T00:00:00Z'::timestamptz END WHERE id = ANY($3)")
-            .bind(queued[0].id)
-            .bind(queued[1].id)
-            .bind(queued.iter().map(|run| run.id).collect::<Vec<_>>())
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        let claimed = rules.claim_run(None, 600).await.unwrap().unwrap();
-        assert_eq!(claimed.id, queued[0].id);
-        rules
-            .set_run_state(
-                claimed.id,
-                Some(AiReviewRunState::Running),
-                AiReviewRunState::Published,
-            )
-            .await
-            .unwrap();
-
-        let next = rules.claim_run(None, 600).await.unwrap().unwrap();
-        assert_eq!(
-            next.id, queued[2].id,
-            "an older second run from one organization must not starve another organization"
-        );
-    }
-
-    #[tokio::test]
     async fn review_process_schema_is_applied_by_registered_migrations() {
         let pool = test_support::ephemeral_db_pool().await;
         let exists: bool =
@@ -1753,6 +2545,7 @@ mod tests {
                         mode: AiReviewSequenceMode::Sequential,
                     },
                 ],
+                tree: None,
                 supervisor_profile_id: profile,
                 updated_by: "tester".into(),
             })
@@ -1771,6 +2564,7 @@ mod tests {
                     profiles: vec![profile],
                     mode: AiReviewSequenceMode::Sequential,
                 }],
+                tree: None,
                 supervisor_profile_id: profile,
                 updated_by: "editor".into(),
             })

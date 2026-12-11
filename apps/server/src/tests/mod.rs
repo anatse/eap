@@ -66,6 +66,7 @@ mod spec_target_tests;
 mod task_binding_adoption_tests;
 mod change_set_from_trace_tests;
 mod spec_trace_tests;
+mod cag_gate_tests;
 mod spec_resolution_tests;
 mod spec_consolidation_tests;
 mod spec_export_tests;

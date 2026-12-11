@@ -17,6 +17,9 @@ pub struct OpenMergeRequestParams {
     pub description: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Optional immutable review routing hint fixed when the merge request is created.
+    #[serde(default)]
+    pub change_intent: Option<String>,
     /// **Defaults to `true`** — deliberately stricter than
     /// `POST /repos/{id}/merge-requests`'s own REST default (`false`).
     /// An MR's `is_draft` isn't cosmetic: `MergeRequestRepository::merge`
@@ -105,6 +108,7 @@ pub struct MergeRequestDetail {
     pub title: String,
     pub description: String,
     pub tags: Vec<String>,
+    pub change_intent: Option<String>,
     pub author_subject: String,
     pub status: &'static str,
     pub is_draft: bool,
@@ -229,6 +233,39 @@ pub struct SubmitReviewParams {
     pub model_id: Option<String>,
     #[serde(default)]
     pub prompt_hash: Option<String>,
+}
+
+/// CAG task 3.2 (REQ-CAG-006, design D7): the substantive authorization record for lifting
+/// one removed/downgraded accepted required scenario.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AuthorizeRequiredScenarioParams {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+    /// The canonical scenario id (`PROV-SCEN-…` or the allocated token) being lifted.
+    pub canonical_scenario_id: String,
+    /// `"removed"` or `"downgraded"`.
+    pub operation: String,
+    /// Why the obligation is being lifted; stored verbatim with the authorization.
+    pub rationale: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct RequiredScenarioAuthorizationOutput {
+    pub repo_id: Uuid,
+    pub mr_id: Uuid,
+    pub canonical_scenario_id: String,
+    pub operation: String,
+    /// The pinned candidate SHA the authorization was granted against.
+    pub candidate_sha: String,
+    /// The pinned target base: a moved base invalidates the grant.
+    pub target_base_sha: String,
+    /// The pinned target branch name.
+    pub target_branch: String,
+    /// The pinned accepted baseline (the change's created_from_sha).
+    pub baseline_sha: String,
+    pub rationale: String,
+    pub authorized_by: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

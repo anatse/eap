@@ -66,16 +66,16 @@ pub(super) fn routes() -> Router<AppState> {
                 .put(ai_review_admin::put_ai_review_process),
         )
         .route(
-            "/repos/{id}/ai-review-processes/{process_id}/dry-run",
-            post(ai_review_admin::start_ai_review_dry_run),
-        )
-        .route(
-            "/repos/{id}/ai-review-dry-runs/{dry_run_id}",
-            get(ai_review_admin::get_ai_review_dry_run),
-        )
-        .route(
             "/repos/{id}/merge-requests/{mr_id}/ai-review-runs",
             post(ai_review_admin::rerun_ai_review),
+        )
+        .route(
+            "/repos/{id}/merge-requests/{mr_id}/ai-review-dry-runs",
+            post(ai_review_admin::dry_run_ai_review),
+        )
+        .route(
+            "/repos/{id}/ai-review-dry-runs/{run_id}",
+            get(ai_review_admin::get_ai_review_dry_run),
         )
         // Backlog item 6: org-level branch-protection defaults, inherited
         // down the org tree unless a repository declares its own rule for

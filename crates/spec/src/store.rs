@@ -791,7 +791,7 @@ pub struct StoredSpecs {
 // (correctly) quiet; each is used exactly once, right next to its query.
 type CapabilityRow = (Uuid, String, Option<String>, Option<String>, i32);
 type RequirementRow = (Uuid, Uuid, String, bool, String, String, i32);
-type ScenarioRow = (Uuid, String, String, i32);
+type ScenarioRow = (Uuid, String, String, String, String, i32);
 type ExecutionPlanRow = (Uuid, Uuid, Uuid, String, String, String, DateTime<Utc>);
 
 impl From<ProductProcessExecutionRow> for StoredProductProcessExecution {
@@ -2798,15 +2798,45 @@ impl SpecStore {
                 .map_err(|e| Error::Other(format!("failed to insert requirement {}: {e}", requirement.id.as_str())))?;
 
                 for (scenario_position, scenario) in requirement.scenarios.iter().enumerate() {
-                    sqlx::query("INSERT INTO spec_scenario (id, requirement_id, name, text, position) VALUES ($1, $2, $3, $4, $5)")
+                    sqlx::query("INSERT INTO spec_scenario (id, requirement_id, name, text, scenario_id, position) VALUES ($1, $2, $3, $4, $5, $6)")
                         .bind(Uuid::new_v4())
                         .bind(requirement_id)
                         .bind(&scenario.name)
                         .bind(&scenario.text)
+                        .bind(&scenario.id)
                         .bind(scenario_position as i32)
                         .execute(&mut *tx)
                         .await
                         .map_err(|e| Error::Other(format!("failed to insert scenario {}: {e}", scenario.name)))?;
+                    // CAG REQ-CAG-003: record the provisional→allocated continuity so a historical provisional id resolves
+                    // to the stable token it was later given.
+                    let provisional = crate::scenario_identity::provisional_scenario_id(requirement.id.as_str(), &scenario.name);
+                    if !scenario.id.is_empty() && scenario.id != provisional {
+                        let existing: Option<String> = sqlx::query_scalar("SELECT allocated FROM spec_scenario_allocation WHERE repo_id = $1 AND provisional = $2")
+                            .bind(repo_id.as_uuid())
+                            .bind(&provisional)
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(|e| Error::Other(format!("failed to read scenario allocation {}: {e}", scenario.name)))?;
+                        match existing {
+                            Some(allocated) if allocated == scenario.id => {}
+                            Some(allocated) => {
+                                return Err(Error::Other(format!(
+                                    "ambiguous scenario re-allocation: provisional {provisional:?} was allocated {allocated:?} and cannot silently become {:?}",
+                                    scenario.id
+                                )));
+                            }
+                            None => {
+                                sqlx::query("INSERT INTO spec_scenario_allocation (repo_id, provisional, allocated) VALUES ($1, $2, $3)")
+                                    .bind(repo_id.as_uuid())
+                                    .bind(&provisional)
+                                    .bind(&scenario.id)
+                                    .execute(&mut *tx)
+                                    .await
+                                    .map_err(|e| Error::Other(format!("failed to record scenario allocation {}: {e}", scenario.name)))?;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2876,6 +2906,9 @@ impl SpecStore {
     /// different requirement.
     pub async fn allocate_requirement_ids(&self, system_id: Uuid, prefix: &str, count: i64) -> Result<Vec<String>> {
         let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start transaction: {e}")))?;
+        // Numbers at or below `floor` are known taken: 0 at first, then the
+        // highest key the projection was seen to occupy (see the loop below).
+        let mut floor: i64 = 0;
 
         // Seed: one past the highest numeric tail already present in this
         // System's projection for this exact prefix, or 0 (so the first
@@ -2900,25 +2933,70 @@ impl SpecStore {
         // actually wins the race for this `(system_id, prefix)`; every
         // other concurrent caller takes the `DO UPDATE` branch and adds
         // `count` to the row that's actually committed.
-        let next_number: i64 = sqlx::query_scalar(
-            "INSERT INTO spec_requirement_id_allocation (system_id, prefix, next_number) \
-             VALUES ($1, $2, $3) \
-             ON CONFLICT (system_id, prefix) DO UPDATE \
-                 SET next_number = spec_requirement_id_allocation.next_number + $4 \
-             RETURNING next_number",
-        )
-        .bind(system_id)
-        .bind(prefix)
-        .bind(seed + count)
-        .bind(count)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| Error::Other(format!("failed to allocate requirement ids: {e}")))?;
+        //
+        // The seed can only help the very first call: once the counter
+        // row exists, the `DO UPDATE` branch ignores it, and ids that
+        // reach the projection by another path (an accepted-but-not-yet-
+        // consolidated change, a hand-written id) would come back as
+        // "new" allocations. So every batch is checked against the
+        // projection's occupied keys and the counter is advanced past
+        // any collision until the whole range is free. Occupancy is read from
+        // both the consolidated projection (spec_requirement) and declared
+        // change deltas (spec_change_delta), so an accepted-but-not-yet-
+        // consolidated id is skipped too; an id burned on an abandoned draft
+        // stays reserved -- gaps are expected and never reclaimed.
+        loop {
+            let next_number: i64 = sqlx::query_scalar(
+                "INSERT INTO spec_requirement_id_allocation (system_id, prefix, next_number) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (system_id, prefix) DO UPDATE \
+                     SET next_number = spec_requirement_id_allocation.next_number + $4 \
+                 RETURNING next_number",
+            )
+            .bind(system_id)
+            .bind(prefix)
+            .bind(seed + count)
+            .bind(count)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to allocate requirement ids: {e}")))?;
 
-        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the id allocation: {e}")))?;
-
-        let start = next_number - count;
-        Ok((1..=count).map(|i| format!("REQ-{prefix}-{:03}", start + i)).collect())
+            // Highest key the projection OR an accepted/declared change delta
+            // occupies above the current floor: any number in
+            // (floor, next_number] that is taken pushes the floor up. The
+            // delta half is what keeps ids of accepted-but-not-yet-
+            // consolidated changes unique (the observed REQ-CAG failure).
+            let occupied_max: Option<i64> = sqlx::query_scalar(
+                "SELECT MAX(tail) FROM ( \
+                   SELECT (regexp_match(r.requirement_key, '^REQ-' || $2 || '-([0-9]+)$'))[1]::BIGINT AS tail \
+                   FROM spec_requirement r JOIN spec_source s ON s.repo_id = r.repo_id \
+                   WHERE s.system_id = $1 \
+                 UNION ALL \
+                   SELECT (regexp_match(d.requirement_key, '^REQ-' || $2 || '-([0-9]+)$'))[1]::BIGINT \
+                   FROM spec_change_delta d JOIN spec_change c ON c.id = d.spec_change_id \
+                   WHERE c.system_id = $1 \
+                 ) t \
+                 WHERE tail > $3 AND tail <= $4",
+            )
+            .bind(system_id)
+            .bind(prefix)
+            .bind(floor)
+            .bind(next_number)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to check occupied requirement ids: {e}")))?;
+            if let Some(m) = occupied_max {
+                floor = m;
+            }
+            if next_number - floor >= count {
+                // Free window of `count` numbers inside (floor, next_number]:
+                // sit as high as the counter window allows so sequential calls
+                // keep climbing the counter instead of reusing the floor gap.
+                let start = std::cmp::max(next_number - count, floor);
+                tx.commit().await.map_err(|e| Error::Other(format!("failed to commit the id allocation: {e}")))?;
+                return Ok((1..=count).map(|i| format!("REQ-{prefix}-{:03}", start + i)).collect());
+            }
+        }
     }
 
     /// Whether the platform stands behind this requirement id for this System: it was
@@ -3085,7 +3163,7 @@ impl SpecStore {
         .map_err(|e| Error::Other(format!("failed to read spec_requirement: {e}")))?;
 
         let scenario_rows: Vec<ScenarioRow> = sqlx::query_as(
-            "SELECT s.requirement_id, s.name, s.text, s.position \
+            "SELECT s.requirement_id, s.name, s.text, s.scenario_id, r.requirement_key, s.position \
              FROM spec_scenario s JOIN spec_requirement r ON r.id = s.requirement_id \
              JOIN spec_capability c ON c.id = r.capability_id \
              WHERE c.repo_id = $1 ORDER BY s.requirement_id, s.position",
@@ -3095,9 +3173,27 @@ impl SpecStore {
         .await
         .map_err(|e| Error::Other(format!("failed to read spec_scenario: {e}")))?;
 
+        let allocation_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT provisional, allocated FROM spec_scenario_allocation WHERE repo_id = $1",
+        )
+        .bind(repo_id.as_uuid())
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read spec_scenario_allocation: {e}")))?;
+        let allocation = crate::scenario_identity::ScenarioAllocation::from_pairs(allocation_rows);
+
         let mut scenarios_by_requirement: HashMap<Uuid, Vec<Scenario>> = HashMap::new();
-        for (requirement_id, name, text, _position) in scenario_rows {
-            scenarios_by_requirement.entry(requirement_id).or_default().push(Scenario { name, text });
+        for (requirement_id, name, text, stored_id, requirement_key, _position) in scenario_rows {
+            // CAG REQ-CAG-003: an allocated token is persisted; an empty value (a historical row, or a provisional one)
+            // is resolved to the deterministic provisional id. Then the recorded allocation maps a provisional id to the
+            // stable token it was later given — the continuity contract in one place.
+            let declared = if stored_id.is_empty() {
+                crate::scenario_identity::scenario_id(&requirement_key, &name, &text)
+            } else {
+                stored_id
+            };
+            let id = allocation.resolve(&declared);
+            scenarios_by_requirement.entry(requirement_id).or_default().push(Scenario { name, text, id });
         }
 
         let mut requirements_by_capability: HashMap<Uuid, Vec<Requirement>> = HashMap::new();
@@ -4642,8 +4738,8 @@ mod tests {
                     name: "Releases are tagged".to_string(),
                     text: "Every release MUST carry an immutable tag.".to_string(),
                     scenarios: vec![
-                        Scenario { name: "A release is cut".to_string(), text: "- **WHEN** a release is cut\n- **THEN** a tag is created".to_string() },
-                        Scenario { name: "A tag already exists".to_string(), text: "- **WHEN** the tag exists\n- **THEN** the release is rejected".to_string() },
+                        Scenario { name: "A release is cut".to_string(), text: "- **WHEN** a release is cut\n- **THEN** a tag is created".to_string(), id: "PROV-SCEN-REQ-REL-001-a-release-is-cut".to_string() },
+                        Scenario { name: "A tag already exists".to_string(), text: "- **WHEN** the tag exists\n- **THEN** the release is rejected".to_string(), id: "PROV-SCEN-REQ-REL-001-a-tag-already-exists".to_string() },
                     ],
                 }],
                 findings: vec![],
@@ -4665,6 +4761,76 @@ mod tests {
                 }],
             },
         ]
+    }
+
+    #[tokio::test]
+    async fn an_empty_stored_scenario_id_resolves_to_the_deterministic_provisional_id() {
+        // CAG REQ-CAG-003, historical/mixed-version compatibility: a row written before the `scenario_id` column (or by a
+        // caller that supplies no id) reads back as its deterministic provisional id, so an old scenario keeps its
+        // identity without the migration rewriting the row.
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+        let capability = Capability {
+            id: "historical".to_string(),
+            title: None,
+            purpose: None,
+            requirements: vec![Requirement {
+                id: stable("REQ-HIST-001"),
+                name: "Old rule".to_string(),
+                text: "It MUST stay.".to_string(),
+                scenarios: vec![Scenario { name: "Old scenario".to_string(), text: "- **WHEN** a\n- **THEN** b".to_string(), id: String::new() }],
+            }],
+            findings: vec![],
+        };
+        store.replace_specs(repo_id, Some(system_id), SpecScope::System, "sha", &[capability]).await.unwrap();
+        let stored = store.get_specs(repo_id).await.unwrap().expect("a projection exists");
+        assert_eq!(
+            stored.capabilities[0].requirements[0].scenarios[0].id,
+            "PROV-SCEN-REQ-HIST-001-old-scenario",
+            "an empty stored id resolves to the deterministic provisional id"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_reallocation_of_a_scenario_id_is_refused() {
+        // CAG REQ-CAG-003: once a provisional id was allocated a stable token, a re-import that would silently map it to a
+        // different token is diagnosed, not overwritten.
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+        let capability = |allocated: &str| Capability {
+            id: "c".to_string(),
+            title: None,
+            purpose: None,
+            findings: vec![],
+            requirements: vec![Requirement {
+                id: stable("REQ-X-001"),
+                name: "R".to_string(),
+                text: "It MUST.".to_string(),
+                scenarios: vec![Scenario { name: "S".to_string(), text: format!("<!-- scenario-id: {allocated} -->\n- **WHEN** a"), id: allocated.to_string() }],
+            }],
+        };
+        store.replace_specs(repo_id, Some(system_id), SpecScope::System, "sha1", &[capability("SC-1")]).await.unwrap();
+        let error = store
+            .replace_specs(repo_id, Some(system_id), SpecScope::System, "sha2", &[capability("SC-2")])
+            .await
+            .expect_err("a conflicting re-allocation is diagnosed, not silently applied");
+        assert!(error.to_string().contains("ambiguous scenario re-allocation"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_scenario_identity_round_trips_parser_projection() {
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+        let document = "## Requirements\n\n### Requirement: R\n<!-- id: REQ-RT-001 -->\nIt MUST.\n\n#### Scenario: Allocated\n<!-- scenario-id: SC-RT -->\n- **WHEN** a\n\n#### Scenario: Provisional\n- **WHEN** b\n";
+        let capability = crate::parse("cap", document).expect("parses");
+        let expected: Vec<String> = capability.requirements[0].scenarios.iter().map(|s| s.id.clone()).collect();
+        store.replace_specs(repo_id, Some(system_id), SpecScope::System, "sha-rt", std::slice::from_ref(&capability)).await.unwrap();
+        let stored = store.get_specs(repo_id).await.unwrap().expect("a projection exists");
+        let round = &stored.capabilities[0].requirements[0].scenarios;
+        let got: Vec<String> = round.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(got, expected, "parser→projection keeps the same canonical ids");
+        assert_eq!(got, vec!["SC-RT".to_string(), "PROV-SCEN-REQ-RT-001-provisional".to_string()]);
+        assert!(round[0].text.contains("<!-- scenario-id: SC-RT -->"), "render/archive preserve the allocated token verbatim in the text: {}", round[0].text);
     }
 
     #[tokio::test]
@@ -4927,6 +5093,77 @@ mod tests {
         // The next call, of any size, continues right after the batch.
         let next = store.allocate_requirement_ids(system_id, "REL", 1).await.unwrap();
         assert_eq!(next, vec!["REQ-REL-006".to_string()]);
+    }
+
+    // Owner-approved repair 2026-12-10 (backlog: allocator can issue ids already
+    // occupied by accepted but not yet consolidated changes): once the counter row
+    // exists, the seed branch never runs again, so ids consolidated into the
+    // projection above the counter come back as "new" allocations. The allocator
+    // must skip occupied keys no matter how the counter row got there.
+    #[tokio::test]
+    async fn allocate_requirement_ids_skips_ids_occupied_by_a_projection_that_grew_past_the_counter() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let system_id = make_system(&pool).await;
+        let (store, repo_id) = store_with_repo().await;
+
+        // The counter starts below the projection, exactly like the observed CAG
+        // case: REQ-CAG-001..008 were consolidated while the counter sat at 3.
+        store.allocate_requirement_ids(system_id, "REL", 3).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'REPOSITORY', 'sha') ON CONFLICT (repo_id) DO UPDATE SET system_id = EXCLUDED.system_id")
+            .bind(repo_id.as_uuid())
+            .bind(system_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let capability_id = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_capability (id, repo_id, capability_key, title, position) VALUES ($1, $2, 'rel', 'Rel', 0)")
+            .bind(capability_id)
+            .bind(repo_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (n, key) in ["REQ-REL-004", "REQ-REL-005", "REQ-REL-008"].iter().enumerate() {
+            sqlx::query("INSERT INTO spec_requirement (id, capability_id, repo_id, requirement_key, is_stable, name, text, position) VALUES ($1, $2, $3, $4, true, 'n', 't', $5)")
+                .bind(uuid::Uuid::new_v4())
+                .bind(capability_id)
+                .bind(repo_id.as_uuid())
+                .bind(key)
+                .bind(n as i32)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        // The counter sits at 3; the projection occupies 004, 005 and 008, and an
+        // accepted-but-not-consolidated delta occupies 012 (the observed CAG
+        // shape). Both next batches must land on free numbers only.
+        sqlx::query("INSERT INTO system_line (id, system_id, line_key) VALUES ($1, $2, 'main')")
+            .bind(uuid::Uuid::new_v4())
+            .bind(system_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha, line_id) VALUES ($1, $2, $3, 'rel-followup', 'sha', (SELECT id FROM system_line WHERE system_id=$2))")
+            .bind(uuid::Uuid::new_v4())
+            .bind(system_id)
+            .bind(repo_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO spec_change_delta (id, spec_change_id, capability_key, requirement_key, operation, name, text, position) VALUES ($1, (SELECT id FROM spec_change WHERE slug='rel-followup'), 'rel', 'REQ-REL-012', 'ADDED', 'n', 't', 0)")
+            .bind(uuid::Uuid::new_v4())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let first = store.allocate_requirement_ids(system_id, "REL", 2).await.unwrap();
+        assert_eq!(first, vec!["REQ-REL-006".to_string(), "REQ-REL-007".to_string()]);
+        let second = store.allocate_requirement_ids(system_id, "REL", 2).await.unwrap();
+        // 009 lands inside the counter window above the floor; the free-but-skipped
+        // gap is legal (gaps are expected, ids are never reclaimed). 012 is held by
+        // the unconsolidated delta and is skipped the same way.
+        assert_eq!(second, vec!["REQ-REL-010".to_string(), "REQ-REL-011".to_string()]);
+        let third = store.allocate_requirement_ids(system_id, "REL", 2).await.unwrap();
+        assert_eq!(third, vec!["REQ-REL-014".to_string(), "REQ-REL-015".to_string()]);
     }
 
     #[tokio::test]

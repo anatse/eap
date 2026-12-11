@@ -7,15 +7,17 @@
 # script (or `scripts/redeploy.sh up iam-proxy`).
 #
 # Port note: 5173 must be FREE for the web layer to bind. In dogfood the
-# Vite dev server moves to 5174 (the person restarts web; design.md §9):
-#   env -u VITE_API_BASE_URL VITE_DEV_HTTPS=false VITE_API_PROXY_TARGET= \
+# Vite dev server moves to 5174 (the person restarts web; design.md §9).
+# It runs over TLS by default; a plain-HTTP Vite needs the explicit override
+# IAM_PROXY_SPA_UPSTREAM=http://127.0.0.1:5174.
+#   env -u VITE_API_BASE_URL VITE_DEV_HTTPS=true VITE_API_PROXY_TARGET=https://127.0.0.1:8080 \
 #     npm run dev -- --port 5174 --host 127.0.0.1
 # The Keycloak client already whitelists both stand callbacks
 # (https://127.0.0.1:5173 and https://127.0.0.1:4443).
 #
 # Usage: scripts/run-iam-proxy-k8s.sh up | down | status
 # Environment: IAM_PROXY_PUBLIC_PORT (default 5173),
-#              IAM_PROXY_SPA_UPSTREAM (default http://127.0.0.1:5174),
+#              IAM_PROXY_SPA_UPSTREAM (default https://127.0.0.1:5174),
 #              IAM_PROXY_TLS_DIR (default /var/lib/platform-dev-stack/iam-proxy/tls),
 #              IAM_PROXY_OAUTH2PROXY_IMAGE, IAM_PROXY_NGINX_IMAGE
 set -eu
@@ -24,7 +26,7 @@ namespace=${IAM_PROXY_NAMESPACE:-platform-dev}
 oauth2_image=${IAM_PROXY_OAUTH2PROXY_IMAGE:-quay.io/oauth2-proxy/oauth2-proxy:v7.9.0}
 nginx_image=${IAM_PROXY_NGINX_IMAGE:-docker.io/library/nginx:1.27-alpine}
 public_port=${IAM_PROXY_PUBLIC_PORT:-5173}
-spa_upstream=${IAM_PROXY_SPA_UPSTREAM:-http://127.0.0.1:5174}
+spa_upstream=${IAM_PROXY_SPA_UPSTREAM:-https://127.0.0.1:5174}
 tls_dir=${IAM_PROXY_TLS_DIR:-/var/lib/platform-dev-stack/iam-proxy/tls}
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)

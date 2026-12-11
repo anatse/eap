@@ -567,7 +567,7 @@ async fn review_tasks_share_one_pinned_context_pack_and_block_without_goals() {
                 Some(f.mr), Some(trace), &[kind.as_str().to_owned()],
             ).await.unwrap();
             metadata::AiReviewProcessTaskRepository::bind_task(bindings, &metadata::AiReviewProcessTask {
-                review_run_id: review_id, stage: 0, kind, position: 0, profile_id,
+                review_run_id: review_id, stage: 0, stage_id: None, kind, position: 0, profile_id,
                 agent_task_id: task_id, result_body: None,
             }).await.unwrap();
             let claimed = mcp_as(app, caller, "claim_task", serde_json::json!({
@@ -795,6 +795,7 @@ async fn a_tagged_managed_process_drains_both_parallel_stages_through_the_superv
             metadata::AiReviewProcessStage { profiles: profile_ids[..2].to_vec(), mode: AiReviewSequenceMode::Parallel },
             metadata::AiReviewProcessStage { profiles: profile_ids[2..4].to_vec(), mode: AiReviewSequenceMode::Parallel },
         ],
+        tree: None,
         supervisor_profile_id: profile_ids[4],
         updated_by: "test".to_owned(),
     }).await.unwrap();

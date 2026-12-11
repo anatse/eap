@@ -38,6 +38,7 @@
 //!   requirement.
 
 mod adoption_binding;
+pub mod scenario_identity;
 pub mod change_set;
 pub mod merge_order;
 mod dependency_cycles;
