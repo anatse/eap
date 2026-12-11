@@ -89,7 +89,7 @@ pub struct ScenarioEvidence {
 
 /// The one identity+fingerprint computation every evidence path shares: the canonical id of the
 /// scenario under the (empty-by-default) allocation map and its `cag-fp/1` content fingerprint.
-fn scenario_identity(
+pub(crate) fn scenario_identity(
     requirement: &str,
     scenario: &spec::Scenario,
     verifications: &[spec::ScenarioVerification],
