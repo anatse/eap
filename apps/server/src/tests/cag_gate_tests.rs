@@ -1411,4 +1411,390 @@ async fn a_new_change_cannot_remove_accepted_projection_obligations() {
         "{held}"
     );
 }
-undefined
+
+// ---------------------------------------------------------------------------
+// CAG fail-closed correction (owner decision 2026-12-11, REQ-CAG-002/006/007):
+// regression cases 1-9. Case 10 (other Merge Gate checks keep working) stays
+// covered by `the_candidate_gate_leaves_every_other_merge_gate_reason_in_place`.
+// ---------------------------------------------------------------------------
+
+const FIX_REQ: &str = "REQ-CAG-FIX-001";
+const FIX_ACCEPTED: &str = "## ADDED Requirements\n\n### Requirement: Correction gate\n<!-- id: REQ-CAG-FIX-001 -->\nThe platform MUST hold accepted obligations until substantively authorized.\n\n#### Scenario: Dropped obligation\n<!-- acceptance: required -->\n<!-- verify: context=ci/gate; command=make gate -->\n- **WHEN** an accepted scenario is dropped\n- **THEN** the gate holds it until authorized\n\n#### Scenario: Kept obligation\n<!-- acceptance: required -->\n<!-- verify: context=ci/gate; command=make gate -->\n- **WHEN** the amendment keeps the scenario\n- **THEN** exact-SHA evidence is demanded\n";
+const FIX_AMENDED: &str = "## ADDED Requirements\n\n### Requirement: Correction gate\n<!-- id: REQ-CAG-FIX-001 -->\nThe platform MUST hold accepted obligations until substantively authorized.\n\n#### Scenario: Kept obligation\n<!-- acceptance: required -->\n<!-- verify: context=ci/gate; command=make gate -->\n- **WHEN** the amendment keeps the scenario\n- **THEN** exact-SHA evidence is demanded\n";
+
+/// How the amendment MR's change identity is (or is not) resolvable through
+/// provenance — the axis of correction Fix A.
+#[derive(Clone, Copy, PartialEq)]
+enum FixProv {
+    /// No provenance at all (case 6: traceability must fail closed).
+    None,
+    /// The current MR carries its own open_merge_request provenance (the healthy path).
+    CurrentMr,
+    /// The branch's commits were proposed under a PREVIOUS merge request; this MR is a
+    /// replacement with no provenance of its own. The head commit's own provenance is
+    /// the only trace (cases 4, 7, 8 — the live fixture shape).
+    ReplacementHead,
+    /// Like `ReplacementHead`, plus one more technical head commit with its own
+    /// provenance row (case 5: a new head must not silently pass).
+    ReplacementExtraHead,
+}
+
+struct FixFixture {
+    state: crate::state::AppState,
+    pool: sqlx::PgPool,
+    repo_id: common::RepoId,
+    mr_id: Uuid,
+    seed_sha: common::Oid,
+    head: common::Oid,
+    main: common::Oid,
+    slug: String,
+    agent_task_id: Uuid,
+    spec_change_id: Uuid,
+}
+
+async fn correction_fixture(prov: FixProv, snapshot: bool) -> FixFixture {
+    let state = test_state_real_db(tempfile::tempdir().unwrap().path()).await;
+    let pool = state.db_pool.clone();
+    let org_id = common::OrgId::generate();
+    state.organizations.create_organization(
+        org_id, None, "CAG Correction",
+        common::OrgSlug::new(format!("cag_fix_{}", Uuid::new_v4().simple())).unwrap(),
+    ).await.unwrap();
+    let repo_id = create_repo_in_org(&state, org_id, &format!("cag-fix-{}", Uuid::new_v4().simple())).await;
+    seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+    let main = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "main").await.unwrap();
+    let slug = format!("fix-gate-{}", Uuid::new_v4().simple());
+
+    // Seed merge: the accepted change dir lands on main with BOTH required scenarios.
+    let tree = state.git_backend.write_tree_with_files(
+        repo_id, main.clone(),
+        &[git::FileOp::Write {
+            path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md"),
+            mode: git::FileMode::Regular, content: FIX_ACCEPTED.as_bytes().to_vec(),
+        }],
+    ).await.unwrap();
+    let seed_sha = state.git_backend.create_commit(
+        repo_id, tree, std::slice::from_ref(&main),
+        git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+        "seed merge: accepted fixture",
+    ).await.unwrap();
+    let seed_sha = common::Oid::new(seed_sha.to_string()).unwrap();
+    state.git_backend.update_ref(repo_id, "refs/heads/main", main.clone(), seed_sha.clone()).await.unwrap();
+
+    // Amendment on a side branch: drops the "Dropped obligation" scenario, keeps "Kept".
+    let tree = state.git_backend.write_tree_with_files(
+        repo_id, seed_sha.clone(),
+        &[git::FileOp::Write {
+            path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md"),
+            mode: git::FileMode::Regular, content: FIX_AMENDED.as_bytes().to_vec(),
+        }],
+    ).await.unwrap();
+    let head = state.git_backend.create_commit(
+        repo_id, tree, std::slice::from_ref(&seed_sha),
+        git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+        "amendment drops an accepted required scenario",
+    ).await.unwrap();
+    let mut head = common::Oid::new(head.to_string()).unwrap();
+    state.git_backend.update_ref(repo_id, "refs/heads/agent/amend", common::Oid::new("0".repeat(40)).unwrap(), head.clone()).await.unwrap();
+
+    let mr_id = Uuid::new_v4();
+    state.merge_requests.create(mr_id, repo_id, "main", repo_id, "agent/amend", "CAG correction", "", "cag-agent", false, None).await.unwrap();
+
+    // Registry: the System, the change, its repository lifecycle and one adopted task.
+    let system_id = common::OrgId::new(Uuid::new_v4());
+    sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+        .bind(system_id.as_uuid()).bind(format!("cag-system-{}", system_id.as_uuid()))
+        .bind(format!("cag_sys_{}", &system_id.as_uuid().simple().to_string()[..16]))
+        .execute(&pool).await.unwrap();
+    let spec_change_id = Uuid::new_v4();
+    let repository_change_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+        .bind(repo_id.as_uuid()).bind(system_id.as_uuid()).bind(seed_sha.to_string())
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, $4, $5)")
+        .bind(spec_change_id).bind(system_id.as_uuid()).bind(repo_id.as_uuid()).bind(&slug).bind(seed_sha.to_string())
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'VERIFIED')")
+        .bind(repository_change_id).bind(spec_change_id).bind(repo_id.as_uuid())
+        .execute(&pool).await.unwrap();
+    let agent_task_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, status, repository_change_id) VALUES ($1, $2, 'CAG correction fixture', 'cag-agent', 'in_progress', $3)")
+        .bind(agent_task_id).bind(repo_id.as_uuid()).bind(repository_change_id)
+        .execute(&pool).await.unwrap();
+
+    // Provenance: whose rows exist decides which identity join resolves the change.
+    match prov {
+        FixProv::None => {}
+        FixProv::CurrentMr => {
+            sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, merge_request_id) VALUES ($1, 'cag-agent', 'agent', 'open_merge_request', $2, $3, $4, $5)")
+                .bind(repo_id.as_uuid()).bind(mr_id.to_string()).bind(repository_change_id).bind(agent_task_id).bind(mr_id)
+                .execute(&pool).await.unwrap();
+        }
+        FixProv::ReplacementHead | FixProv::ReplacementExtraHead => {
+            // Everything was proposed under the PREVIOUS merge request; this MR is a
+            // replacement with no provenance of its own (the live e246508b shape).
+            let old_mr = Uuid::new_v4();
+            state.merge_requests.create(old_mr, repo_id, "main", repo_id, "agent/amend-old", "CAG correction (previous MR)", "", "cag-agent", false, None).await.unwrap();
+            sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, commit_sha, merge_request_id) VALUES ($1, 'cag-agent', 'agent', 'open_merge_request', $2, $3, $4, NULL, $5)")
+                .bind(repo_id.as_uuid()).bind(old_mr.to_string()).bind(repository_change_id).bind(agent_task_id).bind(old_mr)
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, commit_sha, merge_request_id) VALUES ($1, 'cag-agent', 'agent', 'propose_file_change', 'agent/amend', $2, $3, $4, $5)")
+                .bind(repo_id.as_uuid()).bind(repository_change_id).bind(agent_task_id).bind(head.to_string()).bind(old_mr)
+                .execute(&pool).await.unwrap();
+            if prov == FixProv::ReplacementExtraHead {
+                // One more technical head commit on top, with its own provenance row.
+                let tree = state.git_backend.write_tree_with_files(
+                    repo_id, head.clone(),
+                    &[git::FileOp::Write {
+                        path: format!("openspec/changes/{slug}/proposal.md"),
+                        mode: git::FileMode::Regular, content: b"note\n".to_vec(),
+                    }],
+                ).await.unwrap();
+                let extra = state.git_backend.create_commit(
+                    repo_id, tree, std::slice::from_ref(&head),
+                    git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+                    "technical head: touch the change dir",
+                ).await.unwrap();
+                let extra = common::Oid::new(extra.to_string()).unwrap();
+                state.git_backend.update_ref(repo_id, "refs/heads/agent/amend", head.clone(), extra.clone()).await.unwrap();
+                head = extra;
+                sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, commit_sha, merge_request_id) VALUES ($1, 'cag-agent', 'agent', 'propose_file_change', 'agent/amend', $2, $3, $4, $5)")
+                    .bind(repo_id.as_uuid()).bind(repository_change_id).bind(agent_task_id).bind(head.to_string()).bind(old_mr)
+                    .execute(&pool).await.unwrap();
+            }
+        }
+    }
+
+    // The accepted snapshot record, when the case carries one.
+    if snapshot {
+        sqlx::query("INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at) VALUES ($1, $2, $3, now())")
+            .bind(spec_change_id).bind(repo_id.as_uuid()).bind(seed_sha.to_string())
+            .execute(&pool).await.unwrap();
+    }
+
+    FixFixture { state, pool, repo_id, mr_id, seed_sha, head, main, slug, agent_task_id, spec_change_id }
+}
+
+impl FixFixture {
+    async fn blockers(&self) -> Vec<String> {
+        crate::spec_traceability::required_scenario_blockers(
+            &self.pool, self.state.git_backend.as_ref(), self.state.check_runs.as_ref(),
+            self.mr_id, self.repo_id, &self.head, "main",
+        ).await.unwrap()
+    }
+    fn removed_blocker<'a>(&self, blockers: &'a [String]) -> Option<&'a String> {
+        blockers.iter().find(|b| b.contains("Dropped obligation") && b.contains("removed") && b.contains("REQ-CAG-006"))
+    }
+}
+
+/// Case 1: a genuinely new change — no snapshot, no registry, slug unknown to the
+/// System — keeps the existing path: no acceptance blockers may appear.
+#[tokio::test]
+async fn a_genuinely_new_change_without_snapshot_or_registry_yields_no_acceptance_blockers() {
+    let state = test_state_real_db(tempfile::tempdir().unwrap().path()).await;
+    let org_id = common::OrgId::generate();
+    state.organizations.create_organization(
+        org_id, None, "CAG New",
+        common::OrgSlug::new(format!("cag_new_{}", Uuid::new_v4().simple())).unwrap(),
+    ).await.unwrap();
+    let repo_id = create_repo_in_org(&state, org_id, &format!("cag-new-{}", Uuid::new_v4().simple())).await;
+    seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+    let main = crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "main").await.unwrap();
+    let slug = format!("brand-new-{}", Uuid::new_v4().simple());
+    let tree = state.git_backend.write_tree_with_files(
+        repo_id, main.clone(),
+        &[git::FileOp::Write {
+            path: format!("openspec/changes/{slug}/specs/trace-cap/spec.md"),
+            mode: git::FileMode::Regular, content: FIX_AMENDED.as_bytes().to_vec(),
+        }],
+    ).await.unwrap();
+    let head = state.git_backend.create_commit(
+        repo_id, tree, std::slice::from_ref(&main),
+        git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+        "genuinely new change",
+    ).await.unwrap();
+    let head = common::Oid::new(head.to_string()).unwrap();
+    state.git_backend.update_ref(repo_id, "refs/heads/agent/new", common::Oid::new("0".repeat(40)).unwrap(), head.clone()).await.unwrap();
+    let mr_id = Uuid::new_v4();
+    state.merge_requests.create(mr_id, repo_id, "main", repo_id, "agent/new", "genuinely new", "", "cag-agent", false, None).await.unwrap();
+    let blockers = crate::spec_traceability::required_scenario_blockers(
+        &state.db_pool, state.git_backend.as_ref(), state.check_runs.as_ref(),
+        mr_id, repo_id, &head, "main",
+    ).await.unwrap();
+    assert!(blockers.is_empty(), "a genuinely new change must keep the existing path: {blockers:?}");
+}
+
+/// Case 2: an accepted change WITH a correct snapshot and healthy provenance holds an
+/// unauthorized removal — the baseline comparison works end to end.
+#[tokio::test]
+async fn an_accepted_change_with_a_snapshot_holds_unauthorized_removal() {
+    let f = correction_fixture(FixProv::CurrentMr, true).await;
+    let blockers = f.blockers().await;
+    assert!(f.removed_blocker(&blockers).is_some(), "{blockers:?}");
+    assert!(
+        !blockers.iter().any(|b| b.contains("Kept obligation") && b.contains("removed")),
+        "the kept scenario must not read as removed: {blockers:?}"
+    );
+}
+
+/// Case 3 (Fix B red→green): an accepted change whose seed merge is already on the
+/// pinned target base but whose snapshot record is missing must be BLOCKED with the
+/// named change, the reason and the штатное recovery action — never classified as new.
+#[tokio::test]
+async fn an_accepted_change_without_a_snapshot_is_blocked_with_a_recovery_action() {
+    let f = correction_fixture(FixProv::CurrentMr, false).await;
+    let blockers = f.blockers().await;
+    let blocked = blockers.iter().find(|b| b.contains("already accepted") && b.contains(&f.slug));
+    assert!(blocked.is_some(), "a snapshotless accepted change must be blocked: {blockers:?}");
+    let blocked = blocked.unwrap();
+    assert!(blocked.contains("create_spec_change_snapshot"), "the blocker must name the recovery action: {blocked}");
+    assert!(blocked.contains("fail-closed"), "{blocked}");
+}
+
+/// Case 4 (Fix A red→green): a replacement MR — branch commits provenanced under the
+/// previous MR — must still resolve the change identity through the head commit's own
+/// provenance and hold the accepted obligation. Before the correction this resolved to
+/// zero changes and silently passed.
+#[tokio::test]
+async fn a_replacement_mr_resolves_identity_through_its_head_commit_provenance() {
+    let f = correction_fixture(FixProv::ReplacementHead, true).await;
+    let blockers = f.blockers().await;
+    assert!(f.removed_blocker(&blockers).is_some(), "a replacement MR must not lose the accepted obligation: {blockers:?}");
+}
+
+/// Case 5: like case 4, plus an additional technical head commit — the new head's own
+/// provenance resolves the identity; a moved head is never a silent pass.
+#[tokio::test]
+async fn a_replacement_mr_with_an_extra_technical_head_commit_still_resolves() {
+    let f = correction_fixture(FixProv::ReplacementExtraHead, true).await;
+    let blockers = f.blockers().await;
+    assert!(f.removed_blocker(&blockers).is_some(), "an extra technical head must not silently pass: {blockers:?}");
+}
+
+/// Case 6: changing an accepted delta with no resolvable traceability at all is a
+/// fail-closed blocker — never an arbitrary pick, never an empty blocker list.
+#[tokio::test]
+async fn an_untraceable_accepted_delta_change_fails_closed() {
+    let f = correction_fixture(FixProv::None, true).await;
+    let blockers = f.blockers().await;
+    assert!(
+        blockers.iter().any(|b| b.contains(&f.slug) && b.contains("no traceability")),
+        "an untraceable accepted-delta change must be named in a blocker: {blockers:?}"
+    );
+    // The schema makes two Systems for one repository unreachable (spec_source is keyed
+    // by repo_id, (system, slug) is unique), so the resolver's ambiguous branch is a
+    // defense-in-depth guard (the existing design D8 comment), not a reachable state.
+}
+
+/// Cases 7 + 8 — the live fixture sequence, end to end: seed merge → missing snapshot →
+/// adoption → replacement amendment → trusted exact-SHA acceptance for the kept scenario →
+/// attempt to drop the unauthorized scenario. Before the correction this silently passed;
+/// after it the gate blocks on the missing accepted baseline, and once the snapshot is
+/// restored (the штатное recovery) the unauthorized removal is held by name.
+#[tokio::test]
+async fn the_live_fixture_sequence_blocks_until_the_snapshot_is_restored() {
+    let f = correction_fixture(FixProv::ReplacementHead, false).await;
+
+    // Case 7: no snapshot anywhere — the gate must not invent a baseline; it blocks and
+    // names the recovery action.
+    let missing = f.blockers().await;
+    assert!(
+        missing.iter().any(|b| b.contains("already accepted") && b.contains("create_spec_change_snapshot")),
+        "the live sequence without a snapshot must be blocked: {missing:?}"
+    );
+
+    // The штатное recovery: the accepted snapshot is restored (as done for c678da40).
+    sqlx::query("INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at) VALUES ($1, $2, $3, now())")
+        .bind(f.spec_change_id).bind(f.repo_id.as_uuid()).bind(f.main.to_string())
+        .execute(&f.pool).await.unwrap();
+
+    // Case 8: with the baseline restored, the unauthorized removal of the accepted
+    // scenario is held by name — while the kept scenario is only demanded its evidence.
+    let held = f.blockers().await;
+    assert!(f.removed_blocker(&held).is_some(), "the restored snapshot must hold the unauthorized removal: {held:?}");
+}
+
+/// Case 9: the substantive authorization for the dropped scenario plus trusted exact-SHA
+/// acceptance evidence for the kept one lets the ordinary Merge Gate pass — no exceptions,
+/// no bypass.
+#[tokio::test]
+async fn authorization_plus_exact_sha_acceptance_passes_the_ordinary_gate() {
+    let f = correction_fixture(FixProv::CurrentMr, true).await;
+
+    // Parse both documents exactly as the gate does: parse_delta_file for the raw delta
+    // file, then the gate's own document construction for spec::parse.
+    let (candidate_deltas, _) = spec::parse_delta_file("trace-cap", FIX_AMENDED).unwrap();
+    let candidate_delta = candidate_deltas.first().unwrap();
+    let document = format!(
+        "## Requirements\n### Requirement: {}\n<!-- id: {} -->\n{}\n",
+        candidate_delta.name, candidate_delta.requirement_key, candidate_delta.text
+    );
+    let parsed = spec::parse("trace-cap", &document).unwrap();
+    let req = &parsed.requirements[0];
+    let kept = req.scenarios.iter().find(|s| s.name == "Kept obligation").unwrap();
+    let scenario_key = spec::scenario_key(FIX_REQ, &req.text, &kept.name, &kept.text);
+    let context = format!("acceptance/{scenario_key}/ci/gate");
+
+    // The baseline side: the accepted document as the gate's baseline reader sees it.
+    let (accepted_deltas, _) = spec::parse_delta_file("trace-cap", FIX_ACCEPTED).unwrap();
+    let accepted_delta = accepted_deltas.first().unwrap();
+    let accepted_document = format!(
+        "## Requirements\n### Requirement: {}\n<!-- id: {} -->\n{}\n",
+        accepted_delta.name, accepted_delta.requirement_key, accepted_delta.text
+    );
+    let accepted_parsed = spec::parse("trace-cap", &accepted_document).unwrap();
+    let accepted_req = &accepted_parsed.requirements[0];
+    let dropped = accepted_req.scenarios.iter().find(|s| s.name == "Dropped obligation").unwrap();
+
+    // The substantive human authorization for the dropped scenario, pinned to every
+    // coordinate (head, target base, branch, accepted baseline).
+    let canonical_dropped = spec::scenario_identity::scenario_id(FIX_REQ, &dropped.name, &dropped.text);
+    sqlx::query("INSERT INTO required_scenario_authorization (repo_id, merge_request_id, candidate_sha, target_base_sha, target_branch, baseline_sha, canonical_scenario_id, operation, rationale, authorized_by) VALUES ($1, $2, $3, $4, 'main', $5, $6, 'removed', $7, 'the-owner')")
+        .bind(f.repo_id.as_uuid()).bind(f.mr_id).bind(f.head.to_string())
+        .bind(f.seed_sha.to_string()).bind(f.seed_sha.to_string())
+        .bind(&canonical_dropped)
+        .bind("obligation deliberately retired for the live fixture")
+        .execute(&f.pool).await.unwrap();
+
+    // Trusted exact-SHA acceptance for the kept scenario: a real succeeded validation
+    // execution on the head, and a check run whose details name it.
+    let execution_id = Uuid::new_v4();
+    let manifest = serde_json::json!({ "check_context": context });
+    sqlx::query(
+        "INSERT INTO validation_execution (id, repo_id, subject, implementation_sha, manifest, manifest_sha256, idempotency_key, status, stage) \
+         VALUES ($1, $2, 'validation-runner', $3, $4, $5, $6, 'succeeded', 'terminal')",
+    )
+    .bind(execution_id).bind(f.repo_id.as_uuid()).bind(f.head.to_string())
+    .bind(&manifest)
+    .bind(Sha256::digest(manifest.to_string()).iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+    .bind(format!("validation-{}", Uuid::new_v4().simple()))
+    .execute(&f.pool).await.unwrap();
+    let canonical_kept = spec::scenario_identity::scenario_id(FIX_REQ, &kept.name, &kept.text);
+    let verifications = spec::scenario_verifications(&kept.text);
+    let fingerprint = spec::scenario_identity::scenario_fingerprint(
+        FIX_REQ, &canonical_kept, &kept.name, &kept.text, true,
+        &verifications.iter().map(|verification| spec::scenario_identity::FingerprintVerification {
+            context: verification.context.clone(), command: verification.command.clone(),
+        }).collect::<Vec<_>>(),
+    );
+    f.state.check_runs.upsert_check_run(
+        f.repo_id, &f.head, &context,
+        metadata::CheckStatus::Completed, Some(metadata::CheckConclusion::Success),
+        serde_json::json!({
+            "outcome": "success",
+            "implementation_sha": f.head.to_string(),
+            "requirement_id": FIX_REQ,
+            "scenario_key": scenario_key,
+            "canonical_scenario_id": canonical_kept,
+            "scenario_fingerprint": fingerprint,
+            "verification_context": "ci/gate",
+            "command": "make gate",
+            "task_id": f.agent_task_id.to_string(),
+            "execution_id": execution_id,
+        }),
+        None, &[],
+    ).await.unwrap();
+
+    let blockers = f.blockers().await;
+    assert!(blockers.is_empty(), "authorization + exact-SHA evidence must pass the ordinary gate: {blockers:?}");
+}
