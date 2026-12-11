@@ -736,9 +736,16 @@ async fn publish_process_stage(
     let trace = f.state.spec.ensure_operations_change(f.repo).await.unwrap();
     for process_task in tasks {
         let task = f.state.agent_tasks.get(process_task.agent_task_id).await.unwrap();
-        assert!(task.skill_tags.iter().any(|tag| tag == &format!(
-            "product-process-profile:{}@1", process_task.profile_id,
-        )), "the process task must pin its profile version: {:?}", task.skill_tags);
+        let profile_slug: String = sqlx::query_scalar("SELECT slug FROM catalog_entity WHERE id = $1")
+            .bind(process_task.profile_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert!(
+            task.skill_tags.contains(&format!("product-process-profile:{profile_slug}@1")),
+            "the process task must pin the controller's profile identity and version: {:?}",
+            task.skill_tags
+        );
         let claimed = mcp_as(app, caller, "claim_task", serde_json::json!({
             "repo_id": f.repo.as_uuid(), "task_id": process_task.agent_task_id,
         })).await;
@@ -837,6 +844,21 @@ async fn a_legacy_managed_process_drains_in_order_through_its_supervisors() {
     }).await.unwrap().unwrap().id;
 
     assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
+    let process_tasks = PostgresAiReviewProcessTaskRepository::new(f.pool.clone());
+    let stage = process_tasks.list_stage(run_id, 0).await.unwrap();
+    assert_eq!(stage.len(), 2);
+    for binding in stage {
+        sqlx::query("UPDATE agent_task SET skill_tags = ARRAY['reviewer', $2] WHERE id = $1")
+            .bind(binding.agent_task_id)
+            .bind(format!("product-process-profile:{}@1", binding.profile_id))
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::raw_sql(include_str!("../../../../db/changelogs/0265-ai-review-controller-profile-pin.sql"))
+        .execute(&f.pool)
+        .await
+        .unwrap();
     publish_process_stage(&f, &app, &caller, run_id, 0, metadata::AiReviewProcessTaskKind::Reviewer, 2, FINDINGS).await;
     assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
     publish_process_stage(&f, &app, &caller, run_id, 0, metadata::AiReviewProcessTaskKind::Supervisor, 1, FINDINGS).await;
