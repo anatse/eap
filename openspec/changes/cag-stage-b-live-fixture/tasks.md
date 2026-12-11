@@ -1,0 +1,1 @@
+- [x] 1.1 Seed обязательства фикстуры: REQ-CAG-012 с acceptance: required и executable verify (context: cag-gate-suite). (Sonnet; без зависимости; REQ-CAG-012; доказательство: agent/validate зелёный на этом head; ловушка: zero-tests success.)

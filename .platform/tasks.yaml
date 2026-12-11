@@ -183,3 +183,8 @@ tasks:
     type: test
     contexts: [architecture/conformance]
     command: ["cargo", "run", "--locked", "-p", "xtask", "--", "lint-deps"]
+  - id: cag-gate-suite
+    type: test
+    contexts: [ci/cag-gate-suite]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "cag_gate_tests::", "--", "--test-threads=1"]
